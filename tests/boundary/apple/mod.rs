@@ -203,3 +203,45 @@ fn a_read_only_workspace_rejects_writes_while_scratch_output_context_and_home_st
     drop(image);
     s.finish();
 }
+
+/// WI 0142 §3a: the synthetic custom CLI proof against the Apple container
+/// service. The CLI runs inside the container only.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "not-applicable: Apple Containers exist only on macOS"
+)]
+fn a_custom_agent_without_project_declarations_reads_both_repositories_and_its_context() {
+    use awman_test_support::capability::GuestFixtures;
+    use awman_test_support::fixtures::RepoBuilder;
+    let mut s = support::sandbox(
+        "apple::a_custom_agent_without_project_declarations_reads_both_repositories_and_its_context",
+    );
+    let apple = s.require::<AppleContainers>();
+    s.grant(&apple);
+    let fixture = s.require::<GuestFixtures>();
+    let runtime = ContainerRuntime::apple_in(support::env_snapshot(&s));
+    let image = OwnedFixture::load(&s, &fixture.paths["guest-oci-base"]);
+    let repo = |name: &str| {
+        RepoBuilder::new(&s, name)
+            .file("marker.txt", format!("{name}-marker\n"))
+            .file("src/lib.rs", "// source\n")
+            .init()
+    };
+    let (api, web) = (repo("api"), repo("web"));
+    let api_worktree = api.worktree("api-run", "run-api");
+    let web_worktree = web.worktree("web-run", "run-web");
+    support::project_mounts::prove_custom_agent(&support::project_mounts::Proof {
+        runtime: std::sync::Arc::new(runtime),
+        env: support::env_snapshot(&s),
+        image: &image.tag,
+        api: api.path(),
+        web: web.path(),
+        worktrees: [&api_worktree, &web_worktree],
+        git_in_image: false,
+        builtin: false,
+    });
+    drop((api, web));
+    drop(image);
+    s.finish();
+}

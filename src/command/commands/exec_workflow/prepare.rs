@@ -258,6 +258,9 @@ pub(crate) struct PreparedRun {
     /// The access admission admitted every agent with; the step factory
     /// launches each with the same.
     pub(crate) access: crate::command::commands::workflow_admission::WorkflowAccess,
+    /// The definitions admission admitted every agent with (WI 0142): the
+    /// step factory launches each from these, never re-reading the files.
+    pub(crate) definitions: crate::command::commands::workflow_admission::AdmittedDefinitions,
     pub(crate) mount_path: PathBuf,
     pub(crate) worktree_path: Option<PathBuf>,
     pub(crate) worktree_lifecycle: Option<WorktreeLifecycle>,
@@ -313,13 +316,18 @@ impl ProjectRun {
         engines: &Engines,
         session: &Session,
         access: crate::data::workspace::WorkspaceAccess,
-        agents: &[crate::data::session::AgentName],
+        definitions: &crate::command::commands::workflow_admission::AdmittedDefinitions,
         worktrees: Option<crate::command::commands::worktree_lifecycle::ProjectWorktreeSet>,
         prelaunch: Option<crate::command::project::worktree_guard::PrelaunchWorktreeGuard>,
     ) -> Result<Option<Self>, CommandError> {
         let checkouts = worktrees.as_ref().map_or(&[][..], |set| set.checkouts());
-        let Some(plan) =
-            super::project::resolve_workflow_plan(engines, session, access, checkouts, agents)?
+        let Some(plan) = super::project::resolve_workflow_plan(
+            engines,
+            session,
+            access,
+            checkouts,
+            definitions,
+        )?
         else {
             return Ok(None);
         };
@@ -399,6 +407,7 @@ impl ExecWorkflowCommand {
             work_item_overlay,
             cli_typed,
             access,
+            definitions,
             mount_path,
             worktree_path,
             worktree_lifecycle,
@@ -688,6 +697,7 @@ impl ExecWorkflowCommand {
             };
             let proxy = shared.clone();
             let factory = CommandLayerFactory {
+                cancel: cancel.clone(),
                 settings_profile: settings_profile.cloned(),
                 profiles: Default::default(),
                 shared: shared.clone(),
@@ -703,6 +713,7 @@ impl ExecWorkflowCommand {
                 agent_flags: workflow_agent_flags,
                 output_dir: output_dir.map(Path::to_path_buf),
                 access,
+                definitions,
                 grant_env: crate::engine::overlay::prerequisite_grants::agent_container_env(
                     &prerequisites.grants,
                 ),
@@ -1690,6 +1701,7 @@ async fn run_merge_fix_agent(
         agent,
         model,
         extra_overlays: None,
+        command_mounts: Vec::new(),
         // Merge-fix runs only outside named projects (the primary checkout).
         repo: None,
         repos: None,

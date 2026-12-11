@@ -14,6 +14,7 @@ A custom agent definition is a TOML file named `<name>.toml` in `.awman/agents/`
 | `[modes]` | table | no | Optional YOLO, auto, and plan flag arrays. Missing modes are silent no-ops. |
 | `[tools]` | table | no | Flags for allowed and disallowed tool restrictions. |
 | `[system_prompt]` | table | no | System-prompt delivery configuration. Defaults to `delivery = "none"`. |
+| `[workspace]` | table | no | Named-project eligibility (`projects`, default `true`) and how extra directories are passed. |
 | `[acp]` | table | no | Presence enables ACP with its own argv command. |
 | `[ping]` | table | no | Optional argv command run on the host only by `awman ready`, after approval. |
 | `[settings]` | table | no | Host settings directory and in-container skills directory. |
@@ -50,6 +51,16 @@ A custom agent definition is a TOML file named `<name>.toml` in `.awman/agents/`
 
 Each delivery accepts only its required field(s): `append-file`, `replace`, and `add-dir` require `flag`; `append-inline` requires `flag` and `key`; `env-file` requires `env`; `agents-md` and `none` accept no extra fields.
 
+### `[workspace]`
+
+| Key | Type | Default / rule |
+|---|---|---|
+| `projects` | boolean | Default `true`, including when the table is omitted. `false` is the sole opt-out: every named-project launch of this agent is refused (`agent_projects_disabled`) before anything is prepared. Do **not** add `[workspace]` to enable projects. |
+| `additional_dirs` | string | `flag`, `unrestricted` or `unsupported` (default). Only how the CLI is told about extra mounted directories; never an opt-in or opt-out. `flag` passes `additional_dirs_flag` once per directory; the others pass nothing and the agent reads the mounted repositories. |
+| `additional_dirs_flag` | string | Required long flag (for example `--add-dir`) with `additional_dirs = "flag"`; rejected otherwise. |
+
+Without a `[system_prompt]` delivery (or with `delivery = "none"`) the project description is placed once at the start of the first prompt, followed by `---` and the task. A custom ACP agent receives the project directories as session `cwd` and additional directories.
+
 ### `[acp]`, `[ping]`, `[settings]`, and `[auth]`
 
 - `[acp] command`: required argv array; its presence means the agent supports ACP.
@@ -80,6 +91,7 @@ Validation reports every violation found. TOML tables reject unknown keys. The f
 | argv tokens (`run.command`, flags, `acp.command`) | Must be non-empty, contain no NUL or newline characters, and not exceed 1024 bytes. `run.command[0]` must be a bare binary name or an absolute container path, with no `/` other than as an absolute prefix. Nothing is ever passed through a shell. |
 | `ping.command` | Optional. When present it must be non-empty and follows the argv token rules. `command[0]` must be a bare binary name (resolved on the host `PATH`) or an absolute host path; relative paths such as `./pi` or `bin/pi` are rejected, because the ping runs in a temporary directory and must never pick up a repo-planted file. At most 16 tokens. |
 | `system_prompt` | Each delivery requires the keys shown above, and unrelated keys are rejected. |
+| `workspace` | `projects` must be a boolean. `additional_dirs_flag` is required with `additional_dirs = "flag"` and rejected otherwise. |
 | `run.env` keys | Must be POSIX env names. `HOME`, `PATH`, `USER`, `AWMAN_*` and `LD_*` are rejected. |
 | `auth.env` | Must be POSIX env names. `AWMAN_*` and `SSH_AUTH_SOCK` are rejected. |
 | `settings.host_dir` | Must be relative and normalised: no `..`, no leading `/`, not empty and not `.`. It must not be on or under the **deny-list**: `.ssh`, `.gnupg`, `.aws`, `.azure`, `.config/gcloud`, `.kube`, `.docker`, `.awman`, `.netrc`, `.git-credentials`, `.config/gh`, `.password-store`, `.local/share/keyrings`, `Library/Keychains`. |

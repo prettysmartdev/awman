@@ -348,12 +348,85 @@ pub enum RunParadigm {
     Sandbox,
 }
 
+/// The effective launch facts [`AgentDefinition::validate_capabilities`]
+/// judges: transport, permission modes (as resolved and as authorized),
+/// model, the runtime's paradigm and capabilities, and workspace access.
+/// Admission builds it from the policy outcome
+/// (`LaunchPolicy::resolve_agent_policy_for`); the runtime boundary builds it
+/// from the prepared run ([`Self::of_run`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchCapabilities {
+    pub paradigm: RunParadigm,
+    /// The runtime's display name, for an actionable refusal.
+    pub runtime: &'static str,
+    /// The runtime can mount the workspace read-only.
+    pub read_only_supported: bool,
+    pub launch_mode: LaunchMode,
+    pub non_interactive: bool,
+    pub model_requested: bool,
+    /// Agent flags (`--agent-flag`, `agents.flags`) reach the provider.
+    pub agent_flags: bool,
+    /// The effective modes, after an inherited default was suppressed.
+    pub plan: bool,
+    pub yolo: bool,
+    pub auto: bool,
+    /// The caller supplied `--yolo` itself (a default never authorizes).
+    pub yolo_authorized: bool,
+    pub allow_docker: bool,
+    pub workspace_access: crate::data::workspace::WorkspaceAccess,
+}
+
+impl LaunchCapabilities {
+    /// The facts of a prepared run, as the runtime boundary sees them. The
+    /// engine's own workspace access was already checked by the option
+    /// builder, so read-only support is not judged again here.
+    pub fn of_run(run: &super::AgentRunOptions, paradigm: RunParadigm) -> Self {
+        Self {
+            paradigm,
+            runtime: match paradigm {
+                RunParadigm::Sandbox => "Docker Sandboxes",
+                RunParadigm::Container => "container",
+            },
+            read_only_supported: true,
+            launch_mode: run.launch_mode,
+            non_interactive: run.non_interactive,
+            model_requested: run.model.is_some(),
+            agent_flags: run.agent_flags.as_ref().is_some_and(|f| !f.is_empty()),
+            plan: matches!(run.plan, Some(PlanMode::Enabled)),
+            yolo: matches!(run.yolo, Some(YoloMode::Enabled)),
+            auto: matches!(run.auto, Some(AutoMode::Enabled)),
+            yolo_authorized: run.yolo_authorized,
+            allow_docker: run.allow_docker,
+            workspace_access: crate::data::workspace::WorkspaceAccess::ReadWrite,
+        }
+    }
+
+    /// The route facts native plan delivery reads.
+    fn plan_probe(&self) -> super::AgentRunOptions {
+        super::AgentRunOptions {
+            plan: self.plan.then_some(PlanMode::Enabled),
+            non_interactive: self.non_interactive,
+            model: self.model_requested.then(String::new),
+            launch_mode: self.launch_mode,
+            ..Default::default()
+        }
+    }
+}
+
 /// Per-agent metadata used by `AgentEngine::build_options` and every other
 /// agent-aware consumer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentDefinition {
+    /// Named-project eligibility (WI 0142 §3a). `false` only for a custom
+    /// definition that declares `workspace.projects = false`; it refuses
+    /// every named-project launch and nothing else. Every first-party
+    /// adapter is `true`: its project support is still decided by
+    /// `additional_dirs` and its prompt delivery.
+    pub projects: bool,
     pub additional_dirs: AdditionalDirsMode,
-    /// ACP support is independently evidenced; CLI flags never imply it.
+    /// Whether an ACP session of this agent is given the additional project
+    /// directories (`session/new` `cwd` and `additionalDirectories`). ACP
+    /// support is independently evidenced; CLI flags never imply it.
     pub acp_additional_dirs: bool,
     /// The automation adapter this definition selects (WI 0070). The sole
     /// source of provider-specific lifecycle/prompt mechanics; `None`
@@ -618,88 +691,25 @@ impl AgentDefinition {
 
     /// Up-front validation shared by `AgentEngine::build_options_with_credentials`
     /// and `AgentEngine::build_sandbox_options`, so a run rejected on one
-    /// paradigm is rejected identically on the other.
-    ///
-    /// The single asymmetry is ACP: a sandbox-class runtime carries no
-    /// ACP-piping option, so an ACP launch that clears the `supports_acp`
-    /// check is still refused as `NotImplemented` (WI 0089 convention).
+    /// paradigm is rejected identically on the other. This is the defensive
+    /// runtime-boundary check: the capability half is
+    /// [`Self::validate_capabilities`], which admission runs on the same facts
+    /// before anything is prepared; the rest needs the prepared run (prompt
+    /// text, overlays and mounts, tool restrictions).
     pub fn validate_run(
         &self,
         run: &super::AgentRunOptions,
         paradigm: RunParadigm,
     ) -> Result<(), EngineError> {
         self.validate_tool_restrictions(&run.allowed_tools, &run.disallowed_tools, paradigm)?;
-        if matches!(run.plan, Some(PlanMode::Enabled)) && self.native_plan.is_none() {
-            return Err(EngineError::PlanModeUnsupported {
-                agent: self.name.clone(),
-            });
-        }
-        // Every launch path funnels through an option builder, so this single
-        // guard keeps an agent that does not speak ACP out of a container with
-        // JSON-RPC framing regardless of any Layer 2 pre-flight decision.
-        if matches!(run.launch_mode, LaunchMode::Acp) {
-            if !self.supports_acp {
-                return Err(EngineError::AcpUnsupported {
-                    agent: self.name.clone(),
-                });
-            }
-            if matches!(paradigm, RunParadigm::Sandbox) {
-                return Err(EngineError::NotImplemented(
-                    "ACP launch mode is not supported by sandbox-class runtimes",
-                ));
-            }
-        }
-        if matches!(run.plan, Some(PlanMode::Enabled))
-            && matches!(run.yolo, Some(YoloMode::Enabled))
-        {
-            return Err(EngineError::ConflictingOptions(
-                "plan and yolo modes are mutually exclusive".into(),
-            ));
-        }
-        if matches!(paradigm, RunParadigm::Sandbox) && self.requires_private_session {
-            return Err(EngineError::Config(format!("agent '{}' requires per-execution state and credential isolation unavailable on Docker Sandboxes; select a container runtime", self.name)));
-        }
+        self.validate_capabilities(&LaunchCapabilities::of_run(run, paradigm))?;
+        let option_prompt = run
+            .initial_prompt
+            .as_deref()
+            .is_some_and(|p| p.trim_start().starts_with('-'));
         if paradigm == RunParadigm::Sandbox {
-            use super::sbx_contract::{SbxDelivery, SbxDisposition};
-            let route =
-                self.sbx_route()
-                    .ok_or_else(|| EngineError::CustomAgentRuntimeUnsupported {
-                        name: self.name.clone(),
-                        runtime: "Docker Sandboxes".into(),
-                    })?;
-            if let SbxDisposition::Refused { reason } = route.disposition {
-                return Err(EngineError::Config(format!(
-                    "agent '{}' {reason}; select a container runtime",
-                    self.name
-                )));
-            }
-            if run
-                .initial_prompt
-                .as_deref()
-                .is_some_and(|p| p.trim_start().starts_with('-'))
-            {
+            if option_prompt {
                 return Err(EngineError::Config("prompts must not start with '-' on Docker Sandboxes; prefix the prompt with a sentence".into()));
-            }
-            if run.model.is_some() && route.model == SbxDelivery::Refused {
-                return Err(self.sbx_option_refusal("--model"));
-            }
-            if run.agent_flags.as_ref().is_some_and(|f| !f.is_empty())
-                && route.agent_flags == SbxDelivery::Refused
-            {
-                return Err(
-                    self.sbx_option_refusal("agent flags (`--agent-flag` or `agents.flags`)")
-                );
-            }
-            for (requested, option) in [
-                (matches!(run.yolo, Some(YoloMode::Enabled)), "--yolo"),
-                (matches!(run.auto, Some(AutoMode::Enabled)), "--auto"),
-            ] {
-                if requested && route.mode == SbxDelivery::Refused {
-                    return Err(self.sbx_option_refusal(option));
-                }
-            }
-            if run.allow_docker && route.is_owned_workload() {
-                return Err(self.sbx_option_refusal("--allow-docker"));
             }
             if !run.directory_overlays.is_empty()
                 || !run.ssh_directories.is_empty()
@@ -712,27 +722,100 @@ impl AgentDefinition {
         // refuse option-shaped prompt operands on both paradigms.
         if self.output_format
             == crate::data::agent_output_format::AgentOutputFormat::CursorStreamJson
-            && run
-                .initial_prompt
-                .as_deref()
-                .is_some_and(|p| p.trim_start().starts_with('-'))
+            && option_prompt
         {
             return Err(EngineError::Config(
                 "Cursor prompts must not start with '-'; prefix the prompt with a sentence".into(),
             ));
         }
-        let yolo = matches!(run.yolo, Some(YoloMode::Enabled));
-        if self.strict_modes && yolo && !run.yolo_authorized {
+        Ok(())
+    }
+
+    /// The one pure capability validator (WI 0142 §2): can this definition
+    /// deliver the effective transport, permission modes, model and native
+    /// plan on this runtime and workspace access? Admission
+    /// (`LaunchPolicy::resolve_agent_policy_for`, used by `chat`, `exec
+    /// prompt`, every workflow agent, audits and authoring) runs it before any
+    /// worktree, profile, image, credential or setup command exists;
+    /// [`Self::validate_run`] runs it again at the runtime boundary. Reads
+    /// nothing but its arguments.
+    pub fn validate_capabilities(&self, req: &LaunchCapabilities) -> Result<(), EngineError> {
+        let sandbox = req.paradigm == RunParadigm::Sandbox;
+        if req.workspace_access.is_read_only() && !req.read_only_supported {
+            return Err(crate::engine::worker::lease_workspace::read_only_unsupported(req.runtime));
+        }
+        if req.plan && self.native_plan.is_none() {
+            return Err(EngineError::PlanModeUnsupported {
+                agent: self.name.clone(),
+            });
+        }
+        // Every launch path funnels through admission and an option builder,
+        // so this guard keeps an agent that does not speak ACP out of a
+        // container with JSON-RPC framing regardless of the caller.
+        if req.launch_mode == LaunchMode::Acp {
+            if !self.supports_acp {
+                return Err(EngineError::AcpUnsupported {
+                    agent: self.name.clone(),
+                });
+            }
+            // A sandbox-class runtime carries no ACP-piping option: refused
+            // rather than silently launched in the wrong (stdio) mode.
+            if sandbox {
+                return Err(EngineError::UnsupportedOnRuntime {
+                    runtime: req.runtime,
+                    operation: "the ACP launch mode",
+                });
+            }
+        }
+        if req.plan && req.yolo {
+            return Err(EngineError::ConflictingOptions(
+                "plan and yolo modes are mutually exclusive".into(),
+            ));
+        }
+        if sandbox {
+            use super::sbx_contract::{SbxDelivery, SbxDisposition};
+            if self.requires_private_session {
+                return Err(EngineError::Config(format!("agent '{}' requires per-execution state and credential isolation unavailable on Docker Sandboxes; select a container runtime", self.name)));
+            }
+            let route =
+                self.sbx_route()
+                    .ok_or_else(|| EngineError::CustomAgentRuntimeUnsupported {
+                        name: self.name.clone(),
+                        runtime: "Docker Sandboxes".into(),
+                    })?;
+            if let SbxDisposition::Refused { reason } = route.disposition {
+                return Err(EngineError::Config(format!(
+                    "agent '{}' {reason}; select a container runtime",
+                    self.name
+                )));
+            }
+            if req.model_requested && route.model == SbxDelivery::Refused {
+                return Err(self.sbx_option_refusal("--model"));
+            }
+            if req.agent_flags && route.agent_flags == SbxDelivery::Refused {
+                return Err(
+                    self.sbx_option_refusal("agent flags (`--agent-flag` or `agents.flags`)")
+                );
+            }
+            for (requested, option) in [(req.yolo, "--yolo"), (req.auto, "--auto")] {
+                if requested && route.mode == SbxDelivery::Refused {
+                    return Err(self.sbx_option_refusal(option));
+                }
+            }
+            if req.allow_docker && route.is_owned_workload() {
+                return Err(self.sbx_option_refusal("--allow-docker"));
+            }
+        }
+        let (yolo, auto, plan) = (req.yolo, req.auto, req.plan);
+        if self.strict_modes && yolo && !req.yolo_authorized {
             return Err(EngineError::Config(format!("agent '{}' requires explicit --yolo authorization; unattended defaults do not authorize this mode", self.name)));
         }
-        let auto = matches!(run.auto, Some(AutoMode::Enabled));
-        let plan = matches!(run.plan, Some(PlanMode::Enabled));
         // A strict agent refuses a mode it has no flags for instead of
         // launching with weaker (or stronger) permissions than requested.
         // When both yolo and auto are requested yolo wins, as documented, so
         // auto is only checked on its own.
         // An explicit --yolo is never silently dropped, on any launch path.
-        if yolo && run.yolo_authorized && self.yolo_flags.is_empty() {
+        if yolo && req.yolo_authorized && self.yolo_flags.is_empty() {
             return Err(self.mode_refusal(PermissionMode::Yolo));
         }
         if self.strict_modes {
@@ -743,8 +826,12 @@ impl AgentDefinition {
                 return Err(self.mode_refusal(PermissionMode::Auto));
             }
         }
-        if !run.non_interactive && !matches!(run.launch_mode, LaunchMode::Acp) {
-            if let (Some(_), Some(fallback)) = (&run.model, &self.interactive_model_fallback) {
+        // An interactive launch with `--model` takes the model fallback
+        // subcommand, which may have no mode flags (interactive OpenCode v2
+        // with an explicit --yolo).
+        if !req.non_interactive && req.launch_mode != LaunchMode::Acp {
+            if let (true, Some(fallback)) = (req.model_requested, &self.interactive_model_fallback)
+            {
                 let mode = if yolo {
                     Some("yolo")
                 } else if auto {
@@ -761,7 +848,7 @@ impl AgentDefinition {
         }
         // Each route proves its own delivery; a requested plan that this
         // route cannot deliver is refused here, before anything is prepared.
-        self.native_plan_delivery(run, paradigm)?;
+        self.native_plan_delivery(&req.plan_probe(), req.paradigm)?;
         Ok(())
     }
 
@@ -2460,8 +2547,167 @@ mod sbx_tests {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AdditionalDirsMode {
+    /// The CLI takes one validated long flag per additional directory.
     Flag(String),
+    /// The CLI is declared able to open any mounted directory.
     Unrestricted,
+    /// A project-enabled custom definition that declares no directory
+    /// argument (the field omitted, or the legacy `"unsupported"`): the
+    /// project's repositories are mounted and the agent reads them from the
+    /// filesystem. No flag is passed, and none is ever guessed.
+    Mounted,
+    /// No evidenced way to reach additional directories: a first-party
+    /// adapter without one, or a custom definition that opted out of
+    /// projects. Refuses a project launch that mounts more than its cwd.
     #[default]
     Unsupported,
+}
+
+/// How a named-project launch hands the agent its rendered project context
+/// (`AgentEngine::project_prompt_channel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectPromptChannel {
+    /// The definition's declared system-prompt delivery.
+    SystemPrompt,
+    /// A custom definition with no system-prompt declaration: the context is
+    /// prepended once to the launch's first prompt (interactive seed,
+    /// headless task or ACP first prompt).
+    InitialPrompt,
+}
+
+/// `context` followed by `task`, for the first prompt of a launch whose
+/// project context travels on the [`ProjectPromptChannel::InitialPrompt`]
+/// channel. The task text is preserved byte for byte after the separator.
+/// Idempotent: a prompt that already starts with `context` (a caller that
+/// composed it once and builds again) is returned unchanged, so a retry can
+/// never stack the context.
+pub fn with_project_context(context: &str, task: Option<&str>) -> String {
+    match task {
+        Some(task) if task.starts_with(context) => task.to_string(),
+        Some(task) if !task.is_empty() => format!("{context}{PROJECT_CONTEXT_SEPARATOR}{task}"),
+        _ => context.to_string(),
+    }
+}
+
+/// Between the rendered project context and the user's task.
+pub const PROJECT_CONTEXT_SEPARATOR: &str = "\n---\n";
+
+#[cfg(test)]
+mod capability_tests {
+    //! WI 0142 §2: the one pure capability validator admission runs, and its
+    //! agreement with the runtime-boundary check (`validate_run`).
+    use super::super::{first_party::first_party, AgentRunOptions};
+    use super::*;
+
+    fn caps(paradigm: RunParadigm) -> LaunchCapabilities {
+        LaunchCapabilities {
+            paradigm,
+            runtime: "test runtime",
+            read_only_supported: true,
+            launch_mode: LaunchMode::Stdio,
+            non_interactive: false,
+            model_requested: false,
+            agent_flags: false,
+            plan: false,
+            yolo: false,
+            auto: false,
+            yolo_authorized: false,
+            allow_docker: false,
+            workspace_access: crate::data::workspace::WorkspaceAccess::ReadWrite,
+        }
+    }
+
+    #[test]
+    fn interactive_model_fallback_with_explicit_yolo_is_refused_and_headless_is_not() {
+        let def = first_party("opencode-v2").unwrap();
+        let req = LaunchCapabilities {
+            model_requested: true,
+            yolo: true,
+            yolo_authorized: true,
+            ..caps(RunParadigm::Container)
+        };
+        let error = def.validate_capabilities(&req).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                EngineError::AgentModeUnsupported { mode: "yolo", .. }
+            ),
+            "{error:?}"
+        );
+        // The runtime boundary refuses the same run identically.
+        let run = AgentRunOptions {
+            model: Some("provider/model".into()),
+            yolo: Some(YoloMode::Enabled),
+            yolo_authorized: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            def.validate_run(&run, RunParadigm::Container)
+                .unwrap_err()
+                .to_string(),
+            error.to_string()
+        );
+        // Headless takes no fallback interface; without --model neither.
+        for req in [
+            LaunchCapabilities {
+                non_interactive: true,
+                ..req
+            },
+            LaunchCapabilities {
+                model_requested: false,
+                ..req
+            },
+        ] {
+            def.validate_capabilities(&req).unwrap();
+        }
+    }
+
+    #[test]
+    fn acp_on_a_sandbox_runtime_is_a_typed_runtime_refusal() {
+        let def = first_party("opencode").unwrap();
+        assert!(def.supports_acp);
+        let acp = |paradigm| LaunchCapabilities {
+            launch_mode: LaunchMode::Acp,
+            ..caps(paradigm)
+        };
+        def.validate_capabilities(&acp(RunParadigm::Container))
+            .unwrap();
+        let error = def
+            .validate_capabilities(&acp(RunParadigm::Sandbox))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                EngineError::UnsupportedOnRuntime {
+                    runtime: "test runtime",
+                    operation: "the ACP launch mode"
+                }
+            ),
+            "{error:?}"
+        );
+        let run = AgentRunOptions {
+            launch_mode: LaunchMode::Acp,
+            ..Default::default()
+        };
+        assert!(matches!(
+            def.validate_run(&run, RunParadigm::Sandbox),
+            Err(EngineError::UnsupportedOnRuntime { .. })
+        ));
+    }
+
+    #[test]
+    fn read_only_access_needs_a_runtime_that_can_mount_it() {
+        let def = first_party("codex").unwrap();
+        let read_only = LaunchCapabilities {
+            workspace_access: crate::data::workspace::WorkspaceAccess::ReadOnly,
+            read_only_supported: false,
+            ..caps(RunParadigm::Container)
+        };
+        assert!(def.validate_capabilities(&read_only).is_err());
+        def.validate_capabilities(&LaunchCapabilities {
+            read_only_supported: true,
+            ..read_only
+        })
+        .unwrap();
+    }
 }

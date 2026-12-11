@@ -94,6 +94,7 @@ pub(super) async fn run(
     prepared.apply(&mut run_opts);
     let workspace_access = prepared.workspace_access();
     let agent_policy = prepared.policy();
+    let agent_definition = prepared.definition();
     let PreparedAuthoring {
         project: _admission,
         ..
@@ -117,6 +118,7 @@ pub(super) async fn run(
                 session,
                 &context_specs,
                 &agent,
+                &agent_definition,
                 workspace_access,
                 frontend,
             )
@@ -149,6 +151,7 @@ pub(super) async fn run(
                     agent: &agent,
                     run_opts,
                     policy: agent_policy,
+                    definition: agent_definition.clone(),
                 },
                 command.cancel(),
                 frontend,
@@ -188,6 +191,7 @@ pub(super) async fn run(
                     agent: &agent,
                     run_opts,
                     policy: agent_policy,
+                    definition: agent_definition.clone(),
                     source,
                     mode: DraftSyncMode::Update { issue },
                     seed: seed.clone(),

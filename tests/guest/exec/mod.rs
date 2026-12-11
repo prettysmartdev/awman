@@ -197,3 +197,20 @@ fn stopped_builtin_instance_is_inspectable_until_owned_removal() {
     let out = support::scenario(&s, "phase-stop-remove");
     assert!(out.contains("STOP_GET_REMOVE\ttrue"), "{out}");
 }
+
+#[test]
+fn a_custom_agent_reads_project_markers_and_its_first_prompt_in_the_guest() {
+    let s = support::sandbox(
+        "exec::a_custom_agent_reads_project_markers_and_its_first_prompt_in_the_guest",
+    );
+    for name in ["api", "web"] {
+        awman_test_support::fixtures::RepoBuilder::new(&s, name)
+            .file("marker.txt", format!("{name}-marker\n"))
+            .file("src/lib.rs", "// source\n")
+            .init()
+            .worktree(&format!("{name}-run"), &format!("run-{name}"));
+    }
+    let out = support::scenario(&s, "custom-project");
+    assert!(out.contains("PASS: custom project probe builtin"), "{out}");
+    assert!(out.contains("LEFTOVER\t0"), "{out}");
+}

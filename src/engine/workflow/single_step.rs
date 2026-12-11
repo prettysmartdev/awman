@@ -68,6 +68,7 @@ impl WorkflowEngine {
         );
         let attempt = self.state.record_step_launch(&step.name);
         let runtime = WorkflowRuntimeContext {
+            command_mounts: Vec::new(),
             step_agent: agent,
             step_model: model,
             git_root: self.session.git_root().to_path_buf(),
@@ -334,7 +335,7 @@ impl WorkflowEngine {
             yolo_deadline: None,
             countdown_kind: CountdownKind::StuckStep,
             countdown_deferred: false,
-            countdown_dismissed_for: None,
+            completion: program_status::CompletionArm::new(),
             output_watch: None,
             last_report: None,
             reported_problem: None,

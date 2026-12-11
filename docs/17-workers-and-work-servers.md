@@ -454,6 +454,8 @@ reason `ineligible`; its release message starts with
 `exec.secrets`, it releases that lease with reason `error` and failure code
 `credentials_lost`; it never reruns the lease without those values.
 
+**Failures keep their cause.** When a lease fails while the worker prepares the agent or its image, the failure published to the work server carries the real cause, not a generic error: a cancelled image build or import is `cancelled` (exit 130, reported as cancelled), an image that cannot be verified is `image_unverifiable`, a failed or timed-out build is `image_build_failed` or `image_build_timed_out`, any other image preparation failure is `image_preparation_failed`, and an unknown or untrusted agent keeps its own code (`unknown_agent`, `agent_untrusted`). Each carries its stage (`setup` for images) and exit code. A lease whose checkout fails is released back to the queue before the failure is reported, and a pick that is refused (taken, ineligible or failed) says which.
+
 Secret redaction covers posted lease events, the result's `final_message` and
 `failure.message`, and release messages. It does not redact values written to
 `/awman/output`, context or workflow-note attachments, or bytes sent through a terminal. A `remote_input` lease can

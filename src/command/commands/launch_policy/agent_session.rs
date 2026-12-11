@@ -27,6 +27,9 @@ pub struct AgentSessionRequest<'a> {
     pub run_opts: AgentRunOptions,
     /// The policy step's decision (`PreparedAuthoring::policy`).
     pub policy: ResolvedAgentPolicy,
+    /// The definition the policy step judged (`PreparedAuthoring::definition`):
+    /// the image and the build come from it, never a second resolution.
+    pub definition: crate::engine::agent::ResolvedAgent,
 }
 
 #[derive(Debug)]
@@ -44,39 +47,76 @@ pub async fn build_instance(
     credentials: AgentCredentials,
     frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<Box<dyn AgentInstance>, CommandError> {
-    let AgentSessionRequest {
-        label,
-        agent,
-        run_opts,
-        policy,
-    } = request;
     // The build step every launch shares (the same source identity guard,
     // session environment and credential delivery as chat, workflow steps
     // and audits): notices, the read-only report, the build, then the facts
     // of what was built.
     crate::command::launch::build_agent(
         engines,
-        crate::command::launch::BuildRequest {
-            agent: (*agent).clone(),
-            run_opts: run_opts.clone(),
-            session: session.clone(),
-            launch_engine: launch_engine(engines, policy),
-            credentials,
-            policy: *policy,
-            step: None,
-            facts: crate::command::launch::launch_facts(engines, agent, run_opts),
-            squad: None,
-        },
+        build_request(engines, session, request, credentials),
         frontend,
     )
     .await
-    .map_err(|e| {
-        frontend.write_message(UserMessage {
-            level: MessageLevel::Error,
-            text: format!("{label}: failed to build container instance: {e}"),
-        });
-        CommandError::from(e)
-    })
+    .map_err(|e| build_failed(request.label, e, frontend))
+}
+
+/// [`build_instance`] through the shared start gate: a `cancel` that fired
+/// while the build ran starts nothing and disposes the built instance.
+async fn build_gated(
+    engines: &Engines,
+    session: &Session,
+    request: &AgentSessionRequest<'_>,
+    credentials: AgentCredentials,
+    cancel: &CancellationToken,
+    frontend: &mut dyn LaunchReportFrontend,
+) -> Result<crate::command::launch::StartGate, CommandError> {
+    crate::command::launch::build_agent_gated(
+        engines,
+        build_request(engines, session, request, credentials),
+        cancel,
+        frontend,
+    )
+    .await
+    .map_err(|e| build_failed(request.label, e, frontend))
+}
+
+fn build_request(
+    engines: &Engines,
+    session: &Session,
+    request: &AgentSessionRequest<'_>,
+    credentials: AgentCredentials,
+) -> crate::command::launch::BuildRequest {
+    let AgentSessionRequest {
+        agent,
+        run_opts,
+        policy,
+        definition,
+        ..
+    } = request;
+    crate::command::launch::BuildRequest {
+        agent: (*agent).clone(),
+        definition: definition.clone(),
+        run_opts: run_opts.clone(),
+        session: session.clone(),
+        launch_engine: launch_engine(engines, policy),
+        credentials,
+        policy: *policy,
+        step: None,
+        facts: crate::command::launch::launch_facts(engines, agent, run_opts),
+        squad: None,
+    }
+}
+
+fn build_failed(
+    label: &str,
+    e: EngineError,
+    frontend: &mut dyn LaunchReportFrontend,
+) -> CommandError {
+    frontend.write_message(UserMessage {
+        level: MessageLevel::Error,
+        text: format!("{label}: failed to build container instance: {e}"),
+    });
+    CommandError::from(e)
 }
 
 pub fn resolve_agent(
@@ -114,6 +154,7 @@ pub async fn resolve_credentials(
     engines: &Engines,
     session: &Session,
     agent: &AgentName,
+    definition: &crate::engine::agent::ResolvedAgent,
     policy: &ResolvedAgentPolicy,
     label: &str,
     frontend: &mut dyn LaunchReportFrontend,
@@ -123,6 +164,7 @@ pub async fn resolve_credentials(
         &launch_engine(engines, policy),
         session,
         agent,
+        definition,
     )
     .await
     .inspect_err(|e| {
@@ -141,9 +183,11 @@ pub async fn resolve_context(
     session: &Session,
     specs: &[ContextOverlaySpec],
     agent: &AgentName,
+    definition: &crate::engine::agent::ResolvedAgent,
     access: Option<WorkspaceAccess>,
     frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<(Vec<ContextOverlay>, Option<String>), CommandError> {
+    let definition = definition.clone();
     let (session, git, specs, agent) = (
         session.clone(),
         engines.git_engine.clone(),
@@ -151,7 +195,9 @@ pub async fn resolve_context(
         agent.clone(),
     );
     let (resolved, messages) = crate::command::launch::off_executor(move || {
-        let policy = LaunchPolicy::for_session(&session).with_git(&git);
+        let policy = LaunchPolicy::for_session(&session)
+            .with_git(&git)
+            .with_definition(&definition);
         let policy = match access {
             Some(access) => policy.with_workspace_access(access),
             None => policy,
@@ -190,9 +236,15 @@ pub async fn run_agent_session(
     if cancel.is_cancelled() {
         return Err(AgentSessionError::Launch(CommandError::Aborted));
     }
-    if let Err(error) =
-        crate::command::launch::ensure_image(engines, session, request.agent, cancel, frontend)
-            .await
+    if let Err(error) = crate::command::launch::ensure_image(
+        engines,
+        session,
+        request.agent,
+        &request.definition,
+        cancel,
+        frontend,
+    )
+    .await
     {
         return Err(launch_failed(frontend, error));
     }
@@ -200,18 +252,30 @@ pub async fn run_agent_session(
         engines,
         session,
         request.agent,
+        &request.definition,
         &request.policy,
         label,
         frontend,
     )
     .await
     .map_err(AgentSessionError::Launch)?;
-    let instance = build_instance(engines, session, &request, credentials, frontend)
+    // The build settles before the shared start gate decides; a cancel
+    // during it starts nothing.
+    let instance = match build_gated(engines, session, &request, credentials, cancel, frontend)
         .await
-        .map_err(AgentSessionError::Launch)?;
-    if cancel.is_cancelled() {
-        return Err(AgentSessionError::Launch(CommandError::Aborted));
-    }
+        .map_err(AgentSessionError::Launch)?
+    {
+        crate::command::launch::StartGate::Start(instance) => instance,
+        crate::command::launch::StartGate::Cancelled { cleanup } => {
+            if let Some(cleanup) = cleanup {
+                frontend.write_message(UserMessage {
+                    level: MessageLevel::Warning,
+                    text: format!("{label}: {cleanup}; its prepared resources may remain"),
+                });
+            }
+            return Err(AgentSessionError::Launch(CommandError::Aborted));
+        }
+    };
     frontend.write_message(crate::command::launch::launching_message(engines));
     let io = frontend.begin_agent_session();
     let outcome = crate::engine::agent_runtime::session::run(

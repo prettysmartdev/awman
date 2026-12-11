@@ -48,7 +48,7 @@ impl InitFrontend for CliFrontend {
     fn ask_dockerfile_setup(
         &mut self,
         prompt: &Prompt<DockerfileSetupChoice>,
-        git_root: &std::path::Path,
+        _git_root: &std::path::Path,
         display_path: &str,
     ) -> Result<DockerfileSetupDecision, EngineError> {
         if self.non_interactive {
@@ -58,11 +58,6 @@ impl InitFrontend for CliFrontend {
         let choice = self.pick_from_prompt(prompt)?;
         let path = if choice == DockerfileSetupChoice::UseExisting {
             self.ask_text_prompt(&crate::command::prompts::existing_dockerfile_path())?
-                .inspect(|p| {
-                    if !git_root.join(p).exists() {
-                        eprintln!("awman: warning: {p} does not exist yet; saving anyway.");
-                    }
-                })
         } else {
             None
         };

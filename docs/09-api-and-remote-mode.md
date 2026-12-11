@@ -290,6 +290,10 @@ awman remote exec prompt "Summarise recent changes" \
 awman remote session kill "$SESSION"
 ```
 
+### Capacity saved but not applied
+
+When a command asks to raise the daemon's job capacity and the new limits are written to your global config but the running daemon cannot apply them, the command fails with `capacity_saved_not_applied` (exit code 1, HTTP 409). This is a partial success: the saved limits stay in place and the command itself never started. Run `awman daemon api --raw POST /v1/config/reload`, then retry the original command.
+
 ### Remote session (server clones a Git repo)
 
 A remote session asks the server to clone a Git repo under `<API root>/sessions/<session-id>/<repository-folder>`. The clone is deleted when the session is closed.
@@ -2156,6 +2160,9 @@ Match on `code`, not on the `error` text. Existing messages are preserved for co
 | `workflow_prerequisites_unresolved` | 409 | Workflow credential prerequisites could not be resolved |
 | `unknown_agent` | 404 | The requested agent is not defined |
 | `agent_untrusted` | 403 | The agent definition has not been trusted |
+| `agent_mode_unsupported` | 400 | The agent cannot honour the requested permission mode (stage `preflight`, exit code 2) |
+| `agent_projects_disabled` | 409 | A custom agent whose definition sets `workspace.projects = false` was launched in a named project (stage `preflight`, exit code 2); the message names the definition file |
+| `capacity_saved_not_applied` | 409 | A capacity setting was saved but the running daemon could not apply it (stage `preflight`, exit code 1); see [Capacity saved but not applied](#capacity-saved-but-not-applied) |
 | `terminal_not_found` | 404 | The terminal ID is malformed or does not name an available terminal |
 | `terminal_gone` | 410 | A well-formed terminal ID is unknown, forgotten, or expired |
 | `control_held` | 409 | Another viewer currently holds terminal input control |
@@ -2953,6 +2960,7 @@ Command cmd_e5f6a7b8…: workflow (session abc123) via https://127.0.0.1:9876 [d
 - If every reconnect fails, awman prints `Follow incomplete: …` with the status command to check the job, and exits non-zero (the remote's exit code if known, else 1) even if the job later finishes. Events it cannot decode are skipped and reported once at the end (`N events could not be decoded`); a single event larger than 16 MiB stops the follow with `remote protocol error` and is not retried.
 - **Ctrl-C** detaches immediately, even when the job is silent. It sends no cancel request: the command keeps running on the server and its status is reported as unknown. Check it with the status command awman prints when the follow ends.
 - With `--follow`, awman exits with the remote command's result: `0` when it finished `done`, the command's own exit code when that is non-zero, and `1` when it failed or was cancelled without one, or when following stopped before it finished (Ctrl-C, a lost connection). Without `--follow`, a successful submit exits `0`.
+- **Error codes and exit values are preserved.** A command that fails on the host reports the host's own error `code` and exit value to the client, including a code this client does not know: the code and message are shown unchanged and the exit value is kept when it is a valid process exit status (for example `2`, `4` or `130`). A client that returns the failure over HTTP maps a code it does not know to `500`, never to a caller-error status just because the remote exit value was `2` or `4`.
 
 ---
 

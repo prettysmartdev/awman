@@ -42,9 +42,6 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
             items,
             selected,
         } => input::render_list_picker(title, items, *selected, area, frame),
-        dialogs::Dialog::KindSelect { title, options } => {
-            input::render_kind_select(title, options, area, frame)
-        }
         dialogs::Dialog::WorkflowControlBoard(state) => {
             workflow::render_control_board(state, area, frame)
         }

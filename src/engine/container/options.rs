@@ -4,7 +4,9 @@
 //! option requires one variant and one branch in `ResolvedContainerOptions::ingest`.
 
 mod project_skills;
-pub use project_skills::{ProjectSkillMask, SettingsSkillMount, SkillMaskRefusal};
+pub use project_skills::{
+    ProjectSkillDiscovery, ProjectSkillMask, SettingsSkillMount, SkillMaskRefusal,
+};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -206,6 +208,7 @@ pub enum ContainerOption {
     /// Retain an execution-private source whose overlay was emitted separately.
     RetainMountGuard(MountGuard),
     ProjectSkillMask(ProjectSkillMask),
+    ProjectSkillDiscovery(ProjectSkillDiscovery),
     SettingsSkillMount(SettingsSkillMount),
     Image(ImageRef),
     Entrypoint(Entrypoint),
@@ -546,6 +549,7 @@ pub(crate) const OUTPUT_SECRET_ENV_LABEL: &str = "awman.output-secret-env";
 pub struct ResolvedContainerOptions {
     pub project_workspace: Option<crate::data::project::ProjectLaunchView>,
     pub project_skill_masks: Vec<ProjectSkillMask>,
+    pub project_skill_discovery: Option<ProjectSkillDiscovery>,
     pub settings_skill_mounts: Vec<SettingsSkillMount>,
     pub mount_guard: Option<crate::data::mount_authority::MountSourceGuard>,
     pub output_redaction: crate::engine::auth::redaction::RedactionSet,
@@ -982,6 +986,11 @@ impl ResolvedContainerOptions {
             });
         }
         let expected = project_mounts(view.plan());
+        if let Some(discovery) = &self.project_skill_discovery {
+            discovery.verify(view, &self.project_skill_masks)?;
+        } else if self.agent_identity.is_some() {
+            return Err(SkillMaskRefusal::Changed.into());
+        }
         for mask in &self.project_skill_masks {
             mask.verify(view)?;
             if mounts.iter().filter(|m| *m == mask.overlay()).count() != 1 {
@@ -1191,6 +1200,13 @@ impl ResolvedContainerOptions {
                 self.overlays.push(mask.overlay().clone());
                 self.prompt_files.push(mask.guard().clone());
                 self.project_skill_masks.push(mask);
+            }
+            ContainerOption::ProjectSkillDiscovery(discovery) => {
+                if self.project_skill_discovery.replace(discovery).is_some() {
+                    return Err(ResolveError::Conflict(
+                        "duplicate project skill discovery".into(),
+                    ));
+                }
             }
             ContainerOption::SettingsSkillMount(pair) => self.settings_skill_mounts.push(pair),
             ContainerOption::Image(v) => self.image = Some(v),

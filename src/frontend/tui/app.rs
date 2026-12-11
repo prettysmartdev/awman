@@ -1099,9 +1099,6 @@ impl App {
                     items,
                     selected: 0,
                 },
-                DialogRequest::KindSelect { title, options } => {
-                    Dialog::KindSelect { title, options }
-                }
                 DialogRequest::WorkflowControlBoard(state) => Dialog::WorkflowControlBoard(state),
                 DialogRequest::WorkflowStepConfirm(state) => Dialog::WorkflowStepConfirm(state),
                 DialogRequest::MountScope(state) => Dialog::MountScope(state),

@@ -123,6 +123,14 @@ pub async fn ensure_task_image_context(
             Some(definition_root),
         )?);
     }
+    ensure_task_image_context_for(context, definitions).await
+}
+
+/// Provision recipes from the definitions already admitted for this run.
+pub(crate) async fn ensure_task_image_context_for(
+    context: &crate::data::fs::squad_paths::TaskImageContext,
+    definitions: Vec<crate::engine::agent::ResolvedAgent>,
+) -> Result<Vec<String>, EngineError> {
     context.ensure_project_recipe(crate::data::templates::project_dockerfile_dev())?;
     provision_agent_recipes(context.root(), definitions).await
 }
@@ -337,10 +345,13 @@ async fn drive_unattended_agent_with(
     let mut problem: Option<EffectiveStatus> = None;
     // A report a countdown handed back for a fresh decision.
     let mut pending: Option<Option<EffectiveStatus>> = None;
+    // This execution's completion rule: a `done`/`idle` arms only after the
+    // agent was seen working (the same rule workflow steps apply).
+    let mut arm = crate::engine::workflow::program_status::CompletionArm::new();
 
     loop {
         let kind = if let Some(status) = pending.take() {
-            match unattended_response(status.as_ref(), &mut problem) {
+            match unattended_response(status.as_ref(), &mut problem, &mut arm, tracker.as_ref()) {
                 Some(kind) => kind,
                 None => continue,
             }
@@ -357,7 +368,7 @@ async fn drive_unattended_agent_with(
                 ev = stuck_rx.recv() => match ev {
                     Ok(StuckEvent::Stuck) => CountdownKind::StuckStep,
                     Ok(StuckEvent::Reported(status)) => {
-                        match unattended_response(status.as_ref(), &mut problem) {
+                        match unattended_response(status.as_ref(), &mut problem, &mut arm, tracker.as_ref()) {
                             Some(kind) => kind,
                             None => continue,
                         }
@@ -490,13 +501,25 @@ fn settle_problem(
 }
 
 /// The unattended ("no user") response to a report: the countdown to start,
-/// or `None` to keep waiting. Records or clears `problem` as it goes.
+/// or `None` to keep waiting. Records or clears `problem` as it goes. A
+/// `done`/`idle` before the agent was seen working starts nothing (the
+/// shared [`CompletionArm`](crate::engine::workflow::program_status::CompletionArm)).
 fn unattended_response(
     status: Option<&EffectiveStatus>,
     problem: &mut Option<EffectiveStatus>,
+    arm: &mut crate::engine::workflow::program_status::CompletionArm,
+    tracker: Option<&crate::engine::agent_runtime::program_status::SharedProgramStatusTracker>,
 ) -> Option<CountdownKind> {
+    use crate::engine::workflow::program_status::{
+        is_completion_response, tracker_working_epoch, ReportAdmission,
+    };
     *problem = status.filter(|s| s.state.is_problem()).cloned();
-    match respond_to_report(status, true, false) {
+    let admission = arm.admit(status, tracker_working_epoch(tracker));
+    let response = respond_to_report(status, true, false);
+    if admission == ReportAdmission::BeforeWorking && is_completion_response(response) {
+        return None;
+    }
+    match response {
         ReportedResponse::Countdown(kind) => Some(kind),
         // Unattended never yields a board or a needs-you pause.
         _ => None,

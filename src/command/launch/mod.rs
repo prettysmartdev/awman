@@ -38,7 +38,8 @@ mod run;
 mod tail;
 
 pub(crate) use build::{
-    build_agent, build_agent_checked, launch_facts, BufferedLaunchReports, BuildRequest,
+    build_agent, build_agent_checked, build_agent_gated, launch_facts, BufferedLaunchReports,
+    BuildRequest,
 };
 pub use build::{LaunchReportFrontend, LaunchReports};
 pub use flags::SessionLaunchFlags;
@@ -187,6 +188,75 @@ pub(crate) async fn off_executor<T: Send + 'static>(
         .map_err(|e| CommandError::Other(format!("launch preparation failed: {e}")))?
 }
 
+/// What the start gate decided for a built, not yet started instance.
+pub(crate) enum StartGate {
+    /// Not cancelled: hand the instance to its transport now.
+    Start(Box<dyn crate::engine::agent_runtime::AgentInstance>),
+    /// Cancelled after the build: nothing started. The instance was disposed
+    /// through its own lifecycle; `cleanup` says why its disposal could not
+    /// be confirmed, if it could not.
+    Cancelled { cleanup: Option<String> },
+}
+
+/// The start boundary every launcher shares (WI 0142 §2): stdio, ACP and
+/// both automation routes ([`start`] and `run`), audits, authoring
+/// sessions, workflow steps and the dynamic and squad leaders.
+///
+/// A build is never raced against cancellation: it runs to completion on the
+/// blocking pool and its caller keeps ownership of the result until it
+/// settles. Only then does this gate check `cancel`. A cancelled launch
+/// starts nothing: the unstarted instance is disposed through its existing
+/// lifecycle (dropping it releases staged files and runtime reservations),
+/// on the blocking pool since that may touch the runtime, and the caller
+/// ends cancelled (130). Prelaunch worktrees are marked used only when a
+/// transport actually starts the agent, so the tail removes unused ones.
+pub(crate) async fn start_gate(
+    instance: Box<dyn crate::engine::agent_runtime::AgentInstance>,
+    cancel: &CancellationToken,
+) -> StartGate {
+    if !cancel.is_cancelled() {
+        return StartGate::Start(instance);
+    }
+    let cleanup = tokio::task::spawn_blocking(move || drop(instance))
+        .await
+        .err()
+        .map(|error| format!("disposing the unstarted agent failed: {error}"));
+    StartGate::Cancelled { cleanup }
+}
+
+/// [`start_gate`] for a prompted-session launch: a cancel shows the one
+/// cancellation warning, any unconfirmed disposal as a warning that does not
+/// claim the resources were removed, and ends [`CommandError::Aborted`].
+pub(crate) async fn start_or_cancel(
+    instance: Box<dyn crate::engine::agent_runtime::AgentInstance>,
+    cancel: &CancellationToken,
+    label: &str,
+    frontend: &mut dyn SessionLaunchFrontend,
+) -> Result<Box<dyn crate::engine::agent_runtime::AgentInstance>, CommandError> {
+    gated(start_gate(instance, cancel).await, label, frontend)
+}
+
+/// A prompted-session launch's reading of a [`StartGate`].
+fn gated(
+    gate: StartGate,
+    label: &str,
+    frontend: &mut dyn SessionLaunchFrontend,
+) -> Result<Box<dyn crate::engine::agent_runtime::AgentInstance>, CommandError> {
+    match gate {
+        StartGate::Start(instance) => Ok(instance),
+        StartGate::Cancelled { cleanup } => {
+            let error = cancelled(label, frontend);
+            if let Some(cleanup) = cleanup {
+                frontend.write_message(UserMessage {
+                    level: MessageLevel::Warning,
+                    text: format!("{label}: {cleanup}; its prepared resources may remain"),
+                });
+            }
+            Err(error)
+        }
+    }
+}
+
 /// The one message every launch shows as its agent starts.
 pub(crate) fn launching_message(engines: &Engines) -> UserMessage {
     UserMessage {
@@ -200,13 +270,18 @@ pub(crate) struct Started {
     instance: Box<dyn crate::engine::agent_runtime::AgentInstance>,
     run_opts: crate::engine::agent::AgentRunOptions,
     acp: crate::command::project::agent_launch::AcpPaths,
+    /// The project context an out-of-band first prompt must lead with
+    /// (`AgentEngine::project_first_prompt_context`); `None` when the
+    /// option builder delivers the context itself.
+    first_prompt_context: Option<String>,
     /// The workspace session the agent runs in (worktree or scoped root).
     session: Session,
 }
 
 /// Stage 3: check for cancellation, then [`build_agent_checked`]: resolve
-/// the paradigm options, check a queued job's mount union against them,
-/// build. The job's admission itself was re-verified by [`admit`].
+/// the paradigm options from the admitted definition, check a queued job's
+/// mount union against them, build, then pass the [`start_gate`]. The job's
+/// admission itself was re-verified by [`admit`].
 async fn start(
     engines: &Engines,
     intent: &SessionLaunch,
@@ -224,11 +299,26 @@ async fn start(
     } = prepared;
     // Cancelled while preparing: start nothing, so unused worktrees go.
     check_cancelled(cancel, &intent.label(), frontend)?;
+    // A transport that sends the first prompt itself (ACP, interactive
+    // automation) leads it with the project context of a definition that
+    // has no system-prompt delivery: the same text, from the same view, the
+    // option builder puts in front of an argv/stdin prompt.
+    let first_prompt_context = if run_opts.first_prompt_out_of_band {
+        admitted.launch_engine.project_first_prompt_context(
+            &session,
+            &admitted.agent,
+            &admitted.definition,
+            &run_opts,
+        )?
+    } else {
+        None
+    };
     let job = intent.admitted_project.clone();
-    let instance = build_agent_checked(
+    let gate = build_agent_checked(
         engines,
         BuildRequest {
             agent: admitted.agent.clone(),
+            definition: admitted.definition.clone(),
             run_opts: run_opts.clone(),
             session: session.clone(),
             launch_engine: admitted.launch_engine.clone(),
@@ -243,15 +333,20 @@ async fn start(
             Some(job) => job.validate_mount_union(resolved),
             None => Ok(()),
         },
+        cancel,
         frontend,
     )
     .await?;
+    // Cancelled while the build ran: the build was not interrupted (its
+    // result was owned here until it settled); nothing starts.
+    let instance = gated(gate, &intent.label(), frontend)?;
     tail.bind_instance(instance.as_ref())?;
     frontend.write_message(launching_message(engines));
     Ok(Started {
         instance,
         run_opts,
         acp,
+        first_prompt_context,
         session,
     })
 }

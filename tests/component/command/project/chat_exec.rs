@@ -37,6 +37,8 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 mod matrix;
+#[cfg(unix)]
+mod skill_delivery;
 
 pub(super) struct Runtime {
     name: &'static str,
@@ -132,6 +134,9 @@ impl AgentRuntimeEngine for Runtime {
         let ResolvedAgentOptions::Container(options) = options else {
             panic!("unexpected sandbox")
         };
+        if let Some(view) = &options.project_workspace {
+            options.validate_project_workspace(view)?;
+        }
         self.launches.lock().unwrap().push(*options);
         Err(EngineError::Other("captured project launch".into()))
     }
@@ -321,6 +326,8 @@ async fn authoring_helpers_retain_mount_identity_until_runtime_creation() {
                 ..Default::default()
             },
             policy: Default::default(),
+            definition: awman::engine::agent::AgentRegistry::resolve_for_session(&session, &agent)
+                .unwrap(),
         },
         Default::default(),
         &mut frontend("new spec"),
@@ -724,4 +731,84 @@ async fn chat_cancellation_stops_and_reaps_interactive_and_headless_launches() {
             .iter()
             .any(|call| call.argv.first().is_some_and(|arg| arg == "rm")));
     }
+}
+
+/// WI 0142 §2: options resolve from the definition admission judged. A
+/// custom definition edited (and even re-approved) after admission is never
+/// combined with the admitted policy: the build step's entry point
+/// (`resolve_agent_options_for`) uses the admitted snapshot, while a fresh
+/// resolution by name would see the edit (and an unapproved edit refuses).
+#[tokio::test]
+async fn an_admitted_definition_snapshot_survives_an_edit_before_option_resolution() {
+    use awman::engine::agent::{registry::AgentRegistry, AgentRunOptions};
+    use awman::engine::container::options::YoloMode;
+    let world = super::journeys::World::new(
+        "command::project::chat_exec::an_admitted_definition_snapshot_survives_an_edit_before_option_resolution",
+    );
+    let session = world.default_session(&world.api);
+    let rt = Arc::new(Runtime::new());
+    let engines = engines(&world.s, &session, rt);
+    let agent = AgentName::new("reviewer").unwrap();
+    let path = world.api.join(".awman/agents/reviewer.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let write = |yolo: &str| {
+        std::fs::write(
+            &path,
+            format!(
+                "schema = 1\ndisplay_name = \"Reviewer\"\n[run]\ncommand = [\"reviewer\"]\n\
+                 [modes]\nyolo = [\"{yolo}\"]\n[image]\ninstall = [\"true\"]\n"
+            ),
+        )
+        .unwrap();
+    };
+    let approve = || {
+        let untrusted =
+            AgentRegistry::load_untrusted(&world.env, &agent, Some(&world.api)).unwrap();
+        AgentRegistry::record_approval(&world.env, untrusted.definition(), Some(&world.api))
+            .unwrap();
+    };
+    write("--admitted");
+    approve();
+    let admitted = AgentRegistry::resolve_for_session(&session, &agent).unwrap();
+    let run = AgentRunOptions {
+        non_interactive: true,
+        initial_prompt: Some("review".into()),
+        yolo: Some(YoloMode::Enabled),
+        yolo_authorized: true,
+        ..Default::default()
+    };
+    let mode_flags = |resolved: awman::engine::agent_runtime::ResolvedAgentOptions| match resolved {
+        ResolvedAgentOptions::Container(options) => options.agent_mode_flags,
+        _ => panic!("container options expected"),
+    };
+    let from_snapshot = || {
+        engines.agent_engine.resolve_agent_options_for(
+            &session,
+            &agent,
+            &admitted,
+            &run,
+            &Default::default(),
+        )
+    };
+
+    // Edited without approval: a second resolution refuses; the admitted
+    // snapshot still builds what was admitted.
+    write("--edited");
+    assert!(engines
+        .agent_engine
+        .resolve_agent_options(&session, &agent, &run, &Default::default())
+        .is_err());
+    assert!(mode_flags(from_snapshot().unwrap()).contains(&"--admitted".to_string()));
+
+    // Edited and re-approved: a second resolution would combine the old
+    // policy with the new definition; the snapshot never does.
+    approve();
+    let by_name = engines
+        .agent_engine
+        .resolve_agent_options(&session, &agent, &run, &Default::default())
+        .unwrap();
+    assert!(mode_flags(by_name).contains(&"--edited".to_string()));
+    let snapshot = mode_flags(from_snapshot().unwrap());
+    assert!(snapshot.contains(&"--admitted".to_string()), "{snapshot:?}");
+    assert!(!snapshot.contains(&"--edited".to_string()), "{snapshot:?}");
 }

@@ -36,6 +36,29 @@ pub(crate) fn native_plan_spec(
     })
 }
 
+/// How a custom definition's `[workspace]` table reaches additional project
+/// directories. `workspace.projects` is the only project opt-out, so for a
+/// project-enabled definition an omitted or legacy `"unsupported"`
+/// `additional_dirs` is mounted-directory access with no extra argument;
+/// awman never guesses a flag. A declared flag (validated at load) and
+/// `"unrestricted"` are kept as declared.
+pub(crate) fn additional_dirs_mode(
+    workspace: &crate::data::config::agent_definition::WorkspaceTable,
+) -> AdditionalDirsMode {
+    use crate::data::config::agent_definition::AdditionalDirectories;
+    match workspace.additional_dirs {
+        AdditionalDirectories::Flag => AdditionalDirsMode::Flag(
+            workspace
+                .additional_dirs_flag
+                .clone()
+                .expect("validated workspace flag"),
+        ),
+        AdditionalDirectories::Unrestricted => AdditionalDirsMode::Unrestricted,
+        AdditionalDirectories::Unsupported if workspace.projects => AdditionalDirsMode::Mounted,
+        AdditionalDirectories::Unsupported => AdditionalDirsMode::Unsupported,
+    }
+}
+
 pub fn convert(
     loaded: &LoadedAgentDefinition,
     name: &str,
@@ -54,24 +77,14 @@ pub fn convert(
             },
         },
     };
+    let projects = file.workspace.projects;
     AgentDefinition {
-        additional_dirs: match file.workspace.additional_dirs {
-            crate::data::config::agent_definition::AdditionalDirectories::Flag => {
-                AdditionalDirsMode::Flag(
-                    file.workspace
-                        .additional_dirs_flag
-                        .clone()
-                        .expect("validated workspace flag"),
-                )
-            }
-            crate::data::config::agent_definition::AdditionalDirectories::Unrestricted => {
-                AdditionalDirsMode::Unrestricted
-            }
-            crate::data::config::agent_definition::AdditionalDirectories::Unsupported => {
-                AdditionalDirsMode::Unsupported
-            }
-        },
-        acp_additional_dirs: false,
+        projects,
+        additional_dirs: additional_dirs_mode(&file.workspace),
+        // An ACP session is always created with the launch's cwd and its
+        // additional directories (`session/new`), and they are mounted: a
+        // project-enabled custom ACP agent receives the admitted roots.
+        acp_additional_dirs: projects,
         automation_adapter: file.automation.as_ref().map(|a| a.adapter),
         profile_state: file
             .automation
@@ -322,3 +335,190 @@ pub fn render_dockerfile(
 }
 
 const NODE_BLOCK: &str = "RUN rm -rf /var/lib/apt/lists/* \\\n    && apt-get clean \\\n    && apt-get update \\\n    && apt-get install -y --no-install-recommends gnupg \\\n    && curl -fsSL --retry 5 --retry-delay 2 --retry-max-time 60 https://deb.nodesource.com/setup_20.x | bash - \\\n    && apt-get install -y --no-install-recommends nodejs \\\n    && rm -rf /var/lib/apt/lists/*";
+
+#[cfg(test)]
+mod project_capability_tests {
+    //! WI 0142 §3a: a custom definition's project eligibility and directory
+    //! delivery, from TOML to the `AgentDefinition` every launch reads.
+    use super::*;
+    use crate::data::config::agent_definition::{
+        content_hash, AgentDefinitionFile, WorkspaceTable,
+    };
+    use crate::data::config::agents::LaunchMode;
+    use crate::engine::agent::{first_party::first_party, AgentEngine};
+
+    const BASE: &str = "schema = 1\ndisplay_name = \"Pi\"\n[run]\ncommand = [\"pi\"]\n\
+                        [image]\ninstall = [\"true\"]\n";
+
+    fn definition(extra: &str) -> AgentDefinition {
+        let source = format!("{BASE}{extra}");
+        let file: AgentDefinitionFile = toml::from_str(&source).unwrap();
+        assert!(file.validate().is_empty(), "{:?}", file.validate());
+        convert(
+            &LoadedAgentDefinition {
+                file,
+                path: "/defs/pi.toml".into(),
+                sha256: content_hash(source.as_bytes(), None),
+                toml_bytes: source.into_bytes(),
+                dockerfile: None,
+            },
+            "pi",
+            DefinitionScope::Global,
+        )
+    }
+
+    #[test]
+    fn only_an_explicit_false_disables_projects_and_no_flag_is_ever_guessed() {
+        use AdditionalDirsMode::{Flag, Mounted, Unrestricted, Unsupported};
+        let flag = "additional_dirs = \"flag\"\nadditional_dirs_flag = \"--include-dir\"\n";
+        for (workspace, projects, dirs) in [
+            // No table, an empty table, and the explicit default.
+            (String::new(), true, Mounted),
+            ("[workspace]\n".into(), true, Mounted),
+            ("[workspace]\nprojects = true\n".into(), true, Mounted),
+            // The legacy value is not a second opt-out.
+            (
+                "[workspace]\nadditional_dirs = \"unsupported\"\n".into(),
+                true,
+                Mounted,
+            ),
+            (
+                "[workspace]\nprojects = true\nadditional_dirs = \"unsupported\"\n".into(),
+                true,
+                Mounted,
+            ),
+            // Declared modes are kept exactly as declared.
+            (
+                "[workspace]\nadditional_dirs = \"unrestricted\"\n".into(),
+                true,
+                Unrestricted,
+            ),
+            (
+                format!("[workspace]\n{flag}"),
+                true,
+                Flag("--include-dir".into()),
+            ),
+            (
+                format!("[workspace]\nprojects = true\n{flag}"),
+                true,
+                Flag("--include-dir".into()),
+            ),
+            // Only `false` opts out, whatever else is declared.
+            ("[workspace]\nprojects = false\n".into(), false, Unsupported),
+            (
+                "[workspace]\nprojects = false\nadditional_dirs = \"unrestricted\"\n".into(),
+                false,
+                Unrestricted,
+            ),
+            (
+                format!("[workspace]\nprojects = false\n{flag}"),
+                false,
+                Flag("--include-dir".into()),
+            ),
+        ] {
+            let def = definition(&workspace);
+            assert_eq!(def.projects, projects, "{workspace:?}");
+            assert_eq!(def.additional_dirs, dirs, "{workspace:?}");
+            // ACP directory delivery follows eligibility, not a CLI flag.
+            assert_eq!(def.acp_additional_dirs, projects, "{workspace:?}");
+        }
+    }
+
+    #[test]
+    fn the_programmatic_default_converts_like_an_omitted_table() {
+        let parsed = definition("");
+        let source = BASE.to_string();
+        let mut file: AgentDefinitionFile = toml::from_str(&source).unwrap();
+        file.workspace = WorkspaceTable::default();
+        let generated = convert(
+            &LoadedAgentDefinition {
+                file,
+                path: "/defs/pi.toml".into(),
+                sha256: content_hash(source.as_bytes(), None),
+                toml_bytes: source.into_bytes(),
+                dockerfile: None,
+            },
+            "pi",
+            DefinitionScope::Global,
+        );
+        assert_eq!(parsed, generated);
+        assert!(generated.projects);
+        assert_eq!(generated.additional_dirs, AdditionalDirsMode::Mounted);
+    }
+
+    /// The source hash an approval is recorded against covers the file's
+    /// bytes only: adding the schema field changes no existing approval.
+    #[test]
+    fn an_existing_definition_keeps_its_source_hash() {
+        let source = format!("{BASE}[workspace]\nadditional_dirs = \"unsupported\"\n");
+        let AgentOrigin::Custom { sha256, .. } =
+            definition("[workspace]\nadditional_dirs = \"unsupported\"\n").origin
+        else {
+            panic!("custom origin")
+        };
+        assert_eq!(sha256, content_hash(source.as_bytes(), None));
+    }
+
+    #[test]
+    fn a_definition_without_a_system_prompt_uses_the_first_prompt_and_declared_modes_keep_their_rules(
+    ) {
+        // No `[system_prompt]` table, and the explicit `none`: the fallback.
+        for extra in ["", "[system_prompt]\ndelivery = \"none\"\n"] {
+            let def = definition(extra);
+            assert_eq!(
+                AgentEngine::project_prompt_channel(&def, LaunchMode::Stdio).unwrap(),
+                ProjectPromptChannel::InitialPrompt,
+                "{extra:?}"
+            );
+        }
+        // ACP: only for a definition that declares an ACP command.
+        let acp = definition("[acp]\ncommand = [\"pi\", \"--acp\"]\n");
+        assert_eq!(
+            AgentEngine::project_prompt_channel(&acp, LaunchMode::Acp).unwrap(),
+            ProjectPromptChannel::InitialPrompt
+        );
+        assert!(matches!(
+            AgentEngine::project_prompt_channel(&definition(""), LaunchMode::Acp),
+            Err(EngineError::ProjectPromptUndeliverable { .. })
+        ));
+        // A declared delivery is used as declared, and must fit the transport.
+        let declared = definition(
+            "[system_prompt]\ndelivery = \"append-file\"\nflag = \"--system\"\n\
+             [acp]\ncommand = [\"pi\", \"--acp\"]\n",
+        );
+        assert_eq!(
+            AgentEngine::project_prompt_channel(&declared, LaunchMode::Stdio).unwrap(),
+            ProjectPromptChannel::SystemPrompt
+        );
+        assert!(matches!(
+            AgentEngine::project_prompt_channel(&declared, LaunchMode::Acp),
+            Err(EngineError::ProjectPromptUndeliverable { reason, .. }) if reason.contains("argv")
+        ));
+        // First-party adapters are unchanged: no delivery, no project launch.
+        let mut cursor = first_party("cursor").unwrap();
+        assert!(cursor.projects);
+        cursor.system_prompt_delivery = SystemPromptMode::Unsupported;
+        assert!(AgentEngine::project_prompt_channel(&cursor, LaunchMode::Stdio).is_err());
+        assert_eq!(
+            first_party("opencode").unwrap().additional_dirs,
+            AdditionalDirsMode::Unsupported
+        );
+        assert!(!first_party("claude").unwrap().acp_additional_dirs);
+    }
+
+    #[test]
+    fn the_first_prompt_carries_the_context_once_and_keeps_the_task() {
+        let context = "## Project workspace\nrecords";
+        let composed = with_project_context(context, Some("fix the bug\n--- keep ---"));
+        assert_eq!(
+            composed,
+            format!("{context}{PROJECT_CONTEXT_SEPARATOR}fix the bug\n--- keep ---")
+        );
+        // Composing an already composed prompt (a retry) changes nothing.
+        assert_eq!(with_project_context(context, Some(&composed)), composed);
+        assert_eq!(composed.matches("## Project workspace").count(), 1);
+        // No task: the context is the whole first prompt.
+        assert_eq!(with_project_context(context, None), context);
+        assert_eq!(with_project_context(context, Some("")), context);
+    }
+}

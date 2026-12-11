@@ -88,7 +88,7 @@ impl GitEngine {
 
     pub fn capture_workflow_git_source(&self, repo: &Path) -> Result<WorkflowGitSource> {
         let common = fs::canonicalize(self.git_common_dir(repo)?).map_err(io)?;
-        let output = super::host_command::command(self.env(), repo)
+        let output = super::host_command::command(self.env(), repo)?
             .args(["rev-parse", "--absolute-git-dir"])
             .current_dir(repo)
             .output()

@@ -1131,3 +1131,71 @@ async fn esc_on_a_step_countdown_reaches_only_that_steps_engine_flag() {
         "the sequential countdown is untouched"
     );
 }
+
+#[test]
+fn command_result_wire_retains_known_and_unfamiliar_error_codes() {
+    use crate::data::frontend_protocol::{CommandResultWire, ErrorWire};
+    for (code, exit, status) in [
+        ("invalid_flag_value", 2, 400),
+        ("invalid_request", 2, 400),
+        ("unknown_agent", 4, 404),
+        ("native_capability_unavailable", 1, 409),
+        ("agent_untrusted", 2, 403),
+        ("cancelled", 130, 500),
+        ("future_remote_refusal", 2, 500),
+    ] {
+        let wire = CommandResultWire {
+            automation: None,
+            exit_code: exit,
+            outcome: None,
+            error: Some(ErrorWire {
+                code: code.into(),
+                message: "remote reason".into(),
+            }),
+        };
+        let decoded: CommandResultWire =
+            serde_json::from_value(serde_json::to_value(&wire).unwrap()).unwrap();
+        let error = result_from_wire(&decoded).unwrap_err();
+        assert_eq!(error.code(), code);
+        assert_eq!(i32::from(error.exit_code()), exit);
+        assert_eq!(error.http_status(), status);
+        assert_eq!(error.to_string(), "remote reason");
+        let CommandError::Relayed(source) = error else {
+            panic!("typed relay required")
+        };
+        assert_eq!(source.exit_code, wire.exit_code);
+    }
+}
+
+/// A daemon's refusal of a frontend (a failed instance start) keeps its code
+/// and exit class on the client, so a daemon-backed launch with an invalid
+/// `--set` exits 2 like a local one; a refusal from an older daemon without
+/// an exit class and transport failures stay exit 1.
+#[test]
+fn a_remote_start_refusal_keeps_its_code_and_exit_class() {
+    let refused = RemoteConnectError::Refused {
+        code: "invalid_flag_value".into(),
+        message: "invalid --set".into(),
+        exit_code: Some(2),
+    };
+    assert_eq!(refused.exit_code(), 2);
+    let error = CommandError::from(refused);
+    assert_eq!(
+        (error.code(), error.exit_code(), error.http_status()),
+        ("invalid_flag_value", 2, 400)
+    );
+    assert_eq!(error.to_string(), "invalid --set");
+    let older = RemoteConnectError::Refused {
+        code: "primary_exists".into(),
+        message: "taken".into(),
+        exit_code: None,
+    };
+    assert_eq!(older.exit_code(), 1);
+    assert_eq!(CommandError::from(older).code(), "primary_exists");
+    let unreachable = RemoteConnectError::Unreachable("down".into());
+    assert_eq!(unreachable.exit_code(), 1);
+    assert_eq!(
+        CommandError::from(unreachable).code(),
+        crate::data::fs::api_db::failure_codes::INTERNAL
+    );
+}

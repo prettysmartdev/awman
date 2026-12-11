@@ -25,7 +25,20 @@ impl InitFrontend for InstanceCommandFrontend {
     }
 
     fn ask_work_items_setup(&mut self) -> Result<Option<WorkItemsConfig>, EngineError> {
-        Ok(None) // Work items config is an advanced feature
+        // A headless or input-less relayed CLI answers as the local CLI does,
+        // without sending questions nobody will see.
+        if let Some(defaults) = self.cli_defaults() {
+            return Ok(defaults.work_items_setup());
+        }
+        let Some(dir) = self.ask_text_prompt(&crate::command::prompts::work_items_dir())? else {
+            return Ok(None);
+        };
+        let template = self.ask_text_prompt(&crate::command::prompts::work_item_template())?;
+        Ok(Some(WorkItemsConfig {
+            dir: Some(dir),
+            template,
+            ..WorkItemsConfig::default()
+        }))
     }
 
     /// The wording, the options and the answer a dismissal means are

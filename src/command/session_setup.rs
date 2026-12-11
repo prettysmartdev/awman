@@ -193,6 +193,10 @@ impl SessionSetup {
             self.engines
                 .ephemeral_secrets
                 .remove_session_git_auth(&self.session_id);
+            // Command admission can observe the row immediately. Publish its
+            // failure source first, so it never sees a failed row without the
+            // reason while finish() is still pending.
+            self.save_snapshot();
         }
         self.save_status(status);
     }
@@ -227,9 +231,7 @@ impl SessionSetup {
         }
     }
 
-    /// Write the final snapshot to `setup_state.json` and let the frontend
-    /// retire its per-session machinery.
-    async fn finish(&self, presenter: &mut dyn SessionSetupPresenter) {
+    fn save_snapshot(&self) {
         let snapshot = self
             .setup_state
             .read()
@@ -242,6 +244,12 @@ impl SessionSetup {
                 "Failed to persist setup_state.json"
             );
         }
+    }
+
+    /// Write the final snapshot and let the frontend retire its machinery.
+    /// For failures this also retries a failed pre-publication snapshot write.
+    async fn finish(&self, presenter: &mut dyn SessionSetupPresenter) {
+        self.save_snapshot();
         presenter.finished().await;
     }
 
@@ -533,7 +541,8 @@ impl SessionSetup {
         let exists_on_origin = {
             let (dest, branch) = (dest.to_path_buf(), branch.to_string());
             self.blocking_git("branch", move |git| {
-                Ok(git.remote_ref_sha(&dest, "origin", &branch).is_some())
+                // A failed Git query is an error, never "absent on origin".
+                Ok(git.try_remote_ref_sha(&dest, "origin", &branch)?.is_some())
             })
             .await
             .map_err(|e| e.to_string())?
@@ -1083,4 +1092,78 @@ fn restore_project(
         session.require_mount_revalidation(format!("project {project_id}: {e}"));
     }
     session
+}
+
+#[cfg(test)]
+mod persistence_contracts {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_status_retains_its_reason_before_finish() {
+        let s = awman_test_support::TestSandbox::for_test(
+            awman_test_support::TestCase::component(
+                "command::session_setup::persistence_contracts::failed_status_retains_its_reason_before_finish",
+            ),
+        );
+        let env = crate::data::config::EnvSnapshot::from_instance_env(
+            s.env()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect(),
+            s.work(),
+            vec![],
+        );
+        let engines = Engines::for_env(env.clone()).unwrap();
+        let paths = ApiPaths::from_env(&env).unwrap();
+        let store = Arc::new(SqliteSessionStore::open(&s.work()).unwrap());
+        let sessions = Arc::new(SessionManager::in_memory(env));
+        let id = crate::data::ids::WorkerSessionId::new().to_string();
+        store
+            .insert_session(&id, s.work().to_str().unwrap(), "2026-12-10T00:00:00Z")
+            .unwrap();
+        let setup = SessionSetup::new(
+            id.clone(),
+            SessionCreatePlan {
+                context_key: None,
+                kind: SessionKind::Local,
+                resolved_workdir: s.work(),
+                cloned_path: None,
+                repo_url: None,
+                branch: None,
+                base_ref: None,
+                merge_refs: vec![],
+                push: false,
+                mount_authority: None,
+                project: None,
+            },
+            engines.clone(),
+            sessions.clone(),
+            Arc::new(std::sync::RwLock::new(SessionSetupState::new())),
+            store.clone(),
+            paths.clone(),
+        );
+        setup.state(|state| state.mark_failed("ready", "Dockerfile outside the git root"));
+        setup.persist_status(SessionSetupStatus::Failed);
+        // Another request can observe the terminal row before finish() runs.
+        // It must already have the setup source, rather than a generic refusal.
+        assert_eq!(
+            store.get_session(&id).unwrap().unwrap().setup_status,
+            SessionSetupStatus::Failed
+        );
+        let readiness = crate::command::commands::api_server::ApiSessionLifecycle::new(
+            store, engines, sessions, paths,
+        )
+        .setup_readiness(&id)
+        .await;
+        assert!(!readiness.is_ready());
+        assert_eq!(
+            readiness.error().unwrap()["message"],
+            "Dockerfile outside the git root"
+        );
+    }
 }

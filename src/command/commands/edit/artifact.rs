@@ -147,6 +147,7 @@ pub(crate) async fn run(
             .inspect_err(|e| error(frontend, label, &e.to_string()))?;
     }
     let workspace_access = prepared.workspace_access();
+    let agent_definition = prepared.definition();
     let agent = prepared.agent.clone();
     frontend.write_message(UserMessage {
         level: MessageLevel::Info,
@@ -180,7 +181,8 @@ pub(crate) async fn run(
             (session.clone(), engines.git_engine.clone(), target.clone());
         let (staged, returned) = crate::command::launch::off_executor(move || {
             let mut collected = collected;
-            let origin_url = git.remote_effective_url(session.git_root(), "origin");
+            // A failed Git configuration probe is not "no origin".
+            let origin_url = git.try_remote_effective_url(session.git_root(), "origin")?;
             let staged =
                 require_writable_repo_context(&session, origin_url.as_deref(), &mut collected)
                     .map_err(StageFailure::Context)
@@ -222,6 +224,7 @@ pub(crate) async fn run(
         session,
         &collected.context_overlays,
         &agent,
+        &agent_definition,
         workspace_access,
         &mut *frontend,
     )
@@ -259,6 +262,7 @@ pub(crate) async fn run(
             agent: &agent,
             run_opts,
             policy: agent_policy,
+            definition: agent_definition.clone(),
         },
         command.cancel(),
         &mut *frontend,

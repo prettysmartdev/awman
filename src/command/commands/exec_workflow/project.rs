@@ -95,11 +95,13 @@ fn reject_shared_repo_context(
     }
     let resolver = crate::data::fs::context_dirs::ContextDirResolver::from_env(session.env())?;
     let git = crate::engine::git::GitEngine::with_env(session.env().clone());
-    let store = |b: &crate::data::project::PinnedBinding| {
-        let remote = git.remote_effective_url(&b.host_root, "origin");
-        crate::data::fs::path_guard::canonicalize_lenient(
+    // A failed Git configuration probe refuses: reading it as "no origin"
+    // would compare path-derived stores and miss a shared one.
+    let store = |b: &crate::data::project::PinnedBinding| -> Result<_, CommandError> {
+        let remote = git.try_remote_effective_url(&b.host_root, "origin")?;
+        Ok(crate::data::fs::path_guard::canonicalize_lenient(
             &resolver.repo_dir(remote.as_deref(), &b.host_root),
-        )
+        ))
     };
     let mounted = |b: &crate::data::project::PinnedBinding| {
         repos
@@ -107,13 +109,15 @@ fn reject_shared_repo_context(
             .any(|s| s.eq_ignore_ascii_case(b.slug.as_str()))
     };
     for omitted in pin.bindings.iter().filter(|b| !mounted(b)) {
-        let omitted_store = store(omitted);
-        if let Some(holder) = pin
-            .bindings
-            .iter()
-            .filter(|b| mounted(b))
-            .find(|b| store(b) == omitted_store)
-        {
+        let omitted_store = store(omitted)?;
+        let mut holder = None;
+        for b in pin.bindings.iter().filter(|b| mounted(b)) {
+            if store(b)? == omitted_store {
+                holder = Some(b);
+                break;
+            }
+        }
+        if let Some(holder) = holder {
             return Err(CommandError::WorkflowRepoScope {
                 location: scope.location.clone(),
                 reason: format!(
@@ -188,7 +192,7 @@ pub(crate) fn resolve_workflow_plan(
     session: &Session,
     access: crate::data::workspace::WorkspaceAccess,
     checkouts: &[crate::data::project::RepoCheckout],
-    agents: &[crate::data::session::AgentName],
+    definitions: &crate::command::commands::workflow_admission::AdmittedDefinitions,
 ) -> Result<Option<Arc<crate::data::project::ResolvedProjectWorkspace>>, CommandError> {
     let Some(plan) = crate::command::project::launch_plan::resolve_launch_plan(
         session,
@@ -207,12 +211,13 @@ pub(crate) fn resolve_workflow_plan(
     let engine =
         crate::command::commands::workspace_access::agent_engine_for(access, &engines.agent_engine);
     // Workflow agents run over stdio (workflow admission).
-    for agent in agents {
-        crate::command::project::launch_plan::preflight_project_agent(
+    for (agent, definition) in definitions.iter() {
+        crate::command::project::launch_plan::preflight_project_definition(
             &plan,
             &engine,
             session,
             agent,
+            definition,
             crate::data::config::agents::LaunchMode::Stdio,
         )?;
     }

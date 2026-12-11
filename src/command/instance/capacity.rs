@@ -73,9 +73,10 @@ pub(super) async fn acquire(
                     };
                     actual < *value
                 }) {
-                    return Err(CommandError::Other(
-                        "Capacity was saved, but the running engine still has a lower limit. Check daemon environment or command-line overrides.".into(),
-                    ));
+                    return Err(CommandError::CapacitySavedNotApplied {
+                        path: global_config_path(session.env())?,
+                        reason: "the running engine still has a lower limit; check daemon environment or command-line overrides".into(),
+                    });
                 }
                 // Recheck admission; another command may have taken the slot.
             }
@@ -139,12 +140,12 @@ fn increase(
     // Both bottlenecks change in one validated, atomic file write, then use
     // the same live reload as `config set` (no extra executor permit).
     ConfigFile::from_value(doc, FileKind::Global)?.save(&path, FileKind::Global)?;
-    reloader.reload(&daemon).map_err(|error| {
-        CommandError::Other(format!(
-            "Capacity was saved to {}, but could not be applied: {error}",
-            path.display(),
-        ))
-    })?;
+    reloader
+        .reload(&daemon)
+        .map_err(|error| CommandError::CapacitySavedNotApplied {
+            path: path.clone(),
+            reason: error,
+        })?;
     Ok(())
 }
 
@@ -409,9 +410,26 @@ mod tests {
             f.answers.send(response).unwrap();
             let result = f.acquire().await;
             if increasing {
-                assert!(
-                    matches!(result, Err(CommandError::Other(ref text)) if text.contains("could not be applied"))
+                let error = result.err().expect("reload failure must refuse execution");
+                assert!(matches!(
+                    &error,
+                    CommandError::CapacitySavedNotApplied { .. }
+                ));
+                assert_eq!(
+                    (error.code(), error.exit_code(), error.http_status()),
+                    ("capacity_saved_not_applied", 1, 409)
                 );
+                let text = error.to_string();
+                assert!(text.contains("remains saved"), "{text}");
+                assert!(
+                    text.contains("awman daemon api --raw POST /v1/config/reload"),
+                    "{text}"
+                );
+                let saved = ConfigFile::load(&f.config_path(), FileKind::Global)
+                    .unwrap()
+                    .daemon
+                    .unwrap();
+                assert_eq!(saved.max_concurrent_jobs, Some(2));
             } else {
                 assert!(matches!(result, Err(CommandError::Aborted)));
             }

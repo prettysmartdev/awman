@@ -291,8 +291,15 @@ impl WorkflowEngine {
                             | crate::data::program_status::ProgramState::Idle))
                         || matches!(&event, StuckEvent::Stuck);
                     if final_review_group && ready_for_review && !self.yolo {
+                        let reported = matches!(&event, StuckEvent::Reported(_));
                         self.handle_parallel_stuck_event(&name, event);
-                        self.mark_final_parallel_step_ready(&name, &mut review_ready);
+                        // A startup `idle`/`done` is not a finished review
+                        // candidate: the same completion rule as every other
+                        // report (#139) — only work observed for this
+                        // execution makes it ready.
+                        if !reported || self.final_step_observed_working(&name) {
+                            self.mark_final_parallel_step_ready(&name, &mut review_ready);
+                        }
                         continue;
                     }
                     if final_review_group {
@@ -519,7 +526,7 @@ impl WorkflowEngine {
             yolo_deadline: None,
             countdown_kind: CountdownKind::StuckStep,
             countdown_deferred: false,
-            countdown_dismissed_for: None,
+            completion: program_status::CompletionArm::new(),
             output_watch: None,
             last_report: None,
             reported_problem: None,
@@ -669,11 +676,11 @@ impl WorkflowEngine {
             return false;
         }
         self.note_reported_status(name, status.as_ref());
-        let repeat = self.repeats_dismissed_report(name, status.as_ref());
+        let admission = self.admit_report(name, status.as_ref());
         let response = self.reported_response(status.as_ref());
-        // The user dismissed this report's countdown: a repeat of it changes
-        // nothing until the agent reports something new.
-        if repeat && matches!(response, ReportedResponse::Countdown(_)) {
+        // A repeat of a dismissed transition, or a startup idle/done,
+        // changes nothing (see `program_status::CompletionArm`).
+        if self.withholds_report(name, status.as_ref(), admission, response) {
             return false;
         }
         if let Some(s) = &status {
@@ -890,6 +897,13 @@ impl WorkflowEngine {
             self.frontend.parallel_step_yolo_countdown_finished(name);
             self.msg_info(format!("Final step '{name}' is ready for review"));
         }
+    }
+
+    fn final_step_observed_working(&self, name: &str) -> bool {
+        self.active_steps
+            .iter()
+            .find(|slot| slot.step_name == name)
+            .is_some_and(|slot| slot.completion.observed_working())
     }
 
     fn all_active_final_steps_ready(&self, ready: &HashSet<String>) -> bool {

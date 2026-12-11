@@ -231,6 +231,17 @@ pub trait WorkflowFrontend: UserMessageSink + Send {
         _stderr: &str,
     ) {
     }
+    /// One attempt of a phase step failed and remediation will run before
+    /// the step is retried (the step's final failure is `on_phase_step_failed`).
+    /// Emitted before `on_phase_step_fixing`, so a frontend finishes the
+    /// failed attempt's view before the `on_failure` agent's begins.
+    fn on_phase_step_attempt_failed(
+        &mut self,
+        _kind: PhaseKind,
+        _description: &str,
+        _exit_code: i32,
+    ) {
+    }
     /// Step failed and an `on_failure` agent is about to run. Emitted
     /// once per remediation attempt before the agent launches; the step
     /// will be retried once the agent finishes.
@@ -527,6 +538,12 @@ impl<F: WorkflowFrontend + ?Sized> WorkflowFrontend for std::sync::Arc<std::sync
         self.lock()
             .unwrap()
             .on_phase_step_failed(kind, description, exit_code, stderr);
+    }
+
+    fn on_phase_step_attempt_failed(&mut self, kind: PhaseKind, description: &str, exit_code: i32) {
+        self.lock()
+            .unwrap()
+            .on_phase_step_attempt_failed(kind, description, exit_code);
     }
 
     fn on_phase_step_fixing(&mut self, kind: PhaseKind, description: &str, attempt: u32, of: u32) {

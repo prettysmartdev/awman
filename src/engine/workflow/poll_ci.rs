@@ -491,7 +491,7 @@ impl CiPoller {
                 "poll_ci: this host requires an explicit token grant".into(),
             ));
         }
-        let branch = self.git.current_branch(git_root).ok_or_else(|| {
+        let branch = self.git.try_current_branch(git_root)?.ok_or_else(|| {
             EngineError::Other(
                 "poll_ci: cannot determine the current branch (detached HEAD?)".into(),
             )

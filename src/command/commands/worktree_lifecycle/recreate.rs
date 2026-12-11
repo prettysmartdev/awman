@@ -28,7 +28,9 @@ impl RecreateCheckout {
     fn verify(&self, git: &GitEngine) -> Result<(), CommandError> {
         git.validate_worktree_owner(&self.root, &self.path)
             .map_err(|error| self.blocked(error))?;
-        let branch = git.current_branch(&self.path);
+        let branch = git
+            .try_current_branch(&self.path)
+            .map_err(|error| self.blocked(error))?;
         if branch.as_deref() != Some(&self.branch) {
             return Err(self.blocked(format!(
                 "expected run branch '{}', found {}; switch it back before recreating",

@@ -149,12 +149,19 @@ pub(crate) async fn prepare(
     // prepared before admission.
     super::check_cancelled(cancel, &label, frontend)?;
     if intent.admitted_project.is_none() {
-        ensure_image(engines, &image_session, agent, cancel, frontend)
-            .await
-            .map_err(|error| match error {
-                CommandError::Aborted => super::cancelled(&label, frontend),
-                error => error,
-            })?;
+        ensure_image(
+            engines,
+            &image_session,
+            agent,
+            &admitted.definition,
+            cancel,
+            frontend,
+        )
+        .await
+        .map_err(|error| match error {
+            CommandError::Aborted => super::cancelled(&label, frontend),
+            error => error,
+        })?;
     }
     frontend.write_message(UserMessage {
         level: MessageLevel::Info,
@@ -163,7 +170,7 @@ pub(crate) async fn prepare(
     let credentials = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(super::cancelled(&label, frontend)),
-        resolved = super::credentials::resolve(engines, &admitted.launch_engine, &session, agent) => resolved?,
+        resolved = super::credentials::resolve(engines, &admitted.launch_engine, &session, agent, &admitted.definition) => resolved?,
     };
 
     // Context, outputs and the read-only section, in that order. Context
@@ -175,12 +182,14 @@ pub(crate) async fn prepare(
         let git = engines.git_engine.clone();
         let specs = admitted.collected.context_overlays.clone();
         let agent = agent.clone();
+        let definition = admitted.definition.clone();
         let identities = intent
             .admitted_project
             .as_ref()
             .map(|job| job.contexts.clone());
         let (resolved, messages) = super::off_executor(move || {
             let policy = LaunchPolicy::for_session(&session)
+                .with_definition(&definition)
                 .with_git(&git)
                 .with_workspace_access(access);
             let policy = match identities {
@@ -253,6 +262,9 @@ pub(crate) async fn prepare(
     // it once, guarded, after readiness.
     if admitted.transport == Transport::Acp || admitted.transport.withholds_task() {
         run_opts.initial_prompt = None;
+        // The project context of a definition with no system-prompt
+        // delivery leads that out-of-band first prompt instead (`run`).
+        run_opts.first_prompt_out_of_band = true;
     }
     admitted.policy.apply_modes(&mut run_opts);
     apply_collected_overlays(admitted.collected.clone(), &mut run_opts);
@@ -310,6 +322,7 @@ pub(crate) async fn ensure_image(
     engines: &Engines,
     image_session: &Session,
     agent: &AgentName,
+    definition: &crate::engine::agent::ResolvedAgent,
     cancel: &CancellationToken,
     frontend: &mut dyn crate::command::commands::agent_setup::AgentLaunchFrontend,
 ) -> Result<(), CommandError> {
@@ -331,9 +344,10 @@ pub(crate) async fn ensure_image(
         return Err(CommandError::Aborted);
     }
     let mut adapter = crate::command::commands::agent_setup::AgentFrontendAdapter::new(frontend);
-    let ready = engines.agent_engine.ensure_available_for_session(
+    let ready = engines.agent_engine.ensure_available_for_definition(
         image_session,
         agent,
+        definition,
         cancel,
         &mut adapter,
     );

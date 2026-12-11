@@ -79,6 +79,7 @@ impl Tab {
                 slot.yolo_dismissed = true;
             }
             None => {
+                self.yolo_dismissed_state = self.on_screen_countdown();
                 self.shared.yolo_cancel_flag.store(true, Ordering::Relaxed);
                 self.yolo_dismissed = true;
             }
@@ -86,16 +87,27 @@ impl Tab {
     }
 
     /// A dismissed sequential countdown is forgotten once it has ended, so
-    /// the next one shows.
+    /// the next one shows — also when this view never saw it end (a remote
+    /// viewer reconnecting into the next countdown): a countdown of another
+    /// kind or step, or with more time left than the dismissed one had, is a
+    /// new one.
     pub fn settle_countdown_dismissal(&mut self) {
-        if self.yolo_dismissed
-            && self
-                .shared
-                .yolo_state
-                .lock()
-                .is_ok_and(|state| state.is_none())
-        {
+        if !self.yolo_dismissed {
+            return;
+        }
+        let current = self.shared.yolo_state.lock().ok().and_then(|g| g.clone());
+        let ended = match (&current, &self.yolo_dismissed_state) {
+            (None, _) => true,
+            (Some(now), Some(then)) => {
+                now.kind != then.kind
+                    || now.step_name != then.step_name
+                    || now.remaining_secs > then.remaining_secs
+            }
+            (Some(_), None) => false,
+        };
+        if ended {
             self.yolo_dismissed = false;
+            self.yolo_dismissed_state = None;
         }
     }
 
@@ -127,6 +139,10 @@ impl Tab {
         match event {
             ContainerSlotEvent::SequentialLaunched { launch, io } => {
                 let scrollback = self.session.effective_config().scrollback_lines();
+                // A dismissal belongs to the execution whose countdown the
+                // user dismissed; the new launch's countdowns show.
+                self.yolo_dismissed = false;
+                self.yolo_dismissed_state = None;
                 // The backbone can be dormant while a parallel group is visible.
                 let target = if self.dormant_slots.is_empty() {
                     self.container_slots

@@ -76,7 +76,9 @@ impl Command for ExecWorkflowCommand {
 
         // Dynamic mode: a leader agent designs the workflow, then it executes.
         if self.flags.dynamic {
-            return self.run_dynamic(frontend, discovery).await;
+            // Keep the dynamic planner and its generated-run state off this
+            // already large command future's stack.
+            return Box::pin(self.run_dynamic(frontend, discovery)).await;
         }
         let mut frontend = SharedWorkflowFrontend::new(frontend);
 
@@ -131,7 +133,7 @@ impl Command for ExecWorkflowCommand {
         // reviews, what an ambiguous work item's choice summarizes, and what
         // the prerequisite step prepares.
         let launched = admission.launched(&workflow).or_report(&mut frontend, "")?;
-        let preflight =
+        let mut preflight =
             crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
                 &workflow,
                 &launched,
@@ -175,6 +177,8 @@ impl Command for ExecWorkflowCommand {
             }
         };
         let launch_agents = workflow_launch_agents(&admitted);
+        preflight.definitions =
+            crate::command::commands::workflow_admission::AdmittedDefinitions::of(&admitted);
 
         let (frozen_work_item, reviewed) =
             frontend.with(|f| self.review_work_item(&preflight, discovery, f))?;
@@ -345,7 +349,7 @@ impl Command for ExecWorkflowCommand {
                 project_worktrees,
                 resumed_run,
                 plan_access,
-                &launch_agents,
+                &preflight.definitions,
             )
             .await?;
 
@@ -361,6 +365,9 @@ impl Command for ExecWorkflowCommand {
             work_item_overlay,
             cli_typed: admission.overlays().to_vec(),
             access: admission.access(),
+            definitions: crate::command::commands::workflow_admission::AdmittedDefinitions::of(
+                &admitted,
+            ),
             mount_path,
             worktree_path: run.path,
             worktree_lifecycle: run.lifecycle,
@@ -487,7 +494,7 @@ impl ExecWorkflowCommand {
         project_worktrees: Option<ProjectWorktreeSet>,
         resumed: bool,
         plan_access: crate::data::workspace::WorkspaceAccess,
-        agents: &[crate::data::session::AgentName],
+        definitions: &crate::command::commands::workflow_admission::AdmittedDefinitions,
     ) -> Result<RunWorktrees, CommandError> {
         // An accepted resume is an answer to the existing-worktree question:
         // the saved run lives in that worktree, and recreating it would throw
@@ -529,7 +536,7 @@ impl ExecWorkflowCommand {
             &self.engines,
             &self.session,
             plan_access,
-            agents,
+            definitions,
             project_worktrees,
             prelaunch,
         )

@@ -95,13 +95,91 @@ impl ImageGate {
     }
 }
 
+/// Holds a build that succeeds (WI 0142 §2): the build blocks until the test
+/// releases it, so the test can cancel the invocation while it is held. The
+/// instance it returns counts whether a transport started it and whether it
+/// was disposed.
+#[derive(Default)]
+struct BuildHold {
+    /// (held, released)
+    state: Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
+    started: AtomicUsize,
+    disposed: AtomicUsize,
+}
+
+impl BuildHold {
+    /// Called on the build's blocking thread: announce, then wait (bounded)
+    /// for the release.
+    fn hold(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        self.changed.notify_all();
+        let _ = self
+            .changed
+            .wait_timeout_while(state, std::time::Duration::from_secs(30), |s| !s.1)
+            .unwrap();
+    }
+    /// Whether a build is held (waits, bounded, for one to be).
+    fn wait_held(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, std::time::Duration::from_secs(30), |s| !s.0)
+            .unwrap();
+        state.0
+    }
+    fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+    fn counts(&self) -> (usize, usize) {
+        (
+            self.started.load(Ordering::SeqCst),
+            self.disposed.load(Ordering::SeqCst),
+        )
+    }
+}
+
+/// The built, unstarted instance a held build returns.
+struct HeldInstance(Arc<BuildHold>);
+
+impl AgentInstance for HeldInstance {
+    fn handle_preview(&self) -> awman::engine::agent_runtime::AgentHandlePreview {
+        awman::engine::agent_runtime::AgentHandlePreview {
+            id: "held".into(),
+            name: "held".into(),
+            image: "held".into(),
+        }
+    }
+    fn run_with_frontend(
+        self: Box<Self>,
+        _: Box<dyn awman::engine::agent_runtime::AgentFrontend>,
+    ) -> Result<awman::engine::agent_runtime::AgentExecution, EngineError> {
+        self.0.started.fetch_add(1, Ordering::SeqCst);
+        Err(EngineError::Other(
+            "a cancelled launch started its agent".into(),
+        ))
+    }
+}
+
+impl Drop for HeldInstance {
+    fn drop(&mut self) {
+        self.0.disposed.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// Fails at the last prelaunch stage (building the instance), or earlier at
 /// image inspection, after running an optional fault against the checkouts.
 struct FailingRuntime {
     capabilities: Capabilities,
     images_fail: bool,
     image_gate: Option<Arc<ImageGate>>,
+    image_fault: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     fault: Option<LateFault>,
+    build_hold: Option<Arc<BuildHold>>,
+    /// Image lookups (`image_exists`, `inspect_image`): image preparation.
+    image_lookups: AtomicUsize,
     builds: AtomicUsize,
     seen: Mutex<Option<(PathBuf, PathBuf)>>,
 }
@@ -119,7 +197,10 @@ impl FailingRuntime {
             },
             images_fail: false,
             image_gate: None,
+            image_fault: Mutex::new(None),
             fault: None,
+            build_hold: None,
+            image_lookups: AtomicUsize::new(0),
             builds: AtomicUsize::new(0),
             seen: Mutex::new(None),
         }
@@ -197,6 +278,10 @@ impl AgentRuntimeEngine for FailingRuntime {
         panic!("unexpected ready")
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
+        self.image_lookups.fetch_add(1, Ordering::SeqCst);
+        if let Some(fault) = self.image_fault.lock().unwrap().take() {
+            fault();
+        }
         if let Some(gate) = &self.image_gate {
             gate.hold();
         }
@@ -209,6 +294,10 @@ impl AgentRuntimeEngine for FailingRuntime {
         Ok(Some("/home/awman".into()))
     }
     fn inspect_image(&self, _: &str) -> Result<Option<ImageMetadata>, EngineError> {
+        self.image_lookups.fetch_add(1, Ordering::SeqCst);
+        if let Some(fault) = self.image_fault.lock().unwrap().take() {
+            fault();
+        }
         if let Some(gate) = &self.image_gate {
             gate.hold();
         }
@@ -230,6 +319,11 @@ impl AgentRuntimeEngine for FailingRuntime {
         let ResolvedAgentOptions::Container(options) = options else {
             panic!("unexpected sandbox")
         };
+        if let Some(hold) = &self.build_hold {
+            self.builds.fetch_add(1, Ordering::SeqCst);
+            hold.hold();
+            return Ok(Box::new(HeldInstance(hold.clone())));
+        }
         let checkouts = Checkouts {
             api: Self::mounted(&options, "/workspace/repos/api"),
             web: Self::mounted(&options, "/workspace/repos/web"),
@@ -1155,4 +1249,444 @@ async fn a_launch_that_cannot_record_its_adoption_is_refused() {
     assert!(error.to_string().contains("refusing to launch"), "{error}");
     assert_eq!(runtime.builds.load(Ordering::SeqCst), 0);
     assert!(mine.exists());
+}
+
+// ─── WI 0142 §2: admission refusals and cancellation after the build ─────────
+
+/// A Default session at the primary repository (no project, no worktree),
+/// launching the lease-provisioned images: no image is built.
+fn default_session(f: &Fixture, agents: &[&str]) -> Session {
+    let mut session = Session::open_at_git_root(
+        root(f, 0),
+        root(f, 0),
+        awman::data::session::SessionOpenOptions {
+            env: Some(f.env.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    session
+        .add_overrides(ConfigOverrides::new(vec![(
+            "agents.auth.refresh.enabled".into(),
+            serde_json::json!(false),
+        )]))
+        .unwrap();
+    session.set_lease_images(LeaseImageBinding {
+        project: format!("sha256:{}", "b".repeat(64)),
+        agents: agents
+            .iter()
+            .map(|agent| (agent.to_string(), format!("sha256:{}", "a".repeat(64))))
+            .collect(),
+    });
+    session
+}
+
+fn engines_for(s: &TestSandbox, session: &Session, runtime: Arc<FailingRuntime>) -> Engines {
+    let mut engines = chat_exec::engines(s, session, Arc::new(chat_exec::Runtime::new()));
+    engines.agent_engine = Arc::new(AgentEngine::new(
+        Arc::clone(&engines.overlay_engine) as Arc<OverlayEngine>,
+        runtime.clone(),
+    ));
+    engines.runtime = runtime;
+    engines
+}
+
+/// Run `launch` while its build is held: once the build is held, cancel the
+/// invocation, then release the build. Deterministic: the barrier, not a
+/// timer, orders the cancel inside the build.
+async fn cancel_during_held_build<T: Send + 'static>(
+    hold: &Arc<BuildHold>,
+    cancel: &tokio_util::sync::CancellationToken,
+    launch: impl std::future::Future<Output = T> + Send + 'static,
+) -> T {
+    let task = tokio::spawn(launch);
+    let held = hold.clone();
+    let was_held = tokio::task::spawn_blocking(move || held.wait_held())
+        .await
+        .unwrap();
+    cancel.cancel();
+    hold.release();
+    assert!(was_held, "the launch never reached its build");
+    task.await.unwrap()
+}
+
+/// Review L2: cancelling a workflow build must not start even its first step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_workflow_build_never_starts_or_adopts_its_worktrees() {
+    let s = crate::support::sandbox(
+        "command::project::prelaunch_worktrees::a_cancelled_workflow_build_never_starts_or_adopts_its_worktrees",
+    );
+    let f = project(&s);
+    let git = GitEngine::with_env(f.env.clone());
+    let hold = Arc::new(BuildHold::default());
+    let runtime = Arc::new(FailingRuntime {
+        build_hold: Some(hold.clone()),
+        ..FailingRuntime::new()
+    });
+    let workflow = write_workflow(&s);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let bus = EventBus::new(4096);
+    let mut log = bus.subscribe_log();
+    let frontend = ApiDispatchFrontend::new("exec workflow", &[], bus.sender());
+    let command = ExecWorkflowCommand::new(
+        workflow_flags(&workflow),
+        engines(&s, &f, runtime.clone()),
+        f.session.clone(),
+    )
+    .with_cancellation(cancel.clone());
+    let result = cancel_during_held_build(&hold, &cancel, async move {
+        command.run_with_frontend(Box::new(frontend)).await
+    })
+    .await;
+    let output = drain(&mut log);
+    assert_eq!(hold.counts(), (0, 1), "{output}");
+    assert_eq!(result.unwrap().exit_code, Some(130), "{output}");
+    assert_eq!(
+        output.matches("removed the unused worktree").count(),
+        2,
+        "{output}"
+    );
+    for binding in [0, 1] {
+        assert_eq!(linked(&git, &f, binding), 0);
+    }
+}
+
+/// Review L1: image readiness and post-worktree preflight use the admitted
+/// custom definition even if its file disappears during preparation.
+#[tokio::test(flavor = "multi_thread")]
+async fn workflow_preparation_keeps_the_admitted_definition_after_a_source_change() {
+    use awman::data::session::AgentName;
+    use awman::engine::agent::AgentRegistry;
+    let s = crate::support::sandbox(
+        "command::project::prelaunch_worktrees::workflow_preparation_keeps_the_admitted_definition_after_a_source_change",
+    );
+    let mut f = project(&s);
+    let agent = AgentName::new("reviewer").unwrap();
+    let path = f.pin.setup_root.path().join(".awman/agents/reviewer.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "schema = 1\ndisplay_name = \"Reviewer\"\n[run]\ncommand = [\"reviewer\"]\nnon_interactive = \"--print\"\n[image]\ninstall = [\"true\"]\n").unwrap();
+    let untrusted =
+        AgentRegistry::load_untrusted(&f.env, &agent, Some(f.pin.setup_root.path())).unwrap();
+    AgentRegistry::record_approval(
+        &f.env,
+        untrusted.definition(),
+        Some(f.pin.setup_root.path()),
+    )
+    .unwrap();
+    f.session.set_lease_images(LeaseImageBinding {
+        project: format!("sha256:{}", "b".repeat(64)),
+        agents: [("reviewer".into(), format!("sha256:{}", "a".repeat(64)))].into(),
+    });
+    let runtime = Arc::new(FailingRuntime {
+        image_fault: Mutex::new(Some(Box::new(move || std::fs::remove_file(path).unwrap()))),
+        ..FailingRuntime::new()
+    });
+    let workflow = write_workflow(&s);
+    let mut flags = workflow_flags(&workflow);
+    flags.agent = Some("reviewer".into());
+    let (result, output) = run_workflow(&f, engines(&s, &f, runtime.clone()), flags).await;
+    assert!(
+        runtime.image_fault.lock().unwrap().is_none(),
+        "fault was not reached"
+    );
+    assert_eq!(
+        runtime.builds.load(Ordering::SeqCst),
+        1,
+        "{result:?}\n{output}"
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("injected launch failure"),
+        "{output}"
+    );
+    let seen = runtime.seen();
+    assert!(!seen.api.exists() && !seen.web.exists(), "{output}");
+}
+
+/// Every chat and `exec prompt` route through the production command: a
+/// cancel that arrives while the (noncancellable) build runs keeps the build
+/// result until it settles, disposes the instance, starts no transport, ends
+/// 130 and removes the unused worktrees this attempt created.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_during_a_held_build_starts_nothing_and_settles_every_resource() {
+    let s = crate::support::sandbox(
+        "command::project::prelaunch_worktrees::a_cancel_during_a_held_build_starts_nothing_and_settles_every_resource",
+    );
+    let f = project(&s);
+    let git = GitEngine::with_env(f.env.clone());
+    for command in ["chat", "exec prompt"] {
+        let hold = Arc::new(BuildHold::default());
+        let runtime = Arc::new(FailingRuntime {
+            build_hold: Some(hold.clone()),
+            ..FailingRuntime::new()
+        });
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let bus = EventBus::new(1024);
+        let mut log = bus.subscribe_log();
+        let engines = engines(&s, &f, runtime.clone());
+        let session = f.session.clone();
+        let launch: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), CommandError>> + Send>,
+        > = if command == "chat" {
+            let mut flags = chat_exec::flags();
+            flags.overlay = vec![];
+            flags.non_interactive = false;
+            flags.session_worktree = Some(topic());
+            flags.cancel = cancel.clone();
+            let frontend = ApiDispatchFrontend::new("chat", &[], bus.sender());
+            Box::pin(async move {
+                ChatCommand::new(flags, engines, session)
+                    .run_with_frontend(Box::new(frontend))
+                    .await
+                    .map(|_| ())
+            })
+        } else {
+            let mut flags = prompt_flags(topic());
+            flags.session.cancel = cancel.clone();
+            let frontend = ApiDispatchFrontend::new("exec prompt", &[], bus.sender());
+            Box::pin(async move {
+                ExecPromptCommand::new(flags, engines, session)
+                    .run_with_frontend(Box::new(frontend))
+                    .await
+                    .map(|_| ())
+            })
+        };
+
+        let error = cancel_during_held_build(&hold, &cancel, launch)
+            .await
+            .unwrap_err();
+        let output = drain(&mut log);
+
+        assert!(
+            matches!(error, CommandError::Aborted),
+            "{command}: {error:?}"
+        );
+        assert_eq!(error.exit_code(), 130);
+        assert_eq!(runtime.builds.load(Ordering::SeqCst), 1, "{command}");
+        // The build's result was kept and disposed; no transport started it.
+        assert_eq!(hold.counts(), (0, 1), "{command}");
+        assert_eq!(
+            output.matches(&format!("{command}: cancelled")).count(),
+            1,
+            "{command}: {output}"
+        );
+        assert!(!output.contains("Launching agent"), "{command}: {output}");
+        assert!(
+            output.contains("removed the unused worktree"),
+            "{command}: {output}"
+        );
+        assert_eq!(
+            (linked(&git, &f, 0), linked(&git, &f, 1)),
+            (0, 0),
+            "{command}"
+        );
+        assert!(!git.branch_exists(&root(&f, 0), "topic"), "{command}");
+    }
+}
+
+/// The ACP transport shares the same start boundary: a cancel during the
+/// build starts no ACP session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_during_a_held_build_starts_no_acp_session() {
+    let s = crate::support::sandbox(
+        "command::project::prelaunch_worktrees::a_cancel_during_a_held_build_starts_no_acp_session",
+    );
+    let f = project(&s);
+    let session = default_session(&f, &["opencode"]);
+    let hold = Arc::new(BuildHold::default());
+    let runtime = Arc::new(FailingRuntime {
+        build_hold: Some(hold.clone()),
+        ..FailingRuntime::new()
+    });
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let bus = EventBus::new(1024);
+    let mut log = bus.subscribe_log();
+    let mut flags = chat_exec::flags();
+    flags.overlay = vec![];
+    flags.agent = Some("opencode".into());
+    flags.launch_mode = Some(LaunchMode::Acp);
+    flags.cancel = cancel.clone();
+    let frontend = ApiDispatchFrontend::new("chat", &[], bus.sender());
+    let engines = engines_for(&s, &session, runtime.clone());
+    let launch = async move {
+        ChatCommand::new(flags, engines, session)
+            .run_with_frontend(Box::new(frontend))
+            .await
+            .map(|_| ())
+    };
+
+    let error = cancel_during_held_build(&hold, &cancel, launch)
+        .await
+        .unwrap_err();
+    let output = drain(&mut log);
+
+    assert!(
+        matches!(error, CommandError::Aborted),
+        "{error:?}\n{output}"
+    );
+    assert_eq!(error.exit_code(), 130);
+    assert_eq!(hold.counts(), (0, 1), "{output}");
+    assert_eq!(output.matches("chat: cancelled").count(), 1, "{output}");
+    assert!(!output.contains("Launching agent"), "{output}");
+}
+
+/// Predictable capability refusals happen at admission, with the existing
+/// typed capability errors: no worktree, image lookup, credential, profile or
+/// build. Interactive OpenCode v2 with `--model` takes its model-fallback
+/// interface, which has no yolo option.
+#[tokio::test(flavor = "multi_thread")]
+async fn interactive_opencode_v2_with_model_and_explicit_yolo_refuses_at_admission() {
+    let s = crate::support::sandbox(
+        "command::project::prelaunch_worktrees::interactive_opencode_v2_with_model_and_explicit_yolo_refuses_at_admission",
+    );
+    let f = project(&s);
+    let git = GitEngine::with_env(f.env.clone());
+    let runtime = Arc::new(FailingRuntime::new());
+
+    let (error, output) = run_chat(&f, engines(&s, &f, runtime.clone()), |flags| {
+        flags.agent = Some("opencode-v2".into());
+        flags.model = Some("provider/model".into());
+        flags.non_interactive = false;
+        flags.yolo = awman::command::commands::launch_policy::ModeRequest {
+            value: true,
+            explicit: true,
+        };
+    })
+    .await;
+
+    assert!(
+        matches!(
+            error,
+            CommandError::Engine(EngineError::AgentModeUnsupported { mode: "yolo", .. })
+        ),
+        "{error:?}\n{output}"
+    );
+    assert!(error.to_string().contains("--model with --yolo"), "{error}");
+    assert_eq!(runtime.builds.load(Ordering::SeqCst), 0);
+    assert_eq!(runtime.image_lookups.load(Ordering::SeqCst), 0, "{output}");
+    assert!(!output.contains("Resolving agent credentials"), "{output}");
+    assert!(!output.contains("worktree"), "{output}");
+    assert_eq!((linked(&git, &f, 0), linked(&git, &f, 1)), (0, 0));
+    assert!(!git.branch_exists(&root(&f, 0), "topic"));
+
+    // The same agent in a workflow is refused by workflow admission, before
+    // its setup command, worktrees or images.
+    let workflow = s.work().join("fallback-yolo.toml");
+    let marker = s.work().join("setup-ran");
+    std::fs::write(
+        &workflow,
+        format!(
+            "[[setup]]\ntype = \"run_shell\"\ncommand = \"touch {}\"\n\n[[step]]\nname = \"api\"\nagent = \"opencode-v2\"\nmodel = \"provider/model\"\nprompt = \"change\"\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let mut flags = workflow_flags(&workflow);
+    flags.non_interactive = false;
+    flags.yolo = true;
+    flags.yolo_authorized = true;
+    let (result, output) = run_workflow(&f, engines(&s, &f, runtime.clone()), flags).await;
+    let error = result.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CommandError::Engine(EngineError::AgentModeUnsupported { mode: "yolo", .. })
+        ),
+        "{error:?}\n{output}"
+    );
+    assert!(!marker.exists());
+    assert_eq!(runtime.builds.load(Ordering::SeqCst), 0);
+    assert_eq!(runtime.image_lookups.load(Ordering::SeqCst), 0, "{output}");
+    assert_eq!((linked(&git, &f, 0), linked(&git, &f, 1)), (0, 0));
+}
+
+/// ACP on a sandbox-class runtime is refused at admission with the typed
+/// "unsupported on this runtime" capability error, before any image or
+/// credential work.
+#[tokio::test(flavor = "multi_thread")]
+async fn acp_on_a_sandbox_runtime_refuses_at_admission() {
+    let s = crate::support::sandbox(
+        "command::project::prelaunch_worktrees::acp_on_a_sandbox_runtime_refuses_at_admission",
+    );
+    let f = project(&s);
+    let session = default_session(&f, &["opencode"]);
+    let mut runtime = FailingRuntime::new();
+    runtime.capabilities.kit_declarative = true;
+    runtime.capabilities.arbitrary_host_mounts = false;
+    runtime.capabilities.image_acquisition = ImageAcquisition::Kit;
+    let runtime = Arc::new(runtime);
+    let mut flags = chat_exec::flags();
+    flags.overlay = vec![];
+    flags.agent = Some("opencode".into());
+    flags.launch_mode = Some(LaunchMode::Acp);
+    let bus = EventBus::new(1024);
+    let mut log = bus.subscribe_log();
+    let frontend = ApiDispatchFrontend::new("chat", &[], bus.sender());
+
+    let error = ChatCommand::new(flags, engines_for(&s, &session, runtime.clone()), session)
+        .run_with_frontend(Box::new(frontend))
+        .await
+        .unwrap_err();
+    let output = drain(&mut log);
+
+    assert!(
+        matches!(
+            error,
+            CommandError::Engine(EngineError::UnsupportedOnRuntime {
+                operation: "the ACP launch mode",
+                ..
+            })
+        ),
+        "{error:?}\n{output}"
+    );
+    assert!(error.to_string().contains("change `runtime`"), "{error}");
+    assert_eq!(runtime.builds.load(Ordering::SeqCst), 0);
+    assert_eq!(runtime.image_lookups.load(Ordering::SeqCst), 0, "{output}");
+    assert!(!output.contains("Resolving agent credentials"), "{output}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancellation_during_build_starts_neither_interactive_nor_headless_automation() {
+    use awman::command::commands::launch_policy::settings_profile::ProfileRequest;
+    use awman::data::automation::AutomationMode;
+    for headless in [false, true] {
+        let s = crate::support::sandbox("command::project::prelaunch_worktrees::cancellation_during_build_starts_neither_interactive_nor_headless_automation");
+        let f = project(&s);
+        let session = default_session(&f, &["codex"]);
+        let hold = Arc::new(BuildHold::default());
+        let runtime = Arc::new(FailingRuntime {
+            build_hold: Some(hold.clone()),
+            ..FailingRuntime::new()
+        });
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut flags = prompt_flags(topic());
+        flags.session.session_worktree = None;
+        flags.session.overlay.clear();
+        flags.session.agent = Some("codex".into());
+        flags.session.non_interactive = headless;
+        flags.session.automation = Some(AutomationMode::Auto);
+        flags.session.profile = ProfileRequest::parse(Some("cancelled"), None).unwrap();
+        flags.session.cancel = cancel.clone();
+        let e = engines_for(&s, &session, runtime.clone());
+        let error = cancel_during_held_build(&hold, &cancel, async move {
+            ExecPromptCommand::new(flags, e, session)
+                .run_with_frontend(Box::new(chat_exec::frontend("exec prompt")))
+                .await
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, CommandError::Aborted),
+            "headless={headless}: {error}"
+        );
+        assert_eq!(error.exit_code(), 130);
+        assert_eq!(runtime.builds.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            hold.counts(),
+            (0, 1),
+            "headless={headless}: no transport started; prepared instance disposed"
+        );
+    }
 }

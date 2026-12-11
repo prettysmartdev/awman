@@ -212,6 +212,10 @@ open as a centred sheet on a large window and as a bottom sheet on a narrow
 one. The app follows your system's light or dark setting, and respects reduced
 motion and reduced transparency.
 
+**Setup questions.** `awman init` run from the web app asks the same questions, with the same wording and defaults, as the terminal and the TUI: the work items directory (leave it empty to skip) and then the template (leave it empty for none). Dismissing a question skips it; cancelling the command stops it. If you choose an existing Dockerfile that is missing or outside the repository, init reports the error and saves nothing; it never claims a Dockerfile path was saved when it was not.
+
+A failed command in the web app shows the same error code and message the terminal would, including for a command running on a remote host. A saved-but-not-applied capacity change is reported as such, with the reload command to run before retrying; see [Capacity saved but not applied](09-api-and-remote-mode.md#capacity-saved-but-not-applied).
+
 ## Reloading and relinking
 
 A browser session is a primary frontend of its engine instance, like a TUI.

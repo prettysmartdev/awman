@@ -65,6 +65,10 @@ pub struct AcpSession {
     current_mode: Option<String>,
     /// The `modes` of the `session/new` response, consumed by `initialize`.
     advertised_modes: Option<crate::engine::acp::protocol::SessionModeState>,
+    /// Rendered project context the first `session/prompt` must lead with
+    /// (a definition with no system-prompt delivery). Taken when that prompt
+    /// is sent, so it is delivered exactly once per session.
+    first_prompt_context: Option<String>,
     /// Named in a start-mode refusal.
     agent_name: String,
     /// Agent stderr and protocol warnings the client's tasks queued.
@@ -134,6 +138,7 @@ impl AcpSession {
             requested_mode: None,
             current_mode: None,
             advertised_modes: None,
+            first_prompt_context: None,
             agent_name: "agent".into(),
             diagnostics,
             dropped_diagnostics,
@@ -248,6 +253,15 @@ impl AcpSession {
         self
     }
 
+    /// Lead the session's first prompt (the seeded task, or the first one
+    /// the frontend supplies) with `context`: the rendered project context
+    /// of a named-project launch whose definition has no system-prompt
+    /// delivery. Sent once; never as a turn of its own.
+    pub fn with_first_prompt_context(mut self, context: Option<String>) -> Self {
+        self.first_prompt_context = context;
+        self
+    }
+
     /// The mode the agent acknowledged at start, if one was requested.
     pub fn current_mode(&self) -> Option<&str> {
         self.current_mode.as_deref()
@@ -341,8 +355,20 @@ impl AcpSession {
         self.execution.wait().await
     }
 
+    /// The session's first prompt, seeded or typed, carries the project
+    /// context once; every later prompt is sent as written.
+    fn lead_first_prompt(&mut self, prompt: String) -> String {
+        match self.first_prompt_context.take() {
+            Some(context) => {
+                crate::engine::agent::definition::with_project_context(&context, Some(&prompt))
+            }
+            None => prompt,
+        }
+    }
+
     pub async fn prompt(&mut self, text: impl Into<String>) -> Result<PromptResponse, EngineError> {
         self.ensure_start_mode()?;
+        let text = self.lead_first_prompt(text.into());
         let session_id = self
             .session_id
             .lock()
@@ -355,7 +381,7 @@ impl AcpSession {
                     "session/prompt",
                     PromptRequest {
                         session_id,
-                        prompt: vec![ContentBlock::Text { text: text.into() }],
+                        prompt: vec![ContentBlock::Text { text }],
                     },
                 )
                 .await?,
@@ -500,6 +526,7 @@ impl AcpSession {
             if self.cancel.is_cancelled() {
                 return self.finish_transport().await;
             }
+            let prompt = self.lead_first_prompt(prompt);
             let client = self.client.clone();
             let session_id =
                 self.session_id.lock().await.clone().ok_or_else(|| {
@@ -834,5 +861,179 @@ mod start_mode_tests {
         async fn next_prompt(&mut self) -> Option<String> {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod project_delivery_tests {
+    //! WI 0142 §3a: an ACP session of a project-enabled custom agent is
+    //! created with the admitted cwd and additional roots, and its first
+    //! prompt (seeded or typed) leads with the project context exactly once.
+    use super::*;
+
+    use crate::engine::acp::protocol::SessionUpdate;
+    use crate::engine::agent_runtime::execution::{CancelHandle, ExecutionBackend};
+    use crate::engine::agent_runtime::frontend::AgentFrontend;
+    use serde_json::{json, Value};
+    use std::sync::Mutex as StdMutex;
+
+    struct Done;
+    impl ExecutionBackend for Done {
+        fn wait_blocking(self: Box<Self>) -> Result<AgentExitInfo, EngineError> {
+            let now = chrono::DateTime::from_timestamp(0, 0).unwrap();
+            Ok(AgentExitInfo {
+                exit_code: 0,
+                signal: None,
+                started_at: now,
+                ended_at: now,
+            })
+        }
+        fn cancel(&self) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn cancel_handle(&self) -> CancelHandle {
+            CancelHandle::new(|| Ok(()))
+        }
+    }
+
+    type Requests = Arc<StdMutex<Vec<(String, Value)>>>;
+
+    /// A fake ACP agent that records every request with its parameters.
+    fn session() -> (AcpSession, Requests) {
+        let (mut frontend, transport) = AcpTransport::channel();
+        let io = frontend.take_io();
+        let seen: Requests = Arc::new(StdMutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let stdout = io.stdout;
+        let mut stdin = io.stdin_rx;
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            while let Some(bytes) = stdin.recv().await {
+                buf.extend(bytes);
+                while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<u8> = buf.drain(..=pos).collect();
+                    let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
+                        continue;
+                    };
+                    let (Some(method), Some(id)) = (msg["method"].as_str(), msg.get("id")) else {
+                        continue;
+                    };
+                    log.lock()
+                        .unwrap()
+                        .push((method.to_string(), msg["params"].clone()));
+                    let reply = match method {
+                        "initialize" => json!({"protocolVersion": 1, "agentCapabilities": {}}),
+                        "session/new" => json!({"sessionId": "s1"}),
+                        "session/prompt" => json!({"stopReason": "end_turn"}),
+                        _ => json!({}),
+                    };
+                    let response = json!({"jsonrpc": "2.0", "id": id, "result": reply});
+                    let _ = stdout.send(format!("{response}\n").into_bytes());
+                }
+            }
+        });
+        let (stuck, _) = tokio::sync::broadcast::channel(4);
+        let execution = AgentExecution::new(
+            crate::data::session::AgentHandle {
+                id: "fake".into(),
+                name: "fake".into(),
+                image_tag: "fake:latest".into(),
+                started_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            },
+            Box::new(Done),
+            Arc::new(stuck),
+            None,
+        );
+        (
+            AcpSession::from_transport(execution, transport, PermissionPolicy::Ask),
+            seen,
+        )
+    }
+
+    /// Supplies the queued prompts, then ends the session.
+    struct Typed(std::collections::VecDeque<String>);
+    impl crate::data::message::UserMessageSink for Typed {
+        fn write_message(&mut self, _message: crate::data::message::UserMessage) {}
+        fn replay_queued(&mut self) {}
+    }
+    #[async_trait::async_trait]
+    impl AcpFrontend for Typed {
+        fn render_update(&mut self, _update: SessionUpdate) {}
+        async fn request_permission(&mut self, _request: PermissionRequest) -> PermissionDecision {
+            PermissionDecision::Cancelled
+        }
+        async fn next_prompt(&mut self) -> Option<String> {
+            self.0.pop_front()
+        }
+    }
+
+    fn prompts(seen: &Requests) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "session/prompt")
+            .map(|(_, params)| params["prompt"][0]["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    const CONTEXT: &str = "## Project workspace\n{\"cwd\":\"/workspace/repos/web\"}";
+
+    #[tokio::test]
+    async fn the_session_gets_the_admitted_roots_and_the_seeded_task_leads_with_the_context_once() {
+        let (acp, seen) = session();
+        let mut acp = acp.with_first_prompt_context(Some(CONTEXT.into()));
+        let dirs = ["/workspace/repos/api".to_string(), "/awman/project".into()];
+        acp.initialize_with_dirs("/workspace/repos/web", &dirs, None)
+            .await
+            .unwrap();
+        let mut frontend = Typed(["and then this".to_string()].into());
+        acp.drive_with_initial_prompt(&mut frontend, Some("fix the client".into()))
+            .await
+            .unwrap();
+        // The roots travel in `session/new`, never as argv or prompt text.
+        let new = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(method, _)| method == "session/new")
+            .map(|(_, params)| params.clone())
+            .unwrap();
+        assert_eq!(new["cwd"], "/workspace/repos/web");
+        assert_eq!(new["additionalDirectories"], json!(dirs));
+        // First prompt: context, separator, the task byte for byte. The
+        // follow-up turn is sent as written.
+        assert_eq!(
+            prompts(&seen),
+            [
+                format!("{CONTEXT}\n---\nfix the client"),
+                "and then this".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_seeded_task_the_first_typed_prompt_carries_the_context() {
+        let (acp, seen) = session();
+        let mut acp = acp.with_first_prompt_context(Some(CONTEXT.into()));
+        acp.initialize("/workspace/repos/api", None).await.unwrap();
+        // The context is never a turn of its own.
+        assert!(prompts(&seen).is_empty());
+        let mut frontend = Typed(["first".to_string(), "second".into()].into());
+        acp.drive(&mut frontend).await.unwrap();
+        assert_eq!(
+            prompts(&seen),
+            [format!("{CONTEXT}\n---\nfirst"), "second".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_without_project_context_sends_prompts_unchanged() {
+        let (mut acp, seen) = session();
+        acp.initialize("/workspace", None).await.unwrap();
+        let mut frontend = Typed(Default::default());
+        acp.drive_with_initial_prompt(&mut frontend, Some("task".into()))
+            .await
+            .unwrap();
+        assert_eq!(prompts(&seen), ["task".to_string()]);
     }
 }

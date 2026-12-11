@@ -954,7 +954,11 @@ async fn run_session_start(
         };
 
     // Detached-HEAD warning: only relevant for local sessions.
-    if session_type == "local" && engines.git_engine.is_detached_head(session.git_root()) {
+    if session_type == "local"
+        && engines
+            .git_engine
+            .try_is_detached_head(session.git_root())?
+    {
         frontend.write_message(UserMessage {
             level: MessageLevel::Warning,
             text: "detached HEAD — proceeding".into(),

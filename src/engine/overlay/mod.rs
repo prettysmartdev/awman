@@ -668,18 +668,28 @@ impl OverlayEngine {
                     &pin.setup_root,
                 )
                 .map_err(EngineError::Data)?;
+                let project_definition = definition.as_deref().ok_or_else(|| {
+                    EngineError::Config(format!(
+                        "skill_delivery_unsupported: cannot determine repository skill discovery for {agent}; select a known adapter or an approved custom definition"
+                    ))
+                })?;
                 // Known adapters isolate native discovery through sealed masks
                 // in AgentEngine. Unknown adapters retain the source refusal.
-                if let Some(native) = definition
-                    .as_ref()
-                    .filter(|def| def.repo_skill_discovery.is_none())
-                    .and_then(|def| def.skills_mount.as_deref())
-                {
-                    dirs.check_native_repo_sources(
+                if project_definition.repo_skill_discovery.is_none() {
+                    let cwd = pin.subdir.as_ref().map_or_else(
+                        || pin.primary_binding().host_root.clone(),
+                        |subdir| pin.primary_binding().host_root.join(subdir),
+                    );
+                    let directories = crate::data::fs::skill_dirs::discovery_directories(
                         pin.bindings
                             .iter()
                             .map(|binding| binding.host_root.as_path()),
-                        Path::new(native),
+                        Some(&cwd),
+                    );
+                    dirs.repository_discovery_for(
+                        &directories,
+                        None,
+                        project_definition.skills_mount.as_deref().map(Path::new),
                     )
                     .map_err(EngineError::Data)?;
                 }

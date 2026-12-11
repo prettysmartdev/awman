@@ -27,6 +27,8 @@ struct Runtime {
     removed: Mutex<Vec<String>>,
     fail_remove: Mutex<BTreeSet<String>>,
     hold_first: AtomicBool,
+    inspect_error: Mutex<Option<EngineError>>,
+    build_error: Mutex<Option<EngineError>>,
     hold_remove: AtomicBool,
     remove_entered: tokio::sync::Notify,
     release_remove: (Mutex<bool>, std::sync::Condvar),
@@ -120,6 +122,9 @@ impl AgentRuntimeEngine for Runtime {
         Ok(None)
     }
     fn inspect_image(&self, tag: &str) -> Result<Option<ImageMetadata>, EngineError> {
+        if let Some(error) = self.inspect_error.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(self.images.lock().unwrap().get(tag).cloned())
     }
     fn build_image(
@@ -127,6 +132,9 @@ impl AgentRuntimeEngine for Runtime {
         request: &BuildRequest,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<(), EngineError> {
+        if let Some(error) = self.build_error.lock().unwrap().take() {
+            return Err(error);
+        }
         let recipe = std::fs::read_to_string(&request.dockerfile).unwrap();
         for line in recipe.lines() {
             if let Some(base) = line.strip_prefix("FROM awman-") {
@@ -999,4 +1007,131 @@ async fn lease_builds_use_staged_copies_of_the_bytes_their_labels_hash() {
     // Close the store and session first: Windows cannot remove open files.
     drop((session, db, runtime));
     s.finish();
+}
+
+#[test]
+fn worker_image_causes_reach_the_published_result() {
+    for (source, code, exit) in [
+        (EngineError::ImageAcquisitionCancelled, "cancelled", 130),
+        (
+            EngineError::ImageUnverifiable {
+                tag: "private-image".into(),
+                source: Box::new(EngineError::Other("runtime lookup failed".into())),
+            },
+            "image_unverifiable",
+            1,
+        ),
+        (
+            EngineError::ImageBuildFailed {
+                tag: "private-image".into(),
+                agent: None,
+                source: Box::new(EngineError::Other("recipe build failed".into())),
+            },
+            "image_build_failed",
+            1,
+        ),
+    ] {
+        let expected = source.to_string();
+        let error = WorkerEngineError::from(source);
+        assert_eq!(error.engine_error().unwrap().to_string(), expected);
+        let result = super::runner::worker_failure(&error);
+        assert_eq!(result.exit_code, Some(exit));
+        let failure = result.failure.unwrap();
+        assert_eq!(
+            (failure.stage.as_str(), failure.code.as_str()),
+            ("setup", code)
+        );
+        assert_eq!(failure.message, expected);
+        assert_eq!(
+            result.outcome,
+            Some(if exit == 130 {
+                crate::data::execution_event::CommandStatusKind::Cancelled
+            } else {
+                crate::data::execution_event::CommandStatusKind::Error
+            })
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provision_keeps_the_image_lookup_failure_source() {
+    let sandbox = TestSandbox::for_test(TestCase::component(
+        "command::worker::image_contracts::provision_keeps_the_image_lookup_failure_source",
+    ));
+    let runtime = Arc::new(Runtime::default());
+    *runtime.inspect_error.lock().unwrap() =
+        Some(EngineError::Other("owned lookup failure".into()));
+    let db = db(&sandbox);
+    let record = lease(&db, "lookup-failure");
+    let mut session = session(&sandbox, "repo", Some("FROM scratch\n"));
+    let private = sandbox.work().join("private");
+    std::fs::create_dir_all(&private).unwrap();
+    let error = super::provision::agents_for_lease(
+        &engines(&session, runtime.clone()),
+        &mut session,
+        &record.item,
+        &private,
+        db,
+        &record,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error.engine_error(),
+            Some(EngineError::ImageUnverifiable { .. })
+        ),
+        "{error}"
+    );
+    let result = super::runner::worker_failure(&error);
+    assert_eq!(result.exit_code, Some(1));
+    assert_eq!(result.failure.unwrap().code, "image_unverifiable");
+    assert!(runtime.built.lock().unwrap().is_empty());
+    sandbox.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provision_keeps_build_and_acquisition_cancellation_classification() {
+    for (source, code, exit) in [
+        (EngineError::ImageAcquisitionCancelled, "cancelled", 130),
+        (
+            EngineError::ImageBuildFailed {
+                tag: "private-image".into(),
+                agent: None,
+                source: Box::new(EngineError::Other("owned recipe failure".into())),
+            },
+            "image_build_failed",
+            1,
+        ),
+    ] {
+        let sandbox = TestSandbox::for_test(TestCase::component("command::worker::image_contracts::provision_keeps_build_and_acquisition_cancellation_classification"));
+        let expected = source.to_string();
+        let runtime = Arc::new(Runtime::default());
+        *runtime.build_error.lock().unwrap() = Some(source);
+        let db = db(&sandbox);
+        let record = lease(&db, "build-failure");
+        let mut session = session(&sandbox, "repo", Some("FROM scratch\n"));
+        let private = sandbox.work().join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        let error = super::provision::agents_for_lease(
+            &engines(&session, runtime),
+            &mut session,
+            &record.item,
+            &private,
+            db,
+            &record,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.engine_error().unwrap().to_string(), expected);
+        let result = super::runner::worker_failure(&error);
+        assert_eq!(result.exit_code, Some(exit));
+        let failure = result.failure.unwrap();
+        assert_eq!(
+            (failure.stage.as_str(), failure.code.as_str()),
+            ("setup", code)
+        );
+        assert_eq!(failure.message, expected);
+        sandbox.finish();
+    }
 }

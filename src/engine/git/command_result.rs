@@ -11,7 +11,7 @@ fn read(
     root: &Path,
     args: &[&str],
 ) -> Result<Vec<u8>, EngineError> {
-    let output = host_command::command(snapshot, root)
+    let output = host_command::command(snapshot, root)?
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(args)
         .output()
@@ -28,15 +28,30 @@ fn text(
     snapshot: &crate::data::config::env::EnvSnapshot,
     root: &Path,
     args: &[&str],
-) -> Option<String> {
-    let bytes = read(snapshot, root, args).ok()?;
-    let value = String::from_utf8_lossy(&bytes).trim().to_string();
-    (!value.is_empty()).then_some(value)
+) -> Result<Option<String>, EngineError> {
+    // A missing ref/non-repository is optional; a failed hardening probe or
+    // executable launch is not. Keep that distinction before inspecting status.
+    let output = host_command::command(snapshot, root)?
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(args)
+        .output()
+        .map_err(|error| EngineError::Git(error.to_string()))?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    Ok((!value.is_empty()).then_some(value))
 }
 
 impl GitEngine {
     /// HEAD before dispatch. None also covers a non-git session or an unborn HEAD.
     pub fn command_base_sha(&self, root: &Path) -> Option<String> {
+        self.try_command_base_sha(root).ok().flatten()
+    }
+
+    /// Missing/unborn HEAD is optional; configuration and invocation failures
+    /// must reach callers that make command admission decisions.
+    pub fn try_command_base_sha(&self, root: &Path) -> Result<Option<String>, EngineError> {
         text(self.env(), root, &["rev-parse", "--verify", "HEAD"])
     }
 
@@ -48,7 +63,7 @@ impl GitEngine {
         root: &Path,
         base: Option<&str>,
     ) -> Result<Option<GitResult>, EngineError> {
-        if text(self.env(), root, &["rev-parse", "--is-inside-work-tree"]).as_deref()
+        if text(self.env(), root, &["rev-parse", "--is-inside-work-tree"])?.as_deref()
             != Some("true")
         {
             return Ok(None);
@@ -58,9 +73,9 @@ impl GitEngine {
                 self.env(),
                 root,
                 &["symbolic-ref", "--quiet", "--short", "HEAD"],
-            ),
+            )?,
             base_sha: base.map(str::to_owned),
-            head_sha: self.command_base_sha(root),
+            head_sha: self.try_command_base_sha(root)?,
             ..GitResult::default()
         };
         let untracked = read(
@@ -74,7 +89,7 @@ impl GitEngine {
         // An unborn branch still has staged/tracked changes. Compute the
         // empty tree id without modifying the index or object database.
         let empty_tree = if base.is_none() {
-            text(self.env(), root, &["hash-object", "-t", "tree", "--stdin"])
+            text(self.env(), root, &["hash-object", "-t", "tree", "--stdin"])?
         } else {
             None
         };

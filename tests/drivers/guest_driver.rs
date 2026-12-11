@@ -471,6 +471,21 @@ mod driver {
         } else if args.scenario == "worker-mount" {
             crate::worker_mount_probe::run(runtime.clone(), "builtin", &args.tag).await;
             Ok(())
+        } else if args.scenario == "custom-project" {
+            let repo = |name: &str| args.work.join(name);
+            crate::project_mounts::prove_custom_agent_async(&crate::project_mounts::Proof {
+                runtime: runtime.clone(),
+                env: Env::from_process(),
+                image: &args.tag,
+                api: &repo("api"),
+                web: &repo("web"),
+                worktrees: [&repo("api-run"), &repo("web-run")],
+                git_in_image: false,
+                builtin: true,
+            })
+            .await;
+            println!("PASS: custom project probe builtin");
+            Ok(())
         } else if args.scenario == "project-mounts" {
             // The test prepares two repositories and their worktrees in
             // `--work` before starting the driver.

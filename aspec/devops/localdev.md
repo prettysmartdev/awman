@@ -23,6 +23,11 @@ Developer Loop:
 - `make check` is the fast inner loop: every lint (`cargo xtask lint all`) and the unit tier of the crates you changed
 - `make pre-push` is `make check` plus `make test`; run it before pushing
 
+The Clippy suite checks every workspace target with warnings denied and one
+Cargo build job. The library and its test target each require several GiB of
+memory; checking them serially avoids overlapping those memory peaks on small
+runners. This applies to both local and CI invocations through the manifest.
+
 Local testing:
 
 <!-- gates:begin contract -->

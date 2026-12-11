@@ -592,3 +592,54 @@ fn active_clone_outlives_inactivity_limit_and_ignores_parent_repository_config()
     assert!(start.elapsed() > bound.timeout);
     assert!(parent.path().join("clone/.git/config").exists());
 }
+
+#[test]
+fn config_probe_deadline_and_cancellation_stop_before_transport() {
+    let s = sandbox(
+        "engine::git_transport::config_probe_deadline_and_cancellation_stop_before_transport",
+    );
+    let fake = s.install_fake(support::fake_cli_exe(), "git");
+    fake.on(&["config"]).hold_until_released();
+    let g = GitEngine::with_env(support::env_snapshot(&s));
+    let transport = HostGitTransport::user(CredentialSource::Ambient);
+    let mut deadline = guard();
+    deadline.timeout = std::time::Duration::from_millis(50);
+    let error = transport
+        .command_guarded(g.env(), &s.work(), "origin", &deadline)
+        .unwrap_err();
+    assert!(matches!(error, EngineError::GitLocalTimeout), "{error}");
+    assert_eq!(fake.calls().len(), 1);
+    let cancelled = guard();
+    cancelled.cancel.cancel();
+    let error = transport
+        .command_guarded(g.env(), &s.work(), "origin", &cancelled)
+        .unwrap_err();
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    assert_eq!(
+        fake.calls().len(),
+        1,
+        "a pre-cancelled probe must not spawn Git"
+    );
+    s.finish();
+}
+
+#[test]
+fn cancellation_during_a_config_probe_reaps_it_without_transport_start() {
+    let s = sandbox("engine::git_transport::cancellation_during_a_config_probe_reaps_it_without_transport_start");
+    let fake = s.install_fake(support::fake_cli_exe(), "git");
+    fake.on(&["config"]).hold_until_released();
+    let g = GitEngine::with_env(support::env_snapshot(&s));
+    let transport = HostGitTransport::user(CredentialSource::Ambient);
+    let mut cancel = guard();
+    cancel.timeout = std::time::Duration::from_secs(5);
+    std::thread::scope(|scope| {
+        let probe =
+            scope.spawn(|| transport.command_guarded(g.env(), &s.work(), "origin", &cancel));
+        fake.wait_until_held(std::time::Duration::from_secs(2));
+        cancel.cancel.cancel();
+        let error = probe.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+    });
+    assert_eq!(fake.calls().len(), 1);
+    s.finish();
+}

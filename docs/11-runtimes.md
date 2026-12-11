@@ -707,6 +707,7 @@ awman refuses an unsupported combination rather than dropping a repository or mo
 |---|---|
 | `runtime <name> cannot mount a project workspace` | The selected runtime cannot run named projects. [Switch runtime](#switching-runtimes), or work in the Default project |
 | `agent <name> cannot access the required project directories` | The agent cannot open the project's extra directories. See [which agents work in a project](03-agent-sessions.md#which-agents-work-in-a-project) |
+| `agent '<name>' is not available in named projects` | The custom agent's definition sets `workspace.projects = false`. Remove that line, or use another agent. See [`[workspace]`](15-custom-agents.md#workspace) |
 | `project prompt cannot be delivered to <name>: <reason>` | The agent, in this launch mode, cannot receive the project description. Use stdio mode or another agent |
 
 You can still create and browse projects while an unsupported runtime is selected; launching an agent in one is what fails. Under the builtin runtime, per-mount settings such as `runtime.builtin.mountQuota` apply to each project mount.

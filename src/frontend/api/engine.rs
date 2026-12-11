@@ -25,6 +25,9 @@ pub(super) fn route(op: Operation, filter: MethodFilter) -> MethodRouter<Arc<Dae
     axum::routing::on(filter, handle)
 }
 fn error(e: HostError) -> Response {
+    if let HostError::Command(error) = &e {
+        return ApiError::from_command_error(error).into_response();
+    }
     let status = match &e {
         HostError::NotFound | HostError::UnknownTab | HostError::UnknownDialog => {
             axum::http::StatusCode::NOT_FOUND
@@ -34,7 +37,7 @@ fn error(e: HostError) -> Response {
     };
     ApiError {
         status,
-        code: e.code(),
+        code: e.code().into(),
         message: e.to_string(),
     }
     .into_response()
@@ -186,7 +189,7 @@ async fn handle(
                     "context_store_unavailable" => axum::http::StatusCode::SERVICE_UNAVAILABLE,
                     _ => axum::http::StatusCode::BAD_REQUEST,
                 },
-                code: e.code,
+                code: e.code.into(),
                 message: e.message,
             }
             .into_response(),

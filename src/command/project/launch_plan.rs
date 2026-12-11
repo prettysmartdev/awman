@@ -10,7 +10,11 @@ use crate::{
         session::{AgentName, Session},
         workspace::WorkspaceAccess,
     },
-    engine::{agent::AgentEngine, agent_runtime::AgentRuntimeEngine, git::GitEngine},
+    engine::{
+        agent::{AgentEngine, ResolvedAgent},
+        agent_runtime::AgentRuntimeEngine,
+        git::GitEngine,
+    },
 };
 use std::{path::PathBuf, sync::Arc};
 pub struct LaunchPlanRequest<'a> {
@@ -157,6 +161,21 @@ pub fn preflight_project_agent(
     launch_mode: LaunchMode,
 ) -> Result<(), CommandError> {
     capable(engine.runtime().as_ref())?;
+    let def = engine.resolve_definition(session, agent)?;
+    preflight_project_definition(plan, engine, session, agent, &def, launch_mode)
+}
+
+/// [`preflight_project_agent`] for a caller that already admitted the
+/// agent's `definition`: the definition is never resolved again by name.
+pub fn preflight_project_definition(
+    plan: &ResolvedProjectWorkspace,
+    engine: &AgentEngine,
+    session: &Session,
+    agent: &AgentName,
+    def: &ResolvedAgent,
+    launch_mode: LaunchMode,
+) -> Result<(), CommandError> {
+    capable(engine.runtime().as_ref())?;
     if session.project() != Some(plan.pin())
         || session.effective_config().project_revision() != Some(plan.config_revision())
         || session.effective_config().setup_source() != Some(plan.setup_source())
@@ -164,8 +183,6 @@ pub fn preflight_project_agent(
     {
         return Err(invalid("project plan differs from session pin"));
     }
-    let def = engine.resolve_definition(session, agent)?;
-    super::skills::preflight(session, &def)?;
     let view = ProjectLaunchView::new(
         Arc::new(plan.clone()),
         agent.as_str(),
@@ -173,7 +190,8 @@ pub fn preflight_project_agent(
         plan.access(),
     )
     .map_err(invalid)?;
-    AgentEngine::preflight_project_definition(&view, &def, launch_mode)?;
+    AgentEngine::preflight_project_definition(&view, def, launch_mode)?;
+    super::skills::preflight(session, def)?;
     Ok(())
 }
 
@@ -187,10 +205,30 @@ pub fn admit_launch_plan(
     request: LaunchPlanRequest<'_>,
     launch_mode: LaunchMode,
 ) -> Result<Option<Arc<ResolvedProjectWorkspace>>, CommandError> {
+    admit_launch_plan_for(session, engine, git, request, None, launch_mode)
+}
+
+/// [`admit_launch_plan`] with the request agent's admitted `definition`
+/// (WI 0142), so the plan is checked against exactly what was admitted.
+/// `None` resolves the request's agent by name.
+pub fn admit_launch_plan_for(
+    session: &Session,
+    engine: &AgentEngine,
+    git: &GitEngine,
+    request: LaunchPlanRequest<'_>,
+    definition: Option<&ResolvedAgent>,
+    launch_mode: LaunchMode,
+) -> Result<Option<Arc<ResolvedProjectWorkspace>>, CommandError> {
     let agent = request.agent;
     let plan = resolve_launch_plan(session, engine.runtime().as_ref(), git, request)?;
-    if let (Some(plan), Some(agent)) = (&plan, agent) {
-        preflight_project_agent(plan, engine, session, agent, launch_mode)?;
+    match (&plan, agent, definition) {
+        (Some(plan), Some(agent), Some(def)) => {
+            preflight_project_definition(plan, engine, session, agent, def, launch_mode)?
+        }
+        (Some(plan), Some(agent), None) => {
+            preflight_project_agent(plan, engine, session, agent, launch_mode)?
+        }
+        _ => {}
     }
     Ok(plan)
 }

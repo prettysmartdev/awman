@@ -54,6 +54,9 @@ pub enum FrontendStreamError {
         status: Option<u16>,
         code: String,
         message: String,
+        /// The process exit class of a failed instance start, when the
+        /// daemon sent one (an optional body field: older daemons omit it).
+        exit_code: Option<i32>,
     },
     /// The transport failed; reconnecting may help.
     #[error("frontend socket: {0}")]
@@ -144,6 +147,7 @@ impl FrontendStream {
                         status: Some(status),
                         code: status_code_name(status).into(),
                         message: format!("engine refused the frontend: HTTP {status}"),
+                        exit_code: None,
                     }
                 }));
             }
@@ -165,6 +169,7 @@ impl FrontendStream {
                 status: None,
                 code: "protocol_mismatch".into(),
                 message: format!("daemon did not negotiate {FRONTEND_SUBPROTOCOL}"),
+                exit_code: None,
             });
         }
         Ok(Self { inner })
@@ -272,10 +277,15 @@ fn refusal_from_body(status: Option<u16>, body: &str) -> Option<FrontendStreamEr
         .and_then(|e| e.as_str())
         .unwrap_or(&code)
         .to_string();
+    let exit_code = object
+        .get("exit_code")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|code| i32::try_from(code).ok());
     Some(FrontendStreamError::Refused {
         status,
         code,
         message,
+        exit_code,
     })
 }
 
@@ -287,5 +297,42 @@ fn status_code_name(status: u16) -> &'static str {
         426 => "protocol_mismatch",
         503 => "feature_disabled",
         _ => "refused",
+    }
+}
+
+#[cfg(test)]
+mod refusal_body_tests {
+    use super::*;
+
+    /// The optional `exit_code` of a refusal body is read when a daemon sends
+    /// it and absent (never invented) for an older daemon's `{error, code}`.
+    #[test]
+    fn refusal_exit_codes_are_optional_and_backward_compatible() {
+        let new = refusal_from_body(
+            None,
+            r#"{"code":"invalid_flag_value","error":"bad --set","exit_code":2}"#,
+        );
+        assert!(matches!(
+            new,
+            Some(FrontendStreamError::Refused { ref code, exit_code: Some(2), .. })
+                if code == "invalid_flag_value"
+        ));
+        let old = refusal_from_body(Some(409), r#"{"code":"primary_exists","error":"taken"}"#);
+        assert!(matches!(
+            old,
+            Some(FrontendStreamError::Refused {
+                status: Some(409),
+                exit_code: None,
+                ..
+            })
+        ));
+        let out_of_range = refusal_from_body(None, r#"{"code":"x","exit_code":99999999999}"#);
+        assert!(matches!(
+            out_of_range,
+            Some(FrontendStreamError::Refused {
+                exit_code: None,
+                ..
+            })
+        ));
     }
 }
