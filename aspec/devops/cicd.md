@@ -369,3 +369,10 @@ at the current source, reports blocked and incomplete runs, and cannot infer
 success from a clean summary or an empty evidence directory. Private test Git
 configuration disables automatic background maintenance to prevent commit
 helpers from escaping the owning process lifecycle.
+
+Before contention, stress jobs add the documented public Docker Hub cache to
+the runner's existing Docker mirrors, reload that setting without restarting
+the daemon, and pre-pull the BusyBox and Debian bases. They retain resolved image
+digests and restore the original daemon configuration afterward. Shipped
+Dockerfiles, assertions, TLS policy and registry authentication stay unchanged;
+an unavailable base still fails preparation rather than becoming a clean run.

@@ -66,9 +66,13 @@ jobs:
         run: |
           cargo xtask test install-runner
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends stress-ng openssh-server
+          sudo apt-get install -y --no-install-recommends stress-ng openssh-server perl
           cargo xtask fixtures fetch --tier boundary
           cargo xtask ci sweep --init
+      - name: Prepare public Docker bases before contention
+        env:
+          REPETITION: ${{ matrix.run }}
+        run: bash ci/docker-mirror.sh prepare "flake/run$REPETITION"
       - name: Reuse the full gate's exact test archive for every repetition
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -102,6 +106,9 @@ jobs:
       - name: Sweep owned resources
         if: ${{ always() }}
         run: cargo xtask ci sweep
+      - name: Restore the runner Docker registry configuration
+        if: ${{ always() }}
+        run: bash ci/docker-mirror.sh cleanup
       - name: Record setup failures even if no test invocation started
         if: ${{ always() }}
         env:

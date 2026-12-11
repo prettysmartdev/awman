@@ -73,9 +73,13 @@ const HEAD: &str = r####"  full:
         run: |
           cargo xtask test install-runner
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends stress-ng openssh-server
+          sudo apt-get install -y --no-install-recommends stress-ng openssh-server perl
           cargo xtask fixtures fetch --tier boundary
           cargo xtask ci sweep --init
+      - name: Prepare public Docker bases before contention
+        env:
+          REPETITION: ${{ matrix.run }}
+        run: bash ci/docker-mirror.sh prepare "flake/run$REPETITION"
       - name: Reuse the full gate's exact test archive for every repetition
         uses: @@DOWNLOAD@@
         with:
@@ -109,6 +113,9 @@ const HEAD: &str = r####"  full:
       - name: Sweep owned resources
         if: ${{ always() }}
         run: cargo xtask ci sweep
+      - name: Restore the runner Docker registry configuration
+        if: ${{ always() }}
+        run: bash ci/docker-mirror.sh cleanup
       - name: Record setup failures even if no test invocation started
         if: ${{ always() }}
         env:
@@ -509,6 +516,38 @@ fn sandbox_coverage(m: &Manifest) -> Result<String> {
 
 #[cfg(test)]
 mod sbx_tests {
+    #[test]
+    fn stress_prepares_bases_before_contention_and_always_restores_runner_policy() {
+        let m = crate::manifest::load(&crate::gates::root()).unwrap();
+        let workflow = super::render(&m).unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&workflow).unwrap();
+        let job = &yaml["jobs"]["flake-repeat"];
+        assert_eq!(job["timeout-minutes"].as_u64(), Some(60));
+        assert_eq!(
+            job["strategy"]["matrix"]["run"]
+                .as_sequence()
+                .unwrap()
+                .len(),
+            5
+        );
+        let steps = job["steps"].as_sequence().unwrap();
+        let position = |name: &str| {
+            steps
+                .iter()
+                .position(|step| step["name"].as_str() == Some(name))
+                .unwrap()
+        };
+        let prepare = position("Prepare public Docker bases before contention");
+        let stress =
+            position("Run every hosted tier once with a recorded shuffle seed under contention");
+        let restore = position("Restore the runner Docker registry configuration");
+        assert!(prepare < stress && stress < restore);
+        assert_eq!(steps[restore]["if"].as_str(), Some("${{ always() }}"));
+        let command = steps[stress]["run"].as_str().unwrap();
+        assert!(command.contains("--cpu-load 90 --timeout 55m"));
+        assert!(command.contains("--tier unit --tier component --tier boundary"));
+    }
+
     #[test]
     fn provisioned_sbx_cell_has_all_grants_private_inputs_and_verified_payload() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
