@@ -141,9 +141,8 @@ impl SessionResponse {
     /// `{stage, message}` of the setup snapshot it serves.
     ///
     /// `setup_error` comes from the same snapshot as `setup` (the live bus,
-    /// else setup_state.json). Setup persists the row's `failed` status
-    /// before it writes setup_state.json, so reading the error from disk
-    /// alone could report `failed` without its error in between.
+    /// else setup_state.json). Setup persists the complete terminal snapshot
+    /// before the row advertises completion; both projections retain its reason.
     fn new(state: &AppState, row: SessionRecord, labels: Labels) -> Self {
         let mut setup = state
             .setup_buses
