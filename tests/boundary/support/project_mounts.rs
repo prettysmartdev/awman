@@ -572,11 +572,12 @@ pub async fn prove_custom_agent_async(proof: &Proof<'_>) {
     let define = |workspace: &str| {
         std::fs::write(
             &path,
+            // `{SYNTHETIC_AGENT:?}` quotes this fixed ASCII script as a valid
+            // TOML basic string; the guest driver cannot use dev-dependencies.
             format!(
                 "schema = 1\ndisplay_name = \"Synthetic\"\n[run]\n\
-                 command = [\"/bin/sh\", \"-c\", {}, \"synthetic-agent\"]\n\
-                 non_interactive = \"--print\"\n{workspace}[image]\ninstall = [\"true\"]\n",
-                serde_json::to_string(SYNTHETIC_AGENT).unwrap()
+                 command = [\"/bin/sh\", \"-c\", {SYNTHETIC_AGENT:?}, \"synthetic-agent\"]\n\
+                 non_interactive = \"--print\"\n{workspace}[image]\ninstall = [\"true\"]\n"
             ),
         )
         .unwrap();
