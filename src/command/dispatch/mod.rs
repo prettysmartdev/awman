@@ -49,6 +49,8 @@ pub mod parsed_input;
 pub mod projections;
 pub mod resolved;
 pub mod runtime_context;
+#[cfg(test)]
+mod session_snapshot_tests;
 
 pub use engines::{credential_refresh_monitor, Engines};
 pub use frontend_action::FrontendAction;
@@ -593,6 +595,31 @@ impl<F: CommandFrontend> Dispatch<F> {
     /// Canonicalise, resolve, look up, call: every per-command decision lives
     /// behind [`CommandSpec::build`], in the command's own `from_input`.
     pub fn build_command(&self, path: &[&str]) -> Result<BuiltCommand, CommandError> {
+        let session = self
+            .session
+            .try_read()
+            .map_err(|_| CommandError::Other("session is write-locked".into()))?
+            .clone();
+        self.build_command_from_session(path, session)
+    }
+
+    /// A replaced command can still be publishing its outcome. Its brief
+    /// session write must not refuse the next invocation. Copy the snapshot
+    /// asynchronously, without holding a session lock during construction.
+    async fn build_command_for_run(&self, path: &[&str]) -> Result<BuiltCommand, CommandError> {
+        let session = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Err(CommandError::Aborted),
+            session = self.session.read() => session.clone(),
+        };
+        self.build_command_from_session(path, session)
+    }
+
+    fn build_command_from_session(
+        &self,
+        path: &[&str],
+        mut session: Session,
+    ) -> Result<BuiltCommand, CommandError> {
         let canonical: Vec<&str> = self.catalogue.canonical_path(path).into_iter().collect();
         let spec = self
             .catalogue
@@ -600,13 +627,6 @@ impl<F: CommandFrontend> Dispatch<F> {
             .ok_or_else(|| CommandError::unknown_command(path))?;
         let flags = ResolvedFlags::resolve(&self.frontend, &canonical, spec)?;
         let args = ResolvedArgs::resolve(&self.frontend, &canonical, spec.arguments)?;
-        // Read the session from the shared state so every command operates
-        // in the correct working directory (tab-specific in the TUI).
-        let mut session = self
-            .session
-            .try_read()
-            .map_err(|_| CommandError::Other("session is write-locked".into()))?
-            .clone();
         self.engines.inherit_process_settings(&mut session)?;
         self.apply_set_overrides(&canonical, &mut session)?;
         self.engines
@@ -818,7 +838,7 @@ impl<F: DispatchFrontend> Dispatch<F> {
                 .prepared(source, run, self.cancel.clone()),
             )
         } else {
-            self.build_command(path)?
+            self.build_command_for_run(path).await?
         };
 
         // Decision Q3: `SessionState` is the ruling record of what a session
