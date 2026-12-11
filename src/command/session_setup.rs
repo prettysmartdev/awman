@@ -1157,6 +1157,7 @@ mod terminal_persistence_tests {
             serde_json::to_value(saved.error).unwrap(),
             serde_json::to_value(snapshot.error).unwrap()
         );
+        drop(store);
         sandbox.finish();
     }
 }
