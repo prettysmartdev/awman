@@ -1,6 +1,6 @@
 //! Controller wiring at the CLI boundary, using only the registered fault world.
 use super::*;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const DECISION: &str = "2026-10-01T09:57:00.000+00:00";
 
@@ -156,6 +156,9 @@ fn unacquired_runner_has_no_fast_queue_and_retry_exhaustion_survives_resume() {
     assert!(ledger.contains("hosted.job.acquisition-wait"));
 }
 
+// The release driver runs on the release Mac and handles SIGINT/SIGTERM only on
+// Unix (`release::interrupt_flag`); Windows has no interrupt contract to test.
+#[cfg(unix)]
 #[test]
 fn ctrl_c_acknowledges_while_a_transfer_is_held_and_keeps_completed_work_for_resume() {
     let w = W::new("pipeline::reliability::interrupt");
@@ -182,7 +185,7 @@ fn ctrl_c_acknowledges_while_a_transfer_is_held_and_keeps_completed_work_for_res
         "collect: native native.linux-x64: staging",
         Duration::from_secs(15),
     );
-    let at = Instant::now();
+    let at = std::time::Instant::now();
     child.interrupt();
     let text = child.wait_for_stdout("interrupt received; stopping", Duration::from_secs(2));
     assert!(at.elapsed() < Duration::from_secs(2), "ack delayed");
