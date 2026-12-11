@@ -229,23 +229,30 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_hunt_is_an_error_not_a_pass() {
-        let d = tempfile::tempdir().unwrap();
-        let out = d.path().join("r.md");
-        let result = run(&[
-            "--in".into(),
-            d.path().to_string_lossy().into_owned(),
-            "--out".into(),
-            out.to_string_lossy().into_owned(),
-            "--runs".into(),
-            "5".into(),
-        ])
-        .unwrap();
-        assert_eq!(result, ExitCode::FAILURE);
-        let report = std::fs::read_to_string(out).unwrap();
-        assert!(report.contains("0/5 complete passing repetitions"));
-        assert!(report.contains("run5: incomplete or nonpassing"));
-        assert!(!report.contains("No intermittent or failing tests"));
+    fn empty_and_preparation_only_hunts_are_errors_not_passes() {
+        for preparations in [0, 5] {
+            let d = tempfile::tempdir().unwrap();
+            for repetition in 1..=preparations {
+                let dir = d.path().join(format!("run{repetition}"));
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::write(dir.join("preparation.txt"), "job_status=failure\n").unwrap();
+            }
+            let out = d.path().join("r.md");
+            let result = run(&[
+                "--in".into(),
+                d.path().to_string_lossy().into_owned(),
+                "--out".into(),
+                out.to_string_lossy().into_owned(),
+                "--runs".into(),
+                "5".into(),
+            ])
+            .unwrap();
+            assert_eq!(result, ExitCode::FAILURE);
+            let report = std::fs::read_to_string(out).unwrap();
+            assert!(report.contains("0/5 complete passing repetitions"));
+            assert!(report.contains("run5: incomplete or nonpassing"));
+            assert!(!report.contains("No intermittent or failing tests"));
+        }
     }
 
     #[test]

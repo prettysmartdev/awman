@@ -75,7 +75,15 @@ jobs:
           name: test-archive-nightly-gate-linux-x64-default
           path: archive
       - name: Verify the downloaded archive
-        run: cargo xtask ci digest verify --file archive/digests.json
+        env:
+          ARCHIVE_SHA256: ${{ needs.full.outputs.linux_x64_default_archive_sha256 }}
+          EXPECTED_SHA256: ${{ needs.full.outputs.linux_x64_default_expected_sha256 }}
+          BINARY_SHA256: ${{ needs.full.outputs.linux_x64_default_binary_sha256 }}
+        run: |
+          cargo xtask ci digest verify --file archive/digests.json \
+            --expect "archive=$ARCHIVE_SHA256" \
+            --expect "expected=$EXPECTED_SHA256" \
+            --expect "binary=$BINARY_SHA256"
       - name: Run every hosted tier once with a recorded shuffle seed under contention
         env:
           REPETITION: ${{ matrix.run }}
@@ -94,6 +102,16 @@ jobs:
       - name: Sweep owned resources
         if: ${{ always() }}
         run: cargo xtask ci sweep
+      - name: Record setup failures even if no test invocation started
+        if: ${{ always() }}
+        env:
+          REPETITION: ${{ matrix.run }}
+          RESULT: ${{ job.status }}
+        run: |
+          mkdir -p "flake/run$REPETITION"
+          printf 'source=%s\nrun=%s\nattempt=%s\nrepetition=%s\njob_status=%s\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$REPETITION" "$RESULT" \
+            > "flake/run$REPETITION/preparation.txt"
       - name: Retain every repetition including incomplete and blocked evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

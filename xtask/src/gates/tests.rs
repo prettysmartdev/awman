@@ -948,3 +948,44 @@ fn hosted_soak_gets_only_its_explicitly_required_network_resources() {
         assert!(!cell.host_resources.contains("public-network"));
     }
 }
+
+#[test]
+fn stress_archives_get_independent_build_digests_across_the_workflow_call() {
+    let outputs: BTreeMap<_, _> = render::workflows::outputs(&manifest())
+        .unwrap()
+        .into_iter()
+        .collect();
+    let ci: serde_yaml::Value = serde_yaml::from_str(&outputs[".github/workflows/ci.yml"]).unwrap();
+    let nightly: serde_yaml::Value =
+        serde_yaml::from_str(&outputs[".github/workflows/nightly.yml"]).unwrap();
+    let verifier = nightly["jobs"]["flake-repeat"]["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Verify the downloaded archive"))
+        .unwrap();
+    for (name, env) in [
+        ("archive", "ARCHIVE_SHA256"),
+        ("expected", "EXPECTED_SHA256"),
+        ("binary", "BINARY_SHA256"),
+    ] {
+        let key = format!("{name}_sha256");
+        let exported = format!("linux_x64_default_{key}");
+        assert_eq!(
+            ci["jobs"]["build-linux-x64-default"]["outputs"][&key].as_str(),
+            Some(format!("${{{{ steps.digests.outputs.{key} }}}}").as_str())
+        );
+        assert_eq!(
+            ci["on"]["workflow_call"]["outputs"][&exported]["value"].as_str(),
+            Some(format!("${{{{ jobs.build-linux-x64-default.outputs.{key} }}}}").as_str())
+        );
+        assert_eq!(
+            verifier["env"][env].as_str(),
+            Some(format!("${{{{ needs.full.outputs.{exported} }}}}").as_str())
+        );
+        assert!(verifier["run"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--expect \"{name}=${env}\"")));
+    }
+}

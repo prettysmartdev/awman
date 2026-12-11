@@ -43,6 +43,15 @@ on:
       verdict:
         description: passed, failed or blocked
         value: ${{ jobs.gate.outputs.verdict }}
+      linux_x64_default_archive_sha256:
+        description: Independent Linux x64 default test archive digest
+        value: ${{ jobs.build-linux-x64-default.outputs.archive_sha256 }}
+      linux_x64_default_expected_sha256:
+        description: Independent Linux x64 default test inventory digest
+        value: ${{ jobs.build-linux-x64-default.outputs.expected_sha256 }}
+      linux_x64_default_binary_sha256:
+        description: Independent Linux x64 default debug executable digest
+        value: ${{ jobs.build-linux-x64-default.outputs.binary_sha256 }}
 
 # Read-only by default; no job in this file holds a write scope.
 permissions:

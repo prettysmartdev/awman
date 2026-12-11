@@ -195,6 +195,11 @@ report, plus:
 - `flake-hunt`: hosted tiers five times with recorded shuffle seeds under CPU
   contention; any intermittent failure opens a `flaky-test` issue with its
   failure record.
+  Each repetition verifies the archive, inventory and debug executable against
+  digests exported by the full gate's build job through reusable-workflow
+  outputs, independently of the downloaded digest file. Setup failures retain
+  preparation status; absence of actual run/JUnit evidence remains incomplete
+  and fails the five-repetition verdict.
 - `seeded-defects`: runs known defects from `ci/seeded-defects/` against an
   isolated clean-HEAD baseline and patched checkout. Fresh JUnit output detects
   product failures; each run retains `seeded-defects.evidence`. Compiler
