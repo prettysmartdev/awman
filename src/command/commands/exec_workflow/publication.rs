@@ -35,15 +35,14 @@ pub(crate) fn capture_sources(
         .filter(|r| r.is_git)
         .map(|r| {
             let source = git.capture_workflow_git_source(&r.host_path)?;
-            let remotes = git
-                .remote_names(&r.host_path)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|name| {
-                    let url = git.remote_effective_url(&r.host_path, &name)?;
-                    Some((name, url))
-                })
-                .collect();
+            // A failed Git query is an error: pinning an empty remote set would
+            // later deny publication with a misleading remote mismatch.
+            let mut remotes = std::collections::BTreeMap::new();
+            for name in git.remote_names(&r.host_path)? {
+                if let Some(url) = git.try_remote_effective_url(&r.host_path, &name)? {
+                    remotes.insert(name, url);
+                }
+            }
             Ok((r.binding, CapturedGitSource { source, remotes }))
         })
         .collect()
@@ -144,7 +143,7 @@ pub(crate) fn build(
     }
     let raw = engines
         .git_engine
-        .remote_effective_url(&repo.host_path, remote_name)
+        .try_remote_effective_url(&repo.host_path, remote_name)?
         .ok_or_else(|| denial(PublicationDenial::NoRemote))?;
     if crate::data::git_transport::SafeRemote::url_has_credentials(&raw)
         || crate::data::git_transport::SafeRemote::url_has_parameters(&raw)
@@ -190,7 +189,7 @@ pub(crate) fn build(
     }
     let branch = engines
         .git_engine
-        .current_branch(&repo.host_path)
+        .try_current_branch(&repo.host_path)?
         .ok_or_else(|| denial(PublicationDenial::DirtyCheckout))?;
     engines
         .git_engine

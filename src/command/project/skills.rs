@@ -36,7 +36,7 @@ pub fn discover(
 /// Refuse a required delivery before launch allocation. Sandbox project
 /// capability is checked by resolve_launch_plan, before reaching this helper.
 pub fn preflight(session: &Session, def: &AgentDefinition) -> Result<(), CommandError> {
-    if let (Some(pin), Some(native)) = (session.project(), &def.skills_mount) {
+    if let Some(pin) = session.project() {
         let dirs = SkillDirs::from_setup_root(session.env(), &pin.setup_root)?;
         // The launch cwd is the primary root or its subdirectory.
         let cwd = pin
@@ -55,10 +55,10 @@ pub fn preflight(session: &Session, def: &AgentDefinition) -> Result<(), Command
         );
         // Only the refusal matters here; the engine derives the masks again
         // when it assembles the launch's mounts.
-        dirs.repository_discovery(
+        dirs.repository_discovery_for(
             &directories,
             def.repo_skill_discovery.as_deref(),
-            std::path::Path::new(native),
+            def.skills_mount.as_deref().map(std::path::Path::new),
         )?;
     }
     if !discover(session, false, &[])?.files.is_empty() && def.skills_mount.is_none() {

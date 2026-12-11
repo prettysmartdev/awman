@@ -689,6 +689,13 @@ skill. Explicit `skill(name)` and `skill(*)` overlays can add global skills
 that are not shadowed by the selected source. For details on global and pulled
 libraries, see [Skills](#skills).
 
+Primary and secondary repositories may each contain skill folders, but only the
+selected setup source is a skill source: mounting a repository never merges its
+skills. Choosing a different primary entry for a tab also chooses that entry's
+setup source when setup is primary-repository-owned. Skills are delivered
+without any change to the repository folders; awman hides competing folders
+from the agent for that session only.
+
 Agent settings are copied into private session directories. Changes in a session
 do not modify your host settings. Awman copies supported configuration and
 customizations, leaving out unrelated host history, caches, databases and daemon
@@ -730,9 +737,11 @@ inside a repository (for example `.claude/skills` for Claude, OpenCode,
 Cursor, Copilot and Cline; `.codex/skills` and `.agents/skills` for Codex;
 `.opencode/skill` for OpenCode; `.github/skills` for Copilot) in every bound
 repository and in each folder between a repository root and the working
-directory. A custom agent is checked against all of these. A competing folder
-that is not the selected source makes that launch unsupported; awman reports
-the refusal rather than using that repository's skills. Named
+directory. A custom agent is checked against all of these, even when it declares
+no `skills_dir`. For the built-in agents awman hides a competing folder from
+the agent for that session. A custom agent whose discovery rules awman cannot
+know is refused with an explanation before anything starts, rather than using
+that repository's skills. Named
 project ACP and sandbox launches are also unsupported.
 
 awman tells the agent, in its system prompt, the project's name, each repository's path and whether it is writable, the current directory, the setup source and, with project-owned setup, which setup files it can edit. Your context and workflow instructions follow.
@@ -748,17 +757,18 @@ An agent must be able to receive that description. It must also be able to open 
 | `opencode`, `opencode-v2`, `cursor` | Not supported |
 | [Custom agents](15-custom-agents.md) | Depends on the definition, below |
 
-A custom agent declares how it opens extra directories:
+A custom agent works in a named project by default. Nothing needs declaring: awman mounts every repository, starts the agent in the right directory and tells it about the project. Only `projects = false` opts out, and a definition can say how its CLI is told about the extra directories:
 
 ```toml
 [workspace]
+projects = true              # the default; false refuses every named-project launch
 additional_dirs = "flag"
 additional_dirs_flag = "--add-dir"
 ```
 
-`additional_dirs` is `flag` (awman repeats the long flag once for each directory), `unrestricted` (the agent can already open any mounted directory), or `unsupported` (the default). The definition also needs a [system prompt delivery](15-custom-agents.md#system_prompt) other than `none`; one that delivers through an `AGENTS.md` directory needs `additional_dirs = "flag"`. As with any definition change, you approve it again.
+`additional_dirs` is `flag` (awman repeats the long flag once for each directory), or `unrestricted` / `unsupported` (the default) when the agent takes no directory argument and simply reads what is mounted. Neither of those disables projects. A definition whose [system prompt delivery](15-custom-agents.md#system_prompt) is `none` or missing still receives the project description, at the start of its first prompt. A delivery through an `AGENTS.md` directory needs `additional_dirs = "flag"`. Over [ACP](#acp-launch-mode), a custom agent receives the directories as the session's working directory and additional directories. As with any definition change, you approve it again.
 
-An unsupported combination stops before the agent starts, with `agent <name> cannot access the required project directories` or `project prompt cannot be delivered to <name>: <reason>`. Use another agent. The built-in agents that offer [ACP mode](#acp-launch-mode) cannot use it in a named project; use stdio mode. See also [runtime support](11-runtimes.md#projects-and-runtimes).
+A launch that cannot work stops before the agent starts: `agent <name> cannot access the required project directories`, `project prompt cannot be delivered to <name>: <reason>`, or, for `projects = false`, an `agent_projects_disabled` refusal that names the definition file. Use another agent. The built-in agents that offer [ACP mode](#acp-launch-mode) cannot use it in a named project; use stdio mode. See also [runtime support](11-runtimes.md#projects-and-runtimes).
 
 ### Planning, read-only runs and worktrees
 

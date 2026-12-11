@@ -1112,14 +1112,48 @@ pub struct AutomationTable {
     pub adapter: crate::data::automation::AutomationAdapterKind,
 }
 
-/// Directory access is an approved custom-definition capability, never inferred.
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+/// The `[workspace]` table of a custom definition (schema 1).
+///
+/// `projects` is the one named-project switch: omitted (or the whole table
+/// omitted) it is `true`, and only an explicit `projects = false` opts the
+/// agent out of every named-project launch. `additional_dirs` only describes
+/// how the CLI is *told* about the other mounted directories; it is never a
+/// second opt-out. With projects enabled, a missing or legacy
+/// `"unsupported"` value means the agent reads the mounted directories
+/// without any extra argument (awman never guesses a flag).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceTable {
+    /// Named-project eligibility. Serde and [`Default`] agree on `true`.
+    #[serde(default = "projects_default")]
+    pub projects: bool,
     #[serde(default)]
     pub additional_dirs: AdditionalDirectories,
+    #[serde(default)]
     pub additional_dirs_flag: Option<String>,
 }
+
+/// The value of an omitted `workspace.projects`.
+const fn projects_default() -> bool {
+    true
+}
+
+impl Default for WorkspaceTable {
+    /// What an omitted `[workspace]` table means: projects enabled, no
+    /// directory argument declared. Kept equal to the serde defaults so a
+    /// generated or test-built definition matches a parsed one.
+    fn default() -> Self {
+        Self {
+            projects: projects_default(),
+            additional_dirs: AdditionalDirectories::default(),
+            additional_dirs_flag: None,
+        }
+    }
+}
+
+/// How a custom CLI is told about additional mounted directories.
+/// `Unsupported` is the legacy spelling of "no directory argument": it does
+/// not disable named projects (`workspace.projects = false` does).
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AdditionalDirectories {
@@ -1127,4 +1161,81 @@ pub enum AdditionalDirectories {
     Unrestricted,
     #[default]
     Unsupported,
+}
+
+#[cfg(test)]
+mod workspace_projects_tests {
+    //! WI 0142 §3a: `workspace.projects` parses to `true` unless it is the
+    //! explicit boolean `false`, for serde and `Default` alike.
+    use super::*;
+
+    const BASE: &str = "schema = 1\ndisplay_name = \"Pi\"\n[run]\ncommand = [\"pi\"]\n\
+                        [image]\ninstall = [\"true\"]\n";
+
+    fn parse(extra: &str) -> Result<AgentDefinitionFile, String> {
+        toml::from_str(&format!("{BASE}{extra}")).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn projects_defaults_to_true_and_only_explicit_false_disables() {
+        for (source, expected) in [
+            ("", true),
+            ("[workspace]\n", true),
+            ("[workspace]\nprojects = true\n", true),
+            ("[workspace]\nprojects = false\n", false),
+            ("[workspace]\nadditional_dirs = \"unsupported\"\n", true),
+            ("[workspace]\nadditional_dirs = \"unrestricted\"\n", true),
+            (
+                "[workspace]\nadditional_dirs = \"flag\"\nadditional_dirs_flag = \"--add-dir\"\n",
+                true,
+            ),
+        ] {
+            let file = parse(source).unwrap_or_else(|e| panic!("{source:?}: {e}"));
+            assert_eq!(file.workspace.projects, expected, "{source:?}");
+            assert!(
+                file.validate().is_empty(),
+                "{source:?}: {:?}",
+                file.validate()
+            );
+        }
+        // The omitted table is the programmatic default, field for field.
+        assert_eq!(parse("").unwrap().workspace, WorkspaceTable::default());
+        assert_eq!(
+            parse("[workspace]\n").unwrap().workspace,
+            WorkspaceTable::default()
+        );
+        assert!(WorkspaceTable::default().projects);
+    }
+
+    #[test]
+    fn projects_must_be_a_boolean_and_unknown_keys_stay_rejected() {
+        for value in ["\"false\"", "\"true\"", "0", "1", "[]", "{}", "\"no\""] {
+            let error = parse(&format!("[workspace]\nprojects = {value}\n")).unwrap_err();
+            assert!(error.contains("boolean"), "{value}: {error}");
+        }
+        for unknown in ["project = true\n", "projects = true\nextra = 1\n"] {
+            let error = parse(&format!("[workspace]\n{unknown}")).unwrap_err();
+            assert!(error.contains("unknown field"), "{unknown}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_flag_declaration_is_validated_whatever_projects_says() {
+        for projects in ["", "projects = true\n", "projects = false\n"] {
+            let problems = |rest: &str| {
+                parse(&format!("[workspace]\n{projects}{rest}"))
+                    .unwrap()
+                    .validate()
+            };
+            assert!(problems("additional_dirs = \"flag\"\n")
+                .iter()
+                .any(|p| p.contains("additional_dirs_flag must be a long CLI flag")));
+            assert!(
+                !problems("additional_dirs = \"flag\"\nadditional_dirs_flag = \"-d\"\n").is_empty()
+            );
+            assert!(problems("additional_dirs_flag = \"--add-dir\"\n")
+                .iter()
+                .any(|p| p.contains("requires additional_dirs = flag")));
+        }
+    }
 }

@@ -2,6 +2,7 @@ mod audit;
 mod chat_exec;
 mod config_cli;
 mod context;
+mod custom_agents;
 pub(crate) mod journeys;
 mod launch_plan;
 mod membership;

@@ -421,6 +421,7 @@ async fn remediation_inherits_workflow_progress_and_invocation() {
                     agent: AgentName::new("claude").unwrap(),
                     model: None,
                     extra_overlays: None,
+                    command_mounts: Vec::new(),
                     repo: None,
                     repos: None,
                 },
@@ -819,6 +820,11 @@ async fn final_review_scenario(
             .unwrap();
         if let Some(event) = &report {
             let sender = trace.lock().unwrap().reports[&name].clone();
+            // A completion report counts only once the agent was seen
+            // working (`CompletionArm`).
+            if matches!(event, StuckEvent::Reported(_)) {
+                sender.send(reported(ProgramState::Working, None)).unwrap();
+            }
             sender.send(event.clone()).unwrap();
         }
     }
@@ -1012,6 +1018,27 @@ async fn final_parallel_review_waits_for_resumed_agent_to_finish_again() {
             .unwrap();
     };
 
+    // A startup `idle`/`done` from every final agent is not a finished
+    // review candidate (#139): no board with Finish opens before any work.
+    send(&first, ProgramState::Idle);
+    send(&second, ProgramState::Done);
+    let mut seen = std::collections::HashSet::new();
+    while seen.len() < 2 {
+        let (name, _) = tokio::time::timeout(Duration::from_secs(5), statuses_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        seen.insert(name);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), boards_rx.recv())
+            .await
+            .is_err(),
+        "a startup idle/done made the final group ready for review"
+    );
+
+    send(&first, ProgramState::Working);
+    send(&second, ProgramState::Working);
     send(&first, ProgramState::Done);
     send(&second, ProgramState::Idle);
     assert_eq!(
@@ -1522,12 +1549,17 @@ struct CountdownFrontend {
     cancel: Arc<Mutex<HashSet<String>>>,
     requests: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<EngineRequest>>>>,
     closing: Arc<std::sync::atomic::AtomicBool>,
+    /// Steps whose countdown the user answers "act now" on its next tick.
+    advance: Arc<Mutex<HashSet<String>>>,
 }
 
 impl CountdownFrontend {
     fn tick(&mut self, step_name: &str) -> YoloTickOutcome {
         if self.cancel.lock().unwrap().remove(step_name) {
             return YoloTickOutcome::Cancel;
+        }
+        if self.advance.lock().unwrap().remove(step_name) {
+            return YoloTickOutcome::AdvanceNow;
         }
         let _ = self.events.send(format!("tick:{step_name}"));
         YoloTickOutcome::Continue
@@ -1595,6 +1627,12 @@ impl WorkflowFrontend for CountdownFrontend {
     }
     fn parallel_step_yolo_countdown_finished(&mut self, step_name: &str) {
         let _ = self.events.send(format!("finished:{step_name}"));
+    }
+    fn report_step_interactive_launch(&mut self, step: &WorkflowStep, _: &str, _: Option<&str>) {
+        let _ = self.events.send(format!("launch:{}", step.name));
+    }
+    fn report_container_exited(&mut self, exit_code: i32) {
+        let _ = self.events.send(format!("exited:{exit_code}"));
     }
     fn report_step_status(&mut self, _: &WorkflowStep, _: WorkflowStepStatus) {}
     fn report_workflow_completed(&mut self, _: &WorkflowOutcome) {}
@@ -1684,6 +1722,7 @@ impl CountdownScenario {
                     cancel: cancel.clone(),
                     requests: requests.clone(),
                     closing: closing.clone(),
+                    advance: Arc::new(Mutex::new(HashSet::new())),
                 }),
                 agent_factory: Box::new(Runtime {
                     trace: trace.clone(),
@@ -1774,7 +1813,8 @@ async fn dismissed_countdown_stays_gone_until_a_new_done(s: TestSandbox, paralle
     let mut run = CountdownScenario::start(&s, parallel).await;
     let quiet = Duration::from_millis(400);
 
-    run.report("build", reported(Done, None));
+    run.report("build", reported(Working, None));
+    run.report("build", reported(Done, Some("all done")));
     next_event(&mut run.events, "started:build").await;
     next_event(&mut run.events, "tick:build").await;
 
@@ -1784,7 +1824,7 @@ async fn dismissed_countdown_stays_gone_until_a_new_done(s: TestSandbox, paralle
     next_event(&mut run.events, "finished:build").await;
     run.set_interacting(false);
 
-    run.report("build", reported(Done, None));
+    run.report("build", reported(Done, Some("all done")));
     run.report("build", reported(Done, Some("still done")));
     let seen = events_within(&mut run.events, quiet).await;
     assert!(
@@ -1792,9 +1832,10 @@ async fn dismissed_countdown_stays_gone_until_a_new_done(s: TestSandbox, paralle
         "a repeated report re-armed the dismissed countdown: {seen:?}"
     );
 
-    // The agent works again and reports a new `done`: that one counts down.
+    // The agent works again and reports `done` again — word for word the
+    // report the user dismissed: a fresh transition, so it counts down.
     run.report("build", reported(Working, None));
-    run.report("build", reported(Done, None));
+    run.report("build", reported(Done, Some("all done")));
     next_event(&mut run.events, "started:build").await;
     next_event(&mut run.events, "tick:build").await;
 
@@ -1848,6 +1889,8 @@ async fn parallel_countdowns_are_per_agent_and_defer_only_their_start() {
     ));
     let quiet = Duration::from_millis(400);
     let mut run = CountdownScenario::start(&s, true).await;
+    run.report("build", reported(Working, None));
+    run.report("lint", reported(Working, None));
     run.report("build", reported(Done, None));
     run.report("lint", reported(Done, None));
     next_event(&mut run.events, "started:build").await;
@@ -1872,4 +1915,607 @@ async fn parallel_countdowns_are_per_agent_and_defer_only_their_start() {
     next_event(&mut run.events, "started:build").await;
     next_event(&mut run.events, "tick:build").await;
     run.finish(s).await;
+}
+
+/// #139: an agent that settles `idle`/`done` at startup — before it was ever
+/// seen working — arms nothing; once it worked, its `done` counts down once,
+/// and identical repeats inside that transition neither restart nor stack a
+/// second countdown.
+async fn startup_idle_never_arms_a_completion_countdown(s: TestSandbox, parallel: bool) {
+    use ProgramState::{Done, Idle, Working};
+    let mut run = CountdownScenario::start(&s, parallel).await;
+    let quiet = Duration::from_millis(400);
+
+    run.report("build", reported(Idle, None));
+    run.report("build", reported(Done, Some("ready")));
+    let seen = events_within(&mut run.events, quiet).await;
+    assert!(
+        !seen
+            .iter()
+            .any(|e| e == "started:build" || e == "tick:build"),
+        "a startup report armed a completion countdown: {seen:?}"
+    );
+
+    run.report("build", reported(Working, None));
+    run.report("build", reported(Done, Some("finished")));
+    next_event(&mut run.events, "started:build").await;
+    next_event(&mut run.events, "tick:build").await;
+    run.report("build", reported(Done, Some("finished")));
+    run.report("build", reported(Done, Some("finished, really")));
+    let seen = events_within(&mut run.events, quiet).await;
+    assert!(
+        seen.iter().any(|e| e == "tick:build")
+            && !seen
+                .iter()
+                .any(|e| e == "started:build" || e == "finished:build"),
+        "a repeated report restarted the running countdown: {seen:?}"
+    );
+    run.finish(s).await;
+}
+
+#[tokio::test]
+async fn startup_idle_never_arms_a_sequential_completion_countdown() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::startup_idle_never_arms_a_sequential_completion_countdown",
+    ));
+    startup_idle_never_arms_a_completion_countdown(s, false).await;
+}
+
+#[tokio::test]
+async fn startup_idle_never_arms_a_parallel_completion_countdown() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::startup_idle_never_arms_a_parallel_completion_countdown",
+    ));
+    startup_idle_never_arms_a_completion_countdown(s, true).await;
+}
+
+/// The pure completion rule, per execution: startup idle is withheld, a
+/// dismissal covers its transition only (display-only updates included), the
+/// agent working again — reported or only seen by the tracker's epoch —
+/// re-arms the next `done` even with identical text, and a fresh execution
+/// inherits nothing.
+#[test]
+fn completion_arm_is_execution_scoped() {
+    use program_status::{CompletionArm, ReportAdmission::*};
+    use ProgramState::{Blocked, Done, Idle, Working};
+    let status = |state, msg: Option<&str>| EffectiveStatus {
+        state,
+        kind: None,
+        progress: None,
+        msg: msg.map(str::to_string),
+        app: None,
+        id: None,
+    };
+    let done = status(Done, Some("all done"));
+    let mut arm = CompletionArm::new();
+    assert_eq!(arm.admit(Some(&status(Idle, None)), Some(0)), BeforeWorking);
+    assert_eq!(arm.admit(Some(&done), Some(0)), BeforeWorking);
+    assert_eq!(arm.admit(Some(&status(Blocked, None)), Some(0)), Act);
+    assert_eq!(arm.admit(Some(&status(Working, None)), Some(1)), Act);
+    assert_eq!(arm.admit(Some(&done), Some(1)), Act);
+
+    arm.dismiss(CountdownKind::AgentDone, Some(&done), Some(1));
+    assert_eq!(arm.admit(Some(&done), Some(1)), DismissedRepeat);
+    assert_eq!(
+        arm.admit(Some(&status(Done, Some("still"))), Some(1)),
+        DismissedRepeat
+    );
+    // Settling from the dismissed `done` to `idle`, with no work between, is
+    // the same completion transition: it never re-arms (review A3).
+    assert_eq!(
+        arm.admit(Some(&status(Idle, None)), Some(1)),
+        DismissedRepeat
+    );
+    // Working the report stream never published: the tracker saw it.
+    assert_eq!(arm.admit(Some(&done), Some(2)), Act);
+
+    arm.dismiss(CountdownKind::AgentDone, Some(&done), None);
+    assert_eq!(arm.admit(Some(&status(Working, None)), None), Act);
+    assert_eq!(arm.admit(Some(&done), None), Act);
+
+    // A silence countdown has no report to hold back.
+    arm.dismiss(CountdownKind::StuckStep, Some(&done), None);
+    assert_eq!(arm.admit(Some(&done), None), Act);
+
+    // Work that happened while a countdown ran (its reports never passed
+    // through `admit`) belongs to the transition dismissed after it: the
+    // next repeat stays dismissed (review A4).
+    let mut running = CompletionArm::new();
+    assert_eq!(running.admit(Some(&status(Working, None)), Some(1)), Act);
+    assert_eq!(running.admit(Some(&done), Some(1)), Act);
+    running.dismiss(CountdownKind::AgentDone, Some(&done), Some(3));
+    assert_eq!(running.admit(Some(&done), Some(3)), DismissedRepeat);
+    assert_eq!(running.admit(Some(&done), Some(4)), Act);
+
+    let mut next_attempt = CompletionArm::new();
+    assert!(!next_attempt.observed_working());
+    assert_eq!(next_attempt.admit(Some(&done), Some(0)), BeforeWorking);
+}
+
+/// The tracker counts every entry into `working`, including one the sampled
+/// report stream would miss between two `done`s.
+#[test]
+fn tracker_counts_each_entry_into_working() {
+    use crate::engine::agent_runtime::program_status::{Osc7501Scanner, ProgramStatusTracker};
+    let mut tracker = ProgramStatusTracker::new();
+    let mut scanner = Osc7501Scanner::new();
+    let now = std::time::Instant::now();
+    let mut feed = |tracker: &mut ProgramStatusTracker, state: &str| {
+        let bytes = format!("\x1b]7501;state={state}\x07");
+        for event in scanner.feed(bytes.as_bytes()).events {
+            tracker.apply(&event, now);
+        }
+    };
+    feed(&mut tracker, "idle");
+    assert_eq!(tracker.working_epoch(), 0);
+    feed(&mut tracker, "working");
+    feed(&mut tracker, "working");
+    assert_eq!(tracker.working_epoch(), 1);
+    feed(&mut tracker, "done");
+    feed(&mut tracker, "working");
+    feed(&mut tracker, "done");
+    assert_eq!(tracker.working_epoch(), 2);
+    tracker.reset();
+    assert_eq!(tracker.working_epoch(), 0);
+}
+
+/// #126/#139: an `on_failure` agent gets the same countdown hooks as a step,
+/// under the same completion rule, and each attempt is a new execution:
+/// attempt one's working/dismissal never arms attempt two. Expiry stops and
+/// reaps the agent before the remediation returns, and every way out reports
+/// the agent's container as exited so the frontend finishes its view.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_failure_countdowns_match_steps_and_are_scoped_to_each_attempt() {
+    use ProgramState::{Done, Working};
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::on_failure_countdowns_match_steps_and_are_scoped_to_each_attempt",
+    ));
+    let label = "on_failure: npm test";
+    let quiet = Duration::from_millis(400);
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = Arc::new(Mutex::new(HashSet::new()));
+    let advance = Arc::new(Mutex::new(HashSet::new()));
+    let (started, mut launches) = tokio::sync::mpsc::unbounded_channel();
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(environment(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut engine = WorkflowEngine::new(
+        &session,
+        WorkflowSpec::new(definition(false)).with_work_item_context(None),
+        WorkflowEngineDeps {
+            frontend: Box::new(CountdownFrontend {
+                events: events_tx,
+                interacting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                cancel: cancel.clone(),
+                requests: Arc::new(Mutex::new(None)),
+                closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                advance: advance.clone(),
+            }),
+            agent_factory: Box::new(Runtime {
+                trace: trace.clone(),
+                hold: true,
+                started,
+            }),
+        },
+    )
+    .unwrap();
+    engine.set_yolo(true);
+    let spec = || RemediationAgentSpec {
+        label: label.into(),
+        prompt: "fix it".into(),
+        agent: AgentName::new("claude").unwrap(),
+        model: None,
+        extra_overlays: None,
+        command_mounts: Vec::new(),
+        repo: None,
+        repos: None,
+    };
+    let report = |event: StuckEvent| {
+        let sender = trace.lock().unwrap().reports["__on_failure__"].clone();
+        sender.send(event).unwrap();
+    };
+    let launched = |launches: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
+        let next = launches.try_recv();
+        assert_eq!(next.as_deref(), Ok("__on_failure__"));
+    };
+
+    // Attempt one.
+    let first_session = session.clone();
+    let first_spec = spec();
+    let attempt = tokio::spawn(async move {
+        let code = engine
+            .run_remediation_agent(&first_session, first_spec)
+            .await;
+        (engine, code)
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !trace.lock().unwrap().reports.contains_key("__on_failure__") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    launched(&mut launches);
+    next_event(&mut events, "launch:__on_failure__").await;
+    subscribed(&trace).await;
+
+    report(reported(Done, Some("nothing to do")));
+    let seen = events_within(&mut events, quiet).await;
+    assert!(
+        !seen.iter().any(|e| e.starts_with("started:")),
+        "startup done armed the remediation countdown: {seen:?}"
+    );
+    report(reported(Working, None));
+    report(reported(Done, Some("fixed")));
+    next_event(&mut events, &format!("started:{label}")).await;
+    next_event(&mut events, &format!("tick:{label}")).await;
+    cancel.lock().unwrap().insert(label.to_string());
+    next_event(&mut events, &format!("finished:{label}")).await;
+    report(reported(Done, Some("fixed")));
+    let seen = events_within(&mut events, quiet).await;
+    assert!(
+        !seen.iter().any(|e| e.starts_with("started:")),
+        "a repeat re-armed the dismissed remediation countdown: {seen:?}"
+    );
+    report(reported(Working, None));
+    report(reported(Done, Some("fixed")));
+    next_event(&mut events, &format!("started:{label}")).await;
+    advance.lock().unwrap().insert(label.to_string());
+    let (mut engine, code) = tokio::time::timeout(Duration::from_secs(10), attempt)
+        .await
+        .unwrap()
+        .unwrap();
+    let code = code.unwrap();
+    assert_eq!(
+        code, KILLED_EXIT_CODE,
+        "the reaped agent's own exit is reported"
+    );
+    assert!(trace
+        .lock()
+        .unwrap()
+        .cancelled
+        .lock()
+        .unwrap()
+        .contains("__on_failure__"));
+    let seen = events_within(&mut events, Duration::from_millis(50)).await;
+    let finished = seen.iter().position(|e| e == &format!("finished:{label}"));
+    let exited = seen
+        .iter()
+        .position(|e| e == &format!("exited:{KILLED_EXIT_CODE}"));
+    assert!(
+        matches!((finished, exited), (Some(f), Some(x)) if f < x),
+        "the countdown ends before the agent's view: {seen:?}"
+    );
+
+    // Attempt two: a new execution with nothing carried over.
+    let second_session = session.clone();
+    let second_spec = spec();
+    let attempt = tokio::spawn(async move {
+        engine
+            .run_remediation_agent(&second_session, second_spec)
+            .await
+            .map_err(|e| format!("{e:?}"))
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(name) = launches.try_recv() {
+                assert_eq!(name, "__on_failure__");
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    next_event(&mut events, "launch:__on_failure__").await;
+    subscribed(&trace).await;
+    report(reported(Done, Some("fixed")));
+    let seen = events_within(&mut events, quiet).await;
+    assert!(
+        !seen.iter().any(|e| e.starts_with("started:")),
+        "attempt two inherited attempt one's observed work: {seen:?}"
+    );
+    // A real exit completes normally and finishes the view.
+    for held in trace.lock().unwrap().held.drain(..) {
+        let _ = held.send(0);
+    }
+    let code = tokio::time::timeout(Duration::from_secs(10), attempt)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(code, 0);
+    next_event(&mut events, "exited:0").await;
+    s.finish();
+}
+
+/// What a phase remediation shows a frontend, in order.
+#[derive(Default)]
+struct PhaseOrderFrontend {
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl UserMessageSink for PhaseOrderFrontend {
+    fn write_message(&mut self, _: UserMessage) {}
+    fn replay_queued(&mut self) {}
+}
+
+impl WorkflowFrontend for PhaseOrderFrontend {
+    fn show_workflow_control_board(
+        &mut self,
+        _: &WorkflowState,
+        _: &AvailableActions,
+    ) -> Result<NextAction, EngineError> {
+        Ok(NextAction::Abort)
+    }
+    fn confirm_resume(&mut self, _: &ResumeMismatch) -> Result<bool, EngineError> {
+        Ok(true)
+    }
+    fn yolo_countdown_tick(
+        &mut self,
+        _: &str,
+        _: Duration,
+        _: Duration,
+    ) -> Result<YoloTickOutcome, EngineError> {
+        Ok(YoloTickOutcome::Continue)
+    }
+    fn report_step_status(&mut self, _: &WorkflowStep, _: WorkflowStepStatus) {}
+    fn report_workflow_completed(&mut self, _: &WorkflowOutcome) {}
+    fn report_step_interactive_launch(&mut self, step: &WorkflowStep, _: &str, _: Option<&str>) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("launch:{}", step.name));
+    }
+    fn report_container_exited(&mut self, exit_code: i32) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("exited:{exit_code}"));
+    }
+    fn on_phase_step_started(&mut self, _: PhaseKind, description: &str) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("started:{description}"));
+    }
+    fn on_phase_step_attempt_failed(&mut self, _: PhaseKind, _: &str, exit_code: i32) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("attempt-failed:{exit_code}"));
+    }
+    fn on_phase_step_fixing(&mut self, _: PhaseKind, _: &str, attempt: u32, _: u32) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("fixing:{attempt}"));
+    }
+    fn on_phase_step_completed(&mut self, _: PhaseKind, description: &str) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("completed:{description}"));
+    }
+    fn on_phase_step_failed(&mut self, _: PhaseKind, description: &str, code: i32, _: &str) {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("failed:{description}:{code}"));
+    }
+}
+
+/// #126: teardown shell fails -> on_failure agent -> retried shell fails ->
+/// a second agent -> retried shell passes. Each execution's view ends before
+/// the next begins: the failed attempt's before the agent launches, the
+/// agent's before the retry starts, and every retry is announced as a new run
+/// of the step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn teardown_remediation_hands_the_window_over_in_event_order() {
+    use crate::data::workflow_definition::TeardownStep;
+    use crate::engine::agent_runtime::background::ExecOutput;
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::teardown_remediation_hands_the_window_over_in_event_order",
+    ));
+
+    struct Shell(Arc<Mutex<VecDeque<i32>>>);
+    impl AgentExec for Shell {
+        fn exec(
+            &self,
+            _: &str,
+            _: Option<&HashMap<String, String>>,
+        ) -> Result<ExecOutput, EngineError> {
+            let exit_code = self.0.lock().unwrap().pop_front().unwrap_or(0);
+            Ok(ExecOutput {
+                stdout: String::new(),
+                stderr: if exit_code == 0 {
+                    String::new()
+                } else {
+                    "boom".into()
+                },
+                exit_code,
+            })
+        }
+    }
+
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (started, _launches) = tokio::sync::mpsc::unbounded_channel();
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(environment(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut engine = WorkflowEngine::new(
+        &session,
+        WorkflowSpec::new(definition(false)).with_work_item_context(None),
+        WorkflowEngineDeps {
+            frontend: Box::new(PhaseOrderFrontend {
+                events: events.clone(),
+            }),
+            agent_factory: Box::new(Runtime {
+                trace: trace.clone(),
+                hold: false,
+                started,
+            }),
+        },
+    )
+    .unwrap();
+    let teardown = [TeardownStep::RunShell {
+        command: "npm test".into(),
+        env: None,
+    }];
+    let config = crate::data::workflow_definition::RemediationConfig {
+        prompt: "fix it".into(),
+        agent: Some("claude".into()),
+        model: None,
+        max_attempts: 2,
+    };
+    engine.declare_phase_steps(&[], &teardown).unwrap();
+    let exits = Arc::new(Mutex::new(VecDeque::from([3, 4, 0])));
+    let outcome = tokio::task::block_in_place(|| {
+        engine.run_phase(PhaseKind::Teardown, &teardown, &[], &[Some(config)], |_| {
+            Ok(Box::new(Shell(exits.clone())) as Box<dyn AgentExec>)
+        })
+    })
+    .unwrap();
+    assert!(!outcome.any_failed);
+    let events = events.lock().unwrap().clone();
+    let shell = events[0].strip_prefix("started:").unwrap().to_string();
+    let expected: Vec<String> = [
+        format!("started:{shell}"),
+        "attempt-failed:3".into(),
+        "fixing:1".into(),
+        "launch:__on_failure__".into(),
+        "exited:0".into(),
+        format!("started:{shell}"),
+        "attempt-failed:4".into(),
+        "fixing:2".into(),
+        "launch:__on_failure__".into(),
+        "exited:0".into(),
+        format!("started:{shell}"),
+        format!("completed:{shell}"),
+    ]
+    .into();
+    assert_eq!(events, expected);
+    assert_eq!(trace.lock().unwrap().launched.len(), 2);
+    s.finish();
+}
+
+/// #126, poll_ci remediation: republishing the agent's CI fix runs each commit
+/// and push command as its own titled run of the step window, closed before
+/// the next one (and before the retry) — never an untitled window that the
+/// retry replaces unseen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn republishing_a_ci_fix_titles_and_closes_each_publication_window() {
+    use crate::data::workflow_definition::TeardownStep;
+    use crate::engine::agent_runtime::background::ExecOutput;
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::republishing_a_ci_fix_titles_and_closes_each_publication_window",
+    ));
+    struct Shell(Arc<Mutex<VecDeque<i32>>>);
+    impl AgentExec for Shell {
+        fn exec(
+            &self,
+            _: &str,
+            _: Option<&HashMap<String, String>>,
+        ) -> Result<ExecOutput, EngineError> {
+            let exit_code = self.0.lock().unwrap().pop_front().unwrap_or(0);
+            Ok(ExecOutput {
+                stdout: "published\n".into(),
+                stderr: String::new(),
+                exit_code,
+            })
+        }
+    }
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let (started, _launches) = tokio::sync::mpsc::unbounded_channel();
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(environment(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut engine = WorkflowEngine::new(
+        &session,
+        WorkflowSpec::new(definition(false)).with_work_item_context(None),
+        WorkflowEngineDeps {
+            frontend: Box::new(PhaseOrderFrontend {
+                events: events.clone(),
+            }),
+            agent_factory: Box::new(Runtime {
+                trace: Arc::new(Mutex::new(Trace::default())),
+                hold: false,
+                started,
+            }),
+        },
+    )
+    .unwrap();
+    let teardown = [
+        TeardownStep::CommitChanges {
+            message: "fix".into(),
+            add_all: true,
+        },
+        TeardownStep::PushBranch {
+            remote: None,
+            branch: None,
+        },
+    ];
+    engine.declare_phase_steps(&[], &teardown).unwrap();
+    let names: Vec<String> = engine
+        .state
+        .phase_step_states(PhaseKind::Teardown)
+        .iter()
+        .map(|step| step.description.clone())
+        .collect();
+    let exits = Arc::new(Mutex::new(VecDeque::from([0, 5])));
+    let republish: Vec<(usize, &TeardownStep)> = teardown.iter().enumerate().collect();
+    tokio::task::block_in_place(|| {
+        engine.republish_ci_fix(PhaseKind::Teardown, &republish, &[], &mut |_| {
+            Ok(Box::new(Shell(exits.clone())) as Box<dyn AgentExec>)
+        })
+    });
+    assert_eq!(
+        events.lock().unwrap().clone(),
+        vec![
+            format!("started:{}", names[0]),
+            format!("completed:{}", names[0]),
+            format!("started:{}", names[1]),
+            "attempt-failed:5".to_string(),
+        ]
+    );
+    s.finish();
+}
+
+/// Wait until the engine subscribed to the current `on_failure` execution's
+/// reports, so a report the test sends next is never dropped.
+async fn subscribed(trace: &Arc<Mutex<Trace>>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let count = trace
+                .lock()
+                .unwrap()
+                .reports
+                .get("__on_failure__")
+                .map(|sender| sender.receiver_count())
+                .unwrap_or(0);
+            if count > 0 {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the engine subscribed to the on_failure agent's reports");
 }

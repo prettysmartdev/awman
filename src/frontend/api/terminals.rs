@@ -437,6 +437,6 @@ pub(super) async fn serve_terminal_socket(
 
 fn invalid_annotation(error: AnnotationError) -> ApiError {
     let mut mapped = ApiError::invalid_request(error.to_string());
-    mapped.code = AnnotationError::CODE;
+    mapped.code = AnnotationError::CODE.into();
     mapped
 }

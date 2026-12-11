@@ -46,6 +46,13 @@ command = ["agent"] # required argv entrypoint; no shell
 # host_dir = ".agent" # private copy from host $HOME; deny-list applies; no write-back
 # skills_dir = ".agent/skills" # relative to container $HOME
 
+# Named projects work with no declaration here. Uncomment only to change that.
+# [workspace]
+# projects = false # the sole opt-out: refuse every named-project launch (default true)
+# additional_dirs = "flag" # flag | unrestricted | unsupported (default); only says how the CLI is told about extra
+#                          # directories. It never disables projects; with no flag the repositories are still mounted
+# additional_dirs_flag = "--add-dir" # required by "flag", rejected otherwise
+
 [auth]
 # env = ["ANTHROPIC_API_KEY"] # optional host environment names to pass through
 

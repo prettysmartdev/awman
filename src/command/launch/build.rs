@@ -15,11 +15,14 @@ use crate::data::launch_metadata::LaunchFacts;
 use crate::data::message::{UserMessage, UserMessageSink};
 use crate::data::session::{AgentName, Session};
 use crate::data::workspace::WorkspaceAccess;
-use crate::engine::agent::{AgentEngine, AgentRunOptions};
+use crate::engine::agent::{AgentEngine, AgentRunOptions, ResolvedAgent};
 use crate::engine::agent_runtime::{AgentInstance, ResolvedAgentOptions};
 use crate::engine::auth::AgentCredentials;
 use crate::engine::error::EngineError;
 use crate::engine::squad::launcher::SquadContainerIdentity;
+use tokio_util::sync::CancellationToken;
+
+use super::StartGate;
 
 /// What a frontend presents about one agent launch: messages and the three
 /// launch reports. Every launcher reports through this, including those with
@@ -57,6 +60,9 @@ impl<T> LaunchReportFrontend for T where
 /// run on the blocking pool.
 pub(crate) struct BuildRequest {
     pub agent: AgentName,
+    /// The definition admission judged (WI 0142): options resolve from it,
+    /// never from the name again.
+    pub definition: ResolvedAgent,
     pub run_opts: AgentRunOptions,
     /// The workspace session the agent runs in.
     pub session: Session,
@@ -93,22 +99,60 @@ pub(crate) async fn build_agent(
     request: BuildRequest,
     frontend: &mut dyn LaunchReports,
 ) -> Result<Box<dyn AgentInstance>, EngineError> {
-    build_agent_checked(engines, request, |_, _| Ok(()), frontend).await
+    let (instance, facts) =
+        build_unreported::<EngineError>(engines, request, |_, _| Ok(()), frontend).await?;
+    frontend.report_launch(facts);
+    Ok(instance)
 }
 
-/// [`build_agent`] with a last check of the resolved options before anything
-/// is reported or built (a queued project job re-verifies its admission).
-///
-/// Resolving the options inspects the image and stages settings files, and
-/// the build talks to the runtime, so all of it runs on the blocking pool.
-/// Its reports are held meanwhile and replayed into `frontend` afterwards,
-/// in order, including those written before a failure.
+/// [`build_agent`] for a launcher that owns an invocation `cancel`: the
+/// build runs to completion, then the [`start_gate`](super::start_gate)
+/// decides. A cancelled launch gets [`StartGate::Cancelled`] with the
+/// instance already disposed, and its launch facts are never reported,
+/// since nothing was launched.
+pub(crate) async fn build_agent_gated(
+    engines: &Engines,
+    request: BuildRequest,
+    cancel: &CancellationToken,
+    frontend: &mut dyn LaunchReports,
+) -> Result<StartGate, EngineError> {
+    build_agent_checked(engines, request, |_, _| Ok(()), cancel, frontend).await
+}
+
+/// [`build_agent_gated`] with a last check of the resolved options before
+/// anything is reported or built (a queued project job re-verifies its
+/// admission).
 pub(crate) async fn build_agent_checked<E>(
     engines: &Engines,
     request: BuildRequest,
     check: impl FnOnce(&Engines, &ResolvedAgentOptions) -> Result<(), E> + Send + 'static,
+    cancel: &CancellationToken,
     frontend: &mut dyn LaunchReports,
-) -> Result<Box<dyn AgentInstance>, E>
+) -> Result<StartGate, E>
+where
+    E: From<EngineError> + Send + 'static,
+{
+    let (instance, facts) = build_unreported(engines, request, check, frontend).await?;
+    let gate = super::start_gate(instance, cancel).await;
+    if matches!(gate, StartGate::Start(_)) {
+        frontend.report_launch(facts);
+    }
+    Ok(gate)
+}
+
+/// Resolving the options inspects the image and stages settings files, and
+/// the build talks to the runtime, so all of it runs on the blocking pool.
+/// Its reports are held meanwhile and replayed into `frontend` afterwards,
+/// in order, including those written before a failure. The build is never
+/// raced against cancellation and its result is always awaited here, so a
+/// built instance is never dropped unobserved on the blocking pool. The
+/// facts come back for the caller to report once it decided to start.
+async fn build_unreported<E>(
+    engines: &Engines,
+    request: BuildRequest,
+    check: impl FnOnce(&Engines, &ResolvedAgentOptions) -> Result<(), E> + Send + 'static,
+    frontend: &mut dyn LaunchReports,
+) -> Result<(Box<dyn AgentInstance>, LaunchFacts), E>
 where
     E: From<EngineError> + Send + 'static,
 {
@@ -125,12 +169,10 @@ where
         )))
     })?;
     reports.replay(frontend);
-    let (instance, facts) = built?;
-    frontend.report_launch(facts);
-    Ok(instance)
+    built
 }
 
-/// The blocking part of [`build_agent_checked`], up to the built instance.
+/// The blocking part of [`build_unreported`], up to the built instance.
 /// The facts come back for the caller to report.
 fn resolve_and_build<E: From<EngineError>>(
     engines: &Engines,
@@ -140,6 +182,7 @@ fn resolve_and_build<E: From<EngineError>>(
 ) -> Result<(Box<dyn AgentInstance>, LaunchFacts), E> {
     let BuildRequest {
         agent,
+        definition,
         run_opts,
         session,
         launch_engine,
@@ -150,8 +193,13 @@ fn resolve_and_build<E: From<EngineError>>(
         squad,
     } = request;
     let step = step.as_deref();
-    let resolved =
-        launch_engine.resolve_agent_options(&session, &agent, &run_opts, &credentials)?;
+    let resolved = launch_engine.resolve_agent_options_for(
+        &session,
+        &agent,
+        &definition,
+        &run_opts,
+        &credentials,
+    )?;
     let resolved = match squad {
         Some(identity) => identity.stamp(resolved)?,
         None => resolved,

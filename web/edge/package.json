@@ -16,15 +16,15 @@
     "deploy": "npm run verify:assets && wrangler deploy"
   },
   "devDependencies": {
-    "@cloudflare/vitest-plugin": "1.10.2",
-    "@cloudflare/workers-types": "5.20261201.1",
+    "@cloudflare/vitest-plugin": "1.11.1",
+    "@cloudflare/workers-types": "5.20261208.1",
     "@eslint/js": "10.0.1",
     "@types/node": "22.20.7",
     "eslint": "10.16.0",
     "parse5": "8.1.1",
     "typescript": "6.0.3",
-    "typescript-eslint": "8.74.0",
+    "typescript-eslint": "8.75.0",
     "vitest": "5.1.2",
-    "wrangler": "4.170.0"
+    "wrangler": "4.172.1"
   }
 }

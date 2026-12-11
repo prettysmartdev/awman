@@ -46,6 +46,14 @@ pub(crate) async fn run(
     cancel: &CancellationToken,
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<SessionLaunchOutcome, CommandError> {
+    // The last start boundary, shared by every transport: a cancel queued
+    // after the build starts nothing (no terminal, ACP session, automation
+    // record or process), and unused worktrees stay unused.
+    let started = Started {
+        instance: super::start_or_cancel(started.instance, cancel, &intent.label(), frontend)
+            .await?,
+        ..started
+    };
     let route = Route {
         engines,
         intent,
@@ -128,7 +136,17 @@ fn start_request<'a>(
         requested_native: route.intent.flags.profile.agent_session.clone(),
         runtime: route.engines.runtime.runtime_name().to_string(),
         host,
-        initial_task: interactive.then(|| route.intent.task.clone()).flatten(),
+        // The guarded first turn leads with the project context of a
+        // definition that has no system-prompt delivery.
+        initial_task: interactive
+            .then(|| match &started.first_prompt_context {
+                Some(context) => Some(crate::engine::agent::definition::with_project_context(
+                    context,
+                    route.intent.task.as_deref(),
+                )),
+                None => route.intent.task.clone(),
+            })
+            .flatten(),
         interactive,
         channel: interactive
             .then(|| started.run_opts.automation_channel.clone())
@@ -207,7 +225,8 @@ async fn acp(
     };
     let mut session =
         crate::engine::acp::AcpSession::from_transport(execution, transport, permissions)
-            .with_agent_name(admitted.agent.as_str());
+            .with_agent_name(admitted.agent.as_str())
+            .with_first_prompt_context(started.first_prompt_context.clone());
     let crate::command::project::agent_launch::AcpPaths { cwd, dirs } = &started.acp;
     let driven = tokio::select! {
         biased;

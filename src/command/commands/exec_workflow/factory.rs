@@ -184,6 +184,7 @@ impl UserMessageSink for AgentFrontendProxy {
 // containers get from `prerequisite_grant_overlays`.
 
 pub(crate) struct CommandLayerFactory {
+    pub(crate) cancel: tokio_util::sync::CancellationToken,
     pub(crate) settings_profile: Option<crate::data::settings_profile::SettingsProfileName>,
     pub(crate) profiles: std::sync::Mutex<
         HashMap<String, crate::command::commands::launch_policy::settings_profile::ProfileSession>,
@@ -216,6 +217,9 @@ pub(crate) struct CommandLayerFactory {
     /// step is read-only when the command, its own `read_only_workspace`, a
     /// read-only lease engine or a named `--plan` says so.
     pub(crate) access: crate::command::commands::workflow_admission::WorkflowAccess,
+    /// The definition admission admitted each agent with (WI 0142): every
+    /// step, retry and remediation launches from it.
+    pub(crate) definitions: crate::command::commands::workflow_admission::AdmittedDefinitions,
     /// `GIT_AUTHOR_*`/`GIT_COMMITTER_*` for the run's fixed identity, set on
     /// every agent container this factory launches. Empty without one.
     pub(crate) grant_env: Vec<(String, String)>,
@@ -332,7 +336,107 @@ pub(crate) fn workflow_agent_flags(
         })
 }
 
+/// Everything one step's context resolution reads, owned, so the work can
+/// run on the blocking pool while the shared frontend stays free.
+pub(crate) struct StepContextInput {
+    pub(crate) session: Session,
+    pub(crate) git: Arc<crate::engine::git::GitEngine>,
+    pub(crate) specs: Vec<crate::data::config::overlays::ContextOverlaySpec>,
+    pub(crate) agent: crate::data::session::AgentName,
+    pub(crate) definition: crate::engine::agent::ResolvedAgent,
+    pub(crate) workflow_invocation_id: uuid::Uuid,
+    pub(crate) workflow_step_info: Option<crate::engine::context_prompt::WorkflowStepInfo>,
+    /// The step's mounted set: the plan's access and bound repositories.
+    /// Repository contexts follow it, never the whole project.
+    pub(crate) mounted: Option<(
+        crate::data::workspace::WorkspaceAccess,
+        Vec<crate::data::project::RepoBindingId>,
+    )>,
+    pub(crate) identities: Option<crate::data::context::RepoContextIdentities>,
+}
+
+/// Resolve a step's context overlays and system prompt on the blocking pool
+/// from an immutable snapshot. Its reports are buffered — including those
+/// produced before a failure — and replayed under the shared frontend's lock
+/// only once the work has finished, so no other step's reports or the
+/// frontend's controls wait behind Git or filesystem work. If the caller is
+/// dropped (cancelled) the work finishes on its own, owning everything it
+/// touches, and reports to nobody.
+pub(crate) async fn resolve_step_context(
+    shared: &SharedWorkflowFrontend,
+    input: StepContextInput,
+) -> Result<(Vec<crate::engine::overlay::ContextOverlay>, Option<String>), EngineError> {
+    let resolved = buffered_off_executor(
+        move |reports| {
+            let policy = LaunchPolicy::for_session(&input.session)
+                .with_git(&input.git)
+                .with_definition(&input.definition);
+            let policy = match input.mounted {
+                Some((access, bindings)) => policy
+                    .with_workspace_access(access)
+                    .with_mounted_bindings(bindings),
+                None => policy,
+            };
+            let policy = match input.identities {
+                Some(identities) => policy.with_context_identities(identities),
+                None => policy,
+            };
+            policy.resolve_context_overlays(
+                &input.specs,
+                &input.agent,
+                Some(input.workflow_invocation_id),
+                input.workflow_step_info.as_ref(),
+                reports,
+            )
+        },
+        |reports| shared.with(|frontend| reports.replay(frontend)),
+    )
+    .await?;
+    Ok(resolved?)
+}
+
+/// Run `work` on the blocking pool with a private report buffer, then hand the
+/// buffer to `replay` — the only step that touches the shared frontend — once
+/// the work has finished, whether it succeeded or not. The buffer is returned
+/// to `replay` even when `work` produced a failure value, so reports made
+/// before a failure are never lost. `work` never sees the frontend.
+async fn buffered_off_executor<T: Send + 'static>(
+    work: impl FnOnce(&mut crate::command::launch::BufferedLaunchReports) -> T + Send + 'static,
+    replay: impl FnOnce(crate::command::launch::BufferedLaunchReports),
+) -> Result<T, crate::command::error::CommandError> {
+    let (value, reports) = crate::command::launch::off_executor(move || {
+        let mut reports = crate::command::launch::BufferedLaunchReports::default();
+        let value = work(&mut reports);
+        Ok((value, reports))
+    })
+    .await?;
+    replay(reports);
+    Ok(value)
+}
+
 impl CommandLayerFactory {
+    fn gated(
+        &self,
+        gate: crate::command::launch::StartGate,
+        step: &str,
+    ) -> Result<Box<dyn crate::engine::agent_runtime::AgentInstance>, EngineError> {
+        match gate {
+            crate::command::launch::StartGate::Start(instance) => Ok(instance),
+            crate::command::launch::StartGate::Cancelled { cleanup } => {
+                if let Some(cleanup) = cleanup {
+                    self.shared.lock().unwrap().write_message(UserMessage {
+                        level: MessageLevel::Warning,
+                        text: format!(
+                            "workflow step '{}': {cleanup}; prepared resources may remain",
+                            step
+                        ),
+                    });
+                }
+                Err(CommandError::Aborted.into())
+            }
+        }
+    }
+
     async fn execution_with_prompt(
         &self,
         step: &WorkflowStep,
@@ -340,6 +444,9 @@ impl CommandLayerFactory {
         runtime: &WorkflowRuntimeContext,
         substitution: crate::data::workflow_prompt_template::Substitution,
     ) -> Result<crate::engine::agent_runtime::execution::AgentExecution, EngineError> {
+        if self.cancel.is_cancelled() {
+            return Err(CommandError::Aborted.into());
+        }
         // The access workflow admission admitted this step with.
         let workspace_access = self.access.step(step);
         let (step_plan, step_cwd) = step_project_view(
@@ -352,6 +459,21 @@ impl CommandLayerFactory {
             workspace_access,
             &self.engines.agent_engine,
         );
+        // The step agent's definition as workflow admission admitted it (WI
+        // 0142): its policy, settings profile and options all come from this
+        // one snapshot, never a definition file read again mid-run. Only an
+        // agent the run did not admit (a merge-fix agent chosen at merge-back)
+        // is resolved here, on the blocking pool, and judged by the same policy
+        // and capability validator below before anything is prepared for it.
+        let def = match self.definitions.get(&runtime.step_agent) {
+            Some(def) => def,
+            None => {
+                launch_engine
+                    .resolve_definition_off_executor(session, &runtime.step_agent)
+                    .await?
+            }
+        };
+        let admitted_definition = def.clone();
         // Compute per-step overlays by merging config/env/CLI with step-level overlays.
         let collected = session.effective_config().collected_overlays(
             self.cli_typed_overlays.clone(),
@@ -360,28 +482,26 @@ impl CommandLayerFactory {
         )?;
 
         // Resolve context overlays.
-        let (mut context_overlays, system_prompt) = {
-            let mut guard = self.shared.lock().unwrap();
-            let policy = LaunchPolicy::for_session(session).with_git(&self.engines.git_engine);
-            let policy = match &step_plan {
-                // Repository contexts follow the step's mounted set.
-                Some(plan) => policy
-                    .with_workspace_access(plan.access())
-                    .with_mounted_bindings(plan.repos().iter().map(|r| r.binding).collect()),
-                None => policy,
-            };
-            let policy = match &self.project_contexts {
-                Some(identities) => policy.with_context_identities(identities.clone()),
-                None => policy,
-            };
-            policy.resolve_context_overlays(
-                &collected.context_overlays,
-                &runtime.step_agent,
-                Some(runtime.workflow_invocation_id),
-                runtime.workflow_step_info.as_ref(),
-                guard.as_mut(),
-            )?
-        };
+        let (mut context_overlays, system_prompt) = resolve_step_context(
+            &self.shared,
+            StepContextInput {
+                session: session.clone(),
+                git: Arc::clone(&self.engines.git_engine),
+                specs: collected.context_overlays.clone(),
+                agent: runtime.step_agent.clone(),
+                definition: def.clone(),
+                workflow_invocation_id: runtime.workflow_invocation_id,
+                workflow_step_info: runtime.workflow_step_info.clone(),
+                mounted: step_plan.as_ref().map(|plan| {
+                    (
+                        plan.access(),
+                        plan.repos().iter().map(|r| r.binding).collect::<Vec<_>>(),
+                    )
+                }),
+                identities: self.project_contexts.clone(),
+            },
+        )
+        .await?;
 
         // For a squad run, the workflow-scope context directory *is* the task's
         // durable workspace: the same directory the evaluation leader saw, at
@@ -420,7 +540,7 @@ impl CommandLayerFactory {
             workflow_agent_image_tag(session, &self.image_git_root, runtime.step_agent.as_str());
         // Every step shares the command's one outputs directory (WI 0137 §3).
         let directory_overlays = collected.directories;
-        let mut command_mounts = Vec::new();
+        let mut command_mounts = runtime.command_mounts.clone();
         if let Some(TypedOverlay::Directory(directory)) = &self.work_item_overlay {
             command_mounts.push(directory.clone());
         }
@@ -454,11 +574,6 @@ impl CommandLayerFactory {
             outputs_dir.is_some(),
             &context_overlays,
         );
-        // The step agent's definition, resolved once on the blocking pool:
-        // its policy and its settings profile are both decided from it.
-        let def = launch_engine
-            .resolve_definition_off_executor(session, &runtime.step_agent)
-            .await?;
         // The step's native start mode, permission modes and mount access, by
         // the resolver workflow admission already ran for this agent.
         let outcome = crate::command::commands::workflow_admission::workflow_agent_policy(
@@ -495,6 +610,8 @@ impl CommandLayerFactory {
             allowed_tools: vec![],
             disallowed_tools: vec![],
             initial_prompt: Some(substitution.rendered),
+            // Workflow agents run over stdio: the task rides in-band.
+            first_prompt_out_of_band: false,
             allow_docker: self.flags.allow_docker,
             non_interactive: self.flags.non_interactive,
             structured_output: self.output_dir.is_some(),
@@ -561,6 +678,7 @@ impl CommandLayerFactory {
             session,
             self.project_plan.as_ref(),
             &runtime.step_agent,
+            &admitted_definition,
         )
         .await?;
         run_opts.profile_state = profile.get().map(|p| p.run_state());
@@ -587,10 +705,11 @@ impl CommandLayerFactory {
         // Buffered, then replayed under one lock, so parallel steps' output
         // is never blocked behind this step's build.
         let mut reports = crate::command::launch::BufferedLaunchReports::default();
-        let instance = crate::command::launch::build_agent(
+        let instance = crate::command::launch::build_agent_gated(
             &self.engines,
             crate::command::launch::BuildRequest {
                 agent: runtime.step_agent.clone(),
+                definition: admitted_definition,
                 run_opts,
                 session: session.clone(),
                 launch_engine,
@@ -600,11 +719,12 @@ impl CommandLayerFactory {
                 facts,
                 squad: self.squad_identity.clone(),
             },
+            &self.cancel,
             &mut reports,
         )
         .await;
         self.shared.with(|frontend| reports.replay(frontend));
-        let instance = instance?;
+        let instance = self.gated(instance?, &step.name)?;
         let proxy =
             AgentFrontendProxy::new(self.shared.clone()).with_source(runtime.source.clone());
         if let Some(profile) = profile.get_mut() {
@@ -613,6 +733,12 @@ impl CommandLayerFactory {
             profile.bind_redaction(redaction)?;
             profile.bind_resource(&instance.handle_preview().name)?;
         }
+        // Reports and profile binding may yield control to the caller after
+        // the build gate; check again at the transport boundary.
+        let instance = self.gated(
+            crate::command::launch::start_gate(instance, &self.cancel).await,
+            &step.name,
+        )?;
         let execution = instance.run_with_frontend(Box::new(proxy))?;
         self.launched.mark();
         if let Some(profile) = profile.take() {
@@ -761,6 +887,121 @@ impl AgentExecutionFactory for CommandLayerFactory {
             None,
         )
         .await
+    }
+}
+
+/// WI 0142 responsiveness: context resolution holds no frontend lock and
+/// blocks no executor thread while it runs. Deterministic: a barrier orders
+/// every step, no timers.
+#[cfg(test)]
+mod responsiveness_tests {
+    use super::buffered_off_executor;
+    use crate::command::launch::{BufferedLaunchReports, LaunchReports};
+    use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    #[derive(Default)]
+    struct Recorder(Vec<String>);
+    impl UserMessageSink for Recorder {
+        fn write_message(&mut self, msg: UserMessage) {
+            self.0.push(msg.text);
+        }
+        fn replay_queued(&mut self) {}
+    }
+    impl LaunchReports for Recorder {}
+
+    fn note(text: &str) -> UserMessage {
+        UserMessage {
+            level: MessageLevel::Info,
+            text: text.into(),
+        }
+    }
+
+    /// While the work is held on the blocking pool, the shared frontend can
+    /// still be locked and written to, other tasks run on a one-thread
+    /// executor, and the buffered reports (including those made before the
+    /// work failed) replay only after release, in order.
+    #[tokio::test(flavor = "current_thread")]
+    async fn held_resolution_leaves_the_frontend_and_executor_free_and_replays_failures() {
+        let frontend = Arc::new(Mutex::new(Recorder::default()));
+        let held = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let task = {
+            let (frontend, held, release) = (frontend.clone(), held.clone(), release.clone());
+            tokio::spawn(async move {
+                buffered_off_executor(
+                    move |reports: &mut BufferedLaunchReports| {
+                        reports.write_message(note("before failure"));
+                        held.wait();
+                        release.wait();
+                        Err::<(), &str>("resolution failed")
+                    },
+                    |reports| reports.replay(&mut *frontend.lock().unwrap()),
+                )
+                .await
+            })
+        };
+        // Wait for the work to be held, off the executor thread.
+        let at_barrier = held.clone();
+        tokio::task::spawn_blocking(move || at_barrier.wait())
+            .await
+            .unwrap();
+        // Another step still reports under the very lock replay will take.
+        frontend.lock().unwrap().write_message(note("other step"));
+        assert_eq!(frontend.lock().unwrap().0, ["other step"]);
+        // The executor itself is free: a sibling task completes while held.
+        assert_eq!(tokio::spawn(async { 7 }).await.unwrap(), 7);
+        let release_work = release.clone();
+        tokio::task::spawn_blocking(move || release_work.wait())
+            .await
+            .unwrap();
+        let result = task.await.unwrap().unwrap();
+        assert_eq!(result, Err("resolution failed"));
+        assert_eq!(
+            frontend.lock().unwrap().0,
+            ["other step", "before failure"],
+            "the report made before the failure replays after the work ends"
+        );
+    }
+
+    /// Dropping the caller while the work is held (cancellation) lets the
+    /// owned work finish and replays nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_cancelled_resolution_finishes_its_owned_work_and_reports_to_nobody() {
+        let frontend = Arc::new(Mutex::new(Recorder::default()));
+        let held = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (finished, finished_rx) = std::sync::mpsc::channel::<()>();
+        let task = {
+            let (frontend, held, release) = (frontend.clone(), held.clone(), release.clone());
+            tokio::spawn(async move {
+                buffered_off_executor(
+                    move |reports: &mut BufferedLaunchReports| {
+                        reports.write_message(note("never shown"));
+                        held.wait();
+                        release.wait();
+                        finished.send(()).unwrap();
+                    },
+                    |reports| reports.replay(&mut *frontend.lock().unwrap()),
+                )
+                .await
+            })
+        };
+        let at_barrier = held.clone();
+        tokio::task::spawn_blocking(move || at_barrier.wait())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let release_work = release.clone();
+        tokio::task::spawn_blocking(move || release_work.wait())
+            .await
+            .unwrap();
+        // The abandoned work still ran to completion.
+        tokio::task::spawn_blocking(move || finished_rx.recv().unwrap())
+            .await
+            .unwrap();
+        assert!(frontend.lock().unwrap().0.is_empty());
     }
 }
 

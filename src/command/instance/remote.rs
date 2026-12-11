@@ -197,7 +197,12 @@ pub enum RemoteConnectError {
     /// `protocol_mismatch`, `not_found`, `feature_disabled`,
     /// `invalid_annotation`, `instance_start_failed`, `protocol_error`).
     #[error("{message}")]
-    Refused { code: String, message: String },
+    Refused {
+        code: String,
+        message: String,
+        /// The exit class of a failed instance start, when the daemon sent it.
+        exit_code: Option<i32>,
+    },
     #[error("engine unreachable: {0}")]
     Unreachable(String),
     #[error("{0}")]
@@ -212,11 +217,37 @@ impl RemoteConnectError {
             Self::Unreachable(_) | Self::Failed(_) => None,
         }
     }
+
+    /// The process exit a refusal asks for: the daemon's classification of
+    /// a failed start (an invalid `--set` is 2), otherwise 1.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Refused {
+                exit_code: Some(code),
+                ..
+            } => u8::try_from(*code).unwrap_or(1),
+            _ => 1,
+        }
+    }
 }
 
 impl From<RemoteConnectError> for CommandError {
+    /// A daemon refusal keeps its code and exit class (one HTTP rule, safe
+    /// fallback for unfamiliar codes); transport failures stay internal.
     fn from(error: RemoteConnectError) -> Self {
-        CommandError::Other(error.to_string())
+        match error {
+            RemoteConnectError::Refused {
+                code,
+                message,
+                exit_code,
+            } => crate::command::error::RelayedError {
+                code,
+                message,
+                exit_code: exit_code.unwrap_or(1),
+            }
+            .into(),
+            other => CommandError::Other(other.to_string()),
+        }
     }
 }
 
@@ -702,7 +733,7 @@ impl InstanceBackend for RemoteInstanceBackend {
                 return Err(CommandError::Other(loss.to_string()));
             }
             if !state.projects_supported {
-                return Err(CommandError::Other(
+                return Err(CommandError::NativeCapabilityUnavailable(
                     "the connected engine does not support projects; restart the daemon".into(),
                 ));
             }
@@ -789,7 +820,7 @@ impl InstanceBackend for RemoteInstanceBackend {
                         Ok(tab) => InitialTabOpened::Normal { tab },
                         Err(error) => InitialTabOpened::SquadFailed {
                             tab: Self::placeholder_tab(session),
-                            error: SquadStartError::Other(error.to_string()),
+                            error: SquadStartError::Command(Box::new(error)),
                         },
                     },
                 }
@@ -1372,7 +1403,11 @@ async fn create_instance(open: &RemoteOpen) -> Result<InstanceId, RemoteConnectE
                     response.status
                 )
             });
-        return Err(RemoteConnectError::Refused { code, message });
+        return Err(RemoteConnectError::Refused {
+            code,
+            message,
+            exit_code: None,
+        });
     }
     response
         .body
@@ -1471,6 +1506,7 @@ async fn handshake(
                     status: None,
                     code: "detached".into(),
                     message: format!("engine detached: {}", reason.as_str()),
+                    exit_code: None,
                 })
             }
             // Superseded by the full snapshot that is on its way.
@@ -1488,12 +1524,20 @@ async fn handshake(
 
 fn stream_error_to_connect(error: FrontendStreamError) -> RemoteConnectError {
     match error {
-        FrontendStreamError::Refused { code, message, .. } => {
-            RemoteConnectError::Refused { code, message }
-        }
+        FrontendStreamError::Refused {
+            code,
+            message,
+            exit_code,
+            ..
+        } => RemoteConnectError::Refused {
+            code,
+            message,
+            exit_code,
+        },
         FrontendStreamError::Protocol(error) => RemoteConnectError::Refused {
             code: "protocol_error".into(),
             message: error.to_string(),
+            exit_code: None,
         },
         FrontendStreamError::Transport(message) => RemoteConnectError::Unreachable(message),
     }
@@ -2026,7 +2070,12 @@ fn close_dialog(state: &mut State, dialog_id: &DialogId, answered_by: AnsweredBy
 /// error text must still match the local command result.
 fn result_from_wire(result: &CommandResultWire) -> Result<CommandOutcome, CommandError> {
     match &result.error {
-        Some(error) => Err(CommandError::Other(error.message.clone())),
+        Some(error) => Err(crate::command::error::RelayedError {
+            code: error.code.clone(),
+            message: error.message.clone(),
+            exit_code: result.exit_code,
+        }
+        .into()),
         None if result.exit_code == 0 && result.outcome.is_none() => Ok(CommandOutcome::Empty),
         None => Ok(CommandOutcome::Relayed(result.clone())),
     }

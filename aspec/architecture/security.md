@@ -707,10 +707,25 @@ proof, at startup and before a project mutation or deletion:
   is the only permitted nested repository overlay: it must stay below an admitted repository,
   may not hide the cwd, and its host destination chain must contain only real directories.
   The final backend check revalidates that chain, the empty source, exact mount and access;
-  user overlays cannot mint masks or replace them. Selected skills are delivered from the frozen
+  user overlays cannot mint masks or replace them. The mask seals the identity of its private
+  empty directory and of every real directory component of its destination, so replacing either
+  with another real directory or a symlink between validation and launch is refused, not followed.
+  The final check also re-enumerates the sealed discovery inventory, including paths that were
+  absent during option construction. A newly created native discovery directory refuses launch;
+  awman never creates repository directories just to mask an absent path.
+  Selected skills are delivered from the frozen
   home carrier, even when their original repository path is masked. Unknown discovery rules
-  retain the competing-source refusal. Unsafe mask paths fail with `skill_delivery_unsupported`.
-  Named-project ACP and sandbox delivery remain capability refusals.
+  retain the competing-source refusal, and it applies even when the definition declares no home
+  skills directory: discovery is judged against the admitted checkouts and the launch's working
+  directory regardless of whether anything is delivered. An empty selected set still masks
+  repository discovery. A custom agent that cannot isolate a competing directory is refused with an
+  actionable message before any image, worktree or container exists.
+  Unsafe mask paths fail with `skill_delivery_unsupported`. Primary and secondary repositories may
+  contain skills, but only the one selected setup source is a skill source; mounting a repository
+  never merges its skills.
+  Custom ACP delivery requires the same selected-source isolation and project roots/context
+  delivery as stdio. Adapters without those capabilities, and sandbox runtimes without project
+  mounts, remain capability refusals.
 - Queued (target-admitted) jobs have no frozen skill delivery: a selected skills directory refuses
   admission, and one that appears later refuses dequeue and launch.
 - `edit` and `new` in a named project resolve and authorize the bindings, definition and Dockerfile

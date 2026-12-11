@@ -493,6 +493,23 @@ async fn an_unusable_existing_dockerfile_is_skipped_not_kept() {
     ));
 }
 
+#[tokio::test]
+async fn a_missing_existing_dockerfile_is_rejected_before_config_is_saved() {
+    let sandbox = sandbox("a_missing_existing_dockerfile_is_rejected_before_config_is_saved");
+    let root = sandbox.work();
+    let frontend = Headless {
+        dockerfile_answer: Some(DockerfileSetupDecision::UseExisting(
+            "custom/absent.Dockerfile".into(),
+        )),
+        ..Default::default()
+    };
+    let (result, _frontend) = run_init_as(&sandbox, "claude", None, frontend).await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("does not exist"), "{error}");
+    assert!(!root.join(".awman/config.json").exists());
+    assert!(!root.join("custom/absent.Dockerfile").exists());
+}
+
 /// These contracts never reach an audit; a launch here is a test failure.
 struct NoAudits;
 #[async_trait::async_trait]

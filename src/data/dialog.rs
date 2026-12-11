@@ -43,10 +43,6 @@ pub enum DialogRequest {
         title: String,
         items: Vec<String>,
     },
-    KindSelect {
-        title: String,
-        options: Vec<(String, String)>,
-    },
     WorkflowControlBoard(WorkflowControlBoardState),
     WorkflowStepConfirm(WorkflowStepConfirmState),
     MountScope(MountScopeState),
@@ -336,7 +332,6 @@ impl DialogRequest {
             Self::TerminalRestore => "terminal_restore",
             Self::MultilineInput { .. } => "multiline_input",
             Self::ListPicker { .. } => "list_picker",
-            Self::KindSelect { .. } => "kind_select",
             Self::WorkflowControlBoard(_) => "workflow_control_board",
             Self::WorkflowStepConfirm(_) => "workflow_step_confirm",
             Self::MountScope(_) => "mount_scope",
@@ -363,10 +358,6 @@ impl DialogRequest {
             Self::TerminalRestore => matches!(response, R::Dismissed),
             Self::ListPicker { items, .. } => {
                 matches!(response,R::Index(index) if *index < items.len())
-                    || matches!(response, R::Cancel | R::Dismissed)
-            }
-            Self::KindSelect { options, .. } => {
-                matches!(response,R::Index(index) if *index < options.len())
                     || matches!(response, R::Cancel | R::Dismissed)
             }
             Self::ConfigShow { .. } => {
@@ -478,7 +469,6 @@ mod web_fixture_tests {
         "terminal_restore",
         "multiline_input",
         "list_picker",
-        "kind_select",
         "workflow_control_board",
         "workflow_step_confirm",
         "mount_scope",
@@ -514,7 +504,6 @@ mod web_fixture_tests {
             | DialogRequest::TerminalRestore
             | DialogRequest::MultilineInput { .. }
             | DialogRequest::ListPicker { .. }
-            | DialogRequest::KindSelect { .. }
             | DialogRequest::WorkflowControlBoard(_)
             | DialogRequest::WorkflowStepConfirm(_)
             | DialogRequest::MountScope(_)

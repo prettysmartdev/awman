@@ -20,7 +20,6 @@ use crate::{
         worker::{lease_images::LeaseImageBinding, JobSpec, ProjectJobSpec},
         workspace::WorkspaceAccess,
     },
-    engine::agent::definition::AgentOrigin,
 };
 use std::collections::BTreeMap;
 
@@ -116,6 +115,7 @@ impl AdmittedProjectJob {
             image: _,
             overlays: _,
             project_skill_masks: _,
+            project_skill_discovery: _,
             agent_settings: _,
             system_prompt_file: _,
             system_prompt_env_file: _,
@@ -383,14 +383,8 @@ pub fn admit(
     for agent in agents {
         preflight_project_agent(&plan, &engine, &session, agent, mode)?;
         let definition = engine.resolve_definition(&session, agent)?;
-        // The engine has no frozen-definition input yet. First-party definitions
-        // are compiled into this binary; custom definitions refuse until that
-        // input exists, rather than rereading editable TOML on queued start.
-        if !matches!(definition.origin, AgentOrigin::FirstParty) {
-            return Err(refused(
-                "queued custom project agents require frozen-definition delivery",
-            ));
-        }
+        // Every origin is frozen below and revalidated at dequeue/launch.
+        // The admitted definition then travels unchanged into BuildRequest.
         definitions.insert(
             agent.as_str().into(),
             ProjectDefinitionSnapshot::new(format!("{:?}", definition.definition()).into_bytes()),

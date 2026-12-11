@@ -271,19 +271,35 @@ impl StuckDetector {
                     None => break,
                 };
 
-                let (reporting, effective, last_report, ended, tracker_generation) = program_status
-                    .as_ref()
-                    .and_then(|tracker| tracker.lock().ok())
-                    .map(|tracker| {
-                        (
-                            tracker.reporting(),
-                            tracker.effective(),
-                            tracker.last_report_at(),
-                            tracker.is_ended(),
-                            tracker.generation(),
-                        )
-                    })
-                    .unwrap_or((false, None, None, false, 0));
+                let (reporting, effective, last_report, ended, tracker_generation, worked) =
+                    program_status
+                        .as_ref()
+                        .and_then(|tracker| tracker.lock().ok())
+                        .map(|tracker| {
+                            (
+                                tracker.reporting(),
+                                tracker.effective(),
+                                tracker.last_report_at(),
+                                tracker.is_ended(),
+                                tracker.generation(),
+                                tracker.working_epoch() > 0,
+                            )
+                        })
+                        .unwrap_or((false, None, None, false, 0, false));
+                // A reported status replaces silence detection, except a
+                // completion (`idle`/`done`) before this execution was ever
+                // seen working: the completion rule withholds it (#139), so
+                // silence must still bound an agent that never starts work
+                // (otherwise an unattended run would wait forever).
+                let reported_progress = reporting
+                    && effective.as_ref().is_some_and(|status| {
+                        worked
+                            || !matches!(
+                                status.state,
+                                crate::data::program_status::ProgramState::Idle
+                                    | crate::data::program_status::ProgramState::Done
+                            )
+                    });
                 if ended {
                     break;
                 }
@@ -292,7 +308,7 @@ impl StuckDetector {
                     reported_gate = ReportedGate::new();
                 }
                 if reporting {
-                    if is_stuck && effective.is_some() {
+                    if is_stuck && reported_progress {
                         is_stuck = false;
                         let _ = tx.send(StuckEvent::Unstuck);
                     }
@@ -321,7 +337,7 @@ impl StuckDetector {
                 }
 
                 // Stuck phase — measure from the most recent byte.
-                if reporting && effective.is_some() {
+                if reported_progress {
                     continue;
                 }
                 let elapsed = {
@@ -811,6 +827,51 @@ mod inactivity_tests {
             drop(sender);
         }
         sandbox.finish();
+    }
+
+    /// #139 review: a startup `idle`/`done` never arms completion, so it must
+    /// not also switch off silence detection — an agent that never starts
+    /// work is still bounded by the stuck timeout instead of hanging an
+    /// unattended run. Once it has worked, its reports own progress again.
+    #[tokio::test(start_paused = true)]
+    async fn a_startup_completion_report_keeps_the_silence_bound() {
+        use crate::engine::agent_runtime::program_status::{Osc7501Scanner, ProgramStatusTracker};
+        for (states, expect_stuck) in [(&["idle"][..], true), (&["working", "idle"][..], false)] {
+            let quiet_since = Instant::now() - Duration::from_secs(45);
+            let mut tracker = ProgramStatusTracker::new();
+            let mut scanner = Osc7501Scanner::new();
+            for state in states {
+                let bytes = format!("\x1b]7501;state={state}\x07");
+                for event in scanner.feed(bytes.as_bytes()).events {
+                    tracker.apply(&event, quiet_since);
+                }
+            }
+            let output = OutputActivity::new();
+            output.touch();
+            *output.last.lock().unwrap() = Some(quiet_since);
+            let sender = StuckDetector::spawn(
+                StuckConfig {
+                    program_status: Some(Arc::new(std::sync::Mutex::new(tracker))),
+                    startup_timing: crate::data::automation::StartupTiming::FirstByteGrace,
+                    grace_timeout: Duration::from_secs(3600),
+                    stuck_timeout: Duration::from_secs(30),
+                    container_start_delay: Duration::ZERO,
+                    cancel_on_grace_expired: None,
+                    poll_interval: Duration::from_millis(1),
+                },
+                &output,
+            );
+            let mut receiver = sender.subscribe();
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(2)).await;
+            tokio::task::yield_now().await;
+            let mut stuck = false;
+            while let Ok(event) = receiver.try_recv() {
+                stuck |= matches!(event, StuckEvent::Stuck);
+            }
+            assert_eq!(stuck, expect_stuck, "{states:?}");
+            drop(sender);
+        }
     }
 }
 

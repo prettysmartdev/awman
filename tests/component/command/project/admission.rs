@@ -22,6 +22,17 @@ fn fixture(
     awman::command::session_create::SessionCreatePolicy,
     Arc<super::chat_exec::Runtime>,
 ) {
+    fixture_for(s, false)
+}
+fn fixture_for(
+    s: &awman_test_support::TestSandbox,
+    docker_adapter: bool,
+) -> (
+    WorkerApi,
+    awman::data::session::Session,
+    awman::command::session_create::SessionCreatePolicy,
+    Arc<super::chat_exec::Runtime>,
+) {
     let mut f = super::launch_plan::fixture(s, true, false);
     let roots: Vec<_> = f.pin.bindings.iter().map(|b| b.host_root.clone()).collect();
     let config = serde_json::json!({"agents":{"default":"codex","auth":{"mode":"none","refresh":{"enabled":false}}},"daemon":{"features":{"worker":{"enabled":true,"push":{"enabled":true,"workDirs":{"allow":roots}}}}}});
@@ -29,7 +40,11 @@ fn fixture(
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     f.session.reload_config().unwrap();
     let runtime = Arc::new(super::chat_exec::Runtime::new());
-    let engines = super::chat_exec::engines(s, &f.session, runtime.clone());
+    let engines = if docker_adapter {
+        awman::command::dispatch::Engines::for_env(f.env.clone()).unwrap()
+    } else {
+        super::chat_exec::engines(s, &f.session, runtime.clone())
+    };
     let policy = awman::command::session_create::SessionCreatePolicy::new(roots.clone(), s.work());
     let seed = target_seed(&engines, &policy, f.pin.project_id, None, None).unwrap();
     let store = Arc::new(SqliteSessionStore::open(&s.work()).unwrap());
@@ -605,4 +620,252 @@ async fn a_sealed_prompt_job_cannot_be_reinterpreted_as_a_queued_workflow() {
     assert!(runtime.launches.lock().unwrap().is_empty());
     drop(api);
     s.finish();
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn custom_queue_launch_delivers_the_admitted_context_and_rejects_an_opt_out_edit() {
+    use awman::data::session::AgentName;
+    use awman::engine::agent::registry::AgentRegistry;
+    let s = crate::support::sandbox("command::project::admission::custom_queue_launch_delivers_the_admitted_context_and_rejects_an_opt_out_edit");
+    let (api, seed, policy, runtime) = fixture(&s);
+    let root = seed.project().unwrap().setup_root.path();
+    let path = root.join(".awman/agents/pi.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let body = "schema = 1\ndisplay_name = \"Pi\"\n[run]\ncommand = ['pi']\nnon_interactive = '--print'\n[image]\ninstall = ['true']\n";
+    let pi = AgentName::new("pi").unwrap();
+    let approve = |body: &str| {
+        std::fs::write(&path, body).unwrap();
+        let untrusted = AgentRegistry::load_untrusted(seed.env(), &pi, Some(root)).unwrap();
+        AgentRegistry::record_approval(seed.env(), untrusted.definition(), Some(root)).unwrap();
+    };
+    approve(body);
+    let req = || serde_json::from_value(serde_json::json!({"agents":["pi"]})).unwrap();
+    let project = seed.project().unwrap().project_id;
+    let issued = service().issue(&api, project, req()).await.unwrap();
+    let job = service()
+        .enqueue(&api, project, enqueue(issued.admission_token))
+        .await
+        .unwrap();
+    let command = api
+        .store
+        .get_command(job["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    let admitted = dequeue(&seed, &api.engines, &policy, &command)
+        .unwrap()
+        .unwrap();
+    let built = awman::command::project::admission::queue::build(
+        admitted,
+        &command,
+        api.engines.clone(),
+        Default::default(),
+        api.paths
+            .command_output_dir(&command.session_id, &command.id),
+        awman::command::dispatch::catalogue::FrontendKind::Daemon {
+            feature: awman::data::daemon_state::FeatureName::Worker,
+            listener: awman::data::daemon_state::CommandListener::Local,
+        },
+    )
+    .unwrap();
+    let error = built
+        .run_with_frontend(super::chat_exec::frontend("exec prompt"))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("captured project launch"),
+        "{error}"
+    );
+    {
+        let launches = runtime.launches.lock().unwrap();
+        assert_eq!(launches.len(), 1);
+        let prompt = launches[0].seeded_prompt.as_deref().unwrap();
+        assert!(prompt.starts_with("## Project workspace"), "{prompt}");
+        assert_eq!(prompt.matches("## Project workspace").count(), 1);
+        assert!(prompt.contains("inspect the project"));
+    }
+    // A separately queued run must revalidate the exact custom definition.
+    let issued = service().issue(&api, project, req()).await.unwrap();
+    let job = service()
+        .enqueue(&api, project, enqueue(issued.admission_token))
+        .await
+        .unwrap();
+    let command = api
+        .store
+        .get_command(job["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    approve(&format!("{body}[workspace]\nprojects = false\n"));
+    let error = dequeue(&seed, &api.engines, &policy, &command)
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), "project_remote_mismatch", "{error}");
+    assert!(error.to_string().contains("definition differs"), "{error}");
+    assert_eq!(runtime.launches.lock().unwrap().len(), 1);
+    let error = service().issue(&api, project, req()).await.unwrap_err();
+    assert_eq!(error.code(), "agent_projects_disabled", "{error}");
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn squad_custom_leader_uses_the_target_admitted_project_view() {
+    use awman::{
+        command::commands::squad::{evaluation::LocalTaskEvaluator, project},
+        data::{
+            fs::{MountScope, SquadPaths, Task, TaskStatus},
+            ids::{RunId, TaskId},
+            session::AgentName,
+        },
+        engine::{
+            agent::registry::AgentRegistry,
+            squad::{EvaluationOutcome, EvaluationRequest, TaskEvaluator},
+        },
+    };
+    let mut s = crate::support::sandbox(
+        "command::project::admission::squad_custom_leader_uses_the_target_admitted_project_view",
+    );
+    s.env_mut().set("AWMAN_TEST_DOCKER", "1");
+    let docker = s.install_fake(crate::support::fake_cli_exe(), "docker");
+    awman_test_support::fakes::docker_cli_baseline(&docker);
+    docker.on(&["image", "inspect"]).stdout(&format!(
+        r#"[{{"Id":"sha256:{}","Config":{{"Labels":{{}}}},"Size":1}}]"#,
+        "a".repeat(64)
+    ));
+    docker
+        .on(&["image", "inspect", "--format"])
+        .stdout("HOME=/home/awman\n");
+    docker.on(&["run"]).hold_until_released();
+    docker
+        .on(&["run", "--rm", "--network", "none"])
+        .stdout("HOME=/home/awman\n");
+    let (api, seed, _, _) = fixture_for(&s, true);
+    let root = seed.project().unwrap().setup_root.path();
+    let path = root.join(".awman/agents/pi.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "schema=1\ndisplay_name='Pi'\n[run]\ncommand=['pi']\nnon_interactive='--print'\n[modes]\nyolo=['--yolo']\n[image]\ninstall=['true']\n").unwrap();
+    std::fs::write(
+        root.join(".awman/Dockerfile.pi"),
+        "FROM scratch\nRUN true\n",
+    )
+    .unwrap();
+    let pi = AgentName::new("pi").unwrap();
+    let untrusted = AgentRegistry::load_untrusted(seed.env(), &pi, Some(root)).unwrap();
+    AgentRegistry::record_approval(seed.env(), untrusted.definition(), Some(root)).unwrap();
+    let now = awman_time::Utc::now();
+    let task = Task {
+        id: TaskId::new(),
+        name: "custom-project".into(),
+        description: "SQUAD_TASK_SENTINEL".into(),
+        repo_scope: seed.git_root().into(),
+        mount_scope: MountScope::GitRoot,
+        overlays: vec![],
+        interval_secs: 60,
+        status: TaskStatus::Active,
+        agent: Some("pi".into()),
+        model: None,
+        backoff_until: None,
+        created_at: now,
+        updated_at: now,
+        last_run_at: None,
+        trigger_requested_at: None,
+        last_run_status: None,
+        last_run_phase: None,
+        unmet_env: vec![],
+        prerequisites: None,
+    };
+    let paths = SquadPaths::from_env(seed.env()).unwrap();
+    let config = paths.task_config_file(&task.name).unwrap();
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        config,
+        r#"{"workflows":{"dynamic":{"agentsToModels":{"pi":["model"]}}}}"#,
+    )
+    .unwrap();
+    // Match the scheduler's local task session, rather than an API seed's
+    // process-bound global layer, before freezing its admission.
+    let mut task_seed =
+        awman::command::commands::workflow_prerequisites::TaskPrerequisitePlan::for_task(&task)
+            .open_session(&api.engines, Some(seed.env().clone()))
+            .unwrap();
+    task_seed
+        .set_task_config(
+            awman::data::config::ConfigFile::load(
+                &paths.task_config_file(&task.name).unwrap(),
+                awman::data::config::FileKind::Task,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    // Squad owns a task admission, not a reusable API command token.
+    let mut reference = seed.project().unwrap().launch_ref("unused".into());
+    reference.admission_token = None;
+    let admitted = awman::command::worker::project::admit(
+        &task_seed,
+        &reference,
+        &awman::command::project::session::BindingAuthorizer::LocalOwner,
+        &api.engines,
+        std::slice::from_ref(&pi),
+        awman::data::workspace::WorkspaceAccess::ReadWrite,
+        awman::data::config::LaunchMode::Stdio,
+    )
+    .unwrap();
+    project::save(seed.env(), &task.id, &admitted.job_spec(serde_json::from_value(serde_json::json!({
+        "command":["exec","prompt"], "args":["inspect"], "interaction":"headless", "workspace":{"kind":"local", "workdir": seed.git_root()}
+    })).unwrap())).unwrap();
+    let task_dir = s.work().join("task-workspace");
+    let run_log_dir = s.work().join("run-logs");
+    std::fs::create_dir_all(&task_dir).unwrap();
+    std::fs::create_dir_all(&run_log_dir).unwrap();
+    let evaluator = LocalTaskEvaluator::new(
+        api.engines.clone(),
+        seed.env().clone(),
+        Arc::new(awman::frontend::squad::unattended::UnattendedFrontends),
+    );
+    let request = EvaluationRequest {
+        task,
+        run_id: RunId::new(),
+        task_dir: task_dir.clone(),
+        run_log_dir: run_log_dir.clone(),
+        guidance: None,
+        progress: Arc::new(awman::engine::squad::evaluator::NoRunProgress),
+    };
+    let feed = {
+        let docker = docker.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                docker.wait_until_held(std::time::Duration::from_secs(10));
+                std::fs::write(run_log_dir.join("verdict.json"), r#"{"triggered":true,"reason":"run the custom workflow"}"#).unwrap();
+                std::fs::write(task_dir.join("workflow.toml"), "agent='pi'\n[[step]]\nname='generated'\nprompt='must not run in a named project squad'\n").unwrap();
+                docker.release();
+            }).await
+        }
+    };
+    let (result, delivered) = tokio::join!(evaluator.evaluate(request), feed);
+    if let EvaluationOutcome::Failed { error, .. } = &result {
+        assert!(delivered.is_ok(), "leader did not start: {error}");
+    } else {
+        delivered.unwrap();
+    }
+    let EvaluationOutcome::Failed { error, .. } = result else {
+        panic!("a triggered named-project workflow must refuse")
+    };
+    let expected = awman::command::error::CommandError::SquadProjectWorkflowUnsupported {
+        task: "custom-project".into(),
+    };
+    assert_eq!(error, expected.to_string());
+    let calls = docker.calls();
+    let launches: Vec<_> = calls
+        .iter()
+        .filter(|c| c.argv.first().is_some_and(|v| v == "run") && c.argv.iter().any(|v| v == "pi"))
+        .collect();
+    assert_eq!(launches.len(), 1, "only the leader launched");
+    let prompt = launches[0]
+        .argv
+        .iter()
+        .find(|v| v.starts_with("## Project workspace"))
+        .expect("leader first prompt");
+    assert_eq!(prompt.matches("## Project workspace").count(), 1);
+    assert!(prompt.contains("SQUAD_TASK_SENTINEL"));
+    assert!(prompt.contains("/workspace/repos/web"));
+    assert!(!launches[0].argv.iter().any(|v| v == "--add-dir"));
 }

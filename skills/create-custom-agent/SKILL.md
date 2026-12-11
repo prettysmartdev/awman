@@ -36,7 +36,7 @@ Use install steps by default. Choose a Dockerfile escape hatch for multi-stage b
 
 ## 4. Write the TOML
 
-Read [`reference.md`](reference.md) and start from the closest example in [`examples/`](examples/). Write `schema = 1` explicitly. Leave `[ping]` out unless the user asks for a host check: it is the optional command that runs on the user's host, and without it `awman ready` skips that check. If the user wants a host check, use the agent's cheapest one-shot print mode (for example, `command = ["pi", "-p"]`) and explain that the approval prompt will show the command.
+Read [`reference.md`](reference.md) and start from the closest example in [`examples/`](examples/). Write `schema = 1` explicitly. Do not add a `[workspace]` table: custom agents already work in named projects, and `projects = false` is only for an agent the user wants kept out of them. `additional_dirs = "flag"` is worth declaring only when the CLI has a real flag for extra directories; never add it, or guess a flag, just to enable projects. Leave `[ping]` out unless the user asks for a host check: it is the optional command that runs on the user's host, and without it `awman ready` skips that check. If the user wants a host check, use the agent's cheapest one-shot print mode (for example, `command = ["pi", "-p"]`) and explain that the approval prompt will show the command.
 
 ## 5. Self-validate
 

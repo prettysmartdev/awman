@@ -20,8 +20,33 @@ pub struct ProjectOpErrorData {
     pub message: String,
 }
 
+/// A remote failure retains unfamiliar codes and the exact wire exit value.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{message}")]
+pub struct RelayedError {
+    pub code: String,
+    pub exit_code: i32,
+    pub message: String,
+}
+
 #[derive(Debug, Error)]
 pub enum CommandError {
+    #[error(transparent)]
+    Relayed(#[from] RelayedError),
+    #[error("{message}")]
+    Startup {
+        message: String,
+        #[source]
+        source: Box<CommandError>,
+    },
+    #[error(transparent)]
+    LaunchContext(#[from] crate::command::instance::launch_contexts::ContextError),
+    #[error("queue checkout: {0}")]
+    QueueCheckout(#[source] crate::data::worker::queue::PickError),
+    #[error("queue pick: {0}")]
+    QueuePick(#[source] crate::data::worker::queue::PickError),
+    #[error("Capacity was saved to {} and remains saved, but could not be applied: {reason}. Retry applying it with `awman daemon api --raw POST /v1/config/reload`, then retry the command.", path.display())]
+    CapacitySavedNotApplied { path: PathBuf, reason: String },
     #[error(
         "project not found: {name}; run `awman project list` and select an existing name or ID"
     )]
@@ -858,6 +883,15 @@ impl CommandError {
     /// Shared process and API completion classification.
     pub fn exit_code(&self) -> u8 {
         match self {
+            Self::Relayed(error) => u8::try_from(error.exit_code).unwrap_or(1),
+            Self::Startup { source, .. } => source.exit_code(),
+            Self::LaunchContext(error) => match error.code {
+                "not_found" => 4,
+                "invalid_request" | "invalid_secrets" | "forbidden_workdir"
+                | "dir_outside_context" | "conflict" | "credentials_lost" => 2,
+                _ => 1,
+            },
+            Self::QueueCheckout(_) | Self::QueuePick(_) | Self::CapacitySavedNotApplied { .. } => 1,
             CommandError::ProjectNotFound { .. }
             | CommandError::ProjectUnavailable { .. }
             | CommandError::ProjectNeedsApproval { .. }
@@ -1006,39 +1040,96 @@ impl CommandError {
     ///
     /// [`ProjectErrorCode::http_status`]: crate::data::project::ProjectErrorCode::http_status
     pub fn http_status(&self) -> u16 {
-        if let Some(code) = self.project_code() {
+        // Local and relayed failures share this one code-to-status rule.
+        if let Some(code) = self.project_code().or_else(|| {
+            serde_json::from_value::<ProjectErrorCode>(serde_json::Value::String(
+                self.code().into(),
+            ))
+            .ok()
+        }) {
             return code.http_status();
         }
-        match self {
-            CommandError::WorkflowRepairExhausted { error, .. }
-            | CommandError::LeaderConfigured { error, .. }
-            | CommandError::SquadImagePreparationFailed { error, .. } => error.http_status(),
-            // The agent supports ACP, which workflow steps cannot use: a
-            // conflict with the configured launch mode.
-            CommandError::WorkflowAcpUnsupported { .. } => 409,
-            CommandError::SettingsProfileBusy(_)
-            | CommandError::Data(DataError::ProfileLockBusy) => 409,
-            CommandError::ProcessScopedSetting { .. } => 409,
-            CommandError::NativeSessionNotFound => 404,
-            CommandError::NativeCapabilityUnavailable(_) => 409,
-            CommandError::ProfileOwnerRequired => 403,
-            CommandError::Engine(EngineError::AgentDefinitionUntrusted { .. }) => 403,
-            CommandError::Engine(EngineError::UnknownAgent { .. }) => 404,
-            // WI 0070: a missing native capability is a conflict with the
-            // selected agent/route, not a server failure.
-            CommandError::Engine(e) if e.is_native_capability_unavailable() => 409,
-            CommandError::SessionWorkdirNotAllowed { .. } => 403,
-            CommandError::PrerequisiteWideningRefused { .. } => 403,
-            CommandError::WorkflowPrerequisitesUnresolved { .. } => 409,
-            CommandError::CredentialsLost => 409,
-            CommandError::GitAuthFailed { .. } => 422,
-            CommandError::MergeTargetDirty { .. }
-            | CommandError::MergeConflict { .. }
-            | CommandError::WorktreeExists { .. } => 409,
-            _ => match self.exit_code() {
-                2 => 400,
-                4 => 404,
-                _ => 500,
+        match self.code() {
+            "agent_untrusted"
+            | "forbidden"
+            | "forbidden_workdir"
+            | "prerequisite_widening_refused"
+            | "dir_outside_context" => 403,
+            "unknown_agent"
+            | "native_session_not_found"
+            | "not_found"
+            | "api_workdir_not_found"
+            | "agent_not_found"
+            | "agent_no_longer_running"
+            | "agent_not_running"
+            | "agent_replaced"
+            | "work_item_not_found"
+            | "spec_template_missing"
+            | "workflow_file_not_found" => 404,
+            "workflow_acp_unsupported"
+            | "settings_profile_busy"
+            | "process_scoped_setting"
+            | "native_capability_unavailable"
+            | "agent_projects_disabled"
+            | "workflow_prerequisites_unresolved"
+            | "credentials_lost"
+            | "merge_target_dirty"
+            | "merge_conflict"
+            | "worktree_exists"
+            | "capacity_saved_not_applied"
+            | "conflict"
+            | "taken"
+            | "ineligible" => 409,
+            "git_auth_failed" => 422,
+            "invalid_request"
+            | "unknown_subcommand"
+            | "unknown_flag"
+            | "missing_required_flag"
+            | "missing_required_argument"
+            | "unexpected_argument"
+            | "mutually_exclusive_flags"
+            | "invalid_flag_value"
+            | "invalid_argument_value"
+            | "command_box_parse_failed"
+            | "invalid_overlay_spec"
+            | "unknown_config_field"
+            | "interactive_input_unavailable"
+            | "workflow_file_ambiguous"
+            | "prerequisite_flag_unsupported"
+            | "read_only_workspace_unsupported"
+            | "session_invalid_type"
+            | "session_workdir_required"
+            | "session_workdir_unresolvable"
+            | "api_workdir_root_invalid"
+            | "session_repo_url_required"
+            | "session_repo_url_empty"
+            | "session_repo_url_invalid_scheme"
+            | "session_field_remote_only"
+            | "session_field_requires_branch"
+            | "session_ref_invalid"
+            | "git_auth_unsupported_url"
+            | "git_auth_unsupported_platform"
+            | "invalid_git_auth"
+            | "agent_ambiguous"
+            | "agent_reference_empty"
+            | "workflow_repo_scope"
+            | "worktree_git_mount_unsupported"
+            | "agent_mode_conflict"
+            | "agent_mode_unsupported"
+            | "invalid_secrets" => 400,
+            _ => match self {
+                Self::Startup { source, .. } => source.http_status(),
+                Self::WorkflowRepairExhausted { error, .. }
+                | Self::LeaderConfigured { error, .. }
+                | Self::SquadImagePreparationFailed { error, .. } => error.http_status(),
+                // An unfamiliar remote code remains intact, but never claims a
+                // caller-error HTTP status just because its exit value is 2/4.
+                Self::Relayed(_) => 500,
+                _ => match self.exit_code() {
+                    2 => 400,
+                    4 => 404,
+                    _ => 500,
+                },
             },
         }
     }
@@ -1095,6 +1186,12 @@ impl CommandError {
     pub fn stage(&self) -> &'static str {
         use failure_stages::*;
         match self {
+            Self::Startup { source, .. } => source.stage(),
+            Self::Relayed(_) => STEP,
+            Self::LaunchContext(_)
+            | Self::QueueCheckout(_)
+            | Self::QueuePick(_)
+            | Self::CapacitySavedNotApplied { .. } => PREFLIGHT,
             CommandError::ProjectNotFound { .. }
             | CommandError::ProjectUnavailable { .. }
             | CommandError::ProjectNeedsApproval { .. }
@@ -1162,6 +1259,7 @@ impl CommandError {
                         e,
                         EngineError::AgentModeConflict { .. }
                             | EngineError::AgentModeUnsupported { .. }
+                            | EngineError::AgentProjectsDisabled { .. }
                     ) =>
             {
                 PREFLIGHT
@@ -1231,8 +1329,8 @@ impl CommandError {
 
             CommandError::AutomationFailed { .. } => STEP,
             CommandError::WorktreeGitMountUnsupported { .. } => PREFLIGHT,
-            CommandError::Engine(_)
-            | CommandError::RuntimeWaitFailed(_)
+            CommandError::Engine(source) => source.stage(),
+            CommandError::RuntimeWaitFailed(_)
             | CommandError::ProfileOutputIncomplete
             | CommandError::Data(_)
             | CommandError::Aborted
@@ -1292,9 +1390,21 @@ impl CommandError {
     /// `push_failed`, `setup_failed`, `cancelled`) live in
     /// `crate::data::fs::api_db::failure_codes`. Exhaustive on purpose: a
     /// new variant must pick its code here.
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> &str {
         use crate::data::fs::api_db::failure_codes as outcome_codes;
         match self {
+            Self::Relayed(error) => &error.code,
+            Self::Startup { source, .. } => source.code(),
+            Self::LaunchContext(error) => error.code,
+            Self::QueueCheckout(error) | Self::QueuePick(error) => match error {
+                crate::data::worker::queue::PickError::Taken => "taken",
+                crate::data::worker::queue::PickError::Ineligible(_) => "ineligible",
+                crate::data::worker::queue::PickError::Failed(_) => match self {
+                    Self::QueuePick(_) => "queue_pick_failed",
+                    _ => "queue_checkout_failed",
+                },
+            },
+            Self::CapacitySavedNotApplied { .. } => "capacity_saved_not_applied",
             CommandError::ProjectNotFound { .. }
             | CommandError::ProjectUnavailable { .. }
             | CommandError::ProjectNeedsApproval { .. }
@@ -1368,7 +1478,8 @@ impl CommandError {
             CommandError::Data(e) | CommandError::Engine(EngineError::Data(e)) => {
                 e.refusal_code().unwrap_or(outcome_codes::INTERNAL)
             }
-            CommandError::Engine(_) | CommandError::Other(_) => outcome_codes::INTERNAL,
+            CommandError::Engine(error) => error.code(),
+            CommandError::Other(_) => outcome_codes::INTERNAL,
 
             CommandError::ProcessScopedSetting { .. } => "process_scoped_setting",
             CommandError::RuntimeWaitFailed(_) => crate::data::agent_failure::RUNTIME_WAIT_FAILED,
@@ -1573,5 +1684,106 @@ mod http_status_tests {
             shared >= 13,
             "every listed project-coded failure was checked"
         );
+    }
+}
+
+impl From<crate::command::commands::squad::supervisor::SquadStartError> for CommandError {
+    fn from(error: crate::command::commands::squad::supervisor::SquadStartError) -> Self {
+        use crate::command::commands::squad::supervisor::SquadStartError;
+        match error {
+            SquadStartError::SandboxRuntime(message) => Self::NativeCapabilityUnavailable(message),
+            SquadStartError::Other(message) => Self::Other(message),
+            SquadStartError::Command(error) => *error,
+        }
+    }
+}
+
+#[cfg(test)]
+mod propagation_tests {
+    use super::*;
+
+    #[test]
+    fn context_and_squad_sources_keep_their_classification() {
+        use crate::command::instance::launch_contexts::ContextError;
+        for (code, exit, status) in [
+            ("invalid_request", 2, 400),
+            ("not_found", 4, 404),
+            ("dir_outside_context", 2, 403),
+            ("context_store_unavailable", 1, 500),
+        ] {
+            let error = CommandError::from(ContextError {
+                code,
+                message: "context reason".into(),
+            });
+            assert_eq!(
+                (
+                    error.code(),
+                    error.exit_code(),
+                    error.http_status(),
+                    error.stage()
+                ),
+                (code, exit, status, "preflight")
+            );
+        }
+        let error = CommandError::from(
+            crate::command::commands::squad::supervisor::SquadStartError::SandboxRuntime(
+                "select a container runtime".into(),
+            ),
+        );
+        assert_eq!(
+            (error.code(), error.http_status()),
+            ("native_capability_unavailable", 409)
+        );
+        assert_eq!(
+            error.to_string(),
+            "native capability unavailable: select a container runtime"
+        );
+    }
+
+    /// A refused queue pick keeps its typed reason and classification rather
+    /// than Debug text (`queue pick: Taken`) reported as an internal failure.
+    #[test]
+    fn queue_pick_refusals_keep_their_typed_classification() {
+        use crate::data::worker::queue::PickError;
+        let taken = CommandError::QueuePick(PickError::Taken);
+        assert_eq!(
+            taken.to_string(),
+            "queue pick: the work item was taken by another worker"
+        );
+        assert_eq!((taken.code(), taken.http_status()), ("taken", 409));
+        let ineligible = CommandError::QueuePick(PickError::Ineligible("closed".into()));
+        assert_eq!(
+            (ineligible.code(), ineligible.http_status()),
+            ("ineligible", 409)
+        );
+        let failed = CommandError::QueuePick(PickError::Failed("server down".into()));
+        assert_eq!(
+            (failed.code(), failed.exit_code(), failed.stage()),
+            ("queue_pick_failed", 1, "preflight")
+        );
+        assert_eq!(failed.to_string(), "queue pick: server down");
+    }
+
+    #[test]
+    fn startup_context_keeps_its_typed_cause() {
+        let source = EngineError::UnknownAgent {
+            name: "missing".into(),
+            first_party: vec![],
+            custom: vec![],
+            notes: vec![],
+        };
+        let error = crate::command::startup::command_error(
+            anyhow::Error::new(source).context("failed to start"),
+        );
+        assert_eq!(
+            (
+                error.code(),
+                error.exit_code(),
+                error.http_status(),
+                error.stage()
+            ),
+            ("unknown_agent", 4, 404, "preflight")
+        );
+        assert!(error.to_string().contains("failed to start"));
     }
 }

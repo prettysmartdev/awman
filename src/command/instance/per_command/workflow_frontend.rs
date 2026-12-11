@@ -164,6 +164,11 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         // State is set by yolo_countdown_tick; remember why it runs so the
         // dialog can say so.
         self.countdown_kind = kind;
+        // A new countdown belongs to the current execution only: an Esc
+        // left over from an earlier countdown (pressed as it ended, or for
+        // an earlier attempt) must not cancel this one.
+        self.yolo_cancel_flag
+            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Active-tab suppression is an input to the engine, which defers the
@@ -207,6 +212,8 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         if let Ok(mut guard) = self.yolo_state.lock() {
             *guard = None;
         }
+        self.yolo_cancel_flag
+            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn report_step_status(&mut self, step: &WorkflowStep, status: WorkflowStepStatus) {
@@ -394,6 +401,18 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         self.close_phase_stream(0);
         self.messages
             .success(format!("{}: {description}", kind.label()));
+    }
+
+    /// A failed attempt is about to be remediated: its streamed window ends
+    /// now, before the `on_failure` agent's launch replaces it, so the
+    /// agent never inherits a still-open shell view.
+    fn on_phase_step_attempt_failed(
+        &mut self,
+        _kind: PhaseKind,
+        _description: &str,
+        exit_code: i32,
+    ) {
+        self.close_phase_stream(exit_code);
     }
 
     fn on_phase_step_failed(

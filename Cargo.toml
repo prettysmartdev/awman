@@ -78,7 +78,9 @@ tower-http = { version = "0.7", features = ["trace"] }
 awman-time = { path = "crates/awman-time" }
 rcgen = "0.14"
 ring = "0.17"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# aws-lc-rs is the maintained provider (ring's `default_provider` is deprecated since
+# rustls 0.23.48); it is already in the graph through reqwest and axum-server.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 subtle = "2"
 thiserror = "2"
 async-trait = "0.1"

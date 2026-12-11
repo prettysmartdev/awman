@@ -90,6 +90,7 @@ A definition is a TOML file with `schema = 1`. Unknown keys are rejected, so a t
 | `[modes]` | table | no | Flags for `--yolo`, `--auto` and `--plan`, and how `--plan` is delivered |
 | `[automation]` | table | no | Lets `--automation`, `--settings-profile` and native resume reuse a first-party adapter (`adapter`) |
 | `[tools]` | table | no | Flags for allowed / disallowed tool lists |
+| `[workspace]` | table | no | Named-project eligibility (`projects`, default `true`) and how extra directories are passed |
 | `[system_prompt]` | table | no | How awman delivers system prompt text (default `delivery = "none"`) |
 | `[acp]` | table | no | Presence enables ACP launch mode |
 | `[ping]` | table | no | Optional host check run by `awman ready` |
@@ -116,11 +117,7 @@ A definition is a TOML file with `schema = 1`. Unknown keys are rejected, so a t
 Setup reviews (`ready --refresh`, the `init` audit, and `project setup --audit`)
 use your declared `auto` flags so the agent can edit the Dockerfile. Without
 them, the agent keeps its normal approval behavior; awman does not enable yolo.
-For a named project, also declare `[workspace] additional_dirs = "flag"` with
-`additional_dirs_flag = "--your-directory-flag"`, or `additional_dirs =
-"unrestricted"` if the agent already accepts all mounted paths. A supported
-system-prompt delivery is required. awman refuses missing capabilities before
-launch rather than leaving repositories out of the review.
+In a named project these reviews mount every repository; nothing needs declaring for that (see [`[workspace]`](#workspace)). awman refuses a missing capability before launch rather than leaving repositories out of the review.
 
 Settings are mounted as private writable directories, including when project
 skills are delivered beneath them. Agents can save configuration by atomically
@@ -146,6 +143,30 @@ With no declared delivery for a route, `--plan` is refused with `native_capabili
 ### `[automation]`
 
 `[automation]` has one key, `adapter`, naming the first-party adapter whose native profile layout, resume selector and lifecycle observation your agent shares: `claude`, `codex`, `opencode`, `opencode-v2`, `cursor`, `copilot`, `cline`, `antigravity` or `osc7501`. Selecting it gives your agent `--settings-profile`, `--agent-session` and `--automation` using that adapter's mechanics. It does **not** grant a first-party credential source: credentials still come from your `[auth]` and `env()` overlays. `osc7501` provides best-effort interactive status only — no native identity, exact resume or structured headless result — and has no native full-lifecycle status, so `--automation=require_full` cannot deliver a task on it. Without `[automation]`, the profile and automation flags are refused for the agent.
+
+### `[workspace]`
+
+```toml
+[workspace]
+projects = true                    # the default; omit it
+additional_dirs = "flag"           # flag | unrestricted | unsupported (default)
+additional_dirs_flag = "--add-dir" # required with "flag", rejected otherwise
+```
+
+A custom agent works in a [named project](03-agent-sessions.md#which-agents-work-in-a-project) without any declaration. `projects` defaults to `true`, also when the table is missing, and **`projects = false` is the only opt-out**: every named-project launch of that agent is then refused before anything is prepared (`agent_projects_disabled`, exit code 2), including single-repository projects, workflow steps and setup `on_failure` agents. Default sessions are unaffected. The value must be a TOML boolean.
+
+`additional_dirs` never enables or disables projects. It only says how the agent's CLI learns about the other mounted directories:
+
+| `additional_dirs` | What awman does |
+|---|---|
+| `flag` | Passes `additional_dirs_flag` once for each additional directory. Requires `additional_dirs_flag` (a long flag such as `--add-dir`) |
+| `unrestricted` | Passes nothing; the agent can already open any mounted directory |
+| `unsupported` (default, or omitted) | Passes nothing. This is the legacy spelling of "no directory argument": the repositories are still mounted and the agent reads them. awman never guesses a flag |
+
+Over [ACP](03-agent-sessions.md#acp-launch-mode), a custom agent receives the project's directories as the session's working directory and additional directories, whatever `additional_dirs` says.
+
+**Project description.** A named-project launch also tells the agent about the project (repositories, paths, access, current directory). With a [`[system_prompt]`](#system_prompt) delivery, that goes through the delivery. Without one (no table, or `delivery = "none"`), awman puts it at the start of the agent's first prompt instead: the interactive first prompt, the headless task, or the first ACP prompt, followed by a `---` line and your task unchanged. With no task, stdio uses the description as its initial prompt; ACP waits for your first submitted prompt and prepends it there. It is sent once and is not repeated when a native session is resumed. Two deliveries still need a declaration: `agents-md` requires `additional_dirs = "flag"`, and a flag-based delivery cannot be used over ACP.
+
 
 ### `[system_prompt]`
 
@@ -215,6 +236,7 @@ awman reports every problem it finds in one pass. The file is capped at 64 KiB a
 | argv tokens (`run.command`, mode and tool flags, `acp.command`) | Non-empty, no NUL or newline characters, at most 1024 bytes. `run.command[0]` is a bare name or an absolute path |
 | `ping.command` | Non-empty argv, at most 16 tokens. `command[0]` is a bare binary name (looked up on your host `PATH`) or an absolute path; relative paths like `./pi` are rejected. A program that resolves inside the repository, working directory or a linked worktree is not run |
 | `system_prompt` | Each delivery requires exactly the keys shown above |
+| `workspace` | `projects` must be a boolean. `additional_dirs_flag` is required (a long `--flag`) with `additional_dirs = "flag"` and rejected otherwise |
 | `run.env` keys | POSIX environment names; `HOME`, `PATH`, `USER`, `AWMAN_*` and `LD_*` are rejected |
 | `auth.env` | POSIX environment names; `AWMAN_*` and `SSH_AUTH_SOCK` are rejected |
 | `settings.host_dir` | Relative, no `..`, not empty or `.`, and not on or under the [deny-list](#security-and-approval) |

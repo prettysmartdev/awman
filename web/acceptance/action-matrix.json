@@ -5413,38 +5413,6 @@
       "parity": "wire_frame"
     },
     {
-      "id": "dialog.kind_select",
-      "screen": "dialogs",
-      "title": "DialogRequest::kind_select",
-      "tui": {
-        "key": "1-9 (selects at once) / Esc",
-        "interaction": "rendered from the request; wording from the engine"
-      },
-      "daemon": {
-        "kind": "frontend_frame",
-        "detail": "DialogRequest{kind: kind_select} ⇒ Index(i) | Dismissed"
-      },
-      "browser": {
-        "availability": "available",
-        "control": "radio list; Select / Cancel",
-        "shortcut": "Enter / Esc",
-        "alt_shortcut": null,
-        "reason": null
-      },
-      "goal": "Pick one kind from a short list",
-      "web_entry": {
-        "surface": "dialog",
-        "location": "Dialog sheet",
-        "also": [],
-        "state": "present",
-        "gap": null
-      },
-      "capability": "frontend_protocol",
-      "feature": "engine",
-      "status": "required",
-      "parity": "wire_frame"
-    },
-    {
       "id": "dialog.workflow_control_board",
       "screen": "dialogs",
       "title": "DialogRequest::workflow_control_board",

@@ -278,6 +278,7 @@ filter = "test(/^command::commands::exec_workflow::contract_tests::/) | test(/^c
 # SBX adversarial regressions: backend::launch_tests (mount swap, reuse refusal,
 # secret echo, descendant pipes), kit::script_tests (context ownership).
 [suites.component-core-internals]
+# WI 0142 includes command::session_setup::persistence_contracts: failed-status reason publication.
 tier = "component"
 kind = "nextest"
 package = "awman"
@@ -393,6 +394,11 @@ filter = "test(/^engine::/)"
 # Includes command::{misplaced_flags,wait_failures,agent_version_policy}; the
 # reserved unit-awman paths cover the pure argument and wait-outcome contracts.
 [suites.component-command]
+# WI 0142 caller files selected by command:: and tests/component/command/**:
+# project/custom_agents.rs, project/custom_agents/routes.rs,
+# project/chat_exec/skill_delivery.rs, project/{admission,authoring}.rs,
+# project/prelaunch_worktrees.rs and relay.rs. Inline launch, worker-image,
+# responsiveness and workflow contracts belong to component-core-internals.
 # Project children setup/work_items, workflow/{integration,mount_subsets} and
 # worktrees/teardown_effects are registered here by the command:: filter.
 # The admission child also covers refusal to reinterpret a queued prompt as a workflow.
@@ -451,6 +457,7 @@ filter = "test(/^command::differential::/)"
 always = true
 
 [suites.component-frontend]
+# WI 0142 frontend/error_fidelity.rs is covered by the frontend:: filter.
 tier = "component"
 kind = "nextest"
 package = "awman-cli"
@@ -655,6 +662,8 @@ filter = "test(/^boot::/)"
 group = "vm"
 
 [suites.guest-exec]
+# WI 0142 exec::a_custom_agent_reads_project_markers_and_its_first_prompt_in_the_guest
+# invokes the shared boundary/support/project_mounts synthetic CLI via the guest driver.
 tier = "guest"
 kind = "nextest"
 package = "awman-cli"
@@ -928,7 +937,9 @@ kind = "command"
 contracts = ["lint-clippy"]
 requires = []
 paths = []
-command = ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]
+# The library and its test target each need several GiB to check. Compile them
+# serially to avoid overlapping their memory peaks on small runners.
+command = ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--jobs", "1", "--", "-D", "warnings"]
 always = true
 
 [suites.lint-architecture]

@@ -56,6 +56,10 @@ pub enum EngineError {
     ProjectPromptUndeliverable { agent: String, reason: String },
     #[error("agent {agent} cannot access the required project directories")]
     ProjectAgentDirsUnsupported { agent: String },
+    /// A custom definition that opted out of named projects (WI 0142 §3a):
+    /// refused before anything is prepared, for every named-project launch.
+    #[error("agent '{agent}' is not available in named projects: its definition {definition} sets workspace.projects = false; remove that line (or set it to true) and approve the definition again, or launch outside a project, or select another agent")]
+    AgentProjectsDisabled { agent: String, definition: String },
     #[error(transparent)]
     ProjectWorkspace(#[from] crate::data::project::ProjectWorkspaceError),
     #[error("agent '{agent}' cannot resume: {reason}")]
@@ -80,7 +84,7 @@ pub enum EngineError {
 
     /// A local probe exhausted its process budget; this is not evidence of a
     /// transport failure and must never itself authorize another push attempt.
-    #[error("git operation failed: local Git operation timed out")]
+    #[error("git operation failed: local Git operation timed out; check Git configuration and local system load before retrying")]
     GitLocalTimeout,
 
     /// Host Git transport: the remote refused the credentials. Never
@@ -1010,6 +1014,59 @@ fn container_runtime_install_hint(binary: &str) -> &'static str {
 }
 
 impl EngineError {
+    /// Stable classification retained when a worker or command wraps this cause.
+    pub fn code(&self) -> &str {
+        match self {
+            Self::ImageAcquisitionCancelled => "cancelled",
+            Self::ImageUnverifiable { .. } => "image_unverifiable",
+            Self::ImageBuildFailed { .. }
+            | Self::AgentImageBuildFailed { .. }
+            | Self::BaseImageBuildFailed { .. }
+            | Self::CustomAgentImageFailed { .. }
+            | Self::ImageBuildExitNonzero { .. }
+            | Self::ImageBuilder(_)
+            | Self::ImageStageFailed {
+                stage: ImageStage::Build,
+                ..
+            } => "image_build_failed",
+            Self::ImageStageFailed { .. } => "image_preparation_failed",
+            Self::ImageBuildTimedOut => "image_build_timed_out",
+            Self::UnknownAgent { .. } => "unknown_agent",
+            Self::AgentDefinitionUntrusted { .. } => "agent_untrusted",
+            Self::AgentModeConflict { .. } => "agent_mode_conflict",
+            Self::AgentModeUnsupported { .. } => "agent_mode_unsupported",
+            Self::AgentProjectsDisabled { .. } => "agent_projects_disabled",
+            e if e.is_native_capability_unavailable() => "native_capability_unavailable",
+            Self::Data(e) => e.refusal_code().unwrap_or("internal"),
+            _ => "internal",
+        }
+    }
+
+    pub fn stage(&self) -> &'static str {
+        if self.is_image_failure()
+            || matches!(
+                self,
+                Self::ImageAcquisitionCancelled | Self::ImageBuildTimedOut
+            )
+        {
+            "setup"
+        } else if self.is_native_capability_unavailable()
+            || matches!(
+                self,
+                Self::UnknownAgent { .. }
+                    | Self::AgentDefinitionUntrusted { .. }
+                    | Self::AgentModeConflict { .. }
+                    | Self::AgentModeUnsupported { .. }
+                    | Self::AgentProjectsDisabled { .. }
+            )
+            || matches!(self, Self::Data(e) if e.refusal_code().is_some())
+        {
+            "preflight"
+        } else {
+            "step"
+        }
+    }
+
     /// The process exit code for this failure, per the classes in
     /// `aspec/uxui/cli.md`: 3 only when a Docker or Apple Containers CLI
     /// backend is missing or failing, 2 for input/runtime refusals, 4 for missing
@@ -1020,6 +1077,7 @@ impl EngineError {
         match self {
             // A referenced agent that does not exist is "resource missing",
             // the same class as a vanished agent container.
+            EngineError::ImageAcquisitionCancelled => 130,
             EngineError::AgentNotFound { .. } | EngineError::UnknownAgent { .. } => 4,
             EngineError::Container(_) | EngineError::ContainerRuntimeUnavailable { .. } => 3,
             EngineError::UnknownRuntime { .. }
@@ -1037,7 +1095,10 @@ impl EngineError {
             // A contradictory or unsupported mode selection is invalid usage
             // (WI 0070), refused before anything is prepared.
             | EngineError::AgentModeConflict { .. }
-            | EngineError::AgentModeUnsupported { .. } => 2,
+            | EngineError::AgentModeUnsupported { .. }
+            // A definition that opted out of named projects: choose another
+            // agent or session (WI 0142 §3a).
+            | EngineError::AgentProjectsDisabled { .. } => 2,
             // A workflow definition the user must fix is invalid usage; any
             // other Layer 0 failure is an engine failure.
             EngineError::Data(e) => e.exit_code(),
@@ -1132,7 +1193,6 @@ impl EngineError {
             | EngineError::SourceImageNotFound { .. }
             | EngineError::AppleImageStoreFailed { .. }
             | EngineError::AppleImageContentMissing { .. }
-            | EngineError::ImageAcquisitionCancelled
             | EngineError::ImageBuildTimedOut
             | EngineError::BuilderUnavailable { .. }
             | EngineError::ImageBuilder(..)

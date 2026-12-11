@@ -77,7 +77,7 @@ fn run_git<S: AsRef<OsStr>>(
     cwd: &Path,
     args: &[S],
 ) -> Result<Output, EngineError> {
-    host_command::command(snapshot, cwd)
+    host_command::command(snapshot, cwd)?
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())

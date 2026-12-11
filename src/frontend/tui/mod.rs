@@ -311,7 +311,9 @@ async fn select_backend(
         // falls back to builtin with the one-line notice.
         Err(error) if config.tui_backend() == TuiBackend::Daemon => Err(HandoffError {
             message: engine_handoff::fallback_notice(&error.to_string()),
-            exit_code: 1,
+            // The daemon's classification of a failed start (an invalid
+            // `--set` exits 2), as a local start would exit.
+            exit_code: error.exit_code(),
         }),
         Err(error) => Ok(Chosen::Fallback(engine_handoff::fallback_notice(
             &error.to_string(),

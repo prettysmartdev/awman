@@ -10,8 +10,8 @@ use crate::command::commands::worktree_lifecycle::ProjectWorktreePlan;
 use crate::command::project::worktree_guard::LaunchMarker;
 use crate::data::program_status::EffectiveStatus;
 use crate::engine::workflow::program_status::{
-    countdown_duration, describe_status, reported_failure_reason, respond_to_report,
-    ReportedResponse,
+    countdown_duration, describe_status, is_completion_response, reported_failure_reason,
+    respond_to_report, tracker_working_epoch, CompletionArm, ReportAdmission, ReportedResponse,
 };
 
 // ─── Dynamic-workflow resume (WI-0115 §2) ────────────────────────────────────
@@ -341,6 +341,9 @@ pub(crate) struct PreparedLeader {
     /// Run options without the attempt's prompt.
     options: AgentRunOptions,
     policy: crate::data::agent_policy::ResolvedAgentPolicy,
+    /// The definition the leader was admitted with (WI 0142): every attempt
+    /// builds from it.
+    definition: crate::engine::agent::ResolvedAgent,
 }
 
 pub(crate) struct LeaderLaunch<'a> {
@@ -602,7 +605,8 @@ impl ExecWorkflowCommand {
         );
         // Every agent this run may launch, deduplicated: the project plan
         // covers each of them.
-        let (preflight, leader_plan, project_launch_agents) = if let Some(plan) = &resume_plan {
+        let (mut preflight, leader_plan, _project_launch_agents) = if let Some(plan) = &resume_plan
+        {
             let launched = admission.launched(&plan.workflow)?;
             validate_workflow_agent_dockerfiles(&launched, &paths)?;
             let preflight =
@@ -657,6 +661,7 @@ impl ExecWorkflowCommand {
             let agents = workflow_launch_agents(&admitted);
             (fresh.plan, Some(fresh.leader), agents)
         };
+        preflight.definitions = admission.admitted_definitions();
         // Admitted: own the run, then clear a run the user chose not to resume.
         let project_worktrees = project_worktree_plan
             .map(ProjectWorktreePlan::lease)
@@ -694,7 +699,7 @@ impl ExecWorkflowCommand {
                 project_worktrees,
                 resume_plan.is_some(),
                 plan_access,
-                &project_launch_agents,
+                &preflight.definitions,
             )
             .await?;
         let RunWorktrees {
@@ -838,8 +843,13 @@ impl ExecWorkflowCommand {
                 spec.scope != crate::data::config::overlays::ContextScope::Workflow
             }));
         }
-        let leader_policy =
-            LaunchPolicy::for_session(&leader_session).with_git(&self.engines.git_engine);
+        let context_definition = admission
+            .admitted_definitions()
+            .get(&leader_agent)
+            .ok_or_else(|| CommandError::Other("dynamic leader was not admitted".into()))?;
+        let leader_policy = LaunchPolicy::for_session(&leader_session)
+            .with_git(&self.engines.git_engine)
+            .with_definition(&context_definition);
         let leader_policy = match &project_plan {
             Some(plan) => leader_policy.with_workspace_access(plan.access()),
             None => leader_policy,
@@ -935,13 +945,19 @@ impl ExecWorkflowCommand {
         };
         // The generated workflow is admitted inside the repair loop, so the
         // leader gets every refusal back to correct.
-        // The leader's definition for its worktree session, resolved on the
-        // blocking pool: its policy is decided from it.
-        let leader_definition = self
-            .engines
-            .agent_engine
-            .resolve_definition_off_executor(leader.session, leader.agent)
-            .await?;
+        // The leader's definition as admission admitted it (WI 0142): its
+        // policy and every attempt's build come from this one snapshot. A
+        // leader admission did not record is resolved here, on the blocking
+        // pool, and judged by the policy step below.
+        let leader_definition = match leader.admission.admitted_definitions().get(leader.agent) {
+            Some(definition) => definition,
+            None => {
+                self.engines
+                    .agent_engine
+                    .resolve_definition_off_executor(leader.session, leader.agent)
+                    .await?
+            }
+        };
         let prepared_leader = self.prepare_leader(&leader, &leader_definition, &shared)?;
         let mut repair = WorkflowRepairLoop::new(generated_path.clone(), leader_prompt.clone());
         let validated_workflow = loop {
@@ -1293,6 +1309,9 @@ impl ExecWorkflowCommand {
             // The CLI overlay list (includes the implied context(workflow)).
             cli_typed: admission.overlays().to_vec(),
             access: admission.access(),
+            // The generated (or resumed) workflow's agents as its admission
+            // admitted them, in the repair loop or on resume.
+            definitions: admission.admitted_definitions(),
             mount_path,
             worktree_path,
             worktree_lifecycle: lifecycle,
@@ -1305,8 +1324,10 @@ impl ExecWorkflowCommand {
             prerequisites,
             project,
         };
-        self.execute_prepared(admission.flags(), prepared, frontend)
-            .await
+        // Generation and execution each retain a full admitted session.
+        // Heap-own the execution future so handing over a generated run
+        // does not copy both states through the executor thread stack.
+        Box::pin(self.execute_prepared(admission.flags(), prepared, frontend)).await
     }
 
     /// The dynamic run was cancelled before its generated workflow started:
@@ -1445,6 +1466,7 @@ impl ExecWorkflowCommand {
         Ok(PreparedLeader {
             options: run_opts,
             policy: outcome.policy,
+            definition: definition.clone(),
         })
     }
 
@@ -1478,15 +1500,17 @@ impl ExecWorkflowCommand {
             &self.engines.agent_engine,
             session,
             agent,
+            &prepared.definition,
         )
         .await?;
         // The leader's modes come from the policy step above, which the
         // build step reports. `label` names the role.
         let mut reports = crate::command::launch::BufferedLaunchReports::default();
-        let instance = crate::command::launch::build_agent(
+        let gate = crate::command::launch::build_agent_gated(
             &self.engines,
             crate::command::launch::BuildRequest {
                 agent: agent.clone(),
+                definition: prepared.definition.clone(),
                 facts: leader_launch_facts(
                     agent,
                     model,
@@ -1502,11 +1526,24 @@ impl ExecWorkflowCommand {
                 step: None,
                 squad: self.squad_identity.clone(),
             },
+            &self.cancel,
             &mut reports,
         )
         .await;
         shared.with(|frontend| reports.replay(frontend));
-        let instance = instance?;
+        // The shared start gate: a cancel during the build starts nothing.
+        let instance = match gate? {
+            crate::command::launch::StartGate::Start(instance) => instance,
+            crate::command::launch::StartGate::Cancelled { cleanup } => {
+                if let Some(cleanup) = cleanup {
+                    shared.lock().unwrap().write_message(UserMessage {
+                        level: MessageLevel::Warning,
+                        text: format!("dynamic workflow {label}: {cleanup}; its prepared resources may remain"),
+                    });
+                }
+                return Ok(LeaderDriveOutcome::Cancelled);
+            }
+        };
 
         shared.lock().unwrap().write_message(UserMessage {
             level: MessageLevel::Info,
@@ -1535,6 +1572,7 @@ impl ExecWorkflowCommand {
         launched.mark();
         let cancel = execution.cancel_handle();
         let mut stuck_rx = execution.subscribe_stuck();
+        let mut reports = LeaderReportWatch::new(execution.program_status_tracker());
         let handle = execution.handle().clone();
         let (wait_tx, mut wait_rx) = tokio::sync::oneshot::channel::<LeaderExit>();
         let wait_task = tokio::spawn(async move {
@@ -1595,7 +1633,7 @@ impl ExecWorkflowCommand {
                     .report_agent_status(label, status.as_ref());
                 reported_problem = status.as_ref().filter(|s| s.state.is_problem()).cloned();
                 let attended = shared.lock().unwrap().supports_interactive_recovery();
-                let response = respond_to_report(status.as_ref(), true, attended);
+                let response = reports.response(status.as_ref(), attended);
                 if let Some(s) = &status {
                     narrate_leader_report(&shared, label, s, response);
                 }
@@ -1653,8 +1691,15 @@ impl ExecWorkflowCommand {
                 &self.cancel,
                 label,
                 cause.kind(),
+                &mut reports,
             )
             .await;
+            if matches!(
+                countdown,
+                LeaderCountdownOutcome::Dismissed | LeaderCountdownOutcome::ShowControlBoard
+            ) {
+                reports.dismiss(cause.kind());
+            }
             match after_leader_countdown(
                 cause,
                 countdown,
@@ -1941,13 +1986,52 @@ fn narrate_leader_report(
         .write_message(UserMessage { level, text });
 }
 
+/// Report policy state belongs to one leader/repair execution, just as it
+/// belongs to one ordinary workflow execution.
+struct LeaderReportWatch {
+    arm: CompletionArm,
+    last: Option<EffectiveStatus>,
+    tracker: Option<crate::engine::agent_runtime::program_status::SharedProgramStatusTracker>,
+}
+impl LeaderReportWatch {
+    fn new(
+        tracker: Option<crate::engine::agent_runtime::program_status::SharedProgramStatusTracker>,
+    ) -> Self {
+        Self {
+            arm: CompletionArm::new(),
+            last: None,
+            tracker,
+        }
+    }
+    fn response(&mut self, status: Option<&EffectiveStatus>, attended: bool) -> ReportedResponse {
+        let admission = self
+            .arm
+            .admit(status, tracker_working_epoch(self.tracker.as_ref()));
+        self.last = status.cloned();
+        let response = respond_to_report(status, true, attended);
+        if (admission == ReportAdmission::BeforeWorking && is_completion_response(response))
+            || (admission == ReportAdmission::DismissedRepeat
+                && matches!(response, ReportedResponse::Countdown(_)))
+        {
+            ReportedResponse::Resume
+        } else {
+            response
+        }
+    }
+    fn dismiss(&mut self, kind: CountdownKind) {
+        let epoch = tracker_working_epoch(self.tracker.as_ref());
+        self.arm.dismiss(kind, self.last.as_ref(), epoch);
+    }
+}
+
 /// Drive a leader countdown, reusing the same
 /// `WorkflowFrontend::yolo_countdown_tick` pipeline as a workflow step:
 /// 60 seconds for silence (`StuckStep`) and the agent-problem kinds, the
 /// short `AgentDone` duration after a `done` report. The right-arrow /
 /// advance action carries the "Start dynamic workflow" label via
 /// [`AvailableActions::launch_next_label`].
-pub(crate) async fn run_leader_yolo_countdown(
+#[allow(clippy::too_many_arguments)] // The execution channels and its report watch stay borrowed together.
+async fn run_leader_yolo_countdown(
     shared: &SharedWorkflowFrontend,
     wait_rx: &mut tokio::sync::oneshot::Receiver<LeaderExit>,
     stuck_rx: &mut tokio::sync::broadcast::Receiver<
@@ -1957,19 +2041,23 @@ pub(crate) async fn run_leader_yolo_countdown(
     cancel: &tokio_util::sync::CancellationToken,
     step_name: &str,
     kind: CountdownKind,
+    reports: &mut LeaderReportWatch,
 ) -> LeaderCountdownOutcome {
     use crate::engine::agent_runtime::execution::StuckEvent;
     use crate::engine::workflow::actions::YoloTickOutcome;
 
     let total = countdown_duration(kind);
     let tick = Duration::from_millis(200);
-    let mut remaining = total;
+    // A fixed deadline: reports, stuck events and engine requests that wake
+    // the loop between ticks neither freeze nor stretch the countdown.
+    let deadline = tokio::time::Instant::now() + total;
     shared
         .lock()
         .unwrap()
         .yolo_countdown_started(step_name, kind);
 
     let outcome = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let tick_result = shared
             .lock()
             .unwrap()
@@ -1994,7 +2082,7 @@ pub(crate) async fn run_leader_yolo_countdown(
                 match ev {
                     Ok(StuckEvent::Reported(status)) => {
                         let attended = shared.lock().unwrap().supports_interactive_recovery();
-                        if respond_to_report(status.as_ref(), true, attended)
+                        if reports.response(status.as_ref(), attended)
                             != ReportedResponse::Countdown(kind)
                         {
                             break LeaderCountdownOutcome::Superseded(status);
@@ -2015,9 +2103,7 @@ pub(crate) async fn run_leader_yolo_countdown(
                     break LeaderCountdownOutcome::ShowControlBoard;
                 }
             }
-            _ = tokio::time::sleep(tick) => {
-                remaining = remaining.saturating_sub(tick);
-            }
+            _ = tokio::time::sleep(tick.min(remaining)) => {}
         }
     };
 
@@ -2178,6 +2264,124 @@ mod leader_countdown_tests {
     const ERROR: LeaderCountdownCause = LeaderCountdownCause::Report(CountdownKind::AgentError);
     const DONE: LeaderCountdownCause = LeaderCountdownCause::Report(CountdownKind::AgentDone);
     const SILENCE: LeaderCountdownCause = LeaderCountdownCause::Silence;
+
+    #[test]
+    fn dynamic_leader_completion_requires_work_and_dismissal_rearms_per_transition() {
+        let mut reports = LeaderReportWatch::new(None);
+        let done = problem(ProgramState::Done);
+        assert_eq!(
+            reports.response(done.as_ref(), false),
+            ReportedResponse::Resume
+        );
+        assert_eq!(
+            reports.response(problem(ProgramState::Idle).as_ref(), true),
+            ReportedResponse::Resume
+        );
+        assert_eq!(
+            reports.response(problem(ProgramState::Working).as_ref(), false),
+            ReportedResponse::Resume
+        );
+        assert_eq!(
+            reports.response(done.as_ref(), false),
+            ReportedResponse::Countdown(CountdownKind::AgentDone)
+        );
+        reports.dismiss(CountdownKind::AgentDone);
+        assert_eq!(
+            reports.response(done.as_ref(), false),
+            ReportedResponse::Resume
+        );
+        reports.response(problem(ProgramState::Working).as_ref(), false);
+        assert_eq!(
+            reports.response(done.as_ref(), false),
+            ReportedResponse::Countdown(CountdownKind::AgentDone)
+        );
+        let mut retry = LeaderReportWatch::new(None);
+        assert_eq!(
+            retry.response(done.as_ref(), false),
+            ReportedResponse::Resume
+        );
+        assert_eq!(
+            retry.response(problem(ProgramState::Blocked).as_ref(), false),
+            ReportedResponse::Countdown(CountdownKind::AgentBlocked)
+        );
+    }
+
+    /// Same-kind reports arriving faster than the 200 ms tick neither freeze
+    /// nor stretch the leader's countdown: it ends at its own deadline.
+    #[tokio::test(start_paused = true)]
+    async fn frequent_same_kind_reports_never_stall_the_leader_countdown() {
+        use crate::command::dispatch::{catalogue::CommandCatalogue, parsed_input};
+        use crate::command::instance::{
+            feeds::TabCommandFeeds,
+            frontend::{DialogChannels, InstanceCommandFrontend},
+        };
+        use crate::engine::agent_runtime::{execution::StuckEvent, frontend::AgentIo};
+
+        let (request_tx, _request_rx) = std::sync::mpsc::channel();
+        let (_response_tx, response_rx) = std::sync::mpsc::channel();
+        let (stdout, _) = tokio::sync::mpsc::unbounded_channel();
+        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+        let frontend = InstanceCommandFrontend::new(
+            parsed_input::parse("exec workflow --yolo w.toml", CommandCatalogue::get()).unwrap(),
+            DialogChannels::new(request_tx, response_rx),
+            AgentIo {
+                stdout: stdout.clone(),
+                stderr: stdout,
+                stdin_tx,
+                stdin_rx,
+                resize: None,
+                initial_size: None,
+            },
+            TabCommandFeeds::new(),
+        );
+        let shared = SharedWorkflowFrontend::new(Box::new(frontend));
+        let (_wait_tx, mut wait_rx) = tokio::sync::oneshot::channel::<LeaderExit>();
+        let (stuck_tx, mut stuck_rx) = tokio::sync::broadcast::channel(64);
+        let (_engine_tx, mut engine_rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut reports = LeaderReportWatch::new(None);
+        reports.response(problem(ProgramState::Working).as_ref(), false);
+        let done = problem(ProgramState::Done);
+        assert_eq!(
+            reports.response(done.as_ref(), false),
+            ReportedResponse::Countdown(CountdownKind::AgentDone)
+        );
+        let feeder = tokio::spawn(async move {
+            // Paused clock: a report every 50 ms of virtual time.
+            let mut every = tokio::time::interval(Duration::from_millis(50));
+            loop {
+                every.tick().await;
+                if stuck_tx.send(StuckEvent::Reported(done.clone())).is_err() {
+                    break;
+                }
+            }
+        });
+        let total = countdown_duration(CountdownKind::AgentDone);
+        let started = tokio::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            total * 4,
+            run_leader_yolo_countdown(
+                &shared,
+                &mut wait_rx,
+                &mut stuck_rx,
+                &mut engine_rx,
+                &cancel,
+                "leader",
+                CountdownKind::AgentDone,
+                &mut reports,
+            ),
+        )
+        .await
+        .expect("the countdown must end at its deadline despite frequent reports");
+        feeder.abort();
+        assert!(matches!(outcome, LeaderCountdownOutcome::Advance));
+        assert!(started.elapsed() >= total, "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() <= total + Duration::from_millis(200),
+            "{:?}",
+            started.elapsed()
+        );
+    }
 
     #[test]
     fn an_advance_fails_a_reported_problem_but_never_a_silence() {

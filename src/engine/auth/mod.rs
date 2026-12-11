@@ -404,6 +404,16 @@ impl AuthEngine {
     ) -> Result<AgentCredentials, EngineError> {
         let definition =
             crate::engine::agent::registry::AgentRegistry::resolve_for_session(session, agent)?;
+        self.resolve_agent_auth_for(session, agent, &definition)
+    }
+
+    /// Resolve credentials for the definition the launch admitted.
+    pub fn resolve_agent_auth_for(
+        &self,
+        session: &Session,
+        agent: &AgentName,
+        definition: &crate::engine::agent::ResolvedAgent,
+    ) -> Result<AgentCredentials, EngineError> {
         if definition.origin != crate::engine::agent::definition::AgentOrigin::FirstParty {
             return Ok(AgentCredentials::default());
         }

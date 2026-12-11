@@ -246,11 +246,12 @@ struct ActiveParallelStep {
     /// and started at full length once the user is quiet. A countdown that
     /// is already shown is never held.
     countdown_deferred: bool,
-    /// The report whose countdown the user dismissed (Esc, or Ctrl-W to the
-    /// board). A repeat of it (same transition) does not arm a new
-    /// countdown; any other report forgets the dismissal, so the agent's
-    /// next genuine `done` counts down again.
-    countdown_dismissed_for: Option<EffectiveStatus>,
+    /// This execution's completion rule: whether `working` was observed
+    /// (report-driven completion arms only after it) and which report
+    /// transition's countdown the user dismissed (a repeat of it does not
+    /// re-arm; the agent working again does). Created fresh with every
+    /// launch, retry and replacement ([`program_status::CompletionArm`]).
+    completion: program_status::CompletionArm,
     /// Watches for output during a parallel `AgentError` countdown.
     output_watch: Option<program_status::OutputWatch>,
     /// The agent's latest OSC 7501 status (WI 0141), shown on boards opened
@@ -1191,6 +1192,8 @@ pub struct RemediationAgentSpec {
     pub model: Option<String>,
     /// Extra `host:container[:ro]` overlays for this run only.
     pub extra_overlays: Option<Vec<String>>,
+    /// Engine-authored mounts retained outside user overlay parsing.
+    pub command_mounts: Vec<crate::data::config::overlays::DirectorySpec>,
     /// Named projects: the working-directory repository of the entry being
     /// repaired (`None` = the primary). An `on_failure` agent gets exactly the
     /// scope of its entry, never more.
@@ -1296,7 +1299,7 @@ struct PhaseFailureArtifacts {
     step_name: String,
     /// A one-off `host:container:ro` overlay to add to the synthetic step, or
     /// `None` when the writable `context(workflow)` overlay already mounts it.
-    extra_overlay: Option<String>,
+    extra_overlay: Option<crate::data::config::overlays::DirectorySpec>,
 }
 
 impl PhaseFailureArtifacts {

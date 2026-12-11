@@ -425,16 +425,68 @@ async fn status(env: &EnvSnapshot, json: bool) -> Result<DaemonStatusOutcome, Co
     })
 }
 
+/// The outcome of one log read run off the executor.
+enum LogRead<T> {
+    Done(T),
+    /// The invocation was cancelled while the read was outstanding. The
+    /// blocking read finishes on its own; nothing waits for it.
+    Cancelled,
+}
+
+/// Run one blocking log read on the blocking pool, so a slow disk never
+/// stalls the executor, and stop waiting for it as soon as `stop` is
+/// cancelled. `work` owns every input it touches.
+async fn read_off_pool<T: Send + 'static>(
+    stop: Option<&tokio_util::sync::CancellationToken>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<LogRead<T>, CommandError> {
+    let read = tokio::task::spawn_blocking(work);
+    let joined = match stop {
+        Some(stop) => tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Ok(LogRead::Cancelled),
+            joined = read => joined,
+        },
+        None => read.await,
+    };
+    joined
+        .map(LogRead::Done)
+        .map_err(|e| CommandError::Other(format!("reading the daemon log failed: {e}")))
+}
+
 /// Print the daemon log; with `follow`, keep printing appended lines until
 /// that token is cancelled.
+///
+/// Every file read runs on the blocking pool with owned inputs and is raced
+/// against the cancellation token; lines reach the frontend on the calling
+/// task afterwards. A truncated file restarts from the top, a vanished file
+/// is waited for, and any other read error ends the follow with that error.
 async fn logs(
     env: &EnvSnapshot,
     follow: Option<&tokio_util::sync::CancellationToken>,
     frontend: &mut dyn DaemonCommandFrontend,
 ) -> Result<DaemonLogsOutcome, CommandError> {
     let path = DataPaths::from_env(env)?.daemon().log_file();
+    logs_at(path, follow, frontend).await
+}
+
+async fn logs_at(
+    path: std::path::PathBuf,
+    follow: Option<&tokio_util::sync::CancellationToken>,
+    frontend: &mut dyn DaemonCommandFrontend,
+) -> Result<DaemonLogsOutcome, CommandError> {
     let log_file = path.display().to_string();
-    let mut offset = match std::fs::read(&path) {
+    let initial = {
+        let path = path.clone();
+        read_off_pool(follow, move || std::fs::read(path)).await?
+    };
+    let LogRead::Done(initial) = initial else {
+        return Ok(DaemonLogsOutcome {
+            log_file,
+            found: true,
+        });
+    };
+    let mut offset = match initial {
         Ok(bytes) => {
             for line in String::from_utf8_lossy(&bytes).lines() {
                 frontend.log_line(line);
@@ -457,9 +509,25 @@ async fn logs(
                 _ = stop.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
-            offset = follow_once(&path, offset, &mut pending, &mut |line| {
-                frontend.log_line(line)
-            })?;
+            let step = {
+                let (path, mut owned) = (path.clone(), std::mem::take(&mut pending));
+                read_off_pool(Some(stop), move || {
+                    let mut lines = Vec::new();
+                    let next = follow_once(&path, offset, &mut owned, &mut |line| {
+                        lines.push(line.to_string())
+                    });
+                    (next, owned, lines)
+                })
+                .await?
+            };
+            let LogRead::Done((next, owned, lines)) = step else {
+                break;
+            };
+            pending = owned;
+            for line in &lines {
+                frontend.log_line(line);
+            }
+            offset = next?;
         }
     }
     Ok(DaemonLogsOutcome {
@@ -503,4 +571,132 @@ pub fn follow_once(
         emit(line.trim_end_matches(['\n', '\r']));
     }
     Ok(start + bytes.len() as u64)
+}
+
+/// WI 0142 responsiveness: log reads run off the executor and never outlive
+/// the invocation's cancellation. Barriers order every step; no timers.
+#[cfg(test)]
+mod responsiveness_tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Default)]
+    struct Lines(
+        Vec<String>,
+        Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    );
+    impl UserMessageSink for Lines {
+        fn write_message(&mut self, msg: UserMessage) {
+            self.0.push(msg.text);
+        }
+        fn replay_queued(&mut self) {}
+    }
+    #[async_trait]
+    impl DaemonCommandFrontend for Lines {
+        async fn host_daemon(
+            &mut self,
+            _: EnvSnapshot,
+            _: crate::data::config::overrides::ConfigOverrides,
+        ) -> Result<(), CommandError> {
+            Ok(())
+        }
+        fn log_line(&mut self, line: &str) {
+            self.0.push(line.to_string());
+            if let Some(tx) = &self.1 {
+                let _ = tx.send(line.to_string());
+            }
+        }
+    }
+
+    /// A read held on the blocking pool leaves the one executor thread free
+    /// and cancellation completes while the read is still held.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_held_read_neither_blocks_the_executor_nor_cancellation() {
+        let stop = CancellationToken::new();
+        let held = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let read = {
+            let (stop, held, release) = (stop.clone(), held.clone(), release.clone());
+            tokio::spawn(async move {
+                read_off_pool(Some(&stop), move || {
+                    held.wait();
+                    release.wait();
+                })
+                .await
+            })
+        };
+        let at_barrier = held.clone();
+        tokio::task::spawn_blocking(move || at_barrier.wait())
+            .await
+            .unwrap();
+        assert_eq!(tokio::spawn(async { 1 }).await.unwrap(), 1);
+        stop.cancel();
+        assert!(matches!(read.await.unwrap().unwrap(), LogRead::Cancelled));
+        // Let the abandoned read finish so the pool thread is returned.
+        let release_read = release.clone();
+        tokio::task::spawn_blocking(move || release_read.wait())
+            .await
+            .unwrap();
+    }
+
+    /// `logs --follow` over a real file: the initial lines, appended lines, a
+    /// truncation (read again from the top) and a vanished file (waited for)
+    /// each behave as before, and cancelling ends the follow.
+    #[tokio::test(flavor = "current_thread")]
+    async fn follow_reads_off_pool_handles_truncation_and_disappearance_and_cancels() {
+        let sandbox = awman_test_support::TestSandbox::for_test(
+            awman_test_support::TestCase::component(
+                "command::commands::daemon::lifecycle::responsiveness_tests::follow_reads_off_pool_handles_truncation_and_disappearance_and_cancels",
+            ),
+        );
+        let path = sandbox.work().join("awman.log");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let follower = {
+            let (path, stop) = (path.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut lines = Lines(Vec::new(), Some(tx));
+                let outcome = logs_at(path, Some(&stop), &mut lines).await;
+                (outcome, lines.0)
+            })
+        };
+        async fn next(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, expected: &str) {
+            let line = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(line, expected);
+        }
+        next(&mut rx, "one").await;
+        next(&mut rx, "two").await;
+        {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap()
+                .write_all(b"three\n")
+                .unwrap();
+        }
+        next(&mut rx, "three").await;
+        std::fs::write(&path, "x\n").unwrap();
+        next(&mut rx, "x").await;
+        std::fs::remove_file(&path).unwrap();
+        // Exercise the vanished-file read deterministically, without waiting
+        // for a timer or assuming the follower has reached its next poll.
+        assert_eq!(
+            follow_once(&path, 2, &mut String::new(), &mut |_| panic!(
+                "vanished log emitted output"
+            ))
+            .unwrap(),
+            2
+        );
+        stop.cancel();
+        let (outcome, lines) = follower.await.unwrap();
+        assert!(outcome.unwrap().found);
+        assert_eq!(lines, ["one", "two", "three", "x"]);
+        sandbox.finish();
+    }
 }

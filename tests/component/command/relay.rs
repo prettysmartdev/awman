@@ -13,6 +13,152 @@ use awman::data::{
 use awman::engine::workflow::EngineRequest;
 
 #[test]
+fn init_work_items_setup_uses_shared_optional_text_prompts_for_instance_frontends() {
+    use awman::command::dispatch::{
+        catalogue::{CommandCatalogue, FrontendKind},
+        parsed_input,
+    };
+    use awman::command::instance::frontend::{DialogChannels, InstanceCommandFrontend};
+    use awman::data::config::work_items::WorkItemsConfig;
+    use awman::data::dialog::{DialogRequest, DialogResponse};
+    use awman::engine::{agent_runtime::frontend::AgentIo, init::frontend::InitFrontend};
+
+    for kind in [
+        FrontendKind::Tui,
+        FrontendKind::RELAYED_TUI,
+        FrontendKind::RELAYED_CLI,
+        FrontendKind::Daemon {
+            feature: awman::data::daemon_state::FeatureName::Engine,
+            listener: awman::data::daemon_state::CommandListener::Local,
+        },
+    ] {
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        let (response_tx, response_rx) = std::sync::mpsc::channel();
+        response_tx
+            .send(DialogResponse::Text("aspec/items".into()))
+            .unwrap();
+        response_tx
+            .send(DialogResponse::Text(String::new()))
+            .unwrap();
+        let (stdout, _) = tokio::sync::mpsc::unbounded_channel();
+        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut frontend = InstanceCommandFrontend::new(
+            parsed_input::parse("init", CommandCatalogue::get()).unwrap(),
+            DialogChannels::new(request_tx, response_rx),
+            AgentIo {
+                stdout: stdout.clone(),
+                stderr: stdout,
+                stdin_tx,
+                stdin_rx,
+                resize: None,
+                initial_size: None,
+            },
+            TabCommandFeeds::new(),
+        )
+        .with_kind(kind);
+        let result = frontend.ask_work_items_setup().unwrap();
+        assert_eq!(
+            result,
+            Some(WorkItemsConfig {
+                dir: Some("aspec/items".into()),
+                template: None,
+                ..WorkItemsConfig::default()
+            }),
+            "{kind:?}"
+        );
+        assert_eq!(
+            request_rx.try_iter().collect::<Vec<_>>(),
+            vec![
+                DialogRequest::TextInput {
+                    title: awman::command::prompts::work_items_dir().title,
+                    prompt: awman::command::prompts::work_items_dir().body,
+                    default_text: None,
+                },
+                DialogRequest::TextInput {
+                    title: awman::command::prompts::work_item_template().title,
+                    prompt: awman::command::prompts::work_item_template().body,
+                    default_text: None,
+                },
+            ],
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn init_work_items_setup_interrupt_aborts_without_asking_for_a_template() {
+    use awman::command::dispatch::{catalogue::CommandCatalogue, parsed_input};
+    use awman::command::instance::frontend::{DialogChannels, InstanceCommandFrontend};
+    use awman::data::dialog::{DialogRequest, DialogResponse};
+    use awman::engine::{agent_runtime::frontend::AgentIo, init::frontend::InitFrontend};
+
+    let (request_tx, request_rx) = std::sync::mpsc::channel();
+    let (response_tx, response_rx) = std::sync::mpsc::channel();
+    response_tx.send(DialogResponse::Interrupted).unwrap();
+    let (stdout, _) = tokio::sync::mpsc::unbounded_channel();
+    let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut frontend = InstanceCommandFrontend::new(
+        parsed_input::parse("init", CommandCatalogue::get()).unwrap(),
+        DialogChannels::new(request_tx, response_rx),
+        AgentIo {
+            stdout: stdout.clone(),
+            stderr: stdout,
+            stdin_tx,
+            stdin_rx,
+            resize: None,
+            initial_size: None,
+        },
+        TabCommandFeeds::new(),
+    );
+    assert!(frontend.ask_work_items_setup().is_err());
+    assert_eq!(
+        request_rx.try_iter().collect::<Vec<_>>(),
+        vec![DialogRequest::TextInput {
+            title: awman::command::prompts::work_items_dir().title,
+            prompt: awman::command::prompts::work_items_dir().body,
+            default_text: None,
+        }]
+    );
+}
+
+/// A relayed CLI that has no input answers the work-item questions from the same headless defaults as the local CLI and
+/// sends no dialog.
+#[test]
+fn init_work_items_setup_uses_cli_headless_defaults_for_a_relayed_cli() {
+    use awman::command::dispatch::{
+        catalogue::{CommandCatalogue, FrontendKind},
+        parsed_input,
+    };
+    use awman::command::instance::frontend::{DialogChannels, InstanceCommandFrontend};
+    use awman::engine::{agent_runtime::frontend::AgentIo, init::frontend::InitFrontend};
+
+    let (request_tx, request_rx) = std::sync::mpsc::channel();
+    let (_response_tx, response_rx) = std::sync::mpsc::channel();
+    let (stdout, _) = tokio::sync::mpsc::unbounded_channel();
+    let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut frontend = InstanceCommandFrontend::new(
+        parsed_input::parse("init", CommandCatalogue::get()).unwrap(),
+        DialogChannels::new(request_tx, response_rx),
+        AgentIo {
+            stdout: stdout.clone(),
+            stderr: stdout,
+            stdin_tx,
+            stdin_rx,
+            resize: None,
+            initial_size: None,
+        },
+        TabCommandFeeds::new(),
+    )
+    .with_kind(FrontendKind::RELAYED_CLI)
+    .with_input_available(false);
+    assert_eq!(
+        frontend.ask_work_items_setup().unwrap(),
+        awman::command::headless::HeadlessDefaults::cli().work_items_setup()
+    );
+    assert!(request_rx.try_iter().next().is_none(), "no dialog");
+}
+
+#[test]
 fn refresh_uses_the_tab_terminal_on_local_and_daemon_tui_backends() {
     use awman::command::dispatch::{
         catalogue::{CommandCatalogue, FrontendKind},

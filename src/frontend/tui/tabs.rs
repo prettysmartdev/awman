@@ -377,6 +377,11 @@ pub struct Tab {
     /// The user dismissed the tab's sequential countdown (Esc or Ctrl-W).
     /// Its dialog stays closed until that countdown ends.
     pub yolo_dismissed: bool,
+    /// The countdown that dismissal hid, as last shown. A countdown that is
+    /// not this one (another kind or step, or more time left than it had)
+    /// shows even when this view never saw the dismissed one end — e.g. a
+    /// remote viewer that reconnected into the next countdown.
+    pub yolo_dismissed_state: Option<crate::data::instance_snapshot::YoloState>,
     /// Set after a mid-workflow container exit closes the window: PTY bytes
     /// that were still in flight from the dead container must not re-open it
     /// via `drain_container_output`'s auto-open branch. Cleared when the next
@@ -577,6 +582,7 @@ impl Tab {
             focused_slot_idx: 0,
             dormant_slots: Vec::new(),
             yolo_dismissed: false,
+            yolo_dismissed_state: None,
             suppress_container_auto_open: false,
             command_result_rx: None,
             dialog_request_rx: None,

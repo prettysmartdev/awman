@@ -1225,7 +1225,20 @@ mod linear_sync {
         f.api
             .script("AwmanIssueUpdate", Reply::Json(503, json!({})));
         f.edit("First version");
-        let warning = f.warning().await;
+        // A poll can meet an external editor save. Its recoverable read
+        // warning is not the provider response this boundary waits for.
+        let warning = tokio::time::timeout(LIMIT, async {
+            loop {
+                let warning = f.warning().await;
+                if warning.starts_with("Skipping draft read:") {
+                    f.sandbox.note("transient draft read", &warning);
+                    continue;
+                }
+                break warning;
+            }
+        })
+        .await
+        .expect("provider response after a stable draft read");
         assert!(warning.contains("rate limit"), "{warning}");
         let limited_at = f.api.requests().last().unwrap().observed_at;
         f.edit("Newest version");

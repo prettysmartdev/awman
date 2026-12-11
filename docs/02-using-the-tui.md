@@ -346,6 +346,8 @@ Press **Ctrl-S** to move focus to the next running container. The newly-focused 
 
 Ctrl-S only cycles focus when more than one container is currently running. With a single container, Ctrl-S has no special effect and is passed through to the container's PTY as usual (some programs use it for flow control).
 
+A countdown never starts from an `idle` or `done` report seen before the agent has worked, so a freshly launched agent shows no countdown. When a workflow hands the window from a failed setup or teardown shell to its `on_failure` agent and back, each execution gets its own window and its own countdown state; an Esc from an earlier one cannot cancel the next.
+
 **With a yolo countdown modal open:** the modal takes every keystroke, so the agent beneath receives no input; Esc cancels that agent's countdown only. Ctrl-S still rotates focus, exactly as it does otherwise — a modal on one container never blocks you from checking on its siblings. The modal closes when you rotate away; if the container you rotate back to is still counting down, its modal reopens automatically (the countdown itself is never paused or restarted by rotating focus, since each container's timer runs independently in the background — see [Stuck and yolo behavior, per container](05-workflows.md#stuck-and-yolo-behavior-per-container)).
 
 ### Ctrl-M with multiple containers
@@ -510,6 +512,8 @@ and offers **i** to increase the full limits by one, save them globally, apply
 them immediately, and continue; **w** to wait for a slot; or **c** / **Esc** to
 cancel the command. Existing configured limits are respected. The same warning
 appears when another command needs a slot while the engine is full.
+
+If the limits are saved but cannot be applied to the running daemon (the reload fails, or another setting still keeps the limit lower), the command does not start. The tab reports that the capacity stays saved in your global config, names the file, and tells you to run `awman daemon api --raw POST /v1/config/reload` and then retry the command. Nothing is rolled back.
 
 ```
 Ctrl+T          open a new tab (prompts for working directory)
@@ -923,7 +927,7 @@ An action that isn't available is greyed out with the reason, and its arrow does
 | Close-tab dialog | **Esc** | Cancel |
 | Cancel-workflow confirmation | **y** | Kill the running container and stop the workflow (resumable) |
 | Cancel-workflow confirmation | **n** or **Esc** | Keep running |
-| Yolo countdown | **Esc** | Cancel the on-screen agent's countdown (it stays cancelled until that agent reports `done` again) |
+| Yolo countdown | **Esc** | Cancel the on-screen agent's countdown (it stays cancelled until that agent has worked and reports `done` again, even with identical text) |
 | Yolo countdown | **Ctrl+W** | Cancel the on-screen agent's countdown and open the full control board |
 | Yolo countdown | **Ctrl+S** | Switch to the next parallel agent; the dialog follows its countdown |
 | Lightweight step-confirm | **Enter** | Advance to next step |

@@ -42,10 +42,16 @@ impl AuditLauncher for CommandAuditLauncher {
             options.allow_docker,
             &engines.agent_engine,
         )?;
+        // The audit agent's definition, resolved once off the executor: its
+        // policy, capability check, image and options all come from it.
+        let definition = engines
+            .agent_engine
+            .resolve_definition_off_executor(session, agent)
+            .await?;
         // An audit must edit its Dockerfile: it asks for the agent's `auto`
         // mode (a default, so an agent without one runs at its own level and
         // the user is told). It never runs yolo.
-        let outcome = LaunchPolicy::for_session(session).resolve_agent_policy(
+        let outcome = LaunchPolicy::resolve_agent_policy_for(
             AgentPolicyRequest {
                 agent,
                 plan: false,
@@ -58,7 +64,9 @@ impl AuditLauncher for CommandAuditLauncher {
                 launch: LaunchModeDecision::Stdio,
                 non_interactive: options.non_interactive,
                 model_requested: options.model.is_some(),
+                allow_docker: options.allow_docker,
             },
+            &definition,
             &engines.agent_engine,
         )?;
         let mut options = options.clone();
@@ -71,12 +79,14 @@ impl AuditLauncher for CommandAuditLauncher {
         // credentials and builds, as for every launch.
         let launch_engine =
             agent_engine_for(outcome.policy.workspace_access, &engines.agent_engine);
-        let credentials = credentials::resolve(engines, &launch_engine, session, agent).await?;
+        let credentials =
+            credentials::resolve(engines, &launch_engine, session, agent, &definition).await?;
         let facts = super::launch_facts(engines, agent, &options);
         let instance = build_agent(
             engines,
             BuildRequest {
                 agent: agent.clone(),
+                definition,
                 run_opts: options,
                 session: session.clone(),
                 launch_engine,

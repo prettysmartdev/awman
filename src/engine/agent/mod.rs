@@ -376,6 +376,12 @@ pub struct AgentRunOptions {
     pub allowed_tools: Vec<String>,
     pub disallowed_tools: Vec<String>,
     pub initial_prompt: Option<String>,
+    /// The caller sends the launch's first prompt itself, outside the
+    /// agent's argv/stdin (interactive automation's guarded injection; ACP
+    /// always does). The option builder then leaves `initial_prompt` alone,
+    /// and the caller prepends
+    /// [`AgentEngine::project_first_prompt_context`] to that first prompt.
+    pub first_prompt_out_of_band: bool,
     pub allow_docker: bool,
     pub non_interactive: bool,
     /// Opt in to translated structured stdout for API launches.
@@ -1291,6 +1297,31 @@ impl AgentEngine {
             .await
     }
 
+    /// [`Self::ensure_available_for_session`] for a launch that already
+    /// admitted `definition`: the image is prepared from that definition,
+    /// never one resolved again by name after admission.
+    pub async fn ensure_available_for_definition<S>(
+        &self,
+        session: &Session,
+        agent: &AgentName,
+        definition: &ResolvedAgent,
+        cancel: &tokio_util::sync::CancellationToken,
+        sink: &mut S,
+    ) -> Result<(), EngineError>
+    where
+        S: crate::engine::image_prep::ImagePreparationSink + ?Sized,
+    {
+        self.ensure_agent_image_from(
+            session,
+            agent,
+            Some(definition),
+            ImageReadiness::Launch,
+            cancel,
+            sink,
+        )
+        .await
+    }
+
     /// The one Layer 1 entry that makes `agent`'s image ready to run for
     /// `session`, keyed on the session's image setup root
     /// ([`crate::engine::image_prep::image_setup_root`]): its git root, or
@@ -1323,6 +1354,24 @@ impl AgentEngine {
     where
         S: crate::engine::image_prep::ImagePreparationSink + ?Sized,
     {
+        self.ensure_agent_image_from(session, agent, None, readiness, cancel, sink)
+            .await
+    }
+
+    /// [`Self::ensure_agent_image`] from an admitted definition, or one
+    /// resolved here when the caller has none.
+    pub(crate) async fn ensure_agent_image_from<S>(
+        &self,
+        session: &Session,
+        agent: &AgentName,
+        admitted: Option<&ResolvedAgent>,
+        readiness: ImageReadiness,
+        cancel: &tokio_util::sync::CancellationToken,
+        sink: &mut S,
+    ) -> Result<(), EngineError>
+    where
+        S: crate::engine::image_prep::ImagePreparationSink + ?Sized,
+    {
         use crate::engine::agent_runtime::ImageAcquisition;
         let acquisition = self.runtime.capabilities().image_acquisition;
         if acquisition == ImageAcquisition::Kit {
@@ -1331,7 +1380,10 @@ impl AgentEngine {
         if cancel.is_cancelled() {
             return Err(EngineError::ImageAcquisitionCancelled);
         }
-        let def = self.resolve_definition_off_executor(session, agent).await?;
+        let def = match admitted {
+            Some(definition) => definition.clone(),
+            None => self.resolve_definition_off_executor(session, agent).await?,
+        };
         if let Some(images) = session.lease_images() {
             // Lease images are content-keyed and already provisioned, but the
             // CLI inside still has to be the pinned major.
@@ -1589,8 +1641,23 @@ impl AgentEngine {
         run: &AgentRunOptions,
         credentials: &AgentCredentials,
     ) -> Result<Vec<ContainerOption>, EngineError> {
+        let definition = self.resolve_definition(session, agent)?;
+        self.build_options_for(session, agent, &definition, run, credentials)
+    }
+
+    /// [`Self::build_options_with_credentials`] for a caller that already
+    /// admitted `definition`: the definition is never resolved again by name.
+    pub fn build_options_for(
+        &self,
+        session: &Session,
+        agent: &AgentName,
+        definition: &ResolvedAgent,
+        run: &AgentRunOptions,
+        credentials: &AgentCredentials,
+    ) -> Result<Vec<ContainerOption>, EngineError> {
         let mut pins = LaunchMountPins::default();
-        let options = self.build_container_options(session, agent, run, credentials, &mut pins)?;
+        let options =
+            self.build_container_options(session, agent, definition, run, credentials, &mut pins)?;
         if let Some(plan) = &run.workspace_plan {
             plan.verify_sources()
                 .map_err(|e| EngineError::Config(e.to_string()))?;
@@ -1613,11 +1680,13 @@ impl AgentEngine {
         &self,
         session: &Session,
         agent: &AgentName,
+        def: &ResolvedAgent,
         run: &AgentRunOptions,
         credentials: &AgentCredentials,
         pins: &mut LaunchMountPins,
     ) -> Result<Vec<ContainerOption>, EngineError> {
-        let mut view = self.project_launch_view(session, agent, run)?;
+        let def = def.clone();
+        let view = self.project_view_for(session, agent, &def, run)?;
         if session
             .lease_images()
             .is_some_and(|images| !images.agents.contains_key(agent.as_str()))
@@ -1634,24 +1703,39 @@ impl AgentEngine {
                 ));
             }
         }
-        let def = self.resolve_definition(session, agent)?;
-        if let Some(v) = view.take() {
-            let v = match &def.image {
-                definition::AgentImageSource::UserDockerfile { path } => v
-                    .with_agent_dockerfile(path)
-                    .map_err(|e| EngineError::Config(e.to_string()))?,
-                _ => v,
-            };
-            Self::preflight_project_definition(&v, &def, run.launch_mode)?;
-            view = Some(v);
+        if let Some(v) = &view {
+            Self::preflight_project_definition(v, &def, run.launch_mode)?;
         }
         let mut project_run = run.clone();
         if let Some(view) = &view {
-            let section = crate::engine::context_prompt::ProjectPromptSection::for_plan(view)?;
-            project_run.system_prompt = Some(crate::engine::context_prompt::with_project_section(
-                &section,
-                run.system_prompt.clone(),
-            ));
+            match Self::project_prompt_channel(&def, run.launch_mode)? {
+                definition::ProjectPromptChannel::SystemPrompt => {
+                    let section =
+                        crate::engine::context_prompt::ProjectPromptSection::for_plan(view)?;
+                    project_run.system_prompt =
+                        Some(crate::engine::context_prompt::with_project_section(
+                            &section,
+                            run.system_prompt.clone(),
+                        ));
+                }
+                // No declared system-prompt delivery (a custom definition):
+                // the rendered context leads the launch's first prompt. A
+                // transport that sends that prompt out of band composes the
+                // same text itself (`project_first_prompt_context`).
+                definition::ProjectPromptChannel::InitialPrompt => {
+                    let context = Self::first_prompt_context(view, &def, run)?;
+                    project_run.system_prompt = None;
+                    if let (Some(context), false) = (
+                        context,
+                        run.first_prompt_out_of_band || run.launch_mode == LaunchMode::Acp,
+                    ) {
+                        project_run.initial_prompt = Some(definition::with_project_context(
+                            &context,
+                            run.initial_prompt.as_deref(),
+                        ));
+                    }
+                }
+            }
         } else if run.system_prompt.is_some() {
             let section = crate::engine::context_prompt::ProjectPromptSection::for_default(
                 crate::data::workspace::WorkspaceAccess::from_read_only(self.read_only_workspace),
@@ -1939,7 +2023,7 @@ impl AgentEngine {
         }
         // Check the actual run checkouts as well as the admitted original roots:
         // a worktree can contain a competing repository-native skill directory.
-        if let (Some(view), Some(native)) = (&view, &def.skills_mount) {
+        if let Some(view) = &view {
             let dirs = crate::data::fs::skill_dirs::SkillDirs::from_setup_root(
                 session.env(),
                 &view.plan().pin().setup_root,
@@ -1958,10 +2042,19 @@ impl AgentEngine {
                     .map(|repo| repo.host_path.as_path()),
                 cwd.as_deref(),
             );
-            let masks = dirs.repository_discovery(
+            // Capture absence too, before deriving masks. The final backend
+            // check refuses any native path created during preparation.
+            options.push(ContainerOption::ProjectSkillDiscovery(
+                crate::engine::container::options::ProjectSkillDiscovery::prepare(
+                    directories.clone(),
+                    def.repo_skill_discovery.as_deref(),
+                    def.skills_mount.as_deref().map(Path::new),
+                )?,
+            ));
+            let masks = dirs.repository_discovery_for(
                 &directories,
                 def.repo_skill_discovery.as_deref(),
-                Path::new(native),
+                def.skills_mount.as_deref().map(Path::new),
             )?;
             let temp_dir = session.env().temp_dir();
             for source in masks {
@@ -2251,7 +2344,19 @@ impl AgentEngine {
         session: &Session,
         agent: &AgentName,
     ) -> Result<AgentCredentials, EngineError> {
-        let credentials = auth.resolve_agent_auth(session, agent)?;
+        let definition = self.resolve_definition(session, agent)?;
+        self.resolve_launch_credentials_for(auth, session, agent, &definition)
+    }
+
+    /// Credential policy uses the same definition as options and images.
+    pub fn resolve_launch_credentials_for(
+        &self,
+        auth: &crate::engine::auth::AuthEngine,
+        session: &Session,
+        agent: &AgentName,
+        definition: &ResolvedAgent,
+    ) -> Result<AgentCredentials, EngineError> {
+        let credentials = auth.resolve_agent_auth_for(session, agent, definition)?;
         // Agent kits retain their env-only delivery; staged files are only
         // supported by container-class runtimes.
         if self.runtime.capabilities().kit_declarative
@@ -2284,6 +2389,23 @@ impl AgentEngine {
         run: &AgentRunOptions,
         credentials: &AgentCredentials,
     ) -> Result<ResolvedAgentOptions, EngineError> {
+        let definition = self.resolve_definition(session, agent)?;
+        self.resolve_agent_options_for(session, agent, &definition, run, credentials)
+    }
+
+    /// [`Self::resolve_agent_options`] for a launch that already admitted
+    /// `definition` (WI 0142): the build step (`command::launch::build`)
+    /// resolves options from exactly the definition admission judged, so an
+    /// edit to the definition file after admission can never combine the
+    /// admitted policy with a new definition.
+    pub fn resolve_agent_options_for(
+        &self,
+        session: &Session,
+        agent: &AgentName,
+        definition: &ResolvedAgent,
+        run: &AgentRunOptions,
+        credentials: &AgentCredentials,
+    ) -> Result<ResolvedAgentOptions, EngineError> {
         // The runtime is the engine's own (F-40b): a caller passing a
         // *different* one than the engine was built with could resolve
         // sandbox options and then build them on a container runtime.
@@ -2295,7 +2417,7 @@ impl AgentEngine {
             }
             let mut pins = LaunchMountPins::default();
             pins.pin(session, session.git_root())?;
-            let mut options = self.build_sandbox_options(session, agent, run)?;
+            let mut options = self.build_sandbox_options_for(session, agent, definition, run)?;
             if !credentials.env_vars.is_empty() {
                 options.push(SandboxOption::AgentCredentials {
                     env_vars: credentials.env_vars.clone(),
@@ -2319,8 +2441,14 @@ impl AgentEngine {
             Ok(ResolvedAgentOptions::Sandbox(Box::new(resolved)))
         } else {
             let mut pins = LaunchMountPins::default();
-            let mut options =
-                self.build_container_options(session, agent, run, credentials, &mut pins)?;
+            let mut options = self.build_container_options(
+                session,
+                agent,
+                definition,
+                run,
+                credentials,
+                &mut pins,
+            )?;
             if matches!(&credentials.delivery, CredentialDelivery::Env)
                 && !credentials.env_vars.is_empty()
             {
@@ -2369,6 +2497,18 @@ impl AgentEngine {
         agent: &AgentName,
         run: &AgentRunOptions,
     ) -> Result<Vec<SandboxOption>, EngineError> {
+        let definition = self.resolve_definition(session, agent)?;
+        self.build_sandbox_options_for(session, agent, &definition, run)
+    }
+
+    /// [`Self::build_sandbox_options`] from an admitted `definition`.
+    pub fn build_sandbox_options_for(
+        &self,
+        session: &Session,
+        agent: &AgentName,
+        definition: &ResolvedAgent,
+        run: &AgentRunOptions,
+    ) -> Result<Vec<SandboxOption>, EngineError> {
         if session.project_membership().is_some() || run.workspace_plan.is_some() {
             return Err(EngineError::UnsupportedOnRuntime {
                 runtime: self.runtime.display_name(),
@@ -2378,7 +2518,7 @@ impl AgentEngine {
         if self.read_only_workspace {
             return Err(read_only_unsupported(self.runtime.display_name()));
         }
-        let def = self.resolve_definition(session, agent)?;
+        let def = definition.clone();
 
         // Parity validation with the container path so a sandbox-configured
         // user gets the same up-front errors for unsupported mode
@@ -2553,12 +2693,21 @@ impl AgentEngine {
         Ok(options)
     }
 
-    /// Emit the `ContainerOption` variants for system-prompt delivery, consulting
-    /// the agent definition for the correct delivery mechanism.
-    pub fn project_prompt_deliverable(
+    /// How a named-project launch of `def` in `launch_mode` delivers the
+    /// rendered project context, or the typed refusal when it cannot.
+    ///
+    /// A declared system-prompt delivery is used as declared and must be
+    /// valid for the transport. A **custom** definition with no
+    /// system-prompt declaration falls back to the launch's first prompt
+    /// ([`ProjectPromptChannel::InitialPrompt`], WI 0142 §3a): the context
+    /// is prepended once to the interactive seed, the headless task or the
+    /// ACP first prompt. A first-party adapter with no delivery keeps its
+    /// refusal; nothing here invents a provider flag.
+    pub fn project_prompt_channel(
         def: &AgentDefinition,
         launch_mode: LaunchMode,
-    ) -> Result<(), EngineError> {
+    ) -> Result<definition::ProjectPromptChannel, EngineError> {
+        use definition::ProjectPromptChannel as Channel;
         let fail = |reason: &str| EngineError::ProjectPromptUndeliverable {
             agent: def.name.clone(),
             reason: reason.into(),
@@ -2567,6 +2716,7 @@ impl AgentEngine {
             return Err(fail("agent adapter has no supported ACP launch channel"));
         }
         match &def.system_prompt_delivery {
+            SystemPromptMode::Unsupported if def.is_custom() => Ok(Channel::InitialPrompt),
             SystemPromptMode::Unsupported => Err(fail("definition has no system-prompt delivery")),
             SystemPromptMode::Append
             | SystemPromptMode::AppendInline { .. }
@@ -2584,15 +2734,38 @@ impl AgentEngine {
                     "AGENTS.md carrier directory has no supported instruction discovery mechanism",
                 ))
             }
-            _ => Ok(()),
+            _ => Ok(Channel::SystemPrompt),
         }
     }
 
+    /// Whether `def` can receive a named project's context in `launch_mode`.
+    pub fn project_prompt_deliverable(
+        def: &AgentDefinition,
+        launch_mode: LaunchMode,
+    ) -> Result<(), EngineError> {
+        Self::project_prompt_channel(def, launch_mode).map(|_| ())
+    }
+
+    /// Every named-project capability of `def` for `view`, in the order a
+    /// user can act on them: the definition's own opt-out
+    /// (`workspace.projects = false`, refused for every named project, a
+    /// single-repository one included), then context delivery, then access
+    /// to the additional mounted directories. Pure; admission runs it before
+    /// anything is prepared and the option builder runs it again.
     pub fn preflight_project_definition(
         view: &crate::data::project::ProjectLaunchView,
         def: &AgentDefinition,
         mode: LaunchMode,
     ) -> Result<(), EngineError> {
+        if !def.projects {
+            return Err(EngineError::AgentProjectsDisabled {
+                agent: def.name.clone(),
+                definition: match &def.origin {
+                    definition::AgentOrigin::Custom { path, .. } => path.display().to_string(),
+                    definition::AgentOrigin::FirstParty => def.name.clone(),
+                },
+            });
+        }
         Self::project_prompt_deliverable(def, mode)?;
         if !view.additional_dirs().is_empty()
             && (matches!(
@@ -2605,6 +2778,72 @@ impl AgentEngine {
             });
         }
         Ok(())
+    }
+
+    /// The project view of a launch, as the option builder mounts and
+    /// describes it (a custom definition's own Dockerfile included). `None`
+    /// outside a named project.
+    fn project_view_for(
+        &self,
+        session: &Session,
+        agent: &AgentName,
+        def: &AgentDefinition,
+        run: &AgentRunOptions,
+    ) -> Result<Option<crate::data::project::ProjectLaunchView>, EngineError> {
+        let Some(view) = self.project_launch_view(session, agent, run)? else {
+            return Ok(None);
+        };
+        Ok(Some(match &def.image {
+            definition::AgentImageSource::UserDockerfile { path } => view
+                .with_agent_dockerfile(path)
+                .map_err(|e| EngineError::Config(e.to_string()))?,
+            _ => view,
+        }))
+    }
+
+    /// The rendered project context this launch must put in front of its
+    /// first prompt, when `definition` uses the
+    /// [`ProjectPromptChannel::InitialPrompt`] fallback; `None` for a
+    /// Default session, a declared system-prompt delivery, or a native
+    /// resume (that conversation received the context when it began, and a
+    /// resume has no first prompt of its own).
+    ///
+    /// The option builder composes it into `run.initial_prompt` itself. A
+    /// transport that sends the first turn out of band (ACP's first
+    /// `session/prompt`, interactive automation's guarded injection) sets
+    /// [`AgentRunOptions::first_prompt_out_of_band`] and takes the text from
+    /// here, so every channel renders the same context from the same view.
+    ///
+    /// [`ProjectPromptChannel::InitialPrompt`]: definition::ProjectPromptChannel::InitialPrompt
+    pub fn project_first_prompt_context(
+        &self,
+        session: &Session,
+        agent: &AgentName,
+        definition: &ResolvedAgent,
+        run: &AgentRunOptions,
+    ) -> Result<Option<String>, EngineError> {
+        let Some(view) = self.project_view_for(session, agent, definition, run)? else {
+            return Ok(None);
+        };
+        Self::first_prompt_context(&view, definition, run)
+    }
+
+    fn first_prompt_context(
+        view: &crate::data::project::ProjectLaunchView,
+        def: &AgentDefinition,
+        run: &AgentRunOptions,
+    ) -> Result<Option<String>, EngineError> {
+        if Self::project_prompt_channel(def, run.launch_mode)?
+            != definition::ProjectPromptChannel::InitialPrompt
+            || run.native_session.is_some()
+        {
+            return Ok(None);
+        }
+        let section = crate::engine::context_prompt::ProjectPromptSection::for_plan(view)?;
+        Ok(Some(crate::engine::context_prompt::with_project_section(
+            &section,
+            run.system_prompt.clone(),
+        )))
     }
 
     fn project_launch_view(

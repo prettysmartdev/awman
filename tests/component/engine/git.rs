@@ -2177,3 +2177,138 @@ fn isolated_workflow_metadata_refuses_a_linked_config() {
         .is_err());
     sandbox.finish();
 }
+
+#[test]
+fn config_probe_no_matches_runs_discovery_but_failure_stops_before_discovery() {
+    let sandbox = sandbox(
+        "engine::git::config_probe_no_matches_runs_discovery_but_failure_stops_before_discovery",
+    );
+    let fake = sandbox.install_fake(support::fake_cli_exe(), "git");
+    fake.on(&["config"]).exit(1);
+    fake.on(&["-c"])
+        .stdout(&format!("{}\n", sandbox.work().display()));
+    let g = engine(&sandbox);
+    assert_eq!(g.resolve_root(&sandbox.work()).unwrap(), sandbox.work());
+    assert_eq!(fake.calls().len(), 2);
+    fake.on(&["config"])
+        .stderr("fatal: bad config line 4 in file private-config")
+        .exit(128);
+    let error = g.resolve_root(&sandbox.work()).unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("bad config line 4"), "{text}");
+    assert!(text.contains("repair the Git configuration"), "{text}");
+    let calls = fake.calls();
+    assert_eq!(
+        calls.len(),
+        3,
+        "a failed config probe must not launch another Git process"
+    );
+    assert!(calls.last().unwrap().argv.starts_with(&["config".into()]));
+    sandbox.finish();
+}
+
+#[test]
+fn malformed_config_and_missing_git_keep_their_original_causes() {
+    let sandbox =
+        sandbox("engine::git::malformed_config_and_missing_git_keep_their_original_causes");
+    let repo = RepoBuilder::new(&sandbox, "repo")
+        .file("file", "text")
+        .init();
+    let broken = sandbox.work().join("broken.gitconfig");
+    std::fs::write(&broken, "[broken\n").unwrap();
+    let g = GitEngine::with_env(snapshot_with(
+        &sandbox,
+        &[("GIT_CONFIG_GLOBAL", &broken.to_string_lossy())],
+    ));
+    let error = g.uncommitted_files(repo.path()).unwrap_err().to_string();
+    assert!(error.contains("bad config line"), "{error}");
+    assert!(error.contains("content driver configuration"), "{error}");
+    let result_error = g.command_result(repo.path(), None).unwrap_err().to_string();
+    assert!(result_error.contains("bad config line"), "{result_error}");
+    let branch_error = g.try_current_branch(repo.path()).unwrap_err().to_string();
+    assert!(branch_error.contains("bad config line"), "{branch_error}");
+    let no_git = sandbox.work().join("no-git");
+    std::fs::create_dir_all(&no_git).unwrap();
+    let g = GitEngine::with_env(snapshot_with(
+        &sandbox,
+        &[("PATH", &no_git.to_string_lossy())],
+    ));
+    let error = g.resolve_root(repo.path()).unwrap_err().to_string();
+    assert!(error.contains("local Git process"), "{error}");
+    assert!(!error.contains("bad config line"), "{error}");
+    sandbox.finish();
+}
+
+/// #133 review: decision callers no longer read a failed hardening probe as a
+/// Git answer. A workflow preflight with malformed Git configuration reports
+/// the branch prerequisite as Unknown with the real cause — never "HEAD is
+/// detached" — and the fallible probe-source queries surface the same cause.
+#[test]
+fn a_failed_config_probe_is_never_reported_as_a_detached_head() {
+    use awman::data::workflow_prerequisites::{
+        PrerequisiteNeed, PrerequisiteOrigin, PrerequisiteStatus, WorkflowPrerequisite,
+        WorkflowPrerequisites,
+    };
+    use awman::engine::git::GitProbeSource;
+    use awman::engine::workflow::prerequisites::{
+        PreflightSources, PrerequisitePreflight, PrerequisitePreflightOptions,
+    };
+    let sandbox =
+        sandbox("engine::git::a_failed_config_probe_is_never_reported_as_a_detached_head");
+    let repo = RepoBuilder::new(&sandbox, "repo")
+        .file("file", "text")
+        .init();
+    let broken = sandbox.work().join("broken.gitconfig");
+    std::fs::write(&broken, "[broken\n").unwrap();
+    let env = snapshot_with(
+        &sandbox,
+        &[("GIT_CONFIG_GLOBAL", &broken.to_string_lossy())],
+    );
+    let git = std::sync::Arc::new(GitEngine::with_env(env.clone()));
+    for error in [
+        GitProbeSource::try_is_detached_head(&*git, repo.path()).unwrap_err(),
+        GitProbeSource::try_current_branch(&*git, repo.path()).unwrap_err(),
+        GitProbeSource::try_branch_upstream(&*git, repo.path(), "main").unwrap_err(),
+        git.try_branch_exists(repo.path(), "main").unwrap_err(),
+        git.try_remote_effective_url(repo.path(), "origin")
+            .unwrap_err(),
+        git.try_remote_ref_sha(repo.path(), "origin", "main")
+            .unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("bad config line"), "{error}");
+    }
+
+    let runtime = std::sync::Arc::new(
+        awman::engine::container::runtime::ContainerRuntime::docker_in(env.clone()),
+    );
+    let options = PrerequisitePreflightOptions::new(
+        WorkflowPrerequisites {
+            origin: PrerequisiteOrigin::Static,
+            needs: vec![PrerequisiteNeed {
+                prerequisite: WorkflowPrerequisite::NotDetachedHead,
+                needed_by: vec![],
+            }],
+            advisories: vec![],
+        },
+        repo.path().to_path_buf(),
+        runtime.clone(),
+        Default::default(),
+    );
+    let sources = PreflightSources::production(
+        git,
+        sandbox.home().to_path_buf(),
+        awman::engine::auth::github_token::GitHubTokenResolver::new(Default::default()),
+        Some(runtime),
+        awman::data::fs::phase_tools_cache::PhaseToolsCache::in_memory(),
+    );
+    let report = PrerequisitePreflight::new(options, sources).run();
+    let check = report
+        .checks
+        .iter()
+        .find(|check| check.prerequisite == WorkflowPrerequisite::NotDetachedHead)
+        .expect("the branch prerequisite is probed");
+    assert_eq!(check.status, PrerequisiteStatus::Unknown, "{check:?}");
+    assert!(check.explanation.contains("bad config line"), "{check:?}");
+    assert!(!check.explanation.contains("detached"), "{check:?}");
+    sandbox.finish();
+}

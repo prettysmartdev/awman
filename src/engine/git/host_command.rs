@@ -3,8 +3,11 @@ use crate::data::config::env::EnvSnapshot;
 use std::path::Path;
 use std::process::Command;
 
-pub(super) fn command(snapshot: &EnvSnapshot, cwd: &Path) -> Command {
-    let mut command = discovery_command(snapshot, cwd);
+pub(super) fn command(
+    snapshot: &EnvSnapshot,
+    cwd: &Path,
+) -> Result<Command, crate::engine::error::EngineError> {
+    let mut command = discovery_command(snapshot, cwd)?;
     if cwd.join(".git").exists() {
         // The session/lifecycle owns the mount root. Writable core.worktree
         // configuration must never redirect host staging or checkout.
@@ -12,22 +15,18 @@ pub(super) fn command(snapshot: &EnvSnapshot, cwd: &Path) -> Command {
             .arg("-c")
             .arg(format!("core.worktree={}", cwd.display()));
     }
-    command
+    Ok(command)
 }
 
-pub(super) fn discovery_command(snapshot: &EnvSnapshot, cwd: &Path) -> Command {
-    // Legacy local callers have their own error handling. The guarded path
-    // used for publication must propagate probe failures before any work.
+pub(super) fn discovery_command(
+    snapshot: &EnvSnapshot,
+    cwd: &Path,
+) -> Result<Command, crate::engine::error::EngineError> {
     discovery_command_guarded(
         snapshot,
         cwd,
         &super::transport::TransportGuard::new(tokio_util::sync::CancellationToken::new()),
     )
-    .unwrap_or_else(|_| {
-        let mut refused = crate::engine::host_cli::command(snapshot, "git");
-        refused.arg("--awman-config-probe-failed");
-        refused
-    })
 }
 
 pub(super) fn command_guarded(
@@ -79,7 +78,7 @@ fn discovery_command_guarded(
     let mut probe = crate::engine::host_cli::command(snapshot, "git");
     probe
         .args(["config", "--null", "--name-only", "--get-regexp", "^(filter\\..*\\.(clean|smudge|process)|diff\\..*\\.(command|textconv)|merge\\..*\\.driver)$"])
-        .env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1").env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null()).current_dir(cwd);
     let output = guard.output(&mut probe)?;
     if matches!(output.status.code(), Some(0 | 1)) {
@@ -106,7 +105,7 @@ fn discovery_command_guarded(
         }
     } else {
         return Err(crate::engine::error::EngineError::Git(
-            "cannot read content driver configuration".into(),
+            format!("cannot read Git content driver configuration ({}); repair the Git configuration and retry: {}", output.status, String::from_utf8_lossy(&output.stderr).trim()),
         ));
     }
     Ok(command)
@@ -192,6 +191,7 @@ fn config_keys_with_scope(
             pattern,
         ])
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
         .current_dir(cwd);
@@ -202,7 +202,7 @@ fn config_keys_with_scope(
         Some(1) => return Ok(Vec::new()),
         _ => {
             return Err(crate::engine::error::EngineError::Git(
-                "cannot read repository configuration".into(),
+                format!("cannot read Git repository configuration ({}); repair the Git configuration and retry: {}", output.status, String::from_utf8_lossy(&output.stderr).trim()),
             ))
         }
     }

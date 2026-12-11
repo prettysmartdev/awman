@@ -92,6 +92,150 @@ pub fn respond_to_report(
     }
 }
 
+/// Whether a report may act on its step, per [`CompletionArm::admit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportAdmission {
+    /// Apply the state table.
+    Act,
+    /// `done`/`idle` before this execution was ever seen `working` (an agent
+    /// that settles idle at startup): record it, but never complete on it.
+    BeforeWorking,
+    /// The same transition whose countdown the user dismissed: a repeat or a
+    /// display-only update of it changes nothing.
+    DismissedRepeat,
+}
+
+/// The execution-scoped rule that arms report-driven completion (#139).
+///
+/// One value belongs to exactly one agent execution — a step launch, a
+/// parallel slot launch, a retry or one `on_failure` attempt — and is created
+/// fresh with it, so nothing (dismissal, observed work) carries into the next
+/// execution and a stale report of an earlier attempt has nothing to match.
+///
+/// * A `done`/`idle` completes the step (an `AgentDone` countdown, or the
+///   attended confirm) only after `working` was observed for this execution.
+///   There is no startup timer: a real process exit still finalises the step
+///   through the ordinary completion path.
+/// * Esc or Ctrl-W on a report countdown dismisses that transition only. A
+///   repeat of it, or a display-only update (same state and kind), does
+///   nothing; any other report, or the agent entering `working` again — seen
+///   through a report or the tracker's working epoch, which also catches a
+///   `working` the sampled report stream missed — forgets the dismissal, so a
+///   later `done`, even with identical text, counts down afresh.
+///
+/// Problems (`blocked`, `error`) and clears are never gated: their policies
+/// are unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompletionArm {
+    observed_working: bool,
+    working_epoch: u64,
+    dismissed_for: Option<EffectiveStatus>,
+}
+
+impl CompletionArm {
+    /// A fresh execution: nothing observed, nothing dismissed.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fold `status` (and, when the execution has a tracker, its current
+    /// working epoch) into the rule and say whether the report may act.
+    pub fn admit(
+        &mut self,
+        status: Option<&EffectiveStatus>,
+        working_epoch: Option<u64>,
+    ) -> ReportAdmission {
+        if let Some(epoch) = working_epoch {
+            if epoch > self.working_epoch {
+                self.working_epoch = epoch;
+                self.observed_working = true;
+                self.dismissed_for = None;
+            }
+        }
+        let Some(status) = status else {
+            self.dismissed_for = None;
+            return ReportAdmission::Act;
+        };
+        if self
+            .dismissed_for
+            .as_ref()
+            .is_some_and(|dismissed| same_dismissed_transition(dismissed, status))
+        {
+            return ReportAdmission::DismissedRepeat;
+        }
+        self.dismissed_for = None;
+        match status.state {
+            ProgramState::Working => {
+                self.observed_working = true;
+                ReportAdmission::Act
+            }
+            ProgramState::Done | ProgramState::Idle if !self.observed_working => {
+                ReportAdmission::BeforeWorking
+            }
+            _ => ReportAdmission::Act,
+        }
+    }
+
+    /// The user dismissed the countdown of `kind` that `last` armed. A
+    /// silence countdown has no report to wait for: renewed silence restarts
+    /// it as before.
+    ///
+    /// `working_epoch` is the tracker's count at the moment of dismissal:
+    /// work that happened while the countdown ran (whose reports did not pass
+    /// through [`Self::admit`]) belongs to the dismissed transition, so it
+    /// cannot later be mistaken for new work that forgets the dismissal.
+    pub fn dismiss(
+        &mut self,
+        kind: CountdownKind,
+        last: Option<&EffectiveStatus>,
+        working_epoch: Option<u64>,
+    ) {
+        if let Some(epoch) = working_epoch {
+            if epoch > self.working_epoch {
+                self.working_epoch = epoch;
+                self.observed_working = true;
+            }
+        }
+        self.dismissed_for = match kind {
+            CountdownKind::StuckStep | CountdownKind::FailureRetry => None,
+            CountdownKind::AgentDone | CountdownKind::AgentBlocked | CountdownKind::AgentError => {
+                last.cloned()
+            }
+        };
+    }
+
+    /// Whether `working` was observed for this execution.
+    pub fn observed_working(&self) -> bool {
+        self.observed_working
+    }
+}
+
+/// Whether `status` repeats the dismissed transition. A dismissed completion
+/// (`done` or `idle`) stays dismissed when the agent merely settles from one
+/// to the other: both arm the same `AgentDone` countdown, so only work or a
+/// different report forgets it.
+fn same_dismissed_transition(dismissed: &EffectiveStatus, status: &EffectiveStatus) -> bool {
+    let completion =
+        |s: &EffectiveStatus| matches!(s.state, ProgramState::Done | ProgramState::Idle);
+    dismissed.same_transition(status) || (completion(dismissed) && completion(status))
+}
+
+/// Whether `response` would complete the step on a `done`/`idle` report,
+/// which [`ReportAdmission::BeforeWorking`] withholds.
+pub fn is_completion_response(response: ReportedResponse) -> bool {
+    matches!(
+        response,
+        ReportedResponse::Countdown(CountdownKind::AgentDone) | ReportedResponse::ConfirmAdvance
+    )
+}
+
+/// The current working epoch of an execution's tracker, if it has one.
+pub(crate) fn tracker_working_epoch(
+    tracker: Option<&crate::engine::agent_runtime::program_status::SharedProgramStatusTracker>,
+) -> Option<u64> {
+    tracker.and_then(|t| t.lock().ok().map(|t| t.working_epoch()))
+}
+
 /// Every `Reported` status still queued on `rx`, oldest first. Other events
 /// are dropped: the container has exited, so silence no longer matters.
 pub(crate) fn drain_pending_reports(
@@ -267,25 +411,49 @@ impl WorkflowEngine {
         self.frontend.report_agent_status(step_name, status);
     }
 
-    /// Whether `status` only repeats the report whose countdown the user
-    /// dismissed on `step_name`. Any other report forgets the dismissal.
-    pub(super) fn repeats_dismissed_report(
+    /// Apply `step_name`'s execution-scoped [`CompletionArm`] to `status`.
+    /// A step without a slot (already finalised) always acts.
+    pub(super) fn admit_report(
         &mut self,
         step_name: &str,
         status: Option<&EffectiveStatus>,
-    ) -> bool {
+    ) -> ReportAdmission {
         let Some(slot) = self
             .active_steps
             .iter_mut()
             .find(|s| s.step_name == step_name)
         else {
-            return false;
+            return ReportAdmission::Act;
         };
-        match (&slot.countdown_dismissed_for, status) {
-            (Some(dismissed), Some(status)) if dismissed.same_transition(status) => true,
-            _ => {
-                slot.countdown_dismissed_for = None;
-                false
+        let epoch = tracker_working_epoch(slot.program_status.as_ref());
+        slot.completion.admit(status, epoch)
+    }
+
+    /// Whether a report with `admission` and `response` is withheld: a
+    /// dismissed transition's repeat never re-arms its countdown, and a
+    /// completion before this execution was seen working never completes.
+    pub(super) fn withholds_report(
+        &mut self,
+        step_name: &str,
+        status: Option<&EffectiveStatus>,
+        admission: ReportAdmission,
+        response: ReportedResponse,
+    ) -> bool {
+        match admission {
+            ReportAdmission::Act => false,
+            ReportAdmission::DismissedRepeat => {
+                matches!(response, ReportedResponse::Countdown(_))
+            }
+            ReportAdmission::BeforeWorking => {
+                let withheld = is_completion_response(response);
+                if withheld {
+                    tracing::debug!(
+                        step = step_name,
+                        status = ?status.map(describe_status),
+                        "completion report before the agent was seen working; not arming"
+                    );
+                }
+                withheld
             }
         }
     }
@@ -300,12 +468,9 @@ impl WorkflowEngine {
             .iter_mut()
             .find(|s| s.step_name == step_name)
         {
-            slot.countdown_dismissed_for = match kind {
-                CountdownKind::StuckStep | CountdownKind::FailureRetry => None,
-                CountdownKind::AgentDone
-                | CountdownKind::AgentBlocked
-                | CountdownKind::AgentError => slot.last_report.clone(),
-            };
+            let last = slot.last_report.clone();
+            let epoch = tracker_working_epoch(slot.program_status.as_ref());
+            slot.completion.dismiss(kind, last.as_ref(), epoch);
         }
     }
 
@@ -460,7 +625,7 @@ impl WorkflowEngine {
         let mut status = status;
         loop {
             self.note_reported_status(step_name, status.as_ref());
-            let repeat = self.repeats_dismissed_report(step_name, status.as_ref());
+            let admission = self.admit_report(step_name, status.as_ref());
             let response = if self.is_final_review_step(step_name)
                 && status
                     .as_ref()
@@ -470,9 +635,9 @@ impl WorkflowEngine {
             } else {
                 self.reported_response(status.as_ref())
             };
-            // The user dismissed this report's countdown: a repeat of it
-            // changes nothing until the agent reports something new.
-            if repeat && matches!(response, ReportedResponse::Countdown(_)) {
+            // A repeat of a dismissed transition, or a startup idle/done,
+            // changes nothing (see `CompletionArm`).
+            if self.withholds_report(step_name, status.as_ref(), admission, response) {
                 return Ok(None);
             }
             if let Some(s) = &status {
@@ -774,7 +939,7 @@ impl WorkflowEngine {
 /// Upper bound on waiting for a container the engine just killed after a
 /// problem countdown. Real runtimes resolve at once; this only stops a
 /// misbehaving backend from hanging the workflow.
-const KILL_WAIT_LIMIT: Duration = Duration::from_secs(30);
+pub(super) const KILL_WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 /// Map a mid-step board outcome onto the step loop's return value.
 pub(super) fn mid_step_result(mid: MidStepOutcome) -> Option<InterruptibleStepResult> {

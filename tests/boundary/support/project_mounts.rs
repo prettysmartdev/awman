@@ -523,3 +523,133 @@ echo web > /workspace/repos/web/in-subset || exit 134
     assert!(proof.worktrees[1].join("in-subset").is_file());
     assert!(!proof.worktrees[0].join("in-subset").exists());
 }
+
+/// The owned synthetic custom CLI (WI 0142 §3a). It is a POSIX shell program
+/// that runs **inside** the container or guest as a custom definition's
+/// `[run] command`; it is never executed on the host. It reads its task from
+/// stdin as a headless custom CLI does, then reports what it was given: the
+/// arguments awman passed (no directory flag may have been guessed), the
+/// working directory, the marker file of the primary and of the secondary
+/// repository, and the project context in front of the task.
+const SYNTHETIC_AGENT: &str = concat!(
+    "prompt=$(cat); ",
+    "[ \"$#\" -eq 1 ] && [ \"$1\" = --print ] || exit 60; ",
+    "[ \"$(pwd)\" = /workspace/repos/api/src ] || exit 61; ",
+    "grep -q api-marker /workspace/repos/api/marker.txt || exit 62; ",
+    "grep -q web-marker /workspace/repos/web/marker.txt || exit 63; ",
+    "[ \"$(printf '%s\\n' \"$prompt\" | grep -c '^## Project workspace')\" = 1 ] || exit 64; ",
+    "printf '%s\\n' \"$prompt\" | grep -q '\"path\":\"/workspace/repos/web\"' || exit 65; ",
+    "printf '%s\\n' \"$prompt\" | tail -n 1 | grep -qx 'report the markers' || exit 66; ",
+    "echo 'synthetic-agent: project context and repository markers ok'",
+);
+
+/// A named-project launch of a custom definition that declares nothing
+/// about projects (no `[workspace]` table, no `[system_prompt]`), built by
+/// the production option builder from its admitted definition and run by
+/// the real runtime with the synthetic CLI above. Panics with the violated
+/// guarantee. `workspace.projects = false` then refuses before any launch.
+pub fn prove_custom_agent(proof: &Proof<'_>) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(prove_custom_agent_async(proof));
+}
+
+/// [`prove_custom_agent`] for callers already inside a Tokio runtime.
+pub async fn prove_custom_agent_async(proof: &Proof<'_>) {
+    use awman::data::session::AgentName;
+    use awman::engine::agent::registry::AgentRegistry;
+    use awman::engine::agent::{AgentEngine, AgentRunOptions};
+    use awman::engine::error::EngineError;
+    use awman::engine::overlay::OverlayEngine;
+
+    let world = world(proof);
+    let agent = AgentName::new("synthetic").unwrap();
+    let path = world.setup.join(".awman/agents/synthetic.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let define = |workspace: &str| {
+        std::fs::write(
+            &path,
+            // `{SYNTHETIC_AGENT:?}` quotes this fixed ASCII script as a valid
+            // TOML basic string; the guest driver cannot use dev-dependencies.
+            format!(
+                "schema = 1\ndisplay_name = \"Synthetic\"\n[run]\n\
+                 command = [\"/bin/sh\", \"-c\", {SYNTHETIC_AGENT:?}, \"synthetic-agent\"]\n\
+                 non_interactive = \"--print\"\n{workspace}[image]\ninstall = [\"true\"]\n"
+            ),
+        )
+        .unwrap();
+        let untrusted =
+            AgentRegistry::load_untrusted(&proof.env, &agent, Some(&world.setup)).unwrap();
+        AgentRegistry::record_approval(&proof.env, untrusted.definition(), Some(&world.setup))
+            .unwrap();
+    };
+    define("");
+    let plan = resolve_launch_plan(
+        &world.session,
+        proof.runtime.as_ref(),
+        &world.git,
+        LaunchPlanRequest {
+            access: WorkspaceAccess::ReadWrite,
+            agent: None,
+            other_guest_paths: vec![],
+            checkouts: &[],
+        },
+    )
+    .unwrap_or_else(|e| panic!("the runtime refused the project plan: {e}"))
+    .expect("a named session resolves a plan");
+    let engine = AgentEngine::new(
+        Arc::new(OverlayEngine::new(&world.session).unwrap()),
+        proof.runtime.clone(),
+    );
+    let run_options = AgentRunOptions {
+        workspace_plan: Some(plan),
+        non_interactive: true,
+        initial_prompt: Some("report the markers".into()),
+        image_tag_override: Some(proof.image.into()),
+        ..Default::default()
+    };
+    let definition = AgentRegistry::resolve_for_session(&world.session, &agent).unwrap();
+    assert!(definition.projects, "projects default on");
+    let resolved = engine
+        .resolve_agent_options_for(
+            &world.session,
+            &agent,
+            &definition,
+            &run_options,
+            &Default::default(),
+        )
+        .unwrap_or_else(|e| panic!("the custom project launch was refused: {e}"));
+    let ResolvedAgentOptions::Container(mut options) = resolved else {
+        panic!("a container-class runtime resolves container options");
+    };
+    assert!(options.agent_add_dirs.is_empty(), "no directory flag");
+    if proof.builtin && options.builtin_launch.is_none() {
+        options.builtin_launch = Some(Box::new(
+            awman::data::config::builtin_launch::BuiltinLaunchSettings::default(),
+        ));
+    }
+    let code = run(proof, *options).await;
+    let why = match code {
+        60 => "awman passed the custom CLI an argument its definition never declared",
+        61 => "the custom agent did not start in the admitted working directory",
+        62 => "the custom agent cannot read the primary repository",
+        63 => "the custom agent cannot read the selected secondary repository",
+        64 => "the project context was not delivered exactly once in the first prompt",
+        65 => "the project context does not describe the secondary repository",
+        66 => "the task was not preserved after the project context",
+        _ => reason(code),
+    };
+    assert_eq!(code, 0, "custom agent project launch: {why} ({code})");
+
+    // The explicit opt-out refuses the same launch before any container.
+    define("[workspace]\nprojects = false\n");
+    let refused =
+        engine.resolve_agent_options(&world.session, &agent, &run_options, &Default::default());
+    assert!(
+        matches!(refused, Err(EngineError::AgentProjectsDisabled { .. })),
+        "workspace.projects = false must refuse a named-project launch"
+    );
+}

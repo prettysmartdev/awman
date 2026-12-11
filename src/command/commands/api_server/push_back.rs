@@ -109,13 +109,13 @@ pub(crate) enum PushBackOutcome {
 #[derive(Debug)]
 pub(crate) struct PushBackError {
     pub stage: &'static str,
-    code: &'static str,
+    code: String,
     pub message: String,
 }
 
 impl PushBackError {
-    pub fn code(&self) -> &'static str {
-        self.code
+    pub fn code(&self) -> &str {
+        &self.code
     }
 }
 
@@ -125,7 +125,7 @@ impl From<EngineError> for PushBackError {
             .unwrap_or((failure_stages::PUSH, failure_codes::PUSH_FAILED));
         Self {
             stage,
-            code,
+            code: code.into(),
             message: error.to_string(),
         }
     }
@@ -136,7 +136,7 @@ impl From<crate::command::error::CommandError> for PushBackError {
     fn from(error: crate::command::error::CommandError) -> Self {
         Self {
             stage: error.stage(),
-            code: error.code(),
+            code: error.code().into(),
             message: error.to_string(),
         }
     }
@@ -146,7 +146,7 @@ impl From<PushFailure> for PushBackError {
     fn from(failure: PushFailure) -> Self {
         Self {
             stage: failure.stage(),
-            code: failure.code(),
+            code: failure.code().into(),
             message: failure.message,
         }
     }

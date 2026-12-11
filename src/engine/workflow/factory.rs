@@ -14,6 +14,8 @@ use crate::engine::error::EngineError;
 /// Resolved per-step runtime context (agent, model, working dir, session id).
 #[derive(Debug, Clone)]
 pub struct WorkflowRuntimeContext {
+    /// Engine-authored mounts (e.g. the private failure transcript), never user overlays.
+    pub command_mounts: Vec<crate::data::config::overlays::DirectorySpec>,
     pub step_agent: AgentName,
     pub step_model: Option<String>,
     pub git_root: PathBuf,

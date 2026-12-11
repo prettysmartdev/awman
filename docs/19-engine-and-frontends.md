@@ -9,7 +9,7 @@ The `tui.backend` setting picks the backend:
 | Value | Behavior |
 |-------|----------|
 | `auto` (default) | Use the daemon when it is needed (an enabled [integration](#integrations) asks for it) or when the engine feature is configured on; otherwise run builtin. |
-| `daemon` | Always run on the daemon engine. If that is impossible, awman prints `engine: unavailable: <reason>` and exits with a nonzero status. |
+| `daemon` | Always run on the daemon engine. If that is impossible, awman prints `engine: unavailable: <reason>` and exits with a nonzero status. When the daemon refuses to start the session for a reason a local start would also refuse (for example an invalid `--set`, exit code 2), awman exits with that same code. |
 | `builtin` | Always run in the TUI process. The daemon is never contacted. |
 
 Set it in config, for one invocation, or from the environment:

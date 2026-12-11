@@ -38,20 +38,6 @@
     ]
   },
   {
-    "kind": "kind_select",
-    "title": "Work item kind",
-    "options": [
-      [
-        "feature",
-        "Feature"
-      ],
-      [
-        "bug",
-        "Bug fix"
-      ]
-    ]
-  },
-  {
     "kind": "workflow_control_board",
     "title": "Workflow Control",
     "step_name": "implement",

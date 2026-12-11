@@ -851,3 +851,84 @@ async fn edit_admission_failure_creates_no_stage_for_a_global_artifact() {
     assert_eq!(rt.count(), 0);
     assert_eq!(tree(&s.awman_home().join("context")), context_before);
 }
+
+#[tokio::test]
+async fn custom_defaults_and_opt_out_reach_new_and_edit_before_seed_creation() {
+    use awman::data::session::AgentName;
+    use awman::engine::agent::registry::AgentRegistry;
+    for enabled in [true, false] {
+        let s = crate::support::sandbox("command::project::authoring::custom_defaults_and_opt_out_reach_new_and_edit_before_seed_creation");
+        let mut f = project(&s, true);
+        let root = setup_root(&f);
+        let definition = root.join(".awman/agents/pi.toml");
+        let body = format!("schema = 1\ndisplay_name = \"Pi\"\n[run]\ncommand = ['pi']\nnon_interactive = '--print'\n[image]\ninstall = ['true']\n{}", if enabled { "" } else { "[workspace]\nprojects = false\n" });
+        write(&definition, &body);
+        let agent = AgentName::new("pi").unwrap();
+        let untrusted = AgentRegistry::load_untrusted(&f.env, &agent, Some(&root)).unwrap();
+        AgentRegistry::record_approval(&f.env, untrusted.definition(), Some(&root)).unwrap();
+        f.session
+            .add_overrides(ConfigOverrides::new(vec![(
+                "agents.default".into(),
+                serde_json::json!("pi"),
+            )]))
+            .unwrap();
+        f.session.set_lease_images(LeaseImageBinding {
+            project: format!("sha256:{}", "b".repeat(64)),
+            agents: [("pi".into(), format!("sha256:{}", "a".repeat(64)))].into(),
+        });
+        let target = root.join(".awman/workflows/existing.toml");
+        write(&target, "[[step]]\nname='existing'\nprompt='unchanged'\n");
+        let before = tree(&root);
+        let rt = Runtime::new(true);
+        let e = engines(&s, &f.session, rt.clone());
+        let new_error = NewCommand::new(
+            new_command("workflow"),
+            headless(),
+            e.clone(),
+            f.session.clone(),
+        )
+        .run_with_frontend(frontend("new"))
+        .await
+        .unwrap_err();
+        let edit_error = EditCommand::new(
+            EditSubcommand::Workflow(EditArtifactFlags {
+                common: edit_flags("existing"),
+                global: false,
+            }),
+            e,
+            f.session.clone(),
+        )
+        .run_with_frontend(frontend("edit"))
+        .await
+        .unwrap_err();
+        for error in [new_error, edit_error] {
+            if enabled {
+                assert!(error.to_string().contains(CAPTURED), "{error}");
+            } else {
+                assert_eq!(error.code(), "agent_projects_disabled", "{error}");
+            }
+        }
+        assert_eq!(
+            tree(&root),
+            before,
+            "seeds cleaned after failed build; opt-out writes nothing"
+        );
+        let launches = rt.launches.lock().unwrap();
+        assert_eq!(launches.len(), if enabled { 2 } else { 0 });
+        for launch in launches.iter() {
+            assert_project_mounts(launch);
+            let prompt = launch
+                .options
+                .seeded_prompt
+                .as_deref()
+                .expect("custom first prompt");
+            assert_eq!(
+                prompt.matches("## Project workspace").count(),
+                1,
+                "{prompt}"
+            );
+            assert!(prompt.starts_with("## Project workspace"));
+            assert!(launch.options.agent_add_dirs.is_empty());
+        }
+    }
+}

@@ -601,7 +601,7 @@ impl WorktreeLifecycle {
         choice: ExistingWorktreeChoice,
     ) -> Result<PathBuf, CommandError> {
         self.created = None;
-        if self.git_engine.is_detached_head(&self.git_root) {
+        if self.git_engine.try_is_detached_head(&self.git_root)? {
             frontend.write_message(UserMessage {
                 level: MessageLevel::Warning,
                 text: "current HEAD is detached; the new worktree branch may target an unexpected commit".to_string(),
@@ -1346,7 +1346,10 @@ impl ProjectWorktreePlan {
             for binding in &pin.bindings {
                 let lifecycle =
                     WorktreeLifecycle::open(Arc::clone(&git), binding.host_root.clone(), name)?;
-                let branch_preexisted = git.branch_exists(&binding.host_root, lifecycle.branch());
+                // A failed query is an error: reading it as "new" would let cleanup
+                // delete a branch the user already had.
+                let branch_preexisted =
+                    git.try_branch_exists(&binding.host_root, lifecycle.branch())?;
                 entries.push(ProjectWorktreeEntry {
                     binding: binding.id,
                     slug: binding.slug.to_string(),
@@ -1690,7 +1693,7 @@ impl ProjectWorktreeSet {
             // Resume adopts only the run's own branch. A checkout switched to
             // another branch would otherwise be treated (and later published)
             // as this run's work.
-            let on = self.git.current_branch(&path);
+            let on = self.git.try_current_branch(&path)?;
             if on.as_deref() != Some(entry.lifecycle.branch()) {
                 return Err(CommandError::ProjectUnavailable {
                     name: entry.slug.clone(),

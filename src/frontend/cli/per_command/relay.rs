@@ -24,6 +24,23 @@ pub(crate) fn render_dialog(
     render(frontend, request).unwrap_or(DialogResponse::Interrupted)
 }
 
+/// The local CLI's text-prompt line (`CliFrontend::ask_text_prompt`): the
+/// title, the body, the default an empty line takes and the dismissal key.
+fn text_question(title: &str, body: &str, default: Option<&str>) -> String {
+    let mut question = title.to_string();
+    if !body.is_empty() {
+        if !question.is_empty() {
+            question.push_str(": ");
+        }
+        question.push_str(body);
+    }
+    if let Some(default) = default {
+        question.push_str(&format!(" [{default}]"));
+    }
+    question.push_str(" (Esc dismisses)");
+    question
+}
+
 fn render(
     frontend: &mut CliFrontend,
     request: DialogRequest,
@@ -48,19 +65,25 @@ fn render(
             Some(false) => R::No,
             None => R::Dismissed,
         },
+        // Rendered as the local CLI renders a text prompt: the title, the
+        // body, the default an empty line takes and the dismissal key.
         DialogRequest::TextInput {
+            title,
             prompt,
             default_text,
-            ..
-        } => helpers::read_line(&safe_line(&prompt))?
-            .map(|text| {
-                R::Text(if text.is_empty() {
-                    default_text.unwrap_or_default()
-                } else {
-                    text
-                })
+        } => helpers::read_line(&safe_line(&text_question(
+            &title,
+            &prompt,
+            default_text.as_deref(),
+        )))?
+        .map(|text| {
+            R::Text(if text.is_empty() {
+                default_text.unwrap_or_default()
+            } else {
+                text
             })
-            .unwrap_or(R::Dismissed),
+        })
+        .unwrap_or(R::Dismissed),
         DialogRequest::MultilineInput {
             prompt,
             default_text,
@@ -84,13 +107,6 @@ fn render(
         // nothing is picked on the person's behalf.
         DialogRequest::ListPicker { title, items } => {
             let shown: Vec<String> = items.iter().map(|item| safe_line(item)).collect();
-            let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
-            helpers::pick_numbered(&safe_line(&title), &shown)?
-                .map(R::Index)
-                .unwrap_or(R::Dismissed)
-        }
-        DialogRequest::KindSelect { title, options } => {
-            let shown: Vec<String> = options.iter().map(|(_, label)| safe_line(label)).collect();
             let shown: Vec<&str> = shown.iter().map(String::as_str).collect();
             helpers::pick_numbered(&safe_line(&title), &shown)?
                 .map(R::Index)
@@ -324,4 +340,23 @@ pub(crate) fn decode_outcome(
             ))
         }
     })
+}
+
+#[cfg(test)]
+mod text_question_tests {
+    /// A relayed text question reads exactly as the local CLI asks it
+    /// (`CliFrontend::ask_text_prompt`): title, body, default and the
+    /// dismissal key — not the body alone.
+    #[test]
+    fn relayed_text_prompts_read_like_the_local_cli() {
+        let prompt = crate::command::prompts::work_items_dir();
+        assert_eq!(
+            super::text_question(&prompt.title, &prompt.body, None),
+            format!("{}: {} (Esc dismisses)", prompt.title, prompt.body)
+        );
+        assert_eq!(
+            super::text_question("Name", "Pick one", Some("main")),
+            "Name: Pick one [main] (Esc dismisses)"
+        );
+    }
 }

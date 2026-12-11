@@ -72,12 +72,27 @@ pub(super) async fn upgrade(
         .on_upgrade(move |socket| serve_frontend_socket(socket, host, id, grant, api_key))
 }
 async fn refuse(socket: &mut WebSocket, code: &str, message: &str) {
+    refuse_with_exit(socket, code, message, None).await
+}
+
+/// A refusal body. `exit_code` is optional and additive: clients that do not
+/// know it ignore it, and a client talking to an older daemon defaults to 1.
+fn refusal_body(code: &str, message: &str, exit_code: Option<i32>) -> String {
+    let mut body = serde_json::json!({"code": code, "error": message});
+    if let Some(exit_code) = exit_code {
+        body["exit_code"] = exit_code.into();
+    }
+    body.to_string()
+}
+
+async fn refuse_with_exit(
+    socket: &mut WebSocket,
+    code: &str,
+    message: &str,
+    exit_code: Option<i32>,
+) {
     let _ = socket
-        .send(Message::Text(
-            serde_json::json!({"code":code,"error":message})
-                .to_string()
-                .into(),
-        ))
+        .send(Message::Text(refusal_body(code, message, exit_code).into()))
         .with_subscriber(tracing::subscriber::NoSubscriber::default())
         .await;
     let _ = socket
@@ -193,7 +208,7 @@ pub(super) async fn serve_frontend_socket(
             return;
         }
         Err(e) => {
-            refuse(&mut socket, e.code(), &e.to_string()).await;
+            refuse_with_exit(&mut socket, e.code(), &e.to_string(), e.exit_code()).await;
             return;
         }
     };
@@ -426,5 +441,41 @@ mod tests {
         }
         assert_eq!(f.opener.opened.load(std::sync::atomic::Ordering::SeqCst), 0);
         f.finish().await;
+    }
+}
+
+#[cfg(test)]
+mod refusal_body_tests {
+    use crate::command::error::RelayedError;
+    use crate::command::instance::admission::AttachRefusal;
+
+    /// A failed instance start sends its exit class beside `{code, error}`;
+    /// every other refusal keeps the original two-field body.
+    #[test]
+    fn a_failed_start_refusal_carries_its_exit_class() {
+        let start = AttachRefusal::StartFailed(RelayedError {
+            code: "invalid_flag_value".into(),
+            exit_code: 2,
+            message: "invalid --set".into(),
+        });
+        let body: serde_json::Value = serde_json::from_str(&super::refusal_body(
+            start.code(),
+            &start.to_string(),
+            start.exit_code(),
+        ))
+        .unwrap();
+        assert_eq!(body["code"], "invalid_flag_value");
+        assert_eq!(body["exit_code"], 2);
+        let exists = AttachRefusal::PrimaryExists;
+        let body: serde_json::Value = serde_json::from_str(&super::refusal_body(
+            exists.code(),
+            &exists.to_string(),
+            exists.exit_code(),
+        ))
+        .unwrap();
+        assert_eq!(
+            body.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["code", "error"]
+        );
     }
 }

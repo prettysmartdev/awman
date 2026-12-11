@@ -336,11 +336,10 @@ fn supported_delivery(
     crate::command::worker::project::refuse_unfrozen_skills(seed, pin)?;
     for agent in names {
         let definition = engines.agent_engine.resolve_definition(seed, agent)?;
-        if definition.origin != crate::engine::agent::definition::AgentOrigin::FirstParty
-            || definition
-                .session_storage_dirs
-                .iter()
-                .any(|d| d.seed_from_home.is_some())
+        if definition
+            .session_storage_dirs
+            .iter()
+            .any(|d| d.seed_from_home.is_some())
             || !matches!(
                 definition.settings_mount,
                 crate::engine::agent::definition::SettingsMount::None

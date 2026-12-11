@@ -311,7 +311,7 @@ fn admission_error(error: AdmissionError, session_id: &str) -> Response {
         | AdmissionError::CommandAdmission(e) => ApiError::from_command_error(&e).into_response(),
         AdmissionError::MountAuthorityRevalidationRequired { reason } => ApiError {
             status: StatusCode::CONFLICT,
-            code: "mount_authority_revalidation_required",
+            code: "mount_authority_revalidation_required".into(),
             message: format!(
                 "Session workdir authorization could not be revalidated ({reason}); close it and create a new session"
             ),
@@ -3312,7 +3312,7 @@ fn credential_api_error(code: &'static str) -> ApiError {
     };
     ApiError {
         status,
-        code,
+        code: code.into(),
         message: code.into(),
     }
 }

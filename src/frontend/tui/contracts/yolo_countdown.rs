@@ -348,6 +348,177 @@ async fn esc_on_a_sequential_countdown_keeps_it_closed_until_it_ends() {
     assert_eq!(modal_after_tick(&mut app), None);
     set(&app, Some(30));
     assert_eq!(modal_after_tick(&mut app).as_deref(), Some("build"));
+
+    // A view that never observes the dismissed countdown end (a remote
+    // viewer that reconnects into the next one) still shows the next one: a
+    // countdown with more time left than the dismissed one had is new.
+    set(&app, Some(25));
+    assert_eq!(modal_after_tick(&mut app).as_deref(), Some("build"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    set(&app, Some(24));
+    assert_eq!(modal_after_tick(&mut app), None);
+    set(&app, Some(30));
+    assert_eq!(modal_after_tick(&mut app).as_deref(), Some("build"));
+    drop(app);
+    s.finish();
+}
+
+/// #126/#139: normal agent -> teardown shell -> failed shell -> `on_failure`
+/// agent -> retried shell, as the production command frontend publishes it
+/// for the engine's hook order. Each execution's view ends (its tail drained
+/// into it) before the next launch takes the window, the window always shows
+/// the newest execution, and a countdown the user dismissed for one
+/// execution — or an Esc left over from it — never hides or cancels the
+/// next execution's countdown.
+#[tokio::test]
+async fn remediation_handoff_selects_each_execution_and_drops_stale_dismissals() {
+    use crate::data::launch_metadata::LaunchSubject;
+    use crate::data::session::AgentName;
+    use crate::data::workflow_definition::WorkflowStep;
+    use crate::data::workflow_state::PhaseKind;
+    use crate::engine::workflow::actions::{CountdownKind, YoloTickOutcome};
+    use crate::engine::workflow::frontend::WorkflowFrontend;
+    use std::time::Duration;
+    let s = TestSandbox::for_test(TestCase::component(
+        "frontend::tui::contracts::yolo_countdown::remediation_handoff_selects_each_execution_and_drops_stale_dismissals",
+    ));
+    let mut app = app(&s);
+    let tab = app.active_tab_mut();
+    tab.execution_phase = tabs::ExecutionPhase::Running {
+        command: "exec workflow".into(),
+    };
+    let agent_launch = tab.shared.container.launch_id();
+    tab.start_container(LaunchMetadata::unknown(agent_launch), String::new(), 80, 24);
+    tab.container_window_state = tabs::ContainerWindowState::Maximized;
+    let (requests, _requests_rx) = std::sync::mpsc::channel();
+    let (_responses, responses_rx) = std::sync::mpsc::channel();
+    let (stdout, _stdout_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut frontend = crate::command::instance::frontend::InstanceCommandFrontend::new(
+        crate::command::dispatch::parsed_input::parse(
+            "exec workflow example.toml",
+            crate::command::dispatch::catalogue::CommandCatalogue::get(),
+        )
+        .unwrap(),
+        crate::command::instance::frontend::DialogChannels::new(requests, responses_rx),
+        crate::engine::agent_runtime::frontend::AgentIo {
+            stdout: stdout.clone(),
+            stderr: stdout,
+            stdin_tx,
+            stdin_rx,
+            resize: None,
+            initial_size: None,
+        },
+        app.active_tab().shared.clone(),
+    );
+    let sync = |app: &mut App| app.active_tab_mut().drain_container_slot_events();
+    let shown = |app: &App| {
+        let slot = app.active_tab().focused_slot().expect("a window is shown");
+        (slot.launch_id(), slot.launch.facts.subject.clone())
+    };
+    let tick = |frontend: &mut crate::command::instance::frontend::InstanceCommandFrontend,
+                label: &str| {
+        frontend
+            .yolo_countdown_tick(label, Duration::from_secs(7), Duration::from_secs(10))
+            .unwrap()
+    };
+
+    // The step's agent reports done; the user dismisses its countdown.
+    frontend.yolo_countdown_started("build", CountdownKind::AgentDone);
+    assert_eq!(tick(&mut frontend, "build"), YoloTickOutcome::Continue);
+    assert_eq!(modal_after_tick(&mut app).as_deref(), Some("build"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(tick(&mut frontend, "build"), YoloTickOutcome::Cancel);
+    // The agent exits; the teardown shell streams and fails.
+    frontend.report_container_exited(0);
+    frontend.on_phase_step_started(PhaseKind::Teardown, "npm test");
+    frontend.on_phase_step_output(PhaseKind::Teardown, "1 test failed");
+    sync(&mut app);
+    let (shell_launch, subject) = shown(&app);
+    assert_ne!(shell_launch, agent_launch);
+    assert!(
+        matches!(subject, LaunchSubject::Phase { .. }),
+        "{subject:?}"
+    );
+    assert_eq!(app.active_tab().container_slots.len(), 1);
+    frontend.on_phase_step_attempt_failed(PhaseKind::Teardown, "npm test", 3);
+    // A stale Esc arrives after the shell's countdown-free run ended.
+    app.active_tab()
+        .shared
+        .yolo_cancel_flag
+        .store(true, Ordering::SeqCst);
+    // The failed shell's view ends with its output before the agent's.
+    {
+        let lifecycle = app.active_tab().shared.container.clone();
+        let queued = lifecycle.events.lock().unwrap();
+        assert_eq!(queued.len(), 1, "only the failed attempt's exit is queued");
+        assert!(
+            matches!(
+                queued.front(),
+                Some(ContainerSlotEvent::SequentialExited { launch_id, exit_code: 3 })
+                    if *launch_id == shell_launch
+            ),
+            "the failed attempt did not end its view"
+        );
+    }
+    sync(&mut app);
+    let screen = app
+        .active_tab()
+        .focused_slot()
+        .unwrap()
+        .vt100_parser
+        .screen()
+        .contents();
+    assert!(screen.contains("1 test failed"), "{screen}");
+
+    // The on_failure agent takes the window, as its own execution.
+    let remediation = WorkflowStep {
+        settings_profile: None,
+        name: "__on_failure__".into(),
+        depends_on: vec![],
+        prompt_template: "fix it".into(),
+        agent: Some("claude".into()),
+        model: None,
+        overlays: None,
+        abort_on_failure: false,
+        read_only_workspace: false,
+        repo: None,
+        repos: None,
+    };
+    frontend.report_step_interactive_launch(&remediation, "claude", None);
+    frontend.publish_launch(LaunchFacts::agent(AgentName::new("claude").unwrap(), None));
+    let label = "on_failure: npm test";
+    frontend.yolo_countdown_started(label, CountdownKind::AgentDone);
+    assert_eq!(
+        tick(&mut frontend, label),
+        YoloTickOutcome::Continue,
+        "an Esc left over from an earlier execution cancelled this countdown"
+    );
+    sync(&mut app);
+    let (fix_launch, subject) = shown(&app);
+    assert!(fix_launch != shell_launch && fix_launch != agent_launch);
+    assert!(matches!(subject, LaunchSubject::Agent(_)), "{subject:?}");
+    assert_eq!(
+        modal_after_tick(&mut app).as_deref(),
+        Some(label),
+        "the earlier execution's dismissal hid this countdown"
+    );
+    frontend.yolo_countdown_finished(label);
+    frontend.report_container_exited(0);
+
+    // The retried shell is announced as its own run of the step.
+    frontend.on_phase_step_started(PhaseKind::Teardown, "npm test");
+    frontend.on_phase_step_output(PhaseKind::Teardown, "all tests passed");
+    sync(&mut app);
+    let (retry_launch, subject) = shown(&app);
+    assert!(retry_launch != fix_launch && retry_launch != shell_launch);
+    assert!(
+        matches!(&subject, LaunchSubject::Phase { title } if title.contains("npm test")),
+        "{subject:?}"
+    );
+    assert_eq!(app.active_tab().container_slots.len(), 1);
+    assert_eq!(modal_after_tick(&mut app), None);
+    drop(frontend);
     drop(app);
     s.finish();
 }

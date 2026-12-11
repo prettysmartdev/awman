@@ -160,3 +160,38 @@ fn a_step_that_omits_a_repository_cannot_see_it_or_its_git_metadata() {
     drop((api, web));
     sandbox.finish();
 }
+
+/// WI 0142 §3a: a custom definition that declares nothing about projects
+/// launches in a named project on the real Docker Engine. The owned synthetic
+/// CLI runs inside the container (never on the host), reads the primary and
+/// the secondary repository's marker files and checks that the project
+/// context arrived once, in front of its task, with no guessed argument.
+#[test]
+fn a_custom_agent_without_project_declarations_reads_both_repositories_and_its_context() {
+    let mut sandbox = support::sandbox(
+        "docker::project::a_custom_agent_without_project_declarations_reads_both_repositories_and_its_context",
+    );
+    let engine = Engine::grant(&mut sandbox);
+    let image = engine.base_image();
+    let repo = |name: &str| {
+        RepoBuilder::new(engine.sandbox, name)
+            .file("marker.txt", format!("{name}-marker\n"))
+            .file("src/lib.rs", "// source\n")
+            .init()
+    };
+    let (api, web) = (repo("api"), repo("web"));
+    let api_worktree = api.worktree("api-run", "run-api");
+    let web_worktree = web.worktree("web-run", "run-web");
+    support::project_mounts::prove_custom_agent(&support::project_mounts::Proof {
+        runtime: Arc::new(ContainerRuntime::docker_in(engine.snapshot())),
+        env: engine.snapshot(),
+        image: &image,
+        api: api.path(),
+        web: web.path(),
+        worktrees: [&api_worktree, &web_worktree],
+        git_in_image: false,
+        builtin: false,
+    });
+    drop((api, web));
+    sandbox.finish();
+}
