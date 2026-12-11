@@ -115,6 +115,20 @@ pub(crate) fn runner_parent(explicit: Option<&std::ffi::OsStr>, ambient: &Path) 
     Ok(ambient.to_path_buf())
 }
 
+/// A job-owned short private root under `/tmp` whose guest sockets fit this
+/// platform. CI's `$RUNNER_TEMP` is too deep for Linux guest sockets too.
+#[cfg(unix)]
+pub(crate) fn short_job_root() -> Result<tempfile::TempDir> {
+    let root = private_root(&short_parent(), "a.")?;
+    let length = guest_socket_len(root.path())?;
+    ensure!(
+        length <= PLATFORM_SOCKET_LIMIT,
+        "test socket would be {length} bytes (limit {PLATFORM_SOCKET_LIMIT}) under {}; use a shorter private /tmp",
+        root.path().canonicalize()?.display()
+    );
+    Ok(root)
+}
+
 pub(crate) fn short_apple_root() -> Result<tempfile::TempDir> {
     let root = private_root(Path::new("/tmp"), "a.")?;
     let length = guest_socket_len(root.path())?;
@@ -149,5 +163,15 @@ mod tests {
             let metadata = std::fs::metadata(root.path()).unwrap();
             assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn job_root_is_accepted_as_an_explicit_tmproot() {
+        let root = short_job_root().unwrap();
+        assert_eq!(explicit_root_defect(root.path()), None);
+        let deep = root.path().join("home/runner/work/_temp/a-70b6775197d1");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert!(explicit_root_defect(&deep).is_some_and(|why| why.starts_with("too long")));
     }
 }
