@@ -6,16 +6,18 @@
 
 pub const TIPS: &[&str] = &[
     // ── Tabs and windows ─────────────────────────────────────────────────────
-    "Press Ctrl+T in the TUI to open a new tab with its own working directory.",
+    "Press Ctrl+T to open a tab; named projects use their primary repository without a picker.",
     "Use Ctrl+A and Ctrl+D to switch between tabs in the TUI.",
     "In the New Tab dialog (Ctrl+T), press Ctrl+S to open a squad tab.",
     "Press Ctrl+M to cycle the container window through maximized, minimized and hidden.",
     "Press Ctrl+\\ to detach from a container view without sending anything to the agent.",
     "Press Ctrl+S to move focus to the next running container when several are running.",
-    "A yellow tab or container bar means the agent has been silent for over 30 seconds.",
+    "A yellow tab warns of a stuck agent; container colours follow reported agent status.",
     "Press Ctrl+Q to open the work queue panel when `tui.worker.enabled` is on.",
     "Press Ctrl+G to toggle the Git sidebar with live staged and unstaged changes.",
     "Press Ctrl+, anywhere in the TUI to open the config editor.",
+    "Press Ctrl+P to create your first project or select an existing one.",
+    "While selecting a project, press Ctrl+E to review its repositories and settings.",
     // ── Command box and output ───────────────────────────────────────────────
     "Click and drag to select output, then press Ctrl+Y to copy it.",
     "Press the Up arrow in the command box to focus the execution window.",

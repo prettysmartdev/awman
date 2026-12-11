@@ -43,6 +43,12 @@ Use `awman` in whichever way fits the task: the [CLI](docs/14-command-reference.
 
 [Work servers](docs/17-workers-and-work-servers.md) can offer jobs to a linked awman worker. Pick one from the TUI queue or let the daemon claim eligible work. Either way, the task uses the same workflow engine, setup checks, and agent isolation as work you start yourself.
 
+## Work across repositories with projects
+
+A [project](docs/01-concepts.md#projects) groups the repositories a task needs, such as an API and its client. Press **Ctrl-P** in the TUI to create one, choose its repositories and setup, then run an agent or workflow in a project tab. Each repository is mounted separately; awman never grants their shared parent directory. Workflow steps can choose their working repository and limit which repositories they can access.
+
+Named projects support Docker, Apple Containers and the builtin runtime on macOS and Linux. See [agent support](docs/03-agent-sessions.md#which-agents-work-in-a-project) before choosing an agent. Ordinary shell sessions continue to use the Default project.
+
 ## Get started
 
 You'll need a project in a git repo, an account for your chosen agent(s), and a supported runtime such as Docker, Apple Containers, or the builtin microVM runtime: [supported runtimes](docs/11-runtimes.md).
@@ -82,6 +88,8 @@ awman exec workflow --dynamic --work-item ./path/to/spec.md
 | [Run a one-off prompt](docs/03-agent-sessions.md) | `awman exec prompt "Review this change for bugs"` |
 | [Work directly with an agent](docs/03-agent-sessions.md) | `awman chat` |
 | [Turn a GitHub issue into a work item](docs/10-github-integration.md) | `awman new spec --work-item github:84` |
+| [Run a Linear issue](docs/10-github-integration.md#linear-work-items) | `awman exec workflow --dynamic --work-item linear:ENG-123` |
+| [Manage named projects](docs/07-configuration.md#managing-projects) | `awman project list` / `awman project show <name>` |
 | [Update a spec, workflow, skill, or agent](docs/03-agent-sessions.md#editing-existing-artifacts) | `awman edit spec 42 --amend` |
 | [Set up recurring squad work](docs/12-squad.md) | `awman squad add --interview` |
 | [Rejoin a running terminal](docs/03-agent-sessions.md) | `awman attach <term-id>` / `awman squad attach <task>` |

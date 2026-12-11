@@ -36,6 +36,9 @@ committed, consistent and free of placeholders, or the command stops in
 preflight (`version-mismatch`, `notes-missing`, `dirty-checkout`). The full
 procedure is in `aspec/devops/release.md`.
 
+Record `DECIDED_AT` in RFC 3339 UTC format before preparing versions, notes or
+documentation, and retain it in the hand-off for every release invocation.
+
 ---
 
 ## Step 1: Gather context
@@ -70,7 +73,9 @@ Also read:
 version = "X.Y.Z"   # was the old version
 ```
 
-After updating it, refresh the root `Cargo.lock` so the path dependencies record the new version. The standalone SQLite probe is an optional dependency investigation tool and is not part of release prep.
+Also update the explicit package version in `crates/awman-wsp/Cargo.toml`.
+Keep fixed tooling versions (`xtask` and `awman-test-support`) unchanged.
+Then refresh the root `Cargo.lock` so the path dependencies record the new version.
 
 ```bash
 cargo update --workspace
@@ -130,7 +135,7 @@ The status dashboard shows one random tip from `TIPS` in `src/command/commands/s
 
 1. **Remove or fix stale tips.** Check each tip against the current command surface (`docs/14-command-reference.md`), TUI keybindings (`docs/02-using-the-tui.md`), and the other numbered docs. Pay particular attention to keybindings, defaults (intervals, timeouts, ports), supported agents and runtimes, and anything renamed or removed since the last release.
 2. **Add tips for what's new.** Each user-visible feature, command, flag or keybinding in this release (from Step 1) should get at least one tip if a user could benefit from discovering it. Put each tip in the matching topic group in the list.
-3. **Keep the list comprehensive.** Every top-level command, and the main TUI keys, should be covered by at least one tip.
+3. **Keep the list comprehensive.** Every top-level command should be covered. Review the separate TUI key tips in `src/frontend/tui/tips.rs` too; keep interface keys out of the shared command tips.
 4. **Follow the tip style:**
    - One sentence describing what the user can do, not how it works internally.
    - Wrap commands, flags and paths in backticks, starting with `awman` (for example `` `awman clean --dry-run` ``).
@@ -143,7 +148,10 @@ The status dashboard shows one random tip from `TIPS` in `src/command/commands/s
 cargo test --lib tips
 ```
 
-The tests check every `` `awman …` `` command and flag a tip names against the `CommandCatalogue`, and reject duplicates and tips over 100 characters. A failure means a tip is stale: fix the tip, never the test.
+The current tips tests cover footer selection and rendering. Separately check
+tip lengths and duplicates, and verify every named command and flag against
+the `CommandCatalogue` or generated command reference; do not treat a passing
+footer test as command validation.
 
 ---
 
@@ -182,14 +190,21 @@ git show "$prev:src/data/builtin_runtime.rs" | grep -nE 'define_builtin_runtime_
 grep -nE 'define_builtin_runtime_version!|WORKER_PROTOCOL|UPGRADABLE_FROM' src/data/builtin_runtime.rs
 ```
 
-If the protocol changed, do one of these (`tools/release-artifact-check.sh` fails otherwise, through `tools/release-upgrade-policy.sh`):
+If the protocol changed, verify the migration supports the previous release's
+exact protocol before adding it to `UPGRADABLE_FROM`. An allowlist entry alone
+does not prove migration. Also inspect the published predecessor pinned in
+`ci/gates.toml`; it may be older than the latest tag.
 
-1. Add the previous release's exact protocol string (e.g. `"0.7.2/18/awman-1"`) to `UPGRADABLE_FROM`, or
-2. Add a line to `docs/releases/vX.Y.Z.md` starting with `No in-place builtin state upgrade:` followed by why the old state cannot be migrated.
+The manifest's `artifact-upgrade-policy` suite checks the policy retained in
+the exact executable. The release's required macOS `artifact-signed-boot`
+check also boots and upgrades state from its pinned predecessor. These checks
+need the declared native capabilities and published bytes; follow
+`aspec/devops/testing.md` and `aspec/devops/release.md`. Release notes cannot
+waive a required upgrade check. If the previous protocol cannot be determined
+or migrated, report that as a blocker instead of claiming compatibility.
 
-The check also fails when it cannot determine the previous release's protocol: a shallow checkout, a git error, or a previous `builtin_runtime.rs` it cannot parse. Run it from a full clone with tags (`bash tools/release-upgrade-policy.sh . X.Y.Z`). It is skipped only when there is no earlier release tag, or the earlier release has no `builtin_runtime.rs` at all.
-
-If the protocol did not change, nothing to do.
+If the protocol did not change, no allowlist edit is needed; the release still
+runs its required native upgrade check.
 
 ---
 
@@ -235,14 +250,14 @@ Header format:
 
 Before finishing, verify:
 
-- [ ] `Cargo.toml` version updated
+- [ ] Workspace and explicit WSP package versions updated
 - [ ] Root `Cargo.lock` updated with `cargo update --workspace`
 - [ ] `README.md` reflects new commands/features
 - [ ] `docs/00-getting-started.md` covers new workflow steps
 - [ ] relevant numbered doc(s) under `docs/` document new subcommands/config fields (check, don't assume)
 - [ ] Status-dashboard tips reviewed: stale tips fixed, new features covered, `cargo test --lib tips` passes
 - [ ] `docs/releases/vX.Y.Z.md` created
-- [ ] If `WORKER_PROTOCOL` changed: previous protocol added to `UPGRADABLE_FROM`, or release notes have a `No in-place builtin state upgrade:` line
+- [ ] Builtin protocol compatibility checked against the previous tag and the manifest's pinned predecessor; migration blockers reported, with no release-note waiver
 - [ ] Required guest fixtures have published pins; if one is pending, the maintainer runs `make fixtures-pin` before `make release`
 - [ ] `docs/blog/NNNN-slug.md` created
 - [ ] `make release` NOT run and nothing pushed or tagged (the maintainer does that separately)

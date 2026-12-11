@@ -134,9 +134,10 @@ dedicated identity or credential provisioning.
 - A Docker Engine on that host, usable by the SSH account without a password:
   `docker` on that account's noninteractive `PATH` and `docker version`
   reaching a server. The Docker smoke uses `DOCKER_HOST` from the SSH account's
-  environment, otherwise `unix:///var/run/docker.sock`. It does not select a
-  Docker context, so an engine reachable only through a context is reported
-  blocked by the check even if the probe passes.
+  environment, otherwise `unix:///var/run/docker.sock`. Admission probes that
+  same endpoint, ignoring Docker context, config-directory and API-version
+  overrides just as the kit does. For an engine normally selected through a
+  context, set `DOCKER_HOST` in the SSH account's noninteractive environment.
 - No Cargo, checkout or GitHub credential is needed on it.
 
 `LINUX_HOST` is stored in `git config --local awman.release.linuxHost` after
