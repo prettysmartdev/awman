@@ -406,6 +406,10 @@ mod responsiveness_tests {
                 )
             })
             .collect();
+        // Match the binary's native Git containment setup; without it
+        // Windows correctly refuses to spawn Git.
+        #[cfg(windows)]
+        crate::engine::git::transport::install_windows_spawn(awman_host_shims::spawn_git);
         let git = Arc::new(crate::engine::git::GitEngine::with_env(
             crate::data::config::env::EnvSnapshot::from_full_env(values),
         ));
