@@ -185,6 +185,7 @@ max_attempts = 1
         .contains("PHASE_FAILURE_SENTINEL"));
 }
 
+#[cfg(unix)] // named-project worktrees are Unix-only (named projects are unsupported on Windows)
 #[tokio::test(flavor = "multi_thread")]
 async fn dynamic_custom_leader_and_generated_workflow_share_context_and_checkout_authority() {
     let w = world("command::project::custom_agents::routes::dynamic_custom_leader_and_generated_workflow_share_context_and_checkout_authority");
@@ -475,6 +476,7 @@ async fn unsupported_custom_automation_and_profile_routes_refuse_before_preparat
     }
 }
 
+#[cfg(unix)] // `ready` refuses a named project on Windows, where projects are unsupported
 #[tokio::test(flavor = "multi_thread")]
 async fn ready_refresh_uses_the_custom_project_audit_and_prepare_only_starts_no_agent() {
     let w = world("command::project::custom_agents::routes::ready_refresh_uses_the_custom_project_audit_and_prepare_only_starts_no_agent");
@@ -562,7 +564,10 @@ async fn dynamic_custom_leader_and_offered_pool_opt_out_refuse_before_worktrees_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn merge_repair_uses_the_last_custom_agent_and_projects_keep_the_unsupported_boundary() {
-    for named in [false, true] {
+    // Named projects (and their worktrees) are unsupported on Windows; the
+    // default-session repair still runs there.
+    let cases: &[bool] = if cfg!(unix) { &[false, true] } else { &[false] };
+    for &named in cases {
         let w = world("command::project::custom_agents::routes::merge_repair_uses_the_last_custom_agent_and_projects_keep_the_unsupported_boundary");
         define(&w, &w.api, PI);
         for root in [&w.api, &w.web] {

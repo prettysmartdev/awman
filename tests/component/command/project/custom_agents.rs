@@ -464,6 +464,8 @@ async fn projects_false_refuses_every_named_project_launch_before_preparation() 
 
         let setup_marker = w.s.work().join("setup-ran");
         let workflow = w.s.work().join("disabled.toml");
+        // Debug-quoted below: a valid TOML string for a Windows path too.
+        let setup_command = format!("touch {}", setup_marker.display());
         std::fs::write(
             &workflow,
             format!(
@@ -472,7 +474,7 @@ agent = "codex"
 
 [[setup]]
 type = "run_shell"
-command = "touch {}"
+command = {:?}
 
 [setup.on_failure]
 agent = "pi"
@@ -483,7 +485,7 @@ max_attempts = 2
 name = "ok"
 prompt = "fine"
 "#,
-                setup_marker.display()
+                setup_command
             ),
         )
         .unwrap();
@@ -790,7 +792,7 @@ mod engine_boundary {
             Err(EngineError::AgentProjectsDisabled { agent, definition }) => {
                 assert_eq!(agent, "pi");
                 assert!(
-                    definition.ends_with(".awman/agents/pi.toml"),
+                    Path::new(&definition).ends_with(".awman/agents/pi.toml"),
                     "{definition}"
                 );
             }
