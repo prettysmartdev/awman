@@ -358,6 +358,11 @@ pub struct ProgramStatusTracker {
     /// What [`Self::exit_status`] answers once the execution ended: the
     /// effective status at that moment (outer `None`: never reported).
     ended_with: Option<Option<EffectiveStatus>>,
+    /// How many times this execution's effective state entered `working`.
+    /// The published report stream is sampled and debounced, so a short
+    /// `working` between two `done`s can be missed there; consumers that arm
+    /// completion countdowns read this to learn the agent worked again.
+    working_epoch: u64,
 }
 
 pub type SharedProgramStatusTracker = Arc<Mutex<ProgramStatusTracker>>;
@@ -386,7 +391,11 @@ impl ProgramStatusTracker {
                 {
                     return false;
                 }
+                let was_working = self.effective_is_working();
                 self.set.apply(report);
+                if !was_working && self.effective_is_working() {
+                    self.working_epoch = self.working_epoch.wrapping_add(1);
+                }
                 self.reporting = true;
                 self.last_report_at = Some(now);
                 true
@@ -435,6 +444,18 @@ impl ProgramStatusTracker {
 
     pub(crate) fn is_ended(&self) -> bool {
         self.ended
+    }
+
+    fn effective_is_working(&self) -> bool {
+        self.set
+            .effective()
+            .is_some_and(|s| s.state == crate::data::program_status::ProgramState::Working)
+    }
+
+    /// How many times this execution's effective state has entered
+    /// `working`. Starts at zero for every execution ([`Self::reset`]).
+    pub fn working_epoch(&self) -> u64 {
+        self.working_epoch
     }
 
     /// Whether the agent has ever sent an accepted report this execution.

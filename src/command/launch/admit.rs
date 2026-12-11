@@ -18,7 +18,7 @@ use crate::command::commands::mount_scope::MountScope;
 use crate::command::commands::workspace_access;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
-use crate::command::project::launch_plan::{admit_launch_plan, LaunchPlanRequest};
+use crate::command::project::launch_plan::{admit_launch_plan_for, LaunchPlanRequest};
 use crate::data::automation::AutomationMode;
 use crate::data::config::overlays::CollectedOverlays;
 use crate::data::config::LaunchMode;
@@ -85,11 +85,12 @@ impl Admitted {
         let engine = self.launch_engine.clone();
         let git = engines.git_engine.clone();
         let agent = self.agent.clone();
+        let definition = self.definition.clone();
         let access = self.workspace_access();
         let other_guest_paths = overlay_guest_paths(&self.collected);
         let launch_mode = self.launch_mode();
         super::off_executor(move || {
-            admit_launch_plan(
+            admit_launch_plan_for(
                 &session,
                 &engine,
                 &git,
@@ -99,6 +100,7 @@ impl Admitted {
                     other_guest_paths,
                     checkouts: &checkouts,
                 },
+                Some(&definition),
                 launch_mode,
             )
         })
@@ -215,6 +217,7 @@ pub(crate) async fn admit(
             launch,
             non_interactive: intent.flags.non_interactive,
             model_requested: intent.flags.model.is_some(),
+            allow_docker: intent.flags.allow_docker,
         },
         &definition,
         &engines.agent_engine,
@@ -261,6 +264,20 @@ pub(crate) async fn admit(
             let (checked, engines_for, agent) =
                 (job.clone(), engines.clone(), admitted.agent.clone());
             super::off_executor(move || checked.recheck_launch(&engines_for, &agent)).await?;
+            // The definition this launch admitted (and will build from) must
+            // be the one the job froze: a definition changed after the job
+            // was admitted is refused, never combined with its old policy.
+            if job
+                .snapshot
+                .definition_for(admitted.agent.as_str())
+                .is_none_or(|frozen| {
+                    frozen.bytes != format!("{:?}", admitted.definition.definition()).as_bytes()
+                })
+            {
+                return Err(crate::command::project::admission::refusal(
+                    crate::data::project::admission::AdmissionRefusal::ConfigChanged,
+                ));
+            }
             admitted.plan = Some(Arc::new(job.snapshot.plan().clone()));
             admitted.job_image_tag = Some(job.image_tag(&admitted.agent)?);
         }

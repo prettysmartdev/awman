@@ -20,6 +20,8 @@ pub enum AttachRefusal {
     NotFound,
     #[error("{0}")]
     ProtocolError(String),
+    #[error("{0}")]
+    InvalidRequest(String),
     /// 409 `primary_exists`.
     #[error("instance already has a primary frontend")]
     PrimaryExists,
@@ -37,7 +39,7 @@ pub enum AttachRefusal {
     UnknownTab,
     /// 503 `instance_starting`: the instance could not be opened.
     #[error("instance failed to start: {0}")]
-    StartFailed(String),
+    StartFailed(crate::command::error::RelayedError),
     /// The browser grant the frontend attaches under ended before admission
     /// completed (WI 0160). The socket closes with 1008 and the reason.
     #[error("browser authorization ended: {}", .0.close_reason())]
@@ -45,8 +47,19 @@ pub enum AttachRefusal {
 }
 
 impl AttachRefusal {
+    /// The process exit class a refused frontend reports, when the refusal
+    /// carries one: a failed instance start keeps its command's exit (an
+    /// invalid `--set` is 2). Sent as the optional `exit_code` body field.
+    pub fn exit_code(&self) -> Option<i32> {
+        match self {
+            Self::StartFailed(error) => Some(error.exit_code),
+            Self::InvalidRequest(_) => Some(2),
+            _ => None,
+        }
+    }
+
     /// The stable error code of the `{error, code}` body.
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> &str {
         match self {
             Self::ProtocolError(_) => "protocol_error",
             Self::NotFound | Self::UnknownTab => "not_found",
@@ -54,7 +67,8 @@ impl AttachRefusal {
             Self::ProtocolMismatch { .. } => "protocol_mismatch",
             Self::Draining => "feature_disabled",
             Self::InvalidAnnotation(_) => "invalid_annotation",
-            Self::StartFailed(_) => "instance_start_failed",
+            Self::StartFailed(error) => &error.code,
+            Self::InvalidRequest(_) => "invalid_request",
             Self::GrantEnded(_) => "browser_grant_invalid",
         }
     }
@@ -145,7 +159,7 @@ pub fn admit(
             && hello.resume.is_none()
             && hello.launch_context.is_none()
         {
-            return Err(AttachRefusal::ProtocolError(
+            return Err(AttachRefusal::InvalidRequest(
                 "web primary requires a launch_context".into(),
             ));
         }

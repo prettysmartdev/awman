@@ -336,6 +336,7 @@ pub(crate) async fn create_new_spec(
     prepared.apply(&mut run_opts);
     let workspace_access = prepared.workspace_access();
     let agent_policy = prepared.policy();
+    let agent_definition = prepared.definition();
     let crate::command::project::authoring::PreparedAuthoring {
         project: admission, ..
     } = prepared;
@@ -346,6 +347,7 @@ pub(crate) async fn create_new_spec(
                 &session,
                 &collected.context_overlays,
                 &agent,
+                &agent_definition,
                 workspace_access,
                 frontend,
             )
@@ -417,6 +419,7 @@ pub(crate) async fn create_new_spec(
                     agent: &agent,
                     run_opts,
                     policy: agent_policy,
+                    definition: agent_definition.clone(),
                 },
                 cancel,
                 frontend,
@@ -470,6 +473,7 @@ pub(crate) async fn create_new_spec(
                     agent: &agent,
                     run_opts,
                     policy: agent_policy,
+                    definition: agent_definition.clone(),
                     source,
                     mode: DraftSyncMode::Create {
                         title: title.clone(),
@@ -514,6 +518,8 @@ pub struct RemoteSpecEdit<'a> {
     pub run_opts: AgentRunOptions,
     /// The policy step's decision (`PreparedAuthoring::policy`).
     pub policy: crate::data::agent_policy::ResolvedAgentPolicy,
+    /// The definition the policy step judged (`PreparedAuthoring::definition`).
+    pub definition: crate::engine::agent::ResolvedAgent,
     pub source: Arc<dyn IssueSource>,
     pub mode: DraftSyncMode,
     /// Initial creation content. Updates always take the raw body from the
@@ -565,6 +571,7 @@ pub async fn run_remote_spec_edit_with_overlays(
         agent,
         mut run_opts,
         policy: agent_policy,
+        definition: agent_definition,
         source,
         mode,
         seed,
@@ -580,11 +587,35 @@ pub async fn run_remote_spec_edit_with_overlays(
     }
     // The image is ready, then the credentials resolved, before a draft
     // exists, exactly as for chat.
-    crate::command::launch::ensure_image(engines, session, agent, cancel, frontend).await?;
-    let credentials =
-        resolve_credentials(engines, session, agent, &agent_policy, label, frontend).await?;
+    crate::command::launch::ensure_image(
+        engines,
+        session,
+        agent,
+        &agent_definition,
+        cancel,
+        frontend,
+    )
+    .await?;
+    let credentials = resolve_credentials(
+        engines,
+        session,
+        agent,
+        &agent_definition,
+        &agent_policy,
+        label,
+        frontend,
+    )
+    .await?;
     let git_root = session.git_root().to_path_buf();
-    let origin_url = engines.git_engine.remote_effective_url(&git_root, "origin");
+    // A failed Git configuration probe is not "no origin". The lookup runs
+    // Git, so it runs off the executor.
+    let origin_url = {
+        let (git, root) = (engines.git_engine.clone(), git_root.clone());
+        crate::command::launch::off_executor(move || {
+            Ok(git.try_remote_effective_url(&root, "origin")?)
+        })
+        .await?
+    };
     let mut collected = session
         .effective_config()
         .collected_overlays(overlays, None, None)?;
@@ -627,6 +658,7 @@ pub async fn run_remote_spec_edit_with_overlays(
             session,
             &collected.context_overlays,
             agent,
+            &agent_definition,
             run_opts.workspace_plan.as_ref().map(|plan| plan.access()),
             &mut *frontend,
         )
@@ -648,6 +680,7 @@ pub async fn run_remote_spec_edit_with_overlays(
                         agent,
                         run_opts,
                         policy: agent_policy,
+                        definition: agent_definition.clone(),
                     },
                     credentials,
                     frontend,

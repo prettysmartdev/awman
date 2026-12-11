@@ -23,6 +23,71 @@ fn put(root: &Path, name: &str, body: &str) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("SKILL.md"), body).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn an_empty_selected_set_masks_repository_discovery_without_an_overlay() {
+    for owned in [false, true] {
+        let s = crate::support::sandbox(if owned {
+            "command::project::skills::an_empty_selected_set_masks_repository_discovery_without_an_overlay::owned"
+        } else {
+            "command::project::skills::an_empty_selected_set_masks_repository_discovery_without_an_overlay::primary"
+        });
+        let f = super::launch_plan::fixture(&s, owned, true);
+        let dirs = SkillDirs::from_setup_root(&f.env, &f.pin.setup_root).unwrap();
+        assert!(dirs.resolve(false, &[]).unwrap().files.is_empty());
+        for binding in &f.pin.bindings {
+            put(
+                &binding.host_root.join(".agents/skills"),
+                "unselected",
+                "unselected",
+            );
+        }
+        let runtime = Arc::new(super::chat_exec::Runtime::new());
+        let engines = super::chat_exec::engines(&s, &f.session, runtime);
+        let options = engines
+            .agent_engine
+            .build_options(
+                &f.session,
+                &AgentName::new("codex").unwrap(),
+                &AgentRunOptions {
+                    workspace_plan: Some(super::launch_plan::plan(&f, WorkspaceAccess::ReadWrite)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let launch = ResolvedContainerOptions::resolve_in(options, &f.env).unwrap();
+        launch
+            .validate_project_workspace(launch.project_workspace.as_ref().unwrap())
+            .unwrap();
+        let carrier = launch
+            .overlays
+            .iter()
+            .find(|m| m.container_path == Path::new("/home/awman/.codex/skills"))
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&carrier.host_path).unwrap().count(), 0);
+        assert_eq!(carrier.permission, OverlayPermission::ReadOnly);
+        assert_eq!(launch.project_skill_masks.len(), 2);
+        let root = &f.pin.bindings[0].host_root;
+        assert!(dirs
+            .repository_discovery_for(std::slice::from_ref(root), None, None)
+            .unwrap_err()
+            .to_string()
+            .contains("skill_delivery_unsupported"));
+        for unsafe_path in ["", "/absolute", "../skills", ".agents/../skills"] {
+            assert!(
+                dirs.repository_discovery_for(
+                    std::slice::from_ref(root),
+                    Some(&[unsafe_path.into()]),
+                    None
+                )
+                .is_err(),
+                "{unsafe_path}"
+            );
+        }
+    }
+}
+
 #[cfg(unix)] // secure session config copying (host settings) is Unix-only
 #[test]
 fn project_discovery_and_native_delivery_agree_despite_competing_repositories() {

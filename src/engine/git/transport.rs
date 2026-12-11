@@ -588,10 +588,12 @@ impl GitEngine {
         sink: &mut dyn GitFrontend,
         guard: &TransportGuard,
     ) -> Result<()> {
-        let missing: Vec<_> = refs
-            .iter()
-            .filter(|r| self.remote_ref_sha(repo, "origin", r).is_none())
-            .collect();
+        let mut missing = Vec::new();
+        for name in refs {
+            if self.try_remote_ref_sha(repo, "origin", name)?.is_none() {
+                missing.push(name);
+            }
+        }
         if missing.is_empty() {
             return Ok(());
         }

@@ -220,24 +220,20 @@ pub(crate) async fn prepare_task_images(
     agents: &[String],
     sink: &mut dyn UserMessageSink,
     mut build_output: Option<&mut dyn BuildOutputTarget>,
+    admitted: &crate::command::commands::workflow_admission::AdmittedDefinitions,
 ) -> Result<Option<PreparedImages>, CommandError> {
     // Trust and paradigm before any recipe is written (definition files are
     // read on the blocking pool), once: an import prepares from these.
     let mut definitions = BTreeMap::new();
     for name in agents {
         let agent = AgentName::new(name.clone()).map_err(CommandError::Data)?;
-        let definition = engines
-            .agent_engine
-            .resolve_definition_off_executor(session, &agent)
-            .await?;
+        let definition = admitted.resolve_for(engines, session, &agent).await?;
         definitions.insert(name.clone(), definition);
     }
     migrate_legacy_recipes(task, context, agents, sink)?;
-    let warnings = crate::engine::squad::launcher::ensure_task_image_context(
-        session.env(),
+    let warnings = crate::engine::squad::launcher::ensure_task_image_context_for(
         context,
-        session.definition_root(),
-        agents,
+        definitions.values().cloned().collect(),
     )
     .await
     .map_err(CommandError::from)?;

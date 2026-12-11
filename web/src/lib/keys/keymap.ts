@@ -141,8 +141,8 @@ const DIALOG_BINDINGS: readonly Binding[] = [
   { action: 'container.focusNextSlot', label: 'Focus the next container', keys: ['Ctrl+S'], contexts: ['dialog'], dialogScopes: ['yolo'], matrix: ['appr.yolo_countdown_slot_cycle'], group: 'Workflow' },
   { action: 'interrupt', label: 'Cancel the workflow', keys: ['Ctrl+C'], contexts: ['dialog'], dialogScopes: ['yolo', 'step_confirm'], matrix: ['appr.cancel_workflow_confirm'], group: 'Workflow' },
   // Generic dialog navigation and Enter/Esc.
-  { action: 'nav.up', label: 'Move up', keys: ['↑'], contexts: ['dialog'], dialogScopes: ['list', 'config', 'other'], matrix: ['dialog.list_picker', 'dialog.kind_select', 'config.navigate'], group: 'Dialogs' },
-  { action: 'nav.down', label: 'Move down', keys: ['↓'], contexts: ['dialog'], dialogScopes: ['list', 'config', 'other'], matrix: ['dialog.list_picker', 'dialog.kind_select', 'config.navigate'], group: 'Dialogs' },
+  { action: 'nav.up', label: 'Move up', keys: ['↑'], contexts: ['dialog'], dialogScopes: ['list', 'config', 'other'], matrix: ['dialog.list_picker', 'config.navigate'], group: 'Dialogs' },
+  { action: 'nav.down', label: 'Move down', keys: ['↓'], contexts: ['dialog'], dialogScopes: ['list', 'config', 'other'], matrix: ['dialog.list_picker', 'config.navigate'], group: 'Dialogs' },
   { action: 'nav.pageUp', label: 'Page up', keys: ['PgUp'], contexts: ['dialog'], dialogScopes: ['list', 'config', 'other'], matrix: ['config.navigate'], group: 'Dialogs' },
   { action: 'nav.pageDown', label: 'Page down', keys: ['PgDn'], contexts: ['dialog'], dialogScopes: ['list', 'config', 'other'], matrix: ['config.navigate'], group: 'Dialogs' },
   { action: 'nav.left', label: 'Move left', keys: ['←'], contexts: ['dialog'], dialogScopes: ['config'], when: notInText, matrix: ['config.navigate'], group: 'Dialogs' },
@@ -150,12 +150,12 @@ const DIALOG_BINDINGS: readonly Binding[] = [
   {
     action: 'dialog.submit', label: 'Confirm / submit', keys: ['Enter'], contexts: ['dialog'],
     dialogScopes: ['text', 'list', 'new_tab', 'config', 'step_confirm', 'other'],
-    matrix: ['repo.new_tab_submit', 'dialog.text_input', 'dialog.secret_input', 'dialog.list_picker', 'dialog.kind_select', 'config.edit_begin', 'config.edit_save', 'appr.step_confirm_advance', 'dialog.workflow_step_confirm'],
+    matrix: ['repo.new_tab_submit', 'dialog.text_input', 'dialog.secret_input', 'dialog.list_picker', 'config.edit_begin', 'config.edit_save', 'appr.step_confirm_advance', 'dialog.workflow_step_confirm'],
     group: 'Dialogs',
   },
   {
     action: 'dialog.dismiss', label: 'Dismiss / cancel', keys: ['Esc'], contexts: ['dialog'],
-    matrix: ['repo.new_tab_cancel', 'repo.new_tab_failure', 'repo.mount_scope', 'dialog.mount_scope', 'dialog.yes_no', 'dialog.text_input', 'dialog.secret_input', 'dialog.multiline_input', 'dialog.list_picker', 'dialog.kind_select', 'dialog.workflow_cancel_confirm', 'dialog.quit_confirm', 'dialog.close_tab_confirm', 'dialog.workflow_step_confirm', 'config.edit_cancel', 'config.close', 'wfc.dismiss', 'appr.step_confirm_pause', 'appr.yolo_countdown_cancel', 'dialog.custom', 'dialog.review'],
+    matrix: ['repo.new_tab_cancel', 'repo.new_tab_failure', 'repo.mount_scope', 'dialog.mount_scope', 'dialog.yes_no', 'dialog.text_input', 'dialog.secret_input', 'dialog.multiline_input', 'dialog.list_picker', 'dialog.workflow_cancel_confirm', 'dialog.quit_confirm', 'dialog.close_tab_confirm', 'dialog.workflow_step_confirm', 'config.edit_cancel', 'config.close', 'wfc.dismiss', 'appr.step_confirm_pause', 'appr.yolo_countdown_cancel', 'dialog.custom', 'dialog.review'],
     group: 'Dialogs',
   },
 ];

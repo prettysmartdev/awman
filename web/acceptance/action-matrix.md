@@ -255,7 +255,6 @@ Legend: parity `engine_trace` = identical engine-side outcome for the scripted a
 | `dialog.terminal_restore` | DialogRequest::terminal_restore | Return to the workspace when the host program ends | automatic | frontend_frame: DialogRequest{kind: terminal_restore} ⇒ Dismissed when the inline terminal is unmounted | automatic | automatic: Dialog sheet | present | `frontend_protocol` | engine | required | wire_frame |
 | `dialog.multiline_input` | DialogRequest::multiline_input | Give the engine a longer text answer | type, Ctrl+Enter/Shift+Enter/Ctrl+S submit, Enter newline, Esc | frontend_frame: DialogRequest{kind: multiline_input} ⇒ Text(value) \| Dismissed | textarea; Submit / Cancel `Ctrl+Enter / Shift+Enter / Esc` (alt `Ctrl+S`) | dialog: Dialog sheet | present | `frontend_protocol` | engine | required | wire_frame |
 | `dialog.list_picker` | DialogRequest::list_picker | Pick one item from a list | ↑/↓, PgUp/PgDn, Enter / Esc | frontend_frame: DialogRequest{kind: list_picker} ⇒ Index(i) \| Dismissed | list; Select / Cancel `Enter / Esc` | dialog: Dialog sheet | present | `frontend_protocol` | engine | required | wire_frame |
-| `dialog.kind_select` | DialogRequest::kind_select | Pick one kind from a short list | 1-9 (selects at once) / Esc | frontend_frame: DialogRequest{kind: kind_select} ⇒ Index(i) \| Dismissed | radio list; Select / Cancel `Enter / Esc` | dialog: Dialog sheet | present | `frontend_protocol` | engine | required | wire_frame |
 | `dialog.workflow_control_board` | DialogRequest::workflow_control_board | Choose the workflow's next move | arrows, Enter, r, p, Ctrl+C, Esc | frontend_frame: DialogRequest{kind: workflow_control_board} ⇒ Workflow(launch_next \| continue_current \| restart_current \| cancel_to_previous \| finish_workflow \| retry_failed_step \| pause \| abort) \| Dismissed (see wfc.*) | board buttons `see wfc.*` | dialog: Dialog sheet: workflow control | present | `frontend_protocol` | engine | required | wire_frame |
 | `dialog.workflow_step_confirm` | DialogRequest::workflow_step_confirm | Confirm the next workflow step | Enter / Esc / Ctrl+W | frontend_frame: DialogRequest{kind: workflow_step_confirm} ⇒ Workflow(launch_next \| open_control_board) \| Dismissed | Next / Pause / Workflow buttons `Enter / Esc / Ctrl+W` (alt `Alt+W`) | dialog: Dialog sheet: step confirmation | present | `frontend_protocol` | engine | required | wire_frame |
 | `dialog.mount_scope` | DialogRequest::mount_scope | Choose the directory the agent can see | r / c / a / Esc | frontend_frame: DialogRequest{kind: mount_scope} ⇒ MountScope(mount_git_root \| mount_current_dir_only \| abort) \| Dismissed | the prompt's buttons and the prompt's own keys (r / c / a), as in the TUI `the prompt's keys / Esc` | dialog: Dialog sheet | present | `frontend_protocol` | engine | required | wire_frame |
@@ -342,13 +341,13 @@ None.
 
 | status | rows |
 |---|---|
-| required | 217 |
-| total | 217 |
+| required | 216 |
+| total | 216 |
 
 ## Entry-point counts
 
 | entry | rows |
 |---|---|
-| present | 212 |
+| present | 211 |
 | unavailable | 5 |
-| total | 217 |
+| total | 216 |

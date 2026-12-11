@@ -1027,6 +1027,16 @@ overrides instead of loading an installed runtime.
   configuration is `agent_mode_conflict` (usage error), and a mode the agent
   cannot honour at all (OpenCode 1.x `--yolo`) is `agent_mode_unsupported`
   (usage error, exit 2, stage `preflight`).
+  A custom agent whose definition sets `workspace.projects = false` is refused in every
+  named-project launch with `agent_projects_disabled` (exit 2, stage `preflight`, HTTP 409)
+  before any worktree, image, credential or container exists. A saved-but-unapplied capacity
+  increase is `capacity_saved_not_applied` (exit 1, HTTP 409): the saved limits stay and the
+  message names the reload command. A relayed remote failure keeps the host's `code`
+  and exit value; an unfamiliar code stays intact and maps to HTTP 500. A daemon that
+  refuses to start a frontend's instance sends the start failure's exit value in the
+  refusal body's optional `exit_code` field beside `{code, error}`; a client that
+  receives none (an older daemon) uses 1. A refused queue pick is `taken` or
+  `ineligible` (HTTP 409), or `queue_pick_failed`.
 - **`ready --prepare-only`** selects image-only preparation: runtime and
   definition-trust checks, image inspect/build/import and registry auth remain;
   the host agent ping, credential-health read, refresh and audit never run, so

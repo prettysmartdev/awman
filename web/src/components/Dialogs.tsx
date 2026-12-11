@@ -34,7 +34,7 @@ export function dialogScope(r: DialogRequest | CountdownView): DialogScope {
     case 'yes_no': return r.kind;
     case 'text_input': case 'secret_input': return 'text';
     case 'multiline_input': return 'multiline';
-    case 'list_picker': case 'kind_select': return 'list';
+    case 'list_picker': return 'list';
     case 'config_show': return 'config';
     case 'workflow_control_board': return 'control_board';
     case 'workflow_step_confirm': return 'step_confirm';
@@ -138,7 +138,7 @@ export function DialogRenderer({ dialog, client, connection, readOnly = false }:
   const offered: { key: string; label: string; send: () => void }[] = r.kind === 'custom' || r.kind === 'review' ? r.keys.map(([key, label]: KeyChoice) => ({ key, label, send: () => char(key) })) : promptChoices;
   function submit() {
     if (r.kind === 'text_input' || r.kind === 'multiline_input' || r.kind === 'secret_input') answer({ kind: r.kind === 'secret_input' ? 'secret' : 'text', value: input.current?.value ?? '' });
-    if (r.kind === 'list_picker' || r.kind === 'kind_select') { const length = r.kind === 'list_picker' ? r.items.length : r.options.length; if (length) answer({ kind: 'index', value: selected }); }
+    if (r.kind === 'list_picker') { if (r.items.length) answer({ kind: 'index', value: selected }); }
     if (r.kind === 'workflow_step_confirm') workflow('launch_next');
     // Enter answers a request's own '\n' choice (a gated one only once the
     // body has been read); otherwise it takes a single-key Custom's one
@@ -156,7 +156,7 @@ export function DialogRenderer({ dialog, client, connection, readOnly = false }:
     if (action === 'dialog.no') { answer({ kind: 'no' }); return; }
     if (action === 'workflow.control') { board(); return; }
     if (r.kind === 'workflow_control_board' && BOARD_CHOICE_ACTIONS.has(action)) { const choice = boardChoices.find(c => BOARD_ACTION[c.choice] === action); if (choice?.available) workflow(choice.choice); return; }
-    if ((action === 'nav.up' || action === 'nav.down') && (r.kind === 'list_picker' || r.kind === 'kind_select')) { const length = r.kind === 'list_picker' ? r.items.length : r.options.length; setSelected(i => Math.max(0, Math.min(length - 1, i + (action === 'nav.up' ? -1 : 1)))); return; }
+    if ((action === 'nav.up' || action === 'nav.down') && r.kind === 'list_picker') { setSelected(i => Math.max(0, Math.min(r.items.length - 1, i + (action === 'nav.up' ? -1 : 1)))); return; }
     return false;
   });
   let title = 'title' in r ? r.title : r.kind.replaceAll('_', ' ');
@@ -165,7 +165,7 @@ export function DialogRenderer({ dialog, client, connection, readOnly = false }:
   switch (r.kind) {
     case 'yes_no': content = <><p className="prose">{r.body}</p><div className="actions"><button disabled={disabled} onClick={() => answer({ kind: 'yes' })}>Yes</button><button disabled={disabled} className="secondary" onClick={() => answer({ kind: 'no' })}>No</button></div></>; break;
     case 'text_input': case 'multiline_input': case 'secret_input': content = <form onSubmit={e => { e.preventDefault(); submit(); }}><label>{r.prompt}{r.kind === 'multiline_input' ? <textarea ref={input} defaultValue={r.default_text ?? ''} disabled={disabled} aria-label={r.prompt} /> : <input ref={input} type={r.kind === 'secret_input' ? 'password' : 'text'} autoComplete="off" defaultValue={r.kind === 'text_input' ? r.default_text ?? '' : ''} disabled={disabled} aria-label={r.prompt} />}</label><div className="actions">{cancel}<button disabled={disabled}>{r.kind === 'multiline_input' ? 'Submit' : 'OK'}</button></div></form>; break;
-    case 'list_picker': case 'kind_select': { const items = r.kind === 'list_picker' ? r.items : r.options.map(o => o[1]); content = <><VirtualList label="Choices" activeIndex={selected} items={items} render={(item, i) => <button className="secondary choice" aria-pressed={selected === i} onClick={() => setSelected(i)}>{item}</button>} /><div className="actions">{cancel}<button disabled={disabled || !items.length} onClick={submit}>Select</button></div></>; break; }
+    case 'list_picker': { const items = r.items; content = <><VirtualList label="Choices" activeIndex={selected} items={items} render={(item, i) => <button className="secondary choice" aria-pressed={selected === i} onClick={() => setSelected(i)}>{item}</button>} /><div className="actions">{cancel}<button disabled={disabled || !items.length} onClick={submit}>Select</button></div></>; break; }
     case 'mount_scope': title = r.prompt.title; content = <><p className="prose">{r.prompt.body}</p><div className="actions">{promptChoices.map((c, i) => <button className={i === 0 ? '' : 'secondary'} key={c.key} disabled={disabled} onClick={c.send}>{c.label}</button>)}</div></>; break;
     case 'custom': content = <><p className="prose">{r.body}</p><div className="actions">{r.keys.map(([key, label], i) => <button className={i === 0 ? '' : 'secondary'} key={key} disabled={disabled} onClick={() => char(key)}>{label}</button>)}{!dismissIsChoice(r) && <button type="button" className="secondary" disabled={disabled} onClick={dismiss}>{r.dismiss_label}</button>}</div></>; break;
     case 'review': content = <><ReviewBody request={r} onEnd={markReviewed} />{!reviewed && r.gated_keys.length > 0 && <p className="hint">Scroll to the end to continue.</p>}<p>{r.note}</p><div className="actions"><button className="secondary danger" disabled={disabled} onClick={() => answer({ kind: 'interrupted' })}>Stop</button>{!dismissIsChoice(r) && <button className="secondary" disabled={disabled} onClick={dismiss}>{r.dismiss_label}</button>}{r.keys.map(([key, label], i) => <button className={i === 0 ? '' : 'secondary'} key={key} disabled={disabled || (r.gated_keys.includes(key) && !reviewed)} onClick={() => char(key)}>{label}</button>)}</div></>; break;

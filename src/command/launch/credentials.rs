@@ -38,7 +38,9 @@ pub(crate) async fn resolve(
     launch_engine: &Arc<AgentEngine>,
     session: &Session,
     agent: &AgentName,
+    definition: &crate::engine::agent::ResolvedAgent,
 ) -> Result<AgentCredentials, CommandError> {
+    let definition = definition.clone();
     let (engines, launch_engine, session, agent) = (
         engines.clone(),
         launch_engine.clone(),
@@ -46,7 +48,12 @@ pub(crate) async fn resolve(
         agent.clone(),
     );
     super::off_executor(move || {
-        Ok(launch_engine.resolve_launch_credentials(&engines.auth_engine, &session, &agent)?)
+        Ok(launch_engine.resolve_launch_credentials_for(
+            &engines.auth_engine,
+            &session,
+            &agent,
+            &definition,
+        )?)
     })
     .await
 }
@@ -63,8 +70,9 @@ pub(crate) async fn workflow_step_guard(
     session: &Session,
     plan: Option<&Arc<ResolvedProjectWorkspace>>,
     agent: &AgentName,
+    definition: &crate::engine::agent::ResolvedAgent,
 ) -> Result<StepCredentials, CommandError> {
-    let credentials = resolve(engines, launch_engine, session, agent).await?;
+    let credentials = resolve(engines, launch_engine, session, agent, definition).await?;
     let unrefreshed = |credentials| StepCredentials {
         credentials,
         warning: None,
@@ -85,7 +93,7 @@ pub(crate) async fn workflow_step_guard(
     let outcome = monitor.refresh_now(agent, CREDENTIAL_REFRESH_WAIT).await;
     let warning = refresh_warning(&outcome);
     let credentials = if matches!(outcome, RefreshOutcome::Refreshed { .. }) {
-        resolve(engines, launch_engine, session, agent).await?
+        resolve(engines, launch_engine, session, agent, definition).await?
     } else {
         credentials
     };

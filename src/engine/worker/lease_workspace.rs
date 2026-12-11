@@ -299,7 +299,7 @@ impl<'a> LeaseCheckout<'a> {
         )?;
         let (resumed_branch, start_point) = if self
             .git
-            .remote_ref_sha(dir, "origin", &repo.branch)
+            .try_remote_ref_sha(dir, "origin", &repo.branch)?
             .is_some()
         {
             self.git

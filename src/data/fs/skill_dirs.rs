@@ -19,7 +19,7 @@ pub const LIBRARY_SUBDIR: &str = ".library";
 
 /// Repository-relative skill directories that coding-agent CLIs discover in
 /// a working tree (and its ancestors), by any first-party agent's convention.
-/// Named-project launches refuse a competing one in a bound repository; see
+/// Named-project launches isolate a competing one in a bound repository; see
 /// [`SkillDirs::repository_discovery`].
 pub const REPOSITORY_SKILL_DISCOVERY_PATHS: &[&str] = &[
     ".claude/skills",
@@ -64,6 +64,49 @@ pub fn discovery_directories<'a>(
     }
     directories
 }
+
+/// Candidate paths are also retained for the final launch check, including
+/// locations that do not yet exist when options are prepared.
+pub(crate) fn repository_discovery_paths(
+    discovery: Option<&[String]>,
+    native_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = match discovery {
+        Some(known) => known.iter().map(PathBuf::from).collect(),
+        None => REPOSITORY_SKILL_DISCOVERY_PATHS
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
+    };
+    if let Some(native_home) = native_home {
+        if !paths.iter().any(|path| path == native_home) {
+            paths.push(native_home.to_path_buf());
+        }
+    }
+    paths
+}
+
+/// Enumerate without following links. Both option preparation and the final
+/// backend check use this reader so a new competing source cannot go unseen.
+pub(crate) fn repository_sources(
+    directories: &[PathBuf],
+    paths: &[PathBuf],
+) -> Result<Vec<PathBuf>, DataError> {
+    for relative in paths {
+        validate_native_relative(relative)?;
+    }
+    let mut sources = Vec::new();
+    for root in directories {
+        for relative in paths {
+            let path = root.join(relative);
+            if native_dir_exists(root, relative)? && !sources.contains(&path) {
+                sources.push(path);
+            }
+        }
+    }
+    Ok(sources)
+}
+
 /// Resolves global and per-repo skill directories.
 #[derive(Debug, Clone)]
 pub struct SkillDirs {
@@ -149,7 +192,7 @@ impl SkillDirs {
             {
                 return Err(DataError::InvalidPath {
                     path: candidate,
-                    reason: "skill_delivery_unsupported: repository-native discovery can override the selected setup source; this adapter cannot isolate the competing skill directory".into(),
+                    reason: "skill_delivery_unsupported: repository-native discovery can override the selected setup source; this adapter cannot isolate the competing skill directory; select a project-capable adapter with known discovery rules, or use a Default session".into(),
                 });
             }
         }
@@ -176,36 +219,26 @@ impl SkillDirs {
         discovery: Option<&[String]>,
         native_home: &Path,
     ) -> Result<Vec<PathBuf>, DataError> {
-        let mut paths: Vec<&Path> = match discovery {
-            Some(known) => known.iter().map(Path::new).collect(),
-            None => REPOSITORY_SKILL_DISCOVERY_PATHS
-                .iter()
-                .map(Path::new)
-                .collect(),
-        };
-        if !paths.contains(&native_home) {
-            paths.push(native_home);
-        }
+        self.repository_discovery_for(directories, discovery, Some(native_home))
+    }
+
+    /// Discovery knowledge is independent of home-directory delivery. An
+    /// adapter without a native home path must still refuse competing sources
+    /// when its repository discovery rules are unknown.
+    pub fn repository_discovery_for(
+        &self,
+        directories: &[PathBuf],
+        discovery: Option<&[String]>,
+        native_home: Option<&Path>,
+    ) -> Result<Vec<PathBuf>, DataError> {
+        let paths = repository_discovery_paths(discovery, native_home);
         if discovery.is_none() {
             for path in paths {
-                self.check_native_repo_sources(directories.iter().map(PathBuf::as_path), path)?;
+                self.check_native_repo_sources(directories.iter().map(PathBuf::as_path), &path)?;
             }
             return Ok(Vec::new());
         }
-        for relative in &paths {
-            validate_native_relative(relative)?;
-        }
-        // Never follow links while deriving mount destinations.
-        let mut masks = Vec::new();
-        for root in directories {
-            for relative in &paths {
-                let path = root.join(relative);
-                if native_dir_exists(root, relative)? && !masks.contains(&path) {
-                    masks.push(path);
-                }
-            }
-        }
-        Ok(masks)
+        repository_sources(directories, &paths)
     }
 
     /// Create the global skills directory on disk, if missing.

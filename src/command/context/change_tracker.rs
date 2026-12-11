@@ -322,7 +322,11 @@ fn resolve_dir(session: &Session, git: &GitEngine) -> Result<PathBuf, &'static s
     // `origin` only matters for the inferred directory, and reading it
     // shells out to git.
     let remote = match session.repo_context() {
-        RepoContextBinding::Inferred => git.remote_effective_url(scope.inference_root(), "origin"),
+        // A failed Git configuration probe is not "no origin": tracking the
+        // path-derived directory instead would record the wrong store.
+        RepoContextBinding::Inferred => git
+            .try_remote_effective_url(scope.inference_root(), "origin")
+            .map_err(|_| "the repository's Git configuration could not be read")?,
         _ => None,
     };
     let dir = scope.resolve(None, remote.as_deref()).host_dir;

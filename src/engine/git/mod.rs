@@ -65,7 +65,7 @@ fn run_git_logged_env(
     // writes the same `$ git …` line this function used to compose itself
     // (F-45), so nothing changes for a frontend that has not opted in.
     sink.command_started(&command);
-    let output = host_command::command(snapshot, cwd)
+    let output = host_command::command(snapshot, cwd)?
         .args(args)
         .envs(env.iter().copied())
         .current_dir(cwd)
@@ -93,7 +93,11 @@ fn run_git_logged_cancellable(
     let io = |e: std::io::Error| EngineError::Git(format!("invoke `{cmd_str}`: {e}"));
     let mut stdout = tempfile::tempfile().map_err(io)?;
     let mut stderr = tempfile::tempfile().map_err(io)?;
-    let mut git = host_command::command(snapshot, cwd);
+    let mut git = host_command::command_guarded(
+        snapshot,
+        cwd,
+        &transport::TransportGuard::new(cancel.clone()),
+    )?;
     git.args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
@@ -404,7 +408,7 @@ impl GitEngine {
     /// Resolve the git root for the given working directory via `git rev-parse
     /// --show-toplevel`.
     pub fn resolve_root(&self, working_dir: &Path) -> Result<PathBuf, EngineError> {
-        let output = host_command::discovery_command(&self.env, working_dir)
+        let output = host_command::discovery_command(&self.env, working_dir)?
             .args(["rev-parse", "--show-toplevel"])
             .current_dir(working_dir)
             .output()
@@ -482,7 +486,7 @@ impl GitEngine {
             }
             Ok(())
         }
-        let output = host_command::command(&self.env, root)
+        let output = host_command::command(&self.env, root)?
             .args([
                 "-c",
                 "core.fsmonitor=false",
@@ -520,7 +524,7 @@ impl GitEngine {
 
     /// `git status --porcelain` lines (one per uncommitted file).
     pub fn uncommitted_files(&self, path: &Path) -> Result<Vec<String>, EngineError> {
-        let output = host_command::command(&self.env, path)
+        let output = host_command::command(&self.env, path)?
             .args(["status", "--porcelain"])
             .current_dir(path)
             .output()
@@ -649,7 +653,7 @@ impl GitEngine {
     /// (`prunable`) registrations are left out; see
     /// [`Self::list_worktree_entries`] for the full records.
     pub fn list_worktrees(&self, git_root: &Path) -> Result<Vec<PathBuf>, EngineError> {
-        let output = host_command::command(&self.env, git_root)
+        let output = host_command::command(&self.env, git_root)?
             .args(["worktree", "list", "--porcelain", "-z"])
             .current_dir(git_root)
             .output()
@@ -681,7 +685,7 @@ impl GitEngine {
                 worktree.display()
             ))
         };
-        let common_output = host_command::command(&self.env, git_root)
+        let common_output = host_command::command(&self.env, git_root)?
             .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
             .current_dir(git_root)
             .output()
@@ -757,7 +761,7 @@ impl GitEngine {
         branch: &str,
         sink: &mut dyn GitFrontend,
     ) -> Result<(), EngineError> {
-        let actual = self.current_branch(worktree);
+        let actual = self.try_current_branch(worktree)?;
         if actual.as_deref() != Some(branch) {
             return Err(EngineError::Git(format!(
                 "cannot recreate {}: branch '{}' is not checked out here (current branch: {}); check whether it is checked out elsewhere",
@@ -777,7 +781,7 @@ impl GitEngine {
                 ));
             }
         }
-        if self.branch_exists(git_root, branch) {
+        if self.try_branch_exists(git_root, branch)? {
             if let Err(error) = self.delete_branch_logged(git_root, branch, sink) {
                 {
                     let restore = run_git_logged(
@@ -808,12 +812,12 @@ impl GitEngine {
         let wt_str = worktree_path
             .to_str()
             .ok_or_else(|| EngineError::Git("worktree path not UTF-8".into()))?;
-        let args: Vec<&str> = if self.branch_exists(git_root, branch) {
+        let args: Vec<&str> = if self.try_branch_exists(git_root, branch)? {
             vec!["worktree", "add", wt_str, branch]
         } else {
             vec!["worktree", "add", wt_str, "-b", branch]
         };
-        let output = host_command::command(&self.env, git_root)
+        let output = host_command::command(&self.env, git_root)?
             .args(&args)
             .current_dir(git_root)
             .output()
@@ -836,7 +840,7 @@ impl GitEngine {
         let wt_str = worktree_path
             .to_str()
             .ok_or_else(|| EngineError::Git("worktree path not UTF-8".into()))?;
-        let output = host_command::command(&self.env, git_root)
+        let output = host_command::command(&self.env, git_root)?
             .args(["worktree", "remove", "--force", wt_str])
             .current_dir(git_root)
             .output()
@@ -860,7 +864,7 @@ impl GitEngine {
         worktree_path: &Path,
     ) -> Result<(), EngineError> {
         let args = ["merge", "--squash", branch];
-        let output = host_command::command(&self.env, git_root)
+        let output = host_command::command(&self.env, git_root)?
             .args(args)
             .current_dir(git_root)
             .output()
@@ -876,7 +880,7 @@ impl GitEngine {
         }
         let message = squash_commit_message(branch);
         let args = ["commit", "-m", &message];
-        let output = host_command::command(&self.env, git_root)
+        let output = host_command::command(&self.env, git_root)?
             .args(args)
             .current_dir(git_root)
             .output()
@@ -894,7 +898,7 @@ impl GitEngine {
     }
 
     pub fn commit_all(&self, path: &Path, message: &str) -> Result<(), EngineError> {
-        let add = host_command::command(&self.env, path)
+        let add = host_command::command(&self.env, path)?
             .args(["add", "-A"])
             .current_dir(path)
             .output()
@@ -906,7 +910,7 @@ impl GitEngine {
                 stderr.trim()
             )));
         }
-        let commit = host_command::command(&self.env, path)
+        let commit = host_command::command(&self.env, path)?
             .args(["commit", "-m", message])
             .current_dir(path)
             .output()
@@ -922,7 +926,7 @@ impl GitEngine {
     }
 
     pub fn delete_branch(&self, git_root: &Path, branch: &str) -> Result<(), EngineError> {
-        let output = host_command::command(&self.env, git_root)
+        let output = host_command::command(&self.env, git_root)?
             .args(["branch", "-D", branch])
             .current_dir(git_root)
             .output()
@@ -1002,7 +1006,7 @@ impl GitEngine {
         subdir: &str,
     ) -> Result<SparseCloneOutcome, EngineError> {
         let outcome = self.clone_repo_sparse_inner(url, dest, subdir, &mut |args, cwd| {
-            host_command::command(&self.env, cwd)
+            host_command::command(&self.env, cwd)?
                 .args(args)
                 // Blob-filtered checkouts fetch selected blobs from the
                 // promisor remote; ordinary host Git operations disallow it.
@@ -1133,7 +1137,7 @@ impl GitEngine {
     }
 
     fn pull_latest_with(&self, repo_dir: &Path, fetch_args: &[&str]) -> Result<(), EngineError> {
-        let fetch = host_command::command(&self.env, repo_dir)
+        let fetch = host_command::command(&self.env, repo_dir)?
             .args(fetch_args)
             .env("GIT_NO_LAZY_FETCH", "0")
             .current_dir(repo_dir)
@@ -1147,7 +1151,7 @@ impl GitEngine {
                 stderr.trim()
             )));
         }
-        let reset = host_command::command(&self.env, repo_dir)
+        let reset = host_command::command(&self.env, repo_dir)?
             .args(["reset", "--hard", "origin/HEAD"])
             .env("GIT_NO_LAZY_FETCH", "0")
             .current_dir(repo_dir)
@@ -1174,18 +1178,29 @@ impl GitEngine {
     /// named after the rewritten URL, and switching to the stored value would
     /// silently orphan it.
     pub fn remote_effective_url(&self, repo_dir: &Path, remote: &str) -> Option<String> {
-        let output = host_command::command(&self.env, repo_dir)
+        self.try_remote_effective_url(repo_dir, remote)
+            .ok()
+            .flatten()
+    }
+
+    /// Fallible query: a configuration probe failure is never absence.
+    pub fn try_remote_effective_url(
+        &self,
+        repo_dir: &Path,
+        remote: &str,
+    ) -> Result<Option<String>, EngineError> {
+        let output = host_command::command(&self.env, repo_dir)?
             .args(["remote", "get-url", remote])
             .current_dir(repo_dir)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
-            .ok()?;
+            .map_err(|e| EngineError::Git(format!("invoke Git query: {e}")))?;
         if !output.status.success() {
-            return None;
+            return Ok(None);
         }
         let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (!url.is_empty()).then_some(url)
+        Ok((!url.is_empty()).then_some(url))
     }
 
     /// Read the URL configured for `remote` in `repo_dir`, exactly as stored
@@ -1196,7 +1211,7 @@ impl GitEngine {
     /// rewrites, which would mask the stored value this is meant to inspect.
     pub fn remote_url(&self, repo_dir: &Path, remote: &str) -> Result<String, EngineError> {
         let key = format!("remote.{remote}.url");
-        let output = host_command::command(&self.env, repo_dir)
+        let output = host_command::command(&self.env, repo_dir)?
             .args(["config", "--get", &key])
             .current_dir(repo_dir)
             .output()
@@ -1215,7 +1230,7 @@ impl GitEngine {
     /// remote's default branch. This intentionally discards local changes in
     /// a managed library clone.
     pub fn pull_latest(&self, repo_dir: &Path) -> Result<(), EngineError> {
-        let fetch = host_command::command(&self.env, repo_dir)
+        let fetch = host_command::command(&self.env, repo_dir)?
             .args(["fetch", "origin"])
             .current_dir(repo_dir)
             .output()
@@ -1228,7 +1243,7 @@ impl GitEngine {
             )));
         }
 
-        let reset = host_command::command(&self.env, repo_dir)
+        let reset = host_command::command(&self.env, repo_dir)?
             .args(["reset", "--hard", "origin/HEAD"])
             .current_dir(repo_dir)
             .output()
@@ -1256,7 +1271,7 @@ impl GitEngine {
         // exists or (b) exactly one remote has the branch (git auto-creates
         // a tracking branch). Try this first so we don't need a separate
         // remote-branch probe.
-        let output = host_command::command(&self.env, path)
+        let output = host_command::command(&self.env, path)?
             .args(["checkout", branch])
             .current_dir(path)
             .output()
@@ -1267,7 +1282,7 @@ impl GitEngine {
 
         // Fall back: branch exists neither locally nor on any remote — create
         // it from the current HEAD.
-        let output = host_command::command(&self.env, path)
+        let output = host_command::command(&self.env, path)?
             .args(["checkout", "-b", branch])
             .current_dir(path)
             .output()
@@ -1293,44 +1308,59 @@ impl GitEngine {
     }
 
     pub fn branch_exists(&self, git_root: &Path, branch: &str) -> bool {
-        host_command::command(&self.env, git_root)
+        self.try_branch_exists(git_root, branch).unwrap_or(false)
+    }
+
+    /// Fallible query: callers making launch or mutation decisions must propagate errors.
+    pub fn try_branch_exists(&self, git_root: &Path, branch: &str) -> Result<bool, EngineError> {
+        host_command::command(&self.env, git_root)?
             .args(["rev-parse", "--verify", &format!("refs/heads/{branch}")])
             .current_dir(git_root)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
             .map(|s| s.success())
-            .unwrap_or(false)
+            .map_err(|e| EngineError::Git(format!("invoke Git query: {e}")))
     }
 
     pub fn is_detached_head(&self, git_root: &Path) -> bool {
-        !host_command::command(&self.env, git_root)
+        self.try_is_detached_head(git_root).unwrap_or(true)
+    }
+
+    /// Fallible query: callers making launch or mutation decisions must propagate errors.
+    pub fn try_is_detached_head(&self, git_root: &Path) -> Result<bool, EngineError> {
+        host_command::command(&self.env, git_root)?
             .args(["symbolic-ref", "--quiet", "HEAD"])
             .current_dir(git_root)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+            .map(|s| !s.success())
+            .map_err(|e| EngineError::Git(format!("invoke Git query: {e}")))
     }
 
     /// Return the current branch name at `git_root` (the branch HEAD points
     /// to). Returns `None` if HEAD is detached or git invocation fails.
     pub fn current_branch(&self, git_root: &Path) -> Option<String> {
-        let output = host_command::command(&self.env, git_root)
+        self.try_current_branch(git_root).ok().flatten()
+    }
+
+    /// Fallible query: a configuration probe failure is never absence.
+    pub fn try_current_branch(&self, git_root: &Path) -> Result<Option<String>, EngineError> {
+        let output = host_command::command(&self.env, git_root)?
             .args(["rev-parse", "--abbrev-ref", "HEAD"])
             .current_dir(git_root)
             .stderr(std::process::Stdio::null())
             .output()
-            .ok()?;
+            .map_err(|e| EngineError::Git(format!("invoke Git query: {e}")))?;
         if !output.status.success() {
-            return None;
+            return Ok(None);
         }
         let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if name.is_empty() || name == "HEAD" {
-            None
+            Ok(None)
         } else {
-            Some(name)
+            Ok(Some(name))
         }
     }
 
@@ -1354,7 +1384,7 @@ impl GitEngine {
 
     /// One `git -C <path> config <key>`, `None` when unset or empty.
     fn config_value(&self, path: &Path, key: &str) -> Result<Option<String>, EngineError> {
-        let output = host_command::command(&self.env, path)
+        let output = host_command::command(&self.env, path)?
             .args(["config", key])
             .current_dir(path)
             .stderr(std::process::Stdio::null())
@@ -1404,7 +1434,7 @@ impl GitEngine {
             .tempdir()
             .map_err(|e| EngineError::Git(format!("create scratch dir: {e}")))?;
         let read = |key: &str| -> Result<Option<String>, EngineError> {
-            let output = host_command::discovery_command(&self.env, scratch.path())
+            let output = host_command::discovery_command(&self.env, scratch.path())?
                 .args(["config", "--global", "--get", key])
                 .current_dir(scratch.path())
                 .stderr(std::process::Stdio::null())
@@ -1436,7 +1466,7 @@ impl GitEngine {
             return Err(EngineError::Git("user.email must contain '@'".to_string()));
         }
         for (key, value) in [("user.name", name), ("user.email", email)] {
-            let output = host_command::command(&self.env, repo)
+            let output = host_command::command(&self.env, repo)?
                 .args(["config", "--local", key, value])
                 .current_dir(repo)
                 .output()
@@ -1480,7 +1510,7 @@ impl GitEngine {
 
     /// `git rev-parse --path-format=absolute --git-common-dir`.
     pub fn git_common_dir(&self, repo: &Path) -> Result<PathBuf, EngineError> {
-        let output = host_command::command(&self.env, repo)
+        let output = host_command::command(&self.env, repo)?
             .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
             .current_dir(repo)
             .output()
@@ -1500,21 +1530,30 @@ impl GitEngine {
 
     /// `git rev-parse --abbrev-ref <branch>@{upstream}`; None when unset.
     pub fn branch_upstream(&self, repo: &Path, branch: &str) -> Option<String> {
+        self.try_branch_upstream(repo, branch).ok().flatten()
+    }
+
+    /// Fallible query: a configuration probe failure is never absence.
+    pub fn try_branch_upstream(
+        &self,
+        repo: &Path,
+        branch: &str,
+    ) -> Result<Option<String>, EngineError> {
         if branch.is_empty() || branch.starts_with('-') {
-            return None;
+            return Ok(None);
         }
-        let output = host_command::command(&self.env, repo)
+        let output = host_command::command(&self.env, repo)?
             .args(["rev-parse", "--abbrev-ref"])
             .arg(format!("{branch}@{{upstream}}"))
             .current_dir(repo)
             .stderr(std::process::Stdio::null())
             .output()
-            .ok()?;
+            .map_err(|e| EngineError::Git(format!("invoke Git query: {e}")))?;
         if !output.status.success() {
-            return None;
+            return Ok(None);
         }
         let upstream = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (!upstream.is_empty()).then_some(upstream)
+        Ok((!upstream.is_empty()).then_some(upstream))
     }
 
     /// The stored URL of `remote` with any embedded credentials removed
@@ -1529,7 +1568,7 @@ impl GitEngine {
         remote: &str,
     ) -> Result<Option<String>, EngineError> {
         let key = format!("remote.{remote}.url");
-        let output = host_command::command(&self.env, repo)
+        let output = host_command::command(&self.env, repo)?
             .args(["config", "--get", &key])
             .current_dir(repo)
             .stderr(std::process::Stdio::null())
@@ -1548,7 +1587,7 @@ impl GitEngine {
         remote: &str,
     ) -> Result<Option<String>, EngineError> {
         let key = format!("remote.{remote}.url");
-        let output = host_command::command(&self.env, repo)
+        let output = host_command::command(&self.env, repo)?
             .args(["config", "--get", &key])
             .current_dir(repo)
             .stderr(std::process::Stdio::null())
@@ -1592,7 +1631,7 @@ impl GitEngine {
         scope: &[&str],
         key: &str,
     ) -> Result<Option<String>, EngineError> {
-        let output = host_command::command(&self.env, path)
+        let output = host_command::command(&self.env, path)?
             .arg("config")
             .args(scope)
             .args(["--get", key])
@@ -1604,7 +1643,7 @@ impl GitEngine {
     }
     /// The commit SHA HEAD points at in `git_root`.
     pub fn head_sha(&self, git_root: &Path) -> Result<String, EngineError> {
-        let output = host_command::command(&self.env, git_root)
+        let output = host_command::command(&self.env, git_root)?
             .args(["rev-parse", "HEAD"])
             .current_dir(git_root)
             .output()
@@ -1724,7 +1763,7 @@ impl GitEngine {
         let wt_str = worktree_path
             .to_str()
             .ok_or_else(|| EngineError::Git("worktree path not UTF-8".into()))?;
-        let branch_created = !self.branch_exists(git_root, branch);
+        let branch_created = !self.try_branch_exists(git_root, branch)?;
         let reference = if branch_created {
             "HEAD".to_string()
         } else {
@@ -1792,8 +1831,10 @@ impl GitEngine {
                 return false;
             }
         }
-        if !self.branch_exists(git_root, branch) {
-            return true;
+        match self.try_branch_exists(git_root, branch) {
+            Ok(false) => return true,
+            Ok(true) => {}
+            Err(_) => return false,
         }
         let reference = format!("refs/heads/{branch}");
         matches!(
@@ -1986,12 +2027,17 @@ impl GitEngine {
     /// conflicted squash merge leaves no `MERGE_HEAD`; check
     /// [`Self::unmerged_paths_logged`] too.
     pub fn merge_in_progress(&self, git_root: &Path) -> bool {
-        host_command::command(&self.env, git_root)
+        self.try_merge_in_progress(git_root).unwrap_or(false)
+    }
+
+    /// Fallible query: callers making launch or mutation decisions must propagate errors.
+    pub fn try_merge_in_progress(&self, git_root: &Path) -> Result<bool, EngineError> {
+        host_command::command(&self.env, git_root)?
             .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
             .current_dir(git_root)
             .output()
             .map(|o| o.status.success())
-            .unwrap_or(false)
+            .map_err(|e| EngineError::Git(format!("invoke Git query: {e}")))
     }
 
     /// [`Self::merge_in_progress`], with the probe reported to `sink`.
@@ -2008,12 +2054,22 @@ impl GitEngine {
 
     /// Whether `commit` is an ancestor of (already merged into) `HEAD`.
     pub fn is_merged_into_head(&self, git_root: &Path, commit: &str) -> bool {
-        host_command::command(&self.env, git_root)
+        self.try_is_merged_into_head(git_root, commit)
+            .unwrap_or(false)
+    }
+
+    /// Fallible query: callers making launch or mutation decisions must propagate errors.
+    pub fn try_is_merged_into_head(
+        &self,
+        git_root: &Path,
+        commit: &str,
+    ) -> Result<bool, EngineError> {
+        host_command::command(&self.env, git_root)?
             .args(["merge-base", "--is-ancestor", commit, "HEAD"])
             .current_dir(git_root)
             .output()
             .map(|o| o.status.success())
-            .unwrap_or(false)
+            .map_err(|e| EngineError::Git(format!("invoke Git query: {e}")))
     }
 
     /// An ancestry check reported through the ordinary git command stream.
@@ -2250,17 +2306,27 @@ impl GitEngine {
 
     /// `git rev-parse --verify --quiet refs/remotes/<remote>/<branch>` → sha, or `None`.
     pub fn remote_ref_sha(&self, repo: &Path, remote: &str, branch: &str) -> Option<String> {
-        let output = host_command::command(&self.env, repo)
+        self.try_remote_ref_sha(repo, remote, branch).ok().flatten()
+    }
+
+    /// Fallible query: a configuration probe failure is never absence.
+    pub fn try_remote_ref_sha(
+        &self,
+        repo: &Path,
+        remote: &str,
+        branch: &str,
+    ) -> Result<Option<String>, EngineError> {
+        let output = host_command::command(&self.env, repo)?
             .args(["rev-parse", "--verify", "--quiet"])
             .arg(format!("refs/remotes/{remote}/{branch}^{{commit}}"))
             .current_dir(repo)
             .output()
-            .ok()?;
+            .map_err(|e| EngineError::Git(format!("invoke Git query: {e}")))?;
         if !output.status.success() {
-            return None;
+            return Ok(None);
         }
         let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        (!sha.is_empty()).then_some(sha)
+        Ok((!sha.is_empty()).then_some(sha))
     }
 
     /// Return the first tag-only merge target. A failed advertisement lookup
@@ -2349,7 +2415,10 @@ impl GitEngine {
         identity: &CommitIdentity,
         sink: &mut dyn GitFrontend,
     ) -> Result<MergeRefOutcome, EngineError> {
-        if self.remote_ref_sha(repo, "origin", merge_ref).is_none() {
+        if self
+            .try_remote_ref_sha(repo, "origin", merge_ref)?
+            .is_none()
+        {
             return Err(EngineError::Git(format!(
                 "merge ref '{merge_ref}' does not exist on origin"
             )));
@@ -2572,7 +2641,7 @@ fn run_git_summary(
     args: &[&str],
     root: &Path,
 ) -> Result<String, EngineError> {
-    let output = host_command::command(snapshot, root)
+    let output = host_command::command(snapshot, root)?
         .args(args)
         .current_dir(root)
         .output()
@@ -2698,9 +2767,11 @@ pub trait GitProbeSource: Send + Sync {
     fn host_identity(&self) -> Result<GitIdentity, EngineError>;
     /// Credential-free URL ([`strip_url_credentials`]); `None` when unset.
     fn remote_url(&self, repo: &Path, remote: &str) -> Result<Option<String>, EngineError>;
-    fn is_detached_head(&self, repo: &Path) -> bool;
-    fn current_branch(&self, repo: &Path) -> Option<String>;
-    fn branch_upstream(&self, repo: &Path, branch: &str) -> Option<String>;
+    /// A failed Git query is an error, never "detached" or "absent".
+    fn try_is_detached_head(&self, repo: &Path) -> Result<bool, EngineError>;
+    fn try_current_branch(&self, repo: &Path) -> Result<Option<String>, EngineError>;
+    fn try_branch_upstream(&self, repo: &Path, branch: &str)
+        -> Result<Option<String>, EngineError>;
 }
 
 impl GitProbeSource for GitEngine {
@@ -2713,14 +2784,18 @@ impl GitProbeSource for GitEngine {
     fn remote_url(&self, repo: &Path, remote: &str) -> Result<Option<String>, EngineError> {
         self.remote_url_redacted(repo, remote)
     }
-    fn is_detached_head(&self, repo: &Path) -> bool {
-        GitEngine::is_detached_head(self, repo)
+    fn try_is_detached_head(&self, repo: &Path) -> Result<bool, EngineError> {
+        GitEngine::try_is_detached_head(self, repo)
     }
-    fn current_branch(&self, repo: &Path) -> Option<String> {
-        GitEngine::current_branch(self, repo)
+    fn try_current_branch(&self, repo: &Path) -> Result<Option<String>, EngineError> {
+        GitEngine::try_current_branch(self, repo)
     }
-    fn branch_upstream(&self, repo: &Path, branch: &str) -> Option<String> {
-        GitEngine::branch_upstream(self, repo, branch)
+    fn try_branch_upstream(
+        &self,
+        repo: &Path,
+        branch: &str,
+    ) -> Result<Option<String>, EngineError> {
+        GitEngine::try_branch_upstream(self, repo, branch)
     }
 }
 

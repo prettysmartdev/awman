@@ -50,10 +50,6 @@ pub enum Dialog {
         items: Vec<String>,
         selected: usize,
     },
-    KindSelect {
-        title: String,
-        options: Vec<(String, String)>,
-    },
     WorkflowControlBoard(WorkflowControlBoardState),
     WorkflowYoloCountdown(WorkflowYoloCountdownState),
     WorkflowStepConfirm(WorkflowStepConfirmState),

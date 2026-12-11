@@ -631,17 +631,6 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
             // Enter and Esc are handled by SubmitCommand and DismissDialog actions.
         }
 
-        Some(Dialog::KindSelect { options, .. }) if is_command => {
-            if let Some(digit) = c.to_digit(10) {
-                let idx = digit as usize;
-                if idx >= 1 && idx <= options.len() {
-                    app.send_dialog_response(DialogResponse::Index(idx - 1));
-                    app.active_dialog = None;
-                    app.command_dialog_active = false;
-                }
-            }
-        }
-
         // ── Text input in dialogs ────────────────────────────────────
         Some(Dialog::SecretInput { .. }) => {
             if let Some(Dialog::SecretInput { buffer, .. }) = &mut app.active_dialog {
@@ -725,7 +714,6 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
         Some(Dialog::SquadTaskHistory(_))
         | Some(Dialog::Loading { .. })
         | Some(Dialog::ListPicker { .. })
-        | Some(Dialog::KindSelect { .. })
         | Some(Dialog::YesNo { .. })
         | Some(Dialog::Notice { .. })
         | Some(Dialog::FatalError { .. }) => {}

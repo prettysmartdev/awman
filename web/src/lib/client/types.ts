@@ -1152,8 +1152,6 @@ export type DialogRequest =
   | { kind: 'terminal_restore' }
   | { kind: 'multiline_input'; title: string; prompt: string; default_text: string | null }
   | { kind: 'list_picker'; title: string; items: string[] }
-  /** options: [value, label] pairs; answered with Index. */
-  | { kind: 'kind_select'; title: string; options: [string, string][] }
   | ({ kind: 'workflow_control_board' } & WorkflowControlBoardState)
   | ({ kind: 'workflow_step_confirm' } & WorkflowStepConfirmState)
   | ({ kind: 'mount_scope' } & MountScopeState)
@@ -1890,7 +1888,6 @@ export const DIALOG_REQUEST_TYPES = [
   'terminal_restore',
   'multiline_input',
   'list_picker',
-  'kind_select',
   'workflow_control_board',
   'workflow_step_confirm',
   'mount_scope',

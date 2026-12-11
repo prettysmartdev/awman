@@ -426,8 +426,10 @@ Any setup or teardown step can include an optional `on_failure` block that autom
 2. If the step has an `on_failure` block, awman launches a container with the configured agent and model
 3. The agent runs the remediation prompt and has full access to the same workdir as the failed step
 4. After the agent completes (regardless of success), the original step is retried
-   - Under `--yolo` (and `--dynamic`, which implies it), a remediation agent that goes quiet gets the same 60-second yolo countdown as any other agent in the workflow. When the countdown expires, the agent is stopped and the step is retried. Esc, Ctrl-W, or fresh output from the agent cancels the countdown and leaves the agent running.
+   - Under `--yolo` (and `--dynamic`, which implies it), a remediation agent that goes quiet gets the same 60-second yolo countdown as any other agent in the workflow. When the countdown expires, the agent is stopped and the step is retried. Esc, Ctrl-W, or fresh output from the agent cancels the countdown and leaves the agent running. awman waits for the agent to stop before it retries the step, so the step never runs alongside the agent.
 5. If the retry succeeds, the workflow continues; if the retry still fails and `max_attempts` is exhausted, the step is marked failed and the phase continues (or stops, if the step sets `abort_on_failure`)
+
+**What you see in the TUI.** The terminal window follows the work: the failed setup or teardown shell's output stays visible until the step fails, its window then closes, and the remediation agent opens its own window. When the agent exits, the retry opens a fresh, titled window for the shell. A countdown dismissed during one attempt does not carry into the next; each attempt starts with its own state.
 
 No remediation agent starts once the run has been cancelled.
 
@@ -887,6 +889,8 @@ A step without an `agent` field uses, in order: the workflow's top-level `agent`
 ### Agent images
 
 Every agent a workflow uses needs its image. Agent images are checked together with the workflow's credentials, Git requirements and container tools in one prerequisite review before any agent starts. Static workflows check only their resolved step agents. Dynamic workflows check the leader and all agents available to it before the leader starts.
+
+The run keeps the agent definitions it admitted before preparation. Editing a definition during prerequisite review or while a dynamic leader runs applies to a later invocation; image preparation and the current run's steps keep the admitted version.
 
 Continuing the prerequisite review prepares the listed missing or stale images. For Docker and Apple Containers, the review checks the effective agent Dockerfile and its parent project image, so a pending rebuild is shown before you continue. awman writes a missing agent Dockerfile from its definition and builds the image. The project image must already be available; otherwise run `awman ready --build` first. Headless runs apply their mode's agent-setup defaults. A missing image must be prepared successfully. If refreshing an installed image fails, awman warns and retains the old image; the final report keeps the unresolved freshness status. See [Keeping images fresh](11-runtimes.md#keeping-images-fresh-docker-and-apple-containers).
 
@@ -1713,10 +1717,12 @@ This lets you monitor all tabs' countdown state without leaving your current wor
 - **Switching to a tab that is counting down** opens the yolo dialog immediately at the remaining time — the timer is never restarted from 60 seconds.
 - **Switching away** with **Ctrl+A** / **Ctrl+D** while the dialog is open closes the dialog and lets the countdown continue in the background. You are never forced to resolve it first.
 - **The dialog is modal**: while it is up, the agent beneath it receives no keystrokes. Other keys are ignored and leave the dialog open.
-- **Esc** cancels the countdown of the agent on screen and closes the dialog; other agents' countdowns keep running. A countdown started by the agent's `done` report stays cancelled until the agent reports `done` again after working — a repeat of the same report does not restart it. If a silent container goes silent again, a fresh 60-second countdown begins — there is no backoff.
+- **Esc** cancels the countdown of the agent on screen and closes the dialog; other agents' countdowns keep running. A countdown started by the agent's `done` report stays cancelled for that transition: a repeat of the same report, or the agent settling from `done` to `idle`, does not restart it, and the next `done` after the agent has worked again starts a fresh countdown, even when its text is identical. If a silent container goes silent again, a fresh 60-second countdown begins — there is no backoff.
 - **Ctrl+W** cancels the on-screen agent's countdown the same way and opens the Workflow Control Board for that agent. Choosing an action there, or closing the board with Esc, leaves the countdown cancelled.
 - **Ctrl+S** switches to the next parallel agent whether or not the dialog is up. The dialog then shows the newly focused agent's own countdown, if it has one.
 - **Output resuming mid-countdown** clears the stuck state, cancels the countdown, and returns the tab to its normal colour.
+
+**Reports never start a countdown before the agent has worked.** An agent that reports `idle` or `done` while it is still starting up does not arm a countdown or advance the step; awman waits until it has seen the agent actually work in that execution. There is no startup delay to wait out. An agent that reports `idle` or `done` at startup and never starts working is treated like a silent agent: once the stuck timeout passes without output, the usual silence countdown (or stuck notice) applies, so an unattended run never waits forever. In an interactive final parallel group, a member that has only reported `idle` or `done` at startup is not yet ready for review. Each new execution (a retried step, a replacement agent or an `on_failure` attempt) starts fresh, so a previous run's dismissal or working state never carries over. Blocked and error reports are never held back.
 
 **When the countdown expires:**
 

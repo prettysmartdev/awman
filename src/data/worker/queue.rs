@@ -42,6 +42,16 @@ pub enum PickError {
     Taken,
     Failed(String),
 }
+impl std::fmt::Display for PickError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ineligible(reason) => write!(f, "the work item is not eligible: {reason}"),
+            Self::Taken => f.write_str("the work item was taken by another worker"),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for PickError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LeaseCloseChoice {

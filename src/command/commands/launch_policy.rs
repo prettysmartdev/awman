@@ -109,6 +109,7 @@ pub enum LaunchModeDecision {
 /// and the policy keeps no state of its own.
 pub struct LaunchPolicy<'a> {
     session: &'a Session,
+    definition: Option<&'a crate::engine::agent::ResolvedAgent>,
     git: Option<&'a GitEngine>,
     workspace_access: Option<WorkspaceAccess>,
     context_identities: Option<RepoContextIdentities>,
@@ -121,11 +122,18 @@ impl<'a> LaunchPolicy<'a> {
     pub fn for_session(session: &'a Session) -> Self {
         Self {
             session,
+            definition: None,
             git: None,
             workspace_access: None,
             context_identities: None,
             mounted_bindings: None,
         }
+    }
+
+    /// Keep context compatibility notices on the admitted definition too.
+    pub fn with_definition(mut self, definition: &'a crate::engine::agent::ResolvedAgent) -> Self {
+        self.definition = Some(definition);
+        self
     }
 
     /// Supply the git engine `resolve_context_overlays` needs to name the
@@ -215,10 +223,10 @@ impl<'a> LaunchPolicy<'a> {
                 if !matches!(self.session.repo_context(), RepoContextBinding::Inferred) {
                     continue;
                 }
-                let remote = self.remote_url(scope.inference_root());
+                let remote = self.remote_url(scope.inference_root())?;
                 scope.resolve(None, remote.as_deref()).host_dir
             } else {
-                let remote = self.remote_url(&binding.host_root);
+                let remote = self.remote_url(&binding.host_root)?;
                 resolver.repo_dir(remote.as_deref(), &binding.host_root)
             };
             identities
@@ -255,10 +263,14 @@ impl<'a> LaunchPolicy<'a> {
     }
 
     /// The `origin` URL of the repository at `root`, or `None` when there is
-    /// no git engine, no remote, or the remote is configured empty.
-    fn remote_url(&self, root: &std::path::Path) -> Option<String> {
-        self.git
-            .and_then(|git| git.remote_effective_url(root, "origin"))
+    /// no git engine, no remote, or the remote is configured empty. A failed
+    /// Git configuration probe is an error, never absence: reading it as "no
+    /// origin" would silently select a different context directory.
+    fn remote_url(&self, root: &std::path::Path) -> Result<Option<String>, CommandError> {
+        match self.git {
+            Some(git) => Ok(git.try_remote_effective_url(root, "origin")?),
+            None => Ok(None),
+        }
     }
 
     /// Resolve the agent name to use for a command, in precedence order:
@@ -481,7 +493,13 @@ impl<'a> LaunchPolicy<'a> {
         let repo_scope = RepoContextScope::new(&resolver, self.session);
 
         // Read once, not once per spec: `remote_url` shells out to git.
-        let remote_url = self.remote_url(repo_scope.inference_root());
+        // Only a repository context needs it, so a launch without one never
+        // fails on an unrelated Git configuration problem.
+        let remote_url = if specs.iter().any(|spec| spec.scope == ContextScope::Repo) {
+            self.remote_url(repo_scope.inference_root())?
+        } else {
+            None
+        };
 
         let mut overlays = Vec::new();
         let mut global_mounted = false;
@@ -595,7 +613,7 @@ impl<'a> LaunchPolicy<'a> {
                 let host_path = match &self.context_identities {
                     Some(frozen) => self.frozen_repo_dir(&resolver, frozen, binding.id)?,
                     None => {
-                        let remote = self.remote_url(&binding.host_root);
+                        let remote = self.remote_url(&binding.host_root)?;
                         resolver.repo_dir(remote.as_deref(), &binding.host_root)
                     }
                 };
@@ -621,7 +639,7 @@ impl<'a> LaunchPolicy<'a> {
                 let store = match &self.context_identities {
                     Some(frozen) => self.frozen_repo_dir(&resolver, frozen, omitted.id)?,
                     None => {
-                        let remote = self.remote_url(&omitted.host_root);
+                        let remote = self.remote_url(&omitted.host_root)?;
                         resolver.repo_dir(remote.as_deref(), &omitted.host_root)
                     }
                 };
@@ -660,7 +678,11 @@ impl<'a> LaunchPolicy<'a> {
 
         // Surface agent-compatibility warnings now that we know context overlays
         // will be active for this run.
-        if let Ok(def) = AgentRegistry::resolve_for_session(self.session, agent) {
+        if let Some(def) = self
+            .definition
+            .cloned()
+            .or_else(|| AgentRegistry::resolve_for_session(self.session, agent).ok())
+        {
             match &def.system_prompt_delivery {
                 SystemPromptMode::Replace => {
                     sink.write_message(UserMessage {
@@ -673,6 +695,11 @@ impl<'a> LaunchPolicy<'a> {
                         ),
                     });
                 }
+                // A custom definition in a named project receives the context
+                // guidance with the project context, in front of its first
+                // prompt (WI 0142 §3a): there is nothing to warn about.
+                SystemPromptMode::Unsupported
+                    if def.is_custom() && self.session.project_membership().is_some() => {}
                 SystemPromptMode::Unsupported => {
                     sink.write_message(UserMessage {
                         level: MessageLevel::Warning,
@@ -805,6 +832,9 @@ pub struct AgentPolicyRequest<'r> {
     /// Route facts for the native plan probe.
     pub non_interactive: bool,
     pub model_requested: bool,
+    /// `--allow-docker`: judged against the runtime by the capability
+    /// validator.
+    pub allow_docker: bool,
 }
 
 /// The one resolution of a launch's native mode, mount access and transport.
@@ -964,6 +994,42 @@ pub(crate) fn resolve_agent_policy_pure(
     })
 }
 
+/// The facts [`AgentDefinition::validate_capabilities`] judges for one
+/// admitted policy: the effective modes the outcome decided, the transport,
+/// the requested model, and the engine's runtime and access.
+///
+/// [`AgentDefinition::validate_capabilities`]: crate::engine::agent::definition::AgentDefinition::validate_capabilities
+pub(crate) fn launch_capabilities(
+    req: &AgentPolicyRequest<'_>,
+    outcome: &AgentPolicyOutcome,
+    engine: &crate::engine::agent::AgentEngine,
+) -> crate::engine::agent::definition::LaunchCapabilities {
+    use crate::engine::agent::definition::RunParadigm;
+    let runtime = engine.runtime();
+    let caps = runtime.capabilities();
+    crate::engine::agent::definition::LaunchCapabilities {
+        paradigm: if caps.kit_declarative {
+            RunParadigm::Sandbox
+        } else {
+            RunParadigm::Container
+        },
+        runtime: runtime.display_name(),
+        read_only_supported: caps.read_only_workspace(),
+        launch_mode: outcome.policy.launch_mode,
+        non_interactive: req.non_interactive,
+        model_requested: req.model_requested,
+        // Configured agent flags are folded in by the option builder; the
+        // runtime boundary judges them.
+        agent_flags: false,
+        plan: req.plan,
+        yolo: outcome.yolo,
+        auto: outcome.auto,
+        yolo_authorized: req.yolo.explicit,
+        allow_docker: req.allow_docker,
+        workspace_access: outcome.policy.workspace_access,
+    }
+}
+
 impl LaunchPolicy<'_> {
     /// The only place a launch's native start mode, workspace mount access
     /// and transport are decided (WI 0070). Runs before image preparation,
@@ -978,45 +1044,48 @@ impl LaunchPolicy<'_> {
         let resolved = engine.resolve_definition(self.session, req.agent)?;
         Self::resolve_agent_policy_for(req, &resolved, engine)
     }
-
     /// [`Self::resolve_agent_policy`] for a caller that already resolved the
     /// agent's definition (`AgentEngine::resolve_definition`).
+    ///
+    /// After the policy is decided, the effective transport, modes, model,
+    /// runtime and access go through the one pure capability validator
+    /// ([`AgentDefinition::validate_capabilities`]), so every admission
+    /// (`chat`, `exec prompt`, workflow agents, audits, authoring) refuses
+    /// what the runtime boundary would refuse, before anything is prepared.
+    ///
+    /// [`AgentDefinition::validate_capabilities`]: crate::engine::agent::definition::AgentDefinition::validate_capabilities
     pub(crate) fn resolve_agent_policy_for(
         req: AgentPolicyRequest<'_>,
         resolved: &crate::engine::agent::registry::ResolvedAgent,
         engine: &crate::engine::agent::AgentEngine,
     ) -> Result<AgentPolicyOutcome, CommandError> {
-        use crate::engine::agent::definition::RunParadigm;
-        use crate::engine::container::options::PlanMode;
-        let runtime = engine.runtime();
-        let def = req.plan.then_some(resolved);
         let mut outcome = resolve_agent_policy_pure(&PureRequest {
             agent: req.agent.as_str(),
             plan: req.plan,
             yolo: req.yolo,
             auto: req.auto,
             workspace_access: req.workspace_access,
-            plan_kind: def.and_then(|d| d.native_plan.as_ref().map(|p| p.kind)),
+            plan_kind: req
+                .plan
+                .then(|| resolved.native_plan.as_ref().map(|p| p.kind))
+                .flatten(),
             launch: req.launch,
             yolo_gap: resolved.mode_gap(crate::engine::agent::PermissionMode::Yolo),
             auto_gap: resolved.mode_gap(crate::engine::agent::PermissionMode::Auto),
             strict: resolved.strict_modes,
         })?;
-        if let Some(def) = def {
+        let capabilities = launch_capabilities(&req, &outcome, engine);
+        resolved.validate_capabilities(&capabilities)?;
+        if req.plan {
             let probe = crate::engine::agent::AgentRunOptions {
-                plan: Some(PlanMode::Enabled),
+                plan: Some(crate::engine::container::options::PlanMode::Enabled),
                 non_interactive: req.non_interactive,
                 model: req.model_requested.then(String::new),
                 launch_mode: outcome.policy.launch_mode,
                 ..Default::default()
             };
-            let paradigm = if runtime.capabilities().kit_declarative {
-                RunParadigm::Sandbox
-            } else {
-                RunParadigm::Container
-            };
-            outcome.acp_mode_id = def
-                .native_plan_delivery(&probe, paradigm)?
+            outcome.acp_mode_id = resolved
+                .native_plan_delivery(&probe, capabilities.paradigm)?
                 .and_then(|delivery| delivery.acp_mode_id);
         }
         Ok(outcome)

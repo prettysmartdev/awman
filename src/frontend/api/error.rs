@@ -11,7 +11,7 @@ use crate::command::error::{failure_codes, CommandError};
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
-    pub code: &'static str,
+    pub code: String,
     pub message: String,
 }
 
@@ -26,7 +26,7 @@ macro_rules! constructors {
             ];
 
             $(pub fn $name(message: impl Into<String>) -> Self {
-                Self { status: StatusCode::$status, code: $code, message: message.into() }
+                Self { status: StatusCode::$status, code: $code.into(), message: message.into() }
             })+
         }
 
@@ -139,7 +139,7 @@ impl ApiError {
         Self {
             status: StatusCode::from_u16(error.http_status())
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            code: error.code(),
+            code: error.code().into(),
             message: error.to_string(),
         }
     }
@@ -149,7 +149,7 @@ impl ApiError {
         #[derive(Serialize)]
         struct Body {
             error: String,
-            code: &'static str,
+            code: String,
             #[serde(flatten)]
             details: serde_json::Value,
         }

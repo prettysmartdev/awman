@@ -23,6 +23,7 @@ use crate::engine::agent_runtime::ImageAcquisition;
 pub(crate) struct WorkflowPreflightPlan {
     pub needs: WorkflowPrerequisites,
     default_agent: String,
+    pub(crate) definitions: crate::command::commands::workflow_admission::AdmittedDefinitions,
     /// A dynamic run's leader and where it was configured: a failure to
     /// prepare its image names that origin.
     leader: Option<(
@@ -114,6 +115,7 @@ impl WorkflowPreflightPlan {
             needs,
             default_agent,
             leader: None,
+            definitions: Default::default(),
         }
     }
 
@@ -170,7 +172,13 @@ impl WorkflowPreflightPlan {
             .collect();
         if !agents.is_empty() {
             crate::command::commands::workflow_preflight::refresh_stale_workflow_images(
-                engines, session, &agents, cancel, sink, None,
+                engines,
+                session,
+                &agents,
+                cancel,
+                sink,
+                None,
+                &self.definitions,
             )
             .await?;
         }
@@ -218,10 +226,17 @@ impl WorkflowPreflightPlan {
             // installed image is kept, a missing one built; a repository's
             // project base must already be installed, a project-owned setup
             // folder's is built when missing; the image's CLI is checked.
-            if let Err(error) = crate::command::commands::workflow_preflight::ensure_agent_image(
-                engines, &agent, session, cancel, sink,
-            )
-            .await
+            if let Err(error) =
+                crate::command::commands::workflow_preflight::ensure_agent_image_with_build_output(
+                    engines,
+                    &agent,
+                    session,
+                    cancel,
+                    sink,
+                    None,
+                    &self.definitions,
+                )
+                .await
             {
                 // A cancelled run is not an unresolved prerequisite.
                 if matches!(error, CommandError::Aborted) {

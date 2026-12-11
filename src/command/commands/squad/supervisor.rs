@@ -41,6 +41,7 @@ pub type SquadStartupResult = Result<SquadStartup, SquadStartError>;
 /// outcome rather than a message prefix.
 #[derive(Debug)]
 pub enum SquadStartError {
+    Command(Box<CommandError>),
     /// The configured runtime is sandbox-class and cannot back squad at all.
     SandboxRuntime(String),
     /// Anything else, already phrased for a user.
@@ -51,6 +52,7 @@ impl std::fmt::Display for SquadStartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SandboxRuntime(message) | Self::Other(message) => f.write_str(message),
+            Self::Command(error) => error.fmt(f),
         }
     }
 }

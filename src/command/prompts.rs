@@ -3,7 +3,7 @@
 //! Layer 0 holds the *shape* (`Prompt<D>`, `TextPrompt`); this module holds
 //! the words. Before WI 0114 F-19 each frontend wrote its own: the CLI
 //! printed `"awman: work item kind?"` with a numbered list, the TUI built a
-//! `KindSelect` dialog with its own labels, and the two could — and did —
+//! dialog with its own labels, and the two could — and did —
 //! drift. A frontend now renders what it is handed and maps a keypress back
 //! to the decision; it authors nothing.
 //!

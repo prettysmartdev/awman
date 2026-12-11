@@ -163,15 +163,7 @@ impl QueuePickCommand {
             if let Some(prompt) = source.checkout_offer(&run.lease_id) {
                 if confirm_or_release(frontend, source, &run, &prompt)? == CheckoutChoice::Worktree
                 {
-                    run = source
-                        .choose_checkout(&run.lease_id, CheckoutChoice::Worktree)
-                        .map_err(|e| {
-                            let _ = source.finish_lease(
-                                &run.lease_id,
-                                super::queue_source::LeaseCloseChoice::Release,
-                            );
-                            CommandError::Other(format!("queue checkout: {e:?}"))
-                        })?;
+                    run = checkout_or_release(source, &run.lease_id, CheckoutChoice::Worktree)?;
                 }
             }
             return Ok((source.clone(), run));
@@ -204,7 +196,7 @@ impl QueuePickCommand {
             })?;
         let mut run = source
             .pick(&row.server, &id)
-            .map_err(|e| CommandError::Other(format!("queue pick: {e:?}")))?;
+            .map_err(CommandError::QueuePick)?;
         if let Some(prompt) = source.checkout_offer(&run.lease_id) {
             let choice = if self.queue.json {
                 crate::command::headless::HeadlessDefaults::cli().queue_checkout()
@@ -212,17 +204,22 @@ impl QueuePickCommand {
                 confirm_or_release(frontend, &source, &run, &prompt)?
             };
             if choice == CheckoutChoice::Worktree {
-                run = source.choose_checkout(&run.lease_id, choice).map_err(|e| {
-                    let _ = source.finish_lease(
-                        &run.lease_id,
-                        super::queue_source::LeaseCloseChoice::Release,
-                    );
-                    CommandError::Other(format!("queue checkout: {e:?}"))
-                })?;
+                run = checkout_or_release(&source, &run.lease_id, choice)?;
             }
         }
         Ok((source, run))
     }
+}
+
+fn checkout_or_release(
+    source: &SharedQueueSource,
+    lease_id: &str,
+    choice: CheckoutChoice,
+) -> Result<PickRun, CommandError> {
+    source.choose_checkout(lease_id, choice).map_err(|error| {
+        let _ = source.finish_lease(lease_id, super::queue_source::LeaseCloseChoice::Release);
+        CommandError::QueueCheckout(error)
+    })
 }
 
 /// Ask where a picked item runs. Aborting the question releases the lease
@@ -542,6 +539,33 @@ mod tests {
         assert_eq!(
             *source.0.lock().unwrap(),
             vec![("lease-1".to_string(), LeaseCloseChoice::Release)]
+        );
+    }
+    #[test]
+    fn failed_checkout_keeps_a_typed_display_error_and_releases_the_lease() {
+        let source = Arc::new(Source::default());
+        let shared: SharedQueueSource = source.clone();
+        let error = checkout_or_release(&shared, "lease-1", CheckoutChoice::Worktree).unwrap_err();
+        assert!(matches!(
+            &error,
+            CommandError::QueueCheckout(PickError::Failed(_))
+        ));
+        assert_eq!(
+            error.to_string(),
+            "queue checkout: checkout selection is unavailable"
+        );
+        assert_eq!(
+            (
+                error.code(),
+                error.exit_code(),
+                error.http_status(),
+                error.stage()
+            ),
+            ("queue_checkout_failed", 1, 500, "preflight")
+        );
+        assert_eq!(
+            *source.0.lock().unwrap(),
+            vec![("lease-1".into(), LeaseCloseChoice::Release)]
         );
     }
 }

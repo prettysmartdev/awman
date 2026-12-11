@@ -685,6 +685,10 @@ impl WorkflowEngine {
                 of: config.max_attempts,
             };
             let _ = self.persist();
+            // The failed attempt's view ends before the agent takes the
+            // window, in event order (#126).
+            self.frontend
+                .on_phase_step_attempt_failed(kind, &desc, last.reported_exit_code());
             self.frontend
                 .on_phase_step_fixing(kind, &desc, attempt, config.max_attempts);
 
@@ -713,6 +717,9 @@ impl WorkflowEngine {
 
             self.state.phase_step_states_mut(kind)[idx].status = PhaseStepStatus::Running;
             let _ = self.persist();
+            // The retry is a new run of the step: frontends title and select
+            // its view as they did the first attempt's.
+            self.frontend.on_phase_step_started(kind, &desc);
 
             let outcome = self.run_single_phase_step(kind, step, idx, container_for_step);
             if !outcome.failed {
@@ -743,7 +750,7 @@ impl WorkflowEngine {
     /// statuses are left alone; a failure here is a warning, and the poll
     /// that follows reports whether CI passed. The commit message names the
     /// `failed_jobs` the fix is for.
-    fn republish_ci_fix<S, F>(
+    pub(super) fn republish_ci_fix<S, F>(
         &mut self,
         kind: PhaseKind,
         steps: &[(usize, &S)],
@@ -767,6 +774,11 @@ impl WorkflowEngine {
                     .description
                     .clone(),
             };
+            // Each publication command is its own titled, then closed, run of
+            // the step's window, in event order (#126): never an untitled
+            // window, and never left open for the retry to replace unseen.
+            self.frontend
+                .on_phase_step_started(kind, &step_ref.description);
             let frontend = &mut self.frontend;
             let redaction = &self.redaction;
             let result = container_for_step(&step_ref).and_then(|c| {
@@ -774,11 +786,20 @@ impl WorkflowEngine {
                     frontend.on_phase_step_output(kind, &redaction.redact(line));
                 })
             });
-            let error = match result {
-                Ok(out) if out.exit_code == 0 => continue,
-                Ok(out) => format!("exit {}: {}", out.exit_code, out.stderr.trim()),
-                Err(e) => e.to_string(),
+            let (error, exit_code) = match result {
+                Ok(out) if out.exit_code == 0 => {
+                    self.frontend
+                        .on_phase_step_completed(kind, &step_ref.description);
+                    continue;
+                }
+                Ok(out) => (
+                    format!("exit {}: {}", out.exit_code, out.stderr.trim()),
+                    out.exit_code,
+                ),
+                Err(e) => (e.to_string(), 1),
             };
+            self.frontend
+                .on_phase_step_attempt_failed(kind, &step_ref.description, exit_code);
             let error = self.redaction.redact(&error);
             self.msg_warning(format!(
                 "{} failed while publishing the CI fix: {error}",
@@ -853,10 +874,11 @@ impl WorkflowEngine {
             Some(a) => a.prepend_preamble(&substitution.rendered),
             None => substitution.rendered,
         };
-        let extra_overlays = artifacts
+        let command_mounts = artifacts
             .as_ref()
             .and_then(|a| a.extra_overlay.clone())
-            .map(|o| vec![o]);
+            .into_iter()
+            .collect();
 
         // Countdown label: say which phase step this agent is fixing.
         let label = match &failure {
@@ -885,7 +907,8 @@ impl WorkflowEngine {
             prompt,
             agent: agent_name,
             model,
-            extra_overlays,
+            extra_overlays: None,
+            command_mounts,
             repo,
             repos,
         };
@@ -943,6 +966,7 @@ impl WorkflowEngine {
             crate::data::workflow_state::WorkflowPhase::Done => "Merge",
         };
         let runtime = WorkflowRuntimeContext {
+            command_mounts: spec.command_mounts,
             step_agent: spec.agent.clone(),
             step_model: spec.model.clone(),
             git_root: session.git_root().to_path_buf(),
@@ -1000,11 +1024,19 @@ impl WorkflowEngine {
 
     /// Wait for an `on_failure` agent to finish. Under `--yolo` (which
     /// `--dynamic` implies) a stuck agent gets the same yolo countdown a
-    /// workflow step does: Esc or Ctrl-W cancels it (the agent keeps running),
-    /// fresh output cancels it, and expiry kills the agent so the failed phase
-    /// step is retried. An external cancel stops the agent (its `CancelHandle`
-    /// and `stop_agent`) and returns `KILLED_EXIT_CODE`; the caller then sees
-    /// `cancel_requested()` and skips the retry.
+    /// workflow step does, and its OSC 7501 reports the same
+    /// `yolo_countdown_*` hooks and the same execution-scoped
+    /// [`CompletionArm`](super::program_status::CompletionArm) a step gets:
+    /// a `done` arms only after the agent was seen working, and Esc or Ctrl-W
+    /// dismisses that transition only (the agent keeps running). Fresh
+    /// output cancels a silence countdown, and expiry stops the agent and
+    /// reaps it before the failed phase step is retried. An external cancel
+    /// stops the agent (its `CancelHandle` and `stop_agent`) and returns
+    /// `KILLED_EXIT_CODE`; the caller then sees `cancel_requested()` and
+    /// skips the retry.
+    ///
+    /// Every way out reports the agent's container as exited, so a frontend
+    /// finishes this attempt's view before the retried step takes the window.
     async fn wait_on_failure_agent(
         &mut self,
         mut exec: AgentExecution,
@@ -1015,6 +1047,12 @@ impl WorkflowEngine {
         let mut cancel_handle = exec.cancel_handle();
         let handle = exec.handle().clone();
         let cancel = self.cancel.clone();
+        // This attempt's own completion rule; never shared with another.
+        let mut watch = RemediationWatch {
+            arm: super::program_status::CompletionArm::new(),
+            last_report: None,
+            tracker: exec.program_status_tracker(),
+        };
         // Stuck detection only matters under yolo; without it the receiver
         // stays `None` and that branch never fires.
         let mut stuck_rx = if self.yolo {
@@ -1044,9 +1082,9 @@ impl WorkflowEngine {
             tokio::select! {
                 biased;
                 result = &mut wait_rx => {
-                    return result
-                        .map_err(|_| EngineError::Other("on_failure wait task dropped unexpectedly".into()))?
-                        .map(|e| e.exit_code);
+                    let result = result
+                        .map_err(|_| EngineError::Other("on_failure wait task dropped unexpectedly".into()))?;
+                    return self.on_failure_agent_exited(result);
                 }
                 _ = cancel.cancelled() => {
                     self.msg_warning(format!("Cancel requested; stopping '{label}'"));
@@ -1064,7 +1102,7 @@ impl WorkflowEngine {
                         StuckEvent::Stuck => {}
                         StuckEvent::Reported(status) => {
                             if let Some(code) = self
-                                .remediation_reported(label, status, &cancel_handle, &mut wait_rx, &mut stuck_rx)
+                                .remediation_reported(label, status, &mut watch, &cancel_handle, &mut wait_rx, &mut stuck_rx)
                                 .await?
                             {
                                 return Ok(code);
@@ -1078,14 +1116,12 @@ impl WorkflowEngine {
                         .drive_yolo_countdown(label, &mut wait_rx, &mut stuck_rx)
                         .await?
                     {
-                        MidStepYoloResult::StepCompleted(result) => return result.map(|e| e.exit_code),
+                        MidStepYoloResult::StepCompleted(result) => {
+                            return self.on_failure_agent_exited(result);
+                        }
                         MidStepYoloResult::Advanced => {
                             self.msg_info(format!("Yolo auto-advancing past '{label}'"));
-                            if let Some(ch) = &cancel_handle {
-                                let _ = ch.cancel();
-                            }
-                            self.frontend.report_container_exited(KILLED_EXIT_CODE);
-                            return Ok(KILLED_EXIT_CODE);
+                            return Ok(self.reap_on_failure_agent(&cancel_handle, &mut wait_rx).await);
                         }
                         // There is no control board during setup/teardown, so
                         // Ctrl-W only cancels the countdown, like Esc.
@@ -1094,7 +1130,7 @@ impl WorkflowEngine {
                         | MidStepYoloResult::Recovered => continue,
                         MidStepYoloResult::Reported(status) => {
                             if let Some(code) = self
-                                .remediation_reported(label, status, &cancel_handle, &mut wait_rx, &mut stuck_rx)
+                                .remediation_reported(label, status, &mut watch, &cancel_handle, &mut wait_rx, &mut stuck_rx)
                                 .await?
                             {
                                 return Ok(code);
@@ -1106,26 +1142,83 @@ impl WorkflowEngine {
         }
     }
 
+    /// The `on_failure` agent's container exited on its own: finish its view
+    /// and hand back its exit code.
+    fn on_failure_agent_exited(
+        &mut self,
+        result: Result<AgentExitInfo, EngineError>,
+    ) -> Result<i32, EngineError> {
+        let code = result.as_ref().map(|e| e.exit_code).unwrap_or(-1);
+        self.frontend.report_container_exited(code);
+        result.map(|e| e.exit_code)
+    }
+
+    /// Stop the `on_failure` agent after a countdown expired and wait
+    /// (bounded) for it to be reaped, so the failed phase step is never
+    /// retried while the agent's container still runs. Reports the exit
+    /// with its real code when the runtime confirms it.
+    async fn reap_on_failure_agent(
+        &mut self,
+        cancel_handle: &Option<CancelHandle>,
+        wait_rx: &mut tokio::sync::oneshot::Receiver<Result<AgentExitInfo, EngineError>>,
+    ) -> i32 {
+        use crate::engine::agent_runtime::execution::KILLED_EXIT_CODE;
+        if let Some(ch) = cancel_handle {
+            let _ = ch.cancel();
+        }
+        let code = match tokio::time::timeout(super::program_status::KILL_WAIT_LIMIT, wait_rx).await
+        {
+            Ok(Ok(Ok(exit))) => exit.exit_code,
+            Ok(Ok(Err(_))) | Ok(Err(_)) => KILLED_EXIT_CODE,
+            Err(_) => {
+                self.msg_warning(
+                    "on_failure agent did not stop in time; retrying the step anyway".to_string(),
+                );
+                KILLED_EXIT_CODE
+            }
+        };
+        self.frontend.report_container_exited(code);
+        code
+    }
+
     /// An `on_failure` agent reported its status (WI 0141; only watched under
     /// yolo, like silence). Its exit code is ignored and the failed phase step
     /// is retried afterwards, so every countdown's expiry just stops the agent:
     /// `done` hands the step back sooner, and a problem the agent cannot get
     /// past never holds the phase forever. A `blocked` agent with a user
-    /// present waits for them. Returns the exit code to finish with, or `None`
-    /// to keep waiting on the agent.
+    /// present waits for them. The attempt's `watch` applies the same
+    /// completion rule as a step slot. Returns the exit code to finish with,
+    /// or `None` to keep waiting on the agent.
     async fn remediation_reported(
         &mut self,
         label: &str,
         status: Option<crate::data::program_status::EffectiveStatus>,
+        watch: &mut RemediationWatch,
         cancel_handle: &Option<CancelHandle>,
         wait_rx: &mut tokio::sync::oneshot::Receiver<Result<AgentExitInfo, EngineError>>,
         stuck_rx: &mut Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
     ) -> Result<Option<i32>, EngineError> {
-        use crate::engine::workflow::program_status::{AgentCountdownEnd, ReportedResponse};
+        use crate::engine::workflow::program_status::{
+            is_completion_response, tracker_working_epoch, AgentCountdownEnd, ReportAdmission,
+            ReportedResponse,
+        };
         let mut status = status;
         loop {
+            watch.last_report = status.clone();
             self.frontend.report_agent_status(label, status.as_ref());
+            let epoch = tracker_working_epoch(watch.tracker.as_ref());
+            let admission = watch.arm.admit(status.as_ref(), epoch);
             let response = self.reported_response(status.as_ref());
+            let withheld = match admission {
+                ReportAdmission::Act => false,
+                ReportAdmission::DismissedRepeat => {
+                    matches!(response, ReportedResponse::Countdown(_))
+                }
+                ReportAdmission::BeforeWorking => is_completion_response(response),
+            };
+            if withheld {
+                return Ok(None);
+            }
             if let Some(s) = &status {
                 self.narrate_report(label, s, response);
             }
@@ -1138,18 +1231,22 @@ impl WorkflowEngine {
                 .drive_agent_countdown(label, kind, wait_rx, stuck_rx, None)
                 .await?
             {
-                AgentCountdownEnd::Exited(result) => return result.map(|e| Some(e.exit_code)),
+                AgentCountdownEnd::Exited(result) => {
+                    return self.on_failure_agent_exited(result).map(Some);
+                }
                 AgentCountdownEnd::Expired => {
                     self.msg_info(format!("Stopping '{label}' after its reported status"));
-                    if let Some(ch) = cancel_handle {
-                        let _ = ch.cancel();
-                    }
-                    self.frontend.report_container_exited(KILLED_EXIT_CODE);
-                    return Ok(Some(KILLED_EXIT_CODE));
+                    return Ok(Some(
+                        self.reap_on_failure_agent(cancel_handle, wait_rx).await,
+                    ));
                 }
-                AgentCountdownEnd::Cancelled
-                | AgentCountdownEnd::ShowControlBoard
-                | AgentCountdownEnd::Resumed => return Ok(None),
+                AgentCountdownEnd::Cancelled | AgentCountdownEnd::ShowControlBoard => {
+                    // Esc or Ctrl-W dismisses this transition only.
+                    let epoch = tracker_working_epoch(watch.tracker.as_ref());
+                    watch.arm.dismiss(kind, watch.last_report.as_ref(), epoch);
+                    return Ok(None);
+                }
+                AgentCountdownEnd::Resumed => return Ok(None),
                 AgentCountdownEnd::Superseded(next) => status = next,
             }
         }
@@ -1280,19 +1377,21 @@ impl WorkflowEngine {
 
         let extra_overlay = if use_writable_workflow_overlay {
             None
-        } else if self.workflow_context_permission == Some(OverlayPermission::ReadOnly) {
-            Some(format!(
-                "{}:{}/{}:ro",
-                file_path.display(),
-                PHASE_FAILURE_EPHEMERAL_CONTAINER_PATH,
-                filename
-            ))
         } else {
-            Some(format!(
-                "{}:{}:ro",
-                host_dir.display(),
-                PHASE_FAILURE_EPHEMERAL_CONTAINER_PATH
-            ))
+            let (host, container) =
+                if self.workflow_context_permission == Some(OverlayPermission::ReadOnly) {
+                    (
+                        file_path,
+                        format!("{PHASE_FAILURE_EPHEMERAL_CONTAINER_PATH}/{filename}"),
+                    )
+                } else {
+                    (host_dir, PHASE_FAILURE_EPHEMERAL_CONTAINER_PATH.to_string())
+                };
+            Some(crate::data::config::overlays::DirectorySpec {
+                host: host.to_string_lossy().into_owned(),
+                container,
+                permission: OverlayPermission::ReadOnly,
+            })
         };
 
         Some(PhaseFailureArtifacts {
@@ -1380,3 +1479,12 @@ pub(super) fn poll_ci_failure_outcome(
 const NO_CI_FAILURE_REPORT: &str =
     "poll_ci recorded no failed CI run for this commit, so there are no failed jobs or log \
      tails to show; the error below is why the poll stopped.";
+
+/// One `on_failure` attempt's report state: its own completion rule, its
+/// latest report (what a dismissal is for) and its tracker. Created per
+/// attempt, so a later attempt never inherits an earlier one's dismissal.
+struct RemediationWatch {
+    arm: super::program_status::CompletionArm,
+    last_report: Option<crate::data::program_status::EffectiveStatus>,
+    tracker: Option<crate::engine::agent_runtime::program_status::SharedProgramStatusTracker>,
+}

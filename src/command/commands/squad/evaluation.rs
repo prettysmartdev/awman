@@ -560,6 +560,29 @@ impl LocalTaskEvaluator {
         sink: &mut dyn UserMessageSink,
         build_logs: &mut SquadBuildLogs,
     ) -> Result<Option<PreparedImages>, CommandError> {
+        self.prepare_run_images_for(
+            request,
+            session,
+            context,
+            pool,
+            sink,
+            build_logs,
+            &Default::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_run_images_for(
+        &self,
+        request: &EvaluationRequest,
+        session: &mut Session,
+        context: &crate::data::fs::squad_paths::TaskImageContext,
+        pool: &RunPool,
+        sink: &mut dyn UserMessageSink,
+        build_logs: &mut SquadBuildLogs,
+        definitions: &crate::command::commands::workflow_admission::AdmittedDefinitions,
+    ) -> Result<Option<PreparedImages>, CommandError> {
         let task = &request.task;
         // The folder the run mounts at `/awman/context/workflow` must be the
         // folder its images are built from.
@@ -579,6 +602,7 @@ impl LocalTaskEvaluator {
             &pool.agents,
             sink,
             Some(build_logs),
+            definitions,
         )
         .await
         .map_err(|error| match build_logs.last_failure() {
@@ -760,16 +784,20 @@ impl LocalTaskEvaluator {
             &mut sink,
         )?;
         let collected = admission.collected_overlays()?;
-        let leader_policy = admission.policy(&definitions.take(&agent)?, &admit[0])?;
+        // The leader's admitted definition (WI 0142): its policy, project
+        // preflight and every build come from this one snapshot.
+        let leader_definition = definitions.take(&agent)?;
+        let leader_policy = admission.policy(&leader_definition, &admit[0])?;
         for notice in &leader_policy.notices {
             sink.write_message(notice.clone());
         }
         if let Some(plan) = &workspace_plan {
-            crate::command::project::launch_plan::preflight_project_agent(
+            crate::command::project::launch_plan::preflight_project_definition(
                 plan,
                 &launch_engine,
                 &session,
                 &agent,
+                &leader_definition,
                 crate::data::config::LaunchMode::Stdio,
             )?;
         }
@@ -799,13 +827,14 @@ impl LocalTaskEvaluator {
             .with_progress(Arc::clone(&request.progress));
         let prepared = match image_source.task_context() {
             Some(context) => {
-                self.prepare_run_images(
+                self.prepare_run_images_for(
                     request,
                     &mut session,
                     context,
                     &pool,
                     &mut sink,
                     &mut build_logs,
+                    &admission.admitted_definitions(),
                 )
                 .await?
             }
@@ -848,6 +877,7 @@ impl LocalTaskEvaluator {
                     &cancel,
                     &mut sink,
                     Some(&mut build_logs),
+                    &admission.admitted_definitions(),
                 )
                 .await?;
                 report_stale(&request.progress, &request.run_id, &refresh.warnings);
@@ -859,6 +889,7 @@ impl LocalTaskEvaluator {
                         &cancel,
                         &mut sink,
                         Some(&mut build_logs),
+                        &admission.admitted_definitions(),
                     )
                     .await?;
                 }
@@ -867,6 +898,7 @@ impl LocalTaskEvaluator {
 
         let (resolved_contexts, context_prompt) = if let Some(admitted) = &admitted {
             policy
+                .with_definition(&leader_definition)
                 .with_context_identities(admitted.contexts.clone())
                 .resolve_context_overlays(
                     &collected
@@ -931,6 +963,7 @@ impl LocalTaskEvaluator {
             &launch_engine,
             &session,
             &agent,
+            &leader_definition,
         )
         .await
         .inspect_err(|error| {
@@ -995,6 +1028,7 @@ impl LocalTaskEvaluator {
                 &self.engines,
                 crate::command::launch::BuildRequest {
                     agent: agent.clone(),
+                    definition: leader_definition.clone(),
                     facts: crate::data::launch_metadata::LaunchFacts::agent(
                         agent.clone(),
                         run_options.model.clone(),
@@ -1230,6 +1264,7 @@ impl LocalTaskEvaluator {
                         &cancel,
                         &mut sink,
                         Some(&mut build_logs),
+                        &admission.admitted_definitions(),
                     )
                     .await?;
                     report_stale(&request.progress, &request.run_id, &refresh.warnings);
@@ -1242,6 +1277,7 @@ impl LocalTaskEvaluator {
                         &cancel,
                         &mut sink,
                         Some(&mut build_logs),
+                        &admission.admitted_definitions(),
                     )
                     .await?;
                 }

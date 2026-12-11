@@ -219,17 +219,41 @@ async fn custom_refresh_modes_preserve_complete_project_mounts() {
     use awman::data::session::AgentName;
     use awman::engine::agent::registry::AgentRegistry;
 
-    for directories in ["flag", "unrestricted", "unsupported"] {
+    // WI 0142 §3a: `workspace.projects` is the one project switch. An omitted
+    // table, an omitted `additional_dirs` and the legacy `"unsupported"` all
+    // mount the whole project with no directory argument; only an explicit
+    // `projects = false` refuses, whatever directory mode it also declares.
+    for directories in [
+        "flag",
+        "unrestricted",
+        "unsupported",
+        "omitted",
+        "no-table",
+        "disabled",
+        "disabled-flag",
+    ] {
         let w = World::new(
             "command::project::audit::custom_refresh_modes_preserve_complete_project_mounts",
             SetupSource::Project,
         );
         let root = w.project_dir();
         std::fs::create_dir_all(root.join(".awman/agents")).unwrap();
-        let directory_flag = if directories == "flag" {
-            "additional_dirs_flag = \"--include-dir\""
-        } else {
+        let flag = "additional_dirs = \"flag\"\nadditional_dirs_flag = \"--include-dir\"";
+        let workspace = match directories {
+            "flag" => format!("[workspace]\n{flag}"),
+            "omitted" => "[workspace]".to_string(),
+            "no-table" => String::new(),
+            "disabled" => "[workspace]\nprojects = false".to_string(),
+            "disabled-flag" => format!("[workspace]\nprojects = false\n{flag}"),
+            mode => format!("[workspace]\nadditional_dirs = \"{mode}\""),
+        };
+        let prompt_delivery = if directories == "no-table" {
             ""
+        } else {
+            r#"[system_prompt]
+delivery = "append-inline"
+flag = "--config"
+key = "instructions""#
         };
         std::fs::write(
             root.join(".awman/agents/reviewer.toml"),
@@ -241,13 +265,8 @@ command = ["reviewer"]
 [modes]
 auto = ["--allow-edits"]
 yolo = ["--unsafe"]
-[workspace]
-additional_dirs = "{directories}"
-{directory_flag}
-[system_prompt]
-delivery = "append-inline"
-flag = "--config"
-key = "instructions"
+{workspace}
+{prompt_delivery}
 [image]
 install = ["true"]
 "#
@@ -273,10 +292,11 @@ install = ["true"]
         )
         .run_with_frontend(&mut Answers::default())
         .await;
-        if directories == "unsupported" {
+        if directories.starts_with("disabled") {
             assert!(
                 matches!(result.unwrap().audit, AuditOutcome::LaunchFailed(ref error)
-                if error.contains("cannot access the required project directories"))
+                if error.contains("workspace.projects = false") && error.contains("reviewer.toml")),
+                "{directories}"
             );
             assert!(w.runtime.launches.lock().unwrap().is_empty());
             assert!(w.runtime.builds.lock().unwrap().is_empty());

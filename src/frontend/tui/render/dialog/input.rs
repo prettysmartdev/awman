@@ -306,42 +306,6 @@ pub(crate) fn render_list_picker(
     );
 }
 
-pub(crate) fn render_kind_select(
-    title: &str,
-    options: &[(String, String)],
-    area: Rect,
-    frame: &mut Frame,
-) {
-    let max_label_w = options
-        .iter()
-        .map(|(_k, l)| unicode_width::UnicodeWidthStr::width(l.as_str()))
-        .max()
-        .unwrap_or(0) as u16;
-    let title_w = unicode_width::UnicodeWidthStr::width(title) as u16 + 4;
-    let width = (max_label_w + 12)
-        .max(title_w)
-        .max(50)
-        .min(area.width.saturating_sub(4));
-    // One row per option, a blank separator, and the hint row — plus
-    // the frame's 4 rows. The old `options + 5` was two short and
-    // clipped the `[1-9] select   [Esc] cancel` hint away.
-    let body_h = options.len() as u16 + 2;
-    let height = (body_h + 4).min(area.height.saturating_sub(2)).max(8);
-    let dialog_area = dialogs::centered_fixed(width, height, area);
-    let inner = dialogs::render_dialog_frame(title, Color::Yellow, dialog_area, frame);
-    let mut lines: Vec<Line> = options
-        .iter()
-        .enumerate()
-        .map(|(i, (_key, label))| Line::from(format!("  [{}] {label}", i + 1)))
-        .collect();
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  [1-9] select   [Esc] cancel",
-        Style::default().fg(Color::DarkGray),
-    )));
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
 /// Render `text` with a visible `|` cursor at byte offset `cursor`, windowed
 /// to at most `max` characters so the cursor never scrolls out of a narrow
 /// table cell. `…` marks clipped content on either side.

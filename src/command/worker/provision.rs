@@ -66,10 +66,18 @@ pub(super) async fn agents_for_lease(
     // Resolve every requested agent before creating a lease image builder or
     // building the project image. A stale former-built-in name must fail here
     // even when a matching Dockerfile or agent image remains on disk.
-    for name in &names {
-        let agent = AgentName::new(name.as_str()).map_err(|e| invalid(e.to_string()))?;
-        crate::engine::agent::AgentRegistry::resolve_for_session(session, &agent)
-            .map_err(|e| invalid(e.to_string()))?;
+    {
+        let (session, names) = (session.clone(), names.clone());
+        off_executor(move || {
+            for name in &names {
+                let agent = AgentName::new(name.as_str())
+                    .map_err(|e| WorkerEngineError::Invalid(e.to_string()))?;
+                crate::engine::agent::AgentRegistry::resolve_for_session(&session, &agent)
+                    .map_err(WorkerEngineError::from)?;
+            }
+            Ok(())
+        })
+        .await?;
     }
     let builder = if super::images::supported(engines.runtime.as_ref()) {
         Some(
@@ -79,7 +87,7 @@ pub(super) async fn agents_for_lease(
                 db.clone(),
                 lease,
             )
-            .map_err(|e| invalid(e.to_string()))?,
+            .map_err(WorkerEngineError::from)?,
         )
     } else {
         None
@@ -99,7 +107,7 @@ pub(super) async fn agents_for_lease(
                     .dockerfile_path(session.git_root()),
                 session.env(),
             )
-            .map_err(|e| invalid(e.to_string()))?
+            .map_err(WorkerEngineError::from)?
             .confined(),
         ),
         None => None,
@@ -122,7 +130,7 @@ pub(super) async fn agents_for_lease(
                 .blocking(move || inputs.stage_project("", false))
                 .await
                 .and_then(|staged| staged)
-                .map_err(|e| invalid(e.to_string()))?
+                .map_err(WorkerEngineError::from)?
         };
         match staged {
             Some(mut staged) => {
@@ -142,7 +150,7 @@ pub(super) async fn agents_for_lease(
                         crate::data::worker::lease_images::LeaseImageKind::Project,
                     )
                     .await
-                    .map_err(|e| invalid(e.to_string()))?;
+                    .map_err(WorkerEngineError::from)?;
             }
             // Repositories with no recipe share awman's default project
             // image, built from a staged copy of the template as the
@@ -156,7 +164,7 @@ pub(super) async fn agents_for_lease(
                         .blocking(move || inputs.stage_default_project("", false))
                         .await
                         .and_then(|staged| staged)
-                        .map_err(|e| invalid(e.to_string()))?
+                        .map_err(WorkerEngineError::from)?
                 };
                 binding.project =
                     crate::data::image_tags::lease_project_image_tag(&base_repo, &template.inputs);
@@ -168,7 +176,7 @@ pub(super) async fn agents_for_lease(
                         crate::data::worker::lease_images::LeaseImageKind::Project,
                     )
                     .await
-                    .map_err(|e| invalid(e.to_string()))?;
+                    .map_err(WorkerEngineError::from)?;
             }
         }
     }
@@ -187,10 +195,16 @@ pub(super) async fn agents_for_lease(
         if !crate::engine::agent::first_party::is_first_party(name) {
             return Err(invalid(format!("agent '{name}' has no Dockerfile; run `awman init --agent {name}` in the repository")));
         }
-        let definition = engines
-            .agent_engine
-            .resolve_definition(session, &agent)
-            .map_err(|e| invalid(e.to_string()))?;
+        let definition = {
+            let (engine, session, agent) =
+                (engines.agent_engine.clone(), session.clone(), agent.clone());
+            off_executor(move || {
+                engine
+                    .resolve_definition(&session, &agent)
+                    .map_err(WorkerEngineError::from)
+            })
+            .await?
+        };
         crate::engine::agent::provision_agent_dockerfile(
             &definition,
             &crate::engine::agent::image_freshness::RecipeReader::confined(session.git_root()),
@@ -201,7 +215,7 @@ pub(super) async fn agents_for_lease(
             },
         )
         .await
-        .map_err(|e| invalid(e.to_string()))?;
+        .map_err(WorkerEngineError::from)?;
         generated.push(format!("/.awman/Dockerfile.{name}"));
     }
     if let (Some(builder), Some(inputs)) = (&builder, &image_inputs) {
@@ -239,7 +253,7 @@ pub(super) async fn agents_for_lease(
                 })
                 .await
                 .and_then(|staged| staged)
-                .map_err(|e| invalid(e.to_string()))?;
+                .map_err(WorkerEngineError::from)?;
             let tag = staged.request.reference.clone();
             builder
                 .prepare(
@@ -250,7 +264,7 @@ pub(super) async fn agents_for_lease(
                     },
                 )
                 .await
-                .map_err(|e| invalid(e.to_string()))?;
+                .map_err(WorkerEngineError::from)?;
             binding.agents.insert(name.clone(), tag);
         }
         session.set_lease_images(binding);
@@ -263,28 +277,153 @@ pub(super) async fn agents_for_lease(
         .await;
     }
     if !generated.is_empty() {
-        let path = private_dir.join("generated-recipes");
-        let mut recipes: Vec<String> = crate::data::fs::private_files::read_private_json(&path)
-            .map_err(|e| invalid(e.to_string()))?
-            .unwrap_or_default();
-        recipes.extend(generated.iter().cloned());
-        recipes.sort();
-        recipes.dedup();
-        crate::data::fs::private_files::write_private_json_atomic(&path, &recipes, || Ok(()))
-            .map_err(|e| invalid(e.to_string()))?;
-        // Generated recipes are host preparation. A deliberate git add -f can
-        // still publish one, but committing ordinary agent leftovers cannot.
-        let common = engines
-            .git_engine
-            .git_common_dir(session.git_root())
-            .map_err(|e| invalid(e.to_string()))?;
-        let exclude = common.join("info/exclude");
-        let mut content = std::fs::read_to_string(&exclude).unwrap_or_default();
-        content.push('\n');
-        content.push_str(&generated.join("\n"));
-        content.push('\n');
-        crate::data::fs::config_file::write_config_file_within(&common, &exclude, &content)
-            .map_err(|e| invalid(e.to_string()))?;
+        let (git, root, private_dir) = (
+            engines.git_engine.clone(),
+            session.git_root().to_path_buf(),
+            private_dir.to_path_buf(),
+        );
+        off_executor(move || record_generated_recipes(&git, &root, &private_dir, &generated))
+            .await?;
     }
     Ok(())
+}
+
+/// Run blocking filesystem or Git work on the blocking pool with owned
+/// inputs. A dropped caller does not abort it: the work finishes on its own
+/// and reports to nobody, so a half-written file is never left behind.
+pub(super) async fn off_executor<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, WorkerEngineError> + Send + 'static,
+) -> Result<T, WorkerEngineError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| WorkerEngineError::Io(format!("lease preparation failed: {e}")))?
+}
+
+/// Remember the recipes generated for this lease (the private list the push
+/// step carries into its isolated Git metadata) and keep them out of ordinary
+/// commits through the checkout's `info/exclude`.
+fn record_generated_recipes(
+    git: &crate::engine::git::GitEngine,
+    root: &std::path::Path,
+    private_dir: &std::path::Path,
+    generated: &[String],
+) -> Result<(), WorkerEngineError> {
+    let invalid = |e: String| WorkerEngineError::Invalid(e);
+    let path = private_dir.join("generated-recipes");
+    let mut recipes: Vec<String> = crate::data::fs::private_files::read_private_json(&path)
+        .map_err(|e| invalid(e.to_string()))?
+        .unwrap_or_default();
+    recipes.extend(generated.iter().cloned());
+    recipes.sort();
+    recipes.dedup();
+    crate::data::fs::private_files::write_private_json_atomic(&path, &recipes, || Ok(()))
+        .map_err(|e| invalid(e.to_string()))?;
+    // Generated recipes are host preparation. A deliberate git add -f can
+    // still publish one, but committing ordinary agent leftovers cannot.
+    let common = git.git_common_dir(root).map_err(WorkerEngineError::from)?;
+    let exclude = common.join("info/exclude");
+    let mut content = std::fs::read_to_string(&exclude).unwrap_or_default();
+    content.push('\n');
+    content.push_str(&generated.join("\n"));
+    content.push('\n');
+    crate::data::fs::config_file::write_config_file_within(&common, &exclude, &content)
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(())
+}
+
+/// WI 0142 responsiveness: definition resolution, existence checks and the
+/// info/exclude edit run off the executor. Barriers order every step.
+#[cfg(test)]
+mod responsiveness_tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    /// A held filesystem job leaves the one executor thread free; the work
+    /// owns its inputs, so a dropped (cancelled) caller lets it finish.
+    #[tokio::test(flavor = "current_thread")]
+    async fn held_lease_io_leaves_the_executor_free_and_survives_cancellation() {
+        let held = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let (done, done_rx) = std::sync::mpsc::channel::<()>();
+        let job = {
+            let (held, release) = (held.clone(), release.clone());
+            tokio::spawn(async move {
+                off_executor(move || {
+                    held.wait();
+                    release.wait();
+                    done.send(()).unwrap();
+                    Ok(())
+                })
+                .await
+            })
+        };
+        let at_barrier = held.clone();
+        tokio::task::spawn_blocking(move || at_barrier.wait())
+            .await
+            .unwrap();
+        // Another request still progresses while the I/O is held.
+        assert_eq!(tokio::spawn(async { 3 }).await.unwrap(), 3);
+        job.abort();
+        assert!(job.await.unwrap_err().is_cancelled());
+        let release_job = release.clone();
+        tokio::task::spawn_blocking(move || release_job.wait())
+            .await
+            .unwrap();
+        tokio::task::spawn_blocking(move || done_rx.recv().unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// A panic in the work is a typed I/O error, not a hang or an unwind.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_job_is_reported_as_a_typed_io_error() {
+        let error = off_executor::<()>(|| panic!("disk gone"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, WorkerEngineError::Io(_)), "{error:?}");
+    }
+
+    /// The exclude edit keeps the generated list and appends once per recipe.
+    #[tokio::test(flavor = "current_thread")]
+    async fn generated_recipes_are_excluded_without_the_executor() {
+        let sandbox = awman_test_support::TestSandbox::for_test(
+            awman_test_support::TestCase::component(
+                "command::worker::provision::responsiveness_tests::generated_recipes_are_excluded_without_the_executor",
+            ),
+        );
+        let repo = awman_test_support::fixtures::RepoBuilder::new(&sandbox, "repo")
+            .file("README.md", "x")
+            .init();
+        let private = sandbox.work().join("private");
+        std::fs::create_dir_all(&private).unwrap();
+        let values: std::collections::BTreeMap<String, String> = sandbox
+            .env()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        // Match the binary's native Git containment setup; without it
+        // Windows correctly refuses to spawn Git.
+        #[cfg(windows)]
+        crate::engine::git::transport::install_windows_spawn(awman_host_shims::spawn_git);
+        let git = Arc::new(crate::engine::git::GitEngine::with_env(
+            crate::data::config::env::EnvSnapshot::from_full_env(values),
+        ));
+        let (root, private_dir) = (repo.path().to_path_buf(), private.clone());
+        let generated = vec!["/.awman/Dockerfile.claude".to_string()];
+        off_executor(move || record_generated_recipes(&git, &root, &private_dir, &generated))
+            .await
+            .unwrap();
+        let list: Vec<String> =
+            serde_json::from_slice(&std::fs::read(private.join("generated-recipes")).unwrap())
+                .unwrap();
+        assert_eq!(list, ["/.awman/Dockerfile.claude"]);
+        let exclude = std::fs::read_to_string(repo.path().join(".git/info/exclude")).unwrap();
+        assert!(exclude.contains("/.awman/Dockerfile.claude"), "{exclude}");
+        sandbox.finish();
+    }
 }

@@ -112,7 +112,7 @@ pub enum HostError {
 }
 
 impl HostError {
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> &str {
         match self {
             Self::NotFound | Self::UnknownTab | Self::UnknownDialog => "not_found",
             Self::InvalidAnnotation(_) => AnnotationError::CODE,
@@ -215,12 +215,18 @@ impl InstanceOpener for StartupOpener {
             executor,
         } = request;
         let argv = argv_strings(&env);
-        let overrides = ConfigOverrides::parse_set_args(&set_args_from_argv(&argv))
-            .map_err(|error| CommandError::Other(format!("invalid --set: {error}")))?;
+        let overrides =
+            ConfigOverrides::parse_set_args(&set_args_from_argv(&argv)).map_err(|error| {
+                CommandError::InvalidFlagValue {
+                    command: vec![],
+                    flag: "set".into(),
+                    reason: error.to_string(),
+                }
+            })?;
         let cwd = env.cwd().to_path_buf();
         let outcome = crate::command::startup::Startup::new(Vec::new())
             .run_with_overrides(cwd, env.clone(), overrides)
-            .map_err(|error| CommandError::Other(format!("{error:#}")))?;
+            .map_err(crate::command::startup::command_error)?;
         let mut notices: Vec<String> = outcome.messages().to_vec();
         notices.extend(outcome.notices().iter().cloned());
         let fatal = outcome.fatal_runtime_error;
@@ -1203,7 +1209,13 @@ impl EngineInstanceHost {
                 Ok(outbox) => self.dispatch_presenter_events(&id, outbox),
                 Err(error) => {
                     self.end_unwelcomed(&hosted, QuitReason::NeverAttached);
-                    return Err(AttachRefusal::StartFailed(error.to_string()));
+                    return Err(AttachRefusal::StartFailed(
+                        crate::command::error::RelayedError {
+                            code: error.code().into(),
+                            exit_code: i32::from(error.exit_code()),
+                            message: error.to_string(),
+                        },
+                    ));
                 }
             }
             let welcomed = {
@@ -1391,13 +1403,13 @@ impl EngineInstanceHost {
     ) -> Result<Outbox, CommandError> {
         let (env, stale, roots) = if hello.kind == FrontendKindWire::Web {
             let contexts = self.launch_contexts();
-            let id = hello
-                .launch_context
-                .as_ref()
-                .ok_or_else(|| CommandError::Other("missing launch_context".into()))?;
-            let (env, stale) = contexts
-                .resolve_env(id)
-                .map_err(|e| CommandError::Other(e.to_string()))?;
+            let id = hello.launch_context.as_ref().ok_or_else(|| {
+                CommandError::InvalidRequest(
+                    "missing launch_context; choose a launch context before opening a web instance"
+                        .into(),
+                )
+            })?;
+            let (env, stale) = contexts.resolve_env(id).map_err(CommandError::from)?;
             (env, stale, contexts.roots())
         } else {
             (
@@ -1613,9 +1625,12 @@ impl EngineInstanceHost {
             // WI 0045: the binding decides the directory; `dir` is ignored.
             let supports = from.is_none_or(|f| hosted.state().frontend_supports_projects(f));
             if !supports || kind == TabKindWire::Squad {
-                return Err(HostError::Command(CommandError::Other(
-                    "project tabs need a frontend that acknowledged the projects capability".into(),
-                )));
+                return Err(HostError::Command(
+                    CommandError::NativeCapabilityUnavailable(
+                        "project tabs need a frontend that acknowledged the projects capability"
+                            .into(),
+                    ),
+                ));
             }
             instance.open_project_tab(
                 super::OpenProjectTabRequest {
@@ -1649,9 +1664,7 @@ impl EngineInstanceHost {
                 dir
             };
             if kind == TabKindWire::Squad {
-                let session = instance
-                    .open_squad_session()
-                    .map_err(|e| CommandError::Other(e.to_string()))?;
+                let session = instance.open_squad_session().map_err(CommandError::from)?;
                 instance.opened(session, false, size)
             } else {
                 instance.open_tab_with_startup(
@@ -3430,5 +3443,88 @@ mod workflow_dialog_contracts {
             );
         }
         assert!(saw_delta, "a capable viewer gets the description delta");
+    }
+}
+
+#[cfg(test)]
+mod error_propagation_tests {
+    use super::test_support::{host, web_primary_hello, RefusingOpener};
+    use super::*;
+
+    #[tokio::test]
+    async fn web_start_requires_a_context_and_retains_context_refusals() {
+        let opener = Arc::new(RefusingOpener::default());
+        let host = host(opener.clone());
+        let id = host.create_instance(Annotations::new()).unwrap();
+        let hosted = host.find(&id).unwrap();
+        let mut hello = web_primary_hello();
+        hello.launch_context = None;
+        let error = host
+            .start_instance(&hosted, &hello, false)
+            .await
+            .err()
+            .expect("web startup must refuse this context");
+        assert_eq!(
+            (error.code(), error.exit_code(), error.http_status()),
+            ("invalid_request", 2, 400)
+        );
+        hello.launch_context = Some(crate::data::ids::LaunchContextId::new());
+        let error = host
+            .start_instance(&hosted, &hello, false)
+            .await
+            .err()
+            .expect("web startup must refuse this context");
+        assert_eq!(
+            (error.code(), error.exit_code(), error.http_status()),
+            ("not_found", 4, 404)
+        );
+        assert_eq!(opener.opened.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn startup_opener_classifies_invalid_set_as_invalid_usage() {
+        use awman_test_support::{TestCase, TestSandbox};
+        let sandbox = TestSandbox::for_test(TestCase::component("command::instance::host::error_propagation_tests::startup_opener_classifies_invalid_set_as_invalid_usage"));
+        let env = EnvSnapshot::from_full_env(
+            sandbox
+                .env()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect(),
+        )
+        .with_invocation(
+            sandbox.work().to_path_buf(),
+            vec!["awman".into(), "--set".into(), "invalid-key=value".into()],
+        );
+        let opener = StartupOpener::new(Arc::new(super::super::frontend::PlainPresentation));
+        let result = opener.open(OpenInstanceRequest {
+            kind: FrontendKindWire::Tui,
+            input_available: false,
+            id: InstanceId::new(),
+            env,
+            term_size: crate::data::frontend_protocol::TermSize { cols: 80, rows: 24 },
+            catalogue: CommandCatalogue::get(),
+            hub: Arc::new(TerminalHub::new(Default::default())),
+            executor: None,
+        });
+        let error = result
+            .err()
+            .expect("invalid --set must fail before runtime startup");
+        assert_eq!(
+            (
+                error.code(),
+                error.exit_code(),
+                error.http_status(),
+                error.stage()
+            ),
+            ("invalid_flag_value", 2, 400, "preflight")
+        );
+        assert!(error.to_string().contains("--set"));
+        sandbox.finish();
     }
 }

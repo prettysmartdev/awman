@@ -16,6 +16,48 @@ use awman_test_support::fixtures::RepoBuilder;
 use std::path::Path;
 
 #[test]
+fn unknown_discovery_without_a_home_skill_directory_still_refuses_competitors() {
+    use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
+    let w = World::new("engine::project::skills::unknown_discovery_without_a_home_skill_directory_still_refuses_competitors");
+    let project = w.create("Unknown", SetupSource::Project);
+    let mut session = w.tab(project.metadata.id, None, Some("src"));
+    ProjectSessionBinder::new(&w.store(), &w.git())
+        .with_env(&w.env)
+        .pin_for_invocation(&mut session, &BindingAuthorizer::LocalOwner)
+        .unwrap();
+    let mut def = awman::engine::agent::first_party::first_party("codex").unwrap();
+    def.skills_mount = None;
+    def.repo_skill_discovery = None;
+    let request = OverlayRequest {
+        agent: Some(AgentName::new("codex").unwrap()),
+        definition: Some(std::sync::Arc::new(def)),
+        ..Default::default()
+    };
+    let engine = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(w.s.home()));
+    for root in [&w.api, &w.web, &w.api.join("src")] {
+        let skills = root.join(".agents/skills/unselected");
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::write(skills.join("SKILL.md"), "unselected").unwrap();
+        let preflight = awman::command::project::skills::preflight(
+            &session,
+            request.definition.as_deref().unwrap(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            preflight.contains("skill_delivery_unsupported"),
+            "{preflight}"
+        );
+        let error = engine
+            .build_scoped_profile_overlays(&session, &request, None, &[], None)
+            .expect_err("unknown discovery must not become disabled isolation")
+            .to_string();
+        assert!(error.contains("skill_delivery_unsupported"), "{error}");
+        std::fs::remove_dir_all(root.join(".agents")).unwrap();
+    }
+}
+
+#[test]
 fn required_skills_refuse_an_agent_without_native_delivery() {
     let s = crate::support::sandbox(
         "engine::project::skills::required_skills_refuse_an_agent_without_native_delivery",

@@ -71,6 +71,9 @@ fn duplicate_switch(flags: &[&str]) -> ModeSelector {
 /// The fields every first-party entry shares; each arm overrides the rest.
 fn base(name: &str, display_name: &str) -> AgentDefinition {
     AgentDefinition {
+        // First-party project support is decided by `additional_dirs` and
+        // the prompt delivery below, never by this custom-definition switch.
+        projects: true,
         additional_dirs: match name {
             "claude" | "codex" | "copilot" | "antigravity" => {
                 AdditionalDirsMode::Flag("--add-dir".into())

@@ -86,6 +86,55 @@ impl AgentDefinitions {
     }
 }
 
+/// The definitions a workflow run's admission admitted, by agent (WI 0142):
+/// what the step factory launches every step, retry and `on_failure`
+/// remediation from, and the dynamic leader with, instead of reading the
+/// definition files again mid-run. Cheap to clone and owned, so it moves
+/// into blocking work.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AdmittedDefinitions(std::sync::Arc<HashMap<AgentName, ResolvedAgent>>);
+
+impl AdmittedDefinitions {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&AgentName, &ResolvedAgent)> {
+        self.0.iter()
+    }
+
+    /// Image-only prerequisites may name an agent the workflow never launches.
+    /// Resolve only those here; admitted agents always retain their snapshot.
+    pub(crate) async fn resolve_for(
+        &self,
+        engines: &Engines,
+        session: &Session,
+        agent: &AgentName,
+    ) -> Result<ResolvedAgent, EngineError> {
+        match self.get(agent) {
+            Some(definition) => Ok(definition),
+            None => {
+                engines
+                    .agent_engine
+                    .resolve_definition_off_executor(session, agent)
+                    .await
+            }
+        }
+    }
+    /// The definitions `agents` were admitted with
+    /// ([`WorkflowAdmission::check`]); an agent without one is skipped.
+    pub(crate) fn of(agents: &[WorkflowAgent]) -> Self {
+        Self(std::sync::Arc::new(
+            agents
+                .iter()
+                .filter_map(|a| Some((a.agent.clone(), a.definition.clone()?)))
+                .collect(),
+        ))
+    }
+
+    /// `agent`'s admitted definition, or `None` for an agent this run did
+    /// not admit.
+    pub(crate) fn get(&self, agent: &AgentName) -> Option<ResolvedAgent> {
+        self.0.get(agent).cloned()
+    }
+}
+
 /// Whether the caller may use owner-local settings profiles, and the
 /// command's own profile when it may.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,6 +238,9 @@ pub(crate) struct WorkflowAgent {
     pub model_requested: bool,
     /// The settings profile it runs in.
     pub settings_profile: Option<SettingsProfileName>,
+    /// The definition admission judged it by (WI 0142), set once the agent
+    /// is admitted: every launch of it builds from this snapshot.
+    pub definition: Option<ResolvedAgent>,
 }
 
 impl WorkflowAgent {
@@ -207,6 +259,7 @@ impl WorkflowAgent {
             access,
             model_requested,
             settings_profile,
+            definition: None,
         }
     }
 }
@@ -232,6 +285,11 @@ pub(crate) struct WorkflowAdmission<'a> {
     /// warning is shown once per agent per invocation, however many steps,
     /// offers or repair attempts admit it.
     acp_fallback_warned: Mutex<HashSet<AgentName>>,
+    /// Every definition this admission admitted, by agent: the snapshot each
+    /// launch of the run builds from ([`Self::admitted_definitions`]). A later
+    /// admission of the same agent (a repaired generated workflow) reuses
+    /// the original snapshot.
+    admitted: Mutex<HashMap<AgentName, ResolvedAgent>>,
 }
 
 impl<'a> WorkflowAdmission<'a> {
@@ -256,12 +314,24 @@ impl<'a> WorkflowAdmission<'a> {
             config,
             collected: OnceLock::new(),
             acp_fallback_warned: Mutex::new(HashSet::new()),
+            admitted: Mutex::new(HashMap::new()),
         })
     }
 
     /// The flags every workflow of the invocation runs with.
     pub(crate) fn flags(&self) -> &ExecWorkflowCommandFlags {
         self.flags
+    }
+
+    /// Every definition this admission has admitted so far: what the run's
+    /// launches build from.
+    pub(crate) fn admitted_definitions(&self) -> AdmittedDefinitions {
+        AdmittedDefinitions(std::sync::Arc::new(
+            self.admitted
+                .lock()
+                .expect("admitted definitions lock")
+                .clone(),
+        ))
     }
 
     /// The access every agent of the run is admitted and launched with.
@@ -341,6 +411,7 @@ impl<'a> WorkflowAdmission<'a> {
                     access,
                     model_requested: launched.model().is_some() || default_model,
                     settings_profile: profile.cloned(),
+                    definition: None,
                 })
             })
             .collect()
@@ -353,7 +424,23 @@ impl<'a> WorkflowAdmission<'a> {
         &self,
         agents: impl IntoIterator<Item = AgentName>,
     ) -> Result<AgentDefinitions, CommandError> {
-        AgentDefinitions::resolve(self.engines, self.session, agents).await
+        let admitted = self.admitted_definitions();
+        let agents: Vec<_> = agents.into_iter().collect();
+        let mut definitions = AgentDefinitions::resolve(
+            self.engines,
+            self.session,
+            agents
+                .iter()
+                .filter(|name| admitted.get(name).is_none())
+                .cloned(),
+        )
+        .await?;
+        for agent in agents {
+            if let Some(definition) = admitted.get(&agent) {
+                definitions.0.insert(agent, Ok(definition));
+            }
+        }
+        Ok(definitions)
     }
 
     /// The definitions of every agent `launched` names
@@ -395,13 +482,13 @@ impl<'a> WorkflowAdmission<'a> {
         // of every overlay list, with the command's `--overlay`s, so none can
         // reach a repository an entry omits.
         preflight_project_workflow(workflow, self.session, &self.overlays)?;
-        let agents = self.agents_of(workflow, launched)?;
+        let mut agents = self.agents_of(workflow, launched)?;
         workflow.validate_concurrent_profiles(
             self.default_agent(),
             self.profiles.command_profile(),
             self.config.max_concurrent_steps(),
         )?;
-        self.check_agents(&agents, definitions, sink)?;
+        self.check_agents(&mut agents, definitions, sink)?;
         self.check_project(&agents)?;
         Ok(agents)
     }
@@ -425,14 +512,19 @@ impl<'a> WorkflowAdmission<'a> {
         self.check_runtime(None)?;
         LaunchPolicy::for_session(self.session)
             .require_context_scopes(&self.collected_overlays()?.context_overlays)?;
-        self.check_agents(std::slice::from_ref(leader), definitions, sink)
+        self.check_agents(&mut [leader.clone()], definitions, sink)
             .map_err(|error| origin.attribute(error))?;
-        self.check_agents(offered, definitions, sink)?;
+        self.check_agents(&mut offered.to_vec(), definitions, sink)?;
         if self.session.project_membership().is_none() {
             return Ok(());
         }
-        let Some(plan) =
-            resolve_workflow_plan(self.engines, self.session, self.access.plan(), &[], &[])?
+        let Some(plan) = resolve_workflow_plan(
+            self.engines,
+            self.session,
+            self.access.plan(),
+            &[],
+            &AdmittedDefinitions::default(),
+        )?
         else {
             return Ok(());
         };
@@ -440,15 +532,25 @@ impl<'a> WorkflowAdmission<'a> {
             self.access.plan(),
             &self.engines.agent_engine,
         );
-        // Workflow agents run over stdio (workflow admission).
-        let preflight = |agent: &WorkflowAgent| {
-            crate::command::project::launch_plan::preflight_project_agent(
+        // Workflow agents run over stdio (workflow admission), each checked
+        // by the definition it was just admitted with.
+        let admitted = self.admitted_definitions();
+        let preflight = |agent: &WorkflowAgent| match admitted.get(&agent.agent) {
+            Some(definition) => crate::command::project::launch_plan::preflight_project_definition(
+                &plan,
+                &engine,
+                self.session,
+                &agent.agent,
+                &definition,
+                crate::data::config::agents::LaunchMode::Stdio,
+            ),
+            None => crate::command::project::launch_plan::preflight_project_agent(
                 &plan,
                 &engine,
                 self.session,
                 &agent.agent,
                 crate::data::config::agents::LaunchMode::Stdio,
-            )
+            ),
         };
         preflight(leader).map_err(|error| origin.attribute(error))?;
         offered.iter().try_for_each(preflight)
@@ -526,13 +628,49 @@ impl<'a> WorkflowAdmission<'a> {
         if self.session.project_membership().is_none() {
             return Ok(());
         }
-        resolve_workflow_plan(
+        let Some(plan) = resolve_workflow_plan(
             self.engines,
             self.session,
             self.access.plan(),
             &[],
-            &workflow_launch_agents(agents),
-        )?;
+            &AdmittedDefinitions::default(),
+        )?
+        else {
+            return Ok(());
+        };
+        let engine = crate::command::commands::workspace_access::agent_engine_for(
+            self.access.plan(),
+            &self.engines.agent_engine,
+        );
+        // Every agent the run can launch (steps, parallel branches and
+        // `on_failure` remediations), each judged by the definition it was
+        // just admitted with, before any setup command runs: a definition
+        // that opted out of projects (`workspace.projects = false`) or
+        // cannot receive the project context refuses here. Workflow agents
+        // run over stdio.
+        let admitted = self.admitted_definitions();
+        for agent in workflow_launch_agents(agents) {
+            let mode = crate::data::config::agents::LaunchMode::Stdio;
+            match admitted.get(&agent) {
+                Some(definition) => {
+                    crate::command::project::launch_plan::preflight_project_definition(
+                        &plan,
+                        &engine,
+                        self.session,
+                        &agent,
+                        &definition,
+                        mode,
+                    )?
+                }
+                None => crate::command::project::launch_plan::preflight_project_agent(
+                    &plan,
+                    &engine,
+                    self.session,
+                    &agent,
+                    mode,
+                )?,
+            }
+        }
         Ok(())
     }
 
@@ -546,12 +684,13 @@ impl<'a> WorkflowAdmission<'a> {
     /// one that does not follows `agents.acpFallback`, warned once per agent.
     fn check_agents(
         &self,
-        agents: &[WorkflowAgent],
+        agents: &mut [WorkflowAgent],
         definitions: &mut AgentDefinitions,
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
         let engine = &self.engines.agent_engine;
-        for a in agents {
+        for a in agents.iter_mut() {
+            let mut admitted = None;
             let mut admit = || -> Result<LaunchModeDecision, CommandError> {
                 let resolved = definitions.take(&a.agent)?;
                 let launch = match LaunchPolicy::resolve_launch_mode(
@@ -598,6 +737,7 @@ impl<'a> WorkflowAdmission<'a> {
                         self.engines.runtime.as_ref(),
                     )?;
                 }
+                admitted = Some(resolved);
                 Ok(launch)
             };
             let launch = admit().map_err(|e| name_refusal(e, &a.label))?;
@@ -612,6 +752,13 @@ impl<'a> WorkflowAdmission<'a> {
                     level: MessageLevel::Warning,
                     text: format!("workflow: {}", LaunchPolicy::acp_fallback_warning(&a.agent)),
                 });
+            }
+            if let Some(definition) = admitted {
+                self.admitted
+                    .lock()
+                    .expect("admitted definitions lock")
+                    .insert(a.agent.clone(), definition.clone());
+                a.definition = Some(definition);
             }
         }
         Ok(())
@@ -640,6 +787,7 @@ fn policy_request<'r>(
         launch: LaunchModeDecision::Stdio,
         non_interactive: flags.non_interactive,
         model_requested,
+        allow_docker: flags.allow_docker,
     }
 }
 

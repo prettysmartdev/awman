@@ -691,7 +691,58 @@ pipeline as one module. A caller describes *what* it wants as a
    (130); the tail undoes the worktrees, leases and profile already made.
 3. **Start** (`Prepared -> Started`). Checks for cancellation (a launch
    cancelled while preparing starts nothing), then resolves the paradigm
-   options, checks a queued job's mount union against them, and builds.
+   options from the admitted definition, checks a queued job's mount union
+   against them, and builds. The build is never raced against cancellation:
+   it runs to completion, and only then does the start gate
+   (`launch::start_gate`) decide. A launch cancelled by then disposes of the
+   built instance, reports no launch facts and starts no transport (no
+   terminal session, ACP channel or automation run); the tail settles
+   prelaunch worktrees as for any cancel and the outcome is `Aborted` (130).
+   A disposal that cannot be confirmed is reported as a warning, never as a
+   removal. The same gate guards authoring sessions and the dynamic leader.
+
+**Admitted definition snapshot.** Admission resolves the agent's definition
+once (`ResolvedAgent`, an `Arc` of the definition plus its approved ping
+program) and every later stage of that invocation receives the same value:
+project preflight, image readiness, option resolution and the build
+(`BuildRequest.definition`). Nothing re-resolves the agent by name after
+admission, so a definition edited, re-approved or toggled between admission
+and launch cannot combine with the policy it was judged under. A queued job
+additionally refuses (`ConfigChanged`) unless the admitted definition equals
+the job's frozen definition snapshot. Workflows hold one admitted definition
+per agent name for the invocation (steps, `on_failure` agents, generated or
+resumed workflows, dynamic leaders and squads all read it). Image recipe refresh,
+image readiness and post-worktree capability checks use that same snapshot;
+admitting a generated workflow reuses definitions already admitted for its pool.
+Only an agent the
+run never admitted, such as the merge-fix agent chosen at merge-back, is
+resolved at launch and judged there by the same validator.
+
+**Admission capability validator.** Whether a definition can deliver what a
+launch asks for is decided by one pure function,
+`AgentDefinition::validate_capabilities`, over the launch's capabilities
+(paradigm, runtime, launch mode, non-interactive, model, plan, yolo, auto,
+`--allow-docker`, workspace access). `resolve_agent_policy` ends with it, so
+every admission (chat, `exec prompt`, workflow steps and remediations, dynamic
+leaders and their pool, squads, audits, authoring) refuses before any
+worktree, lease, profile, image, credential, setup command or container
+exists. The runtime-boundary check the option builders still run is the same
+function plus checks that need the final argv. Refusals are typed: ACP on a
+sandbox runtime is `UnsupportedOnRuntime`, and a mode a definition cannot
+deliver is `AgentModeUnsupported`.
+
+**Project context fallback for custom agents.** The project section is
+delivered through the agent's declared system-prompt delivery. A custom
+definition with no delivery (no `[system_prompt]` table, or
+`delivery = "none"`) is not refused: awman prepends the same rendered context
+once, followed by a `---` line and the unchanged task, to the launch's first
+prompt: the interactive seed, the headless task, or the first ACP
+`session/prompt`. With no task the context is the seed; over ACP it waits for
+the first prompt and is never a turn of its own. Composing it twice adds
+nothing, and a native resume does not repeat it. awman never invents a
+provider flag for it. First-party adapters without a delivery, and delivery
+modes whose transport cannot carry the section (argv delivery over ACP,
+`agents-md` without a declared directory flag), still fail preflight.
 4. **Run** (`Started -> Ran`). Stdio and both automation routes take the
    agent's terminal I/O through `begin_agent_session` and release it through
    `finish_agent_session` after the output drained, on every path including
@@ -1247,6 +1298,17 @@ Lowest to highest:
   actual setup paths and whether they are writable. It is composed with, never instead of, the
   existing global, repo, workflow and custom sections. A named-project launch whose agent cannot
   receive it, or cannot reach every required directory, fails preflight.
+- **Custom-agent eligibility.** `workspace.projects` (default `true`, also
+  when `[workspace]` is omitted) is the only named-project opt-out for a custom
+  agent. `false` refuses every named-project launch before preparation
+  (`agent_projects_disabled`, exit 2, HTTP 409), including single-repository
+  projects and setup audits and `on_failure` agents; Default sessions are
+  unaffected. `workspace.additional_dirs` only says how the CLI learns about the
+  other mounted directories: `flag` passes the declared flag once per
+  directory, `unrestricted` and an omitted or legacy `unsupported` pass nothing
+  (the repositories are mounted and the agent reads them). A custom ACP agent
+  receives the roots as the session's `cwd` and `additionalDirectories`.
+  First-party adapters keep their own `additional_dirs` support.
 - A session in a named project that reaches the engine without a plan is refused. A runtime that
   cannot mount the complete selected set (currently Docker Sandboxes) refuses the launch before any
   agent starts; awman never drops a repository on its own and no common ancestor is mounted. Only

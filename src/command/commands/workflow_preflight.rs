@@ -728,6 +728,7 @@ impl crate::engine::image_prep::ImagePreparationSink for StepImageSink<'_, '_> {
 /// [`ensure_agent_image`]. Squad task workspaces use their `squad-<slug>`
 /// stem through the ordinary named tags. A fired `cancel` stops the builds
 /// and ends the refresh with [`CommandError::Aborted`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn refresh_stale_workflow_images(
     engines: &Engines,
     session: &Session,
@@ -735,14 +736,24 @@ pub(crate) async fn refresh_stale_workflow_images(
     cancel: &tokio_util::sync::CancellationToken,
     sink: &mut dyn UserMessageSink,
     build_output: Option<&mut dyn BuildOutputTarget>,
+    definitions: &crate::command::commands::workflow_admission::AdmittedDefinitions,
 ) -> Result<crate::engine::agent::image_freshness::StaleImageRefresh, CommandError> {
     until_cancelled(
         cancel,
-        refresh_stale_images(engines, session, agents, cancel, sink, build_output),
+        refresh_stale_images(
+            engines,
+            session,
+            agents,
+            cancel,
+            sink,
+            build_output,
+            definitions,
+        ),
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn refresh_stale_images(
     engines: &Engines,
     session: &Session,
@@ -750,6 +761,7 @@ async fn refresh_stale_images(
     cancel: &tokio_util::sync::CancellationToken,
     sink: &mut dyn UserMessageSink,
     build_output: Option<&mut dyn BuildOutputTarget>,
+    definitions: &crate::command::commands::workflow_admission::AdmittedDefinitions,
 ) -> Result<crate::engine::agent::image_freshness::StaleImageRefresh, CommandError> {
     use crate::engine::agent::image_freshness::SessionImageInputs;
     if session.lease_images().is_some()
@@ -769,10 +781,7 @@ async fn refresh_stale_images(
     for agent in &agents {
         let name =
             crate::data::session::AgentName::new(agent.as_str()).map_err(EngineError::Data)?;
-        let definition = engines
-            .agent_engine
-            .resolve_definition_off_executor(session, &name)
-            .await?;
+        let definition = definitions.resolve_for(engines, session, &name).await?;
         let sync =
             crate::engine::agent::provision_agent_dockerfile(&definition, &recipes, &project_tag)
                 .await?;
@@ -861,6 +870,7 @@ pub(crate) async fn prepare_workflow_images_at(
 /// project-owned setup an image failure is mapped exactly as a launch maps
 /// it ([`crate::command::project::agent_launch::image_error`]); a fired
 /// `cancel` stops the build and ends with [`CommandError::Aborted`].
+#[cfg(test)]
 pub(crate) async fn ensure_agent_image(
     engines: &Engines,
     agent: &str,
@@ -868,7 +878,16 @@ pub(crate) async fn ensure_agent_image(
     cancel: &tokio_util::sync::CancellationToken,
     sink: &mut dyn UserMessageSink,
 ) -> Result<(), CommandError> {
-    ensure_agent_image_with_build_output(engines, agent, session, cancel, sink, None).await
+    ensure_agent_image_with_build_output(
+        engines,
+        agent,
+        session,
+        cancel,
+        sink,
+        None,
+        &Default::default(),
+    )
+    .await
 }
 
 /// [`ensure_agent_image`] with the raw build output optionally redirected to a
@@ -881,15 +900,18 @@ pub(crate) async fn ensure_agent_image_with_build_output(
     cancel: &tokio_util::sync::CancellationToken,
     sink: &mut dyn UserMessageSink,
     build_output: Option<&mut dyn BuildOutputTarget>,
+    definitions: &crate::command::commands::workflow_admission::AdmittedDefinitions,
 ) -> Result<(), CommandError> {
     let name = crate::data::session::AgentName::new(agent).map_err(EngineError::Data)?;
+    let definition = definitions.resolve_for(engines, session, &name).await?;
     let mut sink = StepImageSink { sink, build_output };
     let ready = async {
         engines
             .agent_engine
-            .ensure_agent_image(
+            .ensure_agent_image_from(
                 session,
                 &name,
+                Some(&definition),
                 crate::engine::agent::ImageReadiness::WorkflowStep,
                 cancel,
                 &mut sink,

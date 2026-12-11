@@ -64,8 +64,11 @@ fn a_dismissed_dockerfile_question_skips_and_headless_still_creates() {
     for typed in [
         vec![key(KeyCode::Esc)],
         line(""),
-        line("2").into_iter().chain([key(KeyCode::Esc)]).collect(),
-        line("2").into_iter().chain(line("")).collect(),
+        line("2")
+            .into_iter()
+            .chain([key(KeyCode::Esc)])
+            .collect::<Vec<_>>(),
+        line("2").into_iter().chain(line("")).collect::<Vec<_>>(),
     ] {
         let _keys = ScriptedKeys::install(typed.clone());
         assert_eq!(
@@ -89,6 +92,30 @@ fn a_dismissed_dockerfile_question_skips_and_headless_still_creates() {
     );
 }
 
+#[test]
+fn local_init_work_items_uses_the_shared_optional_text_prompts() {
+    use crate::data::config::work_items::WorkItemsConfig;
+    use crate::engine::init::frontend::InitFrontend;
+    let mut cli = interactive_cli();
+    let _keys = ScriptedKeys::install(
+        line("aspec/items")
+            .into_iter()
+            .chain(line(""))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        cli.ask_work_items_setup().unwrap(),
+        Some(WorkItemsConfig {
+            dir: Some("aspec/items".into()),
+            template: None,
+            ..WorkItemsConfig::default()
+        })
+    );
+
+    let _keys = ScriptedKeys::install(line(""));
+    assert_eq!(cli.ask_work_items_setup().unwrap(), None);
+}
+
 /// A relayed list (`ListPicker`) has no default row: an empty line or Esc
 /// dismisses, a typo asks again, and only a listed number picks.
 #[test]
@@ -108,7 +135,7 @@ fn a_relayed_list_never_picks_a_row_for_the_person() {
                 .into_iter()
                 .chain(line("9"))
                 .chain(line("2"))
-                .collect(),
+                .collect::<Vec<_>>(),
             DialogResponse::Index(1),
         ),
         (line("1"), DialogResponse::Index(0)),

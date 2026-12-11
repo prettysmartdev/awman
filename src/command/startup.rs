@@ -170,3 +170,34 @@ impl StartupOutcome {
         &self.notices
     }
 }
+
+/// Preserve the classified source beneath anyhow's startup context chain.
+pub(crate) fn command_error(error: anyhow::Error) -> crate::command::error::CommandError {
+    use crate::command::error::CommandError;
+    let message = format!("{error:#}");
+    let error = match error.downcast::<CommandError>() {
+        Ok(error) => {
+            return CommandError::Startup {
+                message,
+                source: Box::new(error),
+            }
+        }
+        Err(error) => error,
+    };
+    let error = match error.downcast::<EngineError>() {
+        Ok(error) => {
+            return CommandError::Startup {
+                message,
+                source: Box::new(error.into()),
+            }
+        }
+        Err(error) => error,
+    };
+    match error.downcast::<DataError>() {
+        Ok(error) => CommandError::Startup {
+            message,
+            source: Box::new(error.into()),
+        },
+        Err(_) => CommandError::Other(message),
+    }
+}

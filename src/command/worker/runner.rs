@@ -41,6 +41,15 @@ pub(super) fn failed(stage: &str, code: &str, message: String) -> CommandResult 
         ..Default::default()
     }
 }
+pub(super) fn worker_failure(error: &WorkerEngineError) -> CommandResult {
+    let mut result = failed(error.stage(), error.code(), error.to_string());
+    result.exit_code = Some(i32::from(error.exit_code()));
+    if error.exit_code() == 130 {
+        result.outcome = Some(CommandStatusKind::Cancelled);
+    }
+    result
+}
+
 fn cancelled(mut result: CommandResult) -> CommandResult {
     result.outcome = Some(CommandStatusKind::Cancelled);
     result.exit_code = Some(130);
@@ -395,20 +404,29 @@ impl LeasePostProcess for PushStage {
         // The isolated Git index has its own info/exclude. Carry only the
         // host's private list of provisioned recipes into that metadata.
         let recipes = self.workspace.private_dir().join("generated-recipes");
-        if recipes.exists() {
-            let content =
-                crate::data::fs::private_files::read_private_json::<Vec<String>>(&recipes)
-                    .map(|recipes| recipes.unwrap_or_default().join("\n"));
-            match content.and_then(|content| {
+        let carried = {
+            let git = git.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                if !recipes.exists() {
+                    return Ok(());
+                }
+                let content =
+                    crate::data::fs::private_files::read_private_json::<Vec<String>>(&recipes)
+                        .map(|recipes| recipes.unwrap_or_default().join("\n"))
+                        .map_err(|e| e.to_string())?;
                 crate::data::fs::config_file::write_config_file_within(
                     git.metadata_dir(),
                     &git.metadata_dir().join("info/exclude"),
                     &format!("{content}\n"),
                 )
-            }) {
-                Ok(()) => {}
-                Err(error) => return failed("push", "push_failed", error.to_string()),
-            }
+                .map_err(|e| e.to_string())
+            })
+            .await
+        };
+        match carried {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return failed("push", "push_failed", error),
+            Err(error) => return failed("push", "push_failed", error.to_string()),
         }
         // Commit leftovers only through the isolated host metadata, while the
         // same cancellation/expiry guard bounds every subprocess.
@@ -614,18 +632,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
             .await;
             let (mut result, _output_dir) = match execution {
                 Ok(Ok(value)) => value,
-                Ok(Err(error)) => {
-                    let (stage, code) = if let WorkerEngineError::Context { code, .. } = &error {
-                        ("preflight", *code)
-                    } else if matches!(error, WorkerEngineError::GitAuth { .. }) {
-                        ("git_auth", "git_auth_failed")
-                    } else if matches!(error, WorkerEngineError::Invalid(_)) {
-                        ("preflight", "setup_failed")
-                    } else {
-                        ("setup", "setup_failed")
-                    };
-                    (failed(stage, code, error.to_string()), None)
-                }
+                Ok(Err(error)) => (worker_failure(&error), None),
                 Err(_) => (
                     failed("step", "internal", "lease execution task panicked".into()),
                     None,
@@ -805,7 +812,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
             crate::engine::error::EngineError::GitAuth {
                 operation, remote, ..
             } => WorkerEngineError::GitAuth { operation, remote },
-            error => invalid(error),
+            error => WorkerEngineError::from(error),
         })?;
         if active.control.cancelled().is_cancelled() {
             return Err(WorkerEngineError::LeaseLost);

@@ -18,11 +18,12 @@ impl PrerequisitePreflight {
         };
         self.remote(remote).ok().flatten()
     }
-    /// The root's current branch; a plain-directory root has none.
-    fn current_branch(&self) -> Option<String> {
+    /// The root's current branch; a plain-directory root has none. A failed
+    /// Git query is its real cause, never "detached" or "no branch".
+    fn current_branch(&self) -> Result<Option<String>, crate::engine::error::EngineError> {
         match self.options.root {
-            PrerequisiteRoot::Repository => self.sources.git.current_branch(self.repo()),
-            PrerequisiteRoot::Directory => None,
+            PrerequisiteRoot::Repository => self.sources.git.try_current_branch(self.repo()),
+            PrerequisiteRoot::Directory => Ok(None),
         }
     }
     fn remote(&self, remote: &str) -> Result<Option<GitRemoteUrl>, ()> {
@@ -240,33 +241,45 @@ impl PrerequisitePreflight {
             ContainerTool { name } => self.tool(need, name),
             PushedBranch => self.pushed_branch(need),
             NotDetachedHead => {
-                let attached = self.options.worktree_planned
+                let planned = self.options.worktree_planned
                     || self.options.worktree.is_some()
-                    || matches!(self.options.session_type, Some(SessionType::Remote { ref branch, .. }) if !branch.trim().is_empty())
-                    || self.current_branch().is_some();
-                if attached {
-                    Self::check(
+                    || matches!(self.options.session_type, Some(SessionType::Remote { ref branch, .. }) if !branch.trim().is_empty());
+                let attached = if planned {
+                    Ok(true)
+                } else {
+                    self.current_branch().map(|branch| branch.is_some())
+                };
+                let detached = match attached {
+                    Ok(false) if self.options.root == PrerequisiteRoot::Repository => {
+                        self.sources.git.try_is_detached_head(self.repo())
+                    }
+                    _ => Ok(false),
+                };
+                match (attached, detached) {
+                    (Ok(true), _) => Self::check(
                         need,
                         PrerequisiteStatus::Satisfied,
                         "HEAD is attached to a branch",
                         vec![],
-                    )
-                } else if self.options.root == PrerequisiteRoot::Repository
-                    && self.sources.git.is_detached_head(self.repo())
-                {
-                    Self::check(
+                    ),
+                    (Ok(false), Ok(true)) => Self::check(
                         need,
                         PrerequisiteStatus::Missing,
                         "HEAD is detached; select or create a branch before pushing",
                         vec![Remediation::Continue, Remediation::Abort],
-                    )
-                } else {
-                    Self::check(
+                    ),
+                    (Err(error), _) | (_, Err(error)) => Self::check(
+                        need,
+                        PrerequisiteStatus::Unknown,
+                        format!("could not determine the current branch: {error}"),
+                        vec![],
+                    ),
+                    (Ok(false), Ok(false)) => Self::check(
                         need,
                         PrerequisiteStatus::Unknown,
                         "could not determine the current branch",
                         vec![],
-                    )
+                    ),
                 }
             }
         };
@@ -881,10 +894,29 @@ impl PrerequisitePreflight {
                             && step.index < pr.index
                     })
             });
-        let upstream = self
-            .current_branch()
-            .and_then(|branch| self.sources.git.branch_upstream(self.repo(), &branch))
-            .is_some();
+        let upstream = if ordered_push {
+            Ok(false)
+        } else {
+            self.current_branch().and_then(|branch| match branch {
+                Some(branch) => self
+                    .sources
+                    .git
+                    .try_branch_upstream(self.repo(), &branch)
+                    .map(|upstream| upstream.is_some()),
+                None => Ok(false),
+            })
+        };
+        let upstream = match upstream {
+            Ok(upstream) => upstream,
+            Err(error) => {
+                return Self::check(
+                    need,
+                    PrerequisiteStatus::Unknown,
+                    format!("could not determine the branch upstream: {error}"),
+                    vec![],
+                )
+            }
+        };
         if ordered_push || upstream {
             Self::check(
                 need,

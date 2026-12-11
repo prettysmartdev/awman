@@ -908,6 +908,7 @@ mod stale_images {
                 &token,
                 &mut Seen::default(),
                 None,
+                &Default::default(),
             )
             .await
         });
@@ -971,6 +972,7 @@ mod stale_images {
                 &Default::default(),
                 &mut first_seen,
                 None,
+                &Default::default(),
             )
             .await
         });
@@ -996,6 +998,7 @@ mod stale_images {
                 &Default::default(),
                 &mut second_seen,
                 None,
+                &Default::default(),
             )
             .await
         });
@@ -1051,6 +1054,7 @@ mod stale_images {
             &Default::default(),
             &mut seen,
             Some(&mut output),
+            &Default::default(),
         )
         .await
         .unwrap();

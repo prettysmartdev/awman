@@ -1032,9 +1032,9 @@ async fn ctrl_c_at_a_command_question_aborts_instead_of_answering() {
                 .collect(),
             dismiss_label: "Keep it".into(),
         },
-        Q::KindSelect {
+        Q::ListPicker {
             title: "Work item kind".into(),
-            options: vec![("1".into(), "Feature".into())],
+            items: vec!["Feature".into()],
         },
         Q::TextInput {
             title: "Commit message".into(),

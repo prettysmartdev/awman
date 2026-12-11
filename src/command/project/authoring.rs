@@ -45,7 +45,7 @@ use crate::command::commands::launch_policy::{
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::command::launch::LaunchReportFrontend;
-use crate::command::project::launch_plan::{admit_launch_plan, LaunchPlanRequest};
+use crate::command::project::launch_plan::{admit_launch_plan_for, LaunchPlanRequest};
 use crate::data::agent_policy::ResolvedAgentPolicy;
 use crate::data::config::LaunchMode;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
@@ -193,6 +193,9 @@ pub struct PreparedAuthoring {
     pub project: Option<AdmittedAuthoring>,
     /// What the policy step decided.
     policy: AgentPolicyOutcome,
+    /// The definition the policy step judged (WI 0142): the image, options
+    /// and build come from it.
+    definition: crate::engine::agent::ResolvedAgent,
 }
 
 impl PreparedAuthoring {
@@ -204,6 +207,11 @@ impl PreparedAuthoring {
     /// The policy step's decision, reported by the build step.
     pub fn policy(&self) -> ResolvedAgentPolicy {
         self.policy.policy
+    }
+
+    /// The admitted definition every later stage builds from.
+    pub fn definition(&self) -> crate::engine::agent::ResolvedAgent {
+        self.definition.clone()
     }
 
     /// Bind run options to the admission: the admitted plan (a named
@@ -296,8 +304,11 @@ pub async fn prepare_authoring(
     let other_guest_paths = request.other_guest_paths;
     // The policy refuses through the outer error; a named project's
     // admission refusal is carried out separately to be reported as such.
-    let (policy, project) = crate::command::launch::off_executor(move || {
-        let policy = LaunchPolicy::for_session(&session_for).resolve_agent_policy(
+    let (policy, project, definition) = crate::command::launch::off_executor(move || {
+        let definition = engines_for
+            .agent_engine
+            .resolve_definition(&session_for, &agent_for)?;
+        let policy = LaunchPolicy::resolve_agent_policy_for(
             AgentPolicyRequest {
                 agent: &agent_for,
                 plan: false,
@@ -307,17 +318,20 @@ pub async fn prepare_authoring(
                 launch: LaunchModeDecision::Stdio,
                 non_interactive: modes.non_interactive,
                 model_requested: modes.model_requested,
+                allow_docker: modes.allow_docker,
             },
+            &definition,
             &engines_for.agent_engine,
         )?;
         let project = admit_authoring(
             &engines_for,
             &session_for,
             &agent_for,
+            &definition,
             access,
             other_guest_paths,
         );
-        Ok((policy, project))
+        Ok((policy, project, definition))
     })
     .await
     .map_err(|e| report(frontend, e))?;
@@ -334,6 +348,7 @@ pub async fn prepare_authoring(
         agent,
         project,
         policy,
+        definition,
     })
 }
 
@@ -342,6 +357,7 @@ fn admit_authoring(
     engines: &Engines,
     session: &Session,
     agent: &AgentName,
+    definition: &crate::engine::agent::ResolvedAgent,
     access: WorkspaceAccess,
     other_guest_paths: Vec<PathBuf>,
 ) -> Result<Option<AdmittedAuthoring>, CommandError> {
@@ -349,7 +365,7 @@ fn admit_authoring(
         return Ok(None);
     }
     let pin = session.project().ok_or(CommandError::ProjectPlanMissing)?;
-    let plan = admit_launch_plan(
+    let plan = admit_launch_plan_for(
         session,
         &engines.agent_engine,
         &engines.git_engine,
@@ -359,6 +375,7 @@ fn admit_authoring(
             other_guest_paths,
             checkouts: &[],
         },
+        Some(definition),
         LaunchMode::Stdio,
     )?
     .ok_or(CommandError::ProjectPlanMissing)?;
