@@ -332,6 +332,13 @@ fn owned_in_ps_listing(listing: &str, root: &Path, uid: u32, me: u32) -> Vec<(u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run with the default root choice. These tests themselves run under
+    /// a runner whose AWMAN_TEST_TMPROOT is already nested, so they must not
+    /// inherit it: one more runner level would not fit a guest socket.
+    fn run_for(home: &Path) -> Result<Run> {
+        Run::for_roots(home.to_owned(), None, &std::env::temp_dir())
+    }
     #[test]
     fn canary_detects_changed_content_and_new_paths() {
         let d = tempfile::tempdir().unwrap();
@@ -342,13 +349,13 @@ mod tests {
     #[test]
     fn unrelated_editor_writes_do_not_mask_or_create_application_leaks() {
         let home = tempfile::tempdir().unwrap();
-        let run = Run::for_home(home.path().to_owned()).unwrap();
+        let run = run_for(home.path()).unwrap();
         std::fs::create_dir(home.path().join(".editor")).unwrap();
         std::fs::write(home.path().join(".editor/session.log"), "activity").unwrap();
         run.finish().unwrap();
 
         std::fs::create_dir_all(home.path().join(".awman/builtin/sandboxes/a/runtime")).unwrap();
-        let run = Run::for_home(home.path().to_owned()).unwrap();
+        let run = run_for(home.path()).unwrap();
         std::fs::write(
             home.path()
                 .join(".awman/builtin/sandboxes/a/runtime/heartbeat.json"),
@@ -358,7 +365,7 @@ mod tests {
         run.finish().unwrap();
 
         for path in [".gitconfig", ".config/git/config"] {
-            let run = Run::for_home(home.path().to_owned()).unwrap();
+            let run = run_for(home.path()).unwrap();
             let target = home.path().join(path);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::write(target, "test leaked into operator state").unwrap();
@@ -412,7 +419,7 @@ mod tests {
     /// hygiene-allow(H2): Inspects a Command environment without executing it.
     fn child_environment_uses_private_roots_and_retains_toolchain_paths() {
         let home = tempfile::tempdir().unwrap();
-        let run = Run::for_home(home.path().to_owned()).unwrap();
+        let run = run_for(home.path()).unwrap();
         let mut c = Command::new("cargo");
         c.env("PATH", "/pinned-tools:/system-tools");
         run.apply(&mut c);
@@ -472,7 +479,7 @@ mod tests {
     /// hygiene-allow(H2): Seeds an owned leaked child to test the runner's external sweep; explicitly reaps it even on assertion failure.
     fn run_sweep_reaps_only_its_own_leaked_child() {
         let home = tempfile::tempdir().unwrap();
-        let run = Run::for_home(home.path().to_owned()).unwrap();
+        let run = run_for(home.path()).unwrap();
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", "printf 'ready\\n'; IFS= read -r release"])
@@ -525,7 +532,7 @@ garbage line
     /// hygiene-allow(H2): Seeds an owned child and drops the run without finish (an early-error path); explicitly reaps it even on assertion failure.
     fn dropping_an_unfinished_run_still_stops_its_owned_processes() {
         let home = tempfile::tempdir().unwrap();
-        let run = Run::for_home(home.path().to_owned()).unwrap();
+        let run = run_for(home.path()).unwrap();
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", "printf 'ready\\n'; IFS= read -r release"])
