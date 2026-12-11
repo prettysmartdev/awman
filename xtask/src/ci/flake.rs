@@ -232,13 +232,20 @@ mod tests {
     fn an_empty_hunt_is_an_error_not_a_pass() {
         let d = tempfile::tempdir().unwrap();
         let out = d.path().join("r.md");
-        assert!(run(&[
+        let result = run(&[
             "--in".into(),
             d.path().to_string_lossy().into_owned(),
             "--out".into(),
-            out.to_string_lossy().into_owned()
+            out.to_string_lossy().into_owned(),
+            "--runs".into(),
+            "5".into(),
         ])
-        .is_err());
+        .unwrap();
+        assert_eq!(result, ExitCode::FAILURE);
+        let report = std::fs::read_to_string(out).unwrap();
+        assert!(report.contains("0/5 complete passing repetitions"));
+        assert!(report.contains("run5: incomplete or nonpassing"));
+        assert!(!report.contains("No intermittent or failing tests"));
     }
 
     #[test]
