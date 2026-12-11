@@ -40,6 +40,13 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
 }
 
 fn restore_mirrors(mut input: Value, mirrors: Value) -> Result<Value> {
+    // `docker info` can encode an empty mirror slice as null. This is an API
+    // snapshot, not daemon policy: restore it explicitly as [] to clear ours.
+    let mirrors = if mirrors.is_null() {
+        json!([])
+    } else {
+        mirrors
+    };
     ensure!(
         mirrors
             .as_array()
@@ -102,11 +109,17 @@ mod tests {
             restore_mirrors(original.clone(), json!([])).unwrap(),
             expected
         );
+        assert_eq!(
+            restore_mirrors(original.clone(), Value::Null).unwrap(),
+            expected,
+            "Docker's null snapshot means no configured mirrors"
+        );
         expected["registry-mirrors"] = json!(["https://existing.example/"]);
         assert_eq!(
             restore_mirrors(original, json!(["https://existing.example/"])).unwrap(),
             expected
         );
         assert!(restore_mirrors(json!({}), json!([false])).is_err());
+        assert!(restore_mirrors(json!({}), json!({})).is_err());
     }
 }

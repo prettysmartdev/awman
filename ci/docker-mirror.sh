@@ -27,7 +27,8 @@ wait_mirrors() {
         if docker info --format '{{json .RegistryConfig.Mirrors}}' | \
             perl -MJSON::PP -0777 -e '
                 open my $f,"<",$ARGV[0] or die $!;
-                my $want=decode_json(<$f>);my $got=decode_json(<STDIN>);
+                # Docker serializes its empty Go slice as null on some engines.
+                my $want=decode_json(<$f>) // [];my $got=decode_json(<STDIN>) // [];
                 s{/$}{} for @$want, @$got;
                 exit(JSON::PP->new->canonical->encode($want) ne JSON::PP->new->canonical->encode($got));
             ' "$expected"; then return; fi
