@@ -599,10 +599,18 @@ garbage line
             .tempdir_in("/tmp")
             .unwrap();
         let ambient = std::env::temp_dir();
-        let good = base.path().join("ok");
-        std::fs::create_dir(&good).unwrap();
-        let run = Run::for_roots(home.path().to_owned(), Some(good.as_os_str()), &ambient).unwrap();
-        assert!(run.root.path().starts_with(&good), "explicit root honoured");
+        // macOS's /private/tmp leaves no room to nest the valid root in `base`.
+        let good = super::super::temp_root::short_job_root().unwrap();
+        let run = Run::for_roots(
+            home.path().to_owned(),
+            Some(good.path().as_os_str()),
+            &ambient,
+        )
+        .unwrap();
+        assert!(
+            run.root.path().starts_with(good.path()),
+            "explicit root honoured"
+        );
 
         let file = base.path().join("file");
         std::fs::write(&file, "").unwrap();
