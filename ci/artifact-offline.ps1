@@ -30,6 +30,8 @@ try {
     if (-not (Test-Path $compiler)) { throw "BLOCKED[msvc-compiler]: $compiler is unavailable" }
     $linker = Join-Path $compilerDir "link.exe"
     if (-not (Test-Path $linker)) { throw "BLOCKED[msvc-linker]: $linker is unavailable" }
+    $scanner = Join-Path $compilerDir "dumpbin.exe"
+    if (-not (Test-Path $scanner)) { throw "BLOCKED[dependency-scanner]: native dumpbin.exe is unavailable" }
     # The hosted runner's Git Bash PATH has its own tools first. Make MSVC's
     # compiler and tools available to C build scripts in isolated test runs.
     $env:PATH = "$compilerDir;$env:PATH"
@@ -92,7 +94,7 @@ try {
     if ($rule.Enabled -ne "True" -or $rule.Action -ne "Block" -or $filter.Program -ne $exe) {
         throw "BLOCKED[offline]: exact executable rule not active"
     }
-    $env:AWMAN_TEST_HOST_RESOURCES = "offline=windows-firewall"
+    $env:AWMAN_TEST_HOST_RESOURCES = "offline=windows-firewall,dependency-scanner=$scanner"
     $status = 0
     foreach ($suite in $Suites.Split(',')) {
         # pwsh on hosted Windows does not define HOME. Use the same private

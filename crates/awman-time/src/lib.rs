@@ -247,9 +247,32 @@ impl<Tz> fmt::Debug for DateTime<Tz> {
         f.write_str(&self.to_rfc3339_opts(SecondsFormat::AutoSi, true))
     }
 }
-impl<Tz> fmt::Display for DateTime<Tz> {
+/// Historical text rendering distinguishes UTC's name from numeric offsets.
+pub trait DisplayZone {
+    const UTC_NAME: bool;
+}
+impl DisplayZone for Utc {
+    const UTC_NAME: bool = true;
+}
+impl DisplayZone for Local {
+    const UTC_NAME: bool = false;
+}
+impl DisplayZone for FixedOffset {
+    const UTC_NAME: bool = false;
+}
+impl<Tz: DisplayZone> fmt::Display for DateTime<Tz> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_rfc3339())
+        let rfc = self.to_rfc3339();
+        let timestamp = rfc[..rfc.len() - 6].replace('T', " ");
+        let offset = self.inner.offset().to_string();
+        let label = if Tz::UTC_NAME {
+            "UTC"
+        } else if self.inner.offset().seconds_past_minute() == 0 {
+            &offset[..6]
+        } else {
+            &offset
+        };
+        write!(f, "{timestamp} {label}")
     }
 }
 impl<Tz, Z> PartialEq<DateTime<Z>> for DateTime<Tz> {
@@ -486,6 +509,40 @@ impl NaiveDateTimeExt for NaiveDateTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn historical_display_and_subsecond_rounding_match_independent_old_vectors() {
+        for (raw, display, millis, formatted) in [
+            (
+                "1969-12-31T23:59:59.999999999Z",
+                "1969-12-31 23:59:59.999999999 UTC",
+                -1,
+                "23:59:59.999",
+            ),
+            (
+                "2026-01-02T03:04:05.100Z",
+                "2026-01-02 03:04:05.100 UTC",
+                1_767_323_045_100,
+                "03:04:05.100",
+            ),
+            (
+                "2026-01-02T03:04:05.123456789+02:30",
+                "2026-01-02 00:34:05.123456789 UTC",
+                1_767_314_045_123,
+                "00:34:05.123",
+            ),
+        ] {
+            let at: DateTime = raw.parse().unwrap();
+            assert_eq!(at.to_string(), display);
+            assert_eq!(at.timestamp_millis(), millis);
+            assert_eq!(at.format("%H:%M:%S%.3f"), formatted);
+        }
+        assert_eq!(
+            DateTime::parse_from_rfc3339("2026-01-02T03:04:05.123456789+02:30")
+                .unwrap()
+                .to_string(),
+            "2026-01-02 03:04:05.123456789 +02:30"
+        );
+    }
     #[test]
     fn historical_timestamp_json_and_precision_are_preserved() {
         // Existing JSON/database/API values emitted by chrono 0.4.45. Compare
