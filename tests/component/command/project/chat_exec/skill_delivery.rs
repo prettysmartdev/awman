@@ -90,22 +90,141 @@ async fn a_project_enabled_custom_agent_without_discovery_knowledge_refuses_befo
     }
 }
 
-#[tokio::test]
-async fn primary_secondary_worktree_and_nested_skills_keep_the_selected_source() {
-    check_source(SetupSource::PrimaryRepo).await;
+/// A launch target: the tab's primary repository slug and subdirectory.
+type Target = (Option<&'static str>, Option<&'static str>);
+const PRIMARY: Target = (None, None);
+const WEB: Target = (Some("web"), None);
+const WEB_NESTED: Target = (Some("web"), Some("src/nested"));
+
+/// The matrix is split so its cells run in parallel: one test per command in
+/// the original checkouts, and per command and target in a session worktree
+/// (each worktree launch creates real checkouts). Every overlay runs in each.
+mod primary_secondary_worktree_and_nested_skills_keep_the_selected_source {
+    use super::*;
+    const SOURCE: SetupSource = SetupSource::PrimaryRepo;
+
+    #[tokio::test]
+    async fn chat_in_the_checkout() {
+        let id = "command::project::chat_exec::skill_delivery::primary_secondary_worktree_and_nested_skills_keep_the_selected_source::chat_in_the_checkout";
+        check_source(SOURCE, false, false, &[PRIMARY, WEB, WEB_NESTED], id).await;
+    }
+
+    #[tokio::test]
+    async fn exec_in_the_checkout() {
+        let id = "command::project::chat_exec::skill_delivery::primary_secondary_worktree_and_nested_skills_keep_the_selected_source::exec_in_the_checkout";
+        check_source(SOURCE, false, true, &[PRIMARY, WEB, WEB_NESTED], id).await;
+    }
+
+    mod chat_in_a_session_worktree {
+        use super::*;
+        #[tokio::test]
+        async fn primary() {
+            let id = "command::project::chat_exec::skill_delivery::primary_secondary_worktree_and_nested_skills_keep_the_selected_source::chat_in_a_session_worktree::primary";
+            check_source(SOURCE, true, false, &[PRIMARY], id).await;
+        }
+
+        #[tokio::test]
+        async fn web() {
+            let id = "command::project::chat_exec::skill_delivery::primary_secondary_worktree_and_nested_skills_keep_the_selected_source::chat_in_a_session_worktree::web";
+            check_source(SOURCE, true, false, &[WEB], id).await;
+        }
+
+        #[tokio::test]
+        async fn web_nested() {
+            let id = "command::project::chat_exec::skill_delivery::primary_secondary_worktree_and_nested_skills_keep_the_selected_source::chat_in_a_session_worktree::web_nested";
+            check_source(SOURCE, true, false, &[WEB_NESTED], id).await;
+        }
+    }
+
+    mod exec_in_a_session_worktree {
+        use super::*;
+        #[tokio::test]
+        async fn primary() {
+            let id = "command::project::chat_exec::skill_delivery::primary_secondary_worktree_and_nested_skills_keep_the_selected_source::exec_in_a_session_worktree::primary";
+            check_source(SOURCE, true, true, &[PRIMARY], id).await;
+        }
+
+        #[tokio::test]
+        async fn web() {
+            let id = "command::project::chat_exec::skill_delivery::primary_secondary_worktree_and_nested_skills_keep_the_selected_source::exec_in_a_session_worktree::web";
+            check_source(SOURCE, true, true, &[WEB], id).await;
+        }
+
+        #[tokio::test]
+        async fn web_nested() {
+            let id = "command::project::chat_exec::skill_delivery::primary_secondary_worktree_and_nested_skills_keep_the_selected_source::exec_in_a_session_worktree::web_nested";
+            check_source(SOURCE, true, true, &[WEB_NESTED], id).await;
+        }
+    }
 }
 
-#[tokio::test]
-async fn project_owned_setup_keeps_the_selected_source_across_checkouts_and_overlays() {
-    check_source(SetupSource::Project).await;
+mod project_owned_setup_keeps_the_selected_source_across_checkouts_and_overlays {
+    use super::*;
+    const SOURCE: SetupSource = SetupSource::Project;
+
+    #[tokio::test]
+    async fn chat_in_the_checkout() {
+        let id = "command::project::chat_exec::skill_delivery::project_owned_setup_keeps_the_selected_source_across_checkouts_and_overlays::chat_in_the_checkout";
+        check_source(SOURCE, false, false, &[PRIMARY, WEB, WEB_NESTED], id).await;
+    }
+
+    #[tokio::test]
+    async fn exec_in_the_checkout() {
+        let id = "command::project::chat_exec::skill_delivery::project_owned_setup_keeps_the_selected_source_across_checkouts_and_overlays::exec_in_the_checkout";
+        check_source(SOURCE, false, true, &[PRIMARY, WEB, WEB_NESTED], id).await;
+    }
+
+    mod chat_in_a_session_worktree {
+        use super::*;
+        #[tokio::test]
+        async fn primary() {
+            let id = "command::project::chat_exec::skill_delivery::project_owned_setup_keeps_the_selected_source_across_checkouts_and_overlays::chat_in_a_session_worktree::primary";
+            check_source(SOURCE, true, false, &[PRIMARY], id).await;
+        }
+
+        #[tokio::test]
+        async fn web() {
+            let id = "command::project::chat_exec::skill_delivery::project_owned_setup_keeps_the_selected_source_across_checkouts_and_overlays::chat_in_a_session_worktree::web";
+            check_source(SOURCE, true, false, &[WEB], id).await;
+        }
+
+        #[tokio::test]
+        async fn web_nested() {
+            let id = "command::project::chat_exec::skill_delivery::project_owned_setup_keeps_the_selected_source_across_checkouts_and_overlays::chat_in_a_session_worktree::web_nested";
+            check_source(SOURCE, true, false, &[WEB_NESTED], id).await;
+        }
+    }
+
+    mod exec_in_a_session_worktree {
+        use super::*;
+        #[tokio::test]
+        async fn primary() {
+            let id = "command::project::chat_exec::skill_delivery::project_owned_setup_keeps_the_selected_source_across_checkouts_and_overlays::exec_in_a_session_worktree::primary";
+            check_source(SOURCE, true, true, &[PRIMARY], id).await;
+        }
+
+        #[tokio::test]
+        async fn web() {
+            let id = "command::project::chat_exec::skill_delivery::project_owned_setup_keeps_the_selected_source_across_checkouts_and_overlays::exec_in_a_session_worktree::web";
+            check_source(SOURCE, true, true, &[WEB], id).await;
+        }
+
+        #[tokio::test]
+        async fn web_nested() {
+            let id = "command::project::chat_exec::skill_delivery::project_owned_setup_keeps_the_selected_source_across_checkouts_and_overlays::exec_in_a_session_worktree::web_nested";
+            check_source(SOURCE, true, true, &[WEB_NESTED], id).await;
+        }
+    }
 }
 
-async fn check_source(source: SetupSource) {
-    let w = World::new(if source == SetupSource::PrimaryRepo {
-        "command::project::chat_exec::skill_delivery::primary_secondary_worktree_and_nested_skills_keep_the_selected_source"
-    } else {
-        "command::project::chat_exec::skill_delivery::project_owned_setup_keeps_the_selected_source_across_checkouts_and_overlays"
-    });
+async fn check_source(
+    source: SetupSource,
+    worktree: bool,
+    exec: bool,
+    targets: &[Target],
+    id: &'static str,
+) {
+    let w = World::new(id);
     let project = w.create(
         if source == SetupSource::Project {
             "Owned"
@@ -177,122 +296,113 @@ async fn check_source(source: SetupSource) {
         .chain((source == SetupSource::PrimaryRepo).then(|| w.web.join(".claude/skills")))
         .collect();
     let before: Vec<_> = trees.iter().map(|p| files(p)).collect();
-    for worktree in [false, true] {
-        for (primary, subdir) in [
-            (None, None),
-            (Some("web"), None),
-            (Some("web"), Some("src/nested")),
-        ] {
-            for overlay in [None, Some("skill(*)"), Some("skill(guide),skill(extra)")] {
-                for exec in [false, true] {
-                    let mut session = w.tab(project.metadata.id, primary, subdir);
-                    awman::command::project::session::ProjectSessionBinder::new(
-                        &w.store(),
-                        &w.git(),
-                    )
-                    .with_env(&w.env)
-                    .pin_for_invocation(
-                        &mut session,
-                        &awman::command::project::session::BindingAuthorizer::LocalOwner,
-                    )
-                    .unwrap();
-                    prepared(&mut session);
-                    let runtime = Arc::new(Runtime::new());
-                    let e = engines(&w.s, &session, runtime.clone());
-                    let mut launch_flags = flags();
-                    launch_flags.overlay = overlay.into_iter().map(str::to_string).collect();
-                    launch_flags.session_worktree =
-                        worktree.then(|| SessionWorktreeTarget::Branch(branch.into()));
-                    let result = if exec {
-                        ExecPromptCommand::new(
-                            ExecPromptCommandFlags {
-                                prompt: Some("review".into()),
-                                session: launch_flags,
-                                ..Default::default()
-                            },
-                            e,
-                            session,
-                        )
-                        .run_with_frontend(Box::new(frontend("exec prompt")))
-                        .await
-                    } else {
-                        ChatCommand::new(launch_flags, e, session)
-                            .run_with_frontend(Box::new(frontend("chat")))
-                            .await
-                    };
-                    let context = format!("{source:?}/{primary:?}/{subdir:?}/worktree={worktree}/{overlay:?}/exec={exec}");
-                    let error = result.unwrap_err();
-                    assert!(
-                        error.to_string().contains("captured project launch"),
-                        "{context}: {error}"
-                    );
-                    let launches = runtime.launches.lock().unwrap();
-                    let launch = launches.last().expect(&context);
-                    // The recording backend validates before capture. A
-                    // failed build can then clean up attempt-owned secondary
-                    // worktrees; inspect retained carriers and mount specs.
-                    let carrier = launch
+    for &(primary, subdir) in targets {
+        for overlay in [None, Some("skill(*)"), Some("skill(guide),skill(extra)")] {
+            let mut session = w.tab(project.metadata.id, primary, subdir);
+            awman::command::project::session::ProjectSessionBinder::new(&w.store(), &w.git())
+                .with_env(&w.env)
+                .pin_for_invocation(
+                    &mut session,
+                    &awman::command::project::session::BindingAuthorizer::LocalOwner,
+                )
+                .unwrap();
+            prepared(&mut session);
+            let runtime = Arc::new(Runtime::new());
+            let e = engines(&w.s, &session, runtime.clone());
+            let mut launch_flags = flags();
+            launch_flags.overlay = overlay.into_iter().map(str::to_string).collect();
+            launch_flags.session_worktree =
+                worktree.then(|| SessionWorktreeTarget::Branch(branch.into()));
+            let result = if exec {
+                ExecPromptCommand::new(
+                    ExecPromptCommandFlags {
+                        prompt: Some("review".into()),
+                        session: launch_flags,
+                        ..Default::default()
+                    },
+                    e,
+                    session,
+                )
+                .run_with_frontend(Box::new(frontend("exec prompt")))
+                .await
+            } else {
+                ChatCommand::new(launch_flags, e, session)
+                    .run_with_frontend(Box::new(frontend("chat")))
+                    .await
+            };
+            let context = format!(
+                "{source:?}/{primary:?}/{subdir:?}/worktree={worktree}/{overlay:?}/exec={exec}"
+            );
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("captured project launch"),
+                "{context}: {error}"
+            );
+            let launches = runtime.launches.lock().unwrap();
+            let launch = launches.last().expect(&context);
+            // The recording backend validates before capture. A
+            // failed build can then clean up attempt-owned secondary
+            // worktrees; inspect retained carriers and mount specs.
+            let carrier = launch
+                .overlays
+                .iter()
+                .find(|m| m.container_path == Path::new("/home/awman/.codex/skills"))
+                .unwrap();
+            assert_eq!(
+                carrier.permission,
+                awman::data::config::overlays::OverlayPermission::ReadOnly
+            );
+            let delivered = files(&carrier.host_path);
+            let expected = if source == SetupSource::PrimaryRepo && primary == Some("web") {
+                "selected web"
+            } else {
+                "selected"
+            };
+            assert_eq!(
+                delivered[Path::new("guide/SKILL.md")],
+                expected.as_bytes(),
+                "{context}"
+            );
+            assert_eq!(
+                delivered[Path::new("guide/helper.txt")],
+                format!("helper: {expected}").as_bytes(),
+                "{context}"
+            );
+            assert_eq!(
+                delivered.len(),
+                if overlay.is_some() { 4 } else { 2 },
+                "{context}: {delivered:?}"
+            );
+            for repo in launch.project_workspace.as_ref().unwrap().plan().repos() {
+                assert_eq!(repo.host_path != repo.original_root, worktree, "{context}");
+                let nested = launch
+                    .working_dir
+                    .as_ref()
+                    .unwrap()
+                    .starts_with(repo.guest_path.join("src/nested"));
+                for ancestor in if nested {
+                    vec!["", "src", "src/nested"]
+                } else {
+                    vec![""]
+                } {
+                    let guest = repo.guest_path.join(ancestor).join(".agents/skills");
+                    let mask_at = launch
                         .overlays
                         .iter()
-                        .find(|m| m.container_path == Path::new("/home/awman/.codex/skills"))
+                        .position(|m| m.container_path == guest)
                         .unwrap();
+                    let root_at = launch
+                        .overlays
+                        .iter()
+                        .position(|m| m.container_path == repo.guest_path)
+                        .unwrap();
+                    assert!(root_at < mask_at, "{context}: parent-first masks");
+                    let mask = &launch.overlays[mask_at];
                     assert_eq!(
-                        carrier.permission,
+                        mask.permission,
                         awman::data::config::overlays::OverlayPermission::ReadOnly
                     );
-                    let delivered = files(&carrier.host_path);
-                    let expected = if source == SetupSource::PrimaryRepo && primary == Some("web") {
-                        "selected web"
-                    } else {
-                        "selected"
-                    };
-                    assert_eq!(
-                        delivered[Path::new("guide/SKILL.md")],
-                        expected.as_bytes(),
-                        "{context}"
-                    );
-                    assert_eq!(
-                        delivered[Path::new("guide/helper.txt")],
-                        format!("helper: {expected}").as_bytes(),
-                        "{context}"
-                    );
-                    assert_eq!(
-                        delivered.len(),
-                        if overlay.is_some() { 4 } else { 2 },
-                        "{context}: {delivered:?}"
-                    );
-                    for repo in launch.project_workspace.as_ref().unwrap().plan().repos() {
-                        assert_eq!(repo.host_path != repo.original_root, worktree, "{context}");
-                        let nested = launch
-                            .working_dir
-                            .as_ref()
-                            .unwrap()
-                            .starts_with(repo.guest_path.join("src/nested"));
-                        for ancestor in if nested {
-                            vec!["", "src", "src/nested"]
-                        } else {
-                            vec![""]
-                        } {
-                            let guest = repo.guest_path.join(ancestor).join(".agents/skills");
-                            let mask_at = launch
-                                .overlays
-                                .iter()
-                                .position(|m| m.container_path == guest)
-                                .unwrap();
-                            let root_at = launch
-                                .overlays
-                                .iter()
-                                .position(|m| m.container_path == repo.guest_path)
-                                .unwrap();
-                            assert!(root_at < mask_at, "{context}: parent-first masks");
-                            let mask = &launch.overlays[mask_at];
-                            assert_eq!(
-                                mask.permission,
-                                awman::data::config::overlays::OverlayPermission::ReadOnly
-                            );
-                            assert!(files(&mask.host_path).is_empty(), "{context}");
-                        }
-                    }
+                    assert!(files(&mask.host_path).is_empty(), "{context}");
                 }
             }
         }
