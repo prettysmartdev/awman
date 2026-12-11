@@ -38,10 +38,9 @@ pub fn prepare(s: &TestSandbox, archive: &Path, agent: &str, body: &str) -> Path
     };
     std::fs::write(
         repo.path().join(".awman/config.json"),
-        serde_json::to_vec(&serde_json::json!({
-            "agents":{"default":agent, "auth":{"mode":"none"}},
-            "overlays":[format!("dir({}:/usr/local/bin/{name}:ro)", synthetic.display())]
-        }))
+        serde_json::to_vec(&super::fixture_config::session_repo(
+            agent, name, &synthetic,
+        ))
         .unwrap(),
     )
     .unwrap();
@@ -65,10 +64,11 @@ pub fn prepare(s: &TestSandbox, archive: &Path, agent: &str, body: &str) -> Path
     repo.path().to_path_buf()
 }
 pub fn configure(s: &TestSandbox, archive: &Path) {
-    std::fs::write(s.awman_home().join("config.json"), serde_json::to_vec(&serde_json::json!({
-        "agents":{"auth":{"refresh":{"enabled":false}}},
-        "runtime":{"kind":"builtin", "builtin":{"stateDir":state(s), "imageSource":{"type":"archive", "path":archive}, "network":{"mode":"none"}}}
-    })).unwrap()).unwrap();
+    std::fs::write(
+        s.awman_home().join("config.json"),
+        serde_json::to_vec(&super::fixture_config::builtin_global(&state(s), archive)).unwrap(),
+    )
+    .unwrap();
 }
 pub fn exec(
     s: &TestSandbox,

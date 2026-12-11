@@ -1,5 +1,6 @@
 //! Exact candidate bytes only. Never resolves CARGO_BIN_EXE_awman or runs Cargo.
 #![allow(dead_code)]
+pub mod fixture_config;
 pub mod runtime_owned;
 pub mod runtime_smoke;
 pub mod session;

@@ -40,11 +40,12 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
                 .is_empty(),
             "job sweep initialization requires a workflow run identity"
         );
-        let short = if cfg!(target_os = "macos") {
-            Some(crate::test::temp_root::short_apple_root()?)
-        } else {
-            None
-        };
+        // Unix guest sockets do not fit under $RUNNER_TEMP: use a short
+        // private /tmp root, as an explicit AWMAN_TEST_TMPROOT must fit.
+        #[cfg(unix)]
+        let short = Some(crate::test::temp_root::short_job_root()?);
+        #[cfg(not(unix))]
+        let short: Option<tempfile::TempDir> = None;
         let root = if let Some(temp) = &short {
             temp.path().to_path_buf()
         } else {
@@ -114,8 +115,10 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     for l in &leaks {
         eprintln!("LEAK: {l}");
     }
-    if cfg!(target_os = "macos")
-        && root.parent() == Some(Path::new("/private/tmp"))
+    // Remove the short job root that `--init` allocated (canonical /tmp).
+    let short_parent = crate::test::temp_root::short_parent().canonicalize()?;
+    if cfg!(unix)
+        && root.parent() == Some(short_parent.as_path())
         && root
             .file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with("a."))

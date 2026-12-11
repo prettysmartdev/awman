@@ -34,8 +34,10 @@ pub(crate) fn run(hosts: &FakeHosts, job: &SbxSmokeJob) -> Step<SbxSmokeRecord> 
     }
     write_json(&intent, &json!({"id":id,"binding":job.binding.sha256()?}))?;
     hosts.dir.call(format!("sbx-smoke-run {id}"));
-    if hosts.dir.fault(&format!("sbx_smoke:{id}")).as_deref() == Some("crash") {
-        return Err(Stop::new("killed", "interrupted SBX check"));
+    match hosts.dir.fault(&format!("sbx_smoke:{id}")).as_deref() {
+        Some("crash") => return Err(Stop::new("killed", "interrupted SBX check")),
+        Some("error") => return Err(Stop::new("network", format!("connection lost during {id}"))),
+        _ => {}
     }
     let s = hosts.dir.load();
     let script = s.script.sbx_smoke.get(id).cloned().unwrap_or_default();

@@ -107,8 +107,11 @@ fn produce(args: &[String]) -> Result<ExitCode> {
 }
 
 /// Deterministic tar (sorted, mtime 0, uid/gid 0) of a kit directory;
-/// regular files and directories only.
-pub fn kit_pack(dir: &Path, out: &Path) -> Result<()> {
+/// regular files and directories only. Returns the archive size and the
+/// content bytes per top-level entry (WI 0140 §2.6: kit size is measured,
+/// never assumed).
+pub fn kit_pack(dir: &Path, out: &Path) -> Result<KitSize> {
+    let mut size = KitSize::default();
     let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
@@ -129,6 +132,8 @@ pub fn kit_pack(dir: &Path, out: &Path) -> Result<()> {
     for p in files {
         let rel = p.strip_prefix(dir)?.to_string_lossy().replace('\\', "/");
         let bytes = std::fs::read(&p)?;
+        let top = rel.split('/').next().unwrap_or_default().to_string();
+        *size.top_level.entry(top).or_default() += bytes.len() as u64;
         let mut h = tar::Header::new_gnu();
         h.set_size(bytes.len() as u64);
         #[cfg(unix)]
@@ -146,7 +151,15 @@ pub fn kit_pack(dir: &Path, out: &Path) -> Result<()> {
         b.append_data(&mut h, &rel, bytes.as_slice())?;
     }
     b.finish()?;
-    Ok(())
+    size.archive_bytes = std::fs::metadata(out)?.len();
+    Ok(size)
+}
+
+/// Kit archive size, reported by `release kit-pack` into the job log.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize)]
+pub struct KitSize {
+    pub archive_bytes: u64,
+    pub top_level: std::collections::BTreeMap<String, u64>,
 }
 
 /// Every smoke suite of the plan on the exact downloaded bytes.
@@ -266,10 +279,11 @@ pub fn run_cmd(cmd: &str, args: &[String]) -> Result<ExitCode> {
     match cmd {
         "produce" => produce(args),
         "kit-pack" => {
-            kit_pack(
+            let size = kit_pack(
                 Path::new(&flag(args, "--dir")?),
                 Path::new(&flag(args, "--out")?),
             )?;
+            println!("kit-pack: {}", serde_json::to_string(&size)?);
             Ok(ExitCode::SUCCESS)
         }
         "smoke" => smoke(args),
@@ -307,6 +321,10 @@ mod tests {
         kit_pack(&kit, &a).unwrap();
         kit_pack(&kit, &b).unwrap();
         assert_eq!(sha256_file(&a).unwrap(), sha256_file(&b).unwrap());
+        let size = kit_pack(&kit, &tmp.path().join("c.tar")).unwrap();
+        assert_eq!(size.archive_bytes, std::fs::metadata(&a).unwrap().len());
+        assert_eq!(size.top_level["bin"], 1);
+        assert_eq!(size.top_level["kit.json"], 2);
         super::super::native::safe_extract(&a, &tmp.path().join("out")).unwrap();
         assert!(tmp.path().join("out/bin/xtask").is_file());
     }

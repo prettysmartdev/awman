@@ -12,20 +12,12 @@ use std::time::Duration;
 pub fn configure(s: &TestSandbox, repo: &Path, synthetic: &Path, runtime: &str) {
     std::fs::write(
         repo.join(".awman/config.json"),
-        serde_json::to_vec(&json!({
-            "agents":{"default":"claude","auth":{"mode":"none"}},
-            "overlays":[format!("dir({}:/usr/local/bin/claude:ro)", synthetic.display())]
-        }))
-        .unwrap(),
+        serde_json::to_vec(&super::fixture_config::runtime_repo(synthetic)).unwrap(),
     )
     .unwrap();
     std::fs::write(
         s.awman_home().join("config.json"),
-        serde_json::to_vec(&json!({
-            "runtime":{"kind":runtime},
-            "agents":{"auth":{"refresh":{"enabled":false}}}
-        }))
-        .unwrap(),
+        serde_json::to_vec(&super::fixture_config::runtime_global(runtime)).unwrap(),
     )
     .unwrap();
 }

@@ -173,6 +173,85 @@ fn complete(world: &Path, s: &Store, dispatches: usize) -> Vec<String> {
 pub fn scenarios() -> Vec<Scenario> {
     let mut scenarios = vec![
         Scenario {
+            name: "native-staging-collects-other-results",
+            setup: |s| {
+                s.script
+                    .native
+                    .entry("native.linux-x64".into())
+                    .or_default()
+                    .stage_s = 1500;
+            },
+            calls: vec![call(None)],
+            check: |w, s| {
+                let mut e = complete(w, s, 5);
+                let ledger =
+                    super::timing::load_ledgers(
+                        &[w.join(format!("state/{VERSION}/timings.jsonl"))],
+                    )
+                    .unwrap();
+                let at = |id: &str, event: &str| {
+                    ledger
+                        .events
+                        .iter()
+                        .find(|x| {
+                            x.name() == event && x.input.binding.check_id.as_deref() == Some(id)
+                        })
+                        .and_then(|x| x.at())
+                };
+                let docker = at("native.linux-x64-docker", "check.result");
+                let kvm = at("native.linux-x64", "check.start");
+                expect(
+                    &mut e,
+                    docker.zip(kvm).is_some_and(|(d, k)| d < k),
+                    "Docker result was not collected while KVM was staging",
+                );
+                expect(
+                    &mut e,
+                    count(s, "native-run native.linux-x64 ") == 1,
+                    "staged check started more than once",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "runner-unacquired-retry-exhausted",
+            setup: |s| {
+                let mac = s.script.builds.get_mut("awman-macos-arm64").unwrap();
+                mac.queue_s = 901;
+                mac.run_s = 0;
+                mac.fail.insert(1, "unacquired".into());
+                mac.fail.insert(2, "unacquired".into());
+            },
+            calls: vec![call(Some("build-infrastructure"))],
+            check: |w, s| {
+                let mut e = Vec::new();
+                expect(
+                    &mut e,
+                    count(s, "rerun ") == 1,
+                    "acquisition retry was not bounded to one",
+                );
+                expect(
+                    &mut e,
+                    !published(s),
+                    "unacquired runner licensed publication",
+                );
+                let ledger =
+                    super::timing::load_ledgers(
+                        &[w.join(format!("state/{VERSION}/timings.jsonl"))],
+                    )
+                    .unwrap();
+                expect(
+                    &mut e,
+                    ledger
+                        .events
+                        .iter()
+                        .any(|x| x.name() == "hosted.job.unacquired"),
+                    "unacquired runner not recorded",
+                );
+                e
+            },
+        },
+        Scenario {
             name: "experimental-sbx-does-not-gate-release",
             setup: |s| s.script.sbx_unavailable = Some("sbx-identity-missing".into()),
             calls: vec![call(None)],
@@ -1518,6 +1597,17 @@ pub fn run_one(sc: &Scenario, world: &Path, seed: Option<u64>) -> Outcome {
         (sc.setup)(s);
     });
     let start = dir.load().clock;
+    let decision_world = forge_dir::world(world, Arc::new(AtomicBool::new(false)));
+    let decided = start - chrono::Duration::minutes(DECISION_LEAD_MINUTES);
+    super::timing::decision::record_in_world(
+        &decision_world,
+        &world.join("state"),
+        VERSION,
+        "production",
+        &decided.to_rfc3339(),
+        decided,
+    )
+    .expect("modelled preparation decision");
     let initial_source = dir.load().source;
     let initial_head = initial_source.head.clone();
     let mut initial_commits: Vec<_> = initial_source.commits.keys().cloned().collect();
@@ -1817,7 +1907,8 @@ pub fn want(name: &str) -> Option<timing::Want> {
     let w = Want::new;
     Some(match name {
         // Clean paths: COMPLETE critical path over the whole inventory.
-        "clean" | "experimental-sbx-does-not-gate-release" | "verify-retry" => Want::complete(5),
+        "clean" | "experimental-sbx-does-not-gate-release" | "verify-retry" | "native-staging-collects-other-results" => Want::complete(5),
+        "runner-unacquired-retry-exhausted" => w("blocked", "complete", NONE),
         "runtime-sbx-linux-selected-with-explicit-linux-host" => Want::complete(6),
         // Duplicate/reused hosted checkpoints and in-process automatic
         // recovery (failed-only CI rerun, transport retry, lost tag
@@ -1901,10 +1992,10 @@ pub fn want(name: &str) -> Option<timing::Want> {
         // ── Linux SBX release obligation (restored selection, WI 0112) ──
         // Saved-only host: the Mac-only five-check inventory, uninterrupted.
         "runtime-sbx-mac-only-with-saved-linux-host" => Want::complete(5),
-        // A refused admission is its own blocked lineage; the same command
-        // (same DECIDED_AT) then starts the attempt on the original clock.
+        // Admission identity survives a refusal before pinning: its stop and
+        // subsequent invocation remain in the same measured decision lineage.
         "runtime-sbx-linux-export-blocked" | "runtime-sbx-legacy-mac-only-plan-not-widened" => {
-            Want::complete(5)
+            Want { resume: Stopped, ..Want::complete(5) }
         }
         "runtime-sbx-linux-preflight-blocked" => w("blocked", "incomplete", NONE),
         // A blocked Linux check is retained and the resumed check's trace

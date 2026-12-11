@@ -145,11 +145,37 @@ fn measured<T>(ctx: &Ctx, event: &str, binding: Binding, op: impl FnOnce() -> St
     measured_in(ctx, event, binding, parent.as_deref(), op)
 }
 
+/// `measured` with extra data on the end edge (e.g. `collection_delay_ms`).
+fn measured_with<T>(
+    ctx: &Ctx,
+    event: &str,
+    binding: Binding,
+    data: Data,
+    op: impl FnOnce() -> Step<T>,
+) -> Step<T> {
+    let parent = binding
+        .check_id
+        .as_deref()
+        .and_then(|id| check_open(ctx, id, "check"));
+    measured_in_with(ctx, event, binding, parent.as_deref(), data, op)
+}
+
 fn measured_in<T>(
     ctx: &Ctx,
     event: &str,
     binding: Binding,
     parent: Option<&str>,
+    op: impl FnOnce() -> Step<T>,
+) -> Step<T> {
+    measured_in_with(ctx, event, binding, parent, Data::new(), op)
+}
+
+fn measured_in_with<T>(
+    ctx: &Ctx,
+    event: &str,
+    binding: Binding,
+    parent: Option<&str>,
+    data: Data,
     op: impl FnOnce() -> Step<T>,
 ) -> Step<T> {
     let span = ctx.timing_begin(
@@ -180,7 +206,7 @@ fn measured_in<T>(
         span.as_deref(),
         outcome,
         result.as_ref().err().map(|e| e.code.as_str()),
-        Data::new(),
+        data,
     );
     result
 }
@@ -398,7 +424,11 @@ fn jobs_trace(
         let span = job_start(job);
         let metadata = serde_json::json!({ "source_name": job.name, "status": job.status,
             "conclusion": job.conclusion, "runner_name": job.runner_name,
-            "runner_group_name": job.runner_group_name, "runner_labels": job.labels });
+            "runner_group_name": job.runner_group_name, "runner_labels": job.labels,
+            "created_at":job.created_at, "scheduled_at":serde_json::Value::Null,
+            "scheduling_source":"not reported by GitHub Jobs API", "api_started_at":job.started_at,
+            "acquired_at":job.started_at, "completed_at":job.completed_at,
+            "annotations":job.annotations });
         let data = metadata.as_object().unwrap().clone();
         if is_carried(job) || is_skipped(job) {
             // A carried-over marker is stamped with the job's own finish (the
@@ -425,6 +455,50 @@ fn jobs_trace(
                     .datum("job_run_attempt", job.run_attempt)
                     .datum("reason", why),
             );
+            continue;
+        }
+        if job.started_at.is_none() && job.runner_id.unwrap_or(0) == 0 && job.completed_at.is_some()
+        {
+            let annotations = job
+                .annotations
+                .iter()
+                .map(|s| crate::release::preflight::record::safe(s))
+                .collect::<Vec<_>>();
+            events.push(
+                api_event(
+                    "hosted.job.unacquired",
+                    Edge::Instant,
+                    None,
+                    b.clone(),
+                    job.completed_at,
+                    source_ref,
+                )
+                .with_data(data.clone())
+                .datum("created_at", job.created_at.map(|t| t.to_rfc3339()))
+                .datum("scheduled_at", serde_json::Value::Null)
+                .datum("acquired_at", serde_json::Value::Null)
+                .datum("completed_at", job.completed_at.map(|t| t.to_rfc3339()))
+                .datum("annotations", annotations.clone())
+                .datum(
+                    "annotation_sha256",
+                    sha256(&serde_json::to_vec(&annotations).unwrap_or_default()),
+                ),
+            );
+            let wait = format!("{span}:acquisition");
+            for (edge, at) in [(Edge::Begin, job.created_at), (Edge::End, job.completed_at)] {
+                events.push(
+                    api_event(
+                        "hosted.job.acquisition-wait",
+                        edge,
+                        Some(&wait),
+                        b.clone(),
+                        at,
+                        source_ref,
+                    )
+                    .datum("deadline_seconds", 900_u64)
+                    .datum("runner_acquired", false),
+                );
+            }
             continue;
         }
         events.push(
@@ -1201,10 +1275,29 @@ fn report_hosted(ctx: &Ctx) {
             continue;
         };
         let mut detail = format!("{item}: run {id} {link} {}", run.status);
+        if matches!(run.status.as_str(), "queued" | "waiting" | "requested") {
+            let waited = (ctx.w.clock.now() - run.created).num_seconds().max(0);
+            detail.push_str(&format!(
+                "; runner not acquired after {waited} s (acquisition deadline 900 s{})",
+                if waited >= 900 {
+                    "; capacity warning; waiting for GitHub terminal outcome within hosted deadline"
+                } else {
+                    ""
+                }
+            ));
+        }
         if let Some(conclusion) = &run.conclusion {
             detail.push_str(&format!("/{conclusion}"));
         }
         for job in jobs {
+            if job.started_at.is_none() && job.runner_id.is_none() && job.status != "completed" {
+                if let Some(created) = job.created_at {
+                    let wait = (ctx.w.clock.now() - created).num_seconds().max(0);
+                    if wait >= 900 {
+                        detail.push_str(&format!("; {} runner not acquired after {wait} s (900 s acquisition deadline exceeded; GitHub terminal outcome pending)", super::super::progress::service_label(&job.name)));
+                    }
+                }
+            }
             detail.push_str(&format!(
                 "; {} {}",
                 super::super::progress::service_label(&job.name),
@@ -1327,7 +1420,9 @@ fn failed_run(ctx: &mut Ctx, item: &str, run: &RunInfo, product_code: &str) -> S
     let infra = !failed.is_empty()
         && failed.iter().all(|j| {
             only_transport(j)
-                || (j.failed_steps.is_empty() && j.conclusion.as_deref() != Some("timed_out"))
+                || (j.failed_steps.is_empty()
+                    && (j.conclusion.as_deref() != Some("timed_out")
+                        || (j.started_at.is_none() && j.runner_id.is_none())))
         });
     if !infra {
         stop!(
@@ -1336,7 +1431,25 @@ fn failed_run(ctx: &mut Ctx, item: &str, run: &RunInfo, product_code: &str) -> S
             run.id
         );
     }
-    if ctx.retried.insert(item.to_string()) {
+    let already = if item == "ci" {
+        ctx.j.ci.auto_retried
+    } else {
+        ctx.j
+            .builds
+            .get(item.trim_start_matches("build."))
+            .is_some_and(|b| b.auto_retried)
+    };
+    if !already && ctx.retried.insert(item.to_string()) {
+        if item == "ci" {
+            ctx.j.ci.auto_retried = true;
+        } else {
+            ctx.j
+                .builds
+                .entry(item.trim_start_matches("build.").into())
+                .or_default()
+                .auto_retried = true;
+        }
+        ctx.save()?;
         ctx.store.log(
             "collect",
             &format!(
@@ -1398,12 +1511,8 @@ fn failed_run(ctx: &mut Ctx, item: &str, run: &RunInfo, product_code: &str) -> S
         ctx.save()?;
         return Ok(());
     }
-    stop!(
-        "build-infrastructure",
-        "{item}: run {} lost its runner again (attempt {})",
-        run.id,
-        run.attempt
-    )
+    Err(Stop::new("build-infrastructure", format!("{item}: run {} lost its runner again (attempt {}); automatic retry exhausted for this attempt", run.id, run.attempt))
+        .with_remedy(format!("inspect run {} and restore hosted capacity; rerun its failed jobs on GitHub when ready, then run make release", run.id)))
 }
 
 fn ci_evidence_path(ctx: &Ctx) -> std::path::PathBuf {
@@ -1919,6 +2028,7 @@ pub(crate) fn job(ctx: &Ctx, id: &str) -> Step<Option<NativeJob>> {
         kit_tar: ctx
             .store
             .path(&format!("kits/{id}.d/{}.tar", n.kit_artifact)),
+        kit_tar_sha256: kit.sha256.clone(),
         // The attested outer archive stays in BuildRecord.kit; kit-run binds
         // the extracted metadata, whose digest binds all runtime files.
         kit_sha256: kit.metadata_sha256.clone(),
@@ -2264,24 +2374,37 @@ fn natives_tick(ctx: &mut Ctx) -> Step {
             }
             ctx.timing_begin(envelope);
         }
+        // Never blocks on a transfer: an SSH check's remote work runs in its
+        // owned worker, so this tick only reads published state.
         let host = &ctx.hosts[&id];
-        let result = host.start(&job, ctx.w).and_then(|_| {
-            if !check_seen(ctx, &id, "check.start") {
-                ctx.timing_event(
-                    EventInput::instant("native", "check.start")
-                        .with_binding(binding.clone())
-                        .with_parent(check_open(ctx, &id, "check").as_deref())
-                        .datum("stage", "start-or-adopt"),
-                );
+        let result = match host.start(&job, ctx.w) {
+            Ok(native::Launch::Pending(..)) => {
+                note_stage(ctx, &id, &job)?;
+                continue;
             }
-            host.poll(&job, ctx.w)
-        });
+            Ok(native::Launch::Started) => {
+                if !check_seen(ctx, &id, "check.start") {
+                    ctx.timing_event(
+                        EventInput::instant("native", "check.start")
+                            .with_binding(binding.clone())
+                            .with_parent(check_open(ctx, &id, "check").as_deref())
+                            .datum("stage", "start-or-adopt"),
+                    );
+                }
+                host.poll(&job, ctx.w)
+            }
+            Err(e) => Err(e),
+        };
         match result {
-            Ok(None) => {}
+            Ok(None) => note_stage(ctx, &id, &job)?,
             Ok(Some((path, exit))) => {
-                let result = measured(ctx, "check.result", binding, || {
+                // A staged or started state is never a result: only the
+                // durable result.json, verified here, can pass a check.
+                let delay = collection_delay(ctx, &job);
+                let result = measured_with(ctx, "check.result", binding, delay, || {
                     native::verify_result(&job, &path, exit)
                 });
+                finish_stage(ctx, &id, true)?;
                 native_import(ctx, &job);
                 let outcome = result
                     .as_ref()
@@ -2296,6 +2419,16 @@ fn natives_tick(ctx: &mut Ctx) -> Step {
                         native_release(ctx, &id, outcome);
                     }
                     Err(stop) => {
+                        super::super::preflight::cache::invalidate_runtime(
+                            &ctx.store
+                                .dir
+                                .parent()
+                                .expect("state root")
+                                .join("readiness-cache.json"),
+                            (job.plan.host == "ssh")
+                                .then_some(ctx.linux_host.as_deref())
+                                .flatten(),
+                        );
                         native_release(ctx, &id, outcome);
                         // A failed/invalid result is retained for review but
                         // never counts as passed.
@@ -2340,7 +2473,18 @@ fn natives_tick(ctx: &mut Ctx) -> Step {
             }
             Err(stop) if stop.kind == crate::release::error::Kind::Killed => return Err(stop),
             Err(stop) => {
+                super::super::preflight::cache::invalidate_runtime(
+                    &ctx.store
+                        .dir
+                        .parent()
+                        .expect("state root")
+                        .join("readiness-cache.json"),
+                    (job.plan.host == "ssh")
+                        .then_some(ctx.linux_host.as_deref())
+                        .flatten(),
+                );
                 native_import(ctx, &job);
+                finish_stage(ctx, &id, false)?;
                 native_release(ctx, &id, stop_outcome(&stop));
                 if stop.kind == crate::release::error::Kind::Failed {
                     ctx.j.native.insert(
@@ -2365,10 +2509,159 @@ fn natives_tick(ctx: &mut Ctx) -> Step {
     Ok(())
 }
 
+/// Record a native check's stage in the journal on transitions only (WI 0140
+/// §2.6); progress detail goes to the terminal. Never evidence.
+fn note_stage(ctx: &mut Ctx, id: &str, job: &NativeJob) -> Step {
+    let Some(host) = ctx.hosts.get(id) else {
+        return Ok(());
+    };
+    let Some((stage, detail)) = host.stage(job) else {
+        return Ok(());
+    };
+    let blobs: Vec<crate::release::journal::BlobRecord> = host
+        .blobs(job)
+        .into_iter()
+        .map(|b| crate::release::journal::BlobRecord {
+            role: b.role,
+            sha256: b.sha256,
+            bytes: b.bytes,
+            reused: b.reused,
+        })
+        .collect();
+    let described = host.describe();
+    ctx.progress(id, format!("native {id}: {} ({detail})", stage.as_str()));
+    let current = ctx.j.native_stage.get(id);
+    if current.is_some_and(|s| s.stage == stage.as_str() && s.blobs == blobs) {
+        return Ok(());
+    }
+    let allocation = ["lease.json", "intent.json"].iter().find_map(|f| {
+        crate::release::util::read_json::<serde_json::Value>(&job.out_dir.join(f))
+            .ok()
+            .and_then(|v| v["allocation"].as_str().map(str::to_string))
+    });
+    let since = if current.is_some_and(|s| s.stage == stage.as_str()) {
+        current.and_then(|s| s.since)
+    } else {
+        Some(ctx.w.clock.now())
+    };
+    ctx.j.native_stage.insert(
+        id.to_string(),
+        crate::release::journal::NativeStage {
+            stage: stage.as_str().into(),
+            since,
+            host: Some(described),
+            allocation,
+            blobs,
+        },
+    );
+    ctx.save()
+}
+
+/// A check's remote work ended: `done` once a result came back, otherwise
+/// its stage is dropped (a resume starts it from its intent or lease).
+fn finish_stage(ctx: &mut Ctx, id: &str, returned: bool) -> Step {
+    let changed = if returned {
+        let now = ctx.w.clock.now();
+        let entry = ctx.j.native_stage.entry(id.to_string()).or_default();
+        let changed = entry.stage != "done";
+        if changed {
+            entry.stage = "done".into();
+            entry.since = Some(now);
+        }
+        changed
+    } else {
+        ctx.j.native_stage.remove(id).is_some()
+    };
+    if changed {
+        ctx.save()?;
+    }
+    Ok(())
+}
+
+/// Delayed collection: controller verification start minus the remote
+/// finish the supervisor reported (host clock, whole seconds). Absent for
+/// local checks and when the host gave no finish time.
+fn collection_delay(ctx: &Ctx, job: &NativeJob) -> Data {
+    let finished = std::fs::read_to_string(job.out_dir.join("remote-finished-at"))
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    finished
+        .map(|at| collection_delay_data(ctx.w.clock.now().timestamp_millis(), at))
+        .unwrap_or_default()
+}
+
+fn collection_delay_data(now_ms: i64, remote_seconds: i64) -> Data {
+    let mut data = Data::new();
+    data.insert(
+        "collection_delay_source".into(),
+        "remote-exit-mtime-vs-controller-clock".into(),
+    );
+    match remote_seconds
+        .checked_mul(1000)
+        .and_then(|at| now_ms.checked_sub(at))
+    {
+        Some(delay) if delay >= 0 => {
+            data.insert("collection_delay_ms".into(), serde_json::json!(delay));
+        }
+        Some(delay) => {
+            data.insert(
+                "collection_clock_offset_ms".into(),
+                serde_json::json!(delay),
+            );
+            data.insert(
+                "collection_delay_unavailable".into(),
+                "remote exit timestamp is ahead of controller clock; skew is not corrected".into(),
+            );
+        }
+        None => {
+            data.insert(
+                "collection_delay_unavailable".into(),
+                "remote exit timestamp is outside the representable clock range".into(),
+            );
+        }
+    }
+    data
+}
+
+/// Stop every native check worker (interrupt path). Returns the checks whose
+/// worker was still draining when `within` ran out. Intents and leases stay
+/// on disk, so the next invocation adopts or cleans exactly those
+/// allocations. Called by the controller beside `runtime_smoke::drain`.
+pub(crate) fn drain_natives(ctx: &mut Ctx, within: std::time::Duration) -> Vec<String> {
+    let until = std::time::Instant::now() + within;
+    ctx.hosts
+        .iter()
+        .filter(|(_, host)| {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            !host.drain(left)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// The operator interrupted: stop the owned native workers (their uploads
+/// and remote commands are killed; intents and leases are kept), bounded by
+/// the worker join budget, then stop.
+fn interrupted(ctx: &mut Ctx) -> Step {
+    if let Err(stop) = ctx.w.interrupted() {
+        let within = std::time::Duration::from_secs(native::staging::JOIN_SECONDS);
+        let draining = drain_natives(ctx, within);
+        if !draining.is_empty() {
+            ctx.event(&format!(
+                "native workers still stopping after {} s: {}; their allocations are reconciled on resume",
+                within.as_secs(),
+                draining.join(", ")
+            ));
+        }
+        return Err(stop);
+    }
+    Ok(())
+}
+
 pub fn collect(ctx: &mut Ctx) -> Step {
     let started = ctx.w.clock.now();
     loop {
-        ctx.w.interrupted()?;
+        interrupted(ctx)?;
         let mut done = step_ci(ctx)?;
         let assets: Vec<String> = ctx.plan.assets.iter().map(|a| a.asset.clone()).collect();
         for a in &assets {
@@ -2392,13 +2685,15 @@ pub fn collect(ctx: &mut Ctx) -> Step {
 
 pub fn native_phase(ctx: &mut Ctx) -> Step {
     loop {
-        ctx.w.interrupted()?;
+        interrupted(ctx)?;
         natives_tick(ctx)?;
         crate::release::runtime_smoke::tick(ctx)?;
+        // A check with a recorded stage is reported by natives_tick, with its
+        // detail (staging, running, …); a stage is never a result.
         for n in &ctx.plan.native {
             if let Some(record) = ctx.j.native.get(&n.id) {
                 ctx.progress(&n.id, format!("native {}: {}", n.id, record.outcome));
-            } else {
+            } else if !ctx.j.native_stage.contains_key(&n.id) {
                 ctx.progress(&n.id, format!("native {}: running", n.id));
             }
         }
@@ -2445,6 +2740,19 @@ pub(crate) fn verify_sbx_retained(ctx: &Ctx) -> Step {
 #[cfg(test)]
 mod timing_tests {
     use super::*;
+
+    #[test]
+    fn collection_clock_skew_is_unavailable_instead_of_a_fabricated_zero_delay() {
+        let normal = collection_delay_data(2500, 1);
+        assert_eq!(normal["collection_delay_ms"], 1500);
+        let skewed = collection_delay_data(1000, 2);
+        assert!(!skewed.contains_key("collection_delay_ms"));
+        assert_eq!(skewed["collection_clock_offset_ms"], -1000);
+        assert!(skewed.contains_key("collection_delay_unavailable"));
+        let corrupt = collection_delay_data(1000, i64::MAX);
+        assert!(!corrupt.contains_key("collection_delay_ms"));
+        assert!(corrupt.contains_key("collection_delay_unavailable"));
+    }
     use crate::release::forge::StepTiming;
     use crate::release::timing::{Identity, Recorder, RecorderConfig, Source, Verdict};
     use awman_test_support::TestSandbox;
@@ -2465,6 +2773,7 @@ mod timing_tests {
             runner_name: Some("Hosted Agent".into()),
             labels: vec!["macos-15".into()],
             runner_group_name: Some("GitHub Actions".into()),
+            annotations: vec![],
             steps: vec![StepTiming {
                 number: 3,
                 name: "Native test kit native.macos-arm64-apple".into(),
@@ -2481,6 +2790,37 @@ mod timing_tests {
             run_attempt: Some(2),
             ..Binding::asset("awman-macos-arm64")
         }
+    }
+
+    #[test]
+    fn unacquired_jobs_retain_source_clocks_and_annotations_without_a_queue() {
+        let mut j = job();
+        j.started_at = None;
+        j.runner_id = None;
+        j.steps.clear();
+        j.conclusion = Some("failure".into());
+        j.annotations = vec!["Hosted runner capacity exhausted".into()];
+        let trace = jobs_trace(
+            binding(),
+            &[j],
+            &[],
+            "jobs-api-source",
+            true,
+            &BTreeSet::new(),
+        );
+        assert!(trace
+            .events
+            .iter()
+            .any(|e| e.event == "hosted.job.unacquired"
+                && e.data["annotations"][0] == "Hosted runner capacity exhausted"));
+        assert!(trace
+            .events
+            .iter()
+            .any(|e| e.event == "hosted.job.acquisition-wait" && e.edge == Edge::End));
+        assert!(!trace
+            .events
+            .iter()
+            .any(|e| e.event == "hosted.job.queue" || e.event == "hosted.job"));
     }
 
     #[test]
@@ -2743,5 +3083,213 @@ mod timing_tests {
             .events
             .iter()
             .any(|e| e.event == "hosted.step" && e.edge == Edge::Begin));
+    }
+}
+
+/// WI 0140 §2.6: a held upload never stalls the collector.
+#[cfg(test)]
+mod staging_tests {
+    use crate::release::forge_dir::{self, upload_release_marker, Dir, NativeScript};
+    use crate::release::journal::{StateRoot, Store};
+    use crate::release::run;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const PLAN: &str = include_str!("../../../tests/release_contract/fixtures/release-plan.json");
+    const VERSION: &str = crate::release::rehearse::VERSION;
+    const HELD: &str = "native.linux-x64";
+
+    fn journal(world: &Path) -> Option<crate::release::journal::Journal> {
+        let root = StateRoot::new(world.join("state")).ok()?;
+        Store::view(&root.version_dir(VERSION))
+            .load()
+            .ok()
+            .flatten()
+    }
+
+    fn invoke(
+        world: &Path,
+        interrupted: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<crate::release::error::Step> {
+        let world = world.to_path_buf();
+        std::thread::spawn(move || {
+            let w = forge_dir::world(&world, interrupted);
+            StateRoot::new(world.join("state"))
+                .and_then(|root| run::run(&w, &root, &run::Options::default()))
+        })
+    }
+
+    #[test]
+    fn native_and_sbx_worker_errors_invalidate_only_the_affected_hosts_readiness() {
+        use crate::release::preflight::cache::{CacheEntry, CacheKey};
+        use crate::release::preflight::record::HostRef;
+        for op in ["native_run:native.linux-x64", "sbx_smoke:sbx.linux-x64"] {
+            let s = awman_test_support::TestSandbox::for_test(
+                awman_test_support::TestCase::component("release::hosted::readiness_failure"),
+            );
+            let world = s.root().join("world");
+            forge_dir::seed(&world, VERSION, serde_json::from_str(PLAN).unwrap());
+            let dir = Dir {
+                path: world.clone(),
+            };
+            let host = crate::release::rehearse::LINUX_HOST;
+            dir.with(|w| {
+                w.source
+                    .config
+                    .insert("awman.release.linuxHost".into(), host.into());
+                w.faults.push(forge_dir::Fault {
+                    op: op.into(),
+                    nth: 1,
+                    effect: "error".into(),
+                });
+            });
+            let root = StateRoot::new(world.join("state")).unwrap();
+            let entry = |destination: &str| {
+                let key = CacheKey {
+                    check: "linux.kvm.access".into(),
+                    host: HostRef {
+                        role: "linux".into(),
+                        destination: Some(destination.into()),
+                        account: Some("build".into()),
+                    },
+                    endpoint: Some(destination.into()),
+                    cli_version: Some("build".into()),
+                    cli_sha256: None,
+                    driver_fingerprint: None,
+                    selection_sha256: "selection".into(),
+                    capabilities: vec![HELD.into()],
+                    service_identity: Some("boot".into()),
+                };
+                CacheEntry {
+                    key_sha256: key.sha256(),
+                    key,
+                    observed: chrono::Utc::now(),
+                    ttl_seconds: 3600,
+                    record_sha256: "a".repeat(64),
+                    does_not_prove: "candidate evidence".into(),
+                }
+            };
+            let cache = root.root.join("readiness-cache.json");
+            crate::release::util::write_json(
+                &cache,
+                &serde_json::json!({"schema":1,"entries":[entry(host),entry("build@other")]}),
+            )
+            .unwrap();
+            let w = forge_dir::world(&world, Default::default());
+            let stop = run::run(
+                &w,
+                &root,
+                &run::Options {
+                    linux_host: Some(host.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(stop.code.as_str(), "linux-host-unreachable" | "network"),
+                "{stop}"
+            );
+            let value: serde_json::Value = crate::release::util::read_json(&cache).unwrap();
+            let entries = value["entries"].as_array().unwrap();
+            assert!(entries
+                .iter()
+                .all(|e| e["key"]["host"]["destination"] != host));
+            assert!(entries
+                .iter()
+                .any(|e| e["key"]["host"]["destination"] == "build@other"));
+            s.finish();
+        }
+    }
+
+    #[test]
+    fn a_held_upload_does_not_block_collection_or_interruption() {
+        let tmp = tempfile::tempdir().unwrap();
+        let world = tmp.path().join("world");
+        forge_dir::seed(&world, VERSION, serde_json::from_str(PLAN).unwrap());
+        let dir = Dir {
+            path: world.clone(),
+        };
+        dir.with(|s| {
+            s.source.config.insert(
+                "awman.release.linuxHost".into(),
+                crate::release::rehearse::LINUX_HOST.into(),
+            );
+            s.script.native.insert(
+                HELD.into(),
+                NativeScript {
+                    hold_upload: true,
+                    ..Default::default()
+                },
+            );
+        });
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let first = invoke(&world, interrupted.clone());
+        // Everything else completes while the KVM upload is held: hosted
+        // builds are collected, the same host's Docker check (second slot)
+        // and the Mac checks run, and their results are verified.
+        let others: Vec<String> = serde_json::from_str::<serde_json::Value>(PLAN).unwrap()
+            ["native"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap().to_string())
+            .filter(|id| id != HELD)
+            .collect();
+        let j = awman_test_support::wait::wait_for(
+            "every other check to pass while one upload is held",
+            Duration::from_secs(120),
+            || {
+                let j = journal(&world)?;
+                let collected =
+                    !j.builds.is_empty() && j.builds.values().all(|b| b.validated.is_some());
+                let passed = others
+                    .iter()
+                    .all(|id| j.native.get(id).is_some_and(|r| r.outcome == "passed"));
+                (collected && passed).then_some(j)
+            },
+        );
+        assert!(
+            !j.native.contains_key(HELD),
+            "a held upload is never a result"
+        );
+        assert_eq!(j.native_stage[HELD].stage, "staging");
+        let calls = dir.load().calls;
+        assert!(calls
+            .iter()
+            .any(|c| c == &format!("native-stage {HELD} on build@kvm1")));
+        assert!(!calls
+            .iter()
+            .any(|c| c.starts_with(&format!("native-run {HELD} "))));
+
+        // Interrupt while the upload is outstanding: the controller stops
+        // promptly and keeps everything it collected.
+        interrupted.store(true, Ordering::SeqCst);
+        let began = std::time::Instant::now();
+        let stop = first.join().unwrap().unwrap_err();
+        assert_eq!(stop.code, "interrupted", "{stop}");
+        assert!(began.elapsed() < Duration::from_secs(30));
+        let j = journal(&world).unwrap();
+        assert!(others.iter().all(|id| j.native[id].outcome == "passed"));
+
+        // Releasing the upload, the next invocation finishes only that check
+        // and reuses the verified evidence of the others.
+        std::fs::write(world.join(upload_release_marker(HELD)), "").unwrap();
+        invoke(&world, Arc::new(AtomicBool::new(false)))
+            .join()
+            .unwrap()
+            .unwrap();
+        let j = journal(&world).unwrap();
+        assert_eq!(j.native[HELD].outcome, "passed");
+        assert_eq!(j.native_stage[HELD].stage, "done");
+        let calls = dir.load().calls;
+        for id in &others {
+            let runs = calls
+                .iter()
+                .filter(|c| c.starts_with(&format!("native-run {id} ")))
+                .count();
+            assert_eq!(runs, 1, "{id} ran again");
+        }
     }
 }

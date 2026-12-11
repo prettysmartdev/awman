@@ -171,6 +171,12 @@ jobs:
         run: |
           cargo run --locked --quiet -p xtask --target-dir "$RUNNER_TEMP/xtask-target" -- gates release-plan > "$RUNNER_TEMP/plan.json"
           cargo run --locked --quiet -p xtask --target-dir "$RUNNER_TEMP/xtask-target" -- test install-runner
+          if [ "$RUNNER_OS" = macOS ]; then
+            # Exercise the real hosted smoke under the incident's ambient root condition.
+            TMPDIR="$RUNNER_TEMP/$(printf '%090d' 0)"
+            mkdir -p "$TMPDIR"
+            export TMPDIR
+          fi
           cargo run --locked --quiet -p xtask --target-dir "$RUNNER_TEMP/xtask-target" -- release smoke --asset "$ASSET" \
             --plan "$RUNNER_TEMP/plan.json" --artifact "in/$ASSET" --evidence "$RUNNER_TEMP/evidence"
       - name: Build record (bytes, commit, ABI, version, complete smoke inventory)

@@ -187,17 +187,19 @@ impl SessionSetup {
         });
     }
 
-    /// Persist a terminal status to the session row.
+    /// Save the terminal snapshot before publishing the terminal row status.
+    /// Command admission reads this snapshot rather than the frontend's live
+    /// bus, so publishing `failed` first can lose its reason during the gap.
     fn persist_status(&self, status: SessionSetupStatus) {
         if status == SessionSetupStatus::Failed {
             self.engines
                 .ephemeral_secrets
                 .remove_session_git_auth(&self.session_id);
-            // Command admission can observe the row immediately. Publish its
-            // failure source first, so it never sees a failed row without the
-            // reason while finish() is still pending.
-            self.save_snapshot();
         }
+        // Command admission can observe the row immediately. Publish the
+        // snapshot first, so it never sees a terminal row without its source
+        // while finish() is still pending.
+        self.save_snapshot();
         self.save_status(status);
     }
 
@@ -247,7 +249,7 @@ impl SessionSetup {
     }
 
     /// Write the final snapshot and let the frontend retire its machinery.
-    /// For failures this also retries a failed pre-publication snapshot write.
+    /// This also retries a failed pre-publication snapshot write.
     async fn finish(&self, presenter: &mut dyn SessionSetupPresenter) {
         self.save_snapshot();
         presenter.finished().await;

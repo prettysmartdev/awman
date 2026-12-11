@@ -2,6 +2,7 @@
 //! are one-command wrappers, deleted release paths stay deleted, and the
 //! workflows accept exactly what the command dispatches.
 #![cfg(unix)]
+mod reliability;
 mod workflows;
 
 use awman_test_support::{TestCase, TestSandbox};
@@ -49,6 +50,7 @@ fn every_release_target_is_a_thin_call_into_cargo_xtask_release() {
     let make = read("Makefile");
     for (target, sub) in [
         ("release", "run"),
+        ("release-decide", "decide"),
         ("release-status", "status"),
         ("release-doctor", "doctor"),
         ("release-abandon", "abandon"),

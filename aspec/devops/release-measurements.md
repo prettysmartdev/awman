@@ -26,6 +26,18 @@ None of these is a pass of the publication-time objective. Fault-world runs and
 synthetic test traces exercise the timing tooling but never count as real
 samples.
 
+The release-reliability changes (bounded exercised admission, targeted builder
+repair, the readiness cache, native staging with blob reuse, durable decision
+identity and unacquired-runner classification) have **no measured production
+effect**: no authenticated selected Mac and Linux pair has run them, so there is
+no new decision-to-verified-publication duration, no kit-size before and after,
+no upload throughput and no exercise duration. Their retained fault-world
+reports prove orchestration properties only (modelled virtual time, measured
+driver overhead) and must never be presented as publication timing or as an
+improvement. The next measurement is a normal controller prepublication
+rehearsal on the selected hosts that retains staging, collection, export and
+cleanup evidence and the actual kit sizes.
+
 Timing figures in this document carry one of four labels. Objectives, sample
 thresholds, tolerances and deadlines are rules, not observations.
 
@@ -54,9 +66,21 @@ succeeded and the receipt is durably written** (the `receipt.created` event).
 Re-verifying later never moves the finish. Local cleanup after the receipt is
 recorded but is outside the objective.
 
-The decision time is declared by the operator. It is never reconstructed from
-the first command or from admission: without `DECIDED_AT` a release has no
-decision-to-verification duration.
+The decision time is declared by the operator, ideally with
+`make release-decide VERSION=vX.Y.Z`, which stores it durably (with its original
+spelling) and opens a provisional `preparation` interval that the first
+admission closes. It is never reconstructed from the first command or from
+admission: without `DECIDED_AT` a release has no decision-to-verification
+duration, and a decision first captured at admission is ineligible for
+preparation and publication timing.
+
+Hosted jobs GitHub ends without acquiring a runner carry a
+`hosted.job.unacquired` event and a source-observed `hosted.job.acquisition-wait`
+interval instead of a queue or execution interval. A native result's
+`collection_delay_ms` is computed from the host's clock and, when that clock is
+behind the controller's, is `unavailable` with the signed offset retained rather
+than clamped to zero. Native uploads record bytes, sent bytes, reuse, digest and
+transfer wait.
 
 One decision is one sample (a *lineage*). It keeps its clock across any number
 of controller *invocations*, resumes and a `SUPERSEDE=1` successor *attempt*.
@@ -75,7 +99,7 @@ added together.
 | `preparation_ms` | Decision to first admission start. Includes any controller bootstrap before admission. |
 | `decision_to_first_invocation_ms` | Decision to the first controller start |
 | `controller_bootstrap_ms` | First controller start to first admission start |
-| `admission_ms` | The first admission (preflight) interval |
+| `admission_ms` | The first admission (preflight) interval: source admission, then the shared exercised checks. Each exercised check is a `preflight.check` interval and a repair a `preflight.repair` interval inside it; a cache hit is a labelled lookup, not a measured exercise. Doctor runs are not in any ledger. |
 | `active_controller_ms` | Time controller processes were alive before the finish, including waiting; not CPU time |
 | `full_invocations_ms` | The same, including work after the finish |
 | `confirmation_wait_ms` | Time the confirmation prompt was open before the finish |
@@ -491,6 +515,7 @@ pinned is kept; omitting it then cannot be repaired by a later resume, and a
 
 ```sh
 DECIDED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)   # write it down with the sample
+make release-decide VERSION=vX.Y.Z DECIDED_AT="$DECIDED_AT"   # durable; add REHEARSE=1 or REHEARSAL_REPO=... for those tracks
 ```
 
 ### 4a. Prepublication sample (`REHEARSE=1`)
@@ -616,6 +641,9 @@ them. Confirm after each sample that no owned object remains on either host.
 | `sbx.macos-arm64` | UNMEASURED | UNMEASURED | 0 |
 | `sbx.linux-x64` | UNMEASURED | UNMEASURED | 0 |
 | Linux export exercise (admission, Linux-selected only) | UNMEASURED | UNMEASURED | 0 |
+| Other admission exercises: `mac.apple.lifecycle`, `linux.kvm.access`, `*.sbx.kit-build` (and a repair, if one ran) | UNMEASURED | UNMEASURED | 0 |
+| Native staging: kit and asset upload bytes, sent bytes and wait, cache reuse, collection delay | UNMEASURED | UNMEASURED | 0 |
+| Kit archive bytes before and after the minimal-kit change (v0.15.0 reference ~486 MB) | UNMEASURED | UNMEASURED | 0 |
 | Upload of the largest asset, against the 900 s deadline | UNMEASURED | UNMEASURED | 0 |
 | Added time after the hosted chain (Mac only / with Linux SBX) | UNMEASURED | UNMEASURED | 0 |
 | Added hosted time for the two extra kits | UNMEASURED | UNMEASURED | 0 |

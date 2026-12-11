@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 mod readiness;
+mod reliability;
 mod source_defects;
 
 const VERSION: &str = "v0.15.0";
@@ -848,6 +849,8 @@ macro_rules! scenario_tests {
 }
 
 scenario_tests! {
+    rehearse_native_staging_collects => "native-staging-collects-other-results",
+    rehearse_unacquired_runner => "runner-unacquired-retry-exhausted",
     rehearse_experimental_sbx_does_not_gate_release => "experimental-sbx-does-not-gate-release",
     rehearse_sbx_qualification_changed_on_resume => "sbx-qualification-changed-on-resume",
     rehearse_sbx_qualification_changed_before_seal => "sbx-qualification-changed-before-seal",

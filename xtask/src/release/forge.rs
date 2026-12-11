@@ -77,6 +77,12 @@ pub struct JobInfo {
     pub status: String,
     pub conclusion: Option<String>,
     pub attempt: u32,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub runner_id: Option<u64>,
     /// Names of steps whose conclusion was `failure`.
     pub failed_steps: Vec<String>,
     /// Currently running step, when Actions exposes one.
@@ -119,6 +125,8 @@ pub struct JobTiming {
     pub labels: Vec<String>,
     pub runner_group_name: Option<String>,
     pub steps: Vec<StepTiming>,
+    #[serde(default)]
+    pub annotations: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -203,6 +211,10 @@ pub trait Forge {
     /// Best-effort operator status, outside evidence and fault accounting.
     fn progress_snapshot(&self, _run_id: u64) -> Option<(RunInfo, Vec<JobInfo>)> {
         None
+    }
+    /// Advisory capacity only: bounded recent inventory, never release evidence.
+    fn runner_capacity(&self) -> Step<String> {
+        Ok("recent runner acquisition inventory unavailable (does not block)".into())
     }
     fn rerun_failed(&self, run_id: u64) -> Step;
     fn cancel(&self, run_id: u64) -> Step;

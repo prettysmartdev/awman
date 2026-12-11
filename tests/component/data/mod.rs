@@ -19,3 +19,5 @@ mod private_files;
 mod store_migration;
 
 mod project;
+
+mod release_fixtures;

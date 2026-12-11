@@ -92,6 +92,7 @@ if test -f "$D/ready-grandchild"; then
     while ! test -s "$D/grandchild-pid"; do sleep 0.05; done
 fi
 test -f "$D/ready-hang" && sleep 30
+test -f "$D/ready-stderr" && cat "$D/ready-stderr" >&2
 if test -f "$D/ready-output"; then cat "$D/ready-output"; else printf '{"ready":true,"runtime":"docker-sbx-experimental"}\n'; fi
 exit "$(cat "$D/ready-exit" 2>/dev/null || echo 0)"
 "#;
@@ -2151,7 +2152,7 @@ fn production_controller_admits_linux_export_before_pin_and_reconciles_on_supers
             .count()
     };
     let pushed = || dir.load().calls.iter().any(|c| c.starts_with("push "));
-    let admission = path.join("state/v0.15.0/sbx-admission/sbx.linux-x64");
+    let admission = path.join("state/v0.15.0/preflight/linux.sbx.oci-export");
 
     // 1. The export ran through the real payload, its response was lost:
     // blocked before pin, nothing pushed, ownership retained.
@@ -2191,7 +2192,7 @@ fn production_controller_admits_linux_export_before_pin_and_reconciles_on_supers
             p.file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with("sbx.linux-x64-superseded-")
+                .starts_with("linux.sbx.oci-export-superseded-")
         })
         .collect();
     assert_eq!(archived.len(), 1, "{archived:?}");
@@ -2199,5 +2200,143 @@ fn production_controller_admits_linux_export_before_pin_and_reconciles_on_supers
     assert_eq!(reconciled["cleanup_verified"], true);
     assert_eq!(builds(), 2, "the new selection was not admitted");
     assert!(admission.join("admission.json").exists());
+    f.finish();
+}
+
+/// WI 0140 section 2.4: a kit-builder storage fault during exact-asset readiness
+/// is an environment BLOCK (the same generation resumes after admission's one
+/// permitted repair); every other readiness failure stays a FAILED product check.
+#[test]
+fn readiness_storage_fault_in_the_kit_builder_blocks_and_other_failures_still_fail() {
+    let f = fixture("sbx_validation::release::tests::readiness_storage_fault_in_the_kit_builder_blocks_and_other_failures_still_fail");
+    f.write("ready-exit", "1");
+    for (i, (stderr, expected)) in [
+        (
+            "build mixin: open /var/lib/containerd/meta.db: read-only file system",
+            (Outcome::Blocked, "sbx-builder-storage"),
+        ),
+        (
+            "sbx-kit-builder: write /dev/vdf: input/output error",
+            (Outcome::Blocked, "sbx-builder-storage"),
+        ),
+        // A storage error elsewhere, or a builder error without one, is a product failure.
+        (
+            "cannot write .git/index: read-only file system",
+            (Outcome::Failed, "readiness"),
+        ),
+        (
+            "containerd: kit validation rejected the mixin",
+            (Outcome::Failed, "readiness"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.write("ready-stderr", stderr);
+        let job = f.mac(&format!("storage-{i}"));
+        let report = run(&job).unwrap();
+        assert_eq!(reason(&report), expected, "{stderr}");
+        assert!(f.sandboxes().is_empty());
+    }
+    f.finish();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_readiness_storage_fault_in_the_kit_builder_blocks_and_other_failures_still_fail() {
+    let f = fixture("sbx_validation::release::tests::linux_readiness_storage_fault_in_the_kit_builder_blocks_and_other_failures_still_fail");
+    f.write("ready-exit", "1");
+    for (i, (stderr, expected)) in [
+        (
+            "containerd meta.db: read-only file system",
+            (Outcome::Blocked, "sbx-builder-storage"),
+        ),
+        (
+            "kit validation rejected the mixin",
+            (Outcome::Failed, "readiness"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.write("ready-stderr", stderr);
+        let job = f.linux(&format!("storage-{i}"));
+        let report = run(&job).unwrap();
+        assert_eq!(
+            reason(&report),
+            expected,
+            "{}",
+            linux_failure_details(&job, &report)
+        );
+        assert!(f.sandboxes().is_empty());
+    }
+    f.finish();
+}
+
+/// WI 0140 section 2.3: the real `kit-build` verb runs the cached predecessor's
+/// readiness through the fake SSH host, removes its readiness sandbox and
+/// root, and reports a storage fault for classification. Never candidate
+/// evidence: no SBX smoke report or record is written.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_kit_build_exercise_runs_the_cached_predecessor_and_cleans_up() {
+    use super::kit_build::{self as kb, KitBuildReq, KitInput};
+    let f = fixture(
+        "sbx_validation::release::tests::linux_kit_build_exercise_runs_the_cached_predecessor_and_cleans_up",
+    );
+    let target = Target::Ssh {
+        destination: "user@build-host".into(),
+    };
+    let sha = digest::sha256_file(&f.asset).unwrap();
+    let remote_tmp = f.s.tmp().to_string_lossy().into_owned();
+    let interrupted = AtomicBool::new(false);
+    let exercise = |label: &str| {
+        let dir = f.s.work().join(label);
+        private_dir(&dir).unwrap();
+        let (name, _) = new_identity("awman-preflight-").unwrap();
+        let built = kb::kit_build(
+            &target,
+            &KitBuildReq {
+                dir: &dir,
+                name: &name,
+                agent: "claude",
+                input: KitInput::Remote { sha256: &sha },
+                deadline: Instant::now() + Duration::from_secs(120),
+                interrupted: &interrupted,
+                ssh: &f.ssh,
+                remote_tmp: &remote_tmp,
+            },
+        )
+        .unwrap();
+        kb::kit_build_reconcile(
+            &target,
+            &dir,
+            &name,
+            &f.ssh,
+            &remote_tmp,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(!Path::new(&kb::kit_remote_root(&remote_tmp, &name)).exists());
+        built
+    };
+    // Not cached on the host: nothing runs, nothing is claimed.
+    let absent = exercise("absent");
+    assert!(!absent.input_present && absent.blocked.is_none() && !absent.passed());
+    // Cached and digest-verified: readiness runs against the fake builder.
+    let cache = f.s.home().join(".cache/awman-release/fixtures");
+    fs::create_dir_all(&cache).unwrap();
+    fs::copy(&f.asset, cache.join(&sha)).unwrap();
+    let ok = exercise("ok");
+    assert!(ok.passed(), "{ok:?}");
+    assert!(ok.cleanup_verified);
+    f.write("ready-exit", "1");
+    f.write("ready-stderr", "containerd meta.db: read-only file system");
+    f.flag("ready-creates");
+    let bad = exercise("storage");
+    assert!(!bad.passed());
+    assert!(kb::builder_storage_fault(&bad.output), "{}", bad.output);
+    assert!(f.sandboxes().is_empty(), "{:?}", f.sandboxes());
+    assert!(!f.state.join("claude-ran").exists());
     f.finish();
 }

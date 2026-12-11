@@ -13,6 +13,7 @@ use super::{
 };
 use crate::manifest::release_policy::{SBX_SMOKE_LINUX, SBX_SMOKE_MAC, SBX_SMOKE_STEPS};
 use sbx::{SbxSelection, SbxSmokeBinding, SbxSmokeJob, SbxSmokeRecord, Target};
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 pub(crate) fn validate_plan(plan: &Plan) -> Step {
@@ -124,20 +125,11 @@ fn resume_command(
     linux_host: Option<&str>,
     supersede: bool,
 ) -> String {
-    let mut cmd = format!("make release VERSION={}", j.version);
-    if let Some(host) = linux_host {
-        cmd.push_str(&format!(" LINUX_HOST={host}"));
+    let mut copy = j.clone();
+    if let Some(h) = linux_host {
+        copy.sbx_selection = Some(selection(Some(h)).expect("validated selection"));
     }
-    if j.rehearsal {
-        cmd.push_str(" REHEARSE=1");
-    }
-    if let Some(repo) = &j.disposable_repo {
-        cmd.push_str(&format!(" REHEARSAL_REPO={repo}"));
-    }
-    if supersede {
-        cmd.push_str(" SUPERSEDE=1");
-    }
-    cmd
+    super::run::journal_command(&copy, supersede)
 }
 
 fn selection_admits(
@@ -217,141 +209,36 @@ pub(crate) fn selection_check(ctx: &Ctx, explicit: Option<&str>) -> Step {
     }
     selection_admits(&ctx.j, s, explicit, &passed)
 }
-pub(crate) fn preflight(
-    w: &super::world::World,
-    plan: &Plan,
-    selected: &SbxSelection,
-    records: &BTreeMap<String, SbxSmokeRecord>,
-) -> Step {
-    for h in &selected.hosts {
-        if records
-            .get(&h.id)
-            .is_some_and(|r| r.outcome == "passed" || r.outcome == "failed")
-        {
-            continue;
-        }
-        let p = plan
-            .sbx_smoke
-            .iter()
-            .find(|p| p.id == h.id)
-            .ok_or_else(|| Stop::new("manifest-stale", "SBX selection missing from plan"))?;
-        println!(
-            "release SBX selection: {} on {}",
-            h.id,
-            h.destination.as_deref().unwrap_or("this Mac")
-        );
-        w.hosts
-            .sbx_smoke_probe(&target(h), &p.min_cli_version)
-            .map_err(|s| Stop {
-                message: format!("{}: {}", h.id, s.message),
-                ..s
-            })?;
-    }
-    Ok(())
-}
-
-/// Only explicit frozen SSH selections exercise export. Doctor calls preflight
-/// alone. Keep admission outside readiness evidence and the immutable seal.
-pub(crate) fn admit(
-    w: &super::world::World,
-    store: &super::journal::Store,
-    selected: &SbxSelection,
-    records: &BTreeMap<String, SbxSmokeRecord>,
-    command: &str,
-) -> Step {
-    for h in &selected.hosts {
-        if h.host != "ssh"
-            || records
-                .get(&h.id)
-                .is_some_and(|r| matches!(r.outcome.as_str(), "passed" | "failed"))
-        {
-            continue;
-        }
-        let dir = store.path(&format!("sbx-admission/{}", h.id));
-        // Attribute the disposable export inside this attempt's admission
-        // interval (requirement set v3); a kill records nothing, like SIGKILL.
-        let recorder = store.timing_recorder();
-        let span = recorder.as_ref().map(|r| {
-            let mut input =
-                EventInput::interval("admission", "admission.sbx-export", Default::default())
-                    .datum("obligation", h.id.clone())
-                    .datum("destination", h.destination.clone().unwrap_or_default());
-            input.parent_span_id = r.open_span("admission");
-            r.begin(w.clock.now(), input)
-        });
-        let admitted = w.sbx_smoke_admit(&target(h), &dir);
-        if let (Some(r), Some(span)) = (&recorder, &span) {
-            match &admitted {
-                Ok(a) => r.end(
-                    w.clock.now(),
-                    span,
-                    Outcome::Succeeded,
-                    serde_json::Map::from_iter([
-                        ("modelled".to_string(), a.modelled.into()),
-                        ("cleanup_verified".to_string(), a.cleanup_verified.into()),
-                    ]),
-                ),
-                Err(s) if s.kind == super::error::Kind::Killed => {}
-                Err(s) => r.end_with_reason(
-                    w.clock.now(),
-                    span,
-                    super::timing::lifecycle::outcome_of(s.kind),
-                    Some(&s.code),
-                    Default::default(),
-                ),
-            }
-        }
-        let record = admitted.map_err(|s| {
-            let detail = s.message.clone();
-            let recovery = if matches!(s.code.as_str(), "sbx-smoke-failed" | "sbx-smoke-invalid") {
-                format!("inspect retained evidence at {}; start a new unsealed attempt: {command} SUPERSEDE=1", dir.display())
-            } else {
-                format!("repair the named prerequisite on {}, then run {command}; owned resources must reconcile before retry", h.destination.as_deref().unwrap_or_default())
-            };
-            Stop { message: format!("{}: {} (logs {})", h.id, detail, dir.display()),
-                remedy: recovery, ..s }
-        })?;
-        if w.sbx_transport.is_some() && (record.modelled || !record.cleanup_verified) {
-            return Err(Stop::new(
-                "sbx-smoke-invalid",
-                "production export admission lacks verified cleanup",
-            ));
-        }
-        store.log(
-            "preflight",
-            &format!(
-                "{} OCI admission sha256={} modelled={} cleanup_verified={} logs={}",
-                h.id,
-                crate::evidence::digest::input_digest(&record)?,
-                record.modelled,
-                record.cleanup_verified,
-                dir.display()
-            ),
-        );
-    }
-    Ok(())
-}
-
 pub(crate) fn supersede_admission(w: &super::world::World, store: &super::journal::Store) -> Step {
-    let dir = store.path("sbx-admission/sbx.linux-x64");
-    if !dir.exists() {
-        return Ok(());
+    for relative in [
+        "sbx-admission/sbx.linux-x64",
+        "preflight/linux.sbx.oci-export",
+    ] {
+        let dir = store.path(relative);
+        if !dir.exists() {
+            continue;
+        }
+        if let Some(t) = &w.sbx_transport {
+            sbx::reconcile_admission(&dir, &t.ssh).map_err(|e| {
+                Stop::new(
+                    "preflight-cleanup-unverified",
+                    format!("admission supersede cleanup: {e:#}"),
+                )
+            })?;
+        }
+        let name = dir
+            .file_name()
+            .expect("admission directory")
+            .to_string_lossy();
+        std::fs::rename(
+            &dir,
+            dir.with_file_name(format!("{name}-superseded-{}", random_id()?)),
+        )
+        .map_err(anyhow::Error::from)?;
     }
-    if let Some(t) = &w.sbx_transport {
-        sbx::reconcile_admission(&dir, &t.ssh).map_err(|e| {
-            Stop::new(
-                "sbx-smoke-failed",
-                format!("admission supersede cleanup: {e:#}"),
-            )
-        })?;
-    }
-    std::fs::rename(
-        &dir,
-        dir.with_file_name(format!("sbx.linux-x64-superseded-{}", random_id()?)),
-    )
-    .map_err(anyhow::Error::from)?;
     Ok(())
 }
+
 pub(crate) fn job(ctx: &Ctx, id: &str) -> Step<Option<SbxSmokeJob>> {
     let selected = frozen(ctx)?;
     let h = selected
@@ -466,6 +353,10 @@ fn outcome(id: &str, r: &SbxSmokeRecord) -> Step {
     }
     let code = if r.outcome == "failed" {
         "sbx-smoke-failed"
+    } else if r.reason_code.as_deref() == Some("sbx-builder-storage") {
+        // Environment fault in the kit builder (WI 0140 §2.4): the same
+        // generation resumes; admission runs the one permitted repair first.
+        "sbx-builder-storage"
     } else {
         "sbx-smoke-blocked"
     };
@@ -541,7 +432,7 @@ pub(crate) fn verify(ctx: &Ctx) -> Step {
     }
     Ok(())
 }
-pub(crate) fn resume(ctx: &mut Ctx) -> Step {
+pub(crate) fn resume_identity(ctx: &mut Ctx) -> Step {
     let hosts = frozen(ctx)?.hosts.clone();
     if ctx.j.release.seal_sha256.is_some() {
         return Ok(());
@@ -584,15 +475,7 @@ pub(crate) fn resume(ctx: &mut Ctx) -> Step {
             );
         }
     }
-    preflight(ctx.w, &ctx.plan, frozen(ctx)?, &ctx.j.sbx_smoke)
-        .map_err(|s| recovery(ctx, s, false))?;
-    admit(
-        ctx.w,
-        &ctx.store,
-        frozen(ctx)?,
-        &ctx.j.sbx_smoke,
-        &resume_command(&ctx.j, ctx.j.linux_host.as_deref(), false),
-    )
+    Ok(())
 }
 
 pub(crate) fn tick(ctx: &mut Ctx) -> Step {
@@ -658,10 +541,30 @@ pub(crate) fn tick(ctx: &mut Ctx) -> Step {
                 }
             };
             ctx.timing_end(result_span.as_deref(), measured_outcome, result_data);
+            if matches!(&result, Err(e) if e.kind != super::error::Kind::Killed) {
+                super::preflight::cache::invalidate_runtime(
+                    &ctx.store
+                        .dir
+                        .parent()
+                        .expect("state root")
+                        .join("readiness-cache.json"),
+                    h.destination.as_deref(),
+                );
+            }
             match result {
                 Ok(r) => {
                     ctx.timing("native", "result", &format!("{id} {}", r.outcome));
                     let result = outcome(id, &r);
+                    if r.outcome != "passed" {
+                        super::preflight::cache::invalidate_runtime(
+                            &ctx.store
+                                .dir
+                                .parent()
+                                .expect("state root")
+                                .join("readiness-cache.json"),
+                            h.destination.as_deref(),
+                        );
+                    }
                     ctx.j.sbx_smoke.insert(id.clone(), r);
                     ctx.save()?;
                     if let Err(e) = result {
@@ -715,6 +618,10 @@ pub(crate) fn tick(ctx: &mut Ctx) -> Step {
                 EventInput::instant("native", "check.inputs-ready")
                     .with_binding(binding.clone())
                     .datum("kit", "not-applicable")
+                    .datum(
+                        "destination",
+                        h.destination.clone().unwrap_or_else(|| "this Mac".into()),
+                    )
                     .datum(
                         "selected_sbx_hosts",
                         serde_json::json!(frozen(ctx)?
@@ -940,13 +847,26 @@ mod selection_tests {
             }
         }
         fn run(&self, explicit: Option<&str>, supersede: bool, doctor: bool) -> Step {
+            if doctor {
+                return crate::release::preflight::doctor::run(
+                    &self.w,
+                    &StateRoot::new(self.dir.path.join("state"))?,
+                    &crate::release::preflight::doctor::DoctorOptions {
+                        linux_host: explicit.map(str::to_owned),
+                        version: None,
+                        rehearse: false,
+                        exercise: false,
+                        repair: false,
+                        canonical_repo: None,
+                    },
+                );
+            }
             run::run(
                 &self.w,
                 &StateRoot::new(self.dir.path.join("state"))?,
                 &Options {
                     linux_host: explicit.map(str::to_owned),
                     supersede,
-                    preflight_only: doctor,
                     ..Default::default()
                 },
             )
@@ -1274,7 +1194,7 @@ mod selection_tests {
         assert_eq!(e.code, "sbx-selection-changed");
         assert_eq!(
             e.remedy,
-            format!("run make release VERSION={VERSION} LINUX_HOST={HOST}")
+            format!("resume with: make release VERSION={VERSION} LINUX_HOST={HOST}")
         );
         a.dir.with(|s| {
             s.source
