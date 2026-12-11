@@ -97,8 +97,26 @@ PY
 # Remove the unauthenticated seeding port. Only the authenticated TLS proxy
 # becomes reachable from the host, and the backend is read-only as well.
 docker rm -f "$owner-store" >/dev/null
+# Distribution 2.8.3 expects readonly to be a nested YAML map. Its storage
+# environment override creates a value of the wrong type and panics at startup.
+cat > "$state/registry-readonly.yml" <<'REGISTRY'
+version: 0.1
+log:
+    level: warn
+storage:
+    filesystem:
+        rootdirectory: /var/lib/registry
+    maintenance:
+        uploadpurging:
+            enabled: false
+        readonly:
+            enabled: true
+http:
+    addr: :5000
+REGISTRY
 docker run -d --name "$owner-store" --label "awman.ci.owner=$owner" --network "$owner" \
-    --user "$registry_user" --network-alias store -e REGISTRY_STORAGE_MAINTENANCE_READONLY_ENABLED=true \
+    --user "$registry_user" --network-alias store \
+    -v "$state/registry-readonly.yml:/etc/docker/registry/config.yml:ro" \
     -v "$state/data:/var/lib/registry" registry:2.8.3 >/dev/null
 cat > "$state/nginx.conf" <<'NGINX'
 events {}
