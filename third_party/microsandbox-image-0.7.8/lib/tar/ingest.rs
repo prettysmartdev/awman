@@ -5,7 +5,6 @@
 //! including whiteouts, hardlinks, special files, and path validation.
 
 use std::fmt;
-use std::io::ErrorKind;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -225,7 +224,7 @@ struct ChannelReader {
 impl std::io::Read for ChannelReader {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
         loop {
-            let n = self.current.read(out)?;
+            let n = std::io::Read::read(&mut self.current, out)?;
             if n > 0 || out.is_empty() { return Ok(n); }
             match self.receive.blocking_recv() {
                 Some(Ok(bytes)) if !bytes.is_empty() => self.current = std::io::Cursor::new(bytes),
@@ -426,7 +425,7 @@ fn ingest_tar_sync<R: std::io::Read>(
             }
             // GNU extensions and PAX headers are handled internally by the tar library.
             // Socket type is not a standard tar entry type but we handle it if encountered.
-            tar::EntryType::Other(0o140) => {
+            kind if kind.as_byte() == 0o140 => {
                 // Unix socket (type '`' = 0o140 = 96).
                 let node = TreeNode::Socket(metadata);
                 tree.insert(&path, node)?;

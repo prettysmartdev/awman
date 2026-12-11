@@ -10,8 +10,6 @@ Tokio decision: retain upstream's deprecated safe `AsyncFd::new` calls. Do not r
 
 Removal gate: a pinned upstream SDK release must provide equivalent isolated-builder semantics, and hostile user/managed config, installed-runtime coexistence, native boot and final-artifact gates must pass.
 
-
-
 ## December 2026 compatibility migration
 
 Use maintained `awman-time` (time + jiff) for timestamp handling and the
@@ -25,7 +23,7 @@ No release/runtime version, schema number, database migration, security policy
 or carried isolation patch is removed. See the root compatibility tests and
 hosted gate results for verification and limits.
 
-Current complete `upstream.diff` SHA-256: `ccb4db1819b08af8ba2584df9c0eae7c20fcb975407ea8d38dea663f34803d0f`.
+Current complete `upstream.diff` SHA-256: `4e21f8f1947b65781822f4420e5b5697e9dfbfd5e63f15c0b6aeba44047c6b66`.
 Published crate SHA-256 (unchanged): `d4e2876d9ac789a99f9c7641be568ee8996d78eeebd19aa524aa2662273b3e44`.
 Removal: adopt equivalent maintained upstream dependencies with historical-byte,
 database, archive and carried-patch regression coverage.

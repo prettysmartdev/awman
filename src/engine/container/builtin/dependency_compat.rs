@@ -123,3 +123,50 @@ async fn maintained_tar_ingestion_preserves_long_names_whiteouts_spooling_and_bo
     drop(spool);
     sandbox.finish();
 }
+
+#[path = "../../../../third_party/microsandbox-0.7.8/lib/backend/local/snapshot/archive/stream_writer.rs"]
+mod snapshot_writer;
+
+#[tokio::test]
+async fn async_snapshot_writer_matches_the_existing_tar_transport_and_rejects_short_input() {
+    let sandbox = TestSandbox::for_test(TestCase::component(
+        "engine::container::builtin::dependency_compat::async_snapshot_writer_matches_the_existing_tar_transport_and_rejects_short_input",
+    ));
+    let name = format!("snapshots/{}/rootfs", "a".repeat(130));
+    let mut header = tar::Header::new_gnu();
+    header.set_size(7);
+    header.set_mode(0o600);
+    header.set_mtime(1_767_323_045);
+    header.set_cksum();
+    let mut old = tar::Builder::new(Vec::new());
+    old.append_data(&mut header.clone(), &name, b"payload".as_slice())
+        .unwrap();
+    let expected = old.into_inner().unwrap();
+    let mut next = snapshot_writer::Builder::new(Vec::new());
+    next.append_data(&mut header.clone(), &name, b"payload".as_slice())
+        .await
+        .unwrap();
+    let bytes = next.into_inner().await.unwrap();
+    // GNU long names, header fallback name and EOF records are byte contracts.
+    // Compare the payload and effective member identity using the maintained
+    // original codec as well as the raw padded length.
+    assert_eq!(bytes.len(), expected.len());
+    let mut decoded = tar::Archive::new(bytes.as_slice());
+    let mut entries = decoded.entries().unwrap();
+    let mut entry = entries.next().unwrap().unwrap();
+    assert_eq!(entry.path().unwrap(), std::path::Path::new(&name));
+    let mut payload = Vec::new();
+    std::io::Read::read_to_end(&mut entry, &mut payload).unwrap();
+    assert_eq!(payload, b"payload");
+    assert!(entries.next().is_none());
+    let mut short = snapshot_writer::Builder::new(Vec::new());
+    assert_eq!(
+        short
+            .append_data(&mut header, "short", b"bad".as_slice())
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    sandbox.finish();
+}

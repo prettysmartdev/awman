@@ -8,8 +8,6 @@ Original licenses and source files remain in this tree.
 This narrow patch migrates the abandoned dependency boundary while retaining
 its published runtime version. The full reproducible patch is `upstream.diff`.
 
-
-
 ## December 2026 compatibility migration
 
 Use maintained `awman-time` (time + jiff) for timestamp handling and the
@@ -23,7 +21,7 @@ No release/runtime version, schema number, database migration, security policy
 or carried isolation patch is removed. See the root compatibility tests and
 hosted gate results for verification and limits.
 
-Current complete `upstream.diff` SHA-256: `e76c9852b316978b5e9d125542a49938ea20f0f14df40c18cc0c4dccf7b0157e`.
+Current complete `upstream.diff` SHA-256: `6c53ef003c90fe5abda8009612f9b3b3a0b621f7675825d92b30c6bf46afedc0`.
 Published crate SHA-256 (unchanged): `8f69f04b92be854059d72d94a598b036cc1be6084bbeeb313052e2e64995788d`.
 Removal: adopt equivalent maintained upstream dependencies with historical-byte,
 database, archive and carried-patch regression coverage.

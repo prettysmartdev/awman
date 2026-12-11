@@ -23,8 +23,6 @@ asserts both the stored spec and deserialized runtime NetworkConfig retain it.
 Remove together with the network patch once a pinned upstream version carries
 an equivalent explicit configuration end to end and boundary/native tests pass.
 
-
-
 ## December 2026 compatibility migration
 
 Use maintained `awman-time` (time + jiff) for timestamp handling and the

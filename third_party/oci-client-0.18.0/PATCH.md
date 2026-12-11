@@ -8,8 +8,6 @@ Original licenses and source files remain in this tree.
 This narrow patch migrates the abandoned dependency boundary while retaining
 its published runtime version. The full reproducible patch is `upstream.diff`.
 
-
-
 ## December 2026 compatibility migration
 
 Use maintained `awman-time` (time + jiff) for timestamp handling and the

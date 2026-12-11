@@ -34,8 +34,6 @@ Removal gate: a pinned upstream runner must request private kernel memory on
 x86_64 and create private lifecycle locks independently of umask; Linux KVM
 concurrent boot and optimized artifact suites must pass with umask `0002`.
 
-
-
 ## December 2026 compatibility migration
 
 Use maintained `awman-time` (time + jiff) for timestamp handling and the

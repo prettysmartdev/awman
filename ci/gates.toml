@@ -1008,7 +1008,7 @@ required_check = "gate"
 build_smokes = ["linux-x64-musl-static"]
 
 [[gates.pr.cells]]
-suites = ["component-agent-profiles", "component-profile-commands", "component-core-internals", "component-command-models", "unit-awman", "unit-time", "unit-wsp", "component-wsp-terminals", "unit-test-support", "unit-xtask", "component-data", "component-engine", "component-command", "component-command-edit-artifacts", "component-command-builtin", "component-command-daemon", "component-command-differential", "component-frontend", "component-daemon", "component-squad", "component-worker", "component-worker-terminal-exchange", "component-security", "component-tools", "component-parity-builtin", "component-parity-daemon", "component-parity-differential"]
+suites = ["component-agent-profiles", "component-profile-commands", "component-core-internals", "component-command-models", "unit-awman", "unit-time", "component-time-codec", "unit-wsp", "component-wsp-terminals", "unit-test-support", "unit-xtask", "component-data", "component-engine", "component-command", "component-command-edit-artifacts", "component-command-builtin", "component-command-daemon", "component-command-differential", "component-frontend", "component-daemon", "component-squad", "component-worker", "component-worker-terminal-exchange", "component-security", "component-tools", "component-parity-builtin", "component-parity-daemon", "component-parity-differential"]
 builds = ["linux-x64-default", "macos-arm64-default", "windows-x64-default"]
 
 [[gates.pr.cells]]
@@ -1555,3 +1555,14 @@ contracts = ["persisted-timestamp-compatibility"]
 requires = []
 paths = []
 always = true
+filter = "test(/^tests::/) | test(/^snapshot_compatibility::/)"
+
+[suites.component-time-codec]
+tier = "component"
+kind = "nextest"
+package = "awman-time"
+target = "lib"
+contracts = ["bounded-snapshot-codec-compatibility"]
+requires = []
+paths = ["crates/awman-time/**", "third_party/microsandbox-filesystem-0.7.8/**"]
+filter = "test(/^snapshot_codec::tests::/)"

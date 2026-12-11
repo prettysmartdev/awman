@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use awman_time::{DateTime, TimeZone, Utc};
+use awman_time::{DateTime, Utc};
 
 use crate::layout::{
     DEFAULT_CAPACITY, HEADER_SIZE, HEADER_STATE_INITIALIZING, HEADER_STATE_READY,
@@ -1506,9 +1506,8 @@ pub(crate) fn ms_to_datetime(ms: i64) -> DateTime<Utc> {
     if ms <= 0 {
         return DateTime::<Utc>::UNIX_EPOCH;
     }
-    Utc.timestamp_millis_opt(ms)
-        .single()
-        .unwrap_or_else(|| Utc.timestamp_opt(0, 0).unwrap())
+    DateTime::from_timestamp_millis(ms)
+        .unwrap_or(DateTime::UNIX_EPOCH)
 }
 
 fn slot_visible(state: u32, include_stale: bool) -> bool {

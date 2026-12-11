@@ -226,6 +226,11 @@ slow-timeout = { period = "1s", terminate-after = 60 }
 filter = "package(=awman-test-support) & binary(=component) & (not test(=ports::offline_commands_deny_ip_preserve_unix_identity_and_inherit))"
 slow-timeout = { period = "1s", terminate-after = 60 }
 
+# component-time-codec
+[[profile.default.overrides]]
+filter = "package(=awman-time) & kind(lib) & (test(/^snapshot_codec::tests::/))"
+slow-timeout = { period = "1s", terminate-after = 60 }
+
 # component-tools
 [[profile.default.overrides]]
 filter = "package(=awman-cli) & binary(=component) & (test(/^tools::/))"
@@ -352,7 +357,7 @@ slow-timeout = { period = "1s", terminate-after = 1 }
 
 # unit-time
 [[profile.default.overrides]]
-filter = "package(=awman-time) & kind(lib)"
+filter = "package(=awman-time) & kind(lib) & (test(/^tests::/) | test(/^snapshot_compatibility::/))"
 slow-timeout = { period = "1s", terminate-after = 1 }
 
 # unit-wsp

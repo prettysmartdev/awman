@@ -19,20 +19,21 @@ index 923465a..55da35c 100644
 -    chrono::DateTime::parse_from_rfc3339(&manifest.created_at).map_err(|error| {
 +    awman_time::DateTime::parse_from_rfc3339(&manifest.created_at).map_err(|error| {
 diff --git a/lib/tar/ingest.rs b/lib/tar/ingest.rs
-index 9d9d64f..86955cb 100644
+index 9d9d64f..2afce81 100644
 --- a/lib/tar/ingest.rs
 +++ b/lib/tar/ingest.rs
-@@ -8 +7,0 @@ use std::fmt;
+@@ -8,2 +7,0 @@ use std::fmt;
 -use std::future::poll_fn;
-@@ -14 +12,0 @@ use async_compression::tokio::bufread::{GzipDecoder, ZstdDecoder};
+-use std::io::ErrorKind;
+@@ -14 +11,0 @@ use async_compression::tokio::bufread::{GzipDecoder, ZstdDecoder};
 -use futures::StreamExt;
-@@ -17 +15,2 @@ use tokio::io::{AsyncRead, AsyncReadExt, BufReader, ReadBuf};
+@@ -17 +14,2 @@ use tokio::io::{AsyncRead, AsyncReadExt, BufReader, ReadBuf};
 -use tokio_tar as tar;
 +use ::tar;
 +use std::io::Read as _;
-@@ -43 +41,0 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+@@ -43 +40,0 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 -const INGEST_YIELD_EVERY_ENTRIES: u64 = 32;
-@@ -190,0 +189,51 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+@@ -190,0 +188,51 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
 +    mut reader: R,
 +    limits: &ResourceLimits,
 +    mut spool: Option<&mut DataSpool>,
@@ -72,7 +73,7 @@ index 9d9d64f..86955cb 100644
 +impl std::io::Read for ChannelReader {
 +    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
 +        loop {
-+            let n = self.current.read(out)?;
++            let n = std::io::Read::read(&mut self.current, out)?;
 +            if n > 0 || out.is_empty() { return Ok(n); }
 +            match self.receive.blocking_recv() {
 +                Some(Ok(bytes)) if !bytes.is_empty() => self.current = std::io::Cursor::new(bytes),
@@ -84,30 +85,33 @@ index 9d9d64f..86955cb 100644
 +}
 +
 +fn ingest_tar_sync<R: std::io::Read>(
-@@ -194,0 +244 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+@@ -194,0 +243 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
 +
-@@ -205 +255 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+@@ -205 +254 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
 -    while let Some(entry_result) = entries.next().await {
 +    while let Some(entry_result) = entries.next() {
-@@ -216 +266 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+@@ -216 +265 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
 -        let raw_path = entry.path_bytes().map_err(IngestError::Io)?;
 +        let raw_path = entry.path_bytes();
-@@ -235 +284,0 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+@@ -235 +283,0 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
 -                    .map_err(IngestError::Io)?
-@@ -263 +311,0 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+@@ -263 +310,0 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
 -                    .map_err(IngestError::Io)?
-@@ -339,2 +387 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+@@ -339,2 +386 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
 -                            )
 -                            .await?
 +                            )?
-@@ -342 +389 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+@@ -342 +388 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
 -                            FileData::Memory(read_entry_to_memory(&mut entry, size).await?)
 +                            FileData::Memory(read_entry_to_memory(&mut entry, size)?)
-@@ -394,3 +440,0 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+@@ -382 +428 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+-            tar::EntryType::Other(0o140) => {
++            kind if kind.as_byte() == 0o140 => {
+@@ -394,3 +439,0 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
 -        if entry_count.is_multiple_of(INGEST_YIELD_EVERY_ENTRIES) {
 -            tokio::task::yield_now().await;
 -        }
-@@ -746,35 +790,4 @@ fn handle_hardlink(
+@@ -746,35 +789,4 @@ fn handle_hardlink(
 -async fn read_entry_to_memory<R: AsyncRead + Unpin>(
 -    entry: &mut tar::Entry<R>,
 -    size: u64,
@@ -147,7 +151,7 @@ index 9d9d64f..86955cb 100644
 +    let size = usize::try_from(size).map_err(|_| IngestError::InvalidEntry("file too large to fit in memory".into()))?;
 +    let mut data = vec![0; size];
 +    entry.read_exact(&mut data)?;
-@@ -784,6 +797,3 @@ async fn read_entry_to_memory<R: AsyncRead + Unpin>(
+@@ -784,6 +796,3 @@ async fn read_entry_to_memory<R: AsyncRead + Unpin>(
 -async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
 -    entry: &mut tar::Entry<R>,
 -    size: u64,
@@ -157,9 +161,9 @@ index 9d9d64f..86955cb 100644
 +fn stream_entry_to_spool<R: std::io::Read>(
 +    entry: &mut tar::Entry<'_, R>, size: u64, spool: &mut DataSpool,
 +    read_buf: &mut Vec<u8>, _write_buf: &mut Vec<u8>,
-@@ -791,0 +802 @@ async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
+@@ -791,0 +801 @@ async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
 +    read_buf.resize(SPOOL_WRITE_BUFFER_SIZE, 0);
-@@ -793,9 +803,0 @@ async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
+@@ -793,9 +802,0 @@ async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
 -
 -    if read_buf.len() != ENTRY_READ_CHUNK_SIZE {
 -        read_buf.resize(ENTRY_READ_CHUNK_SIZE, 0);
@@ -169,7 +173,7 @@ index 9d9d64f..86955cb 100644
 -    }
 -    write_buf.clear();
 -
-@@ -803,18 +805,4 @@ async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
+@@ -803,18 +804,4 @@ async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
 -        let to_read = remaining.min(read_buf.len() as u64) as usize;
 -        entry
 -            .read_exact(&mut read_buf[..to_read])
@@ -192,7 +196,7 @@ index 9d9d64f..86955cb 100644
 +        entry.read_exact(&mut read_buf[..take])?;
 +        spool.write_chunk(&read_buf[..take])?;
 +        remaining -= take as u64;
-@@ -822 +809,0 @@ async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
+@@ -822 +808,0 @@ async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
 -
 diff --git a/lib/tree/model.rs b/lib/tree/model.rs
 index d60c595..115c058 100644

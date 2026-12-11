@@ -130,6 +130,7 @@ jobs:
           merge-multiple: true
       - name: Report raw failures and require five complete inventories
         id: report
+        if: ${{ always() }}
         run: cargo xtask ci flake-report --in flake --out flake/report.md --runs 5 >> "$GITHUB_STEP_SUMMARY"
       - name: Require every stress job to have succeeded
         if: ${{ always() }}

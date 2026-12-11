@@ -23,8 +23,6 @@ Verification: workspace builtin builds and `make test-builtin` exercise target-a
 
 Removal gate: pin an upstream release with equivalent architecture-aware `MSB_EMBED_ARTIFACTS_ROOT` handling, then pass payload verification, clean builtin builds and native guest/artifact tests before dropping this patch.
 
-
-
 ## December 2026 compatibility migration
 
 Use maintained `awman-time` (time + jiff) for timestamp handling and the

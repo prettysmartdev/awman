@@ -344,7 +344,7 @@ pub(crate) fn package_features(features: &[String], package: &str) -> Vec<String
             .filter(|feature| match *feature {
                 "guest-drivers" => package == "awman-cli",
                 "builtin-runtime" => {
-                    !["awman-test-support", "awman-wsp", "xtask"].contains(&package)
+                    !["awman-test-support", "awman-wsp", "awman-time", "xtask"].contains(&package)
                 }
                 _ => true,
             })
@@ -1159,7 +1159,7 @@ mod tests {
                 ["--features", "builtin-runtime"]
             );
         }
-        for package in ["awman-test-support", "awman-wsp", "xtask"] {
+        for package in ["awman-test-support", "awman-wsp", "awman-time", "xtask"] {
             assert!(package_features(builtin, package).is_empty());
         }
         let unknown = ["--no-default-features", "--features", "future-feature"].map(String::from);

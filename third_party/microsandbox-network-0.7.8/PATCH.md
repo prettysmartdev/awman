@@ -46,8 +46,6 @@ shared-IP, guest proxy, UDP/QUIC, concurrent VM and CA/auth tests remain require
 Remove this patch only after a pinned upstream SDK offers equivalent explicit
 SNI semantics and both SDK-boundary and native guest tests pass.
 
-
-
 ## December 2026 compatibility migration
 
 Use maintained `awman-time` (time + jiff) for timestamp handling and the
