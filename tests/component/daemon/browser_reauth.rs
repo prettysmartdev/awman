@@ -217,7 +217,7 @@ fn challenge_at(
     ctx: &BrowserContext,
     browser: &Browser,
     epochs: &Epochs,
-    now: chrono::DateTime<chrono::Utc>,
+    now: awman_time::DateTime<awman_time::Utc>,
     instant: Instant,
 ) -> Value {
     let issued = browser::reauth_challenge_at(
@@ -242,7 +242,7 @@ fn complete_at(
     ctx: &BrowserContext,
     challenge: &Value,
     signature: String,
-    now: chrono::DateTime<chrono::Utc>,
+    now: awman_time::DateTime<awman_time::Utc>,
     instant: Instant,
 ) -> Result<awman::data::browser_auth::BrowserReauthCompleteResponse, BrowserError> {
     browser::reauth_complete_at(
@@ -361,10 +361,10 @@ async fn first_proof_collects_an_unpolled_approval_and_an_abandoned_one_ends_at_
     // created to sweep it: proof fails generically and the grant ends.
     let abandoned = Browser::new();
     let created = link_and_approve(&server, &sandbox, ORIGIN, &abandoned).await;
-    let late = chrono::DateTime::parse_from_rfc3339(created["expires_at"].as_str().unwrap())
+    let late = awman_time::DateTime::parse_from_rfc3339(created["expires_at"].as_str().unwrap())
         .unwrap()
-        .with_timezone(&chrono::Utc)
-        + chrono::Duration::seconds(1);
+        .with_timezone(&awman_time::Utc)
+        + awman_time::Duration::seconds(1);
     let context = ctx(ORIGIN, "component");
     let issued = challenge_at(&server, &context, &abandoned, &saved, late, Instant::now());
     assert_eq!(
@@ -401,15 +401,15 @@ async fn proof_after_expiry_reports_authorization_expired_on_either_clock_and_ne
     sandbox.redact(&token);
     let grant_id = BrowserGrantId::parse(polled["grant"]["id"].as_str().unwrap()).unwrap();
     let watch = server.api.runtime.browser_auth().watch(&grant_id).unwrap();
-    let after = chrono::Utc::now() + chrono::Duration::from_std(twelve_hours).unwrap();
+    let after = awman_time::Utc::now() + awman_time::Duration::from_std(twelve_hours).unwrap();
     // A live socket's watch observes either clock without a timer firing.
-    assert_eq!(watch.check(chrono::Utc::now(), Instant::now()), None);
+    assert_eq!(watch.check(awman_time::Utc::now(), Instant::now()), None);
     assert_eq!(
         watch.check(after, Instant::now()),
         Some(GrantRevocationReason::Expired)
     );
     assert_eq!(
-        watch.check(chrono::Utc::now(), Instant::now() + twelve_hours),
+        watch.check(awman_time::Utc::now(), Instant::now() + twelve_hours),
         Some(GrantRevocationReason::Expired)
     );
     let issued = challenge_at(&server, &context, &wall, &saved, after, Instant::now());
@@ -443,7 +443,7 @@ async fn proof_after_expiry_reports_authorization_expired_on_either_clock_and_ne
     let mono = Browser::new();
     let created = link_and_approve(&server, &sandbox, ORIGIN, &mono).await;
     assert_eq!(poll(&server, ORIGIN, &created).await.0, 200);
-    let rolled_back = chrono::Utc::now() - chrono::Duration::hours(1);
+    let rolled_back = awman_time::Utc::now() - awman_time::Duration::hours(1);
     let later = Instant::now() + twelve_hours;
     let issued = challenge_at(&server, &context, &mono, &saved, rolled_back, later);
     assert_eq!(
@@ -687,7 +687,7 @@ async fn listener_mismatch_fails_generically_even_with_a_valid_signature() {
         daemon: saved.daemon.clone(),
         listener: server.api.runtime.browser_auth().listener_epoch("second"),
     };
-    let now = chrono::Utc::now();
+    let now = awman_time::Utc::now();
     // Proof at another eligible listener, with its own valid challenge.
     let issued = challenge_at(&server, &there, &tab, &there_epochs, now, Instant::now());
     assert_eq!(issued["listener"], "second");
@@ -1025,7 +1025,7 @@ async fn an_observed_expiry_is_final_on_every_path_after_the_clock_is_corrected_
     let saved = epochs(&server, ORIGIN).await;
     let auth = server.api.runtime.browser_auth();
     let context = ctx(ORIGIN, "component");
-    let thirteen = chrono::Duration::hours(13);
+    let thirteen = awman_time::Duration::hours(13);
     for path in ["bearer", "ticket", "watch", "proof", "admission"] {
         // A fresh minute for the link-create limiter.
         clock.advance(Duration::from_secs(61));
@@ -1148,7 +1148,7 @@ async fn a_grant_ended_before_admission_admits_nothing_on_the_daemon_host() {
     let watch = auth.watch(&id).unwrap();
     clock.jump_at(
         SamplePoint::Admission,
-        chrono::Duration::hours(13),
+        awman_time::Duration::hours(13),
         Duration::ZERO,
     );
     assert_eq!(
@@ -1156,7 +1156,7 @@ async fn a_grant_ended_before_admission_admits_nothing_on_the_daemon_host() {
         Err(AttachRefusal::GrantEnded(GrantRevocationReason::Expired))
     );
     assert_eq!(primary_kind(&server, &instance), None);
-    clock.jump_wall(-chrono::Duration::hours(13));
+    clock.jump_wall(-awman_time::Duration::hours(13));
     let (code, body) = prove(&server, &sandbox, ORIGIN, &tab, &saved).await;
     assert_eq!(
         (code, body["code"].as_str()),
@@ -1188,7 +1188,7 @@ async fn deadlines_crossed_during_proof_or_poll_are_enforced_at_release() {
     let issued = challenge_at(&server, &context, &tab, &saved, t, i);
     clock.jump_at(
         SamplePoint::ProofRelease,
-        chrono::Duration::seconds(20),
+        awman_time::Duration::seconds(20),
         Duration::from_secs(20),
     );
     assert_eq!(
@@ -1230,7 +1230,7 @@ async fn deadlines_crossed_during_proof_or_poll_are_enforced_at_release() {
     let issued = challenge_at(&server, &context, &tab, &saved, t, i);
     clock.jump_at(
         SamplePoint::ProofRelease,
-        chrono::Duration::seconds(31),
+        awman_time::Duration::seconds(31),
         Duration::from_secs(31),
     );
     assert_eq!(
@@ -1250,7 +1250,7 @@ async fn deadlines_crossed_during_proof_or_poll_are_enforced_at_release() {
     let issued = challenge_at(&server, &context, &abandoned, &saved, t, i);
     clock.jump_at(
         SamplePoint::ProofRelease,
-        chrono::Duration::seconds(20),
+        awman_time::Duration::seconds(20),
         Duration::from_secs(20),
     );
     assert_eq!(
@@ -1267,7 +1267,7 @@ async fn deadlines_crossed_during_proof_or_poll_are_enforced_at_release() {
     // The monotonic deadline passes (the link's wall-clock one does not).
     clock.jump_at(
         SamplePoint::PollRelease,
-        chrono::Duration::zero(),
+        awman_time::Duration::zero(),
         awman::data::browser_auth::GRANT_TTL,
     );
     assert_eq!(
@@ -1306,7 +1306,7 @@ async fn an_expired_grant_keeps_its_reason_after_another_approval_and_is_cleaned
     // The review's counterexample: another grant created at a later time.
     let first = Browser::new();
     linked(&server, &sandbox, &first).await;
-    let after = clock.sample(SamplePoint::Ordinary).0 + chrono::Duration::hours(13);
+    let after = clock.sample(SamplePoint::Ordinary).0 + awman_time::Duration::hours(13);
     auth.grants()
         .create(
             ORIGIN,
@@ -1333,7 +1333,7 @@ async fn an_expired_grant_keeps_its_reason_after_another_approval_and_is_cleaned
     clock.advance(Duration::from_secs(61));
     let a = Browser::new();
     let (a_id, a_token) = linked(&server, &sandbox, &a).await;
-    clock.jump_wall(chrono::Duration::hours(13));
+    clock.jump_wall(awman_time::Duration::hours(13));
     clock.advance(Duration::from_secs(61));
     linked(&server, &sandbox, &Browser::new()).await;
     let (code, body) = prove(&server, &sandbox, ORIGIN, &a, &saved).await;
@@ -1370,7 +1370,7 @@ async fn an_expired_grant_keeps_its_reason_after_another_approval_and_is_cleaned
     .unwrap();
     sandbox.redact(ticket.ticket.expose());
     assert_eq!(auth.tickets_for_grant(&q_id), 1);
-    clock.jump_wall(chrono::Duration::hours(13));
+    clock.jump_wall(awman_time::Duration::hours(13));
     auth.reap_expired();
     assert_eq!(auth.tickets_for_grant(&q_id), 0);
     assert!(auth.grants().get(&q_id).is_none(), "the record is gone");

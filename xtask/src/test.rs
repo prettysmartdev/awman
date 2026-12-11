@@ -215,7 +215,7 @@ fn select<'m>(m: &'m Manifest, o: &Options, build: &str) -> Result<Vec<(&'m str,
 
 /// True when some gate places `suite` on `build`. A suite that no gate places
 /// on any build (tier-only suites such as soak) is accepted on every build.
-fn suite_runs_on_build(m: &Manifest, suite: &str, build: &str) -> bool {
+pub(crate) fn suite_runs_on_build(m: &Manifest, suite: &str, build: &str) -> bool {
     let mut placed = false;
     for gate in m.gates.values() {
         for cell in &gate.cells {

@@ -12,6 +12,7 @@
 //! [`Arc<dyn Backend>`](crate::backend::Backend) to route lifecycle ops
 //! through, and a backend-private [`VolumeInner`] / [`VolumeHandleInner`]
 //! enum carrying variant-specific state.
+use awman_time::NaiveDateTimeExt as _;
 
 pub mod fs;
 pub use fs::{VolumeFs, VolumeFsReadStream, VolumeFsWriteSink};
@@ -446,7 +447,7 @@ impl VolumeHandle {
     }
 
     /// When this volume was first created, if recorded.
-    pub fn created_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn created_at(&self) -> Option<awman_time::DateTime<awman_time::Utc>> {
         match &self.inner {
             VolumeHandleInner::Local(s) => s.created_at,
             VolumeHandleInner::Cloud(s) => Some(s.created_at),
@@ -611,7 +612,7 @@ pub(crate) async fn create_local(
 
     // The filesystem artifact is already materialized. If the DB insert
     // loses a race, remove it so no orphaned final path remains.
-    let now = chrono::Utc::now().naive_utc();
+    let now = awman_time::Utc::now().naive_utc();
     let model = volume_entity::ActiveModel {
         name: Set(config.name.clone()),
         kind: Set(config.kind.as_str().to_string()),
@@ -1024,7 +1025,7 @@ mod tests {
         let backend: Arc<dyn Backend> = Arc::new(
             crate::test_support::cloud_backend("https://msb.example.com", "msb_test_abc").unwrap(),
         );
-        let now = chrono::Utc::now();
+        let now = awman_time::Utc::now();
         let handle = VolumeHandle::from_cloud(
             backend,
             VolumeHandleCloudState {
@@ -1051,7 +1052,7 @@ mod tests {
         let backend: Arc<dyn Backend> = Arc::new(
             crate::test_support::cloud_backend("https://msb.example.com", "msb_test_abc").unwrap(),
         );
-        let now = chrono::Utc::now();
+        let now = awman_time::Utc::now();
         let handle = VolumeHandle::from_cloud(
             backend,
             VolumeHandleCloudState {
@@ -1137,8 +1138,8 @@ mod tests {
             config: Set(serde_json::to_string(&config).unwrap()),
             status: Set(status),
             ephemeral: Set(false),
-            created_at: Set(Some(chrono::Utc::now().naive_utc())),
-            updated_at: Set(Some(chrono::Utc::now().naive_utc())),
+            created_at: Set(Some(awman_time::Utc::now().naive_utc())),
+            updated_at: Set(Some(awman_time::Utc::now().naive_utc())),
             ..Default::default()
         }
         .insert(local.db().await.unwrap().write())

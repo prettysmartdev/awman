@@ -21,7 +21,7 @@
 //! is built in [`super::cli`]. Nothing here falls back to another runtime,
 //! retries with an older kit, or removes a sandbox.
 
-use chrono::Utc;
+use awman_time::Utc;
 
 use crate::data::fs::SandboxKitPaths;
 use crate::data::session::AgentHandle;
@@ -700,7 +700,7 @@ fn run_client_env(
 fn spawn_pty_bridged(
     context: LaunchContext,
     argv: Vec<String>,
-    started_at: chrono::DateTime<Utc>,
+    started_at: awman_time::DateTime<Utc>,
     handle: AgentHandle,
     io: crate::engine::agent_runtime::frontend::AgentIo,
     frontend: Box<dyn AgentFrontend>,
@@ -793,7 +793,7 @@ fn agent_client_env(
 fn spawn_piped(
     context: LaunchContext,
     argv: Vec<String>,
-    started_at: chrono::DateTime<Utc>,
+    started_at: awman_time::DateTime<Utc>,
     handle: AgentHandle,
     io: crate::engine::agent_runtime::frontend::AgentIo,
     frontend: Box<dyn AgentFrontend>,
@@ -862,7 +862,7 @@ struct DSbxExecution {
     pty_master: Option<io_bridge::PtyMaster>,
     stdin_injector: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     sandbox_name: String,
-    started_at: chrono::DateTime<Utc>,
+    started_at: awman_time::DateTime<Utc>,
     /// Tail of everything `sbx run` wrote, captured by the io bridge.
     output: std::sync::Arc<std::sync::Mutex<io_bridge::OutputCapture>>,
     /// The launch frontend, retained so a non-zero exit can replay the

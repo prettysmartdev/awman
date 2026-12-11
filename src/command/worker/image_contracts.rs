@@ -242,7 +242,7 @@ fn lease(db: &Arc<SqliteSessionStore>, id: &str) -> LeaseRecord {
     let grant = awman_wsp::Lease {
         id: id.into(),
         epoch: 1,
-        expires_at: Utc::now() + chrono::Duration::minutes(10),
+        expires_at: Utc::now() + awman_time::Duration::minutes(10),
         item,
         terminal: false,
         remote_input: false,
@@ -400,7 +400,7 @@ fn install(
         inputs_hash: InputsHash::from_label("aa"),
         kind: LeaseImageKind::Project,
         bytes: size,
-        last_used: Utc::now() + chrono::Duration::minutes(minute),
+        last_used: Utc::now() + awman_time::Duration::minutes(minute),
     };
     runtime.images.lock().unwrap().insert(
         tag.into(),

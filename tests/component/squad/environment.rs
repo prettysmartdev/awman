@@ -14,7 +14,7 @@ fn env_sync_accepts_only_required_names_and_keeps_each_daemon_private() {
         || DaemonEnvState::with_payload(Box::new(NoStore), EnvPersistence::None, Salt::random());
     let a = state();
     let b = state();
-    let now = chrono::Utc::now();
+    let now = awman_time::Utc::now();
     for state in [&a, &b] {
         state.set_required(BTreeMap::from([("TOKEN".into(), vec!["task".into()])]), now);
     }

@@ -339,7 +339,7 @@ fn api_event(
     edge: Edge,
     span: Option<&str>,
     binding: Binding,
-    at: Option<chrono::DateTime<chrono::Utc>>,
+    at: Option<awman_time::DateTime<awman_time::Utc>>,
     source_ref: &str,
 ) -> EventInput {
     let mut input = EventInput::instant("hosted", event)

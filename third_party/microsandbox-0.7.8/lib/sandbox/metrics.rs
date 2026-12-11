@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(feature = "local")]
-use chrono::Utc;
+use awman_time::Utc;
 #[cfg(feature = "local")]
 use futures::stream;
 #[cfg(feature = "local")]
@@ -69,7 +69,7 @@ pub struct SandboxMetrics {
     /// Sandbox uptime at the moment the sample was taken.
     pub uptime: Duration,
     /// Timestamp of the sample.
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: awman_time::DateTime<awman_time::Utc>,
 }
 
 /// Presentation-level state of a sandbox metrics row.
@@ -502,7 +502,7 @@ mod tests {
             run_id: 1,
             pid: 1,
             name: "metrics".to_string(),
-            timestamp: chrono::Utc::now(),
+            timestamp: awman_time::Utc::now(),
             uptime: Duration::from_secs(1),
             cpu_percent: 0.0,
             vcpu_time_ns: 0,

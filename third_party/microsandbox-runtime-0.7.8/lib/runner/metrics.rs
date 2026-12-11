@@ -268,10 +268,10 @@ fn write_sample(
         None => (0, 0),
     };
     let (upper_used_bytes, upper_free_bytes) =
-        upper_filesystem_metrics(krun, upper_stale_after, chrono::Utc::now());
+        upper_filesystem_metrics(krun, upper_stale_after, awman_time::Utc::now());
     let memory_limit_bytes = live_memory_limit_bytes(memory_state.as_ref());
     let sample = SampleWrite {
-        sampled_at: chrono::Utc::now(),
+        sampled_at: awman_time::Utc::now(),
         cpu_percent,
         vcpu_time_ns: krun.cpu.vcpu_time_ns,
         memory_bytes: live_memory_used_bytes(krun, memory_limit_bytes),
@@ -342,7 +342,7 @@ fn windows_allocated_file_bytes(path: &Path) -> std::io::Result<u64> {
 fn upper_filesystem_metrics(
     krun: &msb_krun::VmMetrics,
     stale_after: Duration,
-    now: chrono::DateTime<chrono::Utc>,
+    now: awman_time::DateTime<awman_time::Utc>,
 ) -> (Option<u64>, Option<u64>) {
     let (Some(used), Some(free), Some(sampled_at_ms)) = (
         krun.filesystem.upper_used_bytes,
@@ -362,7 +362,7 @@ fn upper_filesystem_metrics(
 fn upper_filesystem_sample_is_fresh(
     sampled_at_ms: u64,
     stale_after: Duration,
-    now: chrono::DateTime<chrono::Utc>,
+    now: awman_time::DateTime<awman_time::Utc>,
 ) -> bool {
     let now_ms = now.timestamp_millis();
     if now_ms < 0 {
@@ -530,7 +530,7 @@ mod tests {
                 generation: reserved.generation,
                 run_id: 9,
                 pid: std::process::id() as i32,
-                started_at: chrono::Utc::now(),
+                started_at: awman_time::Utc::now(),
             })
             .unwrap();
         let krun = msb_krun::VmMetrics::default();
@@ -572,7 +572,7 @@ mod tests {
                 generation: reserved.generation,
                 run_id: 11,
                 pid: std::process::id() as i32,
-                started_at: chrono::Utc::now(),
+                started_at: awman_time::Utc::now(),
             })
             .unwrap();
         let mut krun = msb_krun::VmMetrics::default();
@@ -618,10 +618,10 @@ mod tests {
                 generation: reserved.generation,
                 run_id: 10,
                 pid: std::process::id() as i32,
-                started_at: chrono::Utc::now(),
+                started_at: awman_time::Utc::now(),
             })
             .unwrap();
-        let now = chrono::Utc::now();
+        let now = awman_time::Utc::now();
         let krun = msb_krun::VmMetrics {
             filesystem: msb_krun::FilesystemMetrics {
                 upper_used_bytes: Some(53_248),
@@ -722,7 +722,7 @@ mod tests {
                 generation: reserved.generation,
                 run_id: 11,
                 pid: std::process::id() as i32,
-                started_at: chrono::Utc::now(),
+                started_at: awman_time::Utc::now(),
             })
             .unwrap();
         let krun = krun_memory(Some(256 * 1024 * 1024), Some(256 * 1024 * 1024));
@@ -791,8 +791,8 @@ mod tests {
 
     #[test]
     fn upper_filesystem_metrics_returns_none_for_stale_samples() {
-        let now = chrono::Utc::now();
-        let stale_sample = (now - chrono::Duration::seconds(10)).timestamp_millis() as u64;
+        let now = awman_time::Utc::now();
+        let stale_sample = (now - awman_time::Duration::seconds(10)).timestamp_millis() as u64;
         let krun = msb_krun::VmMetrics {
             filesystem: msb_krun::FilesystemMetrics {
                 upper_used_bytes: Some(53_248),

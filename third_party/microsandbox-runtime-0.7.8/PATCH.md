@@ -33,3 +33,23 @@ rejection of group/other-writable locks. Repeat native boot with umask `0002`.
 Removal gate: a pinned upstream runner must request private kernel memory on
 x86_64 and create private lifecycle locks independently of umask; Linux KVM
 concurrent boot and optimized artifact suites must pass with umask `0002`.
+
+
+
+## December 2026 compatibility migration
+
+Use maintained `awman-time` (time + jiff) for timestamp handling and the
+SeaORM/SQLx `time` backend for persisted naive SQL timestamps where applicable.
+Use `bincode-next` for the same little-endian fixed/variable snapshot formats
+where applicable. Filesystem encoding uses the direct bounded writer interface
+so final write failures propagate. OCI tar ingestion uses the maintained `tar`
+parser on a blocking worker with a bounded async channel; snapshot writing uses
+its header codec, with the existing sparse transport retained.
+No release/runtime version, schema number, database migration, security policy
+or carried isolation patch is removed. See the root compatibility tests and
+hosted gate results for verification and limits.
+
+Current complete `upstream.diff` SHA-256: `f24dd7d6be1ecc8dbe8b35b03aa75f23a9e47d6a46e20cc67c799aa03c248a7d`.
+Published crate SHA-256 (unchanged): `b9748ae73d3b183f52f13bf1c41fe216268978ff24fbd8a3a628f14cf8cc874e`.
+Removal: adopt equivalent maintained upstream dependencies with historical-byte,
+database, archive and carried-patch regression coverage.

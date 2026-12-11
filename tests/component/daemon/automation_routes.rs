@@ -74,7 +74,7 @@ async fn owner_only_routes_answer_403_on_the_network_and_typed_operations_serve_
         .insert_session(
             session.as_str(),
             "/fixture",
-            &chrono::Utc::now().to_rfc3339(),
+            &awman_time::Utc::now().to_rfc3339(),
         )
         .unwrap();
     api.store
@@ -133,7 +133,7 @@ async fn api_chat_is_an_owner_local_interactive_automation_terminal_only() {
         .insert_session(
             session.as_str(),
             "/fixture",
-            &chrono::Utc::now().to_rfc3339(),
+            &awman_time::Utc::now().to_rfc3339(),
         )
         .unwrap();
     let full = [
@@ -264,7 +264,7 @@ async fn restart_publishes_committed_automation_once_and_never_requeues_input() 
     db.insert_session(
         session.as_str(),
         sandbox.work().to_str().unwrap(),
-        &chrono::Utc::now().to_rfc3339(),
+        &awman_time::Utc::now().to_rfc3339(),
     )
     .unwrap();
     db.insert_running_lease_command(
@@ -341,7 +341,7 @@ async fn restart_publishes_committed_automation_once_and_never_requeues_input() 
     // This fixture seeds only command/execution state, not the session's
     // launch authority and environment. Keep restart focused on publication
     // recovery rather than trying to restore that incomplete session.
-    db.close_session_force(session.as_str(), &chrono::Utc::now().to_rfc3339())
+    db.close_session_force(session.as_str(), &awman_time::Utc::now().to_rfc3339())
         .unwrap();
     // A lost final command CAS must stop startup before generic stale-command
     // recovery can requeue it. Its already repaired lifecycle batch survives.

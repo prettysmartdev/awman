@@ -15,7 +15,7 @@
 //! one busy vCPU).
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 
 /// One cumulative vCPU-time reading from a published metrics sample.
 #[derive(Debug, Clone, Copy, PartialEq)]

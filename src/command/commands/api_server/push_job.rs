@@ -83,7 +83,7 @@ pub fn record_push_job(
             command_id: cmd.id.clone(),
         },
         spec,
-        &chrono::Utc::now().to_rfc3339(),
+        &awman_time::Utc::now().to_rfc3339(),
     )?;
     Ok(true)
 }

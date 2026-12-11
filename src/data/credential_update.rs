@@ -294,11 +294,11 @@ pub struct CredentialUpdateOperation {
     pub reason: Option<String>,
     pub failure: Option<crate::data::automation_records::AutomationFailure>,
     #[serde(with = "crate::data::wire::timestamp")]
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: awman_time::DateTime<awman_time::Utc>,
     #[serde(with = "crate::data::wire::timestamp")]
-    pub apply_deadline: chrono::DateTime<chrono::Utc>,
+    pub apply_deadline: awman_time::DateTime<awman_time::Utc>,
     #[serde(with = "crate::data::wire::opt_timestamp")]
-    pub completed_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub completed_at: Option<awman_time::DateTime<awman_time::Utc>>,
 }
 /// Canonical non-secret dedup metadata. Never hash a request body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

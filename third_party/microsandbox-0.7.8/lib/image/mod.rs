@@ -3,6 +3,7 @@
 //! Provides a high-level interface for persisting, querying, and removing
 //! OCI image metadata in the database. The on-disk layer cache is managed
 //! by [`microsandbox_image::GlobalCache`]; this module owns the DB lifecycle.
+use awman_time::NaiveDateTimeExt as _;
 
 mod cleanup;
 mod cleanup_journal;
@@ -50,8 +51,8 @@ pub struct ImageHandle {
     os: Option<String>,
     layer_count: usize,
     total_size_bytes: Option<i64>,
-    created_at: Option<chrono::DateTime<chrono::Utc>>,
-    updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    created_at: Option<awman_time::DateTime<awman_time::Utc>>,
+    updated_at: Option<awman_time::DateTime<awman_time::Utc>>,
 }
 
 /// Full detail for a single image, including config and layer information.
@@ -158,12 +159,12 @@ impl ImageHandle {
     }
 
     /// When this image reference was last updated.
-    pub fn last_used_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn last_used_at(&self) -> Option<awman_time::DateTime<awman_time::Utc>> {
         self.updated_at
     }
 
     /// When this image was first pulled.
-    pub fn created_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn created_at(&self) -> Option<awman_time::DateTime<awman_time::Utc>> {
         self.created_at
     }
 }
@@ -604,7 +605,7 @@ pub(crate) async fn upsert_image_ref_record<C: ConnectionTrait>(
     reference: &str,
     manifest_id: i32,
 ) -> MicrosandboxResult<i32> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = awman_time::Utc::now().naive_utc();
 
     image_ref_entity::Entity::insert(image_ref_entity::ActiveModel {
         reference: Set(reference.to_string()),
@@ -646,7 +647,7 @@ async fn upsert_manifest_record<C: ConnectionTrait>(
     layer_count: i32,
     total_size_bytes: i64,
 ) -> MicrosandboxResult<i32> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = awman_time::Utc::now().naive_utc();
 
     manifest_entity::Entity::insert(manifest_entity::ActiveModel {
         digest: Set(digest.to_string()),
@@ -702,7 +703,7 @@ async fn upsert_config_record<C: ConnectionTrait>(
         Some(serde_json::to_string(&config.labels)?)
     };
 
-    let now = chrono::Utc::now().naive_utc();
+    let now = awman_time::Utc::now().naive_utc();
 
     // Delete existing config for this manifest (1:1 relationship).
     config_entity::Entity::delete_many()
@@ -734,7 +735,7 @@ async fn upsert_layer_record<C: ConnectionTrait>(
     db: &C,
     layer_meta: &CachedLayerMetadata,
 ) -> MicrosandboxResult<i32> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = awman_time::Utc::now().naive_utc();
 
     layer_entity::Entity::insert(layer_entity::ActiveModel {
         diff_id: Set(layer_meta.diff_id.clone()),
@@ -801,7 +802,7 @@ async fn try_persist_fast_path(
         return Ok(None);
     }
 
-    let now = chrono::Utc::now().naive_utc();
+    let now = awman_time::Utc::now().naive_utc();
 
     if !metadata.layers.is_empty() {
         let diff_ids: Vec<String> = metadata

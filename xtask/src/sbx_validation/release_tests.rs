@@ -967,7 +967,7 @@ fn verification_rejects_unbound_tampered_short_or_leaking_evidence() {
             r.steps.insert("extra".into(), 0);
         },
         // The check itself overran its budget (the audit end bounds the check).
-        |r| r.started = r.finished - chrono::Duration::seconds(5000),
+        |r| r.started = r.finished - awman_time::Duration::seconds(5000),
         |r| r.ready.as_mut().unwrap().runtime_kind = Some("docker".into()),
         |r| r.cli_after.as_mut().unwrap().sha256 = "0".repeat(64),
         |r| r.limits = "Everything is proven.".into(),
@@ -2053,16 +2053,16 @@ fn the_budget_ends_with_the_check_not_after_its_audit() {
     assert_eq!(run(&job).unwrap().outcome, Outcome::Passed);
     let audit: Value = read_json(&job.out_dir.join("reconcile.json")).unwrap();
     let end: DateTime<Utc> = serde_json::from_value(audit["check_finished"].clone()).unwrap();
-    let budget = chrono::Duration::seconds(job.binding.budget_seconds as i64);
+    let budget = awman_time::Duration::seconds(job.binding.budget_seconds as i64);
     // Finished within budget; the audit then took 30 s.
     rewrite(&job, |r| {
-        r.started = end - budget + chrono::Duration::seconds(1);
-        r.finished = end + chrono::Duration::seconds(30);
+        r.started = end - budget + awman_time::Duration::seconds(1);
+        r.finished = end + awman_time::Duration::seconds(30);
     });
     verify_report(&job).unwrap();
     // The check itself overran.
     rewrite(&job, |r| {
-        r.started = end - budget - chrono::Duration::seconds(1)
+        r.started = end - budget - awman_time::Duration::seconds(1)
     });
     assert!(format!("{:#}", verify_report(&job).unwrap_err()).contains("budget"));
     f.finish();
@@ -2139,7 +2139,7 @@ fn production_controller_admits_linux_export_before_pin_and_reconciles_on_supers
     let root = StateRoot::new(path.join("state")).unwrap();
     let opts = |supersede: bool| run::Options {
         linux_host: Some("user@build-host".into()),
-        decided_at: Some(seeded.clock - chrono::Duration::seconds(600)),
+        decided_at: Some(seeded.clock - awman_time::Duration::seconds(600)),
         supersede,
         ..Default::default()
     };

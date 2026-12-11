@@ -218,9 +218,9 @@ impl Serialize for TaskResponse {
             "trigger_requested_at",
         ] {
             if let Some(raw) = o.get(key).and_then(|v| v.as_str()) {
-                let at = chrono::DateTime::parse_from_rfc3339(raw)
+                let at = awman_time::DateTime::parse_from_rfc3339(raw)
                     .map_err(serde::ser::Error::custom)?
-                    .with_timezone(&chrono::Utc);
+                    .with_timezone(&awman_time::Utc);
                 o.insert(
                     key.into(),
                     serde_json::json!(crate::data::wire::format_timestamp(at)),
@@ -334,9 +334,9 @@ impl Serialize for RunResponse {
         if let Some(fields) = value.as_object_mut() {
             for key in ["started_at", "finished_at"] {
                 if let Some(raw) = fields.get(key).and_then(|v| v.as_str()) {
-                    let at = chrono::DateTime::parse_from_rfc3339(raw)
+                    let at = awman_time::DateTime::parse_from_rfc3339(raw)
                         .map_err(serde::ser::Error::custom)?
-                        .with_timezone(&chrono::Utc);
+                        .with_timezone(&awman_time::Utc);
                     fields.insert(
                         key.into(),
                         serde_json::json!(crate::data::wire::format_timestamp(at)),

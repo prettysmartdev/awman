@@ -213,9 +213,9 @@ impl OwnedDirectorySnapshot {
         if bytes.len() > MAX_DESCRIPTOR_BYTES {
             return Err(invalid("owned directory descriptor exceeds 64 MiB"));
         }
-        let (snapshot, consumed): (Self, usize) = bincode::serde::decode_from_slice(
+        let (snapshot, consumed): (Self, usize) = bincode_next::serde::decode_from_slice(
             bytes,
-            bincode::config::standard()
+            bincode_next::config::standard()
                 .with_little_endian()
                 .with_fixed_int_encoding()
                 .with_limit::<MAX_DESCRIPTOR_BYTES>(),
@@ -231,9 +231,9 @@ impl OwnedDirectorySnapshot {
     /// Return the deterministic bytes stored as `directory.bin`.
     pub fn descriptor_bytes(&self) -> io::Result<Vec<u8>> {
         self.validate()?;
-        let bytes = bincode::serde::encode_to_vec(
+        let bytes = bincode_next::serde::encode_to_vec(
             self,
-            bincode::config::standard()
+            bincode_next::config::standard()
                 .with_little_endian()
                 .with_fixed_int_encoding()
                 .with_limit::<MAX_DESCRIPTOR_BYTES>(),

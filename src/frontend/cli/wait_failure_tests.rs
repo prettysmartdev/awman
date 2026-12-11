@@ -180,7 +180,7 @@ impl AgentInstance for Instance {
                 id: "fake".into(),
                 name: "fake".into(),
                 image_tag: "fake:latest".into(),
-                started_at: chrono::Utc::now(),
+                started_at: awman_time::Utc::now(),
             },
             Box::new(Wait(self.exit)),
             Arc::new(sender),
@@ -195,8 +195,8 @@ impl ExecutionBackend for Wait {
             Some(code) => Ok(AgentExitInfo {
                 exit_code: code,
                 signal: None,
-                started_at: chrono::Utc::now(),
-                ended_at: chrono::Utc::now(),
+                started_at: awman_time::Utc::now(),
+                ended_at: awman_time::Utc::now(),
             }),
             None => Err(EngineError::Container("controlled wait failure".into())),
         }

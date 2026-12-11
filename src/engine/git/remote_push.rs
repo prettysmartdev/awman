@@ -28,8 +28,8 @@ pub struct RemotePushGit {
 #[derive(Clone)]
 pub struct LeaseGitGuard {
     pub cancel: tokio_util::sync::CancellationToken,
-    pub expiry: Option<tokio::sync::watch::Receiver<chrono::DateTime<chrono::Utc>>>,
-    pub deadline: chrono::DateTime<chrono::Utc>,
+    pub expiry: Option<tokio::sync::watch::Receiver<awman_time::DateTime<awman_time::Utc>>>,
+    pub deadline: awman_time::DateTime<awman_time::Utc>,
 }
 impl LeaseGitGuard {
     pub fn check(&self) -> Result<()> {
@@ -37,7 +37,7 @@ impl LeaseGitGuard {
             .expiry
             .as_ref()
             .map_or(self.deadline, |expiry| *expiry.borrow());
-        if self.cancel.is_cancelled() || chrono::Utc::now() >= deadline {
+        if self.cancel.is_cancelled() || awman_time::Utc::now() >= deadline {
             return Err(EngineError::Git("lease Git cancelled or expired".into()));
         }
         Ok(())

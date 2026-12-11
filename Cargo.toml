@@ -2,7 +2,7 @@
 # `crates/awman-test-support` (dev-only test infrastructure) and `xtask`
 # (gate manifest, evidence and release tooling; run with `cargo xtask`) are
 # members but not default members: neither is part of the shipped binary.
-members = [".", "crates/awman-cli", "crates/awman-host-shims", "crates/awman-wsp", "crates/awman-test-support", "xtask"]
+members = ["crates/awman-time", ".", "crates/awman-cli", "crates/awman-host-shims", "crates/awman-wsp", "crates/awman-test-support", "xtask"]
 default-members = [".", "crates/awman-cli", "crates/awman-host-shims", "crates/awman-wsp"]
 resolver = "2"
 
@@ -75,7 +75,7 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 tower-http = { version = "0.7", features = ["trace"] }
-chrono = { version = "0.4", features = ["serde"] }
+awman-time = { path = "crates/awman-time" }
 rcgen = "0.14"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -167,7 +167,7 @@ rusqlite = { workspace = true }
 uuid = { workspace = true }
 tracing-subscriber = { workspace = true }
 tower-http = { workspace = true }
-chrono = { workspace = true }
+awman-time = { workspace = true }
 rcgen = { workspace = true }
 ring = { workspace = true }
 rustls = { workspace = true }
@@ -194,6 +194,15 @@ sqlx = { workspace = true, optional = true }
 msb_krun = { workspace = true, optional = true }
 
 [patch.crates-io]
+sea-orm-migration = { path = "third_party/sea-orm-migration-2.0.4" }
+microsandbox-cli = { path = "third_party/microsandbox-cli-0.7.8" }
+microsandbox-image = { path = "third_party/microsandbox-image-0.7.8" }
+microsandbox-metrics = { path = "third_party/microsandbox-metrics-0.7.8" }
+microsandbox-protocol = { path = "third_party/microsandbox-protocol-0.7.8" }
+microsandbox-db = { path = "third_party/microsandbox-db-0.7.8" }
+msb_krun_devices = { path = "third_party/msb_krun_devices-0.1.41" }
+msb_krun_vmm = { path = "third_party/msb_krun_vmm-0.1.41" }
+oci-client = { path = "third_party/oci-client-0.18.0" }
 microsandbox-runtime = { path = "third_party/microsandbox-runtime-0.7.8" }
 microsandbox-filesystem = { path = "third_party/microsandbox-filesystem-0.7.8" }
 microsandbox = { path = "third_party/microsandbox-0.7.8" }

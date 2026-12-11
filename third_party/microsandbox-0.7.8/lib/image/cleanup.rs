@@ -599,7 +599,7 @@ mod tests {
         let cache = install(&local, reference, &metadata).await;
         let path = home.path().join("not-published-yet");
         let publisher = microsandbox_image::storage_lease::StorageLease::shared(&path).unwrap();
-        let now = chrono::Utc::now().naive_utc();
+        let now = awman_time::Utc::now().naive_utc();
         // Publication installs this durable root before renaming any snapshot payload.
         snapshot::Entity::insert(snapshot::ActiveModel {
             artifact_path: Set(path.display().to_string()),
@@ -645,7 +645,7 @@ mod tests {
         let metadata = metadata('a', 'c');
         let reference = "example.com/a:latest";
         let cache = install(&local, reference, &metadata).await;
-        let now = chrono::Utc::now().naive_utc();
+        let now = awman_time::Utc::now().naive_utc();
         snapshot::Entity::insert(snapshot::ActiveModel {
             artifact_path: Set(home.path().join("saved").display().to_string()),
             digest: Set("saved-descriptor".into()),

@@ -1,4 +1,5 @@
 //! OS identity without any new runtime handshake field or persisted schema.
+use awman_time::NaiveDateTimeExt as _;
 
 use std::fs::File;
 #[cfg(target_os = "linux")]
@@ -138,7 +139,7 @@ impl ProcessIdentity {
 
     /// Reject a reused PID whose current process was born after the catalog run.
     /// The cached OS birth token remains the authority for later revalidation.
-    pub fn started_by(&self, started: chrono::NaiveDateTime) -> bool {
+    pub fn started_by(&self, started: awman_time::NaiveDateTime) -> bool {
         #[cfg(target_os = "macos")]
         let born_ms = (self.start.0 as i128) * 1000 + (self.start.1 as i128) / 1000;
         #[cfg(windows)]
@@ -153,7 +154,7 @@ impl ProcessIdentity {
             if hz <= 0 || unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut uptime) } != 0 {
                 return false;
             }
-            let boot_ms = chrono::Utc::now().timestamp_millis() as i128
+            let boot_ms = awman_time::Utc::now().timestamp_millis() as i128
                 - uptime.tv_sec as i128 * 1000
                 - uptime.tv_nsec as i128 / 1_000_000;
             boot_ms + self.start.0 as i128 * 1000 / hz as i128

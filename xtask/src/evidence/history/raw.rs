@@ -2,7 +2,7 @@
 use super::{write, Sample};
 use crate::evidence::{actions, junit, schema::*};
 use anyhow::{ensure, Context, Result};
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
 

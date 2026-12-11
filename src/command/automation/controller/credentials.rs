@@ -408,7 +408,7 @@ impl ExecutionController {
         op: CredentialUpdateOperation,
         material: Option<Arc<CommandSecrets>>,
     ) {
-        let remaining = (op.apply_deadline - chrono::Utc::now())
+        let remaining = (op.apply_deadline - awman_time::Utc::now())
             .to_std()
             .unwrap_or_default();
         let deadline = tokio::time::Instant::now() + remaining;

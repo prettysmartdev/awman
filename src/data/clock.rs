@@ -1,7 +1,7 @@
 //! Injectable wall and monotonic clocks for data-layer expiry and timestamp
 //! decisions. Tests use [`ManualClock`] and never change process-global time.
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -36,7 +36,7 @@ impl ManualClock {
     /// Move both wall and monotonic time forward by the same duration.
     pub fn advance(&self, by: Duration) {
         let mut state = self.0.lock().expect("manual clock mutex poisoned");
-        state.0 += chrono::Duration::from_std(by).expect("duration fits chrono");
+        state.0 += awman_time::Duration::from_std(by).expect("duration fits chrono");
         state.1 = state.1.saturating_add(by);
     }
 
@@ -65,7 +65,7 @@ pub fn system_clock() -> SharedClock {
 #[cfg(test)]
 mod tests {
     use super::{Clock, ManualClock};
-    use chrono::{TimeZone, Utc};
+    use awman_time::{TimeZone, Utc};
     use std::time::Duration;
 
     #[test]
@@ -73,10 +73,10 @@ mod tests {
         let initial = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
         let clock = ManualClock::new(initial);
         clock.advance(Duration::from_secs(7));
-        assert_eq!(clock.now_utc(), initial + chrono::Duration::seconds(7));
+        assert_eq!(clock.now_utc(), initial + awman_time::Duration::seconds(7));
         assert_eq!(clock.monotonic(), Duration::from_secs(7));
 
-        let jumped = initial - chrono::Duration::days(1);
+        let jumped = initial - awman_time::Duration::days(1);
         clock.set_utc(jumped);
         assert_eq!(clock.now_utc(), jumped);
         assert_eq!(clock.monotonic(), Duration::from_secs(7));

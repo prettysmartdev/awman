@@ -40,8 +40,8 @@ embed-binaries = []
 name = "microsandbox_filesystem"
 path = "lib/lib.rs"
 
-[dependencies.bincode]
-version = "2.0.1"
+[dependencies.bincode-next]
+version = "=3.2.1"
 features = ["serde"]
 
 [dependencies.crossbeam-channel]

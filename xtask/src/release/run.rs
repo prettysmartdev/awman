@@ -39,7 +39,7 @@ pub struct Options {
     /// `release-doctor`: admission and prerequisites only, no state.
     pub preflight_only: bool,
     /// When release preparation began (`DECIDED_AT`), for the hour target.
-    pub decided_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub decided_at: Option<awman_time::DateTime<awman_time::Utc>>,
     /// `REHEARSAL_REPO`: complete publication rehearsal in a disposable,
     /// allowlisted repository under the `rehearsal-*` tag namespace.
     pub rehearsal_repo: Option<String>,
@@ -293,7 +293,7 @@ fn rebuild(
     doc: &ClaimDoc,
     store: &Store,
     repo: &RepoInfo,
-    now: chrono::DateTime<chrono::Utc>,
+    now: awman_time::DateTime<awman_time::Utc>,
 ) -> Step<Journal> {
     let plan = claim
         .files
@@ -1366,7 +1366,7 @@ pub fn drive(ctx: &mut Ctx) -> Step {
     let started = recorder
         .as_ref()
         .map(Recorder::invocation_started)
-        .unwrap_or_else(|| now - chrono::Duration::milliseconds((seconds * 1000.0) as i64));
+        .unwrap_or_else(|| now - awman_time::Duration::milliseconds((seconds * 1000.0) as i64));
     if let (Some(r), Some(m)) = (&recorder, ctx.j.timing.as_mut()) {
         let id = r.identity().invocation_id;
         if !m.invocation_ids.contains(&id) {

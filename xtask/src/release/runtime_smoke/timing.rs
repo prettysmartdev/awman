@@ -1,6 +1,6 @@
 //! Best-effort source-local telemetry. Recording never replaces runtime results or cleanup.
 use crate::release::{native::NativeJob, timing::*, util::random_id};
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use std::{
     cell::RefCell,
     path::{Path, PathBuf},

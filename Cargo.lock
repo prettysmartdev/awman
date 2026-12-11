@@ -406,22 +406,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "astral-tokio-tar"
-version = "0.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b18457efd137254e016bbde5e1d88df61c4e1a5ae2223746e56123bac6af2463"
-dependencies = [
- "futures-core",
- "libc",
- "portable-atomic",
- "rustc-hash",
- "rustix",
- "tokio",
- "tokio-stream",
- "xattr",
-]
-
-[[package]]
 name = "async-compression"
 version = "0.4.54"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -505,11 +489,11 @@ dependencies = [
  "async-trait",
  "awman-host-shims",
  "awman-test-support",
+ "awman-time",
  "awman-wsp",
  "axum",
  "axum-server",
  "base64 0.23.1",
- "chrono",
  "clap",
  "crossterm",
  "dirs",
@@ -572,11 +556,11 @@ dependencies = [
  "awman",
  "awman-host-shims",
  "awman-test-support",
+ "awman-time",
  "awman-wsp",
  "axum",
  "axum-server",
  "base64 0.23.1",
- "chrono",
  "clap",
  "dirs",
  "flate2",
@@ -650,14 +634,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "awman-time"
+version = "0.0.0"
+dependencies = [
+ "bincode-next",
+ "jiff",
+ "serde",
+ "serde_json",
+ "time",
+]
+
+[[package]]
 name = "awman-wsp"
 version = "0.15.0"
 dependencies = [
  "awman-test-support",
+ "awman-time",
  "awman-wsp",
  "axum",
  "base64 0.23.1",
- "chrono",
  "futures-util",
  "reqwest",
  "serde",
@@ -799,23 +794,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "bincode"
-version = "2.0.1"
+name = "bincode-next"
+version = "3.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36eaf5d7b090263e8150820482d5d93cd964a81e4019913c972f4edcc6edb740"
+checksum = "755bd7906523b247e0b82ea44d5c044a1739711d6064a0983f899d1a3f40e7c9"
 dependencies = [
- "bincode_derive",
+ "bincode_derive-next",
+ "pastey",
+ "rapidhash",
  "serde",
- "unty",
+ "unty-next",
 ]
 
 [[package]]
-name = "bincode_derive"
-version = "2.0.1"
+name = "bincode_derive-next"
+version = "3.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf95709a440f45e986983918d0e8a1f30a9b1df04918fc828670606804ac3c09"
+checksum = "cb4bb10059e73959cb836faa257ecc0dee5ad9f59a006ea19699444a1db3c3db"
 dependencies = [
- "virtue",
+ "virtue-next",
 ]
 
 [[package]]
@@ -1082,10 +1079,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
  "serde",
- "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -2858,6 +2853,58 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jiff"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
+dependencies = [
+ "jiff-core",
+ "jiff-static",
+ "jiff-tzdb-platform",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f918f02a7e79250969f68b51dd20caaf737427f9d48d66067690338cbce62c"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b59343d353d716f83000dd6cb7aad197cdb44001e4ada78d71f93d4e57bb851b"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "jiff-tzdb"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12e71a1b68a875a44a33bb7a1dd84392cb77145a3367a552a3cfe6a4f5cf3afc"
+
+[[package]]
+name = "jiff-tzdb-platform"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc65b284afcfa8f6cf189c7274c805505314a7ab975c60e1f548bff56525420e"
+dependencies = [
+ "jiff-tzdb",
+]
+
+[[package]]
 name = "jni"
 version = "0.22.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3255,14 +3302,13 @@ dependencies = [
 name = "microsandbox"
 version = "0.7.8"
 dependencies = [
- "astral-tokio-tar",
  "async-compression",
+ "awman-time",
  "base64 0.23.1",
  "blake3",
  "bytes",
  "cap-primitives",
  "cap-std",
- "chrono",
  "crossterm",
  "docker_credential",
  "flate2",
@@ -3330,13 +3376,11 @@ dependencies = [
 [[package]]
 name = "microsandbox-cli"
 version = "0.7.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa8a6f88f0e52db0e23d5a683df23d419f7dd23f9eedf9c4ac0ace63e87a9931"
 dependencies = [
  "anyhow",
+ "awman-time",
  "base64 0.23.1",
  "bytes",
- "chrono",
  "clap",
  "clap_complete",
  "console",
@@ -3394,8 +3438,6 @@ dependencies = [
 [[package]]
 name = "microsandbox-db"
 version = "0.7.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d5d330566b4d7531f29cacf6892f3232fe1e9eb3daf8550d98998f66e7c3094"
 dependencies = [
  "async-trait",
  "microsandbox-types",
@@ -3411,7 +3453,7 @@ dependencies = [
 name = "microsandbox-filesystem"
 version = "0.7.8"
 dependencies = [
- "bincode",
+ "bincode-next",
  "crossbeam-channel",
  "hex",
  "libc",
@@ -3430,13 +3472,10 @@ dependencies = [
 [[package]]
 name = "microsandbox-image"
 version = "0.7.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f69f04b92be854059d72d94a598b036cc1be6084bbeeb313052e2e64995788d"
 dependencies = [
- "astral-tokio-tar",
  "async-compression",
+ "awman-time",
  "blake3",
- "chrono",
  "futures",
  "hex",
  "libc",
@@ -3462,10 +3501,8 @@ dependencies = [
 [[package]]
 name = "microsandbox-metrics"
 version = "0.7.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ccf6d2210fb4be27639512c010c4d68c8f4af736bc871e62b88edba5e3e5839"
 dependencies = [
- "chrono",
+ "awman-time",
  "libc",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
@@ -3528,11 +3565,9 @@ dependencies = [
 [[package]]
 name = "microsandbox-protocol"
 version = "0.7.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "473276c003c7ae7a40a54f20d2c33e22061a6a812e26370a49e6c1290c6fc137"
 dependencies = [
+ "awman-time",
  "bytes",
- "chrono",
  "ciborium",
  "microsandbox-types",
  "serde",
@@ -3560,10 +3595,10 @@ dependencies = [
 name = "microsandbox-runtime"
 version = "0.7.8"
 dependencies = [
+ "awman-time",
  "base64 0.23.1",
  "bytes",
  "cap-primitives",
- "chrono",
  "ciborium-ll",
  "clap",
  "crossbeam-queue",
@@ -3600,7 +3635,7 @@ dependencies = [
 name = "microsandbox-types"
 version = "0.7.8"
 dependencies = [
- "chrono",
+ "awman-time",
  "hex",
  "ipnetwork",
  "microsandbox-types-macros",
@@ -3789,10 +3824,8 @@ dependencies = [
 [[package]]
 name = "msb_krun_devices"
 version = "0.1.41"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b039a4c3e2f3b81abc15f4c761d249628fe7717259f32785869f7a8ffce50fe7"
 dependencies = [
- "bincode",
+ "bincode-next",
  "bitflags 1.3.2",
  "caps",
  "crossbeam-channel",
@@ -3878,10 +3911,8 @@ dependencies = [
 [[package]]
 name = "msb_krun_vmm"
 version = "0.1.41"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "400ebdfc24faad502a5f0ef7e1e91625873dfb54cf4ed7aa8b3ad6944f46c0bf"
 dependencies = [
- "bincode",
+ "bincode-next",
  "bzip2",
  "crossbeam-channel",
  "flate2",
@@ -4218,12 +4249,10 @@ dependencies = [
 [[package]]
 name = "oci-client"
 version = "0.18.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddc7848d781053285280fcd35aab24c9c0a677e26db4aa4209bd5db57467de0f"
 dependencies = [
+ "awman-time",
  "base64 0.22.1",
  "bytes",
- "chrono",
  "futures-util",
  "hex",
  "http",
@@ -4412,6 +4441,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pastey"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+
+[[package]]
 name = "pem"
 version = "3.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4591,6 +4626,15 @@ name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
+]
 
 [[package]]
 name = "portable-pty"
@@ -4886,6 +4930,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "rapidhash"
+version = "4.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
+dependencies = [
+ "rustversion",
 ]
 
 [[package]]
@@ -5488,8 +5541,6 @@ dependencies = [
 [[package]]
 name = "sea-orm-migration"
 version = "2.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07970137dbbed6daf56a2429db349abfb68ed1c79206957c30d4a0e9ea808c08"
 dependencies = [
  "async-trait",
  "sea-orm",
@@ -5505,7 +5556,6 @@ version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "546040c653a705e60ec65ecd3191a809603734bebbc225775916dea9ae409b31"
 dependencies = [
- "chrono",
  "ordered-float",
  "rust_decimal",
  "sea-query-derive",
@@ -5658,9 +5708,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -5955,7 +6005,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "cfg-if",
- "chrono",
  "crc",
  "crossbeam-queue",
  "either",
@@ -6033,7 +6082,6 @@ dependencies = [
  "bitflags 2.13.2",
  "byteorder",
  "bytes",
- "chrono",
  "crc",
  "digest 0.11.3",
  "dotenvy",
@@ -6064,7 +6112,6 @@ dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
  "byteorder",
- "chrono",
  "crc",
  "dotenvy",
  "etcetera",
@@ -6100,7 +6147,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88b6b78a34ddcb1db4046d462db8f79cee811019d7297b99fca8fac5de26672e"
 dependencies = [
  "atoi 2.0.0",
- "chrono",
  "flume",
  "form_urlencoded",
  "futures-channel",
@@ -6959,10 +7005,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
-name = "unty"
-version = "0.0.4"
+name = "unty-next"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d49784317cd0d1ee7ec5c716dd598ec5b4483ea832a2dced265471cc0f690ae"
+checksum = "16062d030850f35054e37746427b9febb74a2f24c9c6dd6fa2d0c13c5f53221e"
 
 [[package]]
 name = "url"
@@ -7034,10 +7080,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "091f1f09cfbf2a78563b562e7a949465cce1aef63b6065645188d995162f8868"
 
 [[package]]
-name = "virtue"
-version = "0.0.18"
+name = "virtue-next"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "051eb1abcf10076295e815102942cc58f9d5e3b4560e46e53c21e8ff6f3af7b1"
+checksum = "8d5208a9710a6ca1c2da0d64289a5dcca13deb05afdedf651f4e11bcd9fc53eb"
 
 [[package]]
 name = "vm-fdt"
@@ -7667,7 +7713,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "awman-test-support",
- "chrono",
+ "awman-time",
  "clap",
  "flate2",
  "getrandom 0.4.3",

@@ -431,9 +431,9 @@ fn handle(
         availability: "ready".into(),
         migration_state: "canonical".into(),
         migration_error_code: None,
-        created_at: chrono::DateTime::parse_from_rfc3339(&snap.manifest().capture.created_at)
+        created_at: awman_time::DateTime::parse_from_rfc3339(&snap.manifest().capture.created_at)
             .map(|date| date.naive_utc())
-            .unwrap_or_else(|_| chrono::Utc::now().naive_utc()),
+            .unwrap_or_else(|_| awman_time::Utc::now().naive_utc()),
         artifact_path: snap.path().to_path_buf(),
     })
 }

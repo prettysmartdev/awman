@@ -915,7 +915,7 @@ mod tests {
         d.event_id = format!("{}-reset", d.event_id);
         d.sequence += 10_000;
         if let Some(s) = d.input.stamp.as_mut() {
-            s.at = s.at.map(|a| a + chrono::Duration::minutes(5));
+            s.at = s.at.map(|a| a + awman_time::Duration::minutes(5));
         }
         reset.events.push(d);
         let t = summarize_ledger(&reset.ledger());

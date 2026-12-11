@@ -1,4 +1,5 @@
 //! Identity-checked cleanup for Windows sandbox runtime processes.
+use awman_time::NaiveDateTimeExt as _;
 
 use std::time::{Duration, Instant};
 

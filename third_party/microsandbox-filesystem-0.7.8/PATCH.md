@@ -22,3 +22,23 @@ is the awman target-aware guest-agent input; it does not enable host-bundle extr
 Verification: workspace builtin builds and `make test-builtin` exercise target-aware agent staging; `tools/msb-payloads/verify.sh` verifies the selected Linux ARM64 bytes. Native Darwin/x86_64 gates remain unpassed.
 
 Removal gate: pin an upstream release with equivalent architecture-aware `MSB_EMBED_ARTIFACTS_ROOT` handling, then pass payload verification, clean builtin builds and native guest/artifact tests before dropping this patch.
+
+
+
+## December 2026 compatibility migration
+
+Use maintained `awman-time` (time + jiff) for timestamp handling and the
+SeaORM/SQLx `time` backend for persisted naive SQL timestamps where applicable.
+Use `bincode-next` for the same little-endian fixed/variable snapshot formats
+where applicable. Filesystem encoding uses the direct bounded writer interface
+so final write failures propagate. OCI tar ingestion uses the maintained `tar`
+parser on a blocking worker with a bounded async channel; snapshot writing uses
+its header codec, with the existing sparse transport retained.
+No release/runtime version, schema number, database migration, security policy
+or carried isolation patch is removed. See the root compatibility tests and
+hosted gate results for verification and limits.
+
+Current complete `upstream.diff` SHA-256: `7f3210bffe732ea2219ae9ff6ca971210bd443e973c808aa92cf31e3e3ab5d51`.
+Published crate SHA-256 (unchanged): `e890749fd6c87b7966865a4f7a0add888926adce222fdd4525eb64e047fee30b`.
+Removal: adopt equivalent maintained upstream dependencies with historical-byte,
+database, archive and carried-patch regression coverage.

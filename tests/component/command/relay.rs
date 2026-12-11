@@ -477,7 +477,7 @@ fn workflow_progress_is_relayed_even_when_the_phase_does_not_change() {
         completed_steps: 0,
         failed_steps: 0,
         current_step: Some("compile".into()),
-        updated_at: chrono::Utc::now(),
+        updated_at: awman_time::Utc::now(),
     };
     for (step, completed) in [("compile", 0), ("test", 1)] {
         summary.current_step = Some(step.into());

@@ -942,7 +942,7 @@ fn run(
             };
 
             rt_handle.block_on(async {
-                let now = chrono::Utc::now().naive_utc();
+                let now = awman_time::Utc::now().naive_utc();
 
                 if let Err(error) = exit_writeback_guard.release(&exit_db).await {
                     tracing::warn!(%error, "release writeback pressure membership at VM exit");
@@ -3059,7 +3059,7 @@ fn activate_metrics_writer(
             return None;
         }
     };
-    let started_at = chrono::Utc::now();
+    let started_at = awman_time::Utc::now();
     match registry.activate_writer(ActivateSlot {
         slot: handoff.slot,
         generation: handoff.generation,
@@ -3221,7 +3221,7 @@ async fn connect_db(
 
 /// Insert a run record into the database.
 async fn insert_run(db: &DbWriteConnection, sandbox_id: i32, pid: u32) -> RuntimeResult<i32> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = awman_time::Utc::now().naive_utc();
     let record = run_entity::ActiveModel {
         sandbox_id: Set(sandbox_id),
         pid: Set(Some(pid as i32)),
@@ -3241,7 +3241,7 @@ async fn mark_run_failed(db: &DbWriteConnection, run_id: i32) -> RuntimeResult<(
     use sea_orm::QueryFilter;
     use sea_orm::sea_query::Expr;
 
-    let now = chrono::Utc::now().naive_utc();
+    let now = awman_time::Utc::now().naive_utc();
     run_entity::Entity::update_many()
         .col_expr(
             run_entity::Column::Status,

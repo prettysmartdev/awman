@@ -10,5 +10,5 @@ pub struct ContextFileMeta {
         skip_serializing_if = "Option::is_none",
         with = "crate::data::wire::opt_timestamp"
     )]
-    pub modified_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub modified_at: Option<awman_time::DateTime<awman_time::Utc>>,
 }

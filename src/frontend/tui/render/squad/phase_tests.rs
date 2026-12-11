@@ -19,8 +19,8 @@ const FINISHED: [(RunStatus, &str, &str); 5] = [
     (RunStatus::Canceled, "canceled", "canceled"),
 ];
 
-fn at() -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::from_timestamp(1_767_225_600, 0).unwrap()
+fn at() -> awman_time::DateTime<awman_time::Utc> {
+    awman_time::DateTime::from_timestamp(1_767_225_600, 0).unwrap()
 }
 
 fn task(status: Option<RunStatus>, phase: Option<RunPhase>) -> Task {

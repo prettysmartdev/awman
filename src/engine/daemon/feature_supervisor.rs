@@ -134,7 +134,7 @@ impl FeatureSupervisor {
             };
             s.enabled_by = Some(by);
             s.reason = reason;
-            s.since = chrono::Utc::now();
+            s.since = awman_time::Utc::now();
             s.last_error = None;
         });
         tracing::info!(
@@ -179,7 +179,7 @@ impl FeatureSupervisor {
         }
         self.state.send_modify(|s| {
             s.state = FeatureState::Draining;
-            s.since = chrono::Utc::now();
+            s.since = awman_time::Utc::now();
         });
         tracing::info!(
             feature = %self.name(),
@@ -213,7 +213,7 @@ impl FeatureSupervisor {
                 s.state = FeatureState::Off;
                 s.enabled_by = None;
                 s.reason = None;
-                s.since = chrono::Utc::now();
+                s.since = awman_time::Utc::now();
             });
             tracing::info!(feature = %supervisor.name(), "daemon feature stopped");
             let pending = supervisor.pending_enable.lock().unwrap().take();
@@ -286,7 +286,7 @@ async fn watch_feature(
                 if state.borrow().state == FeatureState::Degraded {
                     tracing::info!(feature = %feature.name(), "daemon feature recovered");
                 }
-                state.send_modify(|s| { if s.state==FeatureState::Degraded { s.state=if s.enabled_by==Some(EnabledBy::Config) { FeatureState::On } else { FeatureState::Ephemeral }; s.last_error=None; s.since=chrono::Utc::now(); } });
+                state.send_modify(|s| { if s.state==FeatureState::Degraded { s.state=if s.enabled_by==Some(EnabledBy::Config) { FeatureState::On } else { FeatureState::Ephemeral }; s.last_error=None; s.since=awman_time::Utc::now(); } });
                 task.await
             }
         };
@@ -311,7 +311,7 @@ async fn watch_feature(
             s.state = FeatureState::Degraded;
             s.last_error = Some(error);
             s.restarts = s.restarts.saturating_add(1);
-            s.since = chrono::Utc::now();
+            s.since = awman_time::Utc::now();
         });
         loop {
             tokio::select! { _=stop.cancelled()=>return, _=tokio::time::sleep(delay)=>{} }

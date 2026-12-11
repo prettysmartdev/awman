@@ -464,7 +464,7 @@ mod tests {
             rows: 24,
             state: TerminalState::Open,
             exit_code: None,
-            created_at: chrono::Utc::now(),
+            created_at: awman_time::Utc::now(),
             allow_remote_input: false,
         };
         let facts = record.launch_facts();

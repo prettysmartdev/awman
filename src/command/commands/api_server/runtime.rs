@@ -258,7 +258,7 @@ impl WorkerServices {
                 if rec.session_type == "remote" && !workdir_path.exists() {
                     tracing::warn!(session_id = %rec.id, workdir = %rec.workdir, "Remote session clone no longer exists; closing session");
                     if let Err(error) =
-                        store.close_session_force(&rec.id, &chrono::Utc::now().to_rfc3339())
+                        store.close_session_force(&rec.id, &awman_time::Utc::now().to_rfc3339())
                     {
                         tracing::error!(session_id = %rec.id, %error, "Failed to close session whose clone is gone");
                     }
@@ -346,7 +346,7 @@ impl WorkerServices {
                         tracing::error!(session_id = %rec.id, %error, "Failed to read run of interrupted setup")
                     })
                 {
-                    let now = chrono::Utc::now().to_rfc3339();
+                    let now = awman_time::Utc::now().to_rfc3339();
                     let result = run_setup_error_result(
                         serde_json::to_value(setup_state.error.as_ref())
                             .ok()
@@ -396,7 +396,9 @@ impl WorkerServices {
         // A command that was asked to cancel before the restart is finalised
         // as `cancelled` here, so the stale recovery below (which requeues
         // every `running` row) never brings it back.
-        match lifecycle_store.finalize_interrupted_cancellations(&chrono::Utc::now().to_rfc3339()) {
+        match lifecycle_store
+            .finalize_interrupted_cancellations(&awman_time::Utc::now().to_rfc3339())
+        {
             Ok(cancelled) => {
                 for id in &cancelled {
                     if let Err(error) =
@@ -773,7 +775,7 @@ impl ApiSessionLifecycle {
         if !readiness.is_ready() {
             lifecycle.fail_if_queued(
                 run.command_id.as_str(),
-                &chrono::Utc::now().to_rfc3339(),
+                &awman_time::Utc::now().to_rfc3339(),
                 &run_setup_error_result(readiness.error()),
             )?;
             // The run can never execute: release its command secrets now.
@@ -893,7 +895,7 @@ impl ApiSessionLifecycle {
             }
         }
         self.store
-            .close_session_force(session_id, &chrono::Utc::now().to_rfc3339())?;
+            .close_session_force(session_id, &awman_time::Utc::now().to_rfc3339())?;
         // WI 0145: the session's in-memory Git credential ends with it.
         self.engines
             .ephemeral_secrets
@@ -1041,7 +1043,7 @@ fn reconcile_runs(
         if session.status == SessionStatus::Closed {
             continue;
         }
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = awman_time::Utc::now().to_rfc3339();
         if session.setup_status == SessionSetupStatus::Failed {
             let error = paths
                 .read_setup_state(run.session_id.as_str())
@@ -1159,7 +1161,7 @@ fn close_finished_session(
             }
         }
     }
-    match store.close_session_force(&session.id, &chrono::Utc::now().to_rfc3339()) {
+    match store.close_session_force(&session.id, &awman_time::Utc::now().to_rfc3339()) {
         Ok(_) => {
             forget_restored_session(sessions, &session.id);
             tracing::info!(session_id = %session.id, "Closed finished session after restart");

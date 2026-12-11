@@ -74,7 +74,7 @@ async fn dropped_terminal_accepts_same_epoch_replacement_and_refreshes_access_to
         .unwrap();
     server
         .server()
-        .enqueue(conformance::work_item("drop"), chrono::Utc::now())
+        .enqueue(conformance::work_item("drop"), awman_time::Utc::now())
         .unwrap();
     server.server().set_terminal("drop", true, false);
     let lease = client.claim(Some("drop"), 0).await.unwrap().unwrap();

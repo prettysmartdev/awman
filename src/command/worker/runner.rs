@@ -1427,7 +1427,7 @@ mod context_contract_tests {
         let lease = Lease {
             id: "server-lease".into(),
             epoch: 1,
-            expires_at: Utc::now() + chrono::Duration::minutes(5),
+            expires_at: Utc::now() + awman_time::Duration::minutes(5),
             item,
             terminal: false,
             remote_input: false,
@@ -1531,7 +1531,7 @@ mod lease_secret_tests {
         Lease {
             id: "server-lease".into(),
             epoch: 1,
-            expires_at: Utc::now() + chrono::Duration::minutes(1),
+            expires_at: Utc::now() + awman_time::Duration::minutes(1),
             item,
             terminal: false,
             remote_input: false,

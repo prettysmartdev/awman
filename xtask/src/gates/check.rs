@@ -17,7 +17,7 @@ impl Report {
 pub fn check(root: &Path, allow_placeholders: bool) -> Result<Report> {
     let m = manifest::load(root)?;
     let mut r = Report::default();
-    if let Err(e) = manifest::validate::validate(&m, chrono::Utc::now().date_naive()) {
+    if let Err(e) = manifest::validate::validate(&m, awman_time::Utc::now().date_naive()) {
         r.errors.push(format!("manifest: {e:#}"));
     }
     // `gates check` is the `pr` lint: it is red on every pin the pr gate depends

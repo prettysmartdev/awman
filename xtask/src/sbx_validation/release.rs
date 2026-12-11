@@ -35,7 +35,7 @@ use crate::release::util::{
     private_dir, read_json, valid_ssh_destination, write_atomic, write_json,
 };
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -1217,7 +1217,7 @@ fn write_intent(
             remote_root,
             destination: job.binding.destination.clone(),
             started,
-            deadline: started + chrono::Duration::seconds(job.binding.budget_seconds as i64),
+            deadline: started + awman_time::Duration::seconds(job.binding.budget_seconds as i64),
         },
     )
 }

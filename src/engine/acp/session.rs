@@ -614,7 +614,7 @@ mod start_mode_tests {
     struct Done;
     impl ExecutionBackend for Done {
         fn wait_blocking(self: Box<Self>) -> Result<AgentExitInfo, EngineError> {
-            let now = chrono::DateTime::from_timestamp(0, 0).unwrap();
+            let now = awman_time::DateTime::from_timestamp(0, 0).unwrap();
             Ok(AgentExitInfo {
                 exit_code: 0,
                 signal: None,
@@ -685,7 +685,7 @@ mod start_mode_tests {
                 id: "fake".into(),
                 name: "fake".into(),
                 image_tag: "fake:latest".into(),
-                started_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+                started_at: awman_time::DateTime::from_timestamp(0, 0).unwrap(),
             },
             Box::new(Done),
             Arc::new(stuck),

@@ -178,37 +178,37 @@ max_vms = 2
 platform = "linux-x64"
 features = "default"
 profile = "test"
-packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "xtask"]
+packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "awman-time", "xtask"]
 
 [builds.macos-arm64-default]
 platform = "macos-arm64"
 features = "default"
 profile = "test"
-packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "xtask"]
+packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "awman-time", "xtask"]
 
 [builds.windows-x64-default]
 platform = "windows-x64"
 features = "default"
 profile = "test"
-packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "xtask"]
+packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "awman-time", "xtask"]
 
 [builds.linux-x64-builtin]
 platform = "linux-x64-release"
 features = "builtin"
 profile = "test"
-packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "xtask"]
+packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "awman-time", "xtask"]
 
 [builds.linux-arm64-builtin]
 platform = "linux-arm64"
 features = "builtin"
 profile = "test"
-packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "xtask"]
+packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "awman-time", "xtask"]
 
 [builds.macos-arm64-ci-guest-builtin]
 platform = "macos-arm64-ci-guest"
 features = "builtin"
 profile = "test"
-packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "xtask"]
+packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "awman-time", "xtask"]
 
 [builds.linux-x64-musl-static]
 platform = "linux-x64"
@@ -1008,7 +1008,7 @@ required_check = "gate"
 build_smokes = ["linux-x64-musl-static"]
 
 [[gates.pr.cells]]
-suites = ["component-agent-profiles", "component-profile-commands", "component-core-internals", "component-command-models", "unit-awman", "unit-wsp", "component-wsp-terminals", "unit-test-support", "unit-xtask", "component-data", "component-engine", "component-command", "component-command-edit-artifacts", "component-command-builtin", "component-command-daemon", "component-command-differential", "component-frontend", "component-daemon", "component-squad", "component-worker", "component-worker-terminal-exchange", "component-security", "component-tools", "component-parity-builtin", "component-parity-daemon", "component-parity-differential"]
+suites = ["component-agent-profiles", "component-profile-commands", "component-core-internals", "component-command-models", "unit-awman", "unit-time", "unit-wsp", "component-wsp-terminals", "unit-test-support", "unit-xtask", "component-data", "component-engine", "component-command", "component-command-edit-artifacts", "component-command-builtin", "component-command-daemon", "component-command-differential", "component-frontend", "component-daemon", "component-squad", "component-worker", "component-worker-terminal-exchange", "component-security", "component-tools", "component-parity-builtin", "component-parity-daemon", "component-parity-differential"]
 builds = ["linux-x64-default", "macos-arm64-default", "windows-x64-default"]
 
 [[gates.pr.cells]]
@@ -1258,7 +1258,7 @@ max_vms = 2
 platform = "linux-x64-native"
 features = "builtin"
 profile = "test"
-packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "xtask"]
+packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "awman-time", "xtask"]
 
 # Local operator evidence only; no hosted runner is advertised as having KVM.
 [platforms.linux-arm64-native]
@@ -1274,7 +1274,7 @@ max_vms = 2
 platform = "linux-arm64-native"
 features = "builtin"
 profile = "test"
-packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "xtask"]
+packages = ["awman", "awman-cli", "awman-host-shims", "awman-wsp", "awman-test-support", "awman-time", "xtask"]
 
 # The first Linux builtin release has no published builtin predecessor. The
 # native runner requires these suites as soon as that target has a reviewed pin.
@@ -1545,3 +1545,13 @@ min_cli_version = "0.54.0"
 lifecycle_budget_seconds = 600
 ready_budget_seconds = 420
 budget_seconds = 1080
+
+[suites.unit-time]
+tier = "unit"
+kind = "nextest"
+package = "awman-time"
+target = "lib"
+contracts = ["persisted-timestamp-compatibility"]
+requires = []
+paths = []
+always = true

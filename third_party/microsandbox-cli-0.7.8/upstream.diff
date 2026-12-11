@@ -1,0 +1,120 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index e75e037..fd38875 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -120,3 +120,2 @@ version = "1.9"
+-[dependencies.chrono]
+-version = "0.4"
+-features = ["serde"]
++[dependencies.awman-time]
++path = "../../crates/awman-time"
+@@ -222 +221 @@ features = [
+-    "with-chrono",
++    "with-time",
+diff --git a/lib/commands/logs.rs b/lib/commands/logs.rs
+index 51be97a..a568e1a 100644
+--- a/lib/commands/logs.rs
++++ b/lib/commands/logs.rs
+@@ -19 +19 @@ use base64::Engine as _;
+-use chrono::{DateTime, SecondsFormat, Utc};
++use awman_time::{DateTime, SecondsFormat, Utc};
+@@ -441 +441 @@ fn parse_time_arg(input: Option<&str>) -> anyhow::Result<Option<DateTime<Utc>>>
+-    Ok(Some(Utc::now() - chrono::Duration::from_std(dur)?))
++    Ok(Some(Utc::now() - awman_time::Duration::from_std(dur)?))
+diff --git a/lib/commands/metrics.rs b/lib/commands/metrics.rs
+index 7c9a05c..1ec6aba 100644
+--- a/lib/commands/metrics.rs
++++ b/lib/commands/metrics.rs
+@@ -15 +15 @@ use anyhow::{anyhow, bail};
+-use chrono::Utc;
++use awman_time::Utc;
+@@ -84 +84 @@ struct PrevSample {
+-    timestamp: chrono::DateTime<chrono::Utc>,
++    timestamp: awman_time::DateTime<awman_time::Utc>,
+@@ -377 +377 @@ fn format_cpu(cpu_percent: f32, cpus: Option<u32>) -> String {
+-fn sample_age(timestamp: chrono::DateTime<chrono::Utc>) -> Duration {
++fn sample_age(timestamp: awman_time::DateTime<awman_time::Utc>) -> Duration {
+@@ -588 +588 @@ mod tests {
+-                timestamp: chrono::DateTime::from_timestamp_millis(ts_ms).unwrap(),
++                timestamp: awman_time::DateTime::from_timestamp_millis(ts_ms).unwrap(),
+diff --git a/lib/commands/run.rs b/lib/commands/run.rs
+index 7ff8e5a..fb2f18d 100644
+--- a/lib/commands/run.rs
++++ b/lib/commands/run.rs
+@@ -164 +164 @@ async fn run_new(
+-    let launch_started_at = chrono::Utc::now();
++    let launch_started_at = awman_time::Utc::now();
+@@ -297 +297 @@ async fn observe_init_owned_workload(
+-    started_at: chrono::DateTime<chrono::Utc>,
++    started_at: awman_time::DateTime<awman_time::Utc>,
+diff --git a/lib/commands/self_cmd/tests.rs b/lib/commands/self_cmd/tests.rs
+index c1c034a..e033c7f 100644
+--- a/lib/commands/self_cmd/tests.rs
++++ b/lib/commands/self_cmd/tests.rs
+@@ -162 +162 @@ fn cancellation_retires_only_unstarted_downgrade_journals() {
+-            updated_at: chrono::Utc::now().to_rfc3339(),
++            updated_at: awman_time::Utc::now().to_rfc3339(),
+diff --git a/lib/commands/self_cmd.rs b/lib/commands/self_cmd.rs
+index afabe06..2c020ee 100644
+--- a/lib/commands/self_cmd.rs
++++ b/lib/commands/self_cmd.rs
+@@ -1,0 +2 @@
++use awman_time::NaiveDateTimeExt as _;
+@@ -401 +402 @@ impl DowngradeOperation {
+-            chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
++            awman_time::Utc::now().to_rfc3339_opts(awman_time::SecondsFormat::Nanos, true);
+@@ -1358 +1359 @@ fn prepare_windows_downgrade_recovery(
+-                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
++                .to_rfc3339_opts(awman_time::SecondsFormat::Nanos, true)
+@@ -1545 +1546 @@ fn refresh_windows_downgrade_recovery(ctx: &DowngradeRunContext<'_>) -> anyhow::
+-            .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
++            .to_rfc3339_opts(awman_time::SecondsFormat::Nanos, true)
+@@ -1849 +1850 @@ async fn clear_windows_downgrade_lease(
+-    let lease_expires_at = chrono::DateTime::parse_from_rfc3339(expires_at)?.naive_utc();
++    let lease_expires_at = awman_time::DateTime::parse_from_rfc3339(expires_at)?.naive_utc();
+@@ -2354 +2355 @@ async fn prepare_downgrade_operation(
+-            updated_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
++            updated_at: awman_time::Utc::now().to_rfc3339_opts(awman_time::SecondsFormat::Nanos, true),
+@@ -3217 +3218 @@ fn next_backup_path(
+-    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
++    let timestamp = awman_time::Utc::now().format("%Y%m%d%H%M%S");
+diff --git a/lib/commands/snapshot.rs b/lib/commands/snapshot.rs
+index 35d61e6..f29f2e8 100644
+--- a/lib/commands/snapshot.rs
++++ b/lib/commands/snapshot.rs
+@@ -1,0 +2 @@
++use awman_time::NaiveDateTimeExt as _;
+diff --git a/lib/ui.rs b/lib/ui.rs
+index f96cb6a..2b8fa9f 100644
+--- a/lib/ui.rs
++++ b/lib/ui.rs
+@@ -534,2 +534,2 @@ pub fn generate_name() -> String {
+-pub fn format_datetime(dt: &chrono::DateTime<chrono::Utc>) -> String {
+-    dt.with_timezone(&chrono::Local)
++pub fn format_datetime(dt: &awman_time::DateTime<awman_time::Utc>) -> String {
++    dt.with_timezone(&awman_time::Local)
+@@ -541 +541 @@ pub fn format_datetime(dt: &chrono::DateTime<chrono::Utc>) -> String {
+-pub fn format_json_datetime(dt: &chrono::DateTime<chrono::Utc>) -> String {
++pub fn format_json_datetime(dt: &awman_time::DateTime<awman_time::Utc>) -> String {
+@@ -546,3 +546,3 @@ pub fn format_json_datetime(dt: &chrono::DateTime<chrono::Utc>) -> String {
+-pub fn format_rfc3339_datetime(s: &str) -> Result<String, chrono::ParseError> {
+-    chrono::DateTime::parse_from_rfc3339(s).map(|dt| {
+-        dt.with_timezone(&chrono::Local)
++pub fn format_rfc3339_datetime(s: &str) -> Result<String, awman_time::ParseError> {
++    awman_time::DateTime::parse_from_rfc3339(s).map(|dt| {
++        dt.with_timezone(&awman_time::Local)
+@@ -952 +952 @@ mod tests {
+-        let dt = chrono::DateTime::parse_from_rfc3339("2026-05-31T09:09:00Z")
++        let dt = awman_time::DateTime::parse_from_rfc3339("2026-05-31T09:09:00Z")
+@@ -954 +954 @@ mod tests {
+-            .with_timezone(&chrono::Utc);
++            .with_timezone(&awman_time::Utc);
+@@ -964 +964 @@ mod tests {
+-        let dt = chrono::DateTime::parse_from_rfc3339("2026-05-31T09:09:00Z")
++        let dt = awman_time::DateTime::parse_from_rfc3339("2026-05-31T09:09:00Z")
+@@ -966 +966 @@ mod tests {
+-            .with_timezone(&chrono::Utc);
++            .with_timezone(&awman_time::Utc);
+@@ -968 +968 @@ mod tests {
+-            .with_timezone(&chrono::Local)
++            .with_timezone(&awman_time::Local)

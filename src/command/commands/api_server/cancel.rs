@@ -192,7 +192,7 @@ impl CommandCanceller {
             return Ok(CancelOutcome::AlreadyTerminal(record));
         }
 
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = awman_time::Utc::now().to_rfc3339();
         if record.status.is_claimable()
             && self.lifecycle.cancel_if_queued(
                 &crate::data::ids::CommandId::parse(command_id)

@@ -293,7 +293,7 @@ async fn native_docker_attach_recovers_env_redaction_before_output_and_failure_t
         id: "fixture".into(),
         name: "fixture".into(),
         image_tag: "awman-cursor".into(),
-        started_at: chrono::Utc::now(),
+        started_at: awman_time::Utc::now(),
     };
     let instance = runtime.attach(&handle).unwrap();
     let (stdout, mut received) = tokio::sync::mpsc::unbounded_channel();

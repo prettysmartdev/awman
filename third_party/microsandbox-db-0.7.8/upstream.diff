@@ -1,0 +1,116 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 64200ae..50bfe30 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -45 +45 @@ features = [
+-    "with-chrono",
++    "with-time",
+diff --git a/lib/entity/config.rs b/lib/entity/config.rs
+index 093a33b..72400eb 100644
+--- a/lib/entity/config.rs
++++ b/lib/entity/config.rs
+@@ -25 +25 @@ pub struct Model {
+-    pub created_at: Option<DateTime>,
++    pub created_at: Option<TimeDateTime>,
+diff --git a/lib/entity/cpu_allocation.rs b/lib/entity/cpu_allocation.rs
+index c0a649e..c101740 100644
+--- a/lib/entity/cpu_allocation.rs
++++ b/lib/entity/cpu_allocation.rs
+@@ -31 +31 @@ pub struct Model {
+-    pub created_at: DateTime,
++    pub created_at: TimeDateTime,
+diff --git a/lib/entity/flat_rootfs.rs b/lib/entity/flat_rootfs.rs
+index e232577..483ded5 100644
+--- a/lib/entity/flat_rootfs.rs
++++ b/lib/entity/flat_rootfs.rs
+@@ -21,2 +21,2 @@ pub struct Model {
+-    pub last_used_at: Option<DateTime>,
+-    pub created_at: Option<DateTime>,
++    pub last_used_at: Option<TimeDateTime>,
++    pub created_at: Option<TimeDateTime>,
+diff --git a/lib/entity/image_ref.rs b/lib/entity/image_ref.rs
+index 0d5209a..2278003 100644
+--- a/lib/entity/image_ref.rs
++++ b/lib/entity/image_ref.rs
+@@ -21,2 +21,2 @@ pub struct Model {
+-    pub created_at: Option<DateTime>,
+-    pub updated_at: Option<DateTime>,
++    pub created_at: Option<TimeDateTime>,
++    pub updated_at: Option<TimeDateTime>,
+diff --git a/lib/entity/layer.rs b/lib/entity/layer.rs
+index 1d68bc0..5c2c584 100644
+--- a/lib/entity/layer.rs
++++ b/lib/entity/layer.rs
+@@ -24,2 +24,2 @@ pub struct Model {
+-    pub created_at: Option<DateTime>,
+-    pub last_used_at: Option<DateTime>,
++    pub created_at: Option<TimeDateTime>,
++    pub last_used_at: Option<TimeDateTime>,
+diff --git a/lib/entity/maintenance_lease.rs b/lib/entity/maintenance_lease.rs
+index d76009b..940d526 100644
+--- a/lib/entity/maintenance_lease.rs
++++ b/lib/entity/maintenance_lease.rs
+@@ -40 +40 @@ pub struct Model {
+-    pub lease_expires_at: DateTime,
++    pub lease_expires_at: TimeDateTime,
+@@ -44 +44 @@ pub struct Model {
+-    pub last_completed_at: Option<DateTime>,
++    pub last_completed_at: Option<TimeDateTime>,
+diff --git a/lib/entity/manifest.rs b/lib/entity/manifest.rs
+index 202a62c..5506b2a 100644
+--- a/lib/entity/manifest.rs
++++ b/lib/entity/manifest.rs
+@@ -24 +24 @@ pub struct Model {
+-    pub created_at: Option<DateTime>,
++    pub created_at: Option<TimeDateTime>,
+diff --git a/lib/entity/run.rs b/lib/entity/run.rs
+index ecd427c..ab608f5 100644
+--- a/lib/entity/run.rs
++++ b/lib/entity/run.rs
+@@ -77,2 +77,2 @@ pub struct Model {
+-    pub started_at: Option<DateTime>,
+-    pub terminated_at: Option<DateTime>,
++    pub started_at: Option<TimeDateTime>,
++    pub terminated_at: Option<TimeDateTime>,
+diff --git a/lib/entity/sandbox.rs b/lib/entity/sandbox.rs
+index 125079c..60e00c7 100644
+--- a/lib/entity/sandbox.rs
++++ b/lib/entity/sandbox.rs
+@@ -85,2 +85,2 @@ pub struct Model {
+-    pub created_at: Option<DateTime>,
+-    pub updated_at: Option<DateTime>,
++    pub created_at: Option<TimeDateTime>,
++    pub updated_at: Option<TimeDateTime>,
+diff --git a/lib/entity/sandbox_rootfs.rs b/lib/entity/sandbox_rootfs.rs
+index ab3604e..eb86977 100644
+--- a/lib/entity/sandbox_rootfs.rs
++++ b/lib/entity/sandbox_rootfs.rs
+@@ -26 +26 @@ pub struct Model {
+-    pub created_at: Option<DateTime>,
++    pub created_at: Option<TimeDateTime>,
+diff --git a/lib/entity/snapshot.rs b/lib/entity/snapshot.rs
+index 0155a70..3ac2ee2 100644
+--- a/lib/entity/snapshot.rs
++++ b/lib/entity/snapshot.rs
+@@ -61 +61 @@ pub struct Model {
+-    pub created_at: DateTime,
++    pub created_at: TimeDateTime,
+@@ -63 +63 @@ pub struct Model {
+-    pub indexed_at: DateTime,
++    pub indexed_at: TimeDateTime,
+diff --git a/lib/entity/volume.rs b/lib/entity/volume.rs
+index 508beae..b7190bb 100644
+--- a/lib/entity/volume.rs
++++ b/lib/entity/volume.rs
+@@ -24,2 +24,2 @@ pub struct Model {
+-    pub created_at: Option<DateTime>,
+-    pub updated_at: Option<DateTime>,
++    pub created_at: Option<TimeDateTime>,
++    pub updated_at: Option<TimeDateTime>,
+diff --git a/lib/entity/writeback_allocation.rs b/lib/entity/writeback_allocation.rs
+index 34d1438..d783532 100644
+--- a/lib/entity/writeback_allocation.rs
++++ b/lib/entity/writeback_allocation.rs
+@@ -36 +36 @@ pub struct Model {
+-    pub created_at: DateTime,
++    pub created_at: TimeDateTime,

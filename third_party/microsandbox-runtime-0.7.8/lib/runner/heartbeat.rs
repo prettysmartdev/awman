@@ -215,7 +215,7 @@ fn remove_file_if_exists(path: &Path) -> std::io::Result<()> {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use chrono::Utc;
+    use awman_time::Utc;
     use microsandbox_protocol::heartbeat::{ActivityCounters, Heartbeat};
 
     use super::*;

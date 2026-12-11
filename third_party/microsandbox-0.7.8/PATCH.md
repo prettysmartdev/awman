@@ -9,3 +9,23 @@ Verification: the workspace builtin build and `make test-builtin` compile the ad
 Tokio decision: retain upstream's deprecated safe `AsyncFd::new` calls. Do not restore undocumented unsafe edits from the older tree; unsafe integration remains confined to awman-host-shims.
 
 Removal gate: a pinned upstream SDK release must provide equivalent isolated-builder semantics, and hostile user/managed config, installed-runtime coexistence, native boot and final-artifact gates must pass.
+
+
+
+## December 2026 compatibility migration
+
+Use maintained `awman-time` (time + jiff) for timestamp handling and the
+SeaORM/SQLx `time` backend for persisted naive SQL timestamps where applicable.
+Use `bincode-next` for the same little-endian fixed/variable snapshot formats
+where applicable. Filesystem encoding uses the direct bounded writer interface
+so final write failures propagate. OCI tar ingestion uses the maintained `tar`
+parser on a blocking worker with a bounded async channel; snapshot writing uses
+its header codec, with the existing sparse transport retained.
+No release/runtime version, schema number, database migration, security policy
+or carried isolation patch is removed. See the root compatibility tests and
+hosted gate results for verification and limits.
+
+Current complete `upstream.diff` SHA-256: `ccb4db1819b08af8ba2584df9c0eae7c20fcb975407ea8d38dea663f34803d0f`.
+Published crate SHA-256 (unchanged): `d4e2876d9ac789a99f9c7641be568ee8996d78eeebd19aa524aa2662273b3e44`.
+Removal: adopt equivalent maintained upstream dependencies with historical-byte,
+database, archive and carried-patch regression coverage.

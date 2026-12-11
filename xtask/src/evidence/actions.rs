@@ -158,8 +158,9 @@ pub(crate) fn artifact<'a>(all: &'a [Value], name: &str) -> Result<&'a Value> {
     let mut dated = matching
         .into_iter()
         .map(|artifact| {
-            let created = chrono::DateTime::parse_from_rfc3339(text(artifact, "created_at")?)
-                .with_context(|| format!("artifact {name}: invalid service creation time"))?;
+            let created =
+                awman_time::DateTime::parse_from_rfc3339(text(artifact, "created_at")?)
+                    .with_context(|| format!("artifact {name}: invalid service creation time"))?;
             Ok((created, artifact))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -391,7 +392,7 @@ pub fn aggregate(root: &Path, m: &Manifest, p: &Plan) -> Result<GateEvidence> {
     request.diff_complete = plan::diff_complete_for(&event_name, request.base_sha.as_deref());
     // This controller never turns uploader assertions into hardware admission.
     request.admitted_platforms.clear();
-    let today = chrono::Utc::now().date_naive();
+    let today = awman_time::Utc::now().date_naive();
     ensure!(
         plan::create(m, &p.gate, request, today)? == *p,
         "plan differs from independently reconstructed event and diff"
@@ -439,8 +440,8 @@ pub fn aggregate(root: &Path, m: &Manifest, p: &Plan) -> Result<GateEvidence> {
         queue_ms,
         execution_ms,
         p95_budget_minutes: m.gates[&p.gate].budget_minutes,
-        generated_at: chrono::Utc::now(),
-        expires_at: Some(chrono::Utc::now() + chrono::Duration::hours(24)),
+        generated_at: awman_time::Utc::now(),
+        expires_at: Some(awman_time::Utc::now() + awman_time::Duration::hours(24)),
     };
     for b in &p.builds {
         if let Err(e) = job_passed(&jobs, &format!("Build {}", b.id), 1) {

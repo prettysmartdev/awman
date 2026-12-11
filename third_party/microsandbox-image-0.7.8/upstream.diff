@@ -1,0 +1,209 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 22742fb..62897d0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -32,2 +31,0 @@ path = "lib/lib.rs"
+-[dependencies.astral-tokio-tar]
+-version = "0.6"
+@@ -46,3 +44,2 @@ version = "1.8"
+-[dependencies.chrono]
+-version = "0.4"
+-features = ["serde"]
++[dependencies.awman-time]
++path = "../../crates/awman-time"
+diff --git a/lib/snapshot/migration.rs b/lib/snapshot/migration.rs
+index 923465a..55da35c 100644
+--- a/lib/snapshot/migration.rs
++++ b/lib/snapshot/migration.rs
+@@ -588 +588 @@ fn validate_v066(manifest: &V066SnapshotManifest) -> ImageResult<()> {
+-    chrono::DateTime::parse_from_rfc3339(&manifest.created_at).map_err(|error| {
++    awman_time::DateTime::parse_from_rfc3339(&manifest.created_at).map_err(|error| {
+diff --git a/lib/tar/ingest.rs b/lib/tar/ingest.rs
+index 9d9d64f..86955cb 100644
+--- a/lib/tar/ingest.rs
++++ b/lib/tar/ingest.rs
+@@ -8 +7,0 @@ use std::fmt;
+-use std::future::poll_fn;
+@@ -14 +12,0 @@ use async_compression::tokio::bufread::{GzipDecoder, ZstdDecoder};
+-use futures::StreamExt;
+@@ -17 +15,2 @@ use tokio::io::{AsyncRead, AsyncReadExt, BufReader, ReadBuf};
+-use tokio_tar as tar;
++use ::tar;
++use std::io::Read as _;
+@@ -43 +41,0 @@ const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+-const INGEST_YIELD_EVERY_ENTRIES: u64 = 32;
+@@ -190,0 +189,51 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
++    mut reader: R,
++    limits: &ResourceLimits,
++    mut spool: Option<&mut DataSpool>,
++) -> Result<FileTree, IngestError> {
++    // The maintained tar parser is synchronous. A bounded channel bridges it
++    // onto a blocking worker without buffering a layer or requiring a 'static
++    // network reader. Closing the sender on cancellation wakes the worker.
++    let (send, receive) = tokio::sync::mpsc::channel(1);
++    let limits = *limits;
++    let mut owned_spool = spool.as_ref().map(|s| s.clone_for_ingest()).transpose()?;
++    let mut worker = tokio::task::spawn_blocking(move || {
++        let result = ingest_tar_sync(ChannelReader { receive, current: std::io::Cursor::new(Vec::new()) }, &limits, owned_spool.as_mut());
++        (result, owned_spool)
++    });
++    let (result, updated) = loop {
++        let mut chunk = vec![0; ENTRY_READ_CHUNK_SIZE];
++        tokio::select! {
++            done = &mut worker => break done.map_err(|e| IngestError::Io(std::io::Error::other(e)))?,
++            read = reader.read(&mut chunk) => {
++                let end = matches!(read, Ok(0)) || read.is_err();
++                let item = read.map(|n| { chunk.truncate(n); chunk });
++                if send.send(item).await.is_err() || end {
++                    drop(send);
++                    break worker.await.map_err(|e| IngestError::Io(std::io::Error::other(e)))?;
++                }
++            }
++        }
++    };
++    if let (Some(original), Some(updated)) = (spool.as_mut(), updated) { **original = updated; }
++    result
++}
++
++struct ChannelReader {
++    receive: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
++    current: std::io::Cursor<Vec<u8>>,
++}
++impl std::io::Read for ChannelReader {
++    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
++        loop {
++            let n = self.current.read(out)?;
++            if n > 0 || out.is_empty() { return Ok(n); }
++            match self.receive.blocking_recv() {
++                Some(Ok(bytes)) if !bytes.is_empty() => self.current = std::io::Cursor::new(bytes),
++                Some(Err(error)) => return Err(error),
++                _ => return Ok(0),
++            }
++        }
++    }
++}
++
++fn ingest_tar_sync<R: std::io::Read>(
+@@ -194,0 +244 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
++
+@@ -205 +255 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+-    while let Some(entry_result) = entries.next().await {
++    while let Some(entry_result) = entries.next() {
+@@ -216 +266 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+-        let raw_path = entry.path_bytes().map_err(IngestError::Io)?;
++        let raw_path = entry.path_bytes();
+@@ -235 +284,0 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+-                    .map_err(IngestError::Io)?
+@@ -263 +311,0 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+-                    .map_err(IngestError::Io)?
+@@ -339,2 +387 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+-                            )
+-                            .await?
++                            )?
+@@ -342 +389 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+-                            FileData::Memory(read_entry_to_memory(&mut entry, size).await?)
++                            FileData::Memory(read_entry_to_memory(&mut entry, size)?)
+@@ -394,3 +440,0 @@ pub async fn ingest_tar<R: AsyncRead + Unpin>(
+-        if entry_count.is_multiple_of(INGEST_YIELD_EVERY_ENTRIES) {
+-            tokio::task::yield_now().await;
+-        }
+@@ -746,35 +790,4 @@ fn handle_hardlink(
+-async fn read_entry_to_memory<R: AsyncRead + Unpin>(
+-    entry: &mut tar::Entry<R>,
+-    size: u64,
+-) -> Result<Vec<u8>, IngestError> {
+-    let size = usize::try_from(size)
+-        .map_err(|_| IngestError::InvalidEntry("file too large to fit in memory".to_string()))?;
+-    let mut data = Vec::with_capacity(size);
+-    let mut remaining = size;
+-
+-    while remaining > 0 {
+-        let start = data.len();
+-        let to_read = remaining.min(ENTRY_READ_CHUNK_SIZE);
+-        let read = {
+-            let mut read_buf = ReadBuf::uninit(&mut data.spare_capacity_mut()[..to_read]);
+-            poll_fn(|cx| Pin::new(&mut *entry).poll_read(cx, &mut read_buf))
+-                .await
+-                .map_err(IngestError::Io)?;
+-            read_buf.filled().len()
+-        };
+-
+-        if read == 0 {
+-            return Err(IngestError::Io(std::io::Error::new(
+-                ErrorKind::UnexpectedEof,
+-                "failed to fill whole buffer",
+-            )));
+-        }
+-
+-        // SAFETY: `poll_read` reported `read` initialized bytes in the spare
+-        // capacity window above, and the window begins at the previous length.
+-        unsafe {
+-            data.set_len(start + read);
+-        }
+-        remaining -= read;
+-    }
+-
++fn read_entry_to_memory<R: std::io::Read>(entry: &mut tar::Entry<'_, R>, size: u64) -> Result<Vec<u8>, IngestError> {
++    let size = usize::try_from(size).map_err(|_| IngestError::InvalidEntry("file too large to fit in memory".into()))?;
++    let mut data = vec![0; size];
++    entry.read_exact(&mut data)?;
+@@ -784,6 +797,3 @@ async fn read_entry_to_memory<R: AsyncRead + Unpin>(
+-async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
+-    entry: &mut tar::Entry<R>,
+-    size: u64,
+-    spool: &mut DataSpool,
+-    read_buf: &mut Vec<u8>,
+-    write_buf: &mut Vec<u8>,
++fn stream_entry_to_spool<R: std::io::Read>(
++    entry: &mut tar::Entry<'_, R>, size: u64, spool: &mut DataSpool,
++    read_buf: &mut Vec<u8>, _write_buf: &mut Vec<u8>,
+@@ -791,0 +802 @@ async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
++    read_buf.resize(SPOOL_WRITE_BUFFER_SIZE, 0);
+@@ -793,9 +803,0 @@ async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
+-
+-    if read_buf.len() != ENTRY_READ_CHUNK_SIZE {
+-        read_buf.resize(ENTRY_READ_CHUNK_SIZE, 0);
+-    }
+-    if write_buf.capacity() < SPOOL_WRITE_BUFFER_SIZE {
+-        write_buf.reserve(SPOOL_WRITE_BUFFER_SIZE - write_buf.capacity());
+-    }
+-    write_buf.clear();
+-
+@@ -803,18 +805,4 @@ async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
+-        let to_read = remaining.min(read_buf.len() as u64) as usize;
+-        entry
+-            .read_exact(&mut read_buf[..to_read])
+-            .await
+-            .map_err(IngestError::Io)?;
+-
+-        if write_buf.len() + to_read > SPOOL_WRITE_BUFFER_SIZE && !write_buf.is_empty() {
+-            spool.write_chunk(write_buf).map_err(IngestError::Io)?;
+-            write_buf.clear();
+-        }
+-
+-        write_buf.extend_from_slice(&read_buf[..to_read]);
+-        remaining -= to_read as u64;
+-    }
+-
+-    if !write_buf.is_empty() {
+-        spool.write_chunk(write_buf).map_err(IngestError::Io)?;
+-        write_buf.clear();
++        let take = remaining.min(read_buf.len() as u64) as usize;
++        entry.read_exact(&mut read_buf[..take])?;
++        spool.write_chunk(&read_buf[..take])?;
++        remaining -= take as u64;
+@@ -822 +809,0 @@ async fn stream_entry_to_spool<R: AsyncRead + Unpin>(
+-
+diff --git a/lib/tree/model.rs b/lib/tree/model.rs
+index d60c595..115c058 100644
+--- a/lib/tree/model.rs
++++ b/lib/tree/model.rs
+@@ -92,0 +93 @@ pub struct DataSpool {
++#[derive(Clone, Copy)]
+@@ -284,0 +286,6 @@ impl DataSpool {
++    /// Duplicates handles for the exclusive ingestion worker; the caller installs
++    /// the returned updated spool before it can use the original again.
++    pub(crate) fn clone_for_ingest(&self) -> std::io::Result<Self> {
++        Ok(Self { file: self.file.try_clone()?, shared: Arc::clone(&self.shared), offset: self.offset })
++    }
++

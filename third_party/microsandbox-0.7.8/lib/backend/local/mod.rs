@@ -1203,7 +1203,7 @@ mod tests {
         let pools = connect_and_migrate(&db_dir, &database, &tmp.path().join("snapshots"))
             .await
             .unwrap();
-        let future = chrono::Utc::now().naive_utc() + chrono::Duration::minutes(10);
+        let future = awman_time::Utc::now().naive_utc() + awman_time::Duration::minutes(10);
         pools
             .write()
             .inner()

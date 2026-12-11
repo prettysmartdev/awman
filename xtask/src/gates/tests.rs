@@ -1,6 +1,6 @@
 use super::*;
 use crate::manifest::{self, Manifest};
-use chrono::NaiveDate;
+use awman_time::NaiveDate;
 use std::collections::BTreeMap;
 pub fn manifest() -> Manifest {
     manifest::parse(include_bytes!("../../../ci/gates.toml")).unwrap()
@@ -919,4 +919,32 @@ fn nightly_sbx_executes_the_registered_cell_only_when_the_platform_has_labels() 
         "cargo xtask test run --suite boundary-sbx --build macos-arm64-ci-guest-builtin"
     ));
     assert!(!rendered.contains("BLOCKED [infrastructure]"));
+}
+
+#[test]
+fn hosted_soak_gets_only_its_explicitly_required_network_resources() {
+    let m = manifest();
+    let p = plan::create(&m, "nightly", request("workflow_dispatch", &[]), today()).unwrap();
+    let public = p
+        .tests
+        .iter()
+        .find(|t| t.suites.split(',').any(|s| s == "soak-public-registry"))
+        .unwrap();
+    assert!(public
+        .host_resources
+        .split(',')
+        .any(|r| r == "public-network"));
+    let private = p
+        .tests
+        .iter()
+        .find(|t| t.suites.split(',').any(|s| s == "soak-private-registry"))
+        .unwrap();
+    assert_eq!(private.host_resources, "public-network");
+    for cell in p
+        .tests
+        .iter()
+        .filter(|t| t.tier == "unit" || t.tier == "component")
+    {
+        assert!(!cell.host_resources.contains("public-network"));
+    }
 }

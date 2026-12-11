@@ -188,8 +188,8 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
                 decided_at: a
                     .value("--decided-at")?
                     .map(|t| {
-                        chrono::DateTime::parse_from_rfc3339(&t)
-                            .map(|t| t.with_timezone(&chrono::Utc))
+                        awman_time::DateTime::parse_from_rfc3339(&t)
+                            .map(|t| t.with_timezone(&awman_time::Utc))
                             .map_err(|e| anyhow::anyhow!("--decided-at {t}: {e}"))
                     })
                     .transpose()?,

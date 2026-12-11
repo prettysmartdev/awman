@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 
 use super::auth_classify::GitFailureClass;
 
@@ -151,7 +151,8 @@ impl PushRetryPolicy {
             .base_backoff
             .saturating_mul(1u32 << shift)
             .min(self.max_backoff);
-        let chrono = |d: Duration| chrono::Duration::from_std(d).unwrap_or(chrono::Duration::MAX);
+        let chrono =
+            |d: Duration| awman_time::Duration::from_std(d).unwrap_or(awman_time::Duration::MAX);
         let Some(starts) = now.checked_add_signed(chrono(after)) else {
             return give_up(PushGiveUp::Unreachable);
         };
@@ -173,8 +174,9 @@ fn lease_deadline(
     lease_expires_at: DateTime<Utc>,
     heartbeat: Duration,
 ) -> DateTime<Utc> {
-    let full = chrono::Duration::from_std(heartbeat * 2).unwrap_or(chrono::Duration::zero());
-    let left = (lease_expires_at - now).max(chrono::Duration::zero());
+    let full =
+        awman_time::Duration::from_std(heartbeat * 2).unwrap_or(awman_time::Duration::zero());
+    let left = (lease_expires_at - now).max(awman_time::Duration::zero());
     let margin = if left > full { full } else { left / 2 };
     lease_expires_at - margin
 }

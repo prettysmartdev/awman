@@ -3,7 +3,7 @@
 //! Used by the API frontend's `SessionSetupBus` to track async session
 //! setup progress. These are pure serializable types with no runtime behavior.
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::data::ready_phase::ReadyPhase;

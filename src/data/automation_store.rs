@@ -8,7 +8,7 @@ use crate::data::{
     ids::{CommandId, ExecutionId, TurnId},
     terminal::TerminalFrame,
 };
-use chrono::Utc;
+use awman_time::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1035,10 +1035,10 @@ params![
         execution_id: &ExecutionId,
         native_session_id: Option<&crate::data::settings_profile::NativeSessionId>,
         native_turn_id: Option<&str>,
-        started_at: Option<chrono::DateTime<Utc>>,
+        started_at: Option<awman_time::DateTime<Utc>>,
     ) -> Result<()> {
         let started_at = started_at.map(|time| {
-            chrono::DateTime::from_timestamp_millis(time.timestamp_millis())
+            awman_time::DateTime::from_timestamp_millis(time.timestamp_millis())
                 .expect("valid timestamp")
         });
         if let Some(id) = native_turn_id {

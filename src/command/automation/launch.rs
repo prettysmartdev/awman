@@ -150,7 +150,7 @@ impl ForegroundRecord {
         db.insert_session(
             session_id.as_str(),
             &session.working_dir().display().to_string(),
-            &chrono::Utc::now().to_rfc3339(),
+            &awman_time::Utc::now().to_rfc3339(),
         )?;
         db.insert_running_lease_command(
             command_id.as_str(),
@@ -224,7 +224,7 @@ impl ForegroundRecord {
                     "serialize the foreground command result: {e}"
                 )))
             })?,
-            finished_at: chrono::Utc::now().to_rfc3339(),
+            finished_at: awman_time::Utc::now().to_rfc3339(),
         };
         if !self
             .db
@@ -236,7 +236,7 @@ impl ForegroundRecord {
         }
         if !self
             .db
-            .close_session(&self.session_id, &chrono::Utc::now().to_rfc3339())?
+            .close_session(&self.session_id, &awman_time::Utc::now().to_rfc3339())?
         {
             return Err(CommandError::Data(crate::data::error::DataError::Other(
                 "foreground session completion compare-and-set failed".into(),
@@ -713,8 +713,8 @@ impl HeadlessRun {
             ordinal,
             native_session_id: None,
             native_turn_id: None,
-            accepted_at: chrono::DateTime::from_timestamp_millis(
-                chrono::Utc::now().timestamp_millis(),
+            accepted_at: awman_time::DateTime::from_timestamp_millis(
+                awman_time::Utc::now().timestamp_millis(),
             )
             .expect("valid time"),
             started_at: None,
@@ -909,7 +909,7 @@ impl HeadlessRun {
                     &execution_id,
                     Some(id),
                     None,
-                    Some(chrono::Utc::now()),
+                    Some(awman_time::Utc::now()),
                 )?;
                 self.emit(EventPayload::AgentIdentity {
                     execution_id: execution_id.clone(),

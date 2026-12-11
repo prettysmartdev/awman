@@ -101,7 +101,7 @@ async fn bounded_attachment_reaches_reference_server_and_marks_omitted_content()
     let worker = linked(&server, "capable", Some(features::LEASE_WORKFLOW_CONTEXT)).await;
     server
         .server()
-        .enqueue(item.clone(), chrono::Utc::now())
+        .enqueue(item.clone(), awman_time::Utc::now())
         .unwrap();
     let lease = match worker.claim(Some("artifact"), 0).await.unwrap() {
         ClaimOutcome::Leased(lease) => lease,
@@ -206,7 +206,7 @@ async fn capability_mismatch_releases_the_lease_as_ineligible() {
     let worker = linked(&server, "mismatch", Some(features::LEASE_WORKFLOW_CONTEXT)).await;
     server
         .server()
-        .enqueue(requested("mismatch", 128), chrono::Utc::now())
+        .enqueue(requested("mismatch", 128), awman_time::Utc::now())
         .unwrap();
     let lease = match worker.claim(Some("mismatch"), 0).await.unwrap() {
         ClaimOutcome::Leased(lease) => lease,

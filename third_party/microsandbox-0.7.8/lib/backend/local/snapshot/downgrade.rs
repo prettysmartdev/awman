@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::{iter, os::windows::ffi::OsStrExt};
 
-use chrono::Utc;
+use awman_time::Utc;
 use microsandbox_image::snapshot::migration::{
     V066_BACKUP_FILENAME, V066_DESCRIPTOR_FILENAME, inspect_v066_source,
     translate_released_flat_forward, translate_released_flat_reverse, translate_v066_reverse,

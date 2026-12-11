@@ -355,7 +355,7 @@ impl OciCache {
             .to_string(),
             bytes,
             archive_sha256: archive_sha256.clone(),
-            acquired_at: chrono::Utc::now().to_rfc3339(),
+            acquired_at: awman_time::Utc::now().to_rfc3339(),
             locator,
             source_fingerprint,
             config: validated.config.clone(),

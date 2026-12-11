@@ -923,7 +923,7 @@ impl JobManager {
 //--------------------------------------------------------------------------------------------------
 
 fn now() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    awman_time::Utc::now().timestamp_millis()
 }
 
 fn output_memory_bytes(record: &JobOutput) -> usize {

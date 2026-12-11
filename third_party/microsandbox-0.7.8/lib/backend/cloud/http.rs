@@ -43,7 +43,7 @@ const CLOUD_READY_HTTP_TIMEOUT: Duration = Duration::from_secs(95);
 #[derive(Debug, Deserialize)]
 struct CloudLogPayload {
     source: String,
-    ts: chrono::DateTime<chrono::Utc>,
+    ts: awman_time::DateTime<awman_time::Utc>,
     text: String,
 }
 
@@ -858,7 +858,7 @@ mod tests {
         let opts = LogStreamOptions {
             start: LogStreamStart::Since(
                 "2026-05-31T10:00:01Z"
-                    .parse::<chrono::DateTime<chrono::Utc>>()
+                    .parse::<awman_time::DateTime<awman_time::Utc>>()
                     .unwrap(),
             ),
             ..Default::default()

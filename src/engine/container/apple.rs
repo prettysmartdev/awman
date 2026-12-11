@@ -96,11 +96,11 @@ fn extract_apple_image(row: &serde_json::Value) -> String {
 ///
 /// Apple uses `startedDate` (float epoch seconds). Falls back to
 /// Docker-style `CreatedAt`/`Created` RFC3339 strings.
-fn extract_apple_started_at(row: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
+fn extract_apple_started_at(row: &serde_json::Value) -> awman_time::DateTime<awman_time::Utc> {
     if let Some(ts) = row.get("startedDate").and_then(|v| v.as_f64()) {
         let secs = ts as i64;
         let nanos = ((ts - secs as f64) * 1_000_000_000.0) as u32;
-        if let Some(dt) = chrono::DateTime::from_timestamp(secs, nanos) {
+        if let Some(dt) = awman_time::DateTime::from_timestamp(secs, nanos) {
             return dt;
         }
     }
@@ -108,9 +108,9 @@ fn extract_apple_started_at(row: &serde_json::Value) -> chrono::DateTime<chrono:
         .or_else(|| row.get("Created"))
         .or_else(|| row.get("created"))
         .and_then(|v| v.as_str())
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&chrono::Utc))
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+        .and_then(|s| awman_time::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&awman_time::Utc))
+        .unwrap_or(awman_time::DateTime::<awman_time::Utc>::UNIX_EPOCH)
 }
 
 /// Check whether the row represents a running container.
@@ -875,7 +875,7 @@ mod missing_timestamp_tests {
         let row = serde_json::json!({"name":"awman-stopped", "status":"stopped"});
         assert_eq!(
             super::extract_apple_started_at(&row),
-            chrono::DateTime::<chrono::Utc>::UNIX_EPOCH
+            awman_time::DateTime::<awman_time::Utc>::UNIX_EPOCH
         );
         assert_eq!(
             super::extract_apple_started_at(&row),

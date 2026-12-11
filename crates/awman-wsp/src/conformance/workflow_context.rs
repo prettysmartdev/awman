@@ -76,7 +76,9 @@ pub async fn run_case(
     case: &str,
 ) -> Result<(), String> {
     ensure(cases().contains(&case), "unknown workflow-context case")?;
-    let suffix = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let suffix = awman_time::Utc::now()
+        .timestamp_nanos_opt()
+        .unwrap_or_default();
     let id = format!("workflow_{suffix}_{case}");
     let capable = linked(
         base_url,

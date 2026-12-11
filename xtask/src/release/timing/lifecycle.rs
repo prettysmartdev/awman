@@ -8,7 +8,7 @@ use super::schema::*;
 use crate::release::error::{Kind, Step};
 use crate::release::journal::{Journal, StateRoot, Store, TimingMeta};
 use crate::release::world::World;
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use std::time::Instant;
 
 /// The private operator context file (design 1.3), selected by git config.

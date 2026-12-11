@@ -104,7 +104,7 @@ async fn registry_follow_catches_live_writes() {
 
     // Start at "now" so boot-lifecycle entries are skipped and the only
     // match is the exec below.
-    let cutoff = chrono::Utc::now();
+    let cutoff = awman_time::Utc::now();
     let mut stream = registered
         .stream(&LogStreamOptions {
             sources: Vec::new(),

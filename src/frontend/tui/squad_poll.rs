@@ -230,12 +230,12 @@ mod contracts {
             "id": crate::data::ids::TaskId::new(), "name": "alpha", "description": "d",
             "repo_scope": "/nonexistent-poll-fixture", "mount_scope": "directory", "overlays": [],
             "interval_secs": 60, "status": "active",
-            "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now()
+            "created_at": awman_time::Utc::now(), "updated_at": awman_time::Utc::now()
         }))
         .unwrap();
         let run: Run = serde_json::from_value(serde_json::json!({
             "id": RunId::new(), "task_id": task.id, "status": "failed",
-            "started_at": chrono::Utc::now(), "finished_at": chrono::Utc::now()
+            "started_at": awman_time::Utc::now(), "finished_at": awman_time::Utc::now()
         }))
         .unwrap();
         let gateway = Arc::new(Gateway {

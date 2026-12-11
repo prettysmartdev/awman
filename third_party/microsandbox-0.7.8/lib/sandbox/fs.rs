@@ -80,10 +80,10 @@ pub struct FsEntry {
     pub gid: u32,
 
     /// Last access time.
-    pub accessed: Option<chrono::DateTime<chrono::Utc>>,
+    pub accessed: Option<awman_time::DateTime<awman_time::Utc>>,
 
     /// Last modification time.
-    pub modified: Option<chrono::DateTime<chrono::Utc>>,
+    pub modified: Option<awman_time::DateTime<awman_time::Utc>>,
 }
 
 /// Kind of filesystem entry.
@@ -124,13 +124,13 @@ pub struct FsMetadata {
     pub readonly: bool,
 
     /// Last access time.
-    pub accessed: Option<chrono::DateTime<chrono::Utc>>,
+    pub accessed: Option<awman_time::DateTime<awman_time::Utc>>,
 
     /// Last modification time.
-    pub modified: Option<chrono::DateTime<chrono::Utc>>,
+    pub modified: Option<awman_time::DateTime<awman_time::Utc>>,
 
     /// Creation time.
-    pub created: Option<chrono::DateTime<chrono::Utc>>,
+    pub created: Option<awman_time::DateTime<awman_time::Utc>>,
 }
 
 /// A streaming reader for file data from the sandbox.
@@ -886,8 +886,8 @@ fn parse_kind(s: &str) -> FsEntryKind {
 }
 
 /// Parse an optional Unix timestamp into a `DateTime<Utc>`.
-fn parse_time(ts: Option<i64>) -> Option<chrono::DateTime<chrono::Utc>> {
-    ts.map(|t| chrono::DateTime::from_timestamp(t, 0).unwrap_or_default())
+fn parse_time(ts: Option<i64>) -> Option<awman_time::DateTime<awman_time::Utc>> {
+    ts.map(|t| awman_time::DateTime::from_timestamp(t, 0).unwrap_or_default())
 }
 
 /// Parse an `FsEntryInfo` into an `FsEntry`.

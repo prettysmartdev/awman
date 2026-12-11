@@ -347,10 +347,10 @@ fn s(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or("").to_string()
 }
 
-fn time(v: &Value, k: &str) -> chrono::DateTime<chrono::Utc> {
+fn time(v: &Value, k: &str) -> awman_time::DateTime<awman_time::Utc> {
     v[k].as_str()
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .map(|t| t.with_timezone(&chrono::Utc))
+        .and_then(|t| awman_time::DateTime::parse_from_rfc3339(t).ok())
+        .map(|t| t.with_timezone(&awman_time::Utc))
         .unwrap_or_default()
 }
 
@@ -359,8 +359,8 @@ fn job_timing(v: &Value, run_id: u64, attempt: u32) -> anyhow::Result<JobTiming>
     let optional_time = |v: &Value, key: &str| {
         v[key]
             .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&chrono::Utc))
+            .and_then(|s| awman_time::DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&awman_time::Utc))
     };
     let id = v["id"]
         .as_u64()

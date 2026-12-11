@@ -78,8 +78,14 @@ try {
     & $probe --fail --silent --show-error --max-time 10 --head https://github.com/ | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "BLOCKED[offline]: firewall probe baseline unavailable" }
     New-NetFirewallRule -Name $probeRule -DisplayName $probeRule -Program $probe -Direction Outbound -Action Block -Profile Any | Out-Null
-    & $probe --fail --silent --show-error --max-time 5 --head https://github.com/ | Out-Null
-    if ($LASTEXITCODE -eq 0) { throw "BLOCKED[offline]: outbound denial probe failed" }
+    # Only this probe expects a native failure. Do not let PowerShell turn that
+    # expected denial into a terminating error or suppress other native exits.
+    $denialExit = & {
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $probe --fail --silent --show-error --max-time 5 --head https://github.com/ | Out-Null
+        $LASTEXITCODE
+    }
+    if ($denialExit -eq 0) { throw "BLOCKED[offline]: outbound denial probe failed" }
     New-NetFirewallRule -Name $artifactRule -DisplayName $artifactRule -Program $exe -Direction Outbound -Action Block -Profile Any | Out-Null
     $rule = Get-NetFirewallRule -Name $artifactRule -PolicyStore ActiveStore
     $filter = $rule | Get-NetFirewallApplicationFilter
@@ -89,7 +95,9 @@ try {
     $env:AWMAN_TEST_HOST_RESOURCES = "offline=windows-firewall"
     $status = 0
     foreach ($suite in $Suites.Split(',')) {
-        cargo xtask test run --suite $suite --build $Build --artifact $exe --artifact-sha256 $Sha256 --evidence-dir (Join-Path $Evidence $suite)
+        # pwsh on hosted Windows does not define HOME. Use the same private
+        # runner canary as the regular test jobs; Git Bash resolves USERPROFILE.
+        & bash tools/ci-test-home.sh cargo xtask test run --suite $suite --build $Build --artifact $exe --artifact-sha256 $Sha256 --evidence-dir (Join-Path $Evidence $suite)
         if ($LASTEXITCODE -ne 0) { $status = $LASTEXITCODE }
     }
 } finally {

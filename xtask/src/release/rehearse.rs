@@ -1372,7 +1372,7 @@ fn later(w: &Path, days: i64) {
     Dir {
         path: w.to_path_buf(),
     }
-    .with(|s| s.clock += chrono::Duration::days(days));
+    .with(|s| s.clock += awman_time::Duration::days(days));
 }
 
 fn confirm_yes(w: &Path) {
@@ -1533,7 +1533,7 @@ pub fn run_one(sc: &Scenario, world: &Path, seed: Option<u64>) -> Outcome {
         if i > 0 {
             // Modelled operator reaction before each resume: the pause must
             // appear as recovery time and inside decision-to-verified.
-            dir.with(|s| s.clock += chrono::Duration::minutes(RESUME_DELAY_MINUTES));
+            dir.with(|s| s.clock += awman_time::Duration::minutes(RESUME_DELAY_MINUTES));
         }
         (c.before)(world);
         // A scenario's own hook may damage the published tag or assets (an
@@ -1552,7 +1552,7 @@ pub fn run_one(sc: &Scenario, world: &Path, seed: Option<u64>) -> Outcome {
             // same DECIDED_AT) starts the attempt and the clock still runs
             // from the original decision.
             decided_at: (i == 0 || journal(world).is_null())
-                .then(|| start - chrono::Duration::minutes(DECISION_LEAD_MINUTES)),
+                .then(|| start - awman_time::Duration::minutes(DECISION_LEAD_MINUTES)),
             ..Default::default()
         };
         (c.opts)(&mut opts);

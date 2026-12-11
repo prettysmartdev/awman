@@ -2007,7 +2007,7 @@ fn a_guarded_push_to_a_stalled_origin_is_killed_when_the_lease_is_cancelled() {
     let guard = LeaseGitGuard {
         cancel: CancellationToken::new(),
         expiry: None,
-        deadline: chrono::Utc::now() + chrono::Duration::hours(1),
+        deadline: awman_time::Utc::now() + awman_time::Duration::hours(1),
     };
     let canceller = guard.cancel.clone();
     let acceptor = listener.try_clone().unwrap();

@@ -7,7 +7,7 @@
 
 use std::time::SystemTime;
 
-use chrono::Utc;
+use awman_time::Utc;
 
 use crate::data::session::AgentHandle;
 use crate::engine::container::options::{ContainerName, ImageRef};
@@ -31,6 +31,6 @@ pub(crate) fn handle_now(id: &ContainerId, name: &ContainerName, image: &ImageRe
         id: id.0.clone(),
         image_tag: image.0.clone(),
         name: name.0.clone(),
-        started_at: chrono::DateTime::<Utc>::from(SystemTime::now()),
+        started_at: awman_time::DateTime::<Utc>::from(SystemTime::now()),
     }
 }

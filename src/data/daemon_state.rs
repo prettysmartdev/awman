@@ -56,7 +56,7 @@ pub struct SupervisedState {
     pub reason: Option<String>,
     pub restarts: u32,
     pub last_error: Option<String>,
-    pub since: chrono::DateTime<chrono::Utc>,
+    pub since: awman_time::DateTime<awman_time::Utc>,
 }
 impl Default for SupervisedState {
     fn default() -> Self {
@@ -66,7 +66,7 @@ impl Default for SupervisedState {
             reason: None,
             restarts: 0,
             last_error: None,
-            since: chrono::Utc::now(),
+            since: awman_time::Utc::now(),
         }
     }
 }

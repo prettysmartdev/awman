@@ -141,7 +141,7 @@ pub struct Lease {
     pub root: String,
     pub pid: u32,
     pub start: String,
-    pub deadline: chrono::DateTime<chrono::Utc>,
+    pub deadline: awman_time::DateTime<awman_time::Utc>,
 }
 
 // ── kit verification and safe extraction ─────────────────────────────────────
@@ -379,8 +379,8 @@ pub fn verify_result(job: &NativeJob, path: &Path, exit: i32) -> Step<NativeReco
             finished: r
                 .finished
                 .as_deref()
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .map(|t| t.with_timezone(&chrono::Utc)),
+                .and_then(|t| awman_time::DateTime::parse_from_rfc3339(t).ok())
+                .map(|t| t.with_timezone(&awman_time::Utc)),
             host: r
                 .host
                 .iter()
@@ -569,7 +569,7 @@ fn new_lease(
         root: intent.root.clone(),
         pid,
         start,
-        deadline: world.clock.now() + chrono::Duration::seconds(job.deadline_seconds as i64),
+        deadline: world.clock.now() + awman_time::Duration::seconds(job.deadline_seconds as i64),
     }
 }
 

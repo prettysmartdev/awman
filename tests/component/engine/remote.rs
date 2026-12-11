@@ -286,7 +286,7 @@ mod follow {
 
     fn event(attempt: u32, sequence: u64, payload: EventPayload) -> ExecutionEvent {
         ExecutionEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: awman_time::Utc::now(),
             attempt,
             sequence,
             source: None,

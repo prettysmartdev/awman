@@ -12,7 +12,7 @@ use crate::release::timing::{
 };
 use crate::release::world::World;
 use awman_test_support::TestSandbox;
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde_json::Value;
 use std::sync::{atomic::AtomicBool, Arc};
 
@@ -55,7 +55,7 @@ impl Release {
         Release {
             world: forge_dir::world(&path, Arc::new(AtomicBool::new(false))),
             dir: Dir { path },
-            decided: seeded.clock - chrono::Duration::seconds(600),
+            decided: seeded.clock - awman_time::Duration::seconds(600),
             sandbox,
         }
     }
@@ -85,7 +85,8 @@ impl Release {
 
     /// A later invocation: virtual time has passed since the last one.
     pub(super) fn resume(&self) -> Step {
-        self.dir.with(|s| s.clock += chrono::Duration::seconds(60));
+        self.dir
+            .with(|s| s.clock += awman_time::Duration::seconds(60));
         self.run()
     }
 

@@ -49,9 +49,9 @@ pub struct ClaimDoc {
     /// When the attempt was admitted: the timing identity survives a lost
     /// journal (design 7.12).
     #[serde(default)]
-    pub started: Option<chrono::DateTime<chrono::Utc>>,
+    pub started: Option<awman_time::DateTime<awman_time::Utc>>,
     #[serde(default)]
-    pub decided_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub decided_at: Option<awman_time::DateTime<awman_time::Utc>>,
 }
 
 pub fn host_name() -> String {
@@ -264,7 +264,7 @@ pub struct Receipt {
     pub commit: String,
     pub seal_sha256: String,
     pub assets: Vec<ReceiptAsset>,
-    pub verified_at: chrono::DateTime<chrono::Utc>,
+    pub verified_at: awman_time::DateTime<awman_time::Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

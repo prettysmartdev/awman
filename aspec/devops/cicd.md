@@ -346,3 +346,21 @@ file and optional provider directory from the correspondingly named Actions
 secrets. Paths name files provisioned on that runner. It verifies the builtin
 payload before execution. An unprovisioned platform and an all-BLOCKED suite
 return exit 2; product and cleanup failures return exit 1.
+
+Nightly private-registry soak provisions an owned ephemeral TLS registry with a
+seeded image and disposable read-only credentials on its hosted runner. The
+unauthenticated seed port is removed before testing; both the backend and the
+published authenticated proxy reject writes. The suite receives explicit
+`public-network`, credential-file, reference and CA-file inputs. Its positive
+pulls use verified TLS; wrong/missing credentials and a missing CA must fail.
+Cleanup removes the owned containers, network and disposable private files on
+both successful and failed paths. No external registry identity is required.
+
+Flake hunting uses five matrix repetitions of the same full-gate archive, each
+with its own recorded shuffle seed and unchanged CPU stress. Splitting the
+repetitions preserves the five samples within each runner's existing budget.
+The aggregate requires all five jobs and raw `run.json`, inventories and JUnit
+at the current source, reports blocked and incomplete runs, and cannot infer
+success from a clean summary or an empty evidence directory. Private test Git
+configuration disables automatic background maintenance to prevent commit
+helpers from escaping the owning process lifecycle.

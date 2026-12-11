@@ -168,7 +168,7 @@ mod tests {
 
     async fn insert_sandbox_rows_with_ids(backend: &LocalBackend, ids: &[i32]) {
         let pools = backend.db().await.unwrap();
-        let now = chrono::Utc::now().naive_utc();
+        let now = awman_time::Utc::now().naive_utc();
         let models: Vec<sandbox_entity::ActiveModel> = ids
             .iter()
             .map(|id| sandbox_entity::ActiveModel {

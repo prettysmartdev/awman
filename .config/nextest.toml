@@ -350,6 +350,11 @@ slow-timeout = { period = "1s", terminate-after = 1 }
 filter = "package(=awman-test-support) & kind(lib)"
 slow-timeout = { period = "1s", terminate-after = 1 }
 
+# unit-time
+[[profile.default.overrides]]
+filter = "package(=awman-time) & kind(lib)"
+slow-timeout = { period = "1s", terminate-after = 1 }
+
 # unit-wsp
 [[profile.default.overrides]]
 filter = "package(=awman-wsp) & kind(lib)"

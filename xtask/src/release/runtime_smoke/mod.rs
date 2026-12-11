@@ -1246,7 +1246,7 @@ mod selection_tests {
     fn completed_linux_obligation_still_expires_at_the_seal() {
         let a = Attempt::new("selection::expired", false);
         assert_eq!(a.run(Some(HOST), false, false).unwrap_err().code, "killed");
-        a.dir.with(|s| s.clock += chrono::Duration::days(15));
+        a.dir.with(|s| s.clock += awman_time::Duration::days(15));
         assert_eq!(
             a.run(None, false, false).unwrap_err().code,
             "evidence-expired"

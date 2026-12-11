@@ -243,8 +243,9 @@ async fn permanent_pre_response_failure_exhausts_into_unreachable_within_the_win
     let waited: Duration = observer.retries().iter().map(|r| r.delay).sum();
     assert!(waited < Duration::from_millis(100), "{waited:?}");
     // A command deadline that has already passed makes no request.
-    let expired =
-        PushRetryPolicy::for_command(Some(chrono::Utc::now() - chrono::Duration::seconds(1)));
+    let expired = PushRetryPolicy::for_command(Some(
+        awman_time::Utc::now() - awman_time::Duration::seconds(1),
+    ));
     let requests = server.requests().len();
     let failure = run(
         w.publisher(&url, expired),

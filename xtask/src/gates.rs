@@ -217,7 +217,7 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
                 request.suite_test_counts = timings.suite_test_counts;
                 request.main_durations_ms = timings.main_durations_ms;
             }
-            let p = plan::create(&m, &gate, request, chrono::Utc::now().date_naive())?;
+            let p = plan::create(&m, &gate, request, awman_time::Utc::now().date_naive())?;
             for c in &p.cells {
                 println!(
                     "{}: {} ({})",

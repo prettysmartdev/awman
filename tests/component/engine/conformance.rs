@@ -93,7 +93,7 @@ async fn cli_backends_keep_ordered_phase_transcripts_and_propagate_failed_stop()
             id: "awman-phase".into(),
             name: "awman-phase".into(),
             image_tag: "fixture".into(),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         };
         assert!(runtime.stop(&handle).is_err());
         runtime.remove_agent(&handle.id).unwrap();

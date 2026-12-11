@@ -36,7 +36,9 @@ use microsandbox_utils::extent::{self, ExtentMap};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, ReadBuf};
-use tokio_tar::{Builder, EntryType, Header, HeaderMode};
+mod stream_writer;
+use stream_writer::Builder;
+use tar::{EntryType, Header, HeaderMode};
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -2002,7 +2004,7 @@ fn archive_temp_path(out: &Path) -> MicrosandboxResult<PathBuf> {
     Ok(out.with_file_name(format!(
         ".{name}.tmp.{}.{}",
         std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        awman_time::Utc::now().timestamp_nanos_opt().unwrap_or_default()
     )))
 }
 
@@ -2084,7 +2086,7 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send,
 {
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-    use tokio_tar::GnuExtSparseHeader;
+    use tar::GnuExtSparseHeader;
 
     let meta = tokio::fs::metadata(path).await?;
     if !meta.is_file() {
@@ -2739,7 +2741,7 @@ where
     R: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
-    use tokio_tar::GnuExtSparseHeader;
+    use tar::GnuExtSparseHeader;
 
     let gnu = header.as_gnu().ok_or_else(|| {
         MicrosandboxError::Custom("sparse entry does not carry a GNU header".into())
@@ -2749,7 +2751,7 @@ where
         .map_err(|e| MicrosandboxError::Custom(format!("sparse entry realsize unreadable: {e}")))?;
 
     let mut map: Vec<(u64, u64)> = Vec::new();
-    let mut push_slot = |slot: &tokio_tar::GnuSparseHeader| -> MicrosandboxResult<()> {
+    let mut push_slot = |slot: &tar::GnuSparseHeader| -> MicrosandboxResult<()> {
         if slot.is_empty() {
             return Ok(());
         }
@@ -5413,11 +5415,13 @@ mod tests {
         .unwrap();
         // Inspect the actual transport, not just same-reader roundtrip results.
         let compressed = tokio::fs::File::open(&archive).await.unwrap();
-        let decoder = ZstdDecoder::new(tokio::io::BufReader::new(compressed));
-        let mut tar = tokio_tar::Archive::new(decoder);
+        let mut decoder = ZstdDecoder::new(tokio::io::BufReader::new(compressed));
+        let mut encoded = Vec::new();
+        decoder.read_to_end(&mut encoded).await.unwrap();
+        let mut tar = tar::Archive::new(encoded.as_slice());
         let mut entries = tar.entries().unwrap();
         let mut found_sparse = false;
-        while let Some(entry) = futures::StreamExt::next(&mut entries).await {
+        while let Some(entry) = entries.next() {
             let entry = entry.unwrap();
             if entry.path().unwrap() == Path::new(&archive_layer_path) {
                 assert!(entry.header().entry_type().is_gnu_sparse());

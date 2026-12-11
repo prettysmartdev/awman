@@ -299,7 +299,7 @@ pub struct EnvReportRow {
     pub source: String,
     /// `unmet_since`, so "just typo'd it" and "broken for three days" are
     /// distinguishable at a glance.
-    pub unmet_since: Option<chrono::DateTime<chrono::Utc>>,
+    pub unmet_since: Option<awman_time::DateTime<awman_time::Utc>>,
     /// Task names that declare this variable, sorted.
     pub required_by: Vec<String>,
 }

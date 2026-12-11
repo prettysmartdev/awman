@@ -10,15 +10,15 @@ use serde::{Deserialize, Serialize};
 pub struct KeyResponse {
     pub id: KeyId,
     pub name: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: awman_time::DateTime<awman_time::Utc>,
+    pub last_used_at: Option<awman_time::DateTime<awman_time::Utc>>,
 }
 #[derive(Serialize)]
 pub struct KeyCreatedResponse {
     pub id: KeyId,
     pub name: String,
     pub key: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: awman_time::DateTime<awman_time::Utc>,
 }
 #[derive(Debug, thiserror::Error)]
 pub enum KeyError {

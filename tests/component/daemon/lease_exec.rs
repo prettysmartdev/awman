@@ -243,7 +243,10 @@ impl Host {
     /// and message.
     pub(crate) async fn claim(&self, item: WorkItem) -> Result<LeaseResource, (String, String)> {
         let id = item.id.clone();
-        self.wsp.server().enqueue(item, chrono::Utc::now()).unwrap();
+        self.wsp
+            .server()
+            .enqueue(item, awman_time::Utc::now())
+            .unwrap();
         worker_pull::queue_claim(&self.api().api, &id, Some("mock"))
             .await
             .map_err(|error| (error.code().to_string(), error.to_string()))
@@ -617,7 +620,10 @@ async fn manually_picked_foreground_leases_refuse_every_exec_feature() {
         (with_prereq, "lease_prerequisites"),
     ] {
         let id = item.id.clone();
-        host.wsp.server().enqueue(item, chrono::Utc::now()).unwrap();
+        host.wsp
+            .server()
+            .enqueue(item, awman_time::Utc::now())
+            .unwrap();
         let error = worker_pull::queue_prepare_foreground(&host.api().api, &id, Some("mock"))
             .await
             .err()
@@ -700,7 +706,7 @@ async fn reviewed_skills_are_labelled_mounted_and_missing_or_unlisted_ones_refus
     .unwrap();
     host.wsp
         .server()
-        .enqueue(elsewhere, chrono::Utc::now())
+        .enqueue(elsewhere, awman_time::Utc::now())
         .unwrap();
     let error = worker_pull::queue_claim(&host.api().api, "needs-unlisted", Some("mock"))
         .await
@@ -761,7 +767,7 @@ async fn the_commit_author_follows_exec_prerequisites_and_widening_is_refused() 
             // heartbeat push margin. This tests commit identity, not whether
             // several real Git processes finish in the mock's one-second
             // push window on every runner.
-            mock: MockWorkServer::new().with_lease_ttl(chrono::Duration::seconds(30)),
+            mock: MockWorkServer::new().with_lease_ttl(awman_time::Duration::seconds(30)),
             ..Options::default()
         },
         |_| {},
@@ -939,7 +945,7 @@ async fn a_step_commit_and_every_parallel_container_use_the_lease_identity() {
         "daemon::lease_exec::a_step_commit_and_every_parallel_container_use_the_lease_identity",
         Options {
             // As the leftover-commit test: commit identity, not push timing.
-            mock: MockWorkServer::new().with_lease_ttl(chrono::Duration::seconds(30)),
+            mock: MockWorkServer::new().with_lease_ttl(awman_time::Duration::seconds(30)),
             ..Options::default()
         },
         |_| {},
@@ -1341,8 +1347,8 @@ async fn a_restart_mid_lease_releases_credentials_lost_and_reruns_nothing() {
         .claim(
             &worker,
             Some("restarted"),
-            chrono::Utc::now(),
-            chrono::Duration::minutes(5),
+            awman_time::Utc::now(),
+            awman_time::Duration::minutes(5),
         )
         .unwrap()
         .expect("re-issued");
@@ -1464,7 +1470,10 @@ async fn status_lists_lease_exec_capabilities_only_while_the_pull_worker_reports
         agents_to_models: None,
         guidance: None,
     });
-    host.wsp.server().enqueue(item, chrono::Utc::now()).unwrap();
+    host.wsp
+        .server()
+        .enqueue(item, awman_time::Utc::now())
+        .unwrap();
     let queue = worker_pull::queue_list(
         &host.api().api,
         Some("mock"),
@@ -1690,7 +1699,7 @@ async fn a_prompt_item_with_a_git_identity_commits_as_that_identity() {
     let host = Host::start(
         "daemon::lease_exec::a_prompt_item_with_a_git_identity_commits_as_that_identity",
         Options {
-            mock: MockWorkServer::new().with_lease_ttl(chrono::Duration::seconds(30)),
+            mock: MockWorkServer::new().with_lease_ttl(awman_time::Duration::seconds(30)),
             ..Options::default()
         },
         |_| {},
@@ -1797,7 +1806,7 @@ async fn prompt_leftover_without_prerequisites(
     let host = Host::start(
         id,
         Options {
-            mock: MockWorkServer::new().with_lease_ttl(chrono::Duration::seconds(30)),
+            mock: MockWorkServer::new().with_lease_ttl(awman_time::Duration::seconds(30)),
             extra: json!({"workflows":{"prerequisites":{"gitIdentity": worker_identity}}}),
             ..Options::default()
         },

@@ -36,7 +36,8 @@ impl Foreground {
         let server = FakeWorkServer::start_with(
             &sandbox,
             Arc::new(
-                awman_wsp::mock::MockWorkServer::new().with_lease_ttl(chrono::Duration::minutes(5)),
+                awman_wsp::mock::MockWorkServer::new()
+                    .with_lease_ttl(awman_time::Duration::minutes(5)),
             ),
         )
         .await;
@@ -59,7 +60,7 @@ impl Foreground {
             .server()
             .enqueue(
                 awman_wsp::conformance::work_item("foreground"),
-                chrono::Utc::now(),
+                awman_time::Utc::now(),
             )
             .unwrap();
         server.server().set_terminal("foreground", true, true);

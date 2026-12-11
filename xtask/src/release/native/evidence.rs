@@ -114,8 +114,8 @@ pub(super) fn verify(job: &NativeJob, path: &Path) -> Step {
                 "result duration differs from raw JUnit"
             );
         }
-        let time = |key: &str| -> anyhow::Result<chrono::DateTime<chrono::FixedOffset>> {
-            Ok(chrono::DateTime::parse_from_rfc3339(
+        let time = |key: &str| -> anyhow::Result<awman_time::DateTime<awman_time::FixedOffset>> {
+            Ok(awman_time::DateTime::parse_from_rfc3339(
                 r[key].as_str().context("missing native timestamp")?,
             )?)
         };

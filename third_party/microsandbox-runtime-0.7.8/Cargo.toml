@@ -84,9 +84,8 @@ optional = true
 [dependencies.cap-primitives]
 version = "4.0.2"
 
-[dependencies.chrono]
-version = "0.4"
-features = ["serde"]
+[dependencies.awman-time]
+path = "../../crates/awman-time"
 
 [dependencies.ciborium-ll]
 version = "0.2"
@@ -183,7 +182,7 @@ features = [
     "runtime-tokio-rustls",
     "sqlite-use-returning-for-3_35",
     "sqlx-sqlite",
-    "with-chrono",
+    "with-time",
 ]
 default-features = false
 
