@@ -49,7 +49,13 @@ usage: cargo xtask release <subcommand> [args]
                                            the hour target counts from --decided-at;
                                            --rehearsal-repo: complete rehearsal in an
                                            allowlisted disposable repository
-  doctor [--linux-host user@host]          prerequisites only; changes nothing (make release-doctor)
+  doctor [--version vX.Y.Z] [--linux-host user@host] [--rehearse]
+      [--exercise] [--repair]              default: read-only inspection, operations NOT EXERCISED;
+                                          --exercise: bounded owned operations and verified cleanup;
+                                          --repair requires --exercise: scoped routine recovery;
+                                          no dispatch, push or publication (make release-doctor)
+  decide --version vX.Y.Z [--decided-at RFC3339]
+                                           record decision before preparing versions/notes/docs
   status [--version vX.Y.Z]                phase table, first error, recovery (make release-status)
   timings --ledger PATH [--ledger PATH ...] [--json]
                                            read-only timing report (make release-timings)
@@ -172,7 +178,76 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
     };
     match subcommand.as_str() {
         "timings" => timing_report::run(rest),
-        "run" | "doctor" => {
+        "decide" => {
+            let state = a
+                .value("--state")?
+                .map(PathBuf::from)
+                .map(Ok)
+                .unwrap_or_else(default_state_root)?;
+            timing::decision::run_cmd(&a.rest, &state)
+        }
+        "doctor" => {
+            if rest
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+            {
+                print!("{USAGE}");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let opts = preflight::doctor::DoctorOptions {
+                version: a.value("--version")?,
+                linux_host: explicit_linux_host(
+                    a.value("--linux-host")?,
+                    std::env::var("LINUX_HOST").ok(),
+                ),
+                rehearse: a.flag("--rehearse"),
+                exercise: a.flag("--exercise"),
+                repair: a.flag("--repair"),
+                canonical_repo: None,
+            };
+            // Validate all doctor flags before constructing a world or touching state.
+            if let Err(s) = preflight::doctor::validate(opts.exercise, opts.repair) {
+                return Ok(s.report());
+            }
+            let world_dir = a.value("--world")?;
+            let state = a.value("--state")?;
+            if let Err(e) = a.done() {
+                return Ok(error::Stop::new("usage", e.to_string()).report());
+            }
+            let flag = interrupt_flag();
+            let (w, root, canonical_repo) = match &world_dir {
+                Some(dir) => {
+                    let mut w = forge_dir::world(Path::new(dir), flag);
+                    w.hosts =
+                        Box::new(preflight::fake::ScriptedHosts::new(w.hosts, Path::new(dir)));
+                    (
+                        w,
+                        state
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| Path::new(dir).join("state")),
+                        None,
+                    )
+                }
+                None => (
+                    production_world(false, flag)?,
+                    state
+                        .map(PathBuf::from)
+                        .map(Ok)
+                        .unwrap_or_else(default_state_root)?,
+                    Some(CANONICAL_REPO.into()),
+                ),
+            };
+            let opts = preflight::doctor::DoctorOptions {
+                canonical_repo,
+                ..opts
+            };
+            Ok(report(
+                journal::StateRoot::new(root)
+                    .and_then(|root| preflight::doctor::run(&w, &root, &opts)),
+            ))
+        }
+        "run" => {
+            let decided_at_raw = a.value("--decided-at")?;
             let opts = run::Options {
                 version: a.value("--version")?,
                 linux_host: explicit_linux_host(
@@ -183,10 +258,9 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
                 supersede: a.flag("--supersede"),
                 takeover: a.value("--takeover")?,
                 canonical_repo: None,
-                preflight_only: subcommand == "doctor",
                 rehearsal_repo: a.value("--rehearsal-repo")?,
-                decided_at: a
-                    .value("--decided-at")?
+                decided_at_raw: decided_at_raw.clone(),
+                decided_at: decided_at_raw
                     .map(|t| {
                         chrono::DateTime::parse_from_rfc3339(&t)
                             .map(|t| t.with_timezone(&chrono::Utc))
@@ -199,12 +273,20 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
             let state = a.value("--state")?;
             a.done()?;
             let interrupted = interrupt_flag();
+            // Signal acknowledgement must not mistake an internal worker drain
+            // (which also sets World.interrupted) for a user Ctrl-C.
+            let operator_signal = interrupt_flag();
             let (w, opts, root) = match &world_dir {
                 Some(dir) => {
                     let root = state
                         .map(PathBuf::from)
                         .unwrap_or_else(|| Path::new(dir).join("state"));
-                    (forge_dir::world(Path::new(dir), interrupted), opts, root)
+                    {
+                        let mut w = forge_dir::world(Path::new(dir), interrupted);
+                        w.hosts =
+                            Box::new(preflight::fake::ScriptedHosts::new(w.hosts, Path::new(dir)));
+                        (w, opts, root)
+                    }
                 }
                 None => {
                     let root = state
@@ -223,6 +305,7 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
                     (production_world(yes, interrupted)?, opts, root)
                 }
             };
+            let _watch = progress::InterruptWatch::start(operator_signal, root.clone());
             Ok(report(
                 journal::StateRoot::new(root).and_then(|r| run::run(&w, &r, &opts)),
             ))

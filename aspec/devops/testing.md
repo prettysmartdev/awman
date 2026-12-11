@@ -507,8 +507,17 @@ Tests own their private HOME, Git configuration, processes and sockets through T
 
 On macOS every runner invocation defaults to a short, owner-only root under
 `/private/tmp`, including hosted artifact tests. The ambient `/var/folders/...`
-temporary directory is too long for the socket-path contract. An explicit
-`AWMAN_TEST_TMPROOT` is still honored and must fit the applicable socket budget.
+temporary directory is too long for the socket-path contract. On other Unix the
+ambient temporary directory is used only while it fits the socket budget,
+otherwise `/tmp`. An explicit `AWMAN_TEST_TMPROOT` must be absolute, an existing
+writable directory and short enough (103 bytes on macOS, 107 elsewhere, counted as
+the longest guest socket path under it); an invalid one is never replaced and the
+run stops `BLOCKED[tempdir]: AWMAN_TEST_TMPROOT=<path> is <reason>`. All short
+roots come from one 0700 allocator, shared with the release controller's native
+staging. The existing `artifact-smoke` suite carries a regression that the guest
+sockets fit whatever the ambient `TMPDIR` is, and the release workflow applies a
+deliberately overlong `TMPDIR` on macOS immediately before the exact-asset smoke
+entrypoint, without setting `AWMAN_TEST_TMPROOT`.
 
 `--shuffle-seed` changes suite invocation order. It does not randomize tests inside a nextest invocation. Record repeats, time and failures accurately; a single clean run is not p95 or a long-term flake-rate measurement.
 
@@ -594,6 +603,43 @@ services is.
 On macOS the runner allocates a short private root under `/private/tmp` and
 checks the canonical guest socket path against the 103-byte limit before
 starting guest tests; a long ambient `TMPDIR` does not change this.
+
+**Release admission, repair and staging contracts.** These are covered at the
+lowest useful tier, with no new suite or gate:
+
+- `unit-xtask` (component tier despite its historical name) holds the internal
+  boundaries: exercises and cleanup through production process ownership and
+  fake `ssh`/CLI programs (including the Docker endpoint-normalisation payload
+  with conflicting ambient context and API variables, a lost response with
+  independent cleanup, and kill and reap on timeout or interrupt), the
+  safe-repair protocol (zero stop calls for a busy, unknown, unrelated, changed
+  or uncoordinated builder; exactly one restart otherwise), the readiness cache
+  (key, expiry, skew, corruption, never evidence), blob staging (one upload per
+  shared digest, quarantine of a corrupt entry, a cancelled or lost upload),
+  predecessor and temp-root validation, and collection clock skew.
+- `xtask-release-contract` and `xtask-pipeline` hold the external contracts: the
+  doctor modes and usage errors, `release-decide` and decision recovery, exact
+  recovery commands, source-admission ordering, Ctrl-C acknowledgement and owned
+  drain with completed work kept on resume, and the fault-world scenarios
+  (including `native-staging-collects-other-results` and
+  `runner-unacquired-retry-exhausted`), whose list must equal the compiled
+  registry.
+- `component-data` loads the actual builtin, Docker and Apple fixture
+  configuration documents through the production resolver (with a negative
+  control) from the one fixture builder in `tests/artifact/support`. The release
+  controller's admission does not compile this regression: measured Cargo cost
+  (192 s, then 338 s contended) exceeded the 30-second admission threshold, so
+  admission reports `source.fixture-configs: NOT EXERCISED`, doctor
+  `EXERCISE=1` can run it, and it remains required in the local, `pr` and `main`
+  gates and in every hosted exact-asset fixture entrypoint. The migration ledger
+  records the move and its residual risk.
+
+None of these proves a real Apple Containers service, SBX builder, SSH
+throughput, `strip` output or kit size. Those, the real SBX builder
+coordination and the Linux predecessor pin and cache on the selected account
+are **BLOCKED** evidence until run on the selected hosts, and fault-world
+durations (modelled virtual time and driver overhead) are never publication
+timing.
 
 ### Broad native diagnostic
 

@@ -42,6 +42,8 @@ pub struct AttemptReport {
     pub had_interruption: bool,
     pub time_to_stop: DurationValue,
     pub recovery: DurationValue,
+    #[serde(default)]
+    pub recovery_command: Option<String>,
     pub reasons: Vec<Diagnostic>,
 }
 
@@ -61,6 +63,12 @@ pub struct SampleReport {
     pub critical_path: CriticalPath,
     pub components: BTreeMap<String, Vec<CriticalSegment>>,
     pub bindings: Vec<Binding>,
+    /// Selected SBX hosts and their raw configured destinations, when the
+    /// invocation recorded them.
+    #[serde(default)]
+    pub selected_sbx_hosts: Vec<String>,
+    #[serde(default)]
+    pub unacquired_jobs: Vec<String>,
     pub recovery: bool,
     pub unresolved_failure: bool,
     /// Stop codes of the lineage in time order (`code@outcome`), so a
@@ -492,6 +500,9 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
             e if e.starts_with("check") => Some("checks"),
             e if e.starts_with("seal.") => Some("seal"),
             "confirm.prompt" => Some("confirmation"),
+            "preparation" => Some("preparation"),
+            "preflight.check" | "preflight.repair" | "admission.sbx-export" => Some("admission"),
+            "hosted.job.acquisition-wait" => Some("runner_acquisition"),
             e if e.starts_with("verify.") || e.starts_with("publish.") => Some("publication"),
             "retry.wait" | "controller.wait" => Some("waits"),
             _ => None,
@@ -509,6 +520,23 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
             {
                 label.push(' ');
                 label.push_str(part);
+            }
+            if iv.event == "check.transfer" {
+                if let Some(bytes) = iv.data.get("bytes") {
+                    label.push_str(&format!(
+                        " bytes={bytes} sent_bytes={} reused={}",
+                        iv.data
+                            .get("sent_bytes")
+                            .unwrap_or(&serde_json::Value::Null),
+                        iv.data.get("reused").unwrap_or(&serde_json::Value::Null)
+                    ));
+                }
+            }
+            if let Some(delay) = iv.data.get("collection_delay_ms") {
+                label.push_str(&format!(" collection delay {delay} ms (source-observed)"));
+            }
+            if let Some(reason) = iv.data.get("collection_delay_unavailable") {
+                label.push_str(&format!(" collection delay unavailable: {reason}"));
             }
             if let Some(role) = iv.role() {
                 label.push_str(&format!(" [{role}]"));
@@ -623,6 +651,7 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
                 } else {
                     unknown()
                 },
+                recovery_command: a.stops.iter().rev().find_map(|stop| stop.recovery.clone()),
                 reasons: Vec::new(),
             }
         })
@@ -677,6 +706,75 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
         .map(|a| a.binding.clone())
         .filter(|b| b != &Binding::default())
         .collect();
+    let mut selected_sbx_hosts: Vec<String> = s
+        .events
+        .iter()
+        .filter(|event| event.name() == "check.inputs-ready")
+        .filter(|event| {
+            event
+                .input
+                .binding
+                .check_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("sbx."))
+        })
+        .map(|event| {
+            let host = event
+                .input
+                .binding
+                .host_id
+                .as_deref()
+                .unwrap_or("selected-host");
+            let destination = event
+                .data_str("destination")
+                .unwrap_or("destination unavailable");
+            format!("{host}={destination}")
+        })
+        .collect();
+    let has_pinned_selection = s.events.iter().any(|e| e.name() == "attempt.pinned");
+    for event in s.events.iter().filter(|e| {
+        e.name() == "attempt.pinned" || (!has_pinned_selection && e.name() == "attempt.opened")
+    }) {
+        if let Some(hosts) = event
+            .input
+            .data
+            .get("selected_sbx_hosts")
+            .and_then(|v| v.as_array())
+        {
+            for h in hosts {
+                selected_sbx_hosts.push(format!(
+                    "{}={}",
+                    h["id"].as_str().unwrap_or("selected-host"),
+                    h["destination"].as_str().unwrap_or("this Mac")
+                ));
+            }
+        }
+    }
+    selected_sbx_hosts.sort();
+    selected_sbx_hosts.dedup();
+    let mut unacquired_jobs: Vec<String> = s
+        .events
+        .iter()
+        .filter(|event| event.name() == "hosted.job.unacquired")
+        .map(|event| {
+            let role = event.input.binding.job_role.as_deref().unwrap_or("job");
+            let job = event
+                .input
+                .binding
+                .job_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "unknown-id".into());
+            let endpoint = event
+                .input
+                .stamp
+                .as_ref()
+                .and_then(|stamp| stamp.source_ref.as_deref())
+                .unwrap_or("raw endpoint unavailable");
+            format!("{role} job {job} unacquired ({endpoint})")
+        })
+        .collect();
+    unacquired_jobs.sort();
+    unacquired_jobs.dedup();
     SampleReport {
         sample_id: s.sample_id.clone(),
         attempt_ids: s.attempts.iter().map(|a| a.id.clone()).collect(),
@@ -692,15 +790,21 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
         critical_path: critical_path(s),
         components,
         bindings,
+        selected_sbx_hosts,
+        unacquired_jobs,
         recovery,
         unresolved_failure,
         stops: stops
             .iter()
             .map(|x| {
                 format!(
-                    "{}@{}",
+                    "{}@{}{}",
                     x.code.as_deref().unwrap_or("stop"),
-                    x.outcome.kebab()
+                    x.outcome.kebab(),
+                    x.recovery
+                        .as_deref()
+                        .map(|r| format!("; recovery={r}"))
+                        .unwrap_or_default()
                 )
             })
             .collect(),
@@ -1282,6 +1386,8 @@ mod tests {
             },
             components: BTreeMap::new(),
             bindings: vec![],
+            selected_sbx_hosts: vec![],
+            unacquired_jobs: vec![],
             recovery: false,
             unresolved_failure: !ok,
             stops: Vec::new(),

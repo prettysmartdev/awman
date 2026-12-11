@@ -50,6 +50,9 @@ cp "$runner" "$work/kit/bin/cargo-nextest"
 # The real kit copies its registered fake executable here. This fixture needs
 # only the companion layout assertion and never executes a host agent.
 printf 'relocation companion fixture\n' > "$work/kit/payload/target/debug/awman-fake-cli"
+# Like the real kit, ship the extracted payload only: the relocated run must
+# not need the archive it was extracted from.
+rm "$work/kit/tests.tar.zst"
 mv "$work/source" "$work/source-unavailable"
 mv "$work/kit" "$work/relocated"
 kit="$work/relocated"

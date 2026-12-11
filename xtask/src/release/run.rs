@@ -36,10 +36,9 @@ pub struct Options {
     /// The only repository a production release may run against; `None`
     /// accepts the forge's repository (fault world).
     pub canonical_repo: Option<String>,
-    /// `release-doctor`: admission and prerequisites only, no state.
-    pub preflight_only: bool,
     /// When release preparation began (`DECIDED_AT`), for the hour target.
     pub decided_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub decided_at_raw: Option<String>,
     /// `REHEARSAL_REPO`: complete publication rehearsal in a disposable,
     /// allowlisted repository under the `rehearsal-*` tag namespace.
     pub rehearsal_repo: Option<String>,
@@ -265,12 +264,24 @@ fn parse_claim(c: &super::forge::Claim) -> Step<ClaimDoc> {
             format!("claim {} has no claim.json", c.oid),
         )
     })?;
-    serde_json::from_slice(bytes).map_err(|e| {
+    let doc: ClaimDoc = serde_json::from_slice(bytes).map_err(|e| {
         Stop::new(
             "state-foreign",
             format!("claim {} is not a release claim: {e}", c.oid),
         )
-    })
+    })?;
+    if let Some(raw) = &doc.decided_at_raw {
+        let parsed = chrono::DateTime::parse_from_rfc3339(raw)
+            .map_err(|_| Stop::new("state-foreign", "claim has an invalid decision timestamp"))?
+            .with_timezone(&chrono::Utc);
+        if doc.decided_at != Some(parsed) {
+            return Err(Stop::new(
+                "state-foreign",
+                "claim decision timestamp contradicts its raw identity",
+            ));
+        }
+    }
+    Ok(doc)
 }
 
 fn check_linux_destination(frozen: Option<&str>, current: Option<&str>) -> Step {
@@ -334,6 +345,9 @@ fn rebuild(
         sbx_smoke: BTreeMap::new(),
         release: Default::default(),
         timing: None,
+        native_stage: BTreeMap::new(),
+        decided_at_raw: doc.decided_at_raw.clone(),
+        preflight: None,
     };
     j.sbx_selection = doc.sbx_selection.clone();
     let done = |j: &mut Journal, phase: &str| {
@@ -456,18 +470,51 @@ fn restore_sealed_evidence(
 }
 
 /// Start or resume. `Ok(())` means verified publication (or, for a
-/// rehearsal, a complete prepublication rehearsal), or for `preflight_only`
-/// a prepared environment.
+/// rehearsal, a complete prepublication rehearsal).
 pub fn run(w: &World, root: &StateRoot, opts: &Options) -> Step {
     let invoked = std::time::Instant::now();
     // The whole invocation is measured, including refused admission and
     // resume checks (design 2.1); `doctor` is not a release attempt.
-    let timing = if opts.preflight_only {
-        None
-    } else {
-        lifecycle::open_invocation(w, root, opts.mode(), w.clock.now(), invoked)
-    };
-    let result = run_invocation(w, root, opts, invoked, timing.as_ref());
+    let timing = lifecycle::open_invocation(w, root, opts.mode(), w.clock.now(), invoked);
+    if let Some(t) = &timing {
+        println!(
+            "release: resolving repository; invocation timings: {}",
+            root.root
+                .join("timing-invocations")
+                .join(t.recorder.identity().invocation_id)
+                .join("timings.jsonl")
+                .display()
+        );
+    }
+    let result = (|| {
+        if let Some(version) = &opts.version {
+            if !valid_version(version) {
+                return Err(Stop::new("usage", "VERSION must be vX.Y.Z"));
+            }
+            let store = Store::view(&root.version_dir(&state_dir_name(version, opts.mode())));
+            let j = store.load()?;
+            let journal_raw = j.as_ref().and_then(|j| {
+                j.decided_at_raw
+                    .clone()
+                    .or_else(|| j.decided_at.map(|d| d.to_rfc3339()))
+            });
+            let raw = opts
+                .decided_at_raw
+                .clone()
+                .or_else(|| opts.decided_at.map(|d| d.to_rfc3339()));
+            let decision = super::timing::decision::resolve(
+                &root.root,
+                version,
+                opts.mode(),
+                raw.as_deref(),
+                journal_raw.as_deref(),
+                w.clock.now(),
+            )?;
+            lifecycle::close_preparation(&root.root, decision.as_ref(), w.clock.now())?;
+        }
+        run_invocation(w, root, opts, invoked, timing.as_ref())
+    })()
+    .map_err(|stop| exact_recovery(w, root, opts, stop));
     if let Some(t) = &timing {
         lifecycle::close_invocation(w, t, &result);
     }
@@ -481,14 +528,6 @@ fn run_invocation(
     invoked: std::time::Instant,
     timing: Option<&lifecycle::Invocation>,
 ) -> Step {
-    let bootstrap = Progress::start(
-        "admission",
-        opts.version.as_deref().unwrap_or("pending"),
-        "pending",
-        "pending",
-        "pending",
-        false,
-    );
     let repo = w.forge.repo()?;
     if let Some(canonical) = &opts.canonical_repo {
         if &repo.full_name != canonical {
@@ -553,21 +592,23 @@ fn run_invocation(
             ));
         }
     }
-    if opts.preflight_only {
-        bootstrap.end("finished");
-        return doctor(
-            w,
-            &repo,
-            &version,
-            opts,
-            linux_host.as_deref(),
-            root,
-            &owner,
-        );
-    }
-
     let dir = root.version_dir(&state_dir_name(&version, opts.mode()));
     let store = Store::open(&dir)?;
+    store.log("preflight", "resolving admission identity");
+    let ledger = timing.map(|t| {
+        root.root
+            .join("timing-invocations")
+            .join(t.recorder.identity().invocation_id)
+            .join("timings.jsonl")
+    });
+    let bootstrap = Progress::start(
+        "admission",
+        &version,
+        &head.commit,
+        &store.path("logs/preflight.log").display().to_string(),
+        &ledger.map(|p| p.display().to_string()).unwrap_or_default(),
+        false,
+    );
     let mut journal = store.load()?;
     // A SUPERSEDE whose new selection was not admitted yet: the old attempt
     // is archived and must not be rebuilt from its (still current) claim.
@@ -589,6 +630,22 @@ fn run_invocation(
     // ── identity recovery ────────────────────────────────────────────────
     if let Some(c) = &claim {
         let mut doc = parse_claim(c)?;
+        let claim_raw = doc
+            .decided_at_raw
+            .clone()
+            .or_else(|| doc.decided_at.map(|d| d.to_rfc3339()));
+        let flag_raw = opts
+            .decided_at_raw
+            .clone()
+            .or_else(|| opts.decided_at.map(|d| d.to_rfc3339()));
+        super::timing::decision::resolve(
+            &root.root,
+            &version,
+            opts.mode(),
+            flag_raw.as_deref(),
+            claim_raw.as_deref(),
+            w.clock.now(),
+        )?;
         if doc.owner.id != owner {
             if opts.takeover.as_deref() == Some(doc.owner.id.as_str()) {
                 doc.previous_owners.push(doc.owner.clone());
@@ -667,6 +724,35 @@ fn run_invocation(
         }
     }
 
+    let journal_raw = journal.as_ref().and_then(|j| {
+        j.decided_at_raw
+            .clone()
+            .or_else(|| j.decided_at.map(|d| d.to_rfc3339()))
+    });
+    let flag_raw = opts
+        .decided_at_raw
+        .clone()
+        .or_else(|| opts.decided_at.map(|d| d.to_rfc3339()));
+    let decision = super::timing::decision::resolve(
+        &root.root,
+        &version,
+        opts.mode(),
+        flag_raw.as_deref(),
+        journal_raw.as_deref(),
+        w.clock.now(),
+    )?;
+    let mut resolved = opts.clone();
+    if let Some(d) = &decision {
+        resolved.decided_at = Some(d.decided_at);
+        resolved.decided_at_raw = Some(d.decided_at_raw.clone());
+        lifecycle::close_preparation(&root.root, Some(d), w.clock.now())?;
+        if let Some(j) = journal.as_mut() {
+            j.decided_at = Some(d.decided_at);
+            j.decided_at_raw = Some(d.decided_at_raw.clone());
+        }
+    }
+    let opts = &resolved;
+
     // ── timing identity (WI 0097 design 1.1) ────────────────────────────
     // Attach this invocation's provisional ledger to the attempt ledger: a
     // resumed attempt keeps its lineage, attempt and frozen context; a
@@ -707,7 +793,41 @@ fn run_invocation(
             }
             None => {
                 let previous = superseding.as_ref().and_then(|m| m.timing.as_ref());
-                let meta = lifecycle::new_meta(kind, previous)?;
+                let meta_path = store.path("admission-meta.json");
+                let meta = if meta_path.exists() {
+                    let saved: super::journal::TimingMeta = super::util::read_json(&meta_path)
+                        .map_err(|e| {
+                            Stop::new("state-corrupt", format!("admission timing identity: {e:#}"))
+                        })?;
+                    if saved.context.kind != kind
+                        || decision
+                            .as_ref()
+                            .is_some_and(|d| d.sample_id != saved.sample_id)
+                    {
+                        return Err(Stop::new(
+                            "state-corrupt",
+                            "admission timing identity contradicts decision/mode",
+                        ));
+                    }
+                    if saved.supersedes_attempt_id.as_deref()
+                        == previous.map(|p| p.attempt_id.as_str())
+                    {
+                        saved
+                    } else {
+                        lifecycle::new_meta_for_decision(
+                            kind,
+                            previous,
+                            decision.as_ref().map(|d| d.sample_id.as_str()),
+                        )?
+                    }
+                } else {
+                    lifecycle::new_meta_for_decision(
+                        kind,
+                        previous,
+                        decision.as_ref().map(|d| d.sample_id.as_str()),
+                    )?
+                };
+                super::util::write_json(&meta_path, &meta)?;
                 let identity =
                     lifecycle::identity_of(&meta, &r.identity().invocation_id, Default::default());
                 r.attach(&store.timing_path(), identity, now);
@@ -891,12 +1011,13 @@ fn resume_checks(ctx: &mut Ctx) -> Step {
         &ctx.store.path("timings.jsonl").display().to_string(),
         true,
     );
+    super::runtime_smoke::resume_identity(ctx)?;
     let recheck = ctx.timing_begin(EventInput::interval(
         "preflight",
         "resume.recheck",
         Default::default(),
     ));
-    super::runtime_smoke::resume(ctx)?;
+
     // Reuse a passed SBX check only for the same currently qualified CLI and identity.
     // Sealed evidence is immutable and publication retries need no native host.
     let sbx_id = crate::manifest::release_policy::SBX_NATIVE;
@@ -942,20 +1063,45 @@ fn resume_checks(ctx: &mut Ctx) -> Step {
     } else {
         ctx.store.path("src")
     };
-    let r = preflight::check(
+    let selected = ctx
+        .j
+        .sbx_selection
+        .clone()
+        .ok_or_else(|| Stop::new("state-corrupt", "missing frozen SBX selection"))?;
+    let command = journal_command(&ctx.j, false);
+    let root = ctx.store.dir.parent().expect("attempt has state root");
+    let r = preflight::runner::run_checks(
         ctx.w,
-        &ctx.repo,
-        &ctx.plan,
-        &src,
-        &ctx.j.tag_name(),
-        ctx.j.rehearsal,
-        &preflight::Remaining {
-            phases,
-            natives: natives.iter().map(String::as_str).collect(),
+        &preflight::runner::Request {
+            mode: preflight::record::Mode::Admission,
+            repo: &ctx.repo,
+            scope: preflight::catalog::Scope {
+                plan: &ctx.plan,
+                remaining: &preflight::Remaining {
+                    phases,
+                    natives: natives.iter().map(String::as_str).collect(),
+                },
+                selection: &selected,
+                sbx_records: &ctx.j.sbx_smoke,
+                linux_host: ctx.linux_host.as_deref(),
+                rehearsal: ctx.j.rehearsal,
+            },
+            version: &ctx.j.tag_name(),
+            commit: &ctx.j.commit,
+            plan_sha256: &ctx.j.plan_sha256,
+            source_dir: &src,
+            fixture_cache: &ctx.store.path("fixtures"),
+            dir: &ctx.store.path("preflight"),
+            cache: Some(&root.join("readiness-cache.json")),
+            state_root: Some(root),
+            command: &command,
+            recorder: ctx.store.timing_recorder(),
         },
-        ctx.linux_host.as_deref(),
-        &ctx.store.path("fixtures"),
-    );
+    )
+    .and_then(|report| {
+        ctx.j.preflight = Some(preflight_ref(&ctx.store, &report)?);
+        ctx.save()
+    });
     ctx.timing_end_with(
         recheck.as_deref(),
         match &r {
@@ -1006,6 +1152,9 @@ fn start_new(
             context_sha256: None,
         }
     });
+    if let Some(m) = &meta {
+        super::util::write_json(&store.path("admission-meta.json"), m)?;
+    }
     let admission_span = match (store.timing_recorder(), meta.as_mut()) {
         (Some(r), Some(m)) => {
             if let Some(d) = opts.decided_at {
@@ -1014,13 +1163,32 @@ fn start_new(
             let context = lifecycle::snapshot_context(w, &store, m);
             let id = r.identity();
             r.bind(
-                lifecycle::identity_of(m, &id.invocation_id, id.binding),
+                lifecycle::identity_of(
+                    m,
+                    &id.invocation_id,
+                    super::timing::Binding {
+                        repository: Some(repo.full_name.clone()),
+                        repository_id: Some(repo.id),
+                        version: Some(version.into()),
+                        commit: Some(head_commit.into()),
+                        generation: Some(generation),
+                        ..id.binding
+                    },
+                ),
                 now,
             );
             r.record(now, context);
             r.record(
                 now,
-                EventInput::instant("admission", "attempt.opened").datum("generation", generation),
+                EventInput::instant("admission", "attempt.opened")
+                    .datum("generation", generation)
+                    .datum(
+                        "selected_sbx_hosts",
+                        serde_json::to_value(
+                            super::runtime_smoke::selection(opts.linux_host.as_deref())?.hosts,
+                        )
+                        .unwrap_or_default(),
+                    ),
             );
             Some(r.begin(
                 now,
@@ -1058,50 +1226,58 @@ fn start_new(
                 "the Linux native check needs a KVM host and no LINUX_HOST is set",
             ));
         }
-        preflight::check(
-            w,
-            repo,
-            &plan,
-            &src,
-            &tag_name,
-            opts.rehearse,
-            &preflight::Remaining {
-                phases: all,
-                natives,
+        let selected = super::runtime_smoke::selection(opts.linux_host.as_deref())?;
+        let command = recovery_command(
+            &CommandParts {
+                version,
+                decided_at_raw: opts.decided_at_raw.as_deref(),
+                explicit_linux_host: opts.linux_host.as_deref(),
+                rehearse: opts.rehearse,
+                rehearsal_repo: opts.rehearsal_repo.as_deref(),
+                supersede_pending: store.path(SUPERSEDING).exists(),
             },
-            linux_host.as_deref(),
-            &store.path("fixtures"),
-        )?;
-        let mut command = format!("make release VERSION={version}");
-        if let Some(host) = &opts.linux_host {
-            command.push_str(&format!(" LINUX_HOST={host}"));
-        }
-        if opts.rehearse {
-            command.push_str(" REHEARSE=1");
-        }
-        if let Some(repo) = &opts.rehearsal_repo {
-            command.push_str(&format!(" REHEARSAL_REPO={repo}"));
-        }
-        // Until the new generation pins, recovery still finishes the
-        // supersede (the old attempt is archived; see `SUPERSEDING`).
-        if store.path(SUPERSEDING).exists() {
-            command.push_str(" SUPERSEDE=1");
-        }
-        super::runtime_smoke::preflight(
+            false,
+        );
+        let root = store.dir.parent().expect("attempt has state root");
+        let report = preflight::runner::run_checks(
             w,
-            &plan,
-            &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
-            &BTreeMap::new(),
-        )
-        .map_err(|s| s.with_remedy(format!("repair the named prerequisite, then run {command}")))?;
-        super::runtime_smoke::admit(
-            w,
-            &store,
-            &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
-            &BTreeMap::new(),
-            &command,
+            &preflight::runner::Request {
+                mode: preflight::record::Mode::Admission,
+                repo,
+                scope: preflight::catalog::Scope {
+                    plan: &plan,
+                    remaining: &preflight::Remaining {
+                        phases: all,
+                        natives,
+                    },
+                    selection: &selected,
+                    sbx_records: &BTreeMap::new(),
+                    linux_host: linux_host.as_deref(),
+                    rehearsal: opts.rehearse,
+                },
+                version: &tag_name,
+                commit: &head.commit,
+                plan_sha256: &plan_sha256,
+                source_dir: &src,
+                fixture_cache: &store.path("fixtures"),
+                dir: &store.path("preflight"),
+                cache: Some(&root.join("readiness-cache.json")),
+                state_root: Some(root),
+                command: &command,
+                recorder: store.timing_recorder(),
+            },
         )?;
-        Ok((nonce, tag_name, head, main, bytes, plan, plan_sha256))
+        let preflight = preflight_ref(&store, &report)?;
+        Ok((
+            nonce,
+            tag_name,
+            head,
+            main,
+            bytes,
+            plan,
+            plan_sha256,
+            preflight,
+        ))
     })();
     if let (Some(r), Some(span)) = (store.timing_recorder(), &admission_span) {
         match &admitted {
@@ -1121,7 +1297,7 @@ fn start_new(
             &format!("{}: {}; recovery: {}", s.code, s.message, s.remedy),
         );
     }
-    let (nonce, _tag_name, head, main, bytes, plan, plan_sha256) = admitted?;
+    let (nonce, _tag_name, head, main, bytes, plan, plan_sha256, preflight) = admitted?;
     progress.end("finished");
     if let Some(h) = &linux_host {
         w.source.config_set("awman.release.linuxHost", h);
@@ -1173,6 +1349,9 @@ fn start_new(
         sbx_smoke: BTreeMap::new(),
         release: Default::default(),
         timing: None,
+        native_stage: BTreeMap::new(),
+        decided_at_raw: opts.decided_at_raw.clone(),
+        preflight: Some(preflight),
     };
     j.sbx_selection = Some(super::runtime_smoke::selection(opts.linux_host.as_deref())?);
     if let Some(m) = meta.as_mut() {
@@ -1224,7 +1403,10 @@ fn start_new(
                 serde_json::to_value(&inventory).unwrap_or_default(),
             );
         if let Some(sel) = &j.sbx_selection {
-            pinned = pinned.datum("selection_sha256", sel.sha256.clone());
+            pinned = pinned.datum("selection_sha256", sel.sha256.clone()).datum(
+                "selected_sbx_hosts",
+                serde_json::to_value(&sel.hosts).unwrap_or_default(),
+            );
         }
         r.record(now, pinned);
     }
@@ -1351,6 +1533,13 @@ fn still_done(ctx: &mut Ctx, phase: &str) -> Step<bool> {
 pub fn drive(ctx: &mut Ctx) -> Step {
     let result = drive_phases(ctx);
     super::runtime_smoke::drain(ctx);
+    let still = super::phases::hosted::drain_natives(
+        ctx,
+        std::time::Duration::from_secs(super::native::staging::JOIN_SECONDS),
+    );
+    if ctx.w.interrupted().is_err() {
+        ctx.event(&format!("cleanup: native worker drain finished; outstanding: {}; retained ownership reconciles on resume", still.join(", ")));
+    }
     if matches!(&result, Err(s) if s.kind == Kind::Killed) {
         return result;
     }
@@ -1681,10 +1870,12 @@ fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
             )),
         }
     };
+    preflight::runner::reconcile_all(w, &store.path("preflight"))?;
     // Timing context, health and the ledger move with the archived state.
     for f in [
         "state.json",
         "plan.json",
+        "admission-meta.json",
         "timings.jsonl",
         super::timing::HEALTH_FILE,
         lifecycle::CONTEXT_SNAPSHOT,
@@ -1697,6 +1888,7 @@ fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
         "native",
         "sbx-smoke",
         "sbx-admission",
+        "preflight",
         "evidence",
         "ci",
         "logs",
@@ -1718,68 +1910,151 @@ fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
     Ok(())
 }
 
-/// `release-doctor`: the prepared-environment check for HEAD; no state, no
-/// remote writes.
-fn doctor(
-    w: &World,
-    repo: &RepoInfo,
-    version: &str,
-    opts: &Options,
-    linux_host: Option<&str>,
-    root: &StateRoot,
-    owner: &str,
-) -> Step {
-    let scratch = root.root.join("doctor");
-    super::util::private_dir(&scratch)?;
-    let head = w.source.head()?;
-    let src = w.source.checkout(&head.commit, &scratch.join("src"))?;
-    let bytes = w.tools.release_plan(&src)?;
-    let (plan, _) = Plan::parse(&bytes)?;
-    super::runtime_smoke::selection_in_plan(
-        &plan,
-        &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
-        &head.commit,
-    )?;
-    if linux_host.is_none() && plan.native.iter().any(|n| n.host == "ssh") {
-        return Err(Stop::new(
-            "linux-host-missing",
-            "the Linux native check needs a KVM host and no LINUX_HOST is set",
-        ));
+/// All recovery surfaces share the same ordered, shell-quoted command.
+pub struct CommandParts<'a> {
+    pub version: &'a str,
+    pub decided_at_raw: Option<&'a str>,
+    pub explicit_linux_host: Option<&'a str>,
+    pub rehearse: bool,
+    pub rehearsal_repo: Option<&'a str>,
+    pub supersede_pending: bool,
+}
+pub fn recovery_command(p: &CommandParts<'_>, supersede: bool) -> String {
+    fn arg(v: &str) -> String {
+        if v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "@._-:/+".contains(c))
+        {
+            v.into()
+        } else {
+            format!("'{}'", v.replace('\'', "'\\''"))
+        }
     }
-    let all: BTreeSet<&'static str> = PHASES.iter().copied().collect();
-    let natives: Vec<&str> = plan.native.iter().map(|n| n.id.as_str()).collect();
-    let r = preflight::check(
-        w,
-        repo,
-        &plan,
-        &src,
-        version,
-        opts.rehearse,
-        &preflight::Remaining {
-            phases: all,
-            natives,
+    let mut cmd = format!("make release VERSION={}", arg(p.version));
+    if let Some(d) = p.decided_at_raw {
+        cmd.push_str(&format!(" DECIDED_AT={}", arg(d)));
+    }
+    if let Some(h) = p.explicit_linux_host {
+        cmd.push_str(&format!(" LINUX_HOST={}", arg(h)));
+    }
+    if p.rehearse {
+        cmd.push_str(" REHEARSE=1");
+    }
+    if let Some(r) = p.rehearsal_repo {
+        cmd.push_str(&format!(" REHEARSAL_REPO={}", arg(r)));
+    }
+    if supersede || p.supersede_pending {
+        cmd.push_str(" SUPERSEDE=1");
+    }
+    cmd
+}
+pub(crate) fn journal_command(j: &Journal, supersede: bool) -> String {
+    let raw = j
+        .decided_at_raw
+        .clone()
+        .or_else(|| j.decided_at.map(|d| d.to_rfc3339()));
+    recovery_command(
+        &CommandParts {
+            version: &j.version,
+            decided_at_raw: raw.as_deref(),
+            explicit_linux_host: j
+                .sbx_selection
+                .as_ref()
+                .and_then(|s| s.hosts.iter().find(|h| h.host == "ssh"))
+                .and_then(|h| h.destination.as_deref()),
+            rehearse: j.rehearsal,
+            rehearsal_repo: j.disposable_repo.as_deref(),
+            supersede_pending: false,
         },
-        linux_host,
-        &scratch.join("fixtures"),
-    );
-    w.source.remove_checkout(&scratch.join("src"));
-    r?;
-    let _ = owner;
-    super::runtime_smoke::preflight(
-        w,
-        &plan,
-        &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
-        &BTreeMap::new(),
-    )?;
-    println!(
-        "release-doctor: environment prepared for {version} ({} assets, {} native checks)",
-        plan.assets.len(),
-        plan.native.len()
-    );
-    if let Some(h) = opts.linux_host.as_deref() {
-        println!("release-doctor: Linux OCI export on {h} is not proven by read-only probes; make release exercises it before dispatch");
+        supersede,
+    )
+}
+fn exact_recovery(w: &World, root: &StateRoot, opts: &Options, mut stop: Stop) -> Stop {
+    let version = opts.version.clone().or_else(|| {
+        w.source
+            .head()
+            .ok()
+            .and_then(|h| preflight::version_at(w, &h.commit).ok())
+    });
+    let Some(version) = version else {
+        return stop;
+    };
+    let store = Store::view(&root.version_dir(&state_dir_name(&version, opts.mode())));
+    let j = store.load().ok().flatten();
+    let sealed = j.as_ref().is_some_and(|j| j.release.seal_sha256.is_some());
+    let terminal = super::error::needs_supersede(&stop.code) && j.is_some() && !sealed;
+    let pending = store.path(SUPERSEDING).exists();
+    let decision = super::timing::decision::load(&root.root, &version, opts.mode())
+        .ok()
+        .flatten();
+    let raw = decision
+        .as_ref()
+        .map(|d| d.decided_at_raw.as_str())
+        .or(opts.decided_at_raw.as_deref());
+    let mut cmd = if let Some(j) = &j {
+        journal_command(j, terminal || pending)
+    } else {
+        recovery_command(
+            &CommandParts {
+                version: &version,
+                decided_at_raw: raw,
+                explicit_linux_host: opts.linux_host.as_deref(),
+                rehearse: opts.rehearse,
+                rehearsal_repo: opts.rehearsal_repo.as_deref(),
+                supersede_pending: pending,
+            },
+            terminal,
+        )
+    };
+    if stop.code == "attempt-locked" {
+        if let Some(owner) = stop
+            .remedy
+            .split("TAKEOVER=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            cmd.push_str(&format!(" TAKEOVER={owner}"));
+        }
     }
-    Ok(())
+    // Keep the operator action and replace the generic command suffix once.
+    let action = stop
+        .remedy
+        .split("make release")
+        .next()
+        .unwrap_or(&stop.remedy)
+        .trim_end_matches([' ', ',', ';', ':', '\x60'])
+        .trim_end_matches("run")
+        .trim();
+    let why = if sealed && super::error::needs_supersede(&stop.code) {
+        "sealed identity cannot change; choose a new version after inspecting retained evidence; current identity resumes with"
+    } else if terminal {
+        "start one new attempt (source/kit or exact-byte evidence must be corrected)"
+    } else if pending {
+        "finish the one interrupted supersede (new generation not pinned yet)"
+    } else {
+        "resume with"
+    };
+    stop.remedy = format!(
+        "{}{why}: {cmd}",
+        if action.is_empty() {
+            String::new()
+        } else {
+            format!("{action}; ")
+        }
+    );
+    stop
+}
+fn preflight_ref(
+    store: &Store,
+    report: &preflight::record::PreflightReport,
+) -> Step<super::journal::PreflightRef> {
+    Ok(super::journal::PreflightRef {
+        report_sha256: sha256_file(&store.path("preflight/report.json"))?,
+        mode: "admission".into(),
+        finished: report
+            .finished
+            .ok_or_else(|| Stop::new("state-corrupt", "unfinished admission report"))?,
+    })
 }
 
 #[cfg(test)]
@@ -1797,5 +2072,35 @@ mod destination_tests {
                 .code,
             "linux-host-changed"
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn copyable_recovery_preserves_raw_decision_explicit_selection_and_modes() {
+        let parts = CommandParts {
+            version: "v1.2.3",
+            decided_at_raw: Some("2026-12-10T10:00:00.000+00:00"),
+            explicit_linux_host: Some("build@kvm1"),
+            rehearse: true,
+            rehearsal_repo: None,
+            supersede_pending: false,
+        };
+        let command = recovery_command(&parts, false);
+        assert_eq!(command, "make release VERSION=v1.2.3 DECIDED_AT=2026-12-10T10:00:00.000+00:00 LINUX_HOST=build@kvm1 REHEARSE=1");
+        assert_eq!(
+            recovery_command(&parts, true),
+            format!("{command} SUPERSEDE=1")
+        );
+        let disposable = CommandParts {
+            rehearse: false,
+            rehearsal_repo: Some("example/rehearsal"),
+            explicit_linux_host: None,
+            ..parts
+        };
+        assert!(recovery_command(&disposable, false).ends_with(" REHEARSAL_REPO=example/rehearsal"));
+        assert!(!recovery_command(&disposable, false).contains("LINUX_HOST"));
     }
 }

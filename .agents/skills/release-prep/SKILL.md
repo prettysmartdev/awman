@@ -36,12 +36,30 @@ committed, consistent and free of placeholders, or the command stops in
 preflight (`version-mismatch`, `notes-missing`, `dirty-checkout`). The full
 procedure is in `aspec/devops/release.md`.
 
-Record `DECIDED_AT` in RFC 3339 UTC format before preparing versions, notes or
-documentation, and retain it in the hand-off for every release invocation.
+Before changing versions, notes, docs or blog material, persist the release
+decision in the existing release state store:
+
+```bash
+make release-decide VERSION=vX.Y.Z
+```
+
+Equivalent xtask form: `cargo xtask release decide --version vX.Y.Z`.
+
+For an explicitly supplied decision time, use
+`make release-decide VERSION=vX.Y.Z DECIDED_AT=2026-12-10T10:00:00Z`. The
+helper prints the hand-off command. Keep its `DECIDED_AT` value byte-for-byte
+for every invocation and generation; the stored first value wins and a
+contradictory replacement is refused. If the decision was not recorded before
+preparation, do not reconstruct it from notes or timestamps:
+decision-to-publication remains unavailable.
 
 ---
 
-## Step 1: Gather context
+## Step 1: Record the decision, then gather context
+
+Run `make release-decide VERSION=vX.Y.Z` first, before preparation. Keep the
+printed `DECIDED_AT` with the release hand-off. This records timing identity;
+it takes no release lock and starts no release attempt.
 
 Run these in parallel:
 
@@ -268,17 +286,26 @@ When every box above is checked, tell the maintainer to run, from this checkout
 on the Apple Silicon release Mac:
 
 ```bash
-make release-doctor   # optional: prerequisites only, changes nothing
-make release DECIDED_AT=<time of the release decision>   # the one command
+make release VERSION=vX.Y.Z DECIDED_AT=<exact value printed by release-decide>
 ```
 
 Add `LINUX_HOST=user@host` to require the Linux Docker Sandboxes smoke as well,
 and then keep it on every resume. Without it, the saved Linux host (a new clone
 needs `LINUX_HOST` once, or `git config --local awman.release.linuxHost`) serves
 only the KVM and Docker checks. After a release, report its timing as described
-in `AGENTS.md`.
+in `AGENTS.md`, using `make release-timings` over the whole state root (add
+`JSON=1` for per-job detail) and `make release-status VERSION=vX.Y.Z`. Label
+each component measured, source-observed, estimated or unavailable. Do not add
+overlapping phases; report elapsed-to-stop and recovery on failure, and never
+claim a verified finish without its receipt. Cohorts are separate by release
+kind and SBX selection; below ten eligible samples p50/p95 are `UNMEASURED`.
 
-Do not run either yourself. If the command stops, the recovery is printed on the
-second line of its output, and the fix is almost always to run `make release`
-again; a product failure is fixed in a new commit and resumed with
-`make release SUPERSEDE=1`.
+`make release-doctor` is read-only by default; `EXERCISE=1` (and, with it,
+`REPAIR=1`) run bounded owned operations on the real hosts and are optional
+maintainer diagnostics, never a preparation step. `make release` itself runs the
+exercised admission, so do not run doctor on the maintainer's behalf.
+
+Do not run `make release` yourself. Resume by default with the same version,
+exact `DECIDED_AT`, and selected `LINUX_HOST`. Use one `SUPERSEDE=1` only after
+a source or kit change requires a new generation. Transient infrastructure
+stops retain the same generation and must not trigger repeated supersedes.

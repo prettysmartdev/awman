@@ -35,6 +35,10 @@ pub struct Stop {
 /// `(code, kind, default recovery)`. A test asserts every code used in the
 /// release module is listed here and every entry has a recovery.
 pub const CODES: &[(&str, Kind, &str)] = &[
+    ("preflight-cleanup-unverified", Kind::Failed, "inspect the retained intent and remove only its named resources, then run the same command"),
+    ("fixture-config-invalid", Kind::Failed, "fix native fixture configuration scope, commit, then run make release (SUPERSEDE=1 only for an already pinned attempt)"),
+    ("sbx-builder-storage", Kind::Blocked, "stop and start only the named account's SBX kit builder, then run the same make release command"),
+    ("sbx-builder-busy", Kind::Blocked, "wait for the named build to finish, then run the same make release command"),
     ("usage", Kind::Blocked, "see `cargo xtask release --help`"),
     ("tool-missing", Kind::Blocked, "install the named tool, then run make release"),
     ("gh-auth", Kind::Blocked, "run `gh auth login` with a token that can write this repository, then make release"),
@@ -107,6 +111,25 @@ pub const CODES: &[(&str, Kind, &str)] = &[
     ("interrupted", Kind::Interrupted, "run make release to resume"),
     ("killed", Kind::Killed, "run make release to resume"),
 ];
+
+/// Only source/product/evidence changes require a new unsealed generation.
+pub fn needs_supersede(code: &str) -> bool {
+    matches!(
+        code,
+        "ci-failed"
+            | "fixture-config-invalid"
+            | "build-failed"
+            | "native-failed"
+            | "sbx-smoke-failed"
+            | "sbx-smoke-invalid"
+            | "kit-invalid"
+            | "workflow-rejected"
+            | "retained-bytes-missing"
+            | "hosted-evidence-missing"
+            | "evidence-expired"
+            | "policy-changed"
+    )
+}
 
 pub fn lookup(code: &str) -> Option<(Kind, &'static str)> {
     CODES

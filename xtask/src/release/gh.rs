@@ -355,13 +355,14 @@ fn time(v: &Value, k: &str) -> chrono::DateTime<chrono::Utc> {
 }
 
 /// Whitelist public timing fields; never retain URLs, tokens or logs.
+fn optional_time(v: &Value, key: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    v[key]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|t| t.with_timezone(&chrono::Utc))
+}
+
 fn job_timing(v: &Value, run_id: u64, attempt: u32) -> anyhow::Result<JobTiming> {
-    let optional_time = |v: &Value, key: &str| {
-        v[key]
-            .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&chrono::Utc))
-    };
     let id = v["id"]
         .as_u64()
         .ok_or_else(|| anyhow::anyhow!("job ID missing"))?;
@@ -411,6 +412,8 @@ fn job_timing(v: &Value, run_id: u64, attempt: u32) -> anyhow::Result<JobTiming>
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect(),
         steps,
+
+        annotations: Vec::new(),
     })
 }
 
@@ -747,6 +750,9 @@ impl Forge for GhForge {
                 status: s(v, "status"),
                 conclusion: v["conclusion"].as_str().map(str::to_string),
                 attempt: v["run_attempt"].as_u64().unwrap_or(1) as u32,
+                created_at: optional_time(v, "created_at"),
+                started_at: optional_time(v, "started_at"),
+                runner_id: v["runner_id"].as_u64().filter(|id| *id != 0),
                 failed_steps: v["steps"]
                     .as_array()
                     .map(|st| {
@@ -769,16 +775,41 @@ impl Forge for GhForge {
 
     fn job_timings(&self, run_id: u64, run_attempt: u32) -> anyhow::Result<Vec<JobTiming>> {
         // Paginate this specific attempt, never the mutable latest-jobs view.
-        self.paginate(
-            &format!(
-                "repos/{{repo}}/actions/runs/{run_id}/attempts/{run_attempt}/jobs?per_page=100"
-            ),
-            ".jobs[]",
-        )
-        .map_err(|e| anyhow::anyhow!("job timing unavailable: {}", e.code))?
-        .iter()
-        .map(|v| job_timing(v, run_id, run_attempt))
-        .collect()
+        let rows = self
+            .paginate(
+                &format!(
+                    "repos/{{repo}}/actions/runs/{run_id}/attempts/{run_attempt}/jobs?per_page=100"
+                ),
+                ".jobs[]",
+            )
+            .map_err(|e| anyhow::anyhow!("job timing unavailable: {}", e.code))?;
+        rows.iter()
+            .map(|v| {
+                let mut job = job_timing(v, run_id, run_attempt)?;
+                // GitHub owns these URLs; construct the check endpoint from the validated numeric ID.
+                if job.status == "completed" && job.conclusion.as_deref() != Some("success") {
+                    if let Some(id) = v["check_run_url"]
+                        .as_str()
+                        .and_then(|u| u.rsplit('/').next())
+                        .and_then(|x| x.parse::<u64>().ok())
+                    {
+                        if let Ok(Some(notes)) = self.get(&format!(
+                            "repos/{{repo}}/check-runs/{id}/annotations?per_page=20"
+                        )) {
+                            job.annotations = notes
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .take(20)
+                                .filter_map(|n| n["message"].as_str())
+                                .map(crate::release::preflight::record::safe)
+                                .collect();
+                        }
+                    }
+                }
+                Ok(job)
+            })
+            .collect()
     }
 
     fn progress_snapshot(&self, run_id: u64) -> Option<(RunInfo, Vec<JobInfo>)> {
@@ -787,6 +818,67 @@ impl Forge for GhForge {
         Some((run, jobs))
     }
 
+    fn runner_capacity(&self) -> Step<String> {
+        let end = Instant::now() + Duration::from_secs(30);
+        let get = |path: &str| -> Step<Option<Value>> {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(Stop::new(
+                    "timeout",
+                    "advisory capacity inventory exceeded 30 s",
+                ));
+            }
+            let bounded = GhForge {
+                repo: self.repo.clone(),
+                checkout: self.checkout.clone(),
+                program: self.program.clone(),
+                deadlines: Deadlines {
+                    api: remaining,
+                    transfer: self.deadlines.transfer,
+                },
+                interrupted: self.interrupted.clone(),
+            };
+            bounded.get(path)
+        };
+        let Some(v) = get("repos/{repo}/actions/workflows/release.yml/runs?per_page=20")? else {
+            return Ok("recent runner inventory unavailable (does not block)".into());
+        };
+        let runs = v["workflow_runs"].as_array().cloned().unwrap_or_default();
+        let mut unacquired = 0;
+        let mut inspected = 0;
+        let mut unavailable = 0;
+        // Inspect failed attempts only, within one total budget. Successes cannot
+        // be unacquired terminal failures; no historical artifact downloads.
+        for run in &runs {
+            if run["status"] != "completed" || run["conclusion"] == "success" {
+                continue;
+            }
+            let Some(id) = run["id"].as_u64() else {
+                continue;
+            };
+            match get(&format!(
+                "repos/{{repo}}/actions/runs/{id}/jobs?filter=latest&per_page=100"
+            )) {
+                Ok(Some(v)) => {
+                    for j in v["jobs"].as_array().into_iter().flatten() {
+                        inspected += 1;
+                        if j["status"] == "completed"
+                            && j["conclusion"] != "skipped"
+                            && j["started_at"].is_null()
+                            && j["runner_id"].as_u64().unwrap_or(0) == 0
+                        {
+                            unacquired += 1;
+                        }
+                    }
+                }
+                _ => {
+                    unavailable += 1;
+                    break;
+                }
+            }
+        }
+        Ok(format!("{unacquired} unacquired jobs observed in {inspected} failed-job records from the last {} release runs; {unavailable} inventories unavailable; future hosted capacity is unknown (does not block)", runs.len()))
+    }
     fn rerun_failed(&self, run_id: u64) -> Step {
         self.api(
             "POST",

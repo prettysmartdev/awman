@@ -9,10 +9,18 @@
 
 use super::error::{stop, Step, Stop};
 use super::forge::RepoInfo;
-use super::plan::Plan;
 use super::world::{Head, World};
 use std::collections::BTreeSet;
-use std::path::Path;
+
+pub(crate) mod cache;
+pub(crate) mod catalog;
+pub(crate) mod doctor;
+pub(crate) mod exercise;
+pub(crate) mod fake;
+pub(crate) mod fixtures;
+pub(crate) mod record;
+pub(crate) mod repair;
+pub(crate) mod runner;
 
 pub const NOTES_PLACEHOLDER: &str = "_Write release notes here._";
 
@@ -192,57 +200,6 @@ pub fn admit(
 pub struct Remaining<'a> {
     pub phases: BTreeSet<&'static str>,
     pub natives: Vec<&'a str>,
-}
-
-/// Prerequisites of the unfinished phases, in a fixed order.
-#[allow(clippy::too_many_arguments)]
-pub fn check(
-    w: &World,
-    repo: &RepoInfo,
-    plan: &Plan,
-    source_dir: &Path,
-    version: &str,
-    rehearsal: bool,
-    remaining: &Remaining,
-    linux_host: Option<&str>,
-    fixture_cache: &Path,
-) -> Step {
-    let any = |p: &[&str]| p.iter().any(|x| remaining.phases.contains(x));
-    let ssh = remaining
-        .natives
-        .iter()
-        .any(|id| plan.native(id).is_some_and(|n| n.host == "ssh"));
-    tools(w, ssh)?;
-    if any(&["dispatch", "collect"]) {
-        for wf in [plan.ci.workflow.as_str(), plan.release_workflow.as_str()] {
-            if !w.forge.workflow_active(wf)? {
-                stop!(
-                    "workflow-missing",
-                    "{wf} is not active on {}",
-                    repo.default_branch
-                );
-            }
-        }
-        super::workflows::closure(&source_dir.join(".github/workflows"))?;
-    }
-    if !rehearsal && any(&["land", "tag", "publish"]) {
-        let rules = w.forge.blocking_rules(&repo.default_branch, version)?;
-        if let Some(rule) = rules.first() {
-            stop!(
-                "publication-policy-denied",
-                "{rule} would stop this login from landing or tagging"
-            );
-        }
-    }
-    for id in &remaining.natives {
-        let Some(n) = plan.native(id) else { continue };
-        let host = w.hosts.host(n, linux_host)?;
-        host.probe(n)?;
-        if n.host == "local" {
-            super::native::fetch_downloads(w.forge.as_ref(), fixture_cache, n)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

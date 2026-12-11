@@ -26,6 +26,10 @@ pub struct Summary {
 #[derive(Debug, Clone, Default)]
 pub struct Sample {
     pub sample_id: String,
+    pub version: String,
+    pub source_commit: String,
+    pub generations: Vec<u32>,
+    pub selected_sbx_hosts: Vec<String>,
     pub kind: String,
     pub selection: String,
     pub outcome: String,
@@ -87,6 +91,10 @@ impl Summary {
             "error": self.error,
             "samples": self.samples.iter().map(|s| json!({
                 "sample_id": s.sample_id,
+                "version": s.version,
+                "source_commit": s.source_commit,
+                "generations": s.generations,
+                "selected_sbx_hosts": s.selected_sbx_hosts,
                 "cohort_kind": s.kind,
                 "selection": s.selection,
                 "outcome": s.outcome,
@@ -120,7 +128,7 @@ pub fn summarize(state: &Path) -> Summary {
             return Summary {
                 error: Some(format!("{e:#}")),
                 ..Default::default()
-            }
+            };
         }
     };
     summarize_ledger(&ledger)
@@ -200,8 +208,25 @@ fn sample(v: &ValidatedSample, s: &SampleReport) -> Sample {
         .collect();
     decisions.sort();
     decisions.dedup();
+    let mut generations: Vec<u32> = s.bindings.iter().filter_map(|b| b.generation).collect();
+    generations.sort_unstable();
+    generations.dedup();
     Sample {
         sample_id: s.sample_id.clone(),
+        version: s
+            .bindings
+            .iter()
+            .rev()
+            .find_map(|b| b.version.clone())
+            .unwrap_or_else(|| "unavailable".into()),
+        source_commit: s
+            .bindings
+            .iter()
+            .rev()
+            .find_map(|b| b.commit.clone())
+            .unwrap_or_else(|| "unavailable".into()),
+        generations,
+        selected_sbx_hosts: s.selected_sbx_hosts.clone(),
         kind: s.cohort.kind.kebab(),
         selection: s.cohort.selection.kebab(),
         outcome: s.outcome.clone(),

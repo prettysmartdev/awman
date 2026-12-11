@@ -25,8 +25,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 mod evidence;
+pub mod inputs;
+pub mod staging;
 use super::runtime_smoke::timing as telemetry;
 use super::timing::{Binding, Data, EventInput, Outcome};
+pub use staging::{BlobUse, CheckStage};
 
 fn timed<T>(job: &NativeJob, event: &str, stage: &str, work: impl FnOnce() -> Step<T>) -> Step<T> {
     timed_data(job, event, stage, Data::new(), work)
@@ -89,6 +92,7 @@ pub const DEFAULT_SOCKET_SUFFIX: usize = 64;
 /// Largest expanded kit accepted (bytes).
 pub const KIT_MAX_BYTES: u64 = 8 << 30;
 
+#[derive(Clone)]
 pub struct NativeJob {
     pub plan: NativePlan,
     pub commit: String,
@@ -96,6 +100,9 @@ pub struct NativeJob {
     pub asset: PathBuf,
     pub asset_sha256: String,
     pub kit_tar: PathBuf,
+    /// Digest of the attested kit archive (`KitRecord.sha256`): the identity
+    /// of the staged kit blob. Re-hashed before any upload.
+    pub kit_tar_sha256: String,
     /// Hash of extracted kit.json, pinned when the tar attestation was verified.
     pub kit_sha256: String,
     pub manifest_sha256: String,
@@ -116,10 +123,33 @@ pub trait NativeHost {
     /// Preflight: every capability this host needs, before long work.
     fn probe(&self, plan: &NativePlan) -> Step;
     /// Start (or adopt) the check. Idempotent: a completed durable result or
-    /// authenticated live work is never restarted.
-    fn start(&self, job: &NativeJob, world: &super::world::World) -> Step;
+    /// authenticated live work is never restarted. Never blocks on a
+    /// transfer: `Pending` means owned staging work is still outstanding.
+    fn start(&self, job: &NativeJob, world: &super::world::World) -> Step<Launch>;
     /// `Some((durable result.json, kit-run exit))` once finished.
     fn poll(&self, job: &NativeJob, world: &super::world::World) -> Step<Option<(PathBuf, i32)>>;
+    /// Where the check is, for progress and the journal. Never a result.
+    fn stage(&self, _job: &NativeJob) -> Option<(CheckStage, String)> {
+        None
+    }
+    /// Immutable inputs staged so far (digest, bytes, cache reuse).
+    fn blobs(&self, _job: &NativeJob) -> Vec<BlobUse> {
+        Vec::new()
+    }
+    /// Interrupt path: stop owned workers within `within`, keeping every
+    /// intent and lease for reconciliation. False while still draining.
+    fn drain(&self, _within: std::time::Duration) -> bool {
+        true
+    }
+}
+
+/// What `NativeHost::start` achieved without blocking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launch {
+    /// Owned staging work is outstanding; nothing has started yet.
+    Pending(CheckStage, String),
+    /// The run is started, adopted or already finished: poll it.
+    Started,
 }
 
 /// The durable result already copied into the private state, if any.
@@ -721,13 +751,11 @@ pub struct LocalHost {
 
 impl LocalHost {
     pub fn new() -> LocalHost {
-        let parent = if cfg!(target_os = "macos") {
-            "/private/tmp"
-        } else {
-            "/tmp"
-        };
+        // The shared short-root parent, canonical (`/private/tmp` on macOS) so
+        // the recorded allocation root and its socket budget are exact.
+        let short = crate::test::temp_root::short_parent();
         LocalHost {
-            tmp_parent: PathBuf::from(parent),
+            tmp_parent: short.canonicalize().unwrap_or(short),
             children: Default::default(),
         }
     }
@@ -908,10 +936,6 @@ impl LocalHost {
             private_dir(&root.join(d))?;
         }
         for (d, file) in &job.downloads {
-            let to = root.join("fixtures").join(&d.file);
-            if let Some(p) = to.parent() {
-                private_dir(p)?;
-            }
             timed_data(
                 job,
                 "check.transfer",
@@ -929,18 +953,9 @@ impl LocalHost {
                         "verified-input-copy-current-sample".into(),
                     ),
                 ]),
-                || {
-                    std::fs::copy(file, &to)
-                        .map_err(|e| Stop::new("state-corrupt", e.to_string()))?;
-                    Ok(())
-                },
+                // Shared rule: digest re-verified, predecessor 0700.
+                || inputs::stage_pinned(file, d, &root.join("fixtures")),
             )?;
-            #[cfg(unix)]
-            if d.id.starts_with("previous-release:") {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| Stop::new("state-corrupt", e.to_string()))?;
-            }
         }
         let log = std::fs::File::create(job.out_dir.join("kit-run.log"))
             .map_err(|e| Stop::new("state-corrupt", e.to_string()))?;
@@ -1148,14 +1163,16 @@ impl NativeHost for LocalHost {
         Ok(())
     }
 
-    fn start(&self, job: &NativeJob, world: &super::world::World) -> Step {
+    fn start(&self, job: &NativeJob, world: &super::world::World) -> Step<Launch> {
+        // The local kit, asset and verified fixtures are used in place (only
+        // pinned fixtures are copied), so start stays synchronous and short.
         if durable(job).is_some() {
-            return Ok(());
+            return Ok(Launch::Started);
         }
         if let Some(lease) = read_lease(job, "local")? {
             if self.alive(&lease) || Path::new(&lease.root).join("out/exit").exists() {
                 // Authenticated live work or a finished run: poll adopts it.
-                return Ok(());
+                return Ok(Launch::Started);
             }
             // Dead and incomplete: stop and clean only our allocation.
             self.discard(job, &lease)?;
@@ -1164,7 +1181,7 @@ impl NativeHost for LocalHost {
             self.allocation_root(a).to_string_lossy().into()
         })?;
         if self.adopt_or_clean(job, world, &intent)? {
-            return Ok(());
+            return Ok(Launch::Started);
         }
         // The local kit uses verified paths directly. Keep access separate
         // from fixture copies rather than counting the launch envelope twice.
@@ -1182,7 +1199,14 @@ impl NativeHost for LocalHost {
             Outcome::Unknown
         });
         trace.finish(available);
-        self.launch(job, world, &intent)
+        self.launch(job, world, &intent)?;
+        Ok(Launch::Started)
+    }
+
+    fn stage(&self, job: &NativeJob) -> Option<(CheckStage, String)> {
+        lease_path(job)
+            .exists()
+            .then(|| (CheckStage::Running, "running locally".to_string()))
     }
 
     fn poll(&self, job: &NativeJob, world: &super::world::World) -> Step<Option<(PathBuf, i32)>> {
@@ -1278,6 +1302,10 @@ const SUPERVISOR: &str = r#"set -eu
 cmd=$1; shift
 owned() { [ -d "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] && [ -f "$1/owner" ] && [ "$(cat "$1/owner")" = "$2" ] && case $1 in /tmp/awr-*) true;; *) false;; esac; }
 boot() { cat /proc/sys/kernel/random/boot_id; }
+# Immutable digest-addressed blob cache of this account (WI 0140 §2.6).
+blobs() { b="$HOME/.cache/awman-release/blobs"; mkdir -p -m 700 "$b/sha256" "$b/tmp" "$b/users" "$b/locks"; }
+hex() { case $1 in *[!0-9a-f]*|'') return 1;; esac; [ ${#1} -eq "$2" ]; }
+digest() { sha256sum "$1" | cut -d' ' -f1; }
 leader() { sed -n "s/^$2=//p" "$1/started" 2>/dev/null || true; }
 # Give a wrapper that just wrote its exit code a moment to leave.
 settle() {
@@ -1311,7 +1339,7 @@ docker-probe)
 probe)
   echo "arch=$(uname -m)"
   if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then echo kvm=yes; else echo kvm=no; fi
-  for t in git setsid tar curl sha256sum ps timeout; do
+  for t in git setsid tar curl sha256sum ps timeout flock mktemp; do
     if command -v "$t" >/dev/null 2>&1; then echo "tool.$t=yes"; else echo "tool.$t=no"; fi
   done
   echo "seccomp=$(grep -c '^Seccomp:' /proc/self/status 2>/dev/null || echo 0)"
@@ -1340,20 +1368,74 @@ alloc)
 fixture)
   root=$1; id=$2; sha=$3; url=$4; file=$5
   cache="$HOME/.cache/awman-release/fixtures"; mkdir -p -m 700 "$cache"
+  hex "$sha" 64 || exit 4
+  mkdir -p -m 700 "$cache/locks"
+  exec 9>"$cache/locks/$sha"; flock -x -w 900 9
   fixture_state=warm
   if [ ! -f "$cache/$sha" ] || [ "$(sha256sum "$cache/$sha" | cut -d' ' -f1)" != "$sha" ]; then
     if [ ! -f "$cache/$sha" ]; then fixture_state=cold; else fixture_state=unknown; fi
-    curl -fsSL --max-time 900 -o "$cache/$sha.part" "$url"
-    [ "$(sha256sum "$cache/$sha.part" | cut -d' ' -f1)" = "$sha" ] || { echo "fixture $id digest mismatch" >&2; exit 3; }
-    mv "$cache/$sha.part" "$cache/$sha"
+    part=$(mktemp "$cache/$sha.part.XXXXXXXX")
+    trap 'rm -f "$part"' EXIT HUP INT TERM
+    curl -fsSL --max-time 900 -o "$part" "$url"
+    [ "$(digest "$part")" = "$sha" ] || { echo "fixture $id digest mismatch" >&2; exit 3; }
+    mv "$part" "$cache/$sha"
+    trap - EXIT HUP INT TERM
   fi
   mkdir -p "$root/fixtures/$(dirname "$file")"; cp "$cache/$sha" "$root/fixtures/$file"
-  case $file in previous-release/*) chmod 700 "$root/fixtures/$file";; esac
+  [ "$(digest "$root/fixtures/$file")" = "$sha" ] || { echo "fixture copy digest mismatch" >&2; exit 3; }
+  case $file in previous-release/*) chmod 700 "$root/fixtures/$file"; [ -x "$root/fixtures/$file" ] || { echo "predecessor $id is not executable" >&2; exit 3; };; esac
   printf 'fixture_state=%s\nbytes=%s\n' "$fixture_state" "$(wc -c < "$root/fixtures/$file")"
   ;;
-receive)
-  owned "$1" "$3"
-  cat > "$1/$2"
+blob-query)
+  sha=$1; hex "$sha" 64 || exit 4; blobs; exec 9>"$b/locks/$sha"; flock -x -w 120 9; f="$b/sha256/$sha"
+  if [ -f "$f" ] && [ ! -L "$f" ]; then
+    if [ "$(digest "$f")" = "$sha" ]; then printf 'state=present\nbytes=%s\n' "$(wc -c < "$f")"; exit 0; fi
+    # Never used, never silently deleted: quarantined for inspection.
+    n=0; while [ -e "$b/tmp/corrupt.$sha.$n" ]; do n=$((n+1)); done
+    mv "$f" "$b/tmp/corrupt.$sha.$n"; echo state=corrupt; exit 0
+  fi
+  echo state=absent
+  ;;
+blob-receive)
+  sha=$1; owner=$2; hex "$sha" 64 || exit 4; hex "$owner" 32 || exit 4; blobs
+  exec 9>"$b/locks/$sha"; flock -x -w 120 9
+  t="$b/tmp/$owner.$sha"; f="$b/sha256/$sha"
+  rm -f "$t"; (umask 077; cat > "$t")
+  [ "$(digest "$t")" = "$sha" ] || { rm -f "$t"; echo "blob $sha digest mismatch" >&2; exit 3; }
+  chmod 600 "$t"
+  if [ -f "$f" ] && [ ! -L "$f" ] && [ "$(digest "$f")" = "$sha" ]; then rm -f "$t"; else mv -f "$t" "$f"; fi
+  printf 'bytes=%s\n' "$(wc -c < "$f")"
+  ;;
+blob-use)
+  root=$1; owner=$2; sha=$3; dest=$4; mode=$5
+  owned "$root" "$owner"; hex "$sha" 64 || exit 4; blobs
+  case $dest in kit.tar|asset) ;; *) exit 4;; esac
+  case $mode in 600|700) ;; *) exit 4;; esac
+  exec 9>"$b/locks/$sha"; flock -x -w 120 9
+  # Marker creation and eviction share this account/digest lock.
+  mkdir -p -m 700 "$b/users/$sha"; : > "$b/users/$sha/$owner"
+  f="$b/sha256/$sha"; [ -f "$f" ] && [ ! -L "$f" ] || { echo "blob $sha is not cached" >&2; exit 3; }
+  touch "$f"; rm -f "$root/$dest.part"
+  cp "$f" "$root/$dest.part"; chmod "$mode" "$root/$dest.part"
+  [ "$(digest "$root/$dest.part")" = "$sha" ] || { rm -f "$root/$dest.part"; echo "blob $sha copy mismatch" >&2; exit 3; }
+  mv -f "$root/$dest.part" "$root/$dest"
+  ;;
+blob-evict)
+  days=$1; case $days in ''|*[!0-9]*) exit 4;; esac; blobs; n=0
+  # A marker whose allocation is gone and older than 24 h no longer protects.
+  for m in "$b"/users/*/*; do
+    [ -f "$m" ] || continue; a=${m##*/}
+    if [ -d "/tmp/awr-$(printf %s "$a" | cut -c1-12)" ]; then continue; fi
+    if [ -n "$(find "$m" -mmin +1440 2>/dev/null)" ]; then rm -f "$m"; fi
+  done
+  for f in "$b"/sha256/*; do
+    [ -f "$f" ] || continue; s=${f##*/}
+    hex "$s" 64 || continue
+    exec 9>"$b/locks/$s"; flock -x -n 9 || continue
+    if [ -n "$(ls -A "$b/users/$s" 2>/dev/null)" ]; then continue; fi
+    if [ -n "$(find "$f" -mtime +"$days" 2>/dev/null)" ]; then rm -f "$f"; rmdir "$b/users/$s" 2>/dev/null || true; n=$((n+1)); fi
+  done
+  echo "evicted=$n"
   ;;
 start)
   root=$1; sha=$2; owner=$3
@@ -1378,7 +1460,7 @@ start)
 status)
   root=$1; owner=$2; pid=$3; start=$4; bootid=$5
   owned "$root" "$owner" || { echo state=foreign; exit 0; }
-  if [ -f "$root/out/exit" ] && [ -f "$root/out/result.json" ]; then echo state=done; exit 0; fi
+  if [ -f "$root/out/exit" ] && [ -f "$root/out/result.json" ]; then printf 'state=done\nfinished_at=%s\n' "$(stat -c %Y "$root/out/exit" 2>/dev/null || true)"; exit 0; fi
   if [ "$(boot)" = "$bootid" ] && [ "$(ps -o lstart= -p "$pid" 2>/dev/null)" = "$start" ]; then echo state=running; else echo state=dead; fi
   ;;
 sweep)
@@ -1398,6 +1480,11 @@ kill)
   ;;
 cleanup)
   root=$1; owner=$2
+  # This run's blob-use markers and upload temps; shared blobs stay cached.
+  if hex "$owner" 32; then
+    b="$HOME/.cache/awman-release/blobs"
+    rm -f "$b"/users/*/"$owner" "$b/tmp/$owner".* 2>/dev/null || true
+  fi
   owned "$root" "$owner" || { echo swept=0; exit 0; }
   sweep "$root"
   if [ -f "$root/out/runtime-owned.json" ]; then
@@ -1407,16 +1494,6 @@ cleanup)
   ;;
 esac
 "#;
-
-fn transfer_data(path: &Path, direction: &str) -> Data {
-    serde_json::Map::from_iter([
-        (
-            "bytes".into(),
-            serde_json::json!(std::fs::metadata(path).ok().map(|m| m.len())),
-        ),
-        ("direction".into(), direction.into()),
-    ])
-}
 
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -1429,35 +1506,28 @@ pub fn ssh_deadline(op: &str) -> std::time::Duration {
     std::time::Duration::from_secs(match op {
         // curl on the host is bounded at 900 s.
         "fixture" => 960,
-        // Kit and asset uploads.
-        "receive" => 1800,
+        // One kit or asset upload.
+        "blob-receive" => staging::STAGE_SECONDS,
         // Kit extraction; result bundle download.
         "start" | "collect" => 300,
         "cleanup" => 180,
+        // Hashing and copying a cached blob of up to a few hundred MB.
+        "blob-query" | "blob-use" => 180,
         _ => 60,
     })
 }
 
-pub struct SshHost {
+/// The SSH transport to one destination. Cloned into the check's worker,
+/// which runs every remote command of a check off the controller thread.
+#[derive(Clone)]
+pub struct SshLink {
     pub destination: String,
-    /// Private local directory for the SSH control socket.
     pub control_dir: PathBuf,
-    /// The SSH client (`ssh`); tests substitute a local stand-in.
     pub program: PathBuf,
 }
 
-impl SshHost {
-    fn ssh(&self, args: &[&str], stdin: Option<&Path>) -> Step<Vec<u8>> {
-        self.ssh_within(args, stdin, ssh_deadline(args[0]))
-    }
-
-    fn ssh_within(
-        &self,
-        args: &[&str],
-        stdin: Option<&Path>,
-        deadline: std::time::Duration,
-    ) -> Step<Vec<u8>> {
-        let op = args[0];
+impl SshLink {
+    fn command(&self, args: &[&str], bulk: bool) -> Step<Command> {
         let control = self.control_dir.join("cm");
         if control.to_string_lossy().len() > SUN_PATH_MAX {
             return Err(Stop::new(
@@ -1465,7 +1535,20 @@ impl SshHost {
                 "SSH control socket path is too long",
             ));
         }
-        let remote = std::iter::once("sh".to_string())
+        // Mark the supervisor before it extracts or launches anything. On a
+        // lost pre-handshake response, cleanup must own this process and tar,
+        // not only the eventual kit runner's session.
+        let owner_env = if args.first() == Some(&"start") {
+            vec![
+                "env".to_owned(),
+                format!("AWMAN_RELEASE_LAUNCH_ROOT={}/", args[1]),
+            ]
+        } else {
+            Vec::new()
+        };
+        let remote = owner_env
+            .into_iter()
+            .chain(std::iter::once("sh".to_string()))
             .chain(["-c".to_string(), SUPERVISOR.to_string(), "sup".to_string()])
             .chain(args.iter().map(|a| a.to_string()))
             .map(|a| shell_quote(&a))
@@ -1487,26 +1570,39 @@ impl SshHost {
             "ForwardAgent=no",
             "-o",
             "ClearAllForwardings=yes",
-        ])
-        .args(["-o", "ControlMaster=auto", "-o", "ControlPersist=120", "-o"])
-        .arg(format!("ControlPath={}", control.display()))
-        .arg(&self.destination)
-        .arg("--")
-        .arg(remote)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        match stdin {
-            Some(p) => {
-                c.stdin(
-                    std::fs::File::open(p)
-                        .map_err(|e| Stop::new("state-corrupt", e.to_string()))?,
-                );
-            }
-            None => {
-                c.stdin(Stdio::null());
-            }
+        ]);
+        if bulk {
+            // A dedicated, compressed connection for one upload, so short
+            // commands on the shared control connection are never queued
+            // behind it. Compression is the transport's only: the stored
+            // blob and its digest are the attested bytes.
+            c.args([
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=none",
+                "-o",
+                "Compression=yes",
+            ]);
+        } else {
+            c.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=120", "-o"])
+                .arg(format!("ControlPath={}", control.display()));
         }
-        let out = match super::util::output_bounded(&mut c, None, deadline) {
+        c.arg(&self.destination).arg("--").arg(remote);
+        Ok(c)
+    }
+
+    fn run(
+        &self,
+        args: &[&str],
+        stdin: Option<&Path>,
+        deadline: std::time::Duration,
+        cancel: Option<&staging::Cancel>,
+        bulk: bool,
+    ) -> Step<Vec<u8>> {
+        let op = args[0];
+        let mut c = self.command(args, bulk)?;
+        let out = match staging::run_bounded(&mut c, stdin, deadline, cancel) {
             Ok(out) => out,
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
                 return Err(Stop::new(
@@ -1517,6 +1613,18 @@ impl SshHost {
                     deadline.as_secs()
                 ),
                 ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                return Err(Stop::new(
+                    "interrupted",
+                    format!(
+                        "ssh {} {op} was stopped by the interrupt; the allocation is kept for reconciliation",
+                        self.destination
+                    ),
+                ))
+            }
+            Err(e) if stdin.is_some() && e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Stop::new("state-corrupt", format!("{op} input: {e}")))
             }
             Err(e) => return Err(Stop::new("tool-missing", format!("ssh: {e}"))),
         };
@@ -1543,13 +1651,35 @@ impl SshHost {
         Ok(out.stdout)
     }
 
-    fn remote_root(allocation: &str) -> String {
-        format!("/tmp/awr-{}", &allocation[..12])
+    fn ssh_within(
+        &self,
+        args: &[&str],
+        stdin: Option<&Path>,
+        deadline: std::time::Duration,
+        cancel: Option<&staging::Cancel>,
+    ) -> Step<Vec<u8>> {
+        self.run(args, stdin, deadline, cancel, false)
     }
 
-    fn cleanup(&self, root: &str, allocation: &str) -> Step {
+    /// Stream `local` as the command's stdin over a dedicated connection.
+    fn upload(
+        &self,
+        args: &[&str],
+        local: &Path,
+        deadline: std::time::Duration,
+        cancel: &staging::Cancel,
+    ) -> Step<Vec<u8>> {
+        self.run(args, Some(local), deadline, Some(cancel), true)
+    }
+
+    fn cleanup(&self, root: &str, allocation: &str, cancel: Option<&staging::Cancel>) -> Step {
         let out = self
-            .ssh(&["cleanup", root, allocation], None)
+            .ssh_within(
+                &["cleanup", root, allocation],
+                None,
+                ssh_deadline("cleanup"),
+                cancel,
+            )
             .map_err(|e| {
                 if e.code == "linux-host-prerequisite" {
                     Stop::new(
@@ -1568,40 +1698,106 @@ impl SshHost {
         }
         Ok(())
     }
+}
 
-    /// Turn the supervisor's start handshake into the lease. An identity that
-    /// does not authenticate a process is never trusted: the allocation is
-    /// cleaned instead.
+/// The Linux KVM/Docker host over SSH. All remote work of a started check
+/// runs in its owned [`staging::CheckWorker`]; the methods the collector
+/// calls only read the worker's published state or local files.
+pub struct SshHost {
+    pub destination: String,
+    /// Private local directory for the SSH control socket.
+    pub control_dir: PathBuf,
+    /// The SSH client (`ssh`); tests substitute a local stand-in.
+    pub program: PathBuf,
+    /// Upload bound shared by every SSH check of this controller.
+    pub pool: std::sync::Arc<staging::TransferPool>,
+    worker: std::sync::Mutex<Option<staging::CheckWorker>>,
+}
+
+impl SshHost {
+    pub fn new(
+        destination: String,
+        control_dir: PathBuf,
+        program: PathBuf,
+        pool: std::sync::Arc<staging::TransferPool>,
+    ) -> SshHost {
+        SshHost {
+            destination,
+            control_dir,
+            program,
+            pool,
+            worker: Default::default(),
+        }
+    }
+
+    fn link(&self) -> SshLink {
+        SshLink {
+            destination: self.destination.clone(),
+            control_dir: self.control_dir.clone(),
+            program: self.program.clone(),
+        }
+    }
+
+    /// Synchronous remote command: probes and explicit cancellation only,
+    /// never on the collector's path of a running check.
+    fn ssh(&self, args: &[&str], stdin: Option<&Path>) -> Step<Vec<u8>> {
+        self.ssh_within(args, stdin, ssh_deadline(args[0]))
+    }
+
+    fn ssh_within(
+        &self,
+        args: &[&str],
+        stdin: Option<&Path>,
+        deadline: std::time::Duration,
+    ) -> Step<Vec<u8>> {
+        self.link().ssh_within(args, stdin, deadline, None)
+    }
+
+    fn remote_root(allocation: &str) -> String {
+        format!("/tmp/awr-{}", &allocation[..12])
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<staging::CheckWorker>> {
+        self.worker.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn spawn(&self, job: &NativeJob, world: &super::world::World, mode: staging::Mode) {
+        *self.slot() = Some(staging::CheckWorker::spawn(
+            self.link(),
+            job.clone(),
+            mode,
+            self.pool.clone(),
+            world.interrupted.clone(),
+        ));
+    }
+
+    /// Turn the worker's authenticated start handshake into the lease (with
+    /// the controller's clock) and hand it back to the worker.
     fn adopt(
         &self,
         job: &NativeJob,
         world: &super::world::World,
-        intent: &Intent,
+        worker: &staging::CheckWorker,
         facts: &[u8],
     ) -> Step {
+        let intent = match &worker.intent {
+            Some(i) => i.clone(),
+            None => return Err(Stop::new("state-corrupt", "started worker has no intent")),
+        };
         let boot = kv(facts).get("boot").cloned().unwrap_or_default();
-        match read_handshake(facts) {
-            Some((pid, start)) if !boot.is_empty() => {
-                confirm(job, &new_lease(job, world, intent, boot, pid, start))
-            }
-            _ => {
-                self.cleanup(&intent.root, &intent.allocation)?;
-                forget(job);
-                Err(Stop::new(
-                    "linux-host-prerequisite",
-                    format!(
-                        "the {} run on {} reported no process identity; its allocation was cleaned",
-                        job.plan.id, self.destination
-                    ),
-                ))
-            }
-        }
+        let (pid, start) = read_handshake(facts)
+            .ok_or_else(|| Stop::new("state-corrupt", "unauthenticated start handshake"))?;
+        let lease = new_lease(job, world, &intent, boot, pid, start);
+        confirm(job, &lease)?;
+        worker.hand_lease(lease);
+        Ok(())
     }
 
-    /// Stop, remove and forget the leased allocation.
+    /// Stop, remove and forget the leased allocation (synchronous: used only
+    /// by explicit cancellation, never by the collector).
     fn discard(&self, job: &NativeJob, lease: &Lease) -> Step {
         timed(job, "check.cleanup", "remote-supervisor-reconcile", || {
-            self.cleanup(&lease.root, &lease.allocation)
+            self.link().cleanup(&lease.root, &lease.allocation, None)
         })?;
         forget(job);
         Ok(())
@@ -1610,6 +1806,10 @@ impl SshHost {
 
 impl NativeHost for SshHost {
     fn cancel(&self, job: &NativeJob, _world: &super::world::World) -> Step {
+        // Stop the owned worker first, so no transfer races the cleanup.
+        if let Some(mut w) = self.slot().take() {
+            w.cancel_and_join(std::time::Duration::from_secs(staging::JOIN_SECONDS));
+        }
         if let Some(lease) = read_lease(job, &self.destination)? {
             if !valid_allocation(&lease.allocation)
                 || lease.root != Self::remote_root(&lease.allocation)
@@ -1620,7 +1820,8 @@ impl NativeHost for SshHost {
         }
         if intent_path(job).exists() {
             let intent = load_intent(job, &self.destination, String::new(), Self::remote_root)?;
-            self.cleanup(&intent.root, &intent.allocation)?;
+            self.link()
+                .cleanup(&intent.root, &intent.allocation, None)?;
             forget(job);
         }
         Ok(())
@@ -1667,7 +1868,17 @@ impl NativeHost for SshHost {
                 ),
             ));
         }
-        for t in ["git", "setsid", "tar", "curl", "sha256sum", "ps", "timeout"] {
+        for t in [
+            "git",
+            "setsid",
+            "tar",
+            "curl",
+            "sha256sum",
+            "ps",
+            "timeout",
+            "flock",
+            "mktemp",
+        ] {
             if get(&format!("tool.{t}")) != "yes" {
                 return Err(Stop::new(
                     "linux-host-prerequisite",
@@ -1697,110 +1908,60 @@ impl NativeHost for SshHost {
         Ok(())
     }
 
-    fn start(&self, job: &NativeJob, world: &super::world::World) -> Step {
-        if durable(job).is_some() || read_lease(job, &self.destination)?.is_some() {
+    fn start(&self, job: &NativeJob, world: &super::world::World) -> Step<Launch> {
+        if durable(job).is_some() {
+            return Ok(Launch::Started);
+        }
+        let mut slot = self.slot();
+        if let Some(w) = slot.as_mut() {
+            if let Some(facts) = w.take_started() {
+                self.adopt(job, world, w, &facts)?;
+                return Ok(Launch::Started);
+            }
+            if w.has_lease() {
+                return Ok(Launch::Started);
+            }
+            if let Some(end) = w.take_finished() {
+                *slot = None;
+                // Staging ended without a start: report its stop.
+                return end.map(|_| Launch::Started);
+            }
+            let (stage, detail) = w.stage();
+            return Ok(Launch::Pending(stage, detail));
+        }
+        drop(slot);
+        if read_lease(job, &self.destination)?.is_some() {
             // A lease means live or finished remote work; poll adopts it.
-            return Ok(());
+            return Ok(Launch::Started);
         }
-        // The intent is durable before the first remote call, so every
-        // allocation this controller makes can be found again by its ID.
+        // The intent is durable before the worker makes its first remote
+        // call, so every allocation can be found again by its ID.
         let intent = load_intent(job, &self.destination, String::new(), Self::remote_root)?;
-        let (root, allocation) = (intent.root.as_str(), intent.allocation.as_str());
-        let facts = self.ssh(&["query", root, allocation], None)?;
-        match kv(&facts).get("state").map(String::as_str).unwrap_or("") {
-            // Started before an interruption (or a lost response): adopt it.
-            "started" => return self.adopt(job, world, &intent, &facts),
-            "foreign" => {
-                forget(job);
-                return Err(Stop::new(
-                    "linux-host-prerequisite",
-                    format!(
-                        "allocation {root} on {} is not ours; it was left untouched",
-                        self.destination
-                    ),
-                ));
-            }
-            // The launch was interrupted before its identity was recorded:
-            // stop whatever it owns, then prepare the same allocation again.
-            "launching" => self.cleanup(root, allocation)?,
-            // Absent or allocated: preparation below is idempotent.
-            _ => {}
-        }
-        let allocated = String::from_utf8_lossy(&self.ssh(&["alloc", root, allocation], None)?)
-            .trim()
-            .to_string();
-        if allocated != root {
-            return Err(Stop::new(
-                "linux-host-prerequisite",
-                format!("unexpected allocation {allocated}"),
-            ));
-        }
-        for d in job.plan.downloads() {
-            let trace = telemetry::controller(job);
-            let span = trace.operation(
-                EventInput::interval("native", "check.transfer", Binding::default())
-                    .datum("stage", "host-fixture-fetch")
-                    .datum("fixture", d.id.clone())
-                    .datum("sha256", d.sha256.clone())
-                    .datum("direction", "public-to-host"),
-            );
-            let result = self.ssh(&["fixture", root, &d.id, &d.sha256, &d.url, &d.file], None);
-            span.finish(step_outcome(&result));
-            if let Ok(bytes) = &result {
-                let facts = kv(bytes);
-                trace.metadata(serde_json::Map::from_iter([
-                    (
-                        "fixture_state".into(),
-                        serde_json::json!(facts
-                            .get("fixture_state")
-                            .map(String::as_str)
-                            .unwrap_or("unknown")),
-                    ),
-                    (
-                        "state_source".into(),
-                        "host-reported-cache-verification".into(),
-                    ),
-                    (
-                        "bytes".into(),
-                        serde_json::json!(facts.get("bytes").and_then(|s| s.parse::<u64>().ok())),
-                    ),
-                ]));
-            }
-            trace.finish(result.is_ok());
-            result?;
-        }
-        timed_data(
-            job,
-            "check.transfer",
-            "kit-upload",
-            transfer_data(&job.kit_tar, "controller-to-host"),
-            || {
-                self.ssh(
-                    &["receive", root, "kit.tar", allocation],
-                    Some(&job.kit_tar),
-                )
-            },
-        )?;
-        timed_data(
-            job,
-            "check.transfer",
-            "asset-upload",
-            transfer_data(&job.asset, "controller-to-host"),
-            || self.ssh(&["receive", root, "asset", allocation], Some(&job.asset)),
-        )?;
-        let started = timed(
-            job,
-            "check.transfer",
-            "worker-script-and-start-handshake",
-            || self.ssh(&["start", root, &job.asset_sha256, allocation], None),
-        )?;
-        self.adopt(job, world, &intent, &started)
+        self.spawn(job, world, staging::Mode::Stage(intent));
+        Ok(Launch::Pending(CheckStage::Queued, "queued".into()))
     }
 
     fn poll(&self, job: &NativeJob, world: &super::world::World) -> Step<Option<(PathBuf, i32)>> {
+        let mut slot = self.slot();
+        if let Some(w) = slot.as_mut() {
+            if let Some(end) = w.take_finished() {
+                *slot = None;
+                return end;
+            }
+            if let Some(facts) = w.take_started() {
+                self.adopt(job, world, w, &facts)?;
+            }
+            if w.has_lease() {
+                let deadline = read_lease(job, &self.destination)?.map(|l| l.deadline);
+                w.tick(deadline.is_some_and(|d| world.clock.now() > d));
+            }
+            return Ok(None);
+        }
+        drop(slot);
         if let Some(leak) = recorded_leak(job) {
             if let Some(lease) = read_lease(job, &self.destination)? {
-                self.discard(job, &lease)?;
+                self.spawn(job, world, staging::Mode::Discard(lease, leak));
+                return Ok(None);
             }
             return Err(leak);
         }
@@ -1813,81 +1974,30 @@ impl NativeHost for SshHost {
                 format!("{} has no running check; run make release", job.plan.id),
             )
         })?;
-        let pid = lease.pid.to_string();
-        let ident = [
-            lease.root.as_str(),
-            lease.allocation.as_str(),
-            pid.as_str(),
-            lease.start.as_str(),
-            lease.boot_id.as_str(),
-        ];
-        let with = |cmd: &'static str| std::iter::once(cmd).chain(ident).collect::<Vec<_>>();
-        let state = kv(&self.ssh(&with("status"), None)?)
-            .remove("state")
-            .unwrap_or_default();
-        match state.as_str() {
-            "done" => {}
-            "running" if world.clock.now() <= lease.deadline => return Ok(None),
-            "running" => {
-                self.ssh(&with("kill"), None)?;
-                self.discard(job, &lease)?;
-                return Err(Stop::new(
-                    runtime_deadline_code(job),
-                    format!(
-                        "{} exceeded its {} s budget on {}",
-                        job.plan.id, job.deadline_seconds, self.destination
-                    ),
-                ));
-            }
-            "foreign" => {
-                forget(job);
-                return Err(Stop::new(
-                    "linux-host-prerequisite",
-                    format!(
-                        "allocation {} on {} is not ours; it was left untouched",
-                        lease.root, self.destination
-                    ),
-                ));
-            }
-            _ => {
-                // Dead and incomplete (host reboot, lost process): clean only
-                // our allocation; the next make release reruns just this check.
-                self.discard(job, &lease)?;
-                return Err(Stop::new(
-                    "linux-host-unreachable",
-                    format!(
-                        "the {} run on {} stopped before finishing",
-                        job.plan.id, self.destination
-                    ),
-                ));
-            }
+        let passed = world.clock.now() > lease.deadline;
+        self.spawn(job, world, staging::Mode::Monitor(lease));
+        if let Some(w) = self.slot().as_ref() {
+            w.tick(passed);
         }
-        let swept = kv(&self.ssh(&["sweep", &lease.root, &lease.allocation], None)?)
-            .get("swept")
-            .and_then(|n| n.parse::<u32>().ok())
-            .unwrap_or(0);
-        if swept > 0 {
-            record_leak(job, &format!("{swept} on {}", self.destination))?;
+        Ok(None)
+    }
+
+    fn stage(&self, _job: &NativeJob) -> Option<(CheckStage, String)> {
+        self.slot().as_ref().map(|w| w.stage())
+    }
+
+    fn blobs(&self, _job: &NativeJob) -> Vec<BlobUse> {
+        self.slot().as_ref().map(|w| w.blobs()).unwrap_or_default()
+    }
+
+    fn drain(&self, within: std::time::Duration) -> bool {
+        let mut slot = self.slot();
+        let stopped = slot.as_mut().is_none_or(|w| w.cancel_and_join(within));
+        if stopped {
+            // Its intent or lease stays on disk; a later start reconciles it.
+            *slot = None;
         }
-        let bundle = job.out_dir.join("remote-out.tar");
-        let bytes = timed(job, "check.transfer", "result-download", || {
-            self.ssh(&["collect", &lease.root, &lease.allocation], None)
-        })?;
-        std::fs::write(&bundle, bytes).map_err(|e| Stop::new("state-corrupt", e.to_string()))?;
-        let unpacked = job.out_dir.join("remote-out");
-        safe_extract(&bundle, &unpacked)
-            .map_err(|e| Stop::new("native-result-invalid", e.message))?;
-        keep_evidence(&unpacked, &job.out_dir)?;
-        self.discard(job, &lease)?;
-        if let Some(leak) = recorded_leak(job) {
-            return Err(leak);
-        }
-        durable(job).map(Some).ok_or_else(|| {
-            Stop::new(
-                "native-result-invalid",
-                format!("{} returned no result.json", job.plan.id),
-            )
-        })
+        stopped
     }
 }
 
@@ -1966,12 +2076,15 @@ pub fn fetch_downloads(
 /// short temporary directory owned by this process (removed on exit).
 pub struct RealHosts {
     pub control: tempfile::TempDir,
+    /// One upload bound for every SSH check of this controller process.
+    pub transfers: std::sync::Arc<staging::TransferPool>,
 }
 
 impl RealHosts {
     pub fn new() -> anyhow::Result<RealHosts> {
         Ok(RealHosts {
             control: tempfile::Builder::new().prefix("awr-").tempdir_in("/tmp")?,
+            transfers: staging::TransferPool::new(staging::MAX_TRANSFERS),
         })
     }
 }
@@ -1993,11 +2106,12 @@ impl super::world::Hosts for RealHosts {
                         ),
                     )
                 })?;
-                Ok(Box::new(SshHost {
-                    destination: destination.into(),
-                    control_dir: self.control.path().to_path_buf(),
-                    program: PathBuf::from("ssh"),
-                }))
+                Ok(Box::new(SshHost::new(
+                    destination.into(),
+                    self.control.path().to_path_buf(),
+                    PathBuf::from("ssh"),
+                    self.transfers.clone(),
+                )))
             }
         }
     }
@@ -2243,7 +2357,8 @@ printf '{}' > "$AWMAN_KIT_OUT/result.json"
             commit: "R".into(),
             tree: "T".into(),
             asset: tmp.join("asset"),
-            asset_sha256: "a".repeat(64),
+            asset_sha256: sha256_file(&tmp.join("asset")).unwrap(),
+            kit_tar_sha256: sha256_file(&kit_tar).unwrap(),
             kit_tar,
             kit_sha256: "b".repeat(64),
             manifest_sha256: "c".repeat(64),
@@ -2308,11 +2423,7 @@ printf '{}' > "$AWMAN_KIT_OUT/result.json"
         std::fs::write(&ssh, "#!/bin/sh\nexec sleep 300\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let host = SshHost {
-            destination: "build@kvm1".into(),
-            control_dir: tmp.path().to_path_buf(),
-            program: ssh,
-        };
+        let host = ssh_host(tmp.path(), ssh, &staging::TransferPool::new(1));
         let began = std::time::Instant::now();
         let err = host
             .ssh_within(&["status"], None, Duration::from_millis(300))
@@ -2321,8 +2432,20 @@ printf '{}' > "$AWMAN_KIT_OUT/result.json"
         assert!(err.message.contains("deadline"), "{err}");
         assert!(began.elapsed() < Duration::from_secs(20));
         for op in [
-            "probe", "query", "alloc", "fixture", "receive", "start", "status", "sweep", "collect",
-            "kill", "cleanup",
+            "probe",
+            "query",
+            "alloc",
+            "fixture",
+            "blob-query",
+            "blob-receive",
+            "blob-use",
+            "blob-evict",
+            "start",
+            "status",
+            "sweep",
+            "collect",
+            "kill",
+            "cleanup",
         ] {
             assert!(ssh_deadline(op) <= Duration::from_secs(1800), "{op}");
         }
@@ -2374,21 +2497,26 @@ echo 29.0.0
         }
     }
 
+    /// A local stand-in for `ssh` that runs the supervisor with a private
+    /// HOME (so the blob cache lives under `tmp`). Each `blob-receive` is
+    /// logged to `<tmp>/receives`. While `<tmp>/lose-start` exists the start
+    /// response is dropped; `<tmp>/lose-receive` drops one upload response
+    /// after the host stored the blob; `<tmp>/stall-receive` stalls uploads.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn a_lost_start_response_is_adopted_on_resume_not_started_twice() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (w, plan) = seeded(&tmp.path().join("world"));
-        let job = job(tmp.path(), &plan, "ssh", "hang");
-        // A local stand-in for ssh that runs the supervisor with a private
-        // HOME and, while `lose-start` exists, drops the start response.
-        let ssh = tmp.path().join("ssh");
-        let fake = tmp.path().display().to_string();
+    fn fake_ssh(tmp: &Path) -> PathBuf {
+        let ssh = tmp.join("ssh");
+        let fake = tmp.display().to_string();
         std::fs::write(
             &ssh,
             format!(
                 r#"#!/bin/sh
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done; shift
+case "$1" in *"'sup' 'blob-receive'"*)
+  echo "$1" | sed -n "s/.*'blob-receive' '\([0-9a-f]*\)'.*/\1/p" >> '{fake}/receives'
+  if [ -e '{fake}/stall-receive' ]; then exec sleep 300; fi
+  if [ -e '{fake}/lose-receive' ]; then rm -f '{fake}/lose-receive'; HOME='{fake}' sh -c "$1" >/dev/null; exit 255; fi
+  ;;
+esac
 if [ -e '{fake}/lose-start' ]; then
   case "$1" in *"'sup' 'start'"*) HOME='{fake}' sh -c "$1" >/dev/null; exit 255;; esac
 fi
@@ -2399,13 +2527,60 @@ HOME='{fake}' exec sh -c "$1"
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        ssh
+    }
+
+    fn ssh_host(
+        tmp: &Path,
+        program: PathBuf,
+        pool: &std::sync::Arc<staging::TransferPool>,
+    ) -> SshHost {
+        SshHost::new(
+            "build@kvm1".into(),
+            tmp.to_path_buf(),
+            program,
+            pool.clone(),
+        )
+    }
+
+    /// Call `start` the way the collector does until the check has started
+    /// (or its staging failed).
+    fn launch(host: &dyn NativeHost, job: &NativeJob, w: &World) -> Step {
+        awman_test_support::wait::wait_for("the check to start", Duration::from_secs(60), || {
+            match host.start(job, w) {
+                Ok(Launch::Pending(..)) => None,
+                Ok(Launch::Started) => Some(Ok(())),
+                Err(e) => Some(Err(e)),
+            }
+        })
+    }
+
+    fn receives(tmp: &Path) -> Vec<String> {
+        std::fs::read_to_string(tmp.join("receives"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn blob(tmp: &Path, sha: &str) -> PathBuf {
+        tmp.join(".cache/awman-release/blobs/sha256").join(sha)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lost_start_response_is_adopted_on_resume_not_started_twice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (w, plan) = seeded(&tmp.path().join("world"));
+        let job = job(tmp.path(), &plan, "ssh", "hang");
+        let ssh = fake_ssh(tmp.path());
         std::fs::write(tmp.path().join("lose-start"), "").unwrap();
-        let host = SshHost {
-            destination: "build@kvm1".into(),
-            control_dir: tmp.path().to_path_buf(),
-            program: ssh,
-        };
-        let err = host.start(&job, &w).unwrap_err();
+        let host = ssh_host(
+            tmp.path(),
+            ssh,
+            &staging::TransferPool::new(staging::MAX_TRANSFERS),
+        );
+        let err = launch(&host, &job, &w).unwrap_err();
         assert_eq!(err.code, "linux-host-unreachable", "{err}");
         assert!(!lease_path(&job).exists());
         let intent: Intent = read_json(&intent_path(&job)).unwrap();
@@ -2413,7 +2588,7 @@ HOME='{fake}' exec sh -c "$1"
         let first = read_handshake(&std::fs::read(root.join("started")).unwrap()).unwrap();
 
         std::fs::remove_file(tmp.path().join("lose-start")).unwrap();
-        host.start(&job, &w).unwrap();
+        launch(&host, &job, &w).unwrap();
         let lease: Lease = read_json(&lease_path(&job)).unwrap();
         assert_eq!(lease.allocation, intent.allocation);
         assert_eq!((lease.pid, lease.start.clone()), first);
@@ -2422,10 +2597,12 @@ HOME='{fake}' exec sh -c "$1"
             std::fs::read_to_string(root.join("starts")).unwrap(),
             "started\n"
         );
+        // The adopted allocation was not staged again.
+        assert_eq!(receives(tmp.path()).len(), 2, "kit and asset uploaded once");
         assert!(host.poll(&job, &w).unwrap().is_none());
 
         w.clock.sleep(job.deadline_seconds + 1);
-        let err = host.poll(&job, &w).unwrap_err();
+        let err = poll_until_finished(&host, &job, &w).unwrap_err();
         assert_eq!(err.code, "timeout", "{err}");
         assert!(!root.exists());
         assert!(!lease_path(&job).exists());
@@ -2434,6 +2611,388 @@ HOME='{fake}' exec sh -c "$1"
             Duration::from_secs(10),
             || (!running(lease.pid)).then_some(()),
         );
+    }
+
+    /// The Linux KVM and Docker checks share the asset (and here the kit):
+    /// one upload per digest, a private verified copy per run, separate
+    /// evidence and cleanup, and the cached blob survives both cleanups.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn checks_sharing_a_blob_upload_it_once_and_keep_private_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (w, plan) = seeded(&tmp.path().join("world"));
+        let a = job(tmp.path(), &plan, "ssh", "pass");
+        let mut b = a.clone();
+        b.out_dir = tmp.path().join("state-b");
+        private_dir(&b.out_dir).unwrap();
+        let pool = staging::TransferPool::new(staging::MAX_TRANSFERS);
+        let ssh = fake_ssh(tmp.path());
+        let (ha, hb) = (
+            ssh_host(tmp.path(), ssh.clone(), &pool),
+            ssh_host(tmp.path(), ssh, &pool),
+        );
+        // Both stage concurrently in their workers, as the scheduler's two
+        // slots allow; this thread only ticks them, like the collector.
+        assert!(matches!(ha.start(&a, &w).unwrap(), Launch::Pending(..)));
+        assert!(matches!(hb.start(&b, &w).unwrap(), Launch::Pending(..)));
+        launch(&ha, &a, &w).unwrap();
+        launch(&hb, &b, &w).unwrap();
+        let mut sent = receives(tmp.path());
+        sent.sort();
+        let mut want = vec![a.asset_sha256.clone(), a.kit_tar_sha256.clone()];
+        want.sort();
+        assert_eq!(sent, want, "each digest is uploaded once");
+        let la: Lease = read_json(&lease_path(&a)).unwrap();
+        let lb: Lease = read_json(&lease_path(&b)).unwrap();
+        assert_ne!(la.root, lb.root, "separate run-private roots");
+        for root in [&la.root, &lb.root] {
+            let asset = Path::new(root).join("asset");
+            assert_eq!(sha256_file(&asset).unwrap(), a.asset_sha256);
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&asset).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        let users = tmp
+            .path()
+            .join(".cache/awman-release/blobs/users")
+            .join(&a.asset_sha256);
+        assert_eq!(
+            std::fs::read_dir(&users).unwrap().count(),
+            2,
+            "one marker per run"
+        );
+        let blobs = ha.blobs(&a);
+        assert_eq!(blobs.len(), 2);
+        let reused = blobs
+            .iter()
+            .chain(hb.blobs(&b).iter())
+            .filter(|u| u.reused)
+            .count();
+        assert_eq!(reused, 2, "the second run reused both cached blobs");
+
+        for (h, j) in [(&ha, &a), (&hb, &b)] {
+            let (path, exit) = poll_until_finished(h, j, &w).unwrap().unwrap();
+            assert_eq!(exit, 0);
+            assert!(path.starts_with(&j.out_dir));
+            assert!(j.out_dir.join("remote-finished-at").exists());
+        }
+        assert!(!Path::new(&la.root).exists() && !Path::new(&lb.root).exists());
+        assert_eq!(
+            std::fs::read_dir(&users).unwrap().count(),
+            0,
+            "markers removed by cleanup"
+        );
+        assert_eq!(
+            sha256_file(&blob(tmp.path(), &a.asset_sha256)).unwrap(),
+            a.asset_sha256
+        );
+    }
+
+    /// A cache entry whose bytes do not match its digest is quarantined and
+    /// replaced by a verified upload; a file with the right name elsewhere
+    /// is never used.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_corrupt_cache_entry_is_quarantined_and_uploaded_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (w, plan) = seeded(&tmp.path().join("world"));
+        let job = job(tmp.path(), &plan, "ssh", "pass");
+        let cached = blob(tmp.path(), &job.asset_sha256);
+        std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+        std::fs::write(&cached, "tampered").unwrap();
+        let named = tmp.path().join(".cache/awman-release/blobs/sha256/asset");
+        std::fs::write(&named, "asset").unwrap();
+        let host = ssh_host(
+            tmp.path(),
+            fake_ssh(tmp.path()),
+            &staging::TransferPool::new(1),
+        );
+        launch(&host, &job, &w).unwrap();
+        assert!(receives(tmp.path()).contains(&job.asset_sha256));
+        assert_eq!(sha256_file(&cached).unwrap(), job.asset_sha256);
+        let quarantined = tmp.path().join(format!(
+            ".cache/awman-release/blobs/tmp/corrupt.{}.0",
+            job.asset_sha256
+        ));
+        assert_eq!(std::fs::read_to_string(quarantined).unwrap(), "tampered");
+        assert!(host.blobs(&job).iter().all(|b| !b.reused));
+        poll_until_finished(&host, &job, &w).unwrap().unwrap();
+    }
+
+    /// A response lost after the host verified and stored the upload is
+    /// reconciled by asking for the blob, never by uploading it again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lost_upload_response_does_not_upload_twice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (w, plan) = seeded(&tmp.path().join("world"));
+        let job = job(tmp.path(), &plan, "ssh", "pass");
+        std::fs::write(tmp.path().join("lose-receive"), "").unwrap();
+        let host = ssh_host(
+            tmp.path(),
+            fake_ssh(tmp.path()),
+            &staging::TransferPool::new(1),
+        );
+        launch(&host, &job, &w).unwrap();
+        assert_eq!(
+            receives(tmp.path()).len(),
+            2,
+            "kit (lost response) and asset"
+        );
+        assert!(!tmp.path().join("lose-receive").exists());
+        poll_until_finished(&host, &job, &w).unwrap().unwrap();
+    }
+
+    /// Interrupting a stalled upload stops the worker within its bound and
+    /// keeps the intent; the partial upload never becomes a cache entry.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancelled_upload_leaves_its_intent_and_no_cache_entry() {
+        let sandbox =
+            awman_test_support::TestSandbox::for_test(awman_test_support::TestCase::component(
+                "release::native::a_cancelled_upload_leaves_its_intent_and_no_cache_entry",
+            ));
+        let tmp = tempfile::tempdir().unwrap();
+        let (w, plan) = seeded(&tmp.path().join("world"));
+        let job = job(tmp.path(), &plan, "ssh", "pass");
+        std::fs::write(tmp.path().join("stall-receive"), "").unwrap();
+        let host = ssh_host(
+            tmp.path(),
+            fake_ssh(tmp.path()),
+            &staging::TransferPool::new(1),
+        );
+        assert!(matches!(host.start(&job, &w).unwrap(), Launch::Pending(..)));
+        awman_test_support::wait::wait_for("the upload to stall", Duration::from_secs(30), || {
+            (!receives(tmp.path()).is_empty()).then_some(())
+        });
+        // The collector is never blocked: start/poll return at once.
+        let began = std::time::Instant::now();
+        assert!(matches!(
+            host.start(&job, &w).unwrap(),
+            Launch::Pending(CheckStage::Staging, _)
+        ));
+        assert!(host.poll(&job, &w).unwrap().is_none());
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(
+            host.drain(Duration::from_secs(10)),
+            "worker stopped within its bound"
+        );
+        assert!(intent_path(&job).exists() && !lease_path(&job).exists());
+        assert!(!blob(tmp.path(), &job.kit_tar_sha256).exists());
+
+        // The supervisor itself refuses a truncated upload.
+        let alloc: Intent = read_json(&intent_path(&job)).unwrap();
+        let partial = tmp.path().join("partial");
+        std::fs::write(&partial, "par").unwrap();
+        let out = sandbox
+            .command("sh")
+            .args([
+                "-c",
+                SUPERVISOR,
+                "sup",
+                "blob-receive",
+                &job.asset_sha256,
+                &alloc.allocation,
+            ])
+            .env("HOME", tmp.path())
+            .stdin(awman_test_support::Stdin::Bytes(b"par".to_vec()))
+            .deadline(Duration::from_secs(5))
+            .run();
+        assert_eq!(out.exit, awman_test_support::Exit::Code(3));
+        assert!(!blob(tmp.path(), &job.asset_sha256).exists());
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join(".cache/awman-release/blobs/tmp"))
+                .unwrap()
+                .count(),
+            0,
+            "no temp file is left behind"
+        );
+
+        // Resume: the same allocation is staged again, then runs.
+        std::fs::remove_file(tmp.path().join("stall-receive")).unwrap();
+        launch(&host, &job, &w).unwrap();
+        let lease: Lease = read_json(&lease_path(&job)).unwrap();
+        assert_eq!(lease.allocation, alloc.allocation);
+        poll_until_finished(&host, &job, &w).unwrap().unwrap();
+    }
+
+    /// Eviction removes only unused old blobs; a live marker protects one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn eviction_skips_blobs_with_a_live_user() {
+        let sandbox =
+            awman_test_support::TestSandbox::for_test(awman_test_support::TestCase::component(
+                "release::native::eviction_skips_blobs_with_a_live_user",
+            ));
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join(".cache/awman-release/blobs");
+        let (used, unused) = ("1".repeat(64), "2".repeat(64));
+        let acquiring = "3".repeat(64);
+        std::fs::create_dir_all(base.join("sha256")).unwrap();
+        std::fs::create_dir_all(base.join("locks")).unwrap();
+        // A second controller is about to create a user marker. Its lock
+        // protects the entry even before the marker exists.
+        let held = std::fs::File::create(base.join("locks").join(&acquiring)).unwrap();
+        held.lock().unwrap();
+        std::fs::create_dir_all(base.join(format!("users/{used}"))).unwrap();
+        for s in [&used, &unused, &acquiring] {
+            std::fs::write(base.join("sha256").join(s), "x").unwrap();
+            let old = std::time::SystemTime::now() - Duration::from_secs(30 * 86400);
+            std::fs::File::options()
+                .write(true)
+                .open(base.join("sha256").join(s))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        // A marker whose allocation root still exists protects the blob.
+        let owner = random_id().unwrap();
+        let live = PathBuf::from(format!("/tmp/awr-{}", &owner[..12]));
+        std::fs::create_dir(&live).unwrap();
+        std::fs::write(base.join(format!("users/{used}/{owner}")), "").unwrap();
+        let out = sandbox
+            .command("sh")
+            .args(["-c", SUPERVISOR, "sup", "blob-evict", "7"])
+            .env("HOME", tmp.path())
+            .deadline(Duration::from_secs(5))
+            .run();
+        assert!(
+            out.exit.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "evicted=1");
+        assert!(base.join("sha256").join(&used).exists());
+        assert!(base.join("sha256").join(&acquiring).exists());
+        assert!(!base.join("sha256").join(&unused).exists());
+        std::fs::remove_dir(&live).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_fixture_fetches_share_verified_bytes_and_private_copies() {
+        let s = awman_test_support::TestSandbox::for_test(awman_test_support::TestCase::component(
+            "release::native::fixture_cache_concurrency",
+        ));
+        let input = s.root().join("input");
+        std::fs::write(&input, b"reviewed fixture").unwrap();
+        let sha = sha256_file(&input).unwrap();
+        let bin = s.root().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let curl = bin.join("curl");
+        std::fs::write(
+            &curl,
+            "#!/bin/sh\necho \"$5\" >> \"$HOME/fetches\"\ncp \"$HOME/input\" \"$5\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let roots = [s.root().join("one"), s.root().join("two")];
+        let commands: Vec<_> = roots
+            .iter()
+            .map(|root| {
+                s.command("sh")
+                    .args([
+                        "-c",
+                        SUPERVISOR,
+                        "sup",
+                        "fixture",
+                        root.to_str().unwrap(),
+                        "test-fixture",
+                        &sha,
+                        "https://fixtures.invalid/test",
+                        "test/input",
+                    ])
+                    .env("HOME", s.root())
+                    .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                    .deadline(Duration::from_secs(5))
+            })
+            .collect();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = commands
+                .into_iter()
+                .map(|c| scope.spawn(move || c.run()))
+                .collect();
+            for h in handles {
+                h.join().unwrap().assert_success();
+            }
+        });
+        let fetches = std::fs::read_to_string(s.root().join("fetches")).unwrap();
+        assert_eq!(fetches.lines().count(), 1);
+        assert!(fetches.trim().contains(&format!("{sha}.part.")));
+        for root in roots {
+            assert_eq!(sha256_file(&root.join("fixtures/test/input")).unwrap(), sha);
+        }
+        s.finish();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_reaps_a_remote_launch_held_before_its_handshake() {
+        let s = awman_test_support::TestSandbox::for_test(awman_test_support::TestCase::component(
+            "release::native::pre_handshake_owner",
+        ));
+        let root = tempfile::Builder::new()
+            .prefix("awr-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let owner = random_id().unwrap();
+        std::fs::write(root.path().join("owner"), &owner).unwrap();
+        std::fs::create_dir(root.path().join("kit")).unwrap();
+        let tar = s.root().join("bin/tar");
+        std::fs::write(&tar, "#!/bin/sh\nprintf 'extracting\\n'\nexec sleep 300\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tar, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = SshLink {
+            destination: "build@host".into(),
+            control_dir: s.root().into(),
+            program: "ssh".into(),
+        };
+        let command = link
+            .command(
+                &[
+                    "start",
+                    root.path().to_str().unwrap(),
+                    &"a".repeat(64),
+                    &owner,
+                ],
+                false,
+            )
+            .unwrap();
+        // Execute the actual constant remote payload through the test owner.
+        let remote = command.get_args().last().unwrap();
+        let mut child = s
+            .command("sh")
+            .arg("-c")
+            .arg(remote)
+            .env("HOME", s.root())
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", s.root().join("bin").display()),
+            )
+            .deadline(Duration::from_secs(10))
+            .spawn();
+        child.wait_for_stdout("extracting", Duration::from_secs(5));
+        assert!(root.path().join("launch").is_dir());
+        assert!(!root.path().join("started").exists());
+        s.command("sh")
+            .args([
+                "-c",
+                SUPERVISOR,
+                "sup",
+                "cleanup",
+                root.path().to_str().unwrap(),
+                &owner,
+            ])
+            .env("HOME", s.root())
+            .deadline(Duration::from_secs(5))
+            .run()
+            .assert_success();
+        assert!(!child.wait(Duration::from_secs(2)).success());
+        assert!(!root.path().exists());
+        s.finish();
     }
 
     fn local_host(tmp: &Path) -> LocalHost {
