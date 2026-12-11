@@ -1446,12 +1446,17 @@ start)
     tar -xf "$root/kit.tar" -C "$root/kit" --no-same-owner --no-overwrite-dir
     chmod 700 "$root/asset"
     cd "$root/tmp"
-    HOME="$root/home" TMPDIR="$root/tmp" AWMAN_KIT_OUT="$root/out" setsid nohup sh -c '"$@"; echo $? > "$AWMAN_KIT_OUT/exit"' kit-run \
+    # The wrapper records its own identity while it is certainly alive: a
+    # fast kit can exit, and be reaped, before the supervisor could ps it.
+    HOME="$root/home" TMPDIR="$root/tmp" AWMAN_KIT_ROOT="$root" AWMAN_KIT_OUT="$root/out" setsid nohup sh -c 'printf "pid=%s\nstart=%s\n" "$$" "$(ps -o lstart= -p $$)" > "$AWMAN_KIT_ROOT/ident.tmp" && mv "$AWMAN_KIT_ROOT/ident.tmp" "$AWMAN_KIT_ROOT/ident" || exit 125
+"$@"; echo $? > "$AWMAN_KIT_OUT/exit"' kit-run \
       "$root/kit/bin/xtask" test kit-run --kit "$root/kit" \
       --artifact "$root/asset" --artifact-sha256 "$sha" --fixtures "$root/fixtures" \
       --tmproot "$root/tmp" --out "$root/out" > "$root/out/kit-run.log" 2>&1 < /dev/null &
-    pid=$!
-    printf 'pid=%s\nboot=%s\nstart=%s\n' "$pid" "$(boot)" "$(ps -o lstart= -p "$pid")" > "$root/started.tmp"
+    # Bounded like the controller's HANDSHAKE_SECONDS (10 s).
+    i=0; while [ ! -f "$root/ident" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+    [ -f "$root/ident" ] || { echo "the kit runner in $root did not confirm its start" >&2; exit 5; }
+    { sed -n 's/^pid=/pid=/p' "$root/ident"; printf 'boot=%s\n' "$(boot)"; sed -n 's/^start=/start=/p' "$root/ident"; } > "$root/started.tmp"
     mv "$root/started.tmp" "$root/started"
   fi
   [ -f "$root/started" ] || { echo "the start of $root was interrupted" >&2; exit 5; }

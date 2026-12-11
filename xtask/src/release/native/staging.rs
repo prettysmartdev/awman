@@ -140,12 +140,20 @@ pub fn run_bounded(
     let mut child = cmd.spawn()?;
     let reap = |child: &mut std::process::Child| {
         #[cfg(unix)]
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(child.id() as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        );
+        let group = nix::unistd::Pid::from_raw(child.id() as i32);
+        #[cfg(unix)]
+        let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
         let _ = child.kill();
         let _ = child.wait();
+        // SIGKILL is asynchronous: a descendant can outlive this call by a
+        // scheduling quantum. Return only once the group is gone (bounded).
+        #[cfg(unix)]
+        {
+            let gone = Instant::now() + Duration::from_secs(1);
+            while nix::sys::signal::killpg(group, None).is_ok() && Instant::now() < gone {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
     };
     let until = Instant::now() + deadline;
     let status = loop {
