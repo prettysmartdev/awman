@@ -141,7 +141,7 @@ impl AuthEngine {
 
 impl TlsMaterial {
     /// A rustls server configuration for this certificate and key, with the
-    /// ring provider selected per server (never the process default) and
+    /// aws-lc-rs provider selected per server (never the process default) and
     /// ALPN `h2`, `http/1.1`. Hand it to a running listener to swap
     /// certificates live.
     pub fn rustls_server_config(&self) -> Result<Arc<rustls::ServerConfig>, EngineError> {
@@ -152,7 +152,7 @@ impl TlsMaterial {
             .map_err(|_| invalid())?;
         let key = PrivateKeyDer::from_pem_slice(self.key_pem.as_bytes()).map_err(|_| invalid())?;
         let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .map_err(|_| invalid())?

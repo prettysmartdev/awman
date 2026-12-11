@@ -21,7 +21,7 @@
   "dependencies": {
     "@wterm/core": "0.6.1",
     "@wterm/ghostty": "0.6.1",
-    "next": "16.5.0",
+    "next": "16.5.1",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },
@@ -39,7 +39,7 @@
     "jsdom": "31.0.1",
     "parse5": "8.1.1",
     "typescript": "6.0.3",
-    "typescript-eslint": "8.74.0",
+    "typescript-eslint": "8.75.0",
     "vitest": "5.1.2"
   }
 }
