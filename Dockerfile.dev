@@ -104,17 +104,21 @@ RUN npm install --global --ignore-scripts --no-audit --no-fund playwright@1.65.2
     && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/*
 
-# ── GitHub CLI (must run as root — writes to /etc/apt) ────────────────────────
+# ── GitHub CLI (must run as root — installs a Debian package) ────────────────
 # xtask release and CI failure reproduction use gh.
-# Pin the official GitHub apt repository so the version is controlled.
+# The rolling apt index drops older versions. Use the versioned release packages
+# and pin their digests from gh_2.106.1_checksums.txt; refresh both with the version.
 ARG GH_VERSION=2.106.1
-RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
-        -o /usr/share/keyrings/githubcli-archive-keyring.gpg \
-    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
-        > /etc/apt/sources.list.d/github-cli.list \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends "gh=${GH_VERSION}" \
-    && rm -rf /var/lib/apt/lists/*
+RUN gh_arch=$(dpkg --print-architecture) \
+    && case "$gh_arch" in \
+        amd64) gh_sha=a59bff59fb9652db1047e4574d0cdfb8be907fbc46921edea60555b3a43abcf8 ;; \
+        arm64) gh_sha=082b4873a77da76115128a6e5ee1682bfdf18514068ab9023fd45cd1452e839a ;; \
+        *) echo 'Unsupported GitHub CLI architecture' >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${gh_arch}.deb" -o /tmp/gh.deb \
+    && echo "${gh_sha}  /tmp/gh.deb" | sha256sum -c - \
+    && dpkg -i /tmp/gh.deb \
+    && rm /tmp/gh.deb
 
 # ── Create the awman user (idempotent in case base evolves) ───────────────────
 RUN { id -u awman >/dev/null 2>&1 \

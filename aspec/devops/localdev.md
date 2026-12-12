@@ -201,6 +201,11 @@ exists. Linux ARM64 remains unavailable pending independent native acceptance.
 The manifest's `[tools.*]` tables are the source of these versions. Any change
 to a pin is a manifest change reviewed together with its digest.
 
+`Dockerfile.dev` installs GitHub CLI from a versioned upstream release Debian
+package, with a pinned SHA-256 digest for each supported image architecture
+(`amd64` and `arm64`). Update the version and both digests together. Do not pin
+an older version through GitHub's rolling apt index: it drops previous releases.
+
 ### Web gate
 
 `make test-web` runs the web and edge checks, builds the daemon, and runs the
