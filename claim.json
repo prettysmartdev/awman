@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "repository_id": 1180183833,
+  "version": "v0.15.1",
+  "mode": "production",
+  "commit": "dc2886223b1c13fa4cef58b6763485327e49c2d0",
+  "tree": "da95a490bb5acadff9b5bd0eac46e69eb7dd1cb3",
+  "base_main": "b37e7f4a1c59e39fbac7fa2a1b2cfd59f0b740ab",
+  "plan_sha256": "40116dfc4bfd6f08123aa6b18324858132691a876971c47ed29ac8fba7ddd208",
+  "policy_sha256": "c7890bbbdae9f325131df3fb12cae7851b6278527ff47459fff2c030978b7e16",
+  "generation": 1,
+  "operation": "5e330b522a48ccc25b20ecc61dd37671033715ca936848e2fff4bba3888e1adb",
+  "nonce": "d35737d5",
+  "push_ref": "heads/release/v0.15.1",
+  "owner": {
+    "id": "782de7cdc74eff5a7d140cd3c6f5897c",
+    "host": "cohix-studio.local",
+    "pid": 74538
+  },
+  "sbx_selection": {
+    "schema": 1,
+    "hosts": [
+      {
+        "id": "sbx.macos-arm64",
+        "host": "local",
+        "destination": null
+      }
+    ],
+    "sha256": "3d416c32c95c276f4042b6bf6ffde84f83fd60aa5426d04de65aba3c99a854c0"
+  },
+  "linux_host": "debian@148.113.136.44",
+  "previous_owners": [],
+  "ci_run": null,
+  "build_runs": {},
+  "draft_id": null,
+  "seal_sha256": null,
+  "started": "2026-12-12T18:30:50.203470Z",
+  "decided_at": "2026-12-12T17:37:06Z",
+  "decided_at_raw": "2026-12-12T17:37:06Z"
+}
