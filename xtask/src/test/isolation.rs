@@ -107,28 +107,25 @@ impl Run {
         Self::for_home(home)
     }
     pub(super) fn for_home(home: PathBuf) -> Result<Self> {
+        Self::for_roots(
+            home,
+            std::env::var_os("AWMAN_TEST_TMPROOT").as_deref(),
+            &std::env::temp_dir(),
+        )
+    }
+    /// `explicit` is `AWMAN_TEST_TMPROOT` and `ambient` the ambient temp
+    /// directory (parameters so tests never mutate the process environment).
+    /// An invalid explicit root is reported, never silently replaced; macOS's
+    /// ambient /var/folders/.../T is too long even for TestSandbox's
+    /// short-socket fallback, so the default there is always /tmp.
+    pub(super) fn for_roots(
+        home: PathBuf,
+        explicit: Option<&std::ffi::OsStr>,
+        ambient: &Path,
+    ) -> Result<Self> {
+        let parent = super::temp_root::runner_parent(explicit, ambient)?;
         let before = protected_snapshot(&home)?;
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("r-").rand_bytes(6);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
-        }
-        let root = builder.tempdir_in(
-            std::env::var_os("AWMAN_TEST_TMPROOT")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    // macOS's ambient /var/folders/.../T is too long even
-                    // for TestSandbox's short-socket fallback. Every suite
-                    // needs a usable private root, not only native VM kits.
-                    if cfg!(target_os = "macos") {
-                        PathBuf::from("/tmp")
-                    } else {
-                        std::env::temp_dir()
-                    }
-                }),
-        )?;
+        let root = super::temp_root::private_root(&parent, "r-")?;
         for dir in ["home", "awman", "tmp", "config", "data", "cache"] {
             let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
@@ -335,6 +332,13 @@ fn owned_in_ps_listing(listing: &str, root: &Path, uid: u32, me: u32) -> Vec<(u3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A run with the default root choice. These tests themselves run under
+    /// a runner whose AWMAN_TEST_TMPROOT is already nested, so they must not
+    /// inherit it: one more runner level would not fit a guest socket.
+    fn run_for(home: &Path) -> Result<Run> {
+        Run::for_roots(home.to_owned(), None, &std::env::temp_dir())
+    }
     #[test]
     fn canary_detects_changed_content_and_new_paths() {
         let d = tempfile::tempdir().unwrap();
@@ -345,13 +349,13 @@ mod tests {
     #[test]
     fn unrelated_editor_writes_do_not_mask_or_create_application_leaks() {
         let home = tempfile::tempdir().unwrap();
-        let run = Run::for_home(home.path().to_owned()).unwrap();
+        let run = run_for(home.path()).unwrap();
         std::fs::create_dir(home.path().join(".editor")).unwrap();
         std::fs::write(home.path().join(".editor/session.log"), "activity").unwrap();
         run.finish().unwrap();
 
         std::fs::create_dir_all(home.path().join(".awman/builtin/sandboxes/a/runtime")).unwrap();
-        let run = Run::for_home(home.path().to_owned()).unwrap();
+        let run = run_for(home.path()).unwrap();
         std::fs::write(
             home.path()
                 .join(".awman/builtin/sandboxes/a/runtime/heartbeat.json"),
@@ -361,7 +365,7 @@ mod tests {
         run.finish().unwrap();
 
         for path in [".gitconfig", ".config/git/config"] {
-            let run = Run::for_home(home.path().to_owned()).unwrap();
+            let run = run_for(home.path()).unwrap();
             let target = home.path().join(path);
             std::fs::create_dir_all(target.parent().unwrap()).unwrap();
             std::fs::write(target, "test leaked into operator state").unwrap();
@@ -415,7 +419,7 @@ mod tests {
     /// hygiene-allow(H2): Inspects a Command environment without executing it.
     fn child_environment_uses_private_roots_and_retains_toolchain_paths() {
         let home = tempfile::tempdir().unwrap();
-        let run = Run::for_home(home.path().to_owned()).unwrap();
+        let run = run_for(home.path()).unwrap();
         let mut c = Command::new("cargo");
         c.env("PATH", "/pinned-tools:/system-tools");
         run.apply(&mut c);
@@ -475,7 +479,7 @@ mod tests {
     /// hygiene-allow(H2): Seeds an owned leaked child to test the runner's external sweep; explicitly reaps it even on assertion failure.
     fn run_sweep_reaps_only_its_own_leaked_child() {
         let home = tempfile::tempdir().unwrap();
-        let run = Run::for_home(home.path().to_owned()).unwrap();
+        let run = run_for(home.path()).unwrap();
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", "printf 'ready\\n'; IFS= read -r release"])
@@ -528,7 +532,7 @@ garbage line
     /// hygiene-allow(H2): Seeds an owned child and drops the run without finish (an early-error path); explicitly reaps it even on assertion failure.
     fn dropping_an_unfinished_run_still_stops_its_owned_processes() {
         let home = tempfile::tempdir().unwrap();
-        let run = Run::for_home(home.path().to_owned()).unwrap();
+        let run = run_for(home.path()).unwrap();
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", "printf 'ready\\n'; IFS= read -r release"])
@@ -554,5 +558,91 @@ garbage line
             let _ = leaked.wait();
         }
         assert!(!reaped.unwrap().success());
+    }
+
+    /// The v0.15.0 hosted Mac smoke failure: an overlong ambient TMPDIR
+    /// must not become the runner's socket root.
+    #[cfg(unix)]
+    #[test]
+    /// hygiene-allow(H2): Inspects a Command environment without executing it.
+    fn an_overlong_ambient_tmpdir_is_not_the_socket_root() {
+        let home = tempfile::tempdir().unwrap();
+        let long = tempfile::tempdir().unwrap();
+        let ambient = long.path().join("T".repeat(90));
+        std::fs::create_dir(&ambient).unwrap();
+        let run = Run::for_roots(home.path().to_owned(), None, &ambient).unwrap();
+        assert!(!run.root.path().starts_with(&ambient));
+        let mut c = Command::new("cargo");
+        run.apply(&mut c);
+        let vars: BTreeMap<_, _> = c.get_envs().map(|(k, v)| (k, v.unwrap())).collect();
+        let tmproot = Path::new(vars[std::ffi::OsStr::new("AWMAN_TEST_TMPROOT")]);
+        assert_eq!(vars[std::ffi::OsStr::new("TMPDIR")], tmproot.as_os_str());
+        assert!(tmproot.starts_with(run.root.path()));
+        // The deepest guest socket below the child's root still fits.
+        let socket = super::super::temp_root::kit_guest_socket_len(tmproot).unwrap();
+        assert!(
+            socket <= super::super::temp_root::PLATFORM_SOCKET_LIMIT,
+            "{socket} bytes"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(socket <= super::super::temp_root::APPLE_SOCKET_LIMIT);
+    }
+
+    /// An explicit AWMAN_TEST_TMPROOT is honoured when valid and otherwise
+    /// reported as BLOCKED[tempdir]; it is never replaced by a default.
+    #[cfg(unix)]
+    #[test]
+    fn an_invalid_explicit_test_root_is_reported_not_replaced() {
+        let home = tempfile::tempdir().unwrap();
+        let base = tempfile::Builder::new()
+            .prefix("r-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let ambient = std::env::temp_dir();
+        // macOS's /private/tmp leaves no room to nest the valid root in `base`.
+        let good = super::super::temp_root::short_job_root().unwrap();
+        let run = Run::for_roots(
+            home.path().to_owned(),
+            Some(good.path().as_os_str()),
+            &ambient,
+        )
+        .unwrap();
+        assert!(
+            run.root.path().starts_with(good.path()),
+            "explicit root honoured"
+        );
+
+        let file = base.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let long = base.path().join("x".repeat(80));
+        std::fs::create_dir(&long).unwrap();
+        let mut cases = vec![
+            (PathBuf::from("relative/root"), "not an absolute path"),
+            (base.path().join("missing"), "not usable"),
+            (file, "not a directory"),
+            (long, "too long"),
+        ];
+        // Permission bits do not bind root, so only check them unprivileged.
+        if !nix::unistd::geteuid().is_root() {
+            let locked = base.path().join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+            cases.push((locked, "not writable"));
+        }
+        for (root, why) in cases {
+            let err = Run::for_roots(home.path().to_owned(), Some(root.as_os_str()), &ambient)
+                .err()
+                .unwrap_or_else(|| panic!("{} was accepted", root.display()));
+            let text = format!("{err:#}");
+            assert!(
+                text.starts_with(&format!(
+                    "BLOCKED[tempdir]: AWMAN_TEST_TMPROOT={}",
+                    root.display()
+                )),
+                "{text}"
+            );
+            assert!(text.contains(why), "{text}");
+        }
     }
 }

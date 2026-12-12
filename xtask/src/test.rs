@@ -13,6 +13,9 @@
 //!   update-golden [--suite <id>]          rewrite golden files / snapshots
 pub(crate) mod isolation;
 mod kit;
+#[allow(dead_code)] // Shared production reservation protocol, also compiled by artifact tests.
+#[path = "../../tests/artifact/support/runtime_owned.rs"]
+pub(crate) mod runtime_owned;
 pub(crate) mod temp_root;
 
 use anyhow::{bail, ensure, Context, Result};

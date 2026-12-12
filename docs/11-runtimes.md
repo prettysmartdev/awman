@@ -753,9 +753,20 @@ runtime is substituted.
 The release version requirement for `sbx` is higher than the one for
 [using the runtime](#docker-sandboxes-experimental). The Linux host also needs
 KVM for the builtin boot check. No API key, extra identity, source checkout or
-Rust toolchain is needed on it. `make release-doctor` probes these services
-without creating release test containers or sandboxes. The full prerequisite list is in the
-repository's [release runbook](../aspec/devops/release.md#prerequisites-the-prepared-environment).
+Rust toolchain is needed on it. `make release-doctor` inspects these services
+read-only: it creates no containers, sandboxes or release state, and it labels
+every operation `NOT EXERCISED`. Add `EXERCISE=1` to run the smallest real
+operation of each selected check (an owned container lifecycle, KVM access, the
+SBX kit build and, for Linux Docker Sandboxes, the OCI export), each with
+verified cleanup. `make release` runs those exercises itself before it pushes or
+builds anything, so you never need doctor as a step of a release. A doctor
+result, even an exercised one, is not release evidence. The full prerequisite
+list is in the repository's
+[release runbook](../aspec/devops/release.md#prerequisites-the-prepared-environment).
+
+To record when you decided to release, before you prepare the version, notes and
+documentation, run `make release-decide VERSION=vX.Y.Z`. It prints the
+`DECIDED_AT` value to pass to `make release`.
 
 ### Selecting the Linux release host
 
@@ -808,8 +819,9 @@ images. Choose one of these on the Linux host, as the SSH account:
 
 The selected builder must be running. The release never creates, starts or
 switches a builder, changes your Docker context or settings, or prunes anything.
-Confirm with `make release-doctor LINUX_HOST=user@host`. The doctor only reads,
-so it can report that export is not yet proven; `make release` proves it.
+Confirm with `make release-doctor LINUX_HOST=user@host EXERCISE=1`. The default
+doctor only reads, so it reports that export is not yet proven; `EXERCISE=1` and
+`make release` prove it.
 
 ### What each check proves
 
@@ -837,12 +849,32 @@ is kept.
   If the host is unreachable, restore it and run the command again.
 - **Interrupted `SUPERSEDE=1`.** Keep `SUPERSEDE=1` while the recovery line
   includes it.
+- **Ctrl-C.** The release acknowledges the signal at once, stops the work it
+  owns within seconds and keeps everything that finished. Builds already running
+  on GitHub continue and are named; the `recovery:` line gives the exact command,
+  including your `DECIDED_AT` and `LINUX_HOST`.
+- **Uploads to the Linux host.** Large files are sent in the background and
+  reused by digest, so a slow upload does not hold up other results, and a
+  repeated run does not send identical bytes again.
+- **A runner that GitHub never provided.** The release reruns those jobs once,
+  then stops and names the run so you can check capacity.
+- **Docker Sandboxes builder storage fault.** If the account's kit builder store
+  is read-only, the release stops and tells you what to run yourself (stop only
+  that builder, then rerun). Automatic restart of that one builder exists but is
+  refused until the release can prove nothing else is using it, which it cannot
+  yet do; it never deletes sandboxes, caches or volumes.
 
 ### Repairing a blocked check
 
+A selected builder exercise needs a reviewed diagnostic executable on that
+host/account. If its pin or cached bytes are missing, exercised admission stops
+before builds are dispatched. A read-only doctor report cannot replace that
+operation.
+
 `BLOCKED` means a prerequisite or infrastructure problem. Fix it, check with
 `make release-doctor` (add `LINUX_HOST=user@host` if you selected Linux Docker
-Sandboxes), then run the same `make release` command again.
+Sandboxes, and `EXERCISE=1` to run the real operations rather than only read), then
+run the same `make release` command again.
 
 | Reported | Fix |
 |---|---|
@@ -852,6 +884,8 @@ Sandboxes), then run the same `make release` command again.
 | `sbx-not-signed-in` | Run `sbx login` on the named host, as the account that runs the check |
 | `sbx-builder-unavailable` | Install or start Docker and Buildx for the SSH account, and start its current builder |
 | `sbx-oci-export-unsupported` | Give the SSH account a builder that can export OCI images ([setup](#setting-up-the-linux-builder)) |
+| `sbx-builder-storage` | The account's SBX kit builder store is failing. The release only restarts that builder itself when it can prove exclusive use, which it cannot yet do on a real host, so stop other `sbx` work for the account, run `sbx --no-input stop sbx-kit-builder`, then rerun the command |
+| `sbx-builder-busy` | A build is using the builder. Wait for it to finish and rerun the command |
 | `sbx-name-occupied` | A sandbox or remote directory already uses a name the check needs. Inspect it with `sbx ls` or on the host before removing anything |
 | `linux-host-unreachable` or `linux-host-prerequisite` | Restore noninteractive SSH, or install the tool named in the message |
 | `sbx-selection-changed` | Run the command on the `recovery:` line. It either repeats the `LINUX_HOST` choice the release started with, or, to change that choice before the release is sealed, adds `SUPERSEDE=1`. A sealed release cannot change: publish it as selected or choose a new version |

@@ -147,7 +147,14 @@
       "host": "ssh",
       "id": "native.linux-x64",
       "kit_artifact": "native-kit-native.linux-x64",
-      "previous_release": null,
+      "previous_release": {
+        "asset": "awman-linux-amd64",
+        "pending": null,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "triple": "x86_64-unknown-linux-gnu",
+        "url": "https://fixtures.invalid/modelled-previous-linux",
+        "version": "v0.14.0"
+      },
       "required": true,
       "suites": [
         "artifact-linux-boot"

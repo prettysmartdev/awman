@@ -60,6 +60,8 @@ pub(crate) const BINDING_SCHEMA: u32 = 1;
 #[path = "release_admission.rs"]
 mod admission;
 pub(crate) use admission::{admit_export, reconcile_admission, Admission};
+#[path = "release_kit_build.rs"]
+pub(crate) mod kit_build;
 pub(crate) const LIMITS: &str = "Release SBX smoke: logged-in CLI, shell sandbox lifecycle, guest \
 execution, workspace sharing and exact-asset readiness. It does not prove provider \
 authentication, effective agent policy or a successful provider task.";
@@ -1628,7 +1630,23 @@ fn readiness_local(
             "failed"
         }
     );
+    let ready_text = [
+        fs::read(ready_dir.join("ready.stdout")).unwrap_or_default(),
+        fs::read(ready_dir.join("ready.stderr")).unwrap_or_default(),
+    ]
+    .concat();
     if exit.is_some()
+        && (exit != Some(0) || !result.ready || result.runtime_kind.as_deref() != Some("sbx"))
+        && kit_build::builder_storage_fault(&String::from_utf8_lossy(&ready_text))
+    {
+        // Environment, not product (WI 0140 §2.4): BLOCKED, same generation resumes.
+        r.block(
+            "sbx-builder-storage",
+            format!(
+                "awman ready exited {exit:?}: the SBX kit builder store reported a storage fault (read-only or I/O error)"
+            ),
+        );
+    } else if exit.is_some()
         && (exit != Some(0) || !result.ready || result.runtime_kind.as_deref() != Some("sbx"))
     {
         r.fail(
@@ -2129,6 +2147,20 @@ fn absorb_receipt(
         )?;
         r.ready = Some(ready_result(&b.ready_agent, exit, &stdout));
     }
+    let storage_fault = ready["ran"] == true && {
+        let text = [
+            b64_field(&ready["stdout"])
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            b64_field(&ready["stderr"])
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        ]
+        .concat();
+        kit_build::builder_storage_fault(&String::from_utf8_lossy(&text))
+    };
     let blocked_code = receipt["blocked"].as_str().unwrap_or_default();
     let exit = receipt["exit"].as_i64();
     let cleaned = !r.steps.contains_key("create")
@@ -2164,11 +2196,29 @@ fn absorb_receipt(
                 "linux-host-prerequisite",
                 format!("the Linux SBX smoke exited {exit:?} before create"),
             ),
+            "readiness" if storage_fault => r.block(
+                "sbx-builder-storage",
+                "Linux readiness: the SBX kit builder store reported a storage fault (read-only or I/O error)",
+            ),
             other => r.fail("readiness", format!("Linux readiness failed: {other}")),
         }
     }
     if let Some(ready) = &r.ready {
-        if ready.exit != Some(0) || !ready.ready || ready.runtime_kind.as_deref() != Some("sbx") {
+        if storage_fault
+            && (ready.exit != Some(0)
+                || !ready.ready
+                || ready.runtime_kind.as_deref() != Some("sbx"))
+        {
+            // Environment, not product (WI 0140 §2.4): BLOCKED; a later
+            // failure in the same report still outranks it.
+            r.block(
+                "sbx-builder-storage",
+                "Linux readiness: the SBX kit builder store reported a storage fault (read-only or I/O error)",
+            );
+        } else if ready.exit != Some(0)
+            || !ready.ready
+            || ready.runtime_kind.as_deref() != Some("sbx")
+        {
             let reason = format!(
                 "awman ready exited {:?}, ready={}, runtime={:?}",
                 ready.exit, ready.ready, ready.runtime

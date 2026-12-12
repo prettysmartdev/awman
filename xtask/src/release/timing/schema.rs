@@ -630,6 +630,9 @@ pub enum Shape {
 pub const CATALOGUE: &[(&str, Shape)] = &[
     // lifecycle
     ("decision", Shape::Instant),
+    ("preparation", Shape::Interval),
+    ("preflight.check", Shape::Interval),
+    ("preflight.repair", Shape::Interval),
     ("sample.context", Shape::Instant),
     ("invocation", Shape::Interval),
     ("invocation.attached", Shape::Instant),
@@ -662,6 +665,8 @@ pub const CATALOGUE: &[(&str, Shape)] = &[
     ("hosted.job", Shape::Interval),
     ("hosted.job.dependency-wait", Shape::Interval),
     ("hosted.job.queue", Shape::Interval),
+    ("hosted.job.unacquired", Shape::Instant),
+    ("hosted.job.acquisition-wait", Shape::Interval),
     ("hosted.step", Shape::Interval),
     ("hosted.operation", Shape::Interval),
     ("hosted.retry", Shape::Instant),

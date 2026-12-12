@@ -52,8 +52,19 @@ impl Release {
         ))
         .unwrap();
         let seeded = forge_dir::seed(&path, VERSION, plan);
+        let world = forge_dir::world(&path, Arc::new(AtomicBool::new(false)));
+        let decided = seeded.clock - chrono::Duration::seconds(600);
+        crate::release::timing::decision::record_in_world(
+            &world,
+            &path.join("state"),
+            VERSION,
+            "production",
+            &decided.to_rfc3339(),
+            decided,
+        )
+        .unwrap();
         Release {
-            world: forge_dir::world(&path, Arc::new(AtomicBool::new(false))),
+            world,
             dir: Dir { path },
             decided: seeded.clock - chrono::Duration::seconds(600),
             sandbox,

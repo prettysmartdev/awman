@@ -241,6 +241,54 @@ pub struct Journal {
     /// Timing ledger identity (WI 0097); absent in older journals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing: Option<TimingMeta>,
+    /// Staging/execution stage of each native check without a result
+    /// (WI 0140 §2.6). Progress only: never evidence, never a result.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub native_stage: BTreeMap<String, NativeStage>,
+    /// The operator's exact `DECIDED_AT` bytes (WI 0140 §2.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at_raw: Option<String>,
+    /// The admission preflight report this attempt passed (WI 0140 §2.1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<PreflightRef>,
+}
+
+/// Where a native check without a result currently is (WI 0140 §2.6):
+/// `queued | staging | running | collecting | cleanup | done`. Saved on stage
+/// transitions only. A staged or running stage is never a result.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct NativeStage {
+    pub stage: String,
+    #[serde(default)]
+    pub since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub allocation: Option<String>,
+    #[serde(default)]
+    pub blobs: Vec<BlobRecord>,
+}
+
+/// One immutable input staged for a native check, identified by digest.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct BlobRecord {
+    /// `kit | asset | fixture:<id>`
+    pub role: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub bytes: u64,
+    /// The verified blob was already in the host's cache: nothing was sent.
+    #[serde(default)]
+    pub reused: bool,
+}
+
+/// Reference to the preflight report an attempt was admitted with. Plain
+/// data so the journal imports nothing from `preflight/`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PreflightRef {
+    pub report_sha256: String,
+    pub mode: String,
+    pub finished: DateTime<Utc>,
 }
 
 impl Journal {

@@ -167,11 +167,15 @@ clean:
 # LINUX_HOST is passed only when explicitly supplied; Git config fallback is
 # for KVM/Docker; an explicit value also selects required Linux SBX.
 RELEASE_ARGS = $(if $(VERSION),--version $(VERSION)) $(if $(LINUX_HOST),--linux-host $(LINUX_HOST))
-.PHONY: release release-status release-doctor release-abandon release-rehearse release-timings fixtures-pin
+.PHONY: release-decide release release-status release-doctor release-abandon release-rehearse release-timings fixtures-pin
 # One-time fixture preparation, separate from the timed release. Publishes a
 # fixtures-<main commit> prerelease, verifies both architectures and commits pins.
 fixtures-pin:
 	@bash tools/fixtures/publish-and-pin.sh
+
+# Record the durable decision before changing versions, notes or documentation.
+release-decide:
+	@cargo xtask release decide --version "$(VERSION)" $(if $(DECIDED_AT),--decided-at '$(DECIDED_AT)') $(if $(filter 1,$(REHEARSE)),--rehearse) $(if $(REHEARSAL_REPO),--rehearsal-repo $(REHEARSAL_REPO))
 
 release:
 	@cargo xtask release run $(RELEASE_ARGS) $(if $(DECIDED_AT),--decided-at $(DECIDED_AT)) $(if $(REHEARSAL_REPO),--rehearsal-repo $(REHEARSAL_REPO)) $(if $(filter 1,$(YES)),--yes) $(if $(filter 1,$(SUPERSEDE)),--supersede) $(if $(TAKEOVER),--takeover $(TAKEOVER)) $(if $(filter 1,$(REHEARSE)),--rehearse)
@@ -180,10 +184,10 @@ release:
 release-status:
 	@cargo xtask release status --version "$(VERSION)" $(if $(filter 1,$(REHEARSE)),--rehearse) $(if $(REHEARSAL_REPO),--rehearsal-repo $(REHEARSAL_REPO))
 
-# Prerequisites only: tools, GitHub, fixtures, Apple Containers, Linux KVM/Docker,
-# Mac SBX CLI/login. Explicit LINUX_HOST also probes Linux SBX prerequisites.
+# Read-only by default; EXERCISE=1 runs bounded owned operations and cleanup.
+# REPAIR=1 requires EXERCISE=1 and permits only scoped non-destructive recovery.
 release-doctor:
-	@cargo xtask release doctor $(RELEASE_ARGS)
+	@cargo xtask release doctor $(RELEASE_ARGS) $(if $(filter 1,$(EXERCISE)),--exercise) $(if $(filter 1,$(REPAIR)),--repair) $(if $(filter 1,$(REHEARSE)),--rehearse)
 
 # Delete this attempt's own draft, claim and private state (refused once tagged).
 release-abandon:

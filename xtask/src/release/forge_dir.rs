@@ -94,6 +94,17 @@ pub struct NativeScript {
     pub omit_test: bool,
     #[serde(default)]
     pub run_s: u64,
+    /// Virtual seconds the check spends in `Staging` before it starts.
+    #[serde(default)]
+    pub stage_s: u64,
+    /// Stay in `Staging` until `<world>/<upload_release_marker(id)>` exists.
+    #[serde(default)]
+    pub hold_upload: bool,
+}
+
+/// World-relative marker a test creates to release a held upload.
+pub fn upload_release_marker(native_id: &str) -> String {
+    format!("release-upload.{native_id}")
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -166,6 +177,25 @@ fn modelled_jobs(run: &Run) -> Vec<JobTiming> {
     if run.fail.as_deref() == Some("startup") {
         return vec![];
     }
+    if run.fail.as_deref() == Some("unacquired") {
+        return vec![JobTiming {
+            id: modelled_job_id(run.info.id, run.info.attempt, 0),
+            run_id: run.info.id,
+            run_attempt: run.info.attempt,
+            name: "Produce (runner never acquired)".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            created_at: Some(run.attempt_started),
+            started_at: None,
+            completed_at: Some(run.info.updated),
+            runner_id: None,
+            runner_name: None,
+            labels: vec![],
+            runner_group_name: None,
+            steps: vec![],
+            annotations: vec!["Hosted runner capacity: runner never acquired".into()],
+        }];
+    }
     let ci = run.info.workflow == "ci.yml";
     let asset = run.inputs.get("asset").map(String::as_str).unwrap_or("");
     let runner = match asset {
@@ -206,6 +236,8 @@ fn modelled_jobs(run: &Run) -> Vec<JobTiming> {
                 labels: vec![runner.into()],
                 runner_group_name: None,
                 steps: vec![],
+
+                annotations: Vec::new(),
             }));
             continue;
         }
@@ -335,6 +367,8 @@ fn modelled_jobs(run: &Run) -> Vec<JobTiming> {
             labels: vec![runner.into()],
             runner_group_name: Some("GitHub Actions".into()),
             steps,
+
+            annotations: Vec::new(),
         });
     }
     if ci {
@@ -355,6 +389,8 @@ fn modelled_jobs(run: &Run) -> Vec<JobTiming> {
             labels: vec![],
             runner_group_name: None,
             steps: vec![],
+
+            annotations: Vec::new(),
         });
     }
     jobs
@@ -1029,6 +1065,10 @@ impl Forge for DirForge {
                 status: run.info.status.clone(),
                 conclusion: run.info.conclusion.clone(),
                 attempt: run.info.attempt,
+                created_at: Some(run.attempt_started),
+                started_at: (run.info.status == "in_progress")
+                    .then_some(run.attempt_started + chrono::Duration::seconds(run.queue_s as i64)),
+                runner_id: (run.info.status == "in_progress").then_some(1),
                 failed_steps: vec![],
                 active_step: (run.info.status == "in_progress").then(|| {
                     if i == 0 {
@@ -1077,6 +1117,11 @@ impl Forge for DirForge {
                                 Some("success".into())
                             },
                             attempt: r.info.attempt,
+                            created_at: Some(r.attempt_started),
+                            started_at: (r.info.status == "in_progress").then_some(
+                                r.attempt_started + chrono::Duration::seconds(r.queue_s as i64),
+                            ),
+                            runner_id: (r.info.status == "in_progress").then_some(1),
                             failed_steps: match (failed_here, r.fail.as_deref()) {
                                 (true, Some("product")) => vec!["Run tests".into()],
                                 // An artifact upload that failed after the
@@ -1831,15 +1876,16 @@ impl NativeHost for FakeHost {
         Ok(())
     }
 
-    fn start(&self, job: &NativeJob, world: &World) -> Step {
+    fn start(&self, job: &NativeJob, world: &World) -> Step<super::native::Launch> {
+        use super::native::{CheckStage, Launch};
         let id = &job.plan.id;
         if super::native::durable(job).is_some() {
-            return Ok(());
+            return Ok(Launch::Started);
         }
         let lease = job.out_dir.join("lease.json");
         if let Ok(l) = read_json::<Value>(&lease) {
             if l["token"] == self.token.as_str() {
-                return Ok(());
+                return Ok(Launch::Started);
             }
         }
         if lease.exists() {
@@ -1855,7 +1901,43 @@ impl NativeHost for FakeHost {
                 format!("ssh {} timed out after 8 s", self.destination),
             ));
         }
-        let run_s = s.script.native.get(id).map(|n| n.run_s).unwrap_or(0);
+        let script = s.script.native.get(id).cloned().unwrap_or_default();
+        // Modelled staging (WI 0140 §2.6): `stage_s` virtual seconds, and a
+        // held upload stays in Staging until the test creates the release
+        // marker. The collector must keep working meanwhile.
+        if script.stage_s > 0 || script.hold_upload {
+            let staging = job.out_dir.join("fake-staging.json");
+            let until = match read_json::<Value>(&staging) {
+                Ok(v) => v["until"]
+                    .as_str()
+                    .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                    .map(|t| t.with_timezone(&Utc))
+                    .unwrap_or_default(),
+                Err(_) => {
+                    let until =
+                        world.clock.now() + chrono::Duration::seconds(script.stage_s as i64);
+                    write_json(&staging, &json!({"until": until.to_rfc3339()}))?;
+                    self.dir
+                        .call(format!("native-stage {id} on {}", self.destination));
+                    until
+                }
+            };
+            let held =
+                script.hold_upload && !self.dir.path.join(upload_release_marker(id)).exists();
+            if held || world.clock.now() < until {
+                return Ok(Launch::Pending(
+                    CheckStage::Staging,
+                    if held {
+                        "upload held"
+                    } else {
+                        "modelled upload"
+                    }
+                    .into(),
+                ));
+            }
+            let _ = std::fs::remove_file(&staging);
+        }
+        let run_s = script.run_s;
         let done = world.clock.now() + chrono::Duration::seconds(run_s as i64);
         std::fs::write(
             &lease,
@@ -1865,7 +1947,21 @@ impl NativeHost for FakeHost {
         .map_err(|e| Stop::new("state-corrupt", e.to_string()))?;
         self.dir
             .call(format!("native-run {id} on {}", self.destination));
-        Ok(())
+        Ok(Launch::Started)
+    }
+
+    fn stage(&self, job: &NativeJob) -> Option<(super::native::CheckStage, String)> {
+        use super::native::CheckStage;
+        if job.out_dir.join("fake-staging.json").exists() {
+            Some((CheckStage::Staging, "modelled upload".into()))
+        } else if job.out_dir.join("lease.json").exists() {
+            Some((
+                CheckStage::Running,
+                format!("running on {}", self.destination),
+            ))
+        } else {
+            None
+        }
     }
 
     fn poll(&self, job: &NativeJob, world: &World) -> Step<Option<(PathBuf, i32)>> {

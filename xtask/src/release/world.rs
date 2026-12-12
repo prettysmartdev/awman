@@ -89,6 +89,10 @@ pub trait Prompt {
 /// for `host = "local"` and `SshHost` for `host = "ssh"`.
 #[allow(private_interfaces)]
 pub trait Hosts {
+    fn exercise(&self) -> Option<&dyn ExerciseOps> {
+        None
+    }
+
     /// Fault worlds override this with scripted prerequisite outcomes. Production
     /// dispatches through World so modelled evidence can never admit a real run.
     fn sbx_smoke_admit(
@@ -112,10 +116,9 @@ pub trait Hosts {
         super::runtime_smoke::sbx::probe(target, min, std::path::Path::new("ssh")).map_err(
             |(code, message)| {
                 Stop::new(
-                    if matches!(
-                        code.as_str(),
-                        "linux-host-unreachable" | "linux-host-prerequisite"
-                    ) {
+                    if super::error::lookup(&code)
+                        .is_some_and(|(kind, _)| kind == super::error::Kind::Blocked)
+                    {
                         &code
                     } else {
                         "sbx-smoke-blocked"
@@ -160,6 +163,104 @@ pub trait Hosts {
     }
     fn sbx_qualification(&self) -> Step<super::sbx::Qualification>;
     fn host(&self, plan: &NativePlan, linux_host: Option<&str>) -> Step<Box<dyn NativeHost>>;
+}
+
+/// One owned operation and its independent cleanup budget.
+#[allow(private_interfaces)]
+pub struct ExerciseReq<'a> {
+    pub dir: &'a Path,
+    pub deadline: std::time::Duration,
+    pub cleanup_deadline: std::time::Duration,
+    pub interrupted: &'a AtomicBool,
+}
+#[allow(private_interfaces)]
+pub struct ExerciseOutcome {
+    pub result: Step,
+    pub identity: std::collections::BTreeMap<String, String>,
+    pub ownership: Option<super::preflight::record::Ownership>,
+    pub cleanup: super::preflight::record::Cleanup,
+    /// Explicitly unexercised production placeholders must never become proof.
+    pub not_exercised: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StorageState {
+    Writable,
+    ReadOnly,
+    IoError,
+    Unknown,
+}
+#[allow(private_interfaces)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BuilderFacts {
+    /// A service-supported exclusion of newly starting unrelated builds is held.
+    /// A local controller lock or a second idle snapshot cannot establish this.
+    #[serde(default)]
+    pub coordinated: bool,
+    pub target: super::runtime_smoke::sbx::Target,
+    pub account: String,
+    pub cli_sha256: String,
+    pub cli_version: String,
+    pub builder: Option<String>,
+    pub state: String,
+    pub active: Vec<String>,
+    pub unknown_rows: usize,
+    pub storage: StorageState,
+    pub free_mb: Option<u64>,
+    pub evidence_sha256: String,
+    /// Listed sandboxes that are neither the builder nor owned by this release.
+    #[serde(default)]
+    pub unrelated: Vec<String>,
+}
+/// Diagnostic input for the kit-build readiness exercise: the plan's pinned
+/// predecessor for the SBX obligation's triple. Never the candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KitInput {
+    /// Pinned predecessor digest, `None` when the plan pins none.
+    pub sha256: Option<String>,
+    /// Local verified-cache path (Mac); Linux uses the account's fixture cache.
+    pub local: Option<std::path::PathBuf>,
+    pub agent: String,
+}
+#[allow(private_interfaces)]
+pub trait ExerciseOps {
+    fn apple_lifecycle(&self, image: &Path, req: &ExerciseReq) -> ExerciseOutcome;
+    fn linux_access(
+        &self,
+        destination: &str,
+        predecessor_sha256: Option<&str>,
+        req: &ExerciseReq,
+    ) -> ExerciseOutcome;
+    fn sbx_kit_build(
+        &self,
+        target: &super::runtime_smoke::sbx::Target,
+        input: &KitInput,
+        req: &ExerciseReq,
+    ) -> ExerciseOutcome;
+    fn reconcile(
+        &self,
+        intent: &Path,
+        cleanup_deadline: std::time::Duration,
+    ) -> super::preflight::record::Cleanup;
+    fn sbx_builder_inspect(
+        &self,
+        _target: &super::runtime_smoke::sbx::Target,
+    ) -> Step<BuilderFacts> {
+        Err(Stop::new(
+            "sbx-builder-busy",
+            "builder identity/control not verified; repair refused",
+        ))
+    }
+    fn sbx_builder_restart(
+        &self,
+        _target: &super::runtime_smoke::sbx::Target,
+        _facts: &BuilderFacts,
+        _req: &ExerciseReq,
+    ) -> Step<BuilderFacts> {
+        Err(Stop::new(
+            "sbx-builder-busy",
+            "builder control not verified; repair refused",
+        ))
+    }
 }
 
 /// The `ssh` program and remote scratch base used for Linux SBX admission.

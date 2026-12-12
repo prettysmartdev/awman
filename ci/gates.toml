@@ -369,6 +369,9 @@ always = true
 # component-core-internals.
 # Includes data::automation_store: shared SQLite reservation/CAS/dedup, immutable
 # results and bounded lifecycle recovery (WI 0070 Part A).
+# Release admission deliberately does not compile this source regression (observed
+# Cargo warm/rebuild cost >30 s). local/PR retain it; main is advisory to release.
+# Hosted artifact-entrypoints still validates every exact candidate fixture config.
 [suites.component-data]
 tier = "component"
 kind = "nextest"
@@ -870,7 +873,9 @@ contracts = ["xtask-release-contract"]
 requires = []
 paths = ["xtask/**"]
 
-# Includes current/legacy plan admission, frozen explicit/saved SBX selection,
+# Includes shared exercised admission and repair, durable decision/recovery identity,
+# immediate Ctrl-C + held staging, unacquired runners + durable retry exhaustion,
+# current/legacy plan admission, frozen explicit/saved SBX selection,
 # lifecycle/result integrity, interrupted supersede and cross-process recovery.
 # Fake-host worlds stay component tier; real native qualification is separate.
 # Every rehearsal scenario also asserts its fault-world timing outcome (WI 0097).

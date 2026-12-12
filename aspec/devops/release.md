@@ -67,12 +67,37 @@ were taken and what remains unmeasured are recorded in
 
 ## Prerequisites (the prepared environment)
 
-Run `make release-doctor` at any time: it checks the prerequisites below for the
-current commit with [read-only probes](#doctor-probes). It creates no sandbox,
-container, claim or remote branch. `make release` runs the same checks first
-and stops at the first failure, before anything is pushed or dispatched. A probe
-does not replace the check: image loading, building and sessions are first
-exercised by the check itself.
+`make release-doctor` checks the prerequisites below for the current commit
+without starting a release. **Its default is deliberately narrower than it used
+to be: read-only inspection.** It creates no sandbox, container, claim,
+journal, lock, remote branch or ledger, and every operation row reports
+`NOT EXERCISED`. This is an intentional change of contract: an inspection reads
+facts and must not read as readiness. There are three explicit
+[doctor modes](#doctor-modes-and-probes) (inspect, `EXERCISE=1`,
+`EXERCISE=1 REPAIR=1`). `make release` runs the shared *exercised* admission
+itself and stops at the first failure, before anything is pushed or dispatched,
+so a separate doctor run is never a step of a release. Neither an inspection nor
+an exercise replaces a check: image loading, building and sessions are first
+proven by the check on the exact attested bytes.
+
+**Source fixture configuration and admission cost**
+
+Release admission deliberately does not compile the source fixture resolver
+regression: measured Cargo invocation cost exceeded the 30-second admission
+threshold (192 seconds initially, 338 seconds on a contended repeat with
+recompilation). Its report says `source.fixture-configs: NOT EXERCISED` and
+names the retained coverage. `make release-doctor EXERCISE=1` can explicitly run
+that source check within its 420-second budget; it is optional.
+
+The registered `component-data` suite still runs the actual fixture documents
+through the production resolver in the local and PR gates and on main. Main is
+an advisory, nonblocking destination relative to release publication. Required
+hosted `artifact-entrypoints` still validates fixture configuration through
+every exact candidate, including Windows and ARM64. Residual risk: a fixture
+shape defect in unmerged release source can be discovered after hosted builds,
+instead of during admission. It still prevents publication; no exact-asset
+fixture gate is skipped. This is an explicit cost/coverage tradeoff under
+Tenet 4, not missing infrastructure treated as success.
 
 **Repository and GitHub**
 
@@ -129,7 +154,7 @@ dedicated identity or credential provisioning.
 
 - Reachable over noninteractive SSH as `LINUX_HOST=user@host`, with read/write
   `/dev/kvm`, Git, a glibc compatible with the kit tools, `setsid`, `tar`,
-  `curl`, `ps`, `timeout`, `sha256sum` and the other usual coreutils, working
+  `curl`, `ps`, `timeout`, `sha256sum`, `flock`, `mktemp` and the other usual coreutils, working
   kernel seccomp offline enforcement and at least 4096 MB free under `/tmp`.
 - A Docker Engine on that host, usable by the SSH account without a password:
   `docker` on that account's noninteractive `PATH` and `docker version`
@@ -174,7 +199,9 @@ the like) set on the Mac. On the Linux host the SBX payload unsets every `GIT_*`
 variable and uses no global or system Git configuration, so the SSH account's
 environment cannot route its private readiness repository elsewhere.
 
-### Doctor probes
+### Doctor modes and probes
+
+These inspections run in every mode, are read-only and report `inspected`:
 
 | Probe | What is checked | Bound | Stop code |
 |---|---|---|---|
@@ -186,15 +213,138 @@ environment cannot route its private readiness repository elsewhere.
 | Linux SBX (only with an explicit `LINUX_HOST`) | architecture, required tools, CLI fingerprint and version, `sbx --no-input ls --json`, Docker server and Buildx, the builder's name and driver and the engine's image store | SSH connect 8 s, 20 s per command | the Linux host codes, or `sbx-smoke-blocked` with the reason code in the message |
 
 A host taken only from `awman.release.linuxHost` gets the Linux boot and Docker
-probes and no SBX probe. Every probe is read-only. One failing boundary is
-reported, the first in this order: reachability, operating system and
-architecture, tools, `sbx` presence, version, login, Docker and Buildx, export
-capability.
+probes and no SBX probe. One failing boundary is reported, the first in this
+order: reachability, operating system and architecture, tools, `sbx` presence,
+version, login, Docker and Buildx, export capability.
+
+#### Doctor modes
+
+```sh
+make release-doctor [VERSION=...] [LINUX_HOST=...]                       # inspect
+make release-doctor [VERSION=...] [LINUX_HOST=...] EXERCISE=1            # exercise
+make release-doctor [VERSION=...] [LINUX_HOST=...] EXERCISE=1 REPAIR=1   # exercise and repair
+```
+
+| Mode | Does | Report labels |
+|---|---|---|
+| default (inspect) | The read-only inspections above, plus the source-checkout and pinned-fixture diagnostics, which only use private scratch. No service allocation, export or archive build. | `inspected`; every operation `NOT EXERCISED` |
+| `EXERCISE=1` | Also the bounded minimal operations of the selected, unfinished obligations ([below](#exercised-versus-inspected-readiness)), each with owned resources and independently verified cleanup. Refreshes the readiness cache, never reads it. | `exercised`, with budgets, cleanup status and proof limits |
+| `EXERCISE=1 REPAIR=1` | Also the one scoped [builder repair](#builder-repair) after an eligible failure. | adds the original error and the repair outcome |
+
+`REPAIR=1` without `EXERCISE=1` is a usage error (exit 2) before any state is
+touched, and doctor rejects the release-only flags (`SUPERSEDE`, `TAKEOVER`,
+`YES`, `DECIDED_AT`, `REHEARSAL_REPO`). Doctor never takes an attempt claim,
+journal, publication lock or timing ledger, and never pushes, dispatches or
+publishes. Each completed check is persisted atomically as a versioned JSON
+report under the state root's `preflight/reports/` (check ID, host and account,
+endpoint and CLI identity where known, mode, budgets, timestamps, outcome and
+original error, repair slot, owned PIDs, cleanup status and proof limits); older
+reports are kept and diagnostic text is filtered. An exercised run holds one
+diagnostic lock so two doctors cannot overwrite each other; inspection holds
+none.
+
+#### Exercised versus inspected readiness
+
+An **inspection** reads facts: the CLI is present, the service answers, the
+login lists. An **exercise** performs the smallest real operation a check will
+need and proves only that operation. Neither is release evidence: nothing in
+native, SBX smoke, seal or publication reads a doctor report or the readiness
+cache, no readiness record converts into a native or SBX result, and a staged
+byte is never an attested one.
+
+| Exercise (operation / cleanup budget) | Proves | Does not prove |
+|---|---|---|
+| `mac.apple.lifecycle` (120 s / 120 s) | An owned image tag, container create, start, exec and exact-resource removal succeed, read back by independent inventory | The candidate's session; the service still running later |
+| `linux.kvm.access` (60 s / 60 s) | Private allocation, read/write `/dev/kvm`, a 1 MiB write and digest readback, the cached pinned predecessor's digest, execute bit and `--version` | That a VM boots |
+| `linux.sbx.oci-export` (60 s staging and 120 s export / 60 s) | The [export exercise](#linux-export-exercise) on the account's current builder | Which builder `sbx` itself uses |
+| `mac.sbx.kit-build`, `linux.sbx.kit-build` (240 s / 60 s) | The pinned, digest-verified predecessor's `awman ready --prepare-only --json` runs with the fingerprinted `sbx` in a private `AWMAN_HOME` and repository; cleanup removes only the claimed sandbox name and owned root | That the candidate's kit builds; that the builder store is still writable now |
+| `source.fixture-configs` (420 s, only `EXERCISE=1` in doctor) | The registered production-resolver regression, run in private scratch; a zero-test success is rejected | Hosted exact-asset fixtures, which stay required |
+
+A required environment exercise that lacks a reviewed diagnostic input is
+BLOCKED before dispatch, including in explicit doctor exercise mode. Read-only
+doctor still labels the operation NOT EXERCISED. Today only the macOS predecessor
+is pinned: Linux-selected exercised admission remains BLOCKED until its reviewed
+pin and selected-account cache are qualified. This is not Linux builder readiness. Subprocesses are owned: creation is recorded before the process
+starts, each owns its process group, deadlines and cancellation kill and reap
+it, and cleanup runs under its own budget even after cancellation. A retained,
+unreconciled intent is reconciled before any new resource is allocated; cleanup
+that cannot be verified stays FAILED (`preflight-cleanup-unverified`) with
+ownership kept.
+
+A repair consumes its single restart budget durably before the remote stop.
+An unresolved reservation or unreadable history blocks another automatic repair;
+it is not treated as an empty history. Production still refuses repair when
+service-supported coordination cannot be established.
+
+#### Readiness cache
+
+Only `make release` admission *reads* `<state root>/readiness-cache.json`
+(private, 0600); `EXERCISE=1` refreshes it. A hit needs an exactly equal key and
+`observed <= now < observed + TTL`. Login, identity, tools, service, free space,
+GitHub, source and the OCI export are never cached, and the identity row that
+binds a key must itself pass live in the same invocation.
+
+| Cached check | TTL | Bound to |
+|---|---|---|
+| `mac.apple.lifecycle` | 30 min, **disabled until host/account/service identity is available** | Apple CLI digest and version, endpoint, host, account, service instance and fixture digest. Software version alone cannot identify a service |
+| `linux.kvm.access` | 60 min | live boot ID and account, predecessor digest |
+| `*.sbx.kit-build` | 30 min, **disabled in production for now** | CLI digest and version, account, builder name, predecessor digest. The SBX login probe exposes no stable authenticated account identifier, so no production SBX reuse happens until one is established |
+
+The key also names the host, endpoint, driver fingerprint, the frozen selection
+digest and the served obligation IDs. Only passed, exercised records with
+verified cleanup are stored. A failed check or unverified cleanup drops that
+host's entries, a runtime failure in a native check or smoke (including a worker error without a
+result report) invalidates them,
+and a retained unreconciled intent forces a live run. A cached row is labelled
+as cached with its observation and expiry time; it does not prove the service is
+running now, or anything about the candidate.
+
+Cache updates use a nonblocking local file lock. Unwritable state or contention
+falls back to live exercises. If a failure cannot invalidate the cache exclusively,
+a private `readiness-cache.disabled` marker disables optional reuse; subsequent
+releases continue with live checks. Invalid or overflowing expiry values are
+cache misses. None of this state can satisfy a candidate check.
+
+#### Builder repair
+
+Only `EXERCISE=1 REPAIR=1` and `make release` admission may repair, and only one
+fault: an SBX kit-build exercise that failed `sbx-builder-storage` (a read-only
+or I/O error that names the account's `sbx-kit-builder` or its containerd
+store). Plain `EXERCISE=1` records `refused: repair not requested`. Unless every
+condition holds, nothing is stopped and the exact operator remedy is printed:
+
+1. a state root exists (repair history and a non-blocking exclusive
+   `builder-repair.lock`; held means `sbx-builder-busy`);
+2. the failed exercise's cleanup is verified;
+3. inspection succeeds and the CLI digest and version equal the identity row
+   that passed live in the same report;
+4. exactly one row named `sbx-kit-builder`, in a settled known state, and every
+   other listed sandbox is owned by this check (any unrelated sandbox refuses);
+5. no `still-failing` or `unverified` repair of the same target, account,
+   builder and CLI within 24 hours (`builder-repairs/` in the state root);
+6. a supported **service coordination fact** excluding a newly starting
+   unrelated SBX build. The local lock cannot do that and production cannot
+   establish one today, so **automatic restart is refused** and the remedy is
+   printed. Live repair stays BLOCKED until a supported mechanism is qualified;
+   this is a safety precondition, not a waived check.
+
+When all hold the protocol is: record an intent, re-inspect (busy: refuse),
+`sbx --no-input stop sbx-kit-builder` (120 s), inspect, then repeat the failed
+exercise **once** in a fresh owned directory. The outcome is `restored`,
+`still-failing` (BLOCKED `sbx-builder-storage`, no second restart) or
+`unverified`, and the report keeps the original error beside it. There is no
+start command, cache or volume deletion, prune, sandbox removal, context or
+default-builder change, runtime substitution or login automation. The Linux
+Buildx builder used by the OCI export is never repaired, and a product failure
+is never retried: the exact-asset SBX smoke only classifies a builder-store
+fault as BLOCKED (same generation, resume).
+
+#### Linux export exercise
 
 Read-only facts cannot always prove that a builder exports OCI images. When
-Linux SBX is selected, `make release` (never `release-doctor`) therefore runs
-one **export exercise** on the Linux host after the probes and before the
-attempt is pinned, pushed or dispatched: it records its ownership, creates a
+Linux SBX is selected, `make release` and `make release-doctor EXERCISE=1`
+therefore run one **export exercise** on the Linux host after the inspections
+and, for a release, before the attempt is pinned, pushed or dispatched: it records its ownership, creates a
 private directory `awman-sbx-release-<random>` under `/tmp`, exports a
 `FROM scratch` image with the SSH account's existing builder (120 s bound,
 nothing pulled from a registry, no image tagged in the engine), compares the
@@ -215,8 +365,24 @@ before any hosted work starts. An SSH timeout or loss is BLOCKED
 exercise is tried again, and there is no automatic retry. Docker state that
 cannot be read before the export is BLOCKED `linux-host-prerequisite`. A changed
 global Docker setting, state that cannot be read back afterwards, and cleanup
-that cannot be verified are terminal. `release-doctor` says when export
-capability is not proven by its probes.
+that cannot be verified are terminal. Default `release-doctor` says that export
+capability is not proven.
+
+#### Admission scope
+
+`make release` runs one shared exercised admission for the *unfinished*
+obligations of the frozen selection. A host whose checks have all finished is
+not touched, and publication or verification of sealed checks needs no finished
+native host. Source, version and ref admission comes first and is unchanged; the
+exercised admission completes before a new claim, source push or dispatch, and
+its report digest is kept in the journal. Command bounds are unchanged (tools
+and services 20 s, GitHub 120 s, host supervisor 60 s, SSH connect 8 s, remote
+SBX identity 200 s, pinned download 900 s per input) and the exercise budgets are
+those listed above. The advisory `github.runner-capacity` read is bounded to 30 s
+in total; it never blocks, is never readiness or exact CI evidence, and a failure
+to read it is displayed rather than hidden. Main and nightly lines have their own
+advisory heading and cannot satisfy a native obligation. No other broad native
+diagnostic, provider task or self-hosted-runner administration is a prerequisite.
 
 **Release prep**
 
@@ -350,7 +516,18 @@ the SBX smoke takes the slot Docker frees.
 | Mac SBX smoke | whole check 1080 s; `create` 300 s and other lifecycle steps 60 s; readiness 420 s; lifecycle as a whole 600 s |
 | Linux SBX smoke | whole check 1080 s; `create` 300 s and other lifecycle steps 60 s; readiness 420 s; asset upload 300 s; stage and listing 60 s |
 | Linux export exercise (before dispatch) | export 120 s; cleanup 60 s |
+| Other admission exercises | Apple lifecycle 120 s / 120 s; KVM access 60 s / 60 s; SBX kit-build 240 s / 60 s; doctor-only source fixture 420 s (see [exercised readiness](#exercised-versus-inspected-readiness)) |
+| Native SSH staging | blob receive (upload) 1800 s; blob query and use 180 s; eviction 60 s; fixture fetch 960 s; start and collect 300 s each; cleanup 180 s; worker drain on interrupt 10 s |
+| Hosted runner acquisition | a warning after 900 s without an acquired runner; the hosted ceiling and GitHub's terminal decision are unchanged |
 | Release asset upload and readback download (not a check) | 900 s per file; other GitHub API calls 120 s |
+
+A hosted job that GitHub ends without ever acquiring a runner is reported as
+unacquired (a source-observed acquisition wait, never a fast queue). It is
+rerun automatically once per item and generation, and the reservation is written
+before the request, so a controller restart cannot reset the limit. Completed
+targets are kept. If the rerun is exhausted the stop names the run: inspect
+capacity, rerun its failed jobs on GitHub, then run the same command. A failed
+exact product check is never retried into green.
 
 An Apple or Docker run that exceeds its deadline after the service was admitted
 is FAILED. An SBX readiness or whole-check deadline, or a lifecycle step
@@ -375,6 +552,53 @@ on is FAILED, and a cleanup failure takes precedence. A final cleanup listing
 that cannot be obtained before any resource was created is BLOCKED and keeps
 the ownership record. Once creation has begun, an unverifiable cleanup is
 FAILED and retains the intent for reconciliation.
+
+### Native staging and reuse
+
+The remote launch supervisor carries the owned root identity before extraction.
+After a lost pre-handshake response, reconciliation stops that supervisor and
+its descendants before reusing the allocation.
+
+Per-digest account locks serialize fixture acquisition and coordinate blob use
+with eviction across controllers. Fixture downloads use private temporary files,
+verified bytes and atomic rename; run-private copies are verified again. Lock
+waits remain inside the existing transport deadline; eviction skips busy locks.
+
+An SSH check's upload, fetch and start run in one owned worker per check, never
+on the controller thread. A check that is staging holds its host slot but does
+not stop other results from being collected, status from updating or an
+interrupt from being acknowledged. `release-status` and the progress line show
+the stage (`queued`, `staging`, `running`, `collecting`, `cleanup`, `done`), its
+blob list, bytes and cache use. Per controller process at most two uploads run
+at once; two checks that need the same bytes on the same host upload them once.
+
+Reusable bytes are cached per SSH account under
+`~/.cache/awman-release/blobs/sha256/<digest>`: immutable, private, and identified
+only by SHA-256 (the asset's build digest and the attested kit archive digest).
+A blob is re-verified when queried and again when used; a mismatching entry is
+quarantined and uploaded again, never used. Each check still gets private,
+mutable copies and its own evidence directory, so reuse never shares state.
+The controller re-hashes the local file before any upload, uploads over a
+dedicated compressed connection, and after a lost response asks the host once
+instead of uploading twice. Unused blobs are evicted by age before the first
+upload of an invocation and never as part of a run's cleanup. A blob removed by
+another controller on the same account between query and use fails that check as
+`linux-host-prerequisite`; the check is deferred, never accepted, and resume
+stages it again.
+
+Kits omit the duplicate `tests.tar.zst` (the extracted payload is shipped) and,
+on Linux, debug information of the shipped ELF files (the pinned `cargo-nextest`
+is untouched). The job log prints a `kit-pack:` line with the archive and
+per-directory bytes; no size reduction has been measured yet. A predecessor
+that is not owner-executable, has the wrong digest, is a link or has an unsafe
+name is refused before any upgrade test. Resume adopts a recorded start rather
+than starting twice, and a staged or started state is never a result.
+
+An explicit `AWMAN_TEST_TMPROOT` must be an absolute, existing, writable
+directory short enough for guest sockets (103 bytes on macOS, 107 elsewhere);
+otherwise the run stops `BLOCKED[tempdir]: AWMAN_TEST_TMPROOT=<path> is <reason>`
+and nothing is replaced silently. Without it, an overlong ambient `TMPDIR` is not
+used as the socket root.
 
 ### Evidence binding and the seal
 
@@ -418,13 +642,34 @@ make release [VERSION=vX.Y.Z] [LINUX_HOST=user@host] [YES=1] \
 `DECIDED_AT` records the release decision, taken before version, notes and
 documentation preparation, for example `DECIDED_AT=2026-12-01T09:00:00Z`. The
 one-hour target is measured from it to the first durably recorded
-anonymous-verification receipt, across pauses, recovery and `SUPERSEDE=1`. Pass
-the same value on every invocation of the release, including resumes and
-`SUPERSEDE=1`. The value present when the attempt is pinned is kept, so a resume
-cannot add or correct it; superseding with a different value makes the timing
-sample invalid. A release without it works normally and still reports the
-interval from admission, separately labelled; that interval is not a
-decision-to-verification measurement and cannot qualify the target.
+anonymous-verification receipt, across pauses, recovery and `SUPERSEDE=1`.
+
+Record it first, then prepare:
+
+```sh
+make release-decide VERSION=vX.Y.Z [DECIDED_AT=<RFC 3339 time>]
+```
+
+`release-decide` (`cargo xtask release decide --version vX.Y.Z [--decided-at
+RFC3339] [--rehearse | --rehearsal-repo OWNER/REPO]`) writes a private
+`decisions/<mode>-<version>.json` in the state root and a provisional preparation
+interval, then prints the `DECIDED_AT` to use and the release command, including
+the rehearsal mode. Production, rehearsal and disposable decisions are separate;
+legacy records are read only for their original mode. A local decision-store
+lock prevents concurrent writers from replacing the first identity and makes
+preparation closure idempotent during concurrent startup. Without
+`DECIDED_AT` it takes the current time. The first spelling is retained exactly;
+repeat it unchanged (equivalent spellings are accepted). Every invocation of
+the release, including resumes and `SUPERSEDE=1`, should still pass the same
+value: a contradictory explicit value is refused with `usage`, and an omitted
+one is recovered from the decision record or the claim, so a lost local journal
+does not rewrite the clock. The interval from decision to first admission is
+the preparation time. A lineage whose decision was first captured at admission
+(no earlier `release-decide`) is ineligible for preparation and publication
+timing claims, and lost history stays incomplete. A release without any decision
+works normally and reports the interval from admission, separately labelled;
+that interval is not a decision-to-verification measurement and cannot qualify
+the target.
 
 A release that takes longer than 60 minutes (from the decision, or from
 admission when no decision was recorded) still finishes, but the output, the
@@ -435,7 +680,7 @@ an hour.
 
 | Phase | What happens |
 |---|---|
-| preflight | Admit the checkout (branch, clean, version, notes, no existing tag or release, base ancestry), then check tools, GitHub capabilities, workflows, both hosts, Apple Containers, Docker, Mac SBX, pins and, when Linux SBX is selected, its prerequisites and the export exercise. |
+| preflight | Admit the checkout (branch, clean, version, notes, no existing tag or release, base ancestry), then the shared [exercised admission](#admission-scope) of the unfinished obligations: tools, GitHub capabilities, workflows, both hosts, Apple Containers, Docker, Mac SBX, pins and the minimal exercises (Apple lifecycle, KVM access, SBX kit-build, and with Linux SBX selected its prerequisites and the export exercise), with at most one scoped [builder repair](#builder-repair). Cached readiness may serve a still-valid exercise. |
 | pin | Pin R, its tree, the release plan bytes, policy digest, SBX selection and Linux destination, then create the remote ownership claim. |
 | push | Push R to `release/vX.Y.Z`, never forced. |
 | dispatch | Start the CI `release` gate (or reuse authenticated passing evidence for exactly R) and the four asset builds, each with a durable idempotency key. |
@@ -515,10 +760,29 @@ its default recovery are in one table, `xtask/src/release/error.rs`.
 
 ## Recovery
 
-`make release` is the only recovery command. It re-runs preflight for
-unfinished work, re-probes completed phases (seconds) and continues at the
-first incomplete phase, pinned to the same R, plan and evidence. Nothing is
-rebuilt or re-run when its result is already valid.
+`make release` is the only recovery command. It re-runs the exercised
+admission for unfinished work, re-probes completed phases (seconds) and
+continues at the first incomplete phase, pinned to the same R, plan and
+evidence. Nothing is rebuilt or re-run when its result is already valid.
+
+Every stop ends with a `recovery:` line built by one formatter from the attempt's
+frozen facts: the exact command, with `VERSION`, the original raw `DECIDED_AT`,
+the frozen explicit `LINUX_HOST` (a saved KVM/Docker host is never promoted to an
+SBX selection) and `REHEARSE=1` or `REHEARSAL_REPO` where they apply.
+
+- A **transient** stop (host, network, builder, runner, interrupt) is recovered
+  by running that command again, which resumes the same generation.
+- A **product, source or kit correction** in an unsealed pinned attempt is
+  reported as "start one new attempt" and the command carries `SUPERSEDE=1` once.
+  A transient stop afterwards resumes the new generation without it; a
+  `SUPERSEDE=1` that was interrupted before the successor pinned keeps it until
+  then.
+- A **sealed or tagged** identity is never given a supersede command: continue
+  or choose a new version.
+- Supersede reconciles the preflight intents of the old attempt, including any
+  for obligations the successor no longer selects, before archiving it.
+
+Copy a ledger you want to keep before `release-abandon`, which deletes it.
 
 | Situation | What `make release` repeats |
 |---|---|
@@ -528,6 +792,10 @@ rebuilt or re-run when its result is already valid.
 | A native check or SBX smoke is BLOCKED | That check, once the prerequisite is repaired. Its earlier evidence directory is kept (suffix `-rejected-` or `-blocked-`). |
 | Interrupted during an Apple, Docker or SBX smoke | A native run that is still alive or has finished is adopted; otherwise the check's recorded objects are removed and verified before it runs again. An interrupted SBX smoke runs afresh with a new sandbox name (old directory kept with suffix `-interrupted-`). |
 | SSH response lost during the Linux SBX smoke | The worker and its objects are reconciled and verified absent first, then only that check runs again. A recorded product failure or unverifiable cleanup stays FAILED. |
+| Ctrl-C or SIGTERM | The signal is acknowledged immediately (within about 25 ms of polling) with the persisted work, intents and deadlines it leaves; owned native workers drain within 10 s; hosted runs continue on GitHub and are named. Nothing completed is repeated; the recovery line gives the exact command. |
+| Native upload held, slow or cancelled | Other results are still collected. An interrupted upload leaves its intent and no cache entry; resume re-stages the same allocation and reuses verified blobs. |
+| Builder storage fault in an SBX kit-build exercise (`sbx-builder-storage`) | At most one scoped, refused-unless-safe builder repair and one retry of that exercise ([conditions](#builder-repair)); otherwise the stop prints the remedy and the same command is run after the repair. Never `SUPERSEDE=1`. |
+| Hosted runner never acquired | One automatic rerun of the failed jobs per item and generation; then BLOCKED naming the run (see [Scheduling and deadlines](#scheduling-and-deadlines)). |
 | `SUPERSEDE=1` blocked before the new attempt was pinned | Keep `SUPERSEDE=1`, as the recovery line says, until the new attempt is pinned. It continues as the next generation; the archived attempt is not rebuilt. |
 | `sbx` version or bytes changed before the seal | Only that host's SBX smoke; the old evidence is kept with suffix `-previous-`. |
 | `LINUX_HOST` given, omitted or changed against the frozen selection (`sbx-selection-changed`) | Nothing. Run the command the recovery line names; see [SBX host selection](#sbx-host-selection). |
@@ -605,7 +873,7 @@ the tooling that created it, then start again.
 A native check blocked while running is reported as `native-blocked` with the
 cause in brackets or in its logs; an SBX smoke as `sbx-smoke-blocked` with the
 reason code. Preflight reports the service codes directly. Repair the named
-prerequisite, confirm with `make release-doctor`, then run the same `make release` command.
+prerequisite, confirm with `make release-doctor` (add `EXERCISE=1` for the bounded operations; a default inspection leaves them `NOT EXERCISED`), then run the same `make release` command.
 
 | Reported cause | Repair |
 |---|---|
@@ -616,7 +884,11 @@ prerequisite, confirm with `make release-doctor`, then run the same `make releas
 | `sbx-name-occupied` | A sandbox or remote directory with a name the check needs already exists. It is refused and left untouched; inspect it before removing it yourself. |
 | `linux-host-unreachable`, `linux-host-prerequisite` | Restore noninteractive SSH, install the named tool (Git 2.32 or newer for the SBX smoke) or make the account's Docker configuration readable; the host must be Linux x86_64. |
 | `sbx-builder-unavailable` | On the Linux host install or start Docker with Buildx for the SSH account; the message names which of the CLI, the server or Buildx is missing. |
-| `sbx-oci-export-unsupported` | The named builder (with its driver) cannot export an OCI image, or the export exercise failed or timed out. On the Linux host provide an OCI-capable builder selected for the SSH account, or enable Docker Engine's containerd image store; the choice is yours and the release makes neither change. Confirm with `make release-doctor LINUX_HOST=user@host`. |
+| `sbx-oci-export-unsupported` | The named builder (with its driver) cannot export an OCI image, or the export exercise failed or timed out. On the Linux host provide an OCI-capable builder selected for the SSH account, or enable Docker Engine's containerd image store; the choice is yours and the release makes neither change. Confirm with `make release-doctor LINUX_HOST=user@host EXERCISE=1` (default inspection does not prove export). |
+| `sbx-builder-storage` | The account's `sbx-kit-builder` store is read-only or failing. If the [repair conditions](#builder-repair) hold, `EXERCISE=1 REPAIR=1` (or the next `make release`) stops and restarts only that builder once; otherwise the stop prints the remedy: with no other `sbx` work running for the account, run `sbx --no-input stop sbx-kit-builder` yourself, then run the same command. |
+| `sbx-builder-busy` | A build is using the builder, or another repair holds `builder-repair.lock`. Wait for it to finish, then run the same command. |
+| `preflight-cleanup-unverified` (FAILED) | An exercise could not prove its cleanup. Inspect the retained intent in the state root's `preflight/` directory and remove only the resources it names. |
+| `BLOCKED[tempdir]` | `AWMAN_TEST_TMPROOT` is unusable; the message gives the reason. Unset it or give a short absolute writable directory. |
 | `network` during an upload | Check connectivity and run the same command; the draft is read back before anything is sent again. |
 | `upload-conflict` | Inspect the draft. A completed, foreign, duplicate or unrecognised-state asset is never replaced by the release. |
 | `seal-mismatch` | The sealed release changed: an asset is missing, extra, incomplete or different, the release was moved to another tag, or its ownership marker was removed. Do not publish it; choose a new version. |
@@ -652,7 +924,7 @@ infrastructure (`network`), not a policy verdict.
 
 ```sh
 make release-status VERSION=vX.Y.Z    # read-only: phase table, first error and recovery, advisory CI
-make release-doctor [LINUX_HOST=...]  # prerequisites only; changes nothing
+make release-doctor [LINUX_HOST=...]  # read-only inspection; EXERCISE=1 [REPAIR=1] for owned operations
 make release-abandon VERSION=vX.Y.Z   # delete this attempt's own draft, claim and state
 ```
 
@@ -662,7 +934,13 @@ was not selected, the SBX limits sentence, and the age and result of the latest
 `main` and nightly gates. An Apple, Docker or SBX check with no result yet,
 including one not started or still running, is also listed as BLOCKED; read the
 first error and its logs before repairing a service. A published release without a
-receipt is reported as published but unverified. `release-abandon` is refused
+receipt is reported as published but unverified. It keeps separate sections for
+exact-release CI, candidate results, unfinished native staging (stage, host,
+allocation, bytes, cache use), and environment readiness (cached observation and
+expiry, the original repair error and result, the explicit recovery command),
+and a timing summary over the whole state-root lineage, so a current COMPLETE
+never hides older gaps. Readiness is not candidate evidence and is shown as
+such. `release-abandon` is refused
 once the tag exists and never deletes a draft or claim it does not own. It
 deletes the attempt's timing ledger with the rest of its state, so
 [copy it first](release-measurements.md#collecting-real-samples) if the attempt
@@ -696,8 +974,11 @@ publication.
 ## Release timing
 
 Every `make release` invocation, including refused, failed, blocked and
-interrupted ones, is recorded in a private timing ledger. `release-doctor`,
-`release-status` and the report itself are not recorded. The ledger is a
+interrupted ones, is recorded in a private timing ledger, from before the
+repository is resolved (the provisional ledger path is printed first), and
+admission, each exercised check and any repair are intervals in it. `release-doctor`,
+`release-status` and the report itself are not recorded. `release-decide` records
+only its preparation interval. The ledger is a
 measurement record only: it never authorizes publication, changes recovery or
 substitutes for release evidence, and it is not uploaded with the release.
 
@@ -878,3 +1159,4 @@ Anyone can verify an asset with
 `gh attestation verify <file> --repo prettysmartdev/awman --signer-workflow prettysmartdev/awman/.github/workflows/release.yml`
 and compare it with the release's `SHA256SUMS`; see
 [docs/11-runtimes.md](../../docs/11-runtimes.md).
+

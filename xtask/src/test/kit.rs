@@ -1,13 +1,10 @@
 //! Relocatable exact-asset native tests. No repository or Cargo is used at run time.
+use super::runtime_owned::{self, Service};
 use super::*;
 use crate::evidence::{actions, digest, junit, schema::Outcome};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-#[allow(dead_code)] // The archive writer is used by the artifact binary and component tests.
-#[path = "../../../tests/artifact/support/runtime_owned.rs"]
-mod runtime_owned;
-use runtime_owned::Service;
 
 #[derive(Parser)]
 struct BuildArgs {
@@ -121,6 +118,71 @@ fn selection_at(kit: &Path, workspace: &Path, c: &mut Command, filter: &str) {
         .arg("--config-file")
         .arg(kit.join("nextest.toml"))
         .args(["--user-config-file", "none", "-E", filter]);
+}
+/// Ship each byte once (WI 0140 §2.6). The inventory listing above extracted
+/// the nextest archive into `payload/`, and `selection_at` runs from that
+/// extracted tree whenever its metadata exists, so `tests.tar.zst` is a
+/// second copy of the same test binaries: drop it. Extraction at run time
+/// would also need a writable kit and would change the verified inventory.
+/// Then strip DWARF debug information from the kit's own ELF executables
+/// (Linux only: re-signing stripped macOS binaries is not attempted). The
+/// pinned `cargo-nextest` is left byte-identical. Digests in `kit.json` are
+/// computed afterwards, so they bind the shipped bytes.
+fn minimize(out: &Path) -> Result<()> {
+    ensure!(
+        out.join("payload/target/nextest/cargo-metadata.json")
+            .is_file()
+            && out
+                .join("payload/target/nextest/binaries-metadata.json")
+                .is_file(),
+        "kit-corrupt: the extracted test payload is missing"
+    );
+    std::fs::remove_file(out.join("tests.tar.zst"))?;
+    if cfg!(target_os = "linux") {
+        let mut targets = vec![out.join("bin/xtask")];
+        elf_executables(&out.join("payload/target"), &mut targets)?;
+        for path in targets {
+            let status = Command::new("strip")
+                .arg("--strip-debug")
+                .arg(&path)
+                .status();
+            if !status.is_ok_and(|s| s.success()) {
+                eprintln!(
+                    "kit: {} keeps its debug information (strip unavailable or refused)",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Owner-executable ELF files below `dir`.
+fn elf_executables(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            elf_executables(&path, out)?;
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            use std::os::unix::fs::PermissionsExt;
+            if meta.is_file() && meta.permissions().mode() & 0o100 != 0 {
+                let mut magic = [0u8; 4];
+                if std::fs::File::open(&path)
+                    .and_then(|mut f| f.read_exact(&mut magic))
+                    .is_ok()
+                    && magic == *b"\x7fELF"
+                {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 pub(super) fn build(root: &Path, args: &[String]) -> Result<ExitCode> {
     let a =
@@ -296,6 +358,7 @@ pub(super) fn build(root: &Path, args: &[String]) -> Result<ExitCode> {
         out.join("capabilities.json"),
         serde_json::to_vec_pretty(&capability_contract(&m, native))?,
     )?;
+    minimize(&out)?;
     let mut contents = BTreeMap::new();
     files(&out, &out, &mut contents)?;
     let kit = Kit {
@@ -485,6 +548,16 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
                     == p["sha256"].as_str().context("predecessor digest")?,
                 "fixture-digest: predecessor mismatch"
             );
+            // The same rule staging applies: refused before any upgrade
+            // test starts, never discovered inside it (the v0.15.0 audit
+            // script's missing chmod).
+            if let Some(why) = crate::release::native::inputs::pinned_defect(
+                &path,
+                p["sha256"].as_str().context("predecessor digest")?,
+                true,
+            ) {
+                anyhow::bail!("fixture-digest: predecessor unusable: {why}");
+            }
         }
         let capabilities: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("capabilities.json"))?)?;
@@ -951,6 +1024,35 @@ mod tests {
             let error = result.unwrap_err();
             assert_eq!(blocked_reason(true, &error), None);
         }
+    }
+
+    #[test]
+    fn a_minimal_kit_ships_the_extracted_payload_once() {
+        let out = tempfile::tempdir().unwrap();
+        let out = out.path();
+        std::fs::create_dir_all(out.join("bin")).unwrap();
+        std::fs::write(out.join("bin/xtask"), "#!/bin/sh\n").unwrap();
+        std::fs::write(out.join("tests.tar.zst"), "archive").unwrap();
+        // Without the extracted payload the archive is the only copy: refuse.
+        assert!(minimize(out)
+            .unwrap_err()
+            .to_string()
+            .contains("kit-corrupt"));
+        assert!(out.join("tests.tar.zst").exists());
+        std::fs::create_dir_all(out.join("payload/target/nextest")).unwrap();
+        for f in ["cargo-metadata.json", "binaries-metadata.json"] {
+            std::fs::write(out.join("payload/target/nextest").join(f), "{}").unwrap();
+        }
+        minimize(out).unwrap();
+        assert!(!out.join("tests.tar.zst").exists());
+        // Non-ELF files are never rewritten.
+        assert_eq!(
+            std::fs::read_to_string(out.join("bin/xtask")).unwrap(),
+            "#!/bin/sh\n"
+        );
+        let mut found = Vec::new();
+        elf_executables(&out.join("payload/target"), &mut found).unwrap();
+        assert!(found.is_empty());
     }
 
     #[test]

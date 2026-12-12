@@ -9,6 +9,8 @@
 #   run      <name> <nonce> <root> <asset-sha256> <agent> <ready-sandbox> <arch> <min-version> <ready-secs> <step-secs> <create-secs>
 #   list     <name> <root>
 #   remove   <name> <root> [<sandbox>...]
+#   kit-build <name> <root> <predecessor-sha256> <agent> <ready-sandbox> <ready-secs>
+#   builder-stop sbx-kit-builder
 set -eu
 mode=${1:-}
 # The SSH account may inherit Git routing through its login environment. The
@@ -104,7 +106,7 @@ stop_worker() {
     # Another start time: the worker exited and an unrelated process reused its
     # PID (so no group of ours can remain). It is gone, and that process is not ours.
     test "$current_start" = "$worker_start" || return 0
-    case "$cmdline" in *"-s -- run $worker_name "* | *"-s -- admit $worker_name "*) ;; *) return 1 ;; esac
+    case "$cmdline" in *"-s -- run $worker_name "* | *"-s -- admit $worker_name "* | *"-s -- kit-build $worker_name "*) ;; *) return 1 ;; esac
     kill -STOP "$worker_pid" 2>/dev/null || return 1
     for descendant in $(cat "/proc/$worker_pid/task/$worker_pid/children" 2>/dev/null); do
         stop_descendant "$descendant" || return 1
@@ -292,6 +294,94 @@ remove)
     # Only a root whose owner file names this check is removed.
     if test "$(root_state "$root" "$name")" = owned; then rm -rf "$root" || result=1; fi
     exit "$result"
+    ;;
+kit-build)
+    # Environment readiness only (WI 0140): the cached, digest-verified
+    # predecessor runs `awman ready --prepare-only` against the account's SBX
+    # kit builder. Never candidate evidence. The controller judges the result.
+    test $# -eq 7 || exit 2
+    name=$2; root=$3; sha=$4; agent=$5; ready_sandbox=$6; secs=$7
+    safe "$name"; owned_path "$root" "$name"; safe "$agent"; safe "$ready_sandbox"; num "$secs"
+    case "$sha" in *[!0-9a-f]*) exit 2 ;; esac
+    test "${#sha}" -eq 64 || exit 2
+    need sha256sum base64 timeout git sed cat tr grep mkdir rm chmod cp ln env awk
+    if test -e "$root" || test -L "$root"; then printf 'owned root already exists\n' >&2; exit 3; fi
+    umask 077
+    mkdir -m 700 "$root"
+    printf '%s' "$name" > "$root/owner"
+    cd "$root"
+    worker_start=$(stat_field "$$" 22)
+    printf '%s %s %s\n' "$$" "$worker_start" "$name" > worker
+    input=not-cached; ready_ran=false; ready_exit=null; blocked=; cli=; cli_sha=; version=; cleanup_verified=true
+    kit_finish() {
+        result=$?
+        trap - EXIT HUP INT TERM
+        set +e
+        stop_children || { cleanup_verified=false; result=1; }
+        # The readiness sandbox did not exist before; a failed listing is never absence.
+        if "$ready_ran"; then
+            ok=false
+            timeout --foreground -k 5s 60 "$cli" --no-input ls --json < /dev/null > "$root/final.json" 2> /dev/null && ok=true
+            if "$ok" && listed "$root/final.json" "$ready_sandbox"; then
+                timeout --foreground -k 5s 60 "$cli" --no-input rm --force "$ready_sandbox" < /dev/null > /dev/null 2>&1
+                ok=false
+                timeout --foreground -k 5s 60 "$cli" --no-input ls --json < /dev/null > "$root/final.json" 2> /dev/null && ok=true
+            fi
+            if ! "$ok" || listed "$root/final.json" "$ready_sandbox"; then cleanup_verified=false; result=1; fi
+        fi
+        printf '{"schema":1,"mode":"kit-build","name":"%s","input":"%s","blocked":"%s","cli_sha256":"%s","cli_version":"%s","ready_ran":%s,"ready_exit":%s,"cleanup_verified":%s,"stdout":%s,"stderr":%s}\n' \
+            "$name" "$input" "$blocked" "$cli_sha" "$version" "$ready_ran" "$ready_exit" "$cleanup_verified" "$(b64 "$root/ready.stdout")" "$(b64 "$root/ready.stderr")" > "$root/receipt.json"
+        exec 3< "$root/receipt.json"
+        cd /
+        if "$cleanup_verified"; then rm -rf "$root" || result=1; else printf 'release-sbx-linux: retaining kit-build root for reconciliation\n' >&2; fi
+        cat <&3
+        exec 3<&-
+        case "$result" in 0 | 1 | 2) ;; *) result=1 ;; esac
+        exit "$result"
+    }
+    listed() { grep -q "\"$2\"" "$1"; }
+    trap kit_finish EXIT
+    trap 'exit 1' HUP INT TERM
+    exe=$HOME/.cache/awman-release/fixtures/$sha
+    test -f "$exe" || exit 0
+    # Never execute the cache path: copy, chmod 0700, verify the copy.
+    test "$(digest "$exe")" = "$sha" || { blocked='input-digest'; exit 2; }
+    cp "$exe" "$root/awman"
+    chmod 700 "$root/awman"
+    test "$(digest "$root/awman")" = "$sha" || { blocked='input-digest'; exit 2; }
+    input=executed
+    cli=$(cli_path) || { cli=; blocked=sbx-cli-missing; exit 2; }
+    cli_sha=$(digest "$cli")
+    timeout --foreground -k 5s 20 "$cli" --version < /dev/null > "$root/version.out" 2> /dev/null || { blocked=sbx-cli-missing; exit 2; }
+    version=$(parse_version "$root/version.out")
+    timeout --foreground -k 5s 60 "$cli" --no-input ls --json < /dev/null > "$root/pre.json" 2> /dev/null || { blocked=sbx-not-signed-in; exit 2; }
+    if listed "$root/pre.json" "$ready_sandbox"; then blocked=sbx-name-occupied; exit 2; fi
+    mkdir "$root/repo" "$root/awman-home" "$root/bin"
+    test "$(cd "$root/repo" && pwd -P)" = "$root/repo" || { blocked=repo-path; exit 2; }
+    ln -s "$cli" "$root/bin/sbx"
+    printf '%s\n' '{"runtime":{"kind":"sbx"},"agents":{"auth":{"mode":"none","refresh":{"enabled":false}}}}' > "$root/awman-home/config.json"
+    (
+        cd "$root/repo"
+        HOME=$root/repo XDG_CONFIG_HOME=$root/repo
+        export HOME XDG_CONFIG_HOME
+        timeout --foreground -k 5s 30 git init -q
+        timeout --foreground -k 5s 30 git -c user.name=awman-smoke -c user.email=smoke@awman.invalid -c commit.gpgsign=false commit -q --allow-empty -m 'awman kit build'
+    ) < /dev/null > "$root/repo.log" 2>&1 || { blocked=repo; exit 2; }
+    for var in $(env | sed -n 's/^\(AWMAN_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$var"; done
+    unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY GH_TOKEN GITHUB_TOKEN 2> /dev/null || true
+    printf '%s' "$ready_sandbox" > "$root/ready-claim"
+    ready_ran=true
+    if (cd "$root/repo" && PATH="$root/bin:$PATH" AWMAN_HOME="$root/awman-home" timeout --foreground -k 5s "$secs" "$root/awman" ready --agent "$agent" --prepare-only --json < /dev/null > "$root/ready.stdout" 2> "$root/ready.stderr"); then ready_exit=0; else ready_exit=$?; fi
+    exit 0
+    ;;
+builder-stop)
+    # Stops exactly the SBX kit builder (UNVERIFIED name; see release_kit_build.rs).
+    test $# -eq 2 || exit 2
+    case "$2" in sbx-kit-builder) ;; *) exit 2 ;; esac
+    need timeout
+    cli=$(cli_path) || { printf 'sbx is not on the SSH account PATH\n' >&2; exit 2; }
+    timeout --foreground -k 5s 120 "$cli" --no-input stop "$2" < /dev/null > /dev/null 2>&1
+    exit $?
     ;;
 run) ;;
 *) printf 'unknown mode\n' >&2; exit 2 ;;

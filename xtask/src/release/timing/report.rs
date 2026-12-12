@@ -35,12 +35,158 @@ pub(super) fn run(args: &[String]) -> anyhow::Result<ExitCode> {
         // The JSON is meant to be attached to reports: never publish the
         // operator's absolute host paths (login names, state layout).
         relativize_paths(&mut analysis, &paths);
-        serde_json::to_writer_pretty(&mut output, &analysis)?;
+        let mut value = serde_json::to_value(&analysis)?;
+        add_measurement_labels(&mut value);
+        serde_json::to_writer_pretty(&mut output, &value)?;
         writeln!(output)?;
     } else {
         output.write_all(render_text(&analysis).as_bytes())?;
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn add_measurement_labels(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(object) => {
+            if object.contains_key("ms") {
+                let source = object
+                    .get("source")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                let label = match source {
+                    "measured" => "measured",
+                    "source-observed" => "source-observed",
+                    "estimated" | "modelled" => "estimated",
+                    "legacy" => "unavailable",
+                    _ => "unavailable",
+                };
+                object.insert("label".into(), serde_json::Value::String(label.into()));
+            }
+            if let Some(measurement) = object
+                .get("measurement")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+            {
+                let label = match measurement.as_str() {
+                    "measured" => "measured",
+                    "source-observed" => "source-observed",
+                    "estimated" | "modelled" => "estimated",
+                    "legacy" => "unavailable",
+                    _ => "unavailable",
+                };
+                object.insert("label".into(), serde_json::Value::String(label.into()));
+            }
+            for child in object.values_mut() {
+                add_measurement_labels(child);
+            }
+        }
+        serde_json::Value::Array(values) => values.iter_mut().for_each(add_measurement_labels),
+        _ => {}
+    }
+}
+
+/// Compact whole-lineage status for `release-status`. It intentionally reads
+/// the complete state root so a current COMPLETE attempt cannot hide a gap in
+/// a superseded attempt or an earlier invocation.
+pub fn lineage_summary(root: &Path, sample_id: &str) -> String {
+    let ledger = match super::timing::load_ledgers(&[root.to_path_buf()]) {
+        Ok(ledger) => ledger,
+        Err(error) => return format!("timing unavailable: {error:#}"),
+    };
+    let analysis = super::timing::analyze(&ledger, &ValidationOptions::default());
+    let Some(sample) = analysis
+        .samples
+        .iter()
+        .find(|sample| sample.sample_id == sample_id)
+    else {
+        return "timing unavailable: decision lineage has no readable ledger evidence".into();
+    };
+    let version = sample
+        .bindings
+        .iter()
+        .rev()
+        .find_map(|b| b.version.as_deref())
+        .unwrap_or("unknown");
+    let commit = sample
+        .bindings
+        .iter()
+        .rev()
+        .find_map(|b| b.commit.as_deref())
+        .unwrap_or("unknown");
+    let generation = sample
+        .bindings
+        .iter()
+        .rev()
+        .find_map(|b| b.generation)
+        .map(|g| g.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let mut selected_hosts: Vec<String> = ledger
+        .events
+        .iter()
+        .filter(|event| event.sample_id == sample_id && event.name() == "check.inputs-ready")
+        .filter(|event| {
+            event
+                .input
+                .binding
+                .check_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("sbx."))
+        })
+        .map(|event| {
+            let host = event
+                .input
+                .binding
+                .host_id
+                .as_deref()
+                .unwrap_or("selected-host");
+            let destination = event
+                .data_str("destination")
+                .unwrap_or("destination unavailable");
+            format!("{host}={destination}")
+        })
+        .collect();
+    selected_hosts.sort();
+    selected_hosts.dedup();
+    let selected_hosts = if selected_hosts.is_empty() {
+        "unavailable".into()
+    } else {
+        selected_hosts.join(",")
+    };
+    let decision = duration(
+        sample
+            .durations
+            .get(super::timing::stats::field::DECISION_TO_VERIFIED),
+    );
+    let critical = if sample.breakdown == super::timing::Verdict::Complete
+        && sample.critical_path.verdict == super::timing::Verdict::Complete
+    {
+        sample
+            .critical_path
+            .total
+            .ms
+            .map(human_ms)
+            .unwrap_or_else(|| "unavailable".into())
+    } else {
+        format!(
+            "unavailable ({})",
+            sample
+                .reasons
+                .iter()
+                .map(|r| r.code.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    format!(
+        "timing: version={version}; source={commit}; generation={generation}; selected-SBX={selected_hosts}; outcome={}; decision-to-verified={decision}; critical-path={critical}; lineage-breakdown={:?}; cohort={}",
+        sample.outcome,
+        sample.breakdown,
+        if sample.percentile_eligible {
+            "eligible"
+        } else {
+            "UNMEASURED"
+        },
+    )
 }
 
 /// Rewrite every input/diagnostic path relative to the supplied `--ledger`
@@ -104,24 +250,41 @@ fn relativize_paths(a: &mut Analysis, roots: &[PathBuf]) {
 fn duration(value: Option<&DurationValue>) -> String {
     match value {
         Some(d) => match d.ms {
-            Some(ms) => format!("{} ({})", human_ms(ms), d.source.kebab()),
+            Some(ms) => format!("{} ({})", human_ms(ms), measurement_label(d.source)),
             None => match (d.lower_ms, d.upper_ms) {
                 (Some(lo), Some(hi)) => format!(
                     "{}..{} (bounded; {})",
                     human_ms(lo),
                     human_ms(hi),
-                    d.source.kebab()
+                    measurement_label(d.source)
                 ),
                 (Some(lo), None) => {
-                    format!(">={} (lower bound; {})", human_ms(lo), d.source.kebab())
+                    format!(
+                        ">={} (lower bound; {})",
+                        human_ms(lo),
+                        measurement_label(d.source)
+                    )
                 }
                 (None, Some(hi)) => {
-                    format!("<={} (upper bound; {})", human_ms(hi), d.source.kebab())
+                    format!(
+                        "<={} (upper bound; {})",
+                        human_ms(hi),
+                        measurement_label(d.source)
+                    )
                 }
-                _ => "unknown".into(),
+                _ => "unavailable".into(),
             },
         },
-        None => "unknown".into(),
+        None => "unavailable".into(),
+    }
+}
+
+fn measurement_label(measurement: super::timing::Measurement) -> &'static str {
+    match measurement {
+        super::timing::Measurement::Measured => "measured",
+        super::timing::Measurement::SourceObserved => "source-observed",
+        super::timing::Measurement::Estimated | super::timing::Measurement::Modelled => "estimated",
+        super::timing::Measurement::Legacy => "unavailable",
     }
 }
 
@@ -212,6 +375,20 @@ pub(super) fn render_text(a: &Analysis) -> String {
         non_measured
     )
     .unwrap();
+    writeln!(
+        out,
+        "Evidence ledgers: {}",
+        if a.input_files.is_empty() {
+            "unavailable".into()
+        } else {
+            a.input_files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    )
+    .unwrap();
 
     for s in &a.samples {
         writeln!(out, "\nSample {} [{}]", s.sample_id, label(s)).unwrap();
@@ -248,18 +425,31 @@ pub(super) fn render_text(a: &Analysis) -> String {
         )
         .unwrap();
         match s.bindings.iter().rev().find(|b| b.version.is_some()) {
-            Some(b) => writeln!(
-                out,
-                "  release: {} at {} (generation {})",
-                b.version.as_deref().unwrap_or("?"),
-                b.commit
-                    .as_deref()
-                    .map(|c| &c[..c.len().min(12)])
-                    .unwrap_or("?"),
-                b.generation
-                    .map(|g| g.to_string())
-                    .unwrap_or_else(|| "?".into())
-            ),
+            Some(b) => {
+                let generations = s
+                    .bindings
+                    .iter()
+                    .filter_map(|b| b.generation)
+                    .collect::<std::collections::BTreeSet<_>>();
+                writeln!(
+                    out,
+                    "  release: {} at {} (generations {})",
+                    b.version.as_deref().unwrap_or("?"),
+                    b.commit
+                        .as_deref()
+                        .map(|c| &c[..c.len().min(12)])
+                        .unwrap_or("?"),
+                    if generations.is_empty() {
+                        "?".into()
+                    } else {
+                        generations
+                            .iter()
+                            .map(u32::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    }
+                )
+            }
             None => writeln!(out, "  release: unknown (no pinned attempt binding)"),
         }
         .unwrap();
@@ -271,7 +461,7 @@ pub(super) fn render_text(a: &Analysis) -> String {
             .collect();
         writeln!(
             out,
-            "  SBX obligations: {} (destinations: make release-status)",
+            "  SBX obligations: {}",
             if sbx.is_empty() {
                 "unknown (no pinned inventory)".to_string()
             } else {
@@ -279,8 +469,35 @@ pub(super) fn render_text(a: &Analysis) -> String {
             }
         )
         .unwrap();
+        writeln!(
+            out,
+            "  selected SBX hosts: {}",
+            if s.selected_sbx_hosts.is_empty() {
+                "unavailable".to_string()
+            } else {
+                s.selected_sbx_hosts.join(", ")
+            }
+        )
+        .unwrap();
         if !s.stops.is_empty() {
             writeln!(out, "  stops (in order): {}", s.stops.join(" -> ")).unwrap();
+            for attempt in &s.attempts {
+                if attempt.had_failure || attempt.had_block || attempt.had_interruption {
+                    writeln!(
+                        out,
+                        "  elapsed to stop {}: {}",
+                        attempt.attempt_id,
+                        duration(Some(&attempt.time_to_stop))
+                    )
+                    .unwrap();
+                    if let Some(recovery) = &attempt.recovery_command {
+                        writeln!(out, "  recovery command: {recovery}").unwrap();
+                    } else {
+                        writeln!(out, "  recovery command: unavailable").unwrap();
+                    }
+                    writeln!(out, "  verified finish: none for this stopped attempt").unwrap();
+                }
+            }
         }
         writeln!(
             out,
@@ -291,6 +508,9 @@ pub(super) fn render_text(a: &Analysis) -> String {
             if s.recovery { "yes" } else { "no" }
         )
         .unwrap();
+        for job in &s.unacquired_jobs {
+            writeln!(out, "  hosted runner not acquired: {job}").unwrap();
+        }
         for (title, key) in [
             ("admission", super::timing::stats::field::ADMISSION),
             (
@@ -369,10 +589,37 @@ pub(super) fn render_text(a: &Analysis) -> String {
             target(super::timing::NORMAL_PATH_TARGET_MS, true)
         )
         .unwrap();
+        if total.is_some_and(|ms| ms > super::timing::NORMAL_PATH_TARGET_MS) {
+            let largest = s
+                .critical_path
+                .segments
+                .iter()
+                .filter_map(|seg| seg.duration.ms.map(|ms| (ms, seg.label.as_str())))
+                .max_by_key(|(ms, _)| *ms);
+            if let Some((ms, name)) = largest {
+                let share = total
+                    .map(|t| ms as f64 * 100.0 / t.max(1) as f64)
+                    .unwrap_or(0.0);
+                writeln!(out, "  next improvement: largest measured critical-path segment is {name} ({}, {:.1}%)", human_ms(ms), share).unwrap();
+            }
+        }
         writeln!(
             out,
             "  critical path: {} ({})",
-            duration(Some(&s.critical_path.total)),
+            if s.breakdown == super::timing::Verdict::Complete
+                && s.critical_path.verdict == super::timing::Verdict::Complete
+            {
+                duration(Some(&s.critical_path.total))
+            } else {
+                format!(
+                    "unavailable ({})",
+                    s.reasons
+                        .iter()
+                        .map(|r| r.code.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            },
             s.critical_path.verdict.kebab()
         )
         .unwrap();
@@ -600,7 +847,7 @@ mod tests {
             testkit::ExportFixture::Absent,
         );
         let absent = render_text(&analysis(&[absent]));
-        assert!(absent.contains("of which Linux SBX export admission: unknown"));
+        assert!(absent.contains("of which Linux SBX export admission: unavailable"));
 
         // A failed release reports its stop and time to stop, no finish.
         let mut t = verified_with(SbxSelection::LinuxSelected, 300);

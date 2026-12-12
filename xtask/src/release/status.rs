@@ -26,13 +26,39 @@ pub fn advisories(w: &World, ci_workflow: &str) -> Vec<String> {
         .repo()
         .map(|r| r.default_branch)
         .unwrap_or_else(|_| "main".into());
-    let mut out = Vec::new();
+    let mut out = vec!["advisory (not release evidence):".into()];
     match w.forge.get_ref(&format!("heads/{branch}")) {
         Ok(Some(main)) => {
             let latest = w
                 .forge
                 .runs(ci_workflow, &main)
                 .map(|r| r.into_iter().max_by_key(|r| r.id));
+            if let Ok(Some(run)) = &latest {
+                let inventory = w.forge.artifacts(run.id);
+                match inventory {
+                    Ok(artifacts) => {
+                        let expected = crate::manifest::load(&crate::gates::root());
+                        if let Ok(m) = expected {
+                            if let Ok(cells) = crate::manifest::validate::cells(&m, "main") {
+                                let builds = cells
+                                    .into_iter()
+                                    .map(|c| c.build)
+                                    .collect::<std::collections::BTreeSet<_>>();
+                                for build in builds {
+                                    let name = format!("test-inventory-main--{build}");
+                                    if !artifacts.iter().any(|a| a.name == name && !a.expired) {
+                                        out.push(format!("advisory inventory missing: {name} in main run {} ({}; not exact-release CI evidence)", run.id, run.conclusion.as_deref().unwrap_or(&run.status)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => out.push(format!(
+                        "advisory inventory unavailable: main run {} ({})",
+                        run.id, e.code
+                    )),
+                }
+            }
             out.push(format!(
                 "advisory: latest CI at {branch} {}: {} (does not block)",
                 &main[..12.min(main.len())],
@@ -76,6 +102,18 @@ pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> St
         j.generation
     );
     s.push_str(&format!(
+        "release CI (exact commit): {} (run {})\n",
+        if j.ci.verified_sha256.is_some() {
+            "verified evidence"
+        } else {
+            "unfinished"
+        },
+        j.ci.dispatch
+            .run_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "not dispatched".into())
+    ));
+    s.push_str(&format!(
         "  KVM/Docker host: {}\n",
         j.linux_host.as_deref().unwrap_or("not recorded")
     ));
@@ -104,15 +142,29 @@ pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> St
         })
         .next()
     {
+        let recovery = format!(
+            "{}; {}: {}",
+            e.remedy.split("make release").next().unwrap_or(&e.remedy),
+            if super::error::needs_supersede(&e.code) && j.release.seal_sha256.is_none() {
+                "start one new attempt after correcting source/kit evidence"
+            } else {
+                "resume with"
+            },
+            super::run::journal_command(
+                j,
+                super::error::needs_supersede(&e.code) && j.release.seal_sha256.is_none()
+            )
+        );
         s.push_str(&format!(
-            "first error in {p}: [{}] {}\n  recovery: {}\n",
-            e.code, e.message, e.remedy
+            "first error in {p}: [{}] {}\n  recovery: {recovery}\n",
+            e.code, e.message
         ));
     }
     match receipt {
         Ok(()) => s.push_str("verified: evidence/receipt.json is bound to the seal\n"),
         Err(why) if j.release.published => s.push_str(&format!(
-            "published but NOT yet verified ({why}): run make release to finish public verification\n"
+            "published but NOT yet verified ({why}): resume with: {}\n",
+            super::run::journal_command(j, false)
         )),
         Err(_) => {}
     }
@@ -131,6 +183,36 @@ pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> St
                 "  {id}: {status} (no complete verified result yet)\n"
             ));
         }
+    }
+    for (id, n) in &j.native_stage {
+        if j.native.contains_key(id) {
+            continue;
+        }
+        s.push_str(&format!(
+            "  native {id}: {} on {} since {} (allocation {})",
+            if n.stage == "done" {
+                "result awaiting verification"
+            } else {
+                &n.stage
+            },
+            n.host.as_deref().unwrap_or("recorded host"),
+            n.since
+                .map(|d| d.to_rfc3339())
+                .unwrap_or_else(|| "unavailable".into()),
+            n.allocation
+                .as_deref()
+                .map(|a| &a[..a.len().min(12)])
+                .unwrap_or("retained intent")
+        ));
+        for blob in &n.blobs {
+            s.push_str(&format!(
+                "; {} {:.1} MB ({})",
+                blob.role,
+                blob.bytes as f64 / 1_000_000.0,
+                if blob.reused { "cached" } else { "sent" }
+            ));
+        }
+        s.push('\n');
     }
     for (id, n) in &j.native {
         s.push_str(&format!(
@@ -212,6 +294,7 @@ pub fn show(dir: &Path, w: Option<&World>) -> anyhow::Result<std::process::ExitC
     match store.load() {
         Ok(Some(j)) => {
             print!("{}", render(&j, w, receipt_state(&store, &j)));
+            print!("{}", readiness(&store));
             println!(
                 "{}",
                 timing_line(dir, j.timing.as_ref().map(|m| m.sample_id.as_str()))
@@ -229,6 +312,14 @@ pub fn show(dir: &Path, w: Option<&World>) -> anyhow::Result<std::process::ExitC
 /// `timing: <verdict> (<reasons>); …` for the attempt directory, with the
 /// report command. Read-only; a measurement result never changes status.
 pub fn timing_line(dir: &Path, sample_id: Option<&str>) -> String {
+    if let Some(id) = sample_id {
+        let root = dir.parent().unwrap_or(dir);
+        return format!(
+            "{}\n  timing report: cargo xtask release timings --ledger {}",
+            super::timing_report::lineage_summary(root, id),
+            root.display()
+        );
+    }
     let summary = match super::timing::load_ledgers(&[dir.join(super::timing::LEDGER_FILE)]) {
         Ok(ledger) => {
             let mut a =
@@ -248,6 +339,43 @@ pub fn timing_line(dir: &Path, sample_id: Option<&str>) -> String {
         "{summary}\n  timing report: cargo xtask release timings --ledger {}",
         dir.display()
     )
+}
+
+fn readiness(store: &Store) -> String {
+    let Ok(report) = super::util::read_json::<super::preflight::record::PreflightReport>(
+        &store.path("preflight/report.json"),
+    ) else {
+        return String::new();
+    };
+    let mut out = String::from("environment readiness (never candidate evidence):\n");
+    for c in report.checks {
+        let how = match c.how {
+            super::preflight::record::How::ExercisedCached {
+                observed, expires, ..
+            } => format!("exercised (cached, observed {observed}, expires {expires})"),
+            super::preflight::record::How::Exercised => "exercised".into(),
+            super::preflight::record::How::Inspected => "inspected".into(),
+            super::preflight::record::How::NotExercised { reason } => {
+                format!("NOT EXERCISED: {reason}")
+            }
+        };
+        out.push_str(&format!(
+            "  {} on {}: {how} {:?}\n",
+            c.id,
+            c.host.destination.as_deref().unwrap_or(&c.host.role),
+            c.outcome
+        ));
+        if let Some(r) = c.repair {
+            out.push_str(&format!(
+                "    repair {} {}{} (original: {})\n",
+                r.action,
+                r.result,
+                r.refused.map(|s| format!(": {s}")).unwrap_or_default(),
+                c.original_error.unwrap_or_default()
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -52,6 +52,8 @@ pub struct ClaimDoc {
     pub started: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub decided_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at_raw: Option<String>,
 }
 
 pub fn host_name() -> String {
@@ -102,6 +104,7 @@ impl ClaimDoc {
             seal_sha256: j.release.seal_sha256.clone(),
             started: Some(j.started),
             decided_at: j.decided_at,
+            decided_at_raw: j.decided_at_raw.clone(),
         }
     }
 }

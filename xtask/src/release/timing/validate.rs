@@ -262,6 +262,7 @@ pub struct Stop {
     pub outcome: Outcome,
     pub code: Option<String>,
     pub event_id: EventId,
+    pub recovery: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -780,7 +781,27 @@ fn validate_sample(
 
     // ── invocations ────────────────────────────────────────────────────
     let mut invocations: BTreeMap<String, InvocationInfo> = BTreeMap::new();
+    // The decision helper owns a preparation span, not a controller invocation.
+    // Recognize only its exact lineage-bound writer IDs and event vocabulary;
+    // a controller event hidden under such an ID still requires invocation edges.
+    let helper_ids: BTreeSet<_> = events
+        .iter()
+        .filter(|e| {
+            e.invocation_id == format!("prep-{sample_id}")
+                || e.invocation_id == format!("prep-close-{sample_id}")
+        })
+        .map(|e| e.invocation_id.clone())
+        .filter(|id| {
+            events.iter().filter(|e| &e.invocation_id == id).all(|e| {
+                e.attempt_id.is_empty()
+                    && matches!(e.name(), "decision" | "preparation" | "ledger.checkpoint")
+            })
+        })
+        .collect();
     for e in &events {
+        if helper_ids.contains(&e.invocation_id) {
+            continue;
+        }
         let inv = invocations
             .entry(e.invocation_id.clone())
             .or_insert_with(|| InvocationInfo {
@@ -892,6 +913,7 @@ fn validate_sample(
                 outcome: e.input.outcome.unwrap_or(Outcome::Unknown),
                 code: e.input.reason_code.clone(),
                 event_id: e.event_id.clone(),
+                recovery: e.data_str("recovery").map(str::to_string),
             }),
             _ => {}
         }
@@ -901,6 +923,13 @@ fn validate_sample(
         .filter_map(|a| a.supersedes.clone().map(|old| (old, a.id.clone())))
         .collect();
     for (old, new) in links {
+        if !attempts.contains_key(&old) {
+            r.add(
+                reason::LEDGER_HISTORY_LOST,
+                format!("superseded attempt {old} is referenced by {new} but its ledger is absent"),
+                vec![],
+            );
+        }
         if let Some(a) = attempts.get_mut(&old) {
             a.superseded_by.get_or_insert(new);
             a.outcome = Outcome::Superseded;
@@ -923,6 +952,7 @@ fn validate_sample(
                 outcome: Outcome::Interrupted,
                 code: Some("unknown-stop".into()),
                 event_id: String::new(),
+                recovery: None,
             });
         } else if inv.end.is_some()
             && matches!(
@@ -943,6 +973,7 @@ fn validate_sample(
                 outcome: inv.outcome,
                 code: inv.stop_code.clone(),
                 event_id: String::new(),
+                recovery: None,
             });
         }
     }
@@ -976,7 +1007,7 @@ fn validate_sample(
     let mut decision_ats: Vec<DateTime<Utc>> = decisions.iter().filter_map(|e| e.at()).collect();
     decision_ats.sort();
     decision_ats.dedup();
-    let decision = decision_ats.first().copied();
+    let mut decision = decision_ats.first().copied();
     if decisions.is_empty() {
         r.add(
             reason::DECISION_MISSING,
@@ -989,6 +1020,33 @@ fn validate_sample(
             "DECIDED_AT changed within one lineage; the earliest is kept",
             decisions.iter().map(|e| e.event_id.clone()).collect(),
         );
+    }
+    if let Some(version) = events
+        .iter()
+        .rev()
+        .find_map(|e| e.input.binding.version.as_deref())
+    {
+        match decision_record_for(ledger, version, &sample_id) {
+            Ok(Some((_record, source))) if source == "first-invocation" => {
+                decision = None;
+                r.add(
+                    reason::SOURCE_TIME_MISSING,
+                    "decision was first recorded during invocation; preparation and decision-to-publication are unavailable",
+                    decisions.iter().map(|e| e.event_id.clone()).collect(),
+                );
+            }
+            Ok(Some((record, _))) if decision.is_some_and(|d| d != record) => r.add(
+                reason::DECISION_CHANGED,
+                format!("ledger decision differs from durable decision record for {version}"),
+                decisions.iter().map(|e| e.event_id.clone()).collect(),
+            ),
+            Err(()) => r.add(
+                reason::DECISION_CHANGED,
+                format!("durable decision record for {version} is malformed"),
+                decisions.iter().map(|e| e.event_id.clone()).collect(),
+            ),
+            _ => {}
+        }
     }
     let first_admission = intervals
         .iter()
@@ -1287,6 +1345,57 @@ fn validate_sample(
     sample.reasons.extend(structural);
     finalize(&mut sample);
     sample
+}
+
+fn decision_record_for(
+    ledger: &Ledger,
+    version: &str,
+    sample_id: &str,
+) -> Result<Option<(DateTime<Utc>, String)>, ()> {
+    for file in &ledger.paths {
+        let mut parent = file.parent();
+        while let Some(dir) = parent {
+            for prefix in ["production-", "rehearsal-", "disposable-", ""] {
+                let candidate = dir
+                    .join("decisions")
+                    .join(format!("{prefix}{version}.json"));
+                if candidate.exists() {
+                    let bytes = std::fs::read(candidate).map_err(|_| ())?;
+                    let value =
+                        serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|_| ())?;
+                    let recorded_sample =
+                        value.get("sample_id").and_then(|v| v.as_str()).ok_or(())?;
+                    if recorded_sample != sample_id {
+                        continue;
+                    }
+                    if value.get("version").and_then(|v| v.as_str()) != Some(version)
+                        || value.get("schema").and_then(|v| v.as_u64()) != Some(1)
+                    {
+                        return Err(());
+                    }
+                    let raw = value
+                        .get("decided_at_raw")
+                        .and_then(|v| v.as_str())
+                        .ok_or(())?;
+                    let at = DateTime::parse_from_rfc3339(raw).map_err(|_| ())?;
+                    let source = value
+                        .get("source")
+                        .and_then(|v| v.as_str())
+                        .ok_or(())?
+                        .to_string();
+                    if !matches!(
+                        source.as_str(),
+                        "helper" | "operator-supplied" | "first-invocation"
+                    ) {
+                        return Err(());
+                    }
+                    return Ok(Some((at.with_timezone(&Utc), source)));
+                }
+            }
+            parent = dir.parent();
+        }
+    }
+    Ok(None)
 }
 
 /// Derive the independent verdict fields from the collected reasons.
@@ -1617,9 +1726,12 @@ fn required_missing(
             instant("hosted.job.queued", &same),
             format!("hosted.job.queued {id}"),
         );
+        let unacquired = !job.ok() && instant("hosted.job.unacquired", &same);
         need(
-            ivs.iter()
-                .any(|i| i.event == "hosted.job.queue" && i.closed() && same(&i.binding)),
+            unacquired
+                || ivs
+                    .iter()
+                    .any(|i| i.event == "hosted.job.queue" && i.closed() && same(&i.binding)),
             format!("hosted.job.queue {id}"),
         );
         let released_by_produce = b.job_role.as_deref() == Some("validate")
@@ -2406,6 +2518,7 @@ pub(crate) mod testkit {
 mod tests {
     use super::testkit::*;
     use super::*;
+    use awman_test_support::TestSandbox;
 
     fn one(l: &Ledger) -> ValidatedSample {
         let v = validate(l, &ValidationOptions::default());
@@ -2606,6 +2719,107 @@ mod tests {
             assert!(s.endpoint_valid && s.percentile_eligible, "{sel:?}");
             assert_eq!(s.cohort.selection, sel);
         }
+    }
+
+    #[test]
+    fn a_controller_event_cannot_disguise_its_missing_invocation_as_preparation() {
+        let mut tr = verified(SbxSelection::MacOnly);
+        tr.invocation = format!("prep-{}", tr.sample);
+        tr.push(1, EventInput::instant("admission", "attempt.opened"));
+        let s = renumbered(tr);
+        assert!(s.reasons.iter().any(
+            |r| r.code == reason::REQUIRED_EVENT_MISSING && r.message.contains("has no begin")
+        ));
+    }
+
+    #[test]
+    fn an_explicit_unacquired_attempt_does_not_invent_a_queue_interval() {
+        let mut tr = verified(SbxSelection::MacOnly);
+        let mut binding = tr
+            .events
+            .iter()
+            .find(|event| event.name() == "hosted.job.queue")
+            .unwrap()
+            .input
+            .binding
+            .clone();
+        binding.run_attempt = Some(binding.run_attempt.unwrap_or(0) + 1);
+        tr.span(
+            60,
+            61,
+            "hosted",
+            "hosted.job",
+            binding.clone(),
+            Outcome::Blocked,
+            Data::new(),
+        );
+        tr.push(
+            60,
+            EventInput::instant("hosted", "hosted.job.unacquired").with_binding(binding.clone()),
+        );
+        tr.push(
+            59,
+            EventInput::instant("hosted", "hosted.job.queued").with_binding(binding.clone()),
+        );
+        tr.push(
+            62,
+            EventInput::instant("hosted", "hosted.retry").with_binding(binding),
+        );
+        let sample = renumbered(tr);
+        assert_eq!(sample.outcome, SampleOutcome::Verified);
+        assert!(
+            sample.breakdown == Verdict::Complete,
+            "{:#?}",
+            sample.reasons
+        );
+        assert!(sample.percentile_eligible);
+    }
+
+    #[test]
+    fn first_invocation_decision_never_yields_decision_to_publication_eligibility() {
+        let s = TestSandbox::named("release::timing::first-invocation-decision");
+        let mut ledger = verified(SbxSelection::MacOnly).ledger();
+        let version = "v1.2.3";
+        ledger
+            .events
+            .iter_mut()
+            .find(|e| e.name() == "decision")
+            .unwrap()
+            .input
+            .binding
+            .version = Some(version.into());
+        let root = s.root();
+        let decisions = root.join("decisions");
+        std::fs::create_dir_all(&decisions).unwrap();
+        let decision = ledger
+            .events
+            .iter()
+            .find(|e| e.name() == "decision")
+            .unwrap()
+            .at()
+            .unwrap();
+        std::fs::write(
+            decisions.join(format!("production-{version}.json")),
+            serde_json::json!({
+                "schema": 1,
+                "version": version,
+                "decided_at_raw": decision.to_rfc3339(),
+                "decided_at": decision,
+                "recorded_at": decision,
+                "source": "first-invocation",
+                "sample_id": ledger.events[0].sample_id,
+                "head": null,
+                "mode": "production"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        ledger.paths = vec![root.join("attempt/timings.jsonl")];
+        let sample = one(&ledger);
+        assert_eq!(sample.outcome, SampleOutcome::Verified);
+        assert!(!sample.endpoint_valid && !sample.percentile_eligible);
+        assert!(sample.decision.is_none());
+        assert!(codes(&sample).contains(reason::SOURCE_TIME_MISSING));
     }
 
     /// A Linux-selected sample is complete only with a successful export

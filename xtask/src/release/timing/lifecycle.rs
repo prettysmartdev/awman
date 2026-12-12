@@ -117,7 +117,8 @@ pub fn close_invocation(w: &World, inv: &Invocation, result: &Step) {
                 now,
                 EventInput::instant("invocation", "attempt.stop")
                     .with_outcome(outcome)
-                    .with_reason(&stop.code),
+                    .with_reason(&stop.code)
+                    .datum("recovery", stop.remedy.clone()),
             );
         }
     }
@@ -196,6 +197,36 @@ pub fn new_meta(kind: CohortKind, previous: Option<&TimingMeta>) -> Step<TimingM
             ..Default::default()
         },
     })
+}
+
+/// New first-attempt metadata bound to a previously persisted decision
+/// lineage. A successor always keeps the prior sample identity.
+pub fn new_meta_for_decision(
+    kind: CohortKind,
+    previous: Option<&TimingMeta>,
+    decision_sample_id: Option<&str>,
+) -> Step<TimingMeta> {
+    let mut meta = new_meta(kind, previous)?;
+    if previous.is_none() {
+        if let Some(sample_id) = decision_sample_id.filter(|id| !id.is_empty()) {
+            meta.sample_id = sample_id.to_string();
+        }
+    }
+    Ok(meta)
+}
+
+/// Close the helper-created decision-to-first-invocation preparation span.
+/// `None` means the decision was first observed during invocation and no
+/// preparation duration may be claimed.
+pub fn close_preparation(
+    root: &std::path::Path,
+    decision: Option<&super::decision::Decision>,
+    now: DateTime<Utc>,
+) -> Step<()> {
+    if let Some(decision) = decision {
+        super::decision::close_preparation(root, decision, now)?;
+    }
+    Ok(())
 }
 
 /// Snapshot the operator-declared context (design 1.3) beside the ledger
