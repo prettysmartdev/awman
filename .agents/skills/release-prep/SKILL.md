@@ -18,7 +18,7 @@ Use this skill when the user asks to "prepare for release vX.Y.Z", "bump the ver
 7. Write release notes
 8. Write a blog post
 
-Do **not** run `make release` or push any tags. Stop with the prep committed; the maintainer runs `make release-doctor LINUX_HOST=user@host EXERCISE=1` on the release Mac, fixes anything it reports, then runs the one release command.
+Do **not** run `make release` or push any tags. Stop with the prep committed; the maintainer runs `make release-doctor VERSION=vX.Y.Z EXERCISE=1` (with the same `LINUX_HOST` selection as the release) on the release Mac, fixes anything it reports, then runs the one release command.
 
 If a required guest fixture in `ci/gates.toml` is still pending, hand off
 `make fixtures-pin` first. It dispatches the Fixtures workflow, which publishes
@@ -278,7 +278,7 @@ Before finishing, verify:
 - [ ] Builtin protocol compatibility checked against the previous tag and the manifest's pinned predecessor; migration blockers reported, with no release-note waiver
 - [ ] Required guest fixtures have published pins; if one is pending, the maintainer runs `make fixtures-pin` before `make release`
 - [ ] `docs/blog/NNNN-slug.md` created
-- [ ] Hand-off tells the maintainer to run `make release-doctor VERSION=vX.Y.Z LINUX_HOST=user@host EXERCISE=1` on the release Mac and get it passing before `make release`
+- [ ] Hand-off tells the maintainer to run `make release-doctor VERSION=vX.Y.Z EXERCISE=1` on the release Mac, with the same `LINUX_HOST` selection as the release, and get it passing before `make release`
 - [ ] `make release` and `make release-doctor` NOT run, and nothing pushed or tagged (the maintainer does that separately)
 
 ## Hand-off
@@ -289,12 +289,14 @@ on the Apple Silicon release Mac, first the exercised doctor (see
 passes, the release:
 
 ```bash
-make release-doctor VERSION=vX.Y.Z LINUX_HOST=user@host EXERCISE=1
+make release-doctor VERSION=vX.Y.Z EXERCISE=1
 make release VERSION=vX.Y.Z DECIDED_AT=<exact value printed by release-decide>
 ```
 
-Add `LINUX_HOST=user@host` to require the Linux Docker Sandboxes smoke as well,
-and then keep it on every resume. Without it, the saved Linux host (a new clone
+Add `LINUX_HOST=user@host` to both commands to require the Linux Docker
+Sandboxes smoke as well (blocked until
+[#154](https://github.com/prettysmartdev/awman/issues/154) is done), and then
+keep it on every resume. Without it, the saved Linux host (a new clone
 needs `LINUX_HOST` once, or `git config --local awman.release.linuxHost`) serves
 only the KVM and Docker checks. After a release, report its timing as described
 in `AGENTS.md`, using `make release-timings` over the whole state root (add
@@ -307,18 +309,33 @@ kind and SBX selection; below ten eligible samples p50/p95 are `UNMEASURED`.
 ### Release doctor (required, run by the maintainer)
 
 Before `make release`, the maintainer must always run the exercised doctor on
-the Apple Silicon release Mac, from this checkout, with the Linux host:
+the Apple Silicon release Mac, from this checkout, with the same Linux host
+selection the release will use:
 
 ```bash
-make release-doctor VERSION=vX.Y.Z LINUX_HOST=user@host EXERCISE=1
+make release-doctor VERSION=vX.Y.Z EXERCISE=1                      # saved Linux host: KVM and Docker
+make release-doctor VERSION=vX.Y.Z LINUX_HOST=user@host EXERCISE=1 # also Linux Docker Sandboxes
 ```
+
+Passing `LINUX_HOST` explicitly selects the Linux Docker Sandboxes check. That
+check blocks as `pin-pending` until a Linux predecessor is pinned and cached on
+the host ([#154](https://github.com/prettysmartdev/awman/issues/154)), so until
+then use the first form and leave `LINUX_HOST` off `make release` as well. The
+saved host (`git config --local awman.release.linuxHost`) still serves the KVM
+and Docker checks.
 
 The read-only default only inspects and reports `NOT EXERCISED`; it can miss
 problems such as a signed-out `sbx` account that would otherwise stop the
 release in admission. `EXERCISE=1` runs the real bounded operations (container
-lifecycle, KVM access, SBX kit build and Linux SBX OCI export) with verified
-cleanup. Fix everything it reports, rerun it until it passes, and only then run
-`make release`. Add `REPAIR=1` only when the doctor's own output recommends it.
+lifecycle, KVM access, SBX kit build and, when selected, Linux SBX OCI export)
+with verified cleanup. Fix everything it reports, rerun it until it passes, and
+only then run `make release`. Add `REPAIR=1` only when the doctor's own output
+recommends it.
+
+The SBX kit-build exercise runs the pinned predecessor from
+`[previous_release.*]` in `ci/gates.toml` with `runtime.kind=sbx`. If the doctor
+reports that the predecessor itself refuses sbx, the pin is wrong, not the
+host: move it to a published release that supports sbx.
 
 Do not run doctor yourself: it must run on the release Mac against the real
 hosts, and its result is a readiness check, not release evidence. Hand the
