@@ -133,7 +133,7 @@ pub struct ProfileManifest {
     pub history_unavailable: Option<String>,
 }
 pub fn now() -> String {
-    chrono::Utc::now().to_rfc3339()
+    awman_time::Utc::now().to_rfc3339()
 }
 impl ProfileManifest {
     pub fn new(repo: &ProfileRepoBinding, agent: &AgentName, name: &SettingsProfileName) -> Self {

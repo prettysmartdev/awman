@@ -19,7 +19,7 @@ async fn running(id: &'static str) -> (Host, LeaseResource, TerminalHandle) {
     let host = Host::start(
         id,
         Options {
-            mock: MockWorkServer::new().with_lease_ttl(chrono::Duration::minutes(5)),
+            mock: MockWorkServer::new().with_lease_ttl(awman_time::Duration::minutes(5)),
             extra: json!({"daemon":{"features":{"worker":{"pull":{"interaction":"interactive"}}}}}),
             ..Default::default()
         },
@@ -33,7 +33,10 @@ async fn running(id: &'static str) -> (Host, LeaseResource, TerminalHandle) {
     )
     .await;
     let item = host.item("terminal");
-    host.wsp.server().enqueue(item, chrono::Utc::now()).unwrap();
+    host.wsp
+        .server()
+        .enqueue(item, awman_time::Utc::now())
+        .unwrap();
     host.wsp.server().set_terminal("terminal", true, false);
     let lease = awman::command::daemon_api::worker_pull::queue_claim(
         &host.api().api,

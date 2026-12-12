@@ -15,20 +15,24 @@
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
-    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenThread, ResumeThread, CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, THREAD_SUSPEND_RESUME,
+    OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread, WaitForSingleObject,
+    CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME,
 };
 
 /// The job object of one supervised child.
@@ -36,6 +40,16 @@ use windows_sys::Win32::System::Threading::{
 pub(crate) struct Group {
     job: HANDLE,
     pid: u32,
+}
+
+/// Retaining an exited process object prevents its PID being reused while a
+/// complete job membership snapshot is verified.
+struct ProcessHandle(HANDLE);
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        // SAFETY: exclusively owned handle returned by OpenProcess.
+        unsafe { CloseHandle(self.0) };
+    }
 }
 
 // SAFETY: a job-object HANDLE is a kernel handle value usable from any
@@ -144,30 +158,110 @@ impl Group {
     }
 
     pub(crate) fn has_members(&self) -> bool {
-        // SAFETY: zero-initialised C struct, valid handle, correct size.
-        unsafe {
-            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
-            let ok = QueryInformationJobObject(
-                self.job,
-                JobObjectBasicAccountingInformation,
-                &mut info as *mut _ as *mut core::ffi::c_void,
-                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                std::ptr::null_mut(),
-            );
-            ok != 0 && info.ActiveProcesses > 0
+        self.live_members()
+            .map_or(true, |members| !members.is_empty())
+    }
+
+    /// Membership/accounting can retain a terminated process object. Check its
+    /// signaled handle, and confirm job membership to reject a reused PID.
+    pub(crate) fn has_survivors(&self) -> bool {
+        self.live_members()
+            .map_or(true, |members| !members.is_empty())
+    }
+
+    pub(crate) fn survivor_details(&self) -> String {
+        match self.live_members() {
+            Ok(members) if members.is_empty() => {
+                "no live descendants at the follow-up probe".into()
+            }
+            Ok(members) => members.join("; "),
+            Err(error) => format!("job liveness could not be verified: {error}"),
         }
     }
 
-    /// After the leader exits, job accounting can still include its PID.
-    /// Inspect the active IDs so that only a surviving descendant is a leak.
-    pub(crate) fn has_survivors(&self) -> bool {
+    fn live_members(&self) -> std::io::Result<Vec<String>> {
+        for _ in 0..16 {
+            let mut exited = std::collections::BTreeSet::new();
+            let mut retained = Vec::new();
+            let mut live = Vec::new();
+            for pid in self.member_ids()? {
+                // SAFETY: no inherited handle; only synchronization and query
+                // rights for a process named by this owned job.
+                let handle = unsafe {
+                    OpenProcess(
+                        PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        0,
+                        pid,
+                    )
+                };
+                if handle.is_null() {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                        continue; // gone, but not covered by a retained handle
+                    }
+                    return Err(error);
+                }
+                let process = ProcessHandle(handle);
+                let mut member = 0;
+                // SAFETY: owned valid handles and a writable BOOL output.
+                if unsafe { IsProcessInJob(process.0, self.job, &mut member) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if member != 0 {
+                    // SAFETY: process has SYNCHRONIZE access; zero-duration probe.
+                    match unsafe { WaitForSingleObject(process.0, 0) } {
+                        WAIT_OBJECT_0 => {
+                            exited.insert(pid);
+                        }
+                        WAIT_TIMEOUT => {
+                            let mut name = vec![0u16; 32768];
+                            let mut length = name.len() as u32;
+                            // SAFETY: output buffer and size agree, handle valid.
+                            let image = if unsafe {
+                                QueryFullProcessImageNameW(
+                                    process.0,
+                                    0,
+                                    name.as_mut_ptr(),
+                                    &mut length,
+                                )
+                            } != 0
+                            {
+                                String::from_utf16_lossy(&name[..length as usize])
+                            } else {
+                                "<image unavailable>".into()
+                            };
+                            live.push(format!("pid {pid}: {image}"));
+                        }
+                        _ => return Err(std::io::Error::last_os_error()),
+                    }
+                }
+                retained.push(process);
+            }
+            if !live.is_empty() {
+                return Ok(live);
+            }
+            // Keep every observed process handle through the second membership
+            // query, preventing PID reuse. Any newly forked process forces a
+            // fresh pass; an unstable or unreadable job never proves emptiness.
+            let current = self.member_ids()?;
+            if current.iter().all(|pid| exited.contains(pid)) {
+                return Ok(Vec::new());
+            }
+            drop(retained);
+        }
+        Err(std::io::Error::other(
+            "owned job membership did not stabilize",
+        ))
+    }
+
+    fn member_ids(&self) -> std::io::Result<Vec<u32>> {
         let mut slots = 16usize;
         loop {
             let bytes = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
                 + (slots - 1) * std::mem::size_of::<usize>();
             let mut storage = vec![0usize; bytes.div_ceil(std::mem::size_of::<usize>())];
-            // SAFETY: `storage` is aligned for the C struct and has `bytes`
-            // writable bytes, including room for `slots` process IDs.
+            // SAFETY: storage has the alignment and complete variable-length
+            // capacity required by the queried C struct.
             let ok = unsafe {
                 QueryInformationJobObject(
                     self.job,
@@ -178,21 +272,30 @@ impl Group {
                 )
             };
             if ok != 0 {
-                // SAFETY: the successful query initialized the struct and at
-                // most `slots` IDs in the aligned buffer above.
+                // SAFETY: the query initialized the struct in the aligned buffer.
                 let list =
                     unsafe { &*(storage.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
                 let count = list.NumberOfProcessIdsInList as usize;
                 if count <= slots && list.NumberOfAssignedProcesses as usize <= count {
-                    // SAFETY: `count` was bounded by the allocation above.
+                    // SAFETY: count is bounded by the allocation above.
                     let ids =
                         unsafe { std::slice::from_raw_parts(list.ProcessIdList.as_ptr(), count) };
-                    return ids.iter().any(|&id| id != self.pid as usize);
+                    return ids
+                        .iter()
+                        .map(|&id| u32::try_from(id).map_err(std::io::Error::other))
+                        .collect();
+                }
+            } else {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
+                    // ERROR_MORE_DATA
+                    return Err(error);
                 }
             }
             if slots >= 4096 {
-                // An incomplete query cannot prove the group is empty.
-                return self.has_members();
+                return Err(std::io::Error::other(
+                    "owned job process list exceeds its bound",
+                ));
             }
             slots *= 2;
         }

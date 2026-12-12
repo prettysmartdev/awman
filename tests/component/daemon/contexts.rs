@@ -143,7 +143,7 @@ async fn windows_context_api_reads_files_and_refuses_mutations() {
     assert_eq!(meta["items"][0]["size_bytes"], 6);
     assert_eq!(meta["items"][0]["sha256"], digest);
     assert!(meta["next_cursor"].is_null());
-    chrono::DateTime::parse_from_rfc3339(meta["items"][0]["modified_at"].as_str().unwrap())
+    awman_time::DateTime::parse_from_rfc3339(meta["items"][0]["modified_at"].as_str().unwrap())
         .unwrap();
     assert_no_host_path(&s, &listed.bytes);
     for condition in [None, Some(digest.as_str())] {
@@ -279,7 +279,7 @@ async fn keyed_files_round_trip_with_etags_and_preconditions() {
     assert_eq!(items[0]["path"], "a.md");
     assert_eq!(items[0]["size_bytes"], 4);
     assert_eq!(items[0]["sha256"], sha256(b"a.md"));
-    chrono::DateTime::parse_from_rfc3339(items[0]["modified_at"].as_str().unwrap())
+    awman_time::DateTime::parse_from_rfc3339(items[0]["modified_at"].as_str().unwrap())
         .expect("modified_at is RFC 3339");
     let cursor = first["next_cursor"].as_str().expect("a next page");
     let rest = raw(
@@ -600,7 +600,7 @@ async fn start_tracked_command(
         .unwrap();
     worker
         .store
-        .update_command_started(&id, &chrono::Utc::now().to_rfc3339())
+        .update_command_started(&id, &awman_time::Utc::now().to_rfc3339())
         .unwrap();
     let attempt = worker.store.get_command(&id).unwrap().unwrap().attempt;
     let session = worker

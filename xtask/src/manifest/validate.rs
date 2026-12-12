@@ -1,6 +1,6 @@
 use super::*;
 use anyhow::{bail, ensure, Context, Result};
-use chrono::NaiveDate;
+use awman_time::NaiveDate;
 use std::collections::{BTreeMap, BTreeSet};
 #[path = "policy.rs"]
 mod policy;

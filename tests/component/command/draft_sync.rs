@@ -1013,6 +1013,13 @@ mod linear_sync {
             Self::with_body(id, None).await
         }
         async fn with_body(id: &'static str, body: Option<&str>) -> Self {
+            Self::with_initial_draft(id, body, None).await
+        }
+        async fn with_initial_draft(
+            id: &'static str,
+            body: Option<&str>,
+            initial_draft: Option<&[u8]>,
+        ) -> Self {
             let mut sandbox = support::sandbox(id);
             let api = LinearFake::start(&sandbox).await;
             api.configure(&mut sandbox);
@@ -1034,6 +1041,12 @@ mod linear_sync {
             let paths = resolver.work_item_draft_paths(None, &sandbox.work(), uuid::Uuid::new_v4());
             let draft = WorkItemDraft::create(paths, &issue.body).unwrap();
             let path = draft.paths().host_path.clone();
+            if let Some(bytes) = initial_draft {
+                // Fault injection must be complete before the polling reader
+                // starts; a concurrent rename can correctly refuse the old
+                // descriptor's link count before it examines the new bytes.
+                awman::data::fs::config_file::write_config_bytes_atomically(&path, bytes).unwrap();
+            }
             let (running, events) = DraftSync::start(DraftSyncRequest {
                 draft,
                 seeded_body: issue.body.clone(),
@@ -1050,7 +1063,15 @@ mod linear_sync {
             }
         }
         fn edit(&self, text: &str) {
-            std::fs::write(&self.path, text).unwrap();
+            self.replace_draft(text.as_bytes());
+        }
+        fn replace_draft(&self, bytes: &[u8]) {
+            // Retry/conflict tests need a complete editor save. Truncating the
+            // live inode races the polling reader and correctly emits a read
+            // warning before the upload warning that these tests assert.
+            // Reuse the production writer's bounded Windows rename handling:
+            // a reader may briefly prevent replacing the old destination.
+            awman::data::fs::config_file::write_config_bytes_atomically(&self.path, bytes).unwrap();
         }
         fn updates(&self) -> usize {
             self.api
@@ -1071,9 +1092,30 @@ mod linear_sync {
                 .unwrap()
                 .unwrap()
             {
-                DraftSyncEvent::Warning { message } => message,
+                DraftSyncEvent::Warning { message } => {
+                    self.sandbox.note("last_draft_warning", &message);
+                    message
+                }
                 other => panic!("{other:?}"),
             }
+        }
+        async fn provider_warning(&mut self) -> String {
+            tokio::time::timeout(LIMIT, async {
+                loop {
+                    let warning = self.warning().await;
+                    // Read refusals during a real editor rename are a
+                    // separate boundary, asserted explicitly below. Record
+                    // them while awaiting the provider response, with one
+                    // overall deadline and no retry of the upload operation.
+                    if warning.starts_with("Skipping draft read:") {
+                        self.sandbox.note("transient draft read", &warning);
+                        continue;
+                    }
+                    break warning;
+                }
+            })
+            .await
+            .expect("provider response after a stable draft read")
         }
         async fn finish(self) {
             assert!(self.running.is_none(), "settle sync before closing tracker");
@@ -1090,6 +1132,46 @@ mod linear_sync {
             "description":description,"url":"https://linear.app/acme/issue/ENG-123/some-title",
             "team":{"id":linear::TEAM_ID,"key":linear::TEAM_KEY,"name":linear::TEAM_NAME}
         }}}})
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejected_read_warns_before_upload_and_atomic_save_resumes_sync() {
+        let mut f = LinearDraft::with_initial_draft("command::draft_sync::linear_sync::rejected_read_warns_before_upload_and_atomic_save_resumes_sync", None, Some(&[0xff])).await;
+        f.api.script(
+            "AwmanIssueUpdate",
+            Reply::WithHeaders(429, vec![("Retry-After".into(), "2".into())], json!({})),
+        );
+        let warning = f.warning().await;
+        assert!(warning.contains("not valid UTF-8"), "{warning}");
+        assert_eq!(f.updates(), 0, "an unsafe read never reaches the provider");
+        #[cfg(unix)]
+        {
+            let alias = f.path.with_extension("fixture-hardlink");
+            std::fs::hard_link(&f.path, &alias).unwrap();
+            let warning = f.warning().await;
+            assert!(warning.contains("more than one hard link"), "{warning}");
+            assert_eq!(f.updates(), 0, "a linked draft never reaches the provider");
+            std::fs::remove_file(alias).unwrap();
+        }
+        f.edit("Complete saved version");
+        let warning = f.provider_warning().await;
+        assert!(warning.contains("rate limit"), "{warning}");
+        assert_eq!(f.updates(), 1);
+        let outcome = f
+            .running
+            .take()
+            .unwrap()
+            .stop()
+            .await
+            .unwrap()
+            .final_upload()
+            .await
+            .unwrap();
+        assert!(outcome.uploaded);
+        assert_eq!(outcome.issue.unwrap().body, "Complete saved version");
+        assert_eq!(f.updates(), 2);
+        assert!(!f.path.exists());
+        f.finish().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1181,26 +1263,22 @@ mod linear_sync {
         f.api
             .script("AwmanIssueUpdate", Reply::Json(503, json!({})));
         f.edit("First version");
-        // A poll can meet the fixture's in-place edit. Its recoverable read
-        // warning is not the provider response this boundary waits for.
-        let warning = tokio::time::timeout(LIMIT, async {
-            loop {
-                let warning = f.warning().await;
-                if warning.starts_with("Skipping draft read:") {
-                    f.sandbox.note("transient draft read", &warning);
-                    continue;
-                }
-                break warning;
-            }
-        })
-        .await
-        .expect("provider response after a stable draft read");
+        let warning = f.provider_warning().await;
         assert!(warning.contains("rate limit"), "{warning}");
-        let limited_at = tokio::time::Instant::now();
+        let limited_at = f.api.requests().last().unwrap().observed_at;
         f.edit("Newest version");
         assert_eq!(f.updates(), 1, "no immediate retry or loop");
         f.wait_updates(2).await;
-        assert!(limited_at.elapsed() >= Duration::from_millis(1800));
+        let updates: Vec<_> = f
+            .api
+            .requests()
+            .into_iter()
+            .filter(|request| request.operation == "AwmanIssueUpdate")
+            .collect();
+        assert!(
+            updates[1].observed_at.duration_since(limited_at) >= Duration::from_secs(2),
+            "the actual retry request must respect Retry-After even if warning delivery is delayed"
+        );
         // The final upload bypasses delay but still fetches and checks the remote.
         f.api.edit(linear::ISSUE_ID, |issue| {
             issue.description = Some("Competing edit during retry".into())
@@ -1236,7 +1314,7 @@ mod linear_sync {
         f.api
             .script("AwmanIssueUpdate", Reply::Json(503, json!({})));
         f.edit("Retry me");
-        assert!(f.warning().await.contains("Draft upload failed"));
+        assert!(f.provider_warning().await.contains("Draft upload failed"));
         f.wait_updates(2).await;
         let outcome = f
             .running
@@ -1288,7 +1366,10 @@ mod linear_sync {
             .unwrap_err()
             .to_string()
             .contains("malformed GraphQL response"));
-        assert!(f.warning().await.contains("malformed GraphQL response"));
+        assert!(f
+            .provider_warning()
+            .await
+            .contains("malformed GraphQL response"));
         assert_eq!(f.updates(), 0);
         assert_eq!(
             f.api
@@ -1314,7 +1395,7 @@ mod linear_sync {
             ),
         );
         f.edit("Rate limited live edit");
-        assert!(f.warning().await.contains("Draft upload failed"));
+        assert!(f.provider_warning().await.contains("Draft upload failed"));
         let stopped = f.running.take().unwrap().stop().await.unwrap();
         f.edit("Latest final version");
         let before = f.api.requests().len();

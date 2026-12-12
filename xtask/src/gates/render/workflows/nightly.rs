@@ -52,51 +52,123 @@ const HEAD: &str = r####"  full:
       actions: read
       pull-requests: read
 
-  flake-hunt:
-    name: Flake hunt (shuffled, repeated, under CPU contention)
+  flake-repeat:
+    name: Flake repetition ${{ matrix.run }} (shuffled, under CPU contention)
+    needs: full
     runs-on: @@RUNS_ON@@
     timeout-minutes: 60
-    permissions:
-      contents: read
-      issues: write
-    env:
-      RUNS: "5"
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2, 3, 4, 5]
+    services:
+      registry:
+        image: registry:2.8.3
+        ports:
+          - 5000:5000
     steps:
 @@CHECKOUT@@
 @@RUST@@
-      - name: Install the pinned test runner and a CPU stressor
+      - name: Install the pinned test runner and explicit boundary resources
         run: |
           cargo xtask test install-runner
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends stress-ng
-      - name: Build the archive once
-        run: cargo xtask test archive --build linux-x64-default --out archive
-      - name: Repeat the tiers with a recorded shuffle seed under contention
+          sudo apt-get install -y --no-install-recommends stress-ng openssh-server perl
+          cargo xtask fixtures fetch --tier boundary
+          cargo xtask ci sweep --init
+      - name: Prepare public Docker bases before contention
+        env:
+          REPETITION: ${{ matrix.run }}
+        run: bash ci/docker-mirror.sh prepare "flake/run$REPETITION"
+      - name: Reuse the full gate's exact test archive for every repetition
+        uses: @@DOWNLOAD@@
+        with:
+          name: test-archive-nightly-gate-linux-x64-default
+          path: archive
+      - name: Verify the downloaded archive
+        env:
+          ARCHIVE_SHA256: ${{ needs.full.outputs.linux_x64_default_archive_sha256 }}
+          EXPECTED_SHA256: ${{ needs.full.outputs.linux_x64_default_expected_sha256 }}
+          BINARY_SHA256: ${{ needs.full.outputs.linux_x64_default_binary_sha256 }}
+        run: |
+          cargo xtask ci digest verify --file archive/digests.json \
+            --expect "archive=$ARCHIVE_SHA256" \
+            --expect "expected=$EXPECTED_SHA256" \
+            --expect "binary=$BINARY_SHA256"
+      - name: Run every hosted tier once with a recorded shuffle seed under contention
+        env:
+          REPETITION: ${{ matrix.run }}
+          AWMAN_TEST_HOST_RESOURCES: docker=unix:///var/run/docker.sock,local-registry=127.0.0.1:5000,git-transports,offline
         run: |
           stress-ng --cpu "$(nproc)" --cpu-load 90 --timeout 55m --quiet &
           stress_pid=$!
-          status=0
-          mkdir -p flake
-          for run in $(seq 1 "$RUNS"); do
-            seed="$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
-            echo "run $run seed $seed" | tee -a flake/seeds.txt
-            cargo xtask test run --tier unit --tier component --tier boundary \
-              --build linux-x64-default --archive archive/test-archive-linux-x64-default.tar.zst \
-              --shuffle-seed "$seed" --evidence-dir "flake/run$run" || status=1
-          done
-          kill "$stress_pid" 2>/dev/null || true
-          exit "$status"
-      - name: Report intermittent failures
+          cleanup() { kill "$stress_pid" 2>/dev/null || true; wait "$stress_pid" 2>/dev/null || true; }
+          trap cleanup EXIT
+          mkdir -p "flake/run$REPETITION"
+          seed="$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
+          echo "run $REPETITION seed $seed" | tee "flake/run$REPETITION/seed.txt"
+          bash tools/ci-test-home.sh cargo xtask test run --tier unit --tier component --tier boundary \
+            --build linux-x64-default --archive archive/test-archive-linux-x64-default.tar.zst \
+            --shuffle-seed "$seed" --evidence-dir "flake/run$REPETITION"
+      - name: Sweep owned resources
+        if: ${{ always() }}
+        run: cargo xtask ci sweep
+      - name: Restore the runner Docker registry configuration
+        if: ${{ always() }}
+        run: bash ci/docker-mirror.sh cleanup
+      - name: Record setup failures even if no test invocation started
+        if: ${{ always() }}
+        env:
+          REPETITION: ${{ matrix.run }}
+          RESULT: ${{ job.status }}
+        run: |
+          mkdir -p "flake/run$REPETITION"
+          printf 'source=%s\nrun=%s\nattempt=%s\nrepetition=%s\njob_status=%s\n' \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$REPETITION" "$RESULT" \
+            > "flake/run$REPETITION/preparation.txt"
+      - name: Retain every repetition including incomplete and blocked evidence
+        if: ${{ always() }}
+        uses: @@UPLOAD@@
+        with:
+          name: flake-repetition-${{ matrix.run }}-${{ github.sha }}
+          path: flake
+          if-no-files-found: error
+          retention-days: 30
+
+  flake-hunt:
+    name: Flake hunt (all five complete repetitions)
+    needs: flake-repeat
+    if: ${{ always() }}
+    runs-on: @@RUNS_ON@@
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+@@CHECKOUT@@
+@@RUST@@
+      - name: Download all repetition evidence
+        uses: @@DOWNLOAD@@
+        with:
+          pattern: flake-repetition-*-${{ github.sha }}
+          path: flake
+          merge-multiple: true
+      - name: Report raw failures and require five complete inventories
         id: report
         if: ${{ always() }}
-        run: cargo xtask ci flake-report --in flake --out flake/report.md >> "$GITHUB_STEP_SUMMARY"
+        run: cargo xtask ci flake-report --in flake --out flake/report.md --runs 5 >> "$GITHUB_STEP_SUMMARY"
+      - name: Require every stress job to have succeeded
+        if: ${{ always() }}
+        env:
+          REPEATED_RESULT: ${{ needs.flake-repeat.result }}
+        run: test "$REPEATED_RESULT" = success
       - name: Open an issue with the failure record
-        if: ${{ failure() && steps.report.outcome == 'failure' }}
+        if: ${{ failure() && steps.report.outcome == 'failure' && github.ref == 'refs/heads/main' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh issue create --repo "$GITHUB_REPOSITORY" \
-            --title "Nightly flake hunt: intermittent test failure ($(date -u +%F))" \
+            --title "Nightly flake hunt: incomplete or failing tests ($(date -u +%F))" \
             --label flaky-test \
             --body-file flake/report.md
       - name: Upload the flake evidence and failure records
@@ -105,7 +177,7 @@ const HEAD: &str = r####"  full:
         with:
           name: flake-hunt-${{ github.sha }}
           path: flake
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 30
 
   seeded-defects:
@@ -341,6 +413,7 @@ pub fn render(m: &Manifest) -> Result<String> {
             ),
             ("RUST", &indent(&rust(&linux.toolchain, &[]), 6)),
             ("UPLOAD", UPLOAD),
+            ("DOWNLOAD", DOWNLOAD),
         ],
     ));
     let artifact_jobs = artifacts(m)?;
@@ -392,6 +465,9 @@ fn artifacts(m: &Manifest) -> Result<(Vec<String>, String)> {
         if b.features == "builtin" {
             text.push_str(&format!("      - name: Verified payload\n        run: bash tools/msb-payloads/fetch.sh {}\n", p.triple));
         }
+        if p.triple == "aarch64-apple-darwin" {
+            text.push_str("      - name: Prepare digest-verified predecessor fixtures before going offline\n        run: cargo xtask fixtures fetch --tier artifact\n");
+        }
         let cargo = a["cargo"]
             .as_array()
             .expect("cargo")
@@ -407,7 +483,7 @@ fn artifacts(m: &Manifest) -> Result<(Vec<String>, String)> {
             text.push_str(&format!("      - name: Sign once before validation\n        run: bash tools/macos-sign.sh {binary}\n"));
         }
         if p.triple.contains("windows") {
-            text.push_str(&format!("      - name: Exact executable contracts with verified firewall\n        shell: pwsh\n        run: |\n          cargo xtask test install-runner\n          $digest = (Get-FileHash -Algorithm SHA256 {binary}).Hash.ToLowerInvariant()\n          ./ci/artifact-offline.ps1 -Artifact {binary} -Sha256 $digest -Build {build} -Suites '{suites}' -Evidence evidence\n"));
+            text.push_str(&format!("      - name: Exact executable contracts with verified firewall\n        shell: pwsh\n        run: |\n          cargo xtask test install-runner\n          if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n          $digest = (Get-FileHash -Algorithm SHA256 {binary}).Hash.ToLowerInvariant()\n          ./ci/artifact-offline.ps1 -Artifact {binary} -Sha256 $digest -Build {build} -Suites '{suites}' -Evidence evidence\n"));
         } else {
             text.push_str(&format!("      - name: Exact executable contracts\n        run: |\n          cargo xtask test install-runner\n          digest=\"$(shasum -a 256 {binary} | cut -d' ' -f1)\"\n          AWMAN_TEST_HOST_RESOURCES=offline cargo xtask test run --suite {suites} --build {build} --artifact \"$PWD/{binary}\" --artifact-sha256 \"$digest\" --evidence-dir evidence\n"));
         }
@@ -440,6 +516,38 @@ fn sandbox_coverage(m: &Manifest) -> Result<String> {
 
 #[cfg(test)]
 mod sbx_tests {
+    #[test]
+    fn stress_prepares_bases_before_contention_and_always_restores_runner_policy() {
+        let m = crate::manifest::load(&crate::gates::root()).unwrap();
+        let workflow = super::render(&m).unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&workflow).unwrap();
+        let job = &yaml["jobs"]["flake-repeat"];
+        assert_eq!(job["timeout-minutes"].as_u64(), Some(60));
+        assert_eq!(
+            job["strategy"]["matrix"]["run"]
+                .as_sequence()
+                .unwrap()
+                .len(),
+            5
+        );
+        let steps = job["steps"].as_sequence().unwrap();
+        let position = |name: &str| {
+            steps
+                .iter()
+                .position(|step| step["name"].as_str() == Some(name))
+                .unwrap()
+        };
+        let prepare = position("Prepare public Docker bases before contention");
+        let stress =
+            position("Run every hosted tier once with a recorded shuffle seed under contention");
+        let restore = position("Restore the runner Docker registry configuration");
+        assert!(prepare < stress && stress < restore);
+        assert_eq!(steps[restore]["if"].as_str(), Some("${{ always() }}"));
+        let command = steps[stress]["run"].as_str().unwrap();
+        assert!(command.contains("--cpu-load 90 --timeout 55m"));
+        assert!(command.contains("--tier unit --tier component --tier boundary"));
+    }
+
     #[test]
     fn provisioned_sbx_cell_has_all_grants_private_inputs_and_verified_payload() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

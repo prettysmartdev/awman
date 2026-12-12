@@ -56,9 +56,9 @@ pub(in crate::backend) struct CloudVolume {
     #[serde(default)]
     pub labels: std::collections::BTreeMap<String, String>,
     /// Creation timestamp.
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: awman_time::DateTime<awman_time::Utc>,
     /// Last modification timestamp.
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub updated_at: awman_time::DateTime<awman_time::Utc>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,11 +78,11 @@ struct CloudFileInfo {
     gid: u32,
     readonly: bool,
     #[serde(default)]
-    accessed_at: Option<chrono::DateTime<chrono::Utc>>,
+    accessed_at: Option<awman_time::DateTime<awman_time::Utc>>,
     #[serde(default)]
-    modified_at: Option<chrono::DateTime<chrono::Utc>>,
+    modified_at: Option<awman_time::DateTime<awman_time::Utc>>,
     #[serde(default)]
-    created_at: Option<chrono::DateTime<chrono::Utc>>,
+    created_at: Option<awman_time::DateTime<awman_time::Utc>>,
 }
 
 #[derive(Deserialize)]

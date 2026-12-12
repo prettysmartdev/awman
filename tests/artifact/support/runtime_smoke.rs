@@ -181,7 +181,7 @@ pub fn smoke(runtime: &str, id: &'static str) {
     }
     assert!(!r.armed, "reservation was already consumed");
     assert!(
-        chrono::DateTime::parse_from_rfc3339(&r.deadline).unwrap() > chrono::Utc::now(),
+        awman_time::DateTime::parse_from_rfc3339(&r.deadline).unwrap() > awman_time::Utc::now(),
         "runtime reservation expired"
     );
     let cli = Cli {

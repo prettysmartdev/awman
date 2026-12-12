@@ -4,7 +4,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
 pub fn create(m: &Manifest) -> Result<Value> {
-    crate::manifest::validate::validate(m, chrono::Utc::now().date_naive())?;
+    crate::manifest::validate::validate(m, awman_time::Utc::now().date_naive())?;
     let mut assets = Vec::new();
     for asset in &m.release.assets {
         let (id, b) = m

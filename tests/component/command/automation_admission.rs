@@ -115,7 +115,7 @@ impl Rig {
         db.insert_session(
             session.as_str(),
             "/fixture",
-            &chrono::Utc::now().to_rfc3339(),
+            &awman_time::Utc::now().to_rfc3339(),
         )
         .unwrap();
         db.insert_running_lease_command(command.as_str(), session.as_str(), "chat", "[]", false)
@@ -543,7 +543,7 @@ async fn idle_chat_creates_no_turn_and_closes_with_one_final_publication() {
         status: awman::data::command_status::CommandStatus::Done,
         exit_code: 0,
         result_json: serde_json::to_string(&result).unwrap(),
-        finished_at: chrono::Utc::now().to_rfc3339(),
+        finished_at: awman_time::Utc::now().to_rfc3339(),
     };
     assert!(rig
         .store

@@ -85,7 +85,7 @@ fn fixture(id: &'static str) -> Fixture {
 }
 
 fn task(name: &str, root: &Path) -> Task {
-    let now = chrono::Utc::now();
+    let now = awman_time::Utc::now();
     Task {
         id: TaskId::new(),
         name: name.into(),

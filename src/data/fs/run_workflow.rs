@@ -3,7 +3,7 @@
 //! Callers pass a run row, never a path supplied by a client. This keeps the
 //! persisted path and its identity checks together at the filesystem boundary.
 
-use chrono::Duration;
+use awman_time::Duration;
 use serde::{Deserialize, Serialize};
 
 use std::path::Path;
@@ -304,7 +304,7 @@ mod tests {
     use super::*;
     use crate::data::fs::task_store::RunPhase;
     use crate::data::ids::TaskId;
-    use chrono::{DateTime, TimeZone, Utc};
+    use awman_time::{DateTime, TimeZone, Utc};
 
     fn run(path: Option<std::path::PathBuf>, status: RunStatus) -> Run {
         let started_at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();

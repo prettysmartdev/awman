@@ -2,8 +2,8 @@
 
 use std::io;
 
-use bincode::config;
-use serde::{Serialize, de::DeserializeOwned};
+use bincode_next::config;
+use serde::{de::DeserializeOwned, Serialize};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -46,6 +46,16 @@ impl io::Write for BoundedWriter {
     }
 }
 
+// The codec's std-I/O adapter buffers and flushes on Drop. Use its direct
+// writer interface so a final budget/write error is returned to the caller.
+impl bincode_next::enc::write::Writer for BoundedWriter {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), bincode_next::error::EncodeError> {
+        let index = self.bytes.len();
+        io::Write::write_all(self, bytes)
+            .map_err(|inner| bincode_next::error::EncodeError::Io { inner, index })
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
@@ -61,7 +71,7 @@ pub(crate) fn encode<T: Serialize>(kind: &[u8; 8], state: &T, limit: usize) -> i
     };
     writer.bytes.extend_from_slice(kind);
     writer.bytes.extend_from_slice(&SCHEMA.to_le_bytes());
-    if let Err(error) = bincode::serde::encode_into_std_write(state, &mut writer, config) {
+    if let Err(error) = bincode_next::serde::encode_into_writer(state, &mut writer, config) {
         if writer.exceeded {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -126,7 +136,7 @@ fn decode_tier<const L: usize, T: DeserializeOwned>(bytes: &[u8]) -> io::Result<
         .with_little_endian()
         .with_fixed_int_encoding()
         .with_limit::<L>();
-    bincode::serde::decode_from_slice(bytes, config).map_err(invalid_data)
+    bincode_next::serde::decode_from_slice(bytes, config).map_err(invalid_data)
 }
 
 fn invalid_data(error: impl std::fmt::Display) -> io::Error {
@@ -172,11 +182,9 @@ mod tests {
         let state = vec![7u8; 5 * MIB];
 
         let error = encode(KIND, &state, DEFAULT_LIMIT).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("snapshots.max_filesystem_state_mib")
-        );
+        assert!(error
+            .to_string()
+            .contains("snapshots.max_filesystem_state_mib"));
 
         for limit in [8 * MIB, 4095 * MIB] {
             let encoded = encode(KIND, &state, limit).unwrap();

@@ -112,7 +112,7 @@ struct Fixture {
 impl Fixture {
     fn new(test: &'static str) -> Self {
         let sandbox = support::sandbox(test);
-        let now = chrono::Utc::now();
+        let now = awman_time::Utc::now();
         let task = Task {
             id: TaskId::new(),
             name: "task".into(),
@@ -190,7 +190,7 @@ impl Fixture {
             rows: 24,
             state: TerminalState::Open,
             exit_code: None,
-            created_at: chrono::Utc::now(),
+            created_at: awman_time::Utc::now(),
             allow_remote_input: false,
         });
         id

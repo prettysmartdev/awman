@@ -101,8 +101,8 @@ impl QueueCommand {
                 labels: item.labels,
                 priority: item.priority,
                 age_ms: item.age_ms,
-                enqueued_at: chrono::Utc::now()
-                    - chrono::Duration::milliseconds(item.age_ms.min(i64::MAX as u64) as i64),
+                enqueued_at: awman_time::Utc::now()
+                    - awman_time::Duration::milliseconds(item.age_ms.min(i64::MAX as u64) as i64),
                 for_you: item.for_you,
             })
             .collect();

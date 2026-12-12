@@ -215,7 +215,7 @@ fn select<'m>(m: &'m Manifest, o: &Options, build: &str) -> Result<Vec<(&'m str,
 
 /// True when some gate places `suite` on `build`. A suite that no gate places
 /// on any build (tier-only suites such as soak) is accepted on every build.
-fn suite_runs_on_build(m: &Manifest, suite: &str, build: &str) -> bool {
+pub(crate) fn suite_runs_on_build(m: &Manifest, suite: &str, build: &str) -> bool {
     let mut placed = false;
     for gate in m.gates.values() {
         for cell in &gate.cells {
@@ -344,7 +344,7 @@ pub(crate) fn package_features(features: &[String], package: &str) -> Vec<String
             .filter(|feature| match *feature {
                 "guest-drivers" => package == "awman-cli",
                 "builtin-runtime" => {
-                    !["awman-test-support", "awman-wsp", "xtask"].contains(&package)
+                    !["awman-test-support", "awman-wsp", "awman-time", "xtask"].contains(&package)
                 }
                 _ => true,
             })
@@ -574,7 +574,10 @@ fn run_suites(root: &Path, o: &Options) -> Result<ExitCode> {
                 .env(&m.test_env["artifact_sha256"], digest);
         }
         if let Some(dir) = &o.evidence_dir {
-            command.env(&m.test_env["evidence"], dir);
+            // Cargo/nextest runs each binary from its package directory. A
+            // relative path would strand failure records below that directory
+            // instead of beside the run.json and JUnit we actually upload.
+            command.env(&m.test_env["evidence"], std::path::absolute(dir)?);
         }
         let expected = if let Some(dir) = o
             .evidence_dir
@@ -1159,7 +1162,7 @@ mod tests {
                 ["--features", "builtin-runtime"]
             );
         }
-        for package in ["awman-test-support", "awman-wsp", "xtask"] {
+        for package in ["awman-test-support", "awman-wsp", "awman-time", "xtask"] {
             assert!(package_features(builtin, package).is_empty());
         }
         let unknown = ["--no-default-features", "--features", "future-feature"].map(String::from);

@@ -1,2 +1,4 @@
 # Generated contracts, scripts and source hashes use the same bytes on every OS.
 * text=auto eol=lf
+# Reproducible patches must retain upstream removed/context-line whitespace.
+third_party/**/upstream.diff -whitespace

@@ -269,10 +269,10 @@ impl Fixture {
         let task: Task = serde_json::from_value(serde_json::json!({
             "id": TaskId::new(), "name": "selected-task", "description": "fixture",
             "repo_scope": sandbox.work(), "mount_scope": "directory", "overlays": [],
-            "interval_secs": 60, "status": "active", "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now()
+            "interval_secs": 60, "status": "active", "created_at": awman_time::Utc::now(), "updated_at": awman_time::Utc::now()
         })).unwrap();
         let run: Run = serde_json::from_value(serde_json::json!({
-            "id": RunId::new(), "task_id": task.id, "status": "running", "started_at": chrono::Utc::now()
+            "id": RunId::new(), "task_id": task.id, "status": "running", "started_at": awman_time::Utc::now()
         })).unwrap();
         let dir = sandbox.sock_dir().join("f");
         crate::data::fs::private_files::create_private_dir(&dir).unwrap();
@@ -357,10 +357,27 @@ impl Fixture {
 }
 
 fn wait(app: &mut App, label: &str, predicate: impl Fn(&App) -> bool) {
-    awman_test_support::wait_for(label, Duration::from_secs(8), || {
-        app.tick_all_tabs();
-        predicate(app).then_some(())
-    });
+    let last = std::cell::RefCell::new(String::new());
+    awman_test_support::wait_for_with(
+        label,
+        Duration::from_secs(8),
+        || {
+            app.tick_all_tabs();
+            let tab = app.active_tab();
+            *last.borrow_mut() = format!(
+                "slots={:?}, phase={:?}, cancelled={}, result_receiver={}, generation={:?}, status={:?}, status_bar={:?}",
+                tab.container_slots.iter().map(|slot| &slot.step_name).collect::<Vec<_>>(),
+                tab.execution_phase,
+                tab.shared.command_cancel.is_cancelled(),
+                tab.command_result_rx.is_some(),
+                tab.squad.as_ref().and_then(|state| state.attach_session.current_generation()),
+                status(app),
+                app.status_bar.text,
+            );
+            predicate(app).then_some(())
+        },
+        || last.borrow().clone(),
+    );
 }
 fn status(app: &App) -> String {
     app.active_tab()

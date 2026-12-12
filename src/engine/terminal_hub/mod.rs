@@ -14,7 +14,7 @@ mod subscription;
 
 use std::sync::{Arc, Mutex, Weak};
 
-use chrono::Utc;
+use awman_time::Utc;
 use tokio::sync::broadcast;
 
 use crate::data::ids::TerminalId;

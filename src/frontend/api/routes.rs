@@ -56,7 +56,7 @@ struct CancellationStoppingResponse {
     session_id: crate::data::ids::WorkerSessionId,
     status: &'static str,
     #[serde(with = "crate::data::wire::timestamp")]
-    cancel_requested_at: chrono::DateTime<chrono::Utc>,
+    cancel_requested_at: awman_time::DateTime<awman_time::Utc>,
     message: &'static str,
 }
 
@@ -106,11 +106,11 @@ pub struct SessionResponse {
     id: crate::data::ids::WorkerSessionId,
     workdir: String,
     #[serde(with = "crate::data::wire::timestamp")]
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: awman_time::DateTime<awman_time::Utc>,
     status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default, with = "crate::data::wire::opt_timestamp")]
-    closed_at: Option<chrono::DateTime<chrono::Utc>>,
+    closed_at: Option<awman_time::DateTime<awman_time::Utc>>,
     session_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     repo_url: Option<String>,
@@ -141,9 +141,8 @@ impl SessionResponse {
     /// `{stage, message}` of the setup snapshot it serves.
     ///
     /// `setup_error` comes from the same snapshot as `setup` (the live bus,
-    /// else setup_state.json). Setup persists the row's `failed` status
-    /// before it writes setup_state.json, so reading the error from disk
-    /// alone could report `failed` without its error in between.
+    /// else setup_state.json). Setup persists the complete terminal snapshot
+    /// before the row advertises completion; both projections retain its reason.
     fn new(state: &AppState, row: SessionRecord, labels: Labels) -> Self {
         let mut setup = state
             .setup_buses
@@ -242,17 +241,17 @@ pub struct CommandResponse {
     exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default, with = "crate::data::wire::opt_timestamp")]
-    started_at: Option<chrono::DateTime<chrono::Utc>>,
+    started_at: Option<awman_time::DateTime<awman_time::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default, with = "crate::data::wire::opt_timestamp")]
-    finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    finished_at: Option<awman_time::DateTime<awman_time::Utc>>,
     /// Deprecated: a server-side path a remote client cannot open, so it is
     /// sent only to loopback peers. Clients read `GET /v1/worker/commands/{id}/events`.
     #[serde(skip_serializing_if = "Option::is_none")]
     log_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default, with = "crate::data::wire::opt_timestamp")]
-    queued_at: Option<chrono::DateTime<chrono::Utc>>,
+    queued_at: Option<awman_time::DateTime<awman_time::Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     queue_position: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -263,7 +262,7 @@ pub struct CommandResponse {
     labels: Labels,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[serde(default, with = "crate::data::wire::opt_timestamp")]
-    cancel_requested_at: Option<chrono::DateTime<chrono::Utc>>,
+    cancel_requested_at: Option<awman_time::DateTime<awman_time::Utc>>,
     /// WI 0143: where the job came from (`{kind: push|pull, …}`), once the
     /// worker has taken it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3048,8 +3047,8 @@ fn key_error(error: crate::command::daemon_api::keys::KeyError) -> Response {
     }
 }
 
-fn parse_at(raw: &str) -> Result<chrono::DateTime<chrono::Utc>, chrono::ParseError> {
-    chrono::DateTime::parse_from_rfc3339(raw).map(|t| t.with_timezone(&chrono::Utc))
+fn parse_at(raw: &str) -> Result<awman_time::DateTime<awman_time::Utc>, awman_time::ParseError> {
+    awman_time::DateTime::parse_from_rfc3339(raw).map(|t| t.with_timezone(&awman_time::Utc))
 }
 
 fn keyed_response<T: Serialize>(

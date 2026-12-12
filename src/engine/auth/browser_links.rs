@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 
 use crate::data::browser_auth::{
     BrowserGrantIssued, BrowserLinkStatus, BrowserLinkView, BrowserScope, BrowserSecret,
@@ -30,8 +30,8 @@ use crate::engine::error::EngineError;
 pub const MIN_POLL_SPACING: std::time::Duration =
     std::time::Duration::from_millis(LINK_POLL_INTERVAL.as_millis() as u64 * 9 / 10);
 
-fn chrono(d: std::time::Duration) -> chrono::Duration {
-    chrono::Duration::from_std(d).expect("short durations fit")
+fn chrono(d: std::time::Duration) -> awman_time::Duration {
+    awman_time::Duration::from_std(d).expect("short durations fit")
 }
 
 #[derive(Debug)]

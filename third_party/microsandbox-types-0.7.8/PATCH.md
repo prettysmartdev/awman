@@ -22,3 +22,21 @@ The actual SandboxBuilder test `sdk_accepts_every_compiled_network_policy`
 asserts both the stored spec and deserialized runtime NetworkConfig retain it.
 Remove together with the network patch once a pinned upstream version carries
 an equivalent explicit configuration end to end and boundary/native tests pass.
+
+## December 2026 compatibility migration
+
+Use maintained `awman-time` (time + jiff) for timestamp handling and the
+SeaORM/SQLx `time` backend for persisted naive SQL timestamps where applicable.
+Use `bincode-next` for the same little-endian fixed/variable snapshot formats
+where applicable. Filesystem encoding uses the direct bounded writer interface
+so final write failures propagate. OCI tar ingestion uses the maintained `tar`
+parser on a blocking worker with a bounded async channel; snapshot writing uses
+its header codec, with the existing sparse transport retained.
+No release/runtime version, schema number, database migration, security policy
+or carried isolation patch is removed. See the root compatibility tests and
+hosted gate results for verification and limits.
+
+Current complete `upstream.diff` SHA-256: `6993b8a40d5840893dd468dfe4e92e20c52cddd081ee6817bc5a658fbf9eac6e`.
+Published crate SHA-256 (unchanged): `74af7e859dcfb714bf612e7e27ad682aaedc946be419ace40e661d7e6ae74ba6`.
+Removal: adopt equivalent maintained upstream dependencies with historical-byte,
+database, archive and carried-patch regression coverage.

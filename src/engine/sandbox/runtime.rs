@@ -359,7 +359,7 @@ impl AgentInstance for SandboxAttachInstance {
     ) -> Result<AgentExecution, EngineError> {
         use portable_pty::{native_pty_system, PtySize};
 
-        let started_at = chrono::Utc::now();
+        let started_at = awman_time::Utc::now();
         let handle = self.handle.clone();
 
         frontend.report_status(
@@ -571,7 +571,7 @@ struct SandboxAttachExecution {
     pty_child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
     pty_master: Option<SbxPtyMaster>,
     child_pid: Option<u32>,
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: awman_time::DateTime<awman_time::Utc>,
 }
 
 impl ExecutionBackend for SandboxAttachExecution {
@@ -586,7 +586,7 @@ impl ExecutionBackend for SandboxAttachExecution {
                 exit_code,
                 signal: None,
                 started_at: self.started_at,
-                ended_at: chrono::Utc::now(),
+                ended_at: awman_time::Utc::now(),
             });
         }
         let mut child = self
@@ -608,7 +608,7 @@ impl ExecutionBackend for SandboxAttachExecution {
             exit_code,
             signal,
             started_at: self.started_at,
-            ended_at: chrono::Utc::now(),
+            ended_at: awman_time::Utc::now(),
         })
     }
 

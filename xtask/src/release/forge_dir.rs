@@ -25,7 +25,7 @@ use super::native::{NativeHost, NativeJob};
 use super::plan::NativePlan;
 use super::util::{read_json, sha256, sha256_file, write_json};
 use super::world::{Clock, Head, Hosts, Prompt, Source, Tools, World};
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -177,7 +177,7 @@ fn modelled_jobs(run: &Run) -> Vec<JobTiming> {
     let doc: serde_yaml::Value =
         serde_yaml::from_str(include_str!("../../../.github/workflows/release.yml"))
             .expect("generated release workflow");
-    let start = run.attempt_started + chrono::Duration::seconds(run.queue_s as i64);
+    let start = run.attempt_started + awman_time::Duration::seconds(run.queue_s as i64);
     let total_ms = run.run_s as i64 * 1000;
     let mut jobs = Vec::new();
     for (i, role) in ["produce", "validate"].iter().enumerate() {
@@ -210,13 +210,13 @@ fn modelled_jobs(run: &Run) -> Vec<JobTiming> {
             continue;
         }
         let begin = start
-            + chrono::Duration::milliseconds(if i == 0 || run.info.attempt > 1 {
+            + awman_time::Duration::milliseconds(if i == 0 || run.info.attempt > 1 {
                 0
             } else {
                 total_ms * 65 / 100
             });
         let finish = start
-            + chrono::Duration::milliseconds(if i == 0 {
+            + awman_time::Duration::milliseconds(if i == 0 {
                 total_ms * 60 / 100
             } else {
                 total_ms
@@ -271,14 +271,14 @@ fn modelled_jobs(run: &Run) -> Vec<JobTiming> {
             .enumerate()
             .map(|(n, (name, skipped))| {
                 let from = begin
-                    + chrono::Duration::milliseconds(
+                    + awman_time::Duration::milliseconds(
                         (finish - begin).num_milliseconds() * index / count,
                     );
                 if !skipped {
                     index += 1;
                 }
                 let to = begin
-                    + chrono::Duration::milliseconds(
+                    + awman_time::Duration::milliseconds(
                         (finish - begin).num_milliseconds() * index / count,
                     );
                 let failure_step = if ci {
@@ -324,7 +324,7 @@ fn modelled_jobs(run: &Run) -> Vec<JobTiming> {
             status: "completed".into(),
             conclusion: Some(if failed { "failure" } else { "success" }.into()),
             created_at: Some(if i == 1 && run.info.attempt == 1 {
-                start + chrono::Duration::milliseconds(total_ms * 60 / 100)
+                start + awman_time::Duration::milliseconds(total_ms * 60 / 100)
             } else {
                 run.attempt_started
             }),
@@ -348,7 +348,7 @@ fn modelled_jobs(run: &Run) -> Vec<JobTiming> {
             status: "completed".into(),
             conclusion: Some("skipped".into()),
             created_at: Some(run.attempt_started),
-            started_at: Some(run.attempt_started + chrono::Duration::seconds(1)),
+            started_at: Some(run.attempt_started + awman_time::Duration::seconds(1)),
             completed_at: Some(run.attempt_started),
             runner_id: None,
             runner_name: None,
@@ -528,8 +528,8 @@ impl DirForge {
             return;
         };
         let r = s.runs[i].clone();
-        let started = r.attempt_started + chrono::Duration::seconds(r.queue_s as i64);
-        let done = started + chrono::Duration::seconds(r.run_s as i64);
+        let started = r.attempt_started + awman_time::Duration::seconds(r.queue_s as i64);
+        let done = started + awman_time::Duration::seconds(r.run_s as i64);
         let mut run = r.clone();
         if r.fail.as_deref() == Some("startup") {
             run.info.status = "completed".into();
@@ -1262,7 +1262,7 @@ impl Forge for DirForge {
         if let Some(timeout) = effect.as_deref().filter(|e| e.starts_with("timeout")) {
             let deadline = MODELLED_TRANSFER_SECONDS;
             self.dir.with(|s| {
-                s.clock += chrono::Duration::seconds(deadline as i64);
+                s.clock += awman_time::Duration::seconds(deadline as i64);
                 s.calls.push(format!("upload-timeout {name}"));
             });
             if timeout == "timeout-stub" {
@@ -1618,7 +1618,7 @@ impl Clock for VirtualClock {
     fn sleep(&self, seconds: u64) {
         std::thread::yield_now();
         self.dir
-            .with(|s| s.clock += chrono::Duration::seconds(seconds as i64));
+            .with(|s| s.clock += awman_time::Duration::seconds(seconds as i64));
     }
 }
 
@@ -1856,7 +1856,7 @@ impl NativeHost for FakeHost {
             ));
         }
         let run_s = s.script.native.get(id).map(|n| n.run_s).unwrap_or(0);
-        let done = world.clock.now() + chrono::Duration::seconds(run_s as i64);
+        let done = world.clock.now() + awman_time::Duration::seconds(run_s as i64);
         std::fs::write(
             &lease,
             json!({"allocation": "fake", "token": self.token, "done": done.to_rfc3339()})
@@ -2188,7 +2188,7 @@ mod timing_tests {
             .all(|s| s.started_at <= s.completed_at));
         run.timing_history.insert(1, previous.clone());
         run.info.attempt = 2;
-        run.attempt_started = start + chrono::Duration::seconds(300);
+        run.attempt_started = start + awman_time::Duration::seconds(300);
         run.fail = None;
         let retry = modelled_jobs(&run);
         // Validate re-ran; produce is listed but carried over from attempt 1.

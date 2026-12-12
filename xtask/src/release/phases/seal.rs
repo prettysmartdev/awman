@@ -213,7 +213,7 @@ pub fn expiry(ctx: &Ctx) -> Step {
     let now = ctx.w.clock.now();
     // Every required item must carry its completion time: an unknown age
     // never authorizes anything (an empty set is not "fresh").
-    let mut times: Vec<(String, Option<chrono::DateTime<chrono::Utc>>)> =
+    let mut times: Vec<(String, Option<awman_time::DateTime<awman_time::Utc>>)> =
         vec![("ci.release".into(), ctx.j.ci.completed)];
     for a in &ctx.plan.assets {
         let t = ctx.j.builds.get(&a.asset).and_then(|b| b.validated);
@@ -239,12 +239,12 @@ pub fn expiry(ctx: &Ctx) -> Step {
             "{what} evidence has no recorded completion time, so its age is unknown"
         );
     }
-    let times: Vec<(String, chrono::DateTime<chrono::Utc>)> = times
+    let times: Vec<(String, awman_time::DateTime<awman_time::Utc>)> = times
         .into_iter()
         .filter_map(|(w, t)| t.map(|t| (w, t)))
         .collect();
     if let Some((what, t)) = times.iter().min_by_key(|(_, t)| *t) {
-        if now - *t > chrono::Duration::days(days) {
+        if now - *t > awman_time::Duration::days(days) {
             stop!(
                 "evidence-expired",
                 "{what} evidence from {} is older than {days} days",

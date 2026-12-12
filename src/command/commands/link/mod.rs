@@ -122,9 +122,9 @@ impl super::Command for LinkCommand {
                 let details = &status["listeners"]["network"][listener];
                 let expiry = view["expires_at"]
                     .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .and_then(|s| awman_time::DateTime::parse_from_rfc3339(s).ok())
                     .map(|t| {
-                        (t.with_timezone(&chrono::Utc) - chrono::Utc::now())
+                        (t.with_timezone(&awman_time::Utc) - awman_time::Utc::now())
                             .num_seconds()
                             .max(0)
                     })

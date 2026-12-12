@@ -55,10 +55,10 @@ fn jsonl(ts: &str, source: &str, data: &str, id: u64) -> String {
     format!(r#"{{"t":"{ts}","s":"{source}","d":"{data}","id":{id}}}"#)
 }
 
-fn ts(s: &str) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339(s)
+fn ts(s: &str) -> awman_time::DateTime<awman_time::Utc> {
+    awman_time::DateTime::parse_from_rfc3339(s)
         .unwrap()
-        .with_timezone(&chrono::Utc)
+        .with_timezone(&awman_time::Utc)
 }
 
 fn write_lines(path: &std::path::Path, lines: &[String]) {

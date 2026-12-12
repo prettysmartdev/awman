@@ -655,18 +655,18 @@ pub(crate) mod local {
         }
     }
 
-    fn std_modified(meta: &Metadata) -> Option<chrono::DateTime<chrono::Utc>> {
+    fn std_modified(meta: &Metadata) -> Option<awman_time::DateTime<awman_time::Utc>> {
         meta.modified()
             .ok()
             .and_then(|t| t.into_std().duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, 0).unwrap_or_default())
+            .map(|d| awman_time::DateTime::from_timestamp(d.as_secs() as i64, 0).unwrap_or_default())
     }
 
-    fn std_accessed(meta: &Metadata) -> Option<chrono::DateTime<chrono::Utc>> {
+    fn std_accessed(meta: &Metadata) -> Option<awman_time::DateTime<awman_time::Utc>> {
         meta.accessed()
             .ok()
             .and_then(|t| t.into_std().duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, 0).unwrap_or_default())
+            .map(|d| awman_time::DateTime::from_timestamp(d.as_secs() as i64, 0).unwrap_or_default())
     }
 
     fn metadata_to_entry(path: &str, meta: &Metadata) -> FsEntry {
@@ -682,11 +682,11 @@ pub(crate) mod local {
         }
     }
 
-    fn std_created(meta: &Metadata) -> Option<chrono::DateTime<chrono::Utc>> {
+    fn std_created(meta: &Metadata) -> Option<awman_time::DateTime<awman_time::Utc>> {
         meta.created()
             .ok()
             .and_then(|t| t.into_std().duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, 0).unwrap_or_default())
+            .map(|d| awman_time::DateTime::from_timestamp(d.as_secs() as i64, 0).unwrap_or_default())
     }
 
     fn std_metadata_to_fs(meta: &Metadata) -> FsMetadata {

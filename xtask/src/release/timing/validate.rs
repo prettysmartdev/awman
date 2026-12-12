@@ -6,7 +6,7 @@
 
 use super::ledger::Ledger;
 use super::schema::*;
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1828,7 +1828,7 @@ pub(crate) mod testkit {
     pub const T0: &str = "2026-11-28T10:00:00Z";
 
     pub fn t(sec: i64) -> DateTime<Utc> {
-        T0.parse::<DateTime<Utc>>().unwrap() + chrono::Duration::seconds(sec)
+        T0.parse::<DateTime<Utc>>().unwrap() + awman_time::Duration::seconds(sec)
     }
 
     pub fn inventory(selection: SbxSelection) -> ExpectedPath {
@@ -2516,7 +2516,7 @@ mod tests {
         for e in &mut tr.events {
             if e.name() == "verify.public-download" {
                 let at =
-                    e.input.stamp.as_ref().unwrap().at.unwrap() + chrono::Duration::seconds(60);
+                    e.input.stamp.as_ref().unwrap().at.unwrap() + awman_time::Duration::seconds(60);
                 e.input.stamp.as_mut().unwrap().at = Some(at);
                 e.observed_at = at;
             }
@@ -2751,7 +2751,7 @@ mod tests {
             .unwrap();
         let begin = tr.events[i - 1].at().unwrap();
         let st = tr.events[i].input.stamp.as_mut().unwrap();
-        st.at = Some(begin - chrono::Duration::milliseconds(400));
+        st.at = Some(begin - awman_time::Duration::milliseconds(400));
         st.precision_ms = 1_000;
         let s = one(&tr.ledger());
         assert!(codes(&s).contains(reason::NORMALIZED_WITHIN_RESOLUTION));
@@ -2763,7 +2763,7 @@ mod tests {
             .iter()
             .position(|e| e.name() == "check.ready")
             .unwrap();
-        let ahead = tr.events[i].observed_at + chrono::Duration::seconds(6);
+        let ahead = tr.events[i].observed_at + awman_time::Duration::seconds(6);
         let st = tr.events[i].input.stamp.as_mut().unwrap();
         st.at = Some(ahead);
         st.source = Source::HostReported;

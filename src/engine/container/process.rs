@@ -291,7 +291,7 @@ impl AgentInstance for ContainerInstance {
         let cli = self.cli.clone();
         let post_bridge = self.post_bridge;
         let argv = super::docker::build_run_argv(&self.name, &self.image, &self.options)?;
-        let started_at = chrono::Utc::now();
+        let started_at = awman_time::Utc::now();
         let seeded = if self.options.headless_prompt_in_argv && !self.options.interactive {
             None
         } else {
@@ -382,7 +382,7 @@ pub(super) struct SpawnRequest {
     /// Prompt to write into stdin before the writer task starts. Honoured only
     /// by [`spawn_piped`]; see the other two functions for why.
     pub seeded: Option<String>,
-    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub started_at: awman_time::DateTime<awman_time::Utc>,
     pub handle: AgentHandle,
     pub bridge_cfg: BridgeConfig,
 }
@@ -747,7 +747,7 @@ pub(super) struct ContainerExecution {
     /// fresh prompt into the running container.
     stdin_injector: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     container_name: String,
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: awman_time::DateTime<awman_time::Utc>,
     /// The attach rendezvous socket, for backends whose CLI has no native
     /// attach and whose run took the PTY path (`None` otherwise). Explicitly
     /// closed in `wait_blocking` once the container has exited, which aborts
@@ -808,7 +808,7 @@ impl ExecutionBackend for ContainerExecution {
                 exit_code,
                 signal: None,
                 started_at: self.started_at,
-                ended_at: chrono::Utc::now(),
+                ended_at: awman_time::Utc::now(),
             });
         }
 
@@ -842,7 +842,7 @@ impl ExecutionBackend for ContainerExecution {
             exit_code,
             signal,
             started_at: self.started_at,
-            ended_at: chrono::Utc::now(),
+            ended_at: awman_time::Utc::now(),
         })
     }
 

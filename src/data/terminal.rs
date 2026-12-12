@@ -7,8 +7,8 @@
 //! (`frontend::api::terminals`, `awman attach`) moves them over WebSockets and
 //! host TTYs. Nothing here does I/O.
 
+use awman_time::{DateTime, Utc};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::data::automation::{StatusSource, StatusSupport};

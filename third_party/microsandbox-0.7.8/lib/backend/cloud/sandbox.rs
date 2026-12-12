@@ -1031,7 +1031,7 @@ mod tests {
     async fn cloud_follow_logs_rejects_bounded_filters_before_opening_stream() {
         let backend =
             Arc::new(crate::test_support::cloud_backend("http://127.0.0.1:1", "test-key").unwrap());
-        let now = chrono::Utc::now();
+        let now = awman_time::Utc::now();
 
         for opts in [
             LogOptions {
@@ -1772,7 +1772,7 @@ mod tests {
             status_reason: None,
             spec: Some(serde_json::to_value(CloudCreateSandboxRequest::from(spec)).unwrap()),
             ephemeral: true,
-            created_at: chrono::Utc::now(),
+            created_at: awman_time::Utc::now(),
             started_at: None,
             stopped_at: None,
             last_failure_message: None,
@@ -1903,7 +1903,7 @@ mod tests {
             status_reason: None,
             spec: None,
             ephemeral: true,
-            created_at: chrono::Utc::now(),
+            created_at: awman_time::Utc::now(),
             started_at: None,
             stopped_at: None,
             last_failure_message: (status == CloudSandboxStatus::Failed)

@@ -482,7 +482,7 @@ fn first_line(description: &str) -> String {
 }
 
 /// Format a timestamp for the card fields.
-fn format_time(t: chrono::DateTime<chrono::Utc>) -> String {
+fn format_time(t: awman_time::DateTime<awman_time::Utc>) -> String {
     t.format("%Y-%m-%d %H:%M").to_string()
 }
 
@@ -503,7 +503,7 @@ fn next_evaluation(task: &Task) -> String {
     let Some(last) = task.last_run_at else {
         return "now".to_string();
     };
-    let mut next = last + chrono::Duration::seconds(task.interval_secs as i64);
+    let mut next = last + awman_time::Duration::seconds(task.interval_secs as i64);
     if let Some(backoff) = task.backoff_until {
         if backoff > next {
             next = backoff;

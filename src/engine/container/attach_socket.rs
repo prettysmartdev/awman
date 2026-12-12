@@ -389,7 +389,7 @@ mod unix_impl {
             self: Box<Self>,
             mut frontend: Box<dyn AgentFrontend>,
         ) -> Result<AgentExecution, EngineError> {
-            let started_at = chrono::Utc::now();
+            let started_at = awman_time::Utc::now();
             let handle = self.handle.clone();
 
             frontend.report_status(
@@ -570,7 +570,7 @@ mod unix_impl {
         shutdown: std::os::unix::net::UnixStream,
         shutdown_for_handle: Arc<std::os::unix::net::UnixStream>,
         stdin_injector: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-        started_at: chrono::DateTime<chrono::Utc>,
+        started_at: awman_time::DateTime<awman_time::Utc>,
         cancelled: Arc<AtomicBool>,
     }
 
@@ -590,7 +590,7 @@ mod unix_impl {
                 exit_code,
                 signal: None,
                 started_at: self.started_at,
-                ended_at: chrono::Utc::now(),
+                ended_at: awman_time::Utc::now(),
             })
         }
 

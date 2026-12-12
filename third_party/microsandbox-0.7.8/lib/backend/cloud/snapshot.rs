@@ -415,13 +415,13 @@ impl CloudBackend {
                 )));
             }
         }
-        let created_at = chrono::DateTime::parse_from_rfc3339(&manifest.created_at)
+        let created_at = awman_time::DateTime::parse_from_rfc3339(&manifest.created_at)
             .map_err(|error| {
                 MicrosandboxError::SnapshotIntegrity(format!(
                     "invalid host-volume snapshot timestamp at {path}: {error}"
                 ))
             })?
-            .with_timezone(&chrono::Utc);
+            .with_timezone(&awman_time::Utc);
         let size_bytes = match &manifest.state {
             cloud_manifest::SnapshotState::File(state) => state.upper.size_bytes,
             cloud_manifest::SnapshotState::Checkpoint(_) => 0,
@@ -528,7 +528,7 @@ fn snapshot_handle_from_cloud(
         ),
         SnapshotState::Checkpoint(state) => (None, None, Some(state.checkpoint_root.clone())),
     };
-    let created_at = chrono::DateTime::parse_from_rfc3339(&manifest.capture.created_at)
+    let created_at = awman_time::DateTime::parse_from_rfc3339(&manifest.capture.created_at)
         .map_err(|error| {
             MicrosandboxError::InvalidConfig(format!(
                 "cloud snapshot has invalid created_at: {error}"
@@ -644,9 +644,9 @@ mod tests {
                 digest: digest.clone(),
                 size_bytes: 4096,
                 labels: wire.labels.clone(),
-                created_at: chrono::DateTime::parse_from_rfc3339(&wire.created_at)
+                created_at: awman_time::DateTime::parse_from_rfc3339(&wire.created_at)
                     .unwrap()
-                    .with_timezone(&chrono::Utc),
+                    .with_timezone(&awman_time::Utc),
                 manifest: wire.clone(),
             };
             let snapshot = snapshot_from_cloud(

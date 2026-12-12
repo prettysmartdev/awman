@@ -1,89 +1,365 @@
+diff --git a/Cargo.toml.orig a/Cargo.toml.orig
+deleted file mode 100644
+index e5147a0..0000000
+--- a/Cargo.toml.orig
++++ /dev/null
+@@ -1,112 +0,0 @@
+-[package]
+-name = "microsandbox-network"
+-description = "Networking types and smoltcp engine for the microsandbox project."
+-version.workspace = true
+-authors.workspace = true
+-repository.workspace = true
+-license.workspace = true
+-edition.workspace = true
+-
+-[lib]
+-path = "lib/lib.rs"
+-
+-[features]
+-default = ["engine"]
+-engine = [
+-    "dep:base64",
+-    "dep:bytes",
+-    "dep:core-foundation",
+-    "dep:crossbeam-queue",
+-    "dep:futures",
+-    "dep:hickory-net",
+-    "dep:httlib-hpack",
+-    "dep:httparse",
+-    "dep:libc",
+-    "dep:lru",
+-    "dep:msb_krun",
+-    "dep:msb_krun_utils",
+-    "dep:parking_lot",
+-    "dep:pem",
+-    "dep:percent-encoding",
+-    "dep:rcgen",
+-    "dep:resolv-conf",
+-    "dep:rustls",
+-    "dep:rustls-native-certs",
+-    "dep:rustls-pki-types",
+-    "dep:socket2",
+-    "dep:smoltcp",
+-    "dep:system-configuration",
+-    "dep:time",
+-    "dep:tokio",
+-    "dep:tokio-rustls",
+-    "dep:tokio-socks",
+-    "dep:windows-sys",
+-]
+-
+-[dependencies]
+-base64 = { version = "0.22", optional = true }
+-bytes = { workspace = true, optional = true }
+-crossbeam-queue = { workspace = true, optional = true }
+-futures = { workspace = true, optional = true }
+-# tls-ring unlocks `hickory_net::tls::tls_client_connect` for the
+-# upstream DoT client. The workspace already uses rustls with the ring
+-# crypto provider, so no new dependency is introduced.
+-hickory-net = { workspace = true, features = ["tls-ring"], optional = true }
+-hickory-proto = { workspace = true }
+-httlib-hpack = { workspace = true, optional = true }
+-httparse = { version = "1", optional = true }
+-ipnetwork = { workspace = true }
+-libc = { workspace = true, optional = true }
+-lru = { workspace = true, optional = true }
+-microsandbox-protocol.workspace = true
+-microsandbox-types.workspace = true
+-microsandbox-utils.workspace = true
+-msb_krun = { workspace = true, features = ["net"], optional = true }
+-msb_krun_utils = { workspace = true, optional = true }
+-parking_lot = { workspace = true, optional = true }
+-pem = { version = "3", optional = true }
+-percent-encoding = { version = "2", optional = true }
+-rcgen = { workspace = true, optional = true }
+-resolv-conf = { workspace = true, optional = true }
+-rustls = { workspace = true, optional = true }
+-rustls-native-certs = { workspace = true, optional = true }
+-rustls-pki-types = { workspace = true, optional = true }
+-serde = { workspace = true }
+-# Used for the `SO_LINGER(0)` (RST-on-drop) trick on rejected inbound
+-# connections in `publisher.rs`. tokio's `TcpStream::set_linger` is
+-# deprecated; `socket2::SockRef::from(&stream)` is the supported path.
+-socket2 = { workspace = true, optional = true }
+-smoltcp = { workspace = true, optional = true, features = [
+-    "alloc",
+-    "async",
+-    "medium-ethernet",
+-    "proto-ipv4",
+-    "proto-ipv6",
+-    "socket-dns",
+-    "socket-icmp",
+-    "socket-tcp",
+-    "socket-udp",
+-] }
+-thiserror = { workspace = true }
+-time = { workspace = true, optional = true }
+-tokio = { workspace = true, optional = true }
+-tokio-rustls = { workspace = true, optional = true }
+-tokio-socks = { workspace = true, optional = true }
+-tracing.workspace = true
+-zeroize = { workspace = true }
+-
+-# macOS reads DNS servers from SystemConfiguration / SCDynamicStore rather
+-# than /etc/resolv.conf. On VPN + split-DNS setups, the file version is
+-# stale or incomplete. These deps let us query the live system state.
+-[target.'cfg(target_os = "macos")'.dependencies]
+-# Pinned to 0.9 to match system-configuration 0.7. Bumping to 0.10 would
+-# create two incompatible CFString/CFArray/... types in the build.
+-core-foundation = { version = "0.9", optional = true }
+-system-configuration = { version = "0.7", optional = true }
+-
+-[target.'cfg(target_os = "windows")'.dependencies]
+-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_Dns", "Win32_System_LibraryLoader"], optional = true }
+-
+-[dev-dependencies]
+-serde_json = { workspace = true }
+-tokio = { workspace = true, features = ["test-util"] }
+diff --git b/LICENSE b/LICENSE
+new file mode 100644
+index 0000000..821ac5b
+--- /dev/null
++++ b/LICENSE
+@@ -0,0 +1,201 @@
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+diff --git a/lib/engine/netstack/poll.rs b/lib/engine/netstack/poll.rs
+index f4fe728..85f279b 100644
 --- a/lib/engine/netstack/poll.rs
 +++ b/lib/engine/netstack/poll.rs
-@@ -241,6 +241,7 @@
-     tls_state: Option<Arc<TlsState>>,
-     published_ports: Vec<PublishedPort>,
-     strict: bool,
+@@ -243,0 +244 @@ pub fn smoltcp_poll_loop(
 +    strict_sni: bool,
-     max_tcp_connections: Option<NonZeroUsize>,
-     max_udp_connections: Option<ConnectionLimit>,
-     tcp_accept_queue_size: TcpAcceptQueueSize,
-@@ -665,7 +666,8 @@
-                 strict,
-                 conn.proxy_connect,
-                 connection_outbound_proxy,
+@@ -668 +669,2 @@ pub fn smoltcp_poll_loop(
 -            );
 +            )
 +            .with_strict_sni(strict_sni);
-             tokio_handle.spawn(proxy.run());
-         }
- 
-@@ -2051,6 +2053,7 @@
-                 None,
-                 vec![],
-                 false,
+@@ -2053,0 +2056 @@ mod tests {
 +                false,
-                 None,
-                 None,
-                 TcpAcceptQueueSize::DEFAULT,
+diff --git a/lib/engine/network.rs b/lib/engine/network.rs
+index 94cd3f9..8828cd8 100644
 --- a/lib/engine/network.rs
 +++ b/lib/engine/network.rs
-@@ -403,6 +403,7 @@
-         let tls_state = self.tls_state.clone();
-         let published_ports = config.ports.clone();
-         let strict = config.strict;
+@@ -405,0 +406 @@ impl SmoltcpNetwork {
 +        let strict_sni = config.strict_sni;
-         let max_tcp_connections = config.max_tcp_connections.and_then(ConnectionLimit::cap);
-         let max_udp_connections = config.max_udp_connections;
-         let tcp_accept_queue_size = config.tcp_accept_queue_size.unwrap_or_default();
-@@ -426,6 +427,7 @@
-                         tls_state,
-                         published_ports,
-                         strict,
+@@ -428,0 +430 @@ impl SmoltcpNetwork {
 +                        strict_sni,
-                         max_tcp_connections,
-                         max_udp_connections,
-                         tcp_accept_queue_size,
+diff --git a/lib/engine/tcp/proxy.rs b/lib/engine/tcp/proxy.rs
+index 1fb27e1..8d18603 100644
 --- a/lib/engine/tcp/proxy.rs
 +++ b/lib/engine/tcp/proxy.rs
-@@ -79,6 +79,7 @@
-     secrets: Arc<SecretsConfig>,
-     tls_state: Option<Arc<TlsState>>,
-     strict: bool,
+@@ -81,0 +82 @@ pub(crate) struct TcpProxy {
 +    strict_sni: bool,
-     proxy_connect: Arc<ProxyConnectState>,
-     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
- }
-@@ -158,11 +159,17 @@
-             secrets,
-             tls_state,
-             strict,
+@@ -160,0 +162 @@ impl TcpProxy {
 +            strict_sni: false,
-             proxy_connect,
-             outbound_proxy,
-         }
-     }
- 
+@@ -165,0 +168,5 @@ impl TcpProxy {
 +    pub(crate) fn with_strict_sni(mut self, enabled: bool) -> Self {
 +        self.strict_sni = enabled;
 +        self
 +    }
 +
-     /// Run the TCP proxy task to completion.
-     pub(crate) async fn run(self) {
-         let guest_dst = self.guest_dst;
-@@ -190,6 +197,7 @@
-             secrets,
-             tls_state,
-             strict,
+@@ -192,0 +200 @@ impl TcpProxy {
 +            strict_sni,
-             proxy_connect,
-             outbound_proxy,
-         } = self;
-@@ -239,14 +247,19 @@
-                 source,
-             ) {
-                 EgressEvaluation::Allow => {
+@@ -242,8 +250,13 @@ impl TcpProxy {
 -                    if strict_hostname_allow_is_opaque(
 -                        strict,
 -                        &network_policy,
@@ -105,13 +381,8 @@
 +                            &initial_buf,
 +                        )
 +                    {
-                         tracing::debug!(
-                             sni = sni.as_deref(),
-                             dst = %guest_dst,
-@@ -2693,6 +2706,174 @@
-     }
- 
-     #[tokio::test]
+@@ -2694,0 +2708,168 @@ mod tests {
++    #[tokio::test]
 +    async fn strict_sni_end_to_end_tls_reaches_allowed_server_without_interception() {
 +        use rustls::pki_types::PrivatePkcs8KeyDer;
 +        let certified = rcgen::generate_simple_self_signed(vec!["allowed.example".into()]).unwrap();
@@ -279,27 +550,18 @@
 +        }
 +    }
 +
-+    #[tokio::test]
-     async fn strict_mode_blocks_hostname_allowed_opaque_tls() {
-         let dst = SocketAddr::new("127.0.0.1".parse().unwrap(), 443);
-         let shared = Arc::new(shared_with("allowed.example", "127.0.0.1"));
+diff --git a/lib/lib.rs b/lib/lib.rs
+index f53fa32..497ee3d 100644
 --- a/lib/lib.rs
 +++ b/lib/lib.rs
-@@ -34,7 +34,7 @@
- /// The host-side DNS interceptor matches guest queries against this
- /// name, and agentd writes the same name into `/etc/hosts`.
- #[cfg(feature = "engine")]
+@@ -37 +37 @@ pub use model::{config, dns, policy, secrets, tls};
 -pub(crate) const HOST_ALIAS: &str = "host.microsandbox.internal";
 +pub(crate) const HOST_ALIAS: &str = "host.builtin.internal";
- 
- //--------------------------------------------------------------------------------------------------
- // Re-Exports
+diff --git a/lib/model/config/builder.rs b/lib/model/config/builder.rs
+index d72cee0..ca87c7b 100644
 --- a/lib/model/config/builder.rs
 +++ b/lib/model/config/builder.rs
-@@ -255,6 +255,13 @@
-         self
-     }
- 
+@@ -257,0 +258,7 @@ impl NetworkBuilder {
 +    /// Accept visible SNI and its DNS binding when strict mode is enabled.
 +    /// This does not inspect encrypted HTTP authorities or disable strict mode.
 +    pub fn strict_sni(mut self, enabled: bool) -> Self {
@@ -307,13 +569,8 @@
 +        self
 +    }
 +
-     /// Add a secret via a closure builder.
-     ///
-     /// ```ignore
-@@ -1165,6 +1172,20 @@
-     }
- 
-     #[test]
+@@ -1166,0 +1174,14 @@ mod tests {
++    #[test]
 +    fn strict_sni_is_explicit_and_survives_config_roundtrip() {
 +        let old: NetworkConfig = serde_json::from_str("{}").unwrap();
 +        assert!(!old.strict_sni);
@@ -327,39 +584,24 @@
 +        assert!(restored.strict && restored.strict_sni);
 +    }
 +
-+    #[test]
-     fn network_builder_sets_global_violation_action() {
-         let cfg = NetworkBuilder::new()
-             .secret_violation_action(SecretViolationAction::BlockAndTerminate)
+diff --git a/lib/model/config/types.rs b/lib/model/config/types.rs
+index babf456..d80b81d 100644
 --- a/lib/model/config/types.rs
 +++ b/lib/model/config/types.rs
-@@ -85,6 +85,12 @@
-     #[serde(default = "default_true")]
-     pub strict: bool,
- 
+@@ -87,0 +88,6 @@ pub struct NetworkConfig {
 +    /// Permit visible TLS SNI plus an exact DNS binding as strict authority.
 +    /// Opt-in for end-to-end TLS without interception. Encrypted HTTP authority
 +    /// is outside this boundary; absent SNI (including ECH-only) is refused.
 +    #[serde(default)]
 +    pub strict_sni: bool,
 +
-     /// Secret injection settings.
-     #[serde(default)]
-     pub secrets: SecretsConfig,
-@@ -325,6 +331,7 @@
-             dns: DnsConfig::default(),
-             tls: TlsConfig::default(),
-             strict: true,
+@@ -327,0 +334 @@ impl Default for NetworkConfig {
 +            strict_sni: false,
-             secrets: SecretsConfig::default(),
-             max_tcp_connections: None,
-             max_udp_connections: None,
+diff --git a/lib/model/policy/types.rs b/lib/model/policy/types.rs
+index 6367474..1518dc6 100644
 --- a/lib/model/policy/types.rs
 +++ b/lib/model/policy/types.rs
-@@ -1050,11 +1050,8 @@
-         Destination::DomainSuffix(suffix) => match source {
-             HostnameSource::Sni(name) => {
-                 let name_matches = matches_suffix(name, suffix.as_str());
+@@ -1053,5 +1053,2 @@ fn matches_egress_destination_with_source(
 -                let cache_matches = || {
 -                    shared.any_resolved_hostname(addr, |hostname| {
 -                        matches_suffix(hostname, suffix.as_str())
@@ -367,31 +609,16 @@
 -                };
 +                let cache_matches =
 +                    || shared.any_resolved_hostname(addr, |hostname| hostname == name);
-                 (name_matches && (action.is_deny() || cache_matches())).into()
-             }
-             HostnameSource::CacheOnly => shared
-@@ -2680,12 +2677,10 @@
-         assert_eq!(eval, EgressEvaluation::Deny);
-     }
- 
+@@ -2683,4 +2680,2 @@ mod tests {
 -    /// `Sni` against a `DomainSuffix` rule where the cache binds a
 -    /// sibling subdomain. The suffix-allow intent covers any name
 -    /// under the suffix, so an IP resolved as `other.pythonhosted.org`
 -    /// can serve a different subdomain via SNI. Real shared-CDN case.
 +    /// A suffix allow still requires a DNS binding for the claimed SNI.
 +    /// A sibling binding alone must not authorize an unresolved name.
-     #[test]
+@@ -2688 +2683 @@ mod tests {
 -    fn hostname_source_sni_domain_suffix_allows_sibling_cache_binding() {
 +    fn hostname_source_sni_domain_suffix_denies_sibling_cache_binding() {
-         let shared = shared_with_host("other.pythonhosted.org", FILES_V4);
-         let policy = allow_rule(Destination::DomainSuffix(name(".pythonhosted.org")));
-         let eval = policy.evaluate_egress_with_source(
-@@ -2694,7 +2689,7 @@
-             &shared,
-             HostnameSource::Sni("files.pythonhosted.org"),
-         );
+@@ -2697 +2692 @@ mod tests {
 -        assert_eq!(eval, EgressEvaluation::Allow);
 +        assert_eq!(eval, EgressEvaluation::Deny);
-     }
- 
-     #[test]

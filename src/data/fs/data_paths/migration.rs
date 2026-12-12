@@ -326,7 +326,7 @@ fn migrate_fresh(
         source: source.to_path_buf(),
         files,
         phase: MigrationPhase::Staging,
-        started_at: chrono::Utc::now().to_rfc3339(),
+        started_at: awman_time::Utc::now().to_rfc3339(),
     };
     write_journal(paths, &journal)?;
     crash_point(fault, MigrationStep::JournalWritten)?;

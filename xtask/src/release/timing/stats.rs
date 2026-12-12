@@ -13,7 +13,7 @@ use super::critical_path::{
 use super::ledger::Ledger;
 use super::schema::*;
 use super::validate::{validate, Interval, SampleOutcome, ValidatedSample, ValidationOptions};
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;

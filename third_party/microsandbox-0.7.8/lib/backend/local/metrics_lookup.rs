@@ -1,4 +1,5 @@
 //! Backend-scoped dual-name metrics lookup. Writers and persisted state are untouched.
+use awman_time::NaiveDateTimeExt as _;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -37,7 +38,7 @@ struct CachedMatch {
     created_at_ms: i64,
     started_at_ms: i64,
     sandbox_id: i32,
-    catalog_started_at: Option<chrono::NaiveDateTime>,
+    catalog_started_at: Option<awman_time::NaiveDateTime>,
     process: Option<Arc<ProcessIdentity>>,
 }
 

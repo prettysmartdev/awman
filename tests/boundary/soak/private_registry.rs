@@ -40,6 +40,17 @@ fn private_registry_accepts_credentials_and_refuses_wrong_or_missing_ones() {
             )
         })
         .to_string();
+    // An owned hosted fixture has its own CA. External registries may use the
+    // system trust store. Neither route permits insecure TLS.
+    let ca_cert = awman_test_support::runtime_env::get()
+        .host_resource("private-registry-ca")
+        .map(std::path::PathBuf::from);
+    if let Some(ca) = &ca_cert {
+        assert!(
+            ca.is_file(),
+            "BLOCKED[registry-credentials]: missing registry CA"
+        );
+    }
 
     let request = |auth: Option<RegistryAuthSource>| AcquireRequest {
         tag: "awman-private-probe:latest".into(),
@@ -53,7 +64,7 @@ fn private_registry_accepts_credentials_and_refuses_wrong_or_missing_ones() {
             registry.clone(),
             RegistryHostConfig {
                 insecure: false,
-                ca_cert: None,
+                ca_cert: ca_cert.clone(),
                 auth,
             },
         )]),
@@ -72,6 +83,23 @@ fn private_registry_accepts_credentials_and_refuses_wrong_or_missing_ones() {
             ("AWMAN_PROBE_TOKEN", token.clone()),
         ],
     );
+    if ca_cert.is_some() {
+        let mut untrusted = request(Some(env_auth()));
+        untrusted.registries.get_mut(&registry).unwrap().ca_cert = None;
+        let error = default_acquirer(
+            &sandbox.tmp().join("untrusted"),
+            AcquireLimits::DEFAULT,
+            &env,
+        )
+        .acquire(&untrusted, &mut |_| {})
+        .unwrap_err();
+        no_secret(&error.to_string());
+        let detail = error.to_string().to_ascii_lowercase();
+        assert!(
+            detail.contains("certificate") || detail.contains("issuer"),
+            "TLS must verify the fixture CA: {error}"
+        );
+    }
     let by_env = default_acquirer(&sandbox.tmp().join("env"), AcquireLimits::DEFAULT, &env)
         .acquire(&request(Some(env_auth())), &mut |_| {})
         .unwrap_or_else(|e| {

@@ -245,7 +245,7 @@ fn init_tracing() {
     struct ShortLocalTime;
     impl FormatTime for ShortLocalTime {
         fn format_time(&self, w: &mut Writer<'_>) -> std::fmt::Result {
-            write!(w, "{}", chrono::Local::now().format("%H:%M:%S%.3f"))
+            write!(w, "{}", awman_time::Local::now().format("%H:%M:%S%.3f"))
         }
     }
 

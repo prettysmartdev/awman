@@ -14,7 +14,7 @@
 use super::schema::*;
 use crate::release::util::{private_dir, sha256, write_atomic};
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;

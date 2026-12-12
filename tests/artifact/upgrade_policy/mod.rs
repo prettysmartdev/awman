@@ -74,3 +74,23 @@ fn unreleased_linux_builtin_provider_is_explicitly_absent() {
         .run();
     assert_eq!(out.exit, awman_test_support::Exit::Code(70));
 }
+
+/// Windows ships no builtin worker protocol. Its upgrade-policy cell must prove
+/// that absence on the exact candidate, rather than succeeding with no tests.
+#[test]
+#[cfg(windows)]
+fn windows_candidate_refuses_builtin_protocol_and_kernel_entrypoints() {
+    let mut s = support::sandbox(
+        "upgrade_policy::windows_candidate_refuses_builtin_protocol_and_kernel_entrypoints",
+    );
+    let a = support::artifact(&mut s);
+    for entrypoint in ["__awman-builtin-info", "__awman-builtin-kernel-check"] {
+        let out = support::run_artifact(&s, &a).arg(entrypoint).run();
+        assert_eq!(
+            out.exit,
+            awman_test_support::Exit::Code(70),
+            "{entrypoint} must remain unavailable"
+        );
+    }
+    support::no_helpers(&s);
+}

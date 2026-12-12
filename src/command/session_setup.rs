@@ -103,6 +103,18 @@ pub struct SessionSetup {
     cancel: tokio_util::sync::CancellationToken,
 }
 
+/// Readers use the row to observe completion and the snapshot for its reason.
+/// Publish the row only after the complete terminal snapshot is durable.
+fn persist_terminal_outcome(
+    store: &SqliteSessionStore,
+    paths: &ApiPaths,
+    session_id: &str,
+    snapshot: &SessionSetupState,
+) -> Result<bool, crate::data::error::DataError> {
+    paths.save_setup_state(session_id, snapshot)?;
+    store.update_setup_status(session_id, snapshot.status)
+}
+
 impl SessionSetup {
     pub fn new(
         session_id: String,
@@ -187,18 +199,25 @@ impl SessionSetup {
         });
     }
 
-    /// Persist a terminal status to the session row.
+    /// Persist the terminal snapshot before the row can advertise completion.
     fn persist_status(&self, status: SessionSetupStatus) {
         if status == SessionSetupStatus::Failed {
             self.engines
                 .ephemeral_secrets
                 .remove_session_git_auth(&self.session_id);
-            // Command admission can observe the row immediately. Publish its
-            // failure source first, so it never sees a failed row without the
-            // reason while finish() is still pending.
-            self.save_snapshot();
         }
-        self.save_status(status);
+        let snapshot = self
+            .setup_state
+            .read()
+            .expect("session setup state lock poisoned")
+            .clone();
+        debug_assert_eq!(snapshot.status, status);
+        if let Err(error) =
+            persist_terminal_outcome(&self.store, &self.paths, &self.session_id, &snapshot)
+        {
+            tracing::error!(session_id = %self.session_id, ?status, %error,
+                "Failed to persist the terminal session setup outcome");
+        }
     }
 
     /// The authority this session is opened with: the plan's, for a local
@@ -1092,6 +1111,60 @@ fn restore_project(
         session.require_mount_revalidation(format!("project {project_id}: {e}"));
     }
     session
+}
+
+#[cfg(test)]
+mod terminal_persistence_tests {
+    use super::*;
+    use awman_test_support::{TestCase, TestSandbox};
+
+    #[test]
+    fn terminal_status_cannot_precede_its_complete_snapshot() {
+        let sandbox = TestSandbox::for_test(TestCase::component(
+            "command::session_setup::terminal_persistence_tests::terminal_status_cannot_precede_its_complete_snapshot",
+        ));
+        let paths = ApiPaths::from_root(sandbox.work().join("api"));
+        paths.ensure_root().unwrap();
+        let store = SqliteSessionStore::open(paths.root()).unwrap();
+        let id = "terminal-outcome";
+        store
+            .insert_session_full(crate::data::fs::api_db::NewSessionRow {
+                id,
+                workdir: sandbox.work().to_str().unwrap(),
+                created_at: "2026-12-11T00:00:00Z",
+                setup_status: SessionSetupStatus::Initializing,
+                kind: SessionKind::Local,
+                cloned_path: None,
+            })
+            .unwrap();
+        let mut snapshot = SessionSetupState::new();
+        snapshot.mark_failed("ready", "Dockerfile is outside the git root");
+        snapshot.error.as_mut().unwrap().code = Some("setup_failed".into());
+        // A directory at the file destination deterministically refuses atomic
+        // snapshot placement. The database must not publish an incomplete failure.
+        let destination = paths.session_setup_state_path(id);
+        std::fs::create_dir_all(&destination).unwrap();
+        assert!(persist_terminal_outcome(&store, &paths, id, &snapshot).is_err());
+        assert_eq!(
+            store.get_session(id).unwrap().unwrap().setup_status,
+            SessionSetupStatus::Initializing
+        );
+        assert!(paths.read_setup_state(id).is_none());
+        std::fs::remove_dir(&destination).unwrap();
+        assert!(persist_terminal_outcome(&store, &paths, id, &snapshot).unwrap());
+        assert_eq!(
+            store.get_session(id).unwrap().unwrap().setup_status,
+            SessionSetupStatus::Failed
+        );
+        let saved = paths.read_setup_state(id).unwrap();
+        assert_eq!(saved.status, SessionSetupStatus::Failed);
+        assert_eq!(
+            serde_json::to_value(saved.error).unwrap(),
+            serde_json::to_value(snapshot.error).unwrap()
+        );
+        drop(store);
+        sandbox.finish();
+    }
 }
 
 #[cfg(test)]

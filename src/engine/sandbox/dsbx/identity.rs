@@ -109,7 +109,8 @@ impl IntendedSandbox {
             apply_protocol: APPLY_PROTOCOL,
             workspace: self.workspace.clone(),
             sbx_cli: cli.to_string(),
-            created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            created_at: awman_time::Utc::now()
+                .to_rfc3339_opts(awman_time::SecondsFormat::Secs, true),
             inspect_sha256: None,
             kits: None,
         }

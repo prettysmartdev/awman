@@ -2,7 +2,7 @@
 use super::{write, Sample};
 use crate::evidence::{actions, junit, schema::*};
 use anyhow::{ensure, Context, Result};
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -99,28 +99,36 @@ pub fn append_run(store: &Path, file: &Path, gate: &str) -> Result<()> {
 }
 
 pub fn append_gate(store: &Path, file: &Path) -> Result<()> {
-    let gate: GateEvidence = serde_json::from_slice(&fs::read(file)?)?;
     write(
         store,
-        &Sample {
-            schema: 1,
-            gate: gate.gate,
-            cell: "gate".into(),
-            tier: "gate".into(),
-            run_id: std::env::var("GITHUB_RUN_ID")?.parse()?,
-            attempt: std::env::var("GITHUB_RUN_ATTEMPT")?.parse()?,
-            shard: None,
-            manifest_version: gate.manifest_version,
-            commit: gate.commit,
-            tests: BTreeMap::new(),
-            queue_ms: gate.queue_ms,
-            execution_ms: gate.execution_ms,
-            outcome: gate.verdict,
-            cache_hit: None,
-            rebuilds: None,
-            manual_interventions: None,
-        },
+        &gate_sample(
+            file,
+            std::env::var("GITHUB_RUN_ID")?.parse()?,
+            std::env::var("GITHUB_RUN_ATTEMPT")?.parse()?,
+        )?,
     )
+}
+
+fn gate_sample(file: &Path, run_id: u64, attempt: u32) -> Result<Sample> {
+    let gate: GateEvidence = serde_json::from_slice(&fs::read(file)?)?;
+    Ok(Sample {
+        schema: 1,
+        gate: gate.gate,
+        cell: "gate".into(),
+        tier: "gate".into(),
+        run_id,
+        attempt,
+        shard: None,
+        manifest_version: gate.manifest_version,
+        commit: gate.commit,
+        tests: BTreeMap::new(),
+        queue_ms: gate.queue_ms,
+        execution_ms: gate.execution_ms,
+        outcome: gate.verdict,
+        cache_hit: None,
+        rebuilds: None,
+        manual_interventions: None,
+    })
 }
 
 /// Longest predecessor queue and wall span from first job start to last finish.
@@ -187,6 +195,61 @@ fn measured_job_times(jobs: &[Value]) -> Result<(u64, u64)> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn aggregation_failure_retains_blocked_gate_in_timing_history() {
+        let manifest = crate::gates::tests::manifest();
+        let plan = crate::gates::plan::create(
+            &manifest,
+            "nightly",
+            crate::gates::tests::request("workflow_dispatch", &[]),
+            crate::gates::tests::today(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gate-evidence.json");
+        let store = dir.path().join("history.jsonl");
+        for error in [
+            anyhow::anyhow!(
+                "required artifact test-inventory-nightly-gate-macos-arm64-default: not found"
+            ),
+            anyhow::anyhow!("download failed").context("service unavailable: Actions API"),
+        ] {
+            let report = crate::evidence::blocked_report(&plan, &error).unwrap();
+            fs::write(&file, serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+            let decoded: GateEvidence = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(decoded.verdict, Outcome::Blocked);
+            assert_eq!(decoded.commit, plan.request.head_sha);
+            assert_eq!(decoded.plan_sha256, plan.digest().unwrap());
+            assert_eq!(decoded.manifest_version, manifest.version());
+            assert_eq!(decoded.errors, vec![format!("{error:#}")]);
+            assert_eq!(
+                decoded.missing,
+                plan.cells
+                    .iter()
+                    .filter(|c| c.selected)
+                    .map(|c| c.cell.id.clone())
+                    .collect::<Vec<_>>()
+            );
+            assert!(!decoded.missing.is_empty());
+            assert!(decoded.cells.is_empty() && decoded.satisfies.is_empty());
+            assert!(decoded.tree.is_empty());
+            assert!(decoded.run_id.is_none() && decoded.attempt.is_none());
+            assert!(decoded.expires_at.is_none());
+            write(&store, &gate_sample(&file, 42, 1).unwrap()).unwrap();
+        }
+        let rows = super::super::read(&store).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.outcome, Outcome::Blocked);
+            assert_eq!((row.run_id, row.attempt), (42, 1));
+            assert_eq!(row.commit, plan.request.head_sha);
+            assert_eq!(row.queue_ms, None);
+            assert_eq!(row.execution_ms, None);
+            assert!(row.tests.is_empty());
+        }
+        assert!(super::super::report(&rows).contains("0/0 known"));
+    }
 
     #[test]
     fn current_records_preserve_failures_and_unknown_measurements() {

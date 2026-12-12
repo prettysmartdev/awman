@@ -870,6 +870,8 @@ fn git_config(root: &Path) -> String {
          [core]\n\thooksPath = {}\n\tfsmonitor = false\n\tautocrlf = false\n\
          [commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n\
          [credential]\n\thelper =\n\
+         [maintenance]\n\tauto = false\n\
+         [gc]\n\tauto = 0\n\
          [protocol \"ext\"]\n\tallow = never\n\
          [advice]\n\tdetachedHead = false\n",
         hooks.display().to_string().replace('\\', "/")
@@ -1003,6 +1005,8 @@ mod tests {
         assert!(text.contains("helper =\n"));
         assert!(text.contains("gpgsign = false"));
         assert!(text.contains("fsmonitor = false"));
+        assert!(text.contains("[maintenance]\n\tauto = false"));
+        assert!(text.contains("[gc]\n\tauto = 0"));
     }
 
     #[test]

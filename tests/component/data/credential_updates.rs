@@ -454,7 +454,7 @@ fn pre_rotation_database_migrates_twice_without_losing_request_replay() {
         let current:String=c.query_row("SELECT sql FROM sqlite_master WHERE name='agent_request_dedup'",[],|r|r.get(0))?;
         let legacy=current.replace(",'credential_update'","").replace("operation_digest TEXT,","operation_digest TEXT NOT NULL,");
         c.execute_batch("DROP TABLE agent_request_dedup;")?;c.execute_batch(&legacy)?;
-        c.execute("INSERT INTO agent_request_dedup(owner_key,execution_id,request_id,command_id,operation,operation_digest,response_json,created_at) VALUES(?,?,?,?,'close_execution','fixture-digest',?,?)",rusqlite::params![e.owner_key,e.execution_id,request.to_string(),e.command_id,serde_json::to_string(&StoredReply::PendingClose).unwrap(),chrono::Utc::now().to_rfc3339()])?;
+        c.execute("INSERT INTO agent_request_dedup(owner_key,execution_id,request_id,command_id,operation,operation_digest,response_json,created_at) VALUES(?,?,?,?,'close_execution','fixture-digest',?,?)",rusqlite::params![e.owner_key,e.execution_id,request.to_string(),e.command_id,serde_json::to_string(&StoredReply::PendingClose).unwrap(),awman_time::Utc::now().to_rfc3339()])?;
         Ok(())
     }).unwrap();
     for _ in 0..2 {

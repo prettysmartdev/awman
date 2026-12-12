@@ -1,0 +1,20 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 799cb1e..cb84464 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -84,3 +84,2 @@ version = "1"
+-[dependencies.chrono]
+-version = "0.4"
+-features = ["serde"]
++[dependencies.awman-time]
++path = "../../crates/awman-time"
+diff --git a/src/config.rs b/src/config.rs
+index 9c3c8cc..4431f4e 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -7 +7 @@ use std::collections::{HashMap, HashSet};
+-use chrono::{DateTime, Utc};
++use awman_time::{DateTime, Utc};
+@@ -239 +239 @@ mod tests {
+-    use chrono::DateTime;
++    use awman_time::DateTime;

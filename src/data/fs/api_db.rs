@@ -1118,7 +1118,7 @@ impl SqliteSessionStore {
         &self,
         hours: u64,
     ) -> Result<Vec<(String, usize)>, DataError> {
-        let cutoff = chrono::Utc::now() - chrono::Duration::hours(hours as i64);
+        let cutoff = awman_time::Utc::now() - awman_time::Duration::hours(hours as i64);
         let cutoff_str = cutoff.to_rfc3339();
         let mut conn = self.lock();
         let conn = conn.transaction()?;
@@ -1196,7 +1196,7 @@ impl SqliteSessionStore {
     ) -> Result<(), DataError> {
         self.lock().execute(
             "INSERT INTO commands (id, session_id, subcommand, args, status, log_path, started_at, worker_id, allow_remote_input) VALUES (?1, ?2, ?3, ?4, 'running', '', ?5, 'pull', ?6)",
-            params![id, session, command, args, chrono::Utc::now().to_rfc3339(), allow_remote_input],
+            params![id, session, command, args, awman_time::Utc::now().to_rfc3339(), allow_remote_input],
         )?;
         Ok(())
     }
@@ -1295,7 +1295,7 @@ impl SqliteSessionStore {
         validate_idempotency_key(key)?;
         let now_dt = parse_timestamp(now)?;
         let ttl_cutoff =
-            (now_dt - chrono::Duration::hours(IDEMPOTENCY_TTL_HOURS as i64)).to_rfc3339();
+            (now_dt - awman_time::Duration::hours(IDEMPOTENCY_TTL_HOURS as i64)).to_rfc3339();
         let scope = scope.key();
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -1516,7 +1516,7 @@ impl SqliteSessionStore {
 
     pub fn prune_idempotency_keys(&self, ttl_hours: u64, now: &str) -> Result<usize, DataError> {
         let cutoff = (parse_timestamp(now)?
-            - chrono::Duration::hours(ttl_hours.min(i64::MAX as u64) as i64))
+            - awman_time::Duration::hours(ttl_hours.min(i64::MAX as u64) as i64))
         .to_rfc3339();
         let conn = self.lock();
         Ok(conn.execute(
@@ -1535,7 +1535,7 @@ impl SqliteSessionStore {
         args: &str,
         log_path: &str,
     ) -> Result<(), DataError> {
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = awman_time::Utc::now().to_rfc3339();
         let conn = self.lock();
         conn.execute(
             "INSERT INTO commands (id, session_id, subcommand, args, status, log_path, queued_at, listener, trace_parent)
@@ -1595,7 +1595,7 @@ impl SqliteSessionStore {
         context: &crate::data::daemon_state::CommandRequestContext,
         allow_remote_input: bool,
     ) -> Result<(), DataError> {
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = awman_time::Utc::now().to_rfc3339();
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         tx.execute(
@@ -1618,7 +1618,7 @@ impl SqliteSessionStore {
     }
 
     pub fn claim_next_command(&self, worker_id: &str) -> Result<Option<CommandRecord>, DataError> {
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = awman_time::Utc::now().to_rfc3339();
         let conn = self.lock();
         // Atomically claim the next eligible queued command and ensure no
         // other command in the same session is already running.
@@ -1654,7 +1654,7 @@ impl SqliteSessionStore {
         exit_code: Option<i32>,
         result_json: Option<&str>,
     ) -> Result<(), DataError> {
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = awman_time::Utc::now().to_rfc3339();
         let conn = self.lock();
         crate::data::automation_store::validate_command_result(&conn, id, result_json)?;
         let changed = conn.execute(
@@ -1770,7 +1770,7 @@ impl SqliteSessionStore {
     }
 
     pub fn cancel_queued_for_session(&self, session_id: &str) -> Result<Vec<String>, DataError> {
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = awman_time::Utc::now().to_rfc3339();
         let conn = self.lock();
         // One statement, so the returned IDs are exactly the rows cancelled. An
         // older writer can insert `pending` after this store's startup migration.
@@ -1789,7 +1789,7 @@ impl SqliteSessionStore {
     /// rows (`worker_id = 'pull'`) are never re-queued: they cannot run
     /// without their lease, and a live TUI or CLI host may still own one.
     pub fn recover_stale_commands(&self, timeout_secs: u64) -> Result<Vec<String>, DataError> {
-        let cutoff = chrono::Utc::now() - chrono::Duration::seconds(timeout_secs as i64);
+        let cutoff = awman_time::Utc::now() - awman_time::Duration::seconds(timeout_secs as i64);
         let cutoff_str = cutoff.to_rfc3339();
         let conn = self.lock();
         let ids: Vec<String> = {
@@ -2031,9 +2031,9 @@ fn validate_idempotency_key(key: &str) -> Result<(), DataError> {
     Ok(())
 }
 
-fn parse_timestamp(value: &str) -> Result<chrono::DateTime<chrono::Utc>, DataError> {
-    chrono::DateTime::parse_from_rfc3339(value)
-        .map(|v| v.with_timezone(&chrono::Utc))
+fn parse_timestamp(value: &str) -> Result<awman_time::DateTime<awman_time::Utc>, DataError> {
+    awman_time::DateTime::parse_from_rfc3339(value)
+        .map(|v| v.with_timezone(&awman_time::Utc))
         .map_err(|e| DataError::Other(format!("invalid RFC3339 timestamp '{value}': {e}")))
 }
 

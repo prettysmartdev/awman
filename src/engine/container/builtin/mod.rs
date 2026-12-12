@@ -111,3 +111,6 @@ pub(super) fn open(
 pub(super) fn is_released_target(os: &str, arch: &str) -> bool {
     RELEASED_TARGETS.contains(&(os, arch))
 }
+
+#[cfg(all(test, awman_builtin))]
+mod dependency_compat;

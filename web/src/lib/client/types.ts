@@ -19,7 +19,7 @@
  *   when `None`) in daemon output → `field: T | null`. On input the field may
  *   be omitted → client-sent types use `field?: T | null`.
  * - `#[serde(skip_serializing_if = "Option::is_none")]` → `field?: T`.
- * - `DateTime<Utc>` → RFC 3339 string. chrono's default serde emits up to
+ * - `DateTime<Utc>` → RFC 3339 string. Default timestamp serde preserves up to
  *   nanosecond precision (`2026-11-09T12:00:00.123456789Z`); `/v1` resource
  *   routes that use `data::wire::timestamp` emit millisecond precision.
  * - Typed ids (`data::ids`) → `"<prefix>_<32 lowercase hex>"` strings.

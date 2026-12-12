@@ -195,6 +195,11 @@ report, plus:
 - `flake-hunt`: hosted tiers five times with recorded shuffle seeds under CPU
   contention; any intermittent failure opens a `flaky-test` issue with its
   failure record.
+  Each repetition verifies the archive, inventory and debug executable against
+  digests exported by the full gate's build job through reusable-workflow
+  outputs, independently of the downloaded digest file. Setup failures retain
+  preparation status; absence of actual run/JUnit evidence remains incomplete
+  and fails the five-repetition verdict.
 - `seeded-defects`: runs known defects from `ci/seeded-defects/` against an
   isolated clean-HEAD baseline and patched checkout. Fresh JUnit output detects
   product failures; each run retains `seeded-defects.evidence`. Compiler
@@ -346,3 +351,28 @@ file and optional provider directory from the correspondingly named Actions
 secrets. Paths name files provisioned on that runner. It verifies the builtin
 payload before execution. An unprovisioned platform and an all-BLOCKED suite
 return exit 2; product and cleanup failures return exit 1.
+
+Nightly private-registry soak provisions an owned ephemeral TLS registry with a
+seeded image and disposable read-only credentials on its hosted runner. The
+unauthenticated seed port is removed before testing; both the backend and the
+published authenticated proxy reject writes. The suite receives explicit
+`public-network`, credential-file, reference and CA-file inputs. Its positive
+pulls use verified TLS; wrong/missing credentials and a missing CA must fail.
+Cleanup removes the owned containers, network and disposable private files on
+both successful and failed paths. No external registry identity is required.
+
+Flake hunting uses five matrix repetitions of the same full-gate archive, each
+with its own recorded shuffle seed and unchanged CPU stress. Splitting the
+repetitions preserves the five samples within each runner's existing budget.
+The aggregate requires all five jobs and raw `run.json`, inventories and JUnit
+at the current source, reports blocked and incomplete runs, and cannot infer
+success from a clean summary or an empty evidence directory. Private test Git
+configuration disables automatic background maintenance to prevent commit
+helpers from escaping the owning process lifecycle.
+
+Before contention, stress jobs add the documented public Docker Hub cache to
+the runner's existing Docker mirrors, reload that setting without restarting
+the daemon, and pre-pull the BusyBox and Debian bases. They retain resolved image
+digests and restore the original daemon configuration afterward. Shipped
+Dockerfiles, assertions, TLS policy and registry authentication stay unchanged;
+an unavailable base still fails preparation rather than becoming a clean run.

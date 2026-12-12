@@ -9,6 +9,74 @@ use awman::data::config::overrides::ConfigOverrides;
 use awman::data::fs::data_paths::{config_home, data_home, AWMAN_HOME};
 use serde_json::{json, Value};
 
+#[test]
+fn atomic_saves_preserve_complete_bytes_and_still_accept_text() {
+    use awman::data::fs::config_file::{
+        write_config_bytes_atomically, write_config_file_atomically,
+    };
+    let s = crate::support::sandbox(
+        "data::config::atomic_saves_preserve_complete_bytes_and_still_accept_text",
+    );
+    let path = s.work().join("draft.md");
+    write_config_file_atomically(&path, "seed").unwrap();
+    let bytes = [0xff, 0, b'\n'];
+    write_config_bytes_atomically(&path, &bytes).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    write_config_file_atomically(&path, "complete editor save").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "complete editor save"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn atomic_save_waits_for_a_windows_destination_reader_and_keeps_the_old_file_intact() {
+    use awman::data::fs::config_file::write_config_file_atomically;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let s = crate::support::sandbox("data::config::atomic_save_waits_for_a_windows_destination_reader_and_keeps_the_old_file_intact");
+    let path = s.work().join("draft.md");
+    std::fs::write(&path, "old complete save").unwrap();
+    std::thread::scope(|scope| {
+        // Deliberately hold a reader without delete sharing, reproducing the
+        // native replacement refusal independently of polling or scheduling.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1 | 0x2) // FILE_SHARE_READ | FILE_SHARE_WRITE
+            .open(&path)
+            .unwrap();
+        let staged = tempfile::NamedTempFile::new_in(s.work()).unwrap();
+        let refused = staged.persist(&path).unwrap_err();
+        assert!(matches!(refused.error.raw_os_error(), Some(5 | 32 | 33)));
+        drop(refused);
+        let (started, start) = mpsc::channel();
+        let (finished, finish) = mpsc::channel();
+        let path_ref = &path;
+        let writer = scope.spawn(move || {
+            started.send(()).unwrap();
+            finished
+                .send(write_config_file_atomically(path_ref, "new complete save"))
+                .unwrap();
+        });
+        start.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(
+            finish.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old complete save");
+        drop(reader);
+        finish
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        writer.join().unwrap();
+    });
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new complete save");
+    assert_eq!(std::fs::read_dir(s.work()).unwrap().count(), 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn sessions_resolve_admitted_root_aliases_before_reading_configuration() {

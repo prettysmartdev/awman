@@ -204,7 +204,7 @@ impl PrerequisiteGrantStore {
             id,
             key,
             grant,
-            recorded_at: chrono::Utc::now().to_rfc3339(),
+            recorded_at: awman_time::Utc::now().to_rfc3339(),
         });
         self.save(file)
     }

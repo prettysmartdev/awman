@@ -147,7 +147,7 @@ pub struct InstallExclusiveLease {
     /// PID that acquired the lease.
     pub holder_pid: i32,
     /// When the lease self-expires if the holder crashes.
-    pub lease_expires_at: chrono::NaiveDateTime,
+    pub lease_expires_at: awman_time::NaiveDateTime,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -474,8 +474,8 @@ async fn cleanup_terminal_ephemeral_sandbox_inner(
 /// currently held or a sweep completed within the last interval. Only a
 /// genuinely stale lease triggers the conditional acquire write.
 async fn try_acquire_lease(db: &DbWriteConnection) -> RuntimeResult<bool> {
-    let now = chrono::Utc::now().naive_utc();
-    let recent_cutoff = now - chrono::Duration::seconds(MIN_SWEEP_INTERVAL_SECS);
+    let now = awman_time::Utc::now().naive_utc();
+    let recent_cutoff = now - awman_time::Duration::seconds(MIN_SWEEP_INTERVAL_SECS);
 
     let existing = lease_entity::Entity::find_by_id(lease_entity::SANDBOX_LIFECYCLE_MAINTENANCE)
         .one(db)
@@ -515,7 +515,7 @@ async fn try_acquire_lease(db: &DbWriteConnection) -> RuntimeResult<bool> {
     }
 
     // Conditional acquire: claim only while expired AND not recently completed.
-    let lease_deadline = now + chrono::Duration::seconds(LEASE_DURATION_SECS);
+    let lease_deadline = now + awman_time::Duration::seconds(LEASE_DURATION_SECS);
     let result = lease_entity::Entity::update_many()
         .col_expr(
             lease_entity::Column::HolderPid,
@@ -541,7 +541,7 @@ async fn try_acquire_lease(db: &DbWriteConnection) -> RuntimeResult<bool> {
 /// Record successful sweep completion so the read-gate suppresses redundant
 /// sweeps for the next interval.
 async fn record_completion(db: &DbWriteConnection) -> RuntimeResult<()> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = awman_time::Utc::now().naive_utc();
     lease_entity::Entity::update_many()
         .col_expr(lease_entity::Column::LastCompletedAt, Expr::value(now))
         .col_expr(lease_entity::Column::HolderPid, Expr::value(None::<i32>))
@@ -555,12 +555,12 @@ async fn record_completion(db: &DbWriteConnection) -> RuntimeResult<()> {
 pub async fn acquire_install_exclusive_lease(
     db: &DbWriteConnection,
 ) -> RuntimeResult<InstallExclusiveLease> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = awman_time::Utc::now().naive_utc();
     let holder_pid = std::process::id() as i32;
 
     seed_install_exclusive_lease(db, now).await?;
 
-    let lease_deadline = now + chrono::Duration::seconds(INSTALL_EXCLUSIVE_LEASE_SECS);
+    let lease_deadline = now + awman_time::Duration::seconds(INSTALL_EXCLUSIVE_LEASE_SECS);
     let result = lease_entity::Entity::update_many()
         .col_expr(lease_entity::Column::HolderPid, Expr::value(holder_pid))
         .col_expr(
@@ -569,7 +569,7 @@ pub async fn acquire_install_exclusive_lease(
         )
         .col_expr(
             lease_entity::Column::LastCompletedAt,
-            Expr::value(None::<chrono::NaiveDateTime>),
+            Expr::value(None::<awman_time::NaiveDateTime>),
         )
         .filter(lease_entity::Column::Name.eq(lease_entity::INSTALL_EXCLUSIVE))
         .filter(lease_entity::Column::LeaseExpiresAt.lte(now))
@@ -603,8 +603,8 @@ pub async fn renew_install_exclusive_lease(
     db: &DbWriteConnection,
     lease: &mut InstallExclusiveLease,
 ) -> RuntimeResult<()> {
-    let now = chrono::Utc::now().naive_utc();
-    let lease_deadline = now + chrono::Duration::seconds(INSTALL_EXCLUSIVE_LEASE_SECS);
+    let now = awman_time::Utc::now().naive_utc();
+    let lease_deadline = now + awman_time::Duration::seconds(INSTALL_EXCLUSIVE_LEASE_SECS);
     let previous_deadline = lease.lease_expires_at;
     let result = lease_entity::Entity::update_many()
         .col_expr(
@@ -613,7 +613,7 @@ pub async fn renew_install_exclusive_lease(
         )
         .col_expr(
             lease_entity::Column::LastCompletedAt,
-            Expr::value(None::<chrono::NaiveDateTime>),
+            Expr::value(None::<awman_time::NaiveDateTime>),
         )
         .filter(lease_entity::Column::Name.eq(lease_entity::INSTALL_EXCLUSIVE))
         .filter(lease_entity::Column::HolderPid.eq(lease.holder_pid))
@@ -636,7 +636,7 @@ pub async fn clear_install_exclusive_lease(
     db: &DbWriteConnection,
     lease: &InstallExclusiveLease,
 ) -> RuntimeResult<()> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = awman_time::Utc::now().naive_utc();
     let result = lease_entity::Entity::update_many()
         .col_expr(lease_entity::Column::HolderPid, Expr::value(None::<i32>))
         .col_expr(lease_entity::Column::LeaseExpiresAt, Expr::value(now))
@@ -668,7 +668,7 @@ pub async fn clear_install_exclusive_lease_idempotent(
             let current = lease_entity::Entity::find_by_id(lease_entity::INSTALL_EXCLUSIVE)
                 .one(db)
                 .await?;
-            let now = chrono::Utc::now().naive_utc();
+            let now = awman_time::Utc::now().naive_utc();
             if current
                 .as_ref()
                 .is_none_or(|row| row.holder_pid.is_none() || row.lease_expires_at <= now)
@@ -687,7 +687,7 @@ pub async fn clear_install_exclusive_lease_idempotent(
 /// create it. Once the table exists, the install-exclusive row becomes a hard
 /// refusal while unexpired.
 pub async fn refuse_if_install_exclusive_held<C: ConnectionTrait>(db: &C) -> RuntimeResult<()> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = awman_time::Utc::now().naive_utc();
     let lease = match lease_entity::Entity::find_by_id(lease_entity::INSTALL_EXCLUSIVE)
         .one(db)
         .await
@@ -715,7 +715,7 @@ pub async fn refuse_if_install_exclusive_held<C: ConnectionTrait>(db: &C) -> Run
 
 async fn seed_install_exclusive_lease(
     db: &DbWriteConnection,
-    now: chrono::NaiveDateTime,
+    now: awman_time::NaiveDateTime,
 ) -> RuntimeResult<()> {
     let seed = lease_entity::ActiveModel {
         name: Set(lease_entity::INSTALL_EXCLUSIVE.to_string()),
@@ -808,7 +808,7 @@ async fn reconcile_stale_active(
             sandbox_entity::SandboxStatus::Starting | sandbox_entity::SandboxStatus::Draining
         ) {
             remove_runtime_socket_artifacts(run_dir, sandboxes_dir, &sandbox.name)?;
-            let now = chrono::Utc::now().naive_utc();
+            let now = awman_time::Utc::now().naive_utc();
             let (terminal_status, _) = stale_runtime_terminal_state(sandbox.status);
             let result = terminal_sandbox_update(db)
                 .await?
@@ -839,7 +839,7 @@ async fn reconcile_stale_active(
     // active maintenance query and therefore retryable.
     remove_runtime_socket_artifacts(run_dir, sandboxes_dir, &sandbox.name)?;
 
-    let now = chrono::Utc::now().naive_utc();
+    let now = awman_time::Utc::now().naive_utc();
     let (terminal_status, reason) = stale_runtime_terminal_state(sandbox.status);
 
     // Mark the dead run Terminated only while still Running.
@@ -1090,7 +1090,7 @@ mod tests {
         status: sandbox_entity::SandboxStatus,
         ephemeral: bool,
     ) -> i32 {
-        let now = chrono::Utc::now().naive_utc();
+        let now = awman_time::Utc::now().naive_utc();
         sandbox_entity::ActiveModel {
             name: Set(name.to_string()),
             config: Set("{}".to_string()),
@@ -1116,7 +1116,7 @@ mod tests {
             sandbox_id: Set(sandbox_id),
             pid: Set(pid),
             status: Set(status),
-            started_at: Set(Some(chrono::Utc::now().naive_utc())),
+            started_at: Set(Some(awman_time::Utc::now().naive_utc())),
             ..Default::default()
         }
         .insert(db)
@@ -1321,12 +1321,12 @@ mod tests {
         assert!(try_acquire_lease(&db).await.unwrap());
 
         // Force the lease stale: expired and with no recent completion.
-        let past = chrono::Utc::now().naive_utc() - chrono::Duration::seconds(120);
+        let past = awman_time::Utc::now().naive_utc() - awman_time::Duration::seconds(120);
         lease_entity::Entity::update_many()
             .col_expr(lease_entity::Column::LeaseExpiresAt, Expr::value(past))
             .col_expr(
                 lease_entity::Column::LastCompletedAt,
-                Expr::value(None::<chrono::NaiveDateTime>),
+                Expr::value(None::<awman_time::NaiveDateTime>),
             )
             .filter(lease_entity::Column::Name.eq(lease_entity::SANDBOX_LIFECYCLE_MAINTENANCE))
             .exec(&db)

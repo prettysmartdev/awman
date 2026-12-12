@@ -337,7 +337,7 @@ pub(crate) async fn acquire(
                     topology_fingerprint: Set(topology_fingerprint),
                     lease_name: Set(lease_name),
                     state: Set("pending".into()),
-                    created_at: Set(chrono::Utc::now().naive_utc()),
+                    created_at: Set(awman_time::Utc::now().naive_utc()),
                 })
                 .exec(&transaction)
                 .await?;

@@ -423,11 +423,11 @@ pub struct QueueRecord {
     pub args: serde_json::Value,
     pub status: crate::data::command_status::CommandStatus,
     #[serde(default, with = "crate::data::wire::opt_timestamp")]
-    pub queued_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub queued_at: Option<awman_time::DateTime<awman_time::Utc>>,
     #[serde(default, with = "crate::data::wire::opt_timestamp")]
-    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub started_at: Option<awman_time::DateTime<awman_time::Utc>>,
     #[serde(default, with = "crate::data::wire::opt_timestamp")]
-    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub finished_at: Option<awman_time::DateTime<awman_time::Utc>>,
     pub position: Option<i64>,
     pub worker_id: Option<String>,
     pub exit_code: Option<i32>,

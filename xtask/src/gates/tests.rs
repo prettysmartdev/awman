@@ -1,6 +1,6 @@
 use super::*;
 use crate::manifest::{self, Manifest};
-use chrono::NaiveDate;
+use awman_time::NaiveDate;
 use std::collections::BTreeMap;
 pub fn manifest() -> Manifest {
     manifest::parse(include_bytes!("../../../ci/gates.toml")).unwrap()
@@ -919,4 +919,73 @@ fn nightly_sbx_executes_the_registered_cell_only_when_the_platform_has_labels() 
         "cargo xtask test run --suite boundary-sbx --build macos-arm64-ci-guest-builtin"
     ));
     assert!(!rendered.contains("BLOCKED [infrastructure]"));
+}
+
+#[test]
+fn hosted_soak_gets_only_its_explicitly_required_network_resources() {
+    let m = manifest();
+    let p = plan::create(&m, "nightly", request("workflow_dispatch", &[]), today()).unwrap();
+    let public = p
+        .tests
+        .iter()
+        .find(|t| t.suites.split(',').any(|s| s == "soak-public-registry"))
+        .unwrap();
+    assert!(public
+        .host_resources
+        .split(',')
+        .any(|r| r == "public-network"));
+    let private = p
+        .tests
+        .iter()
+        .find(|t| t.suites.split(',').any(|s| s == "soak-private-registry"))
+        .unwrap();
+    assert_eq!(private.host_resources, "public-network");
+    for cell in p
+        .tests
+        .iter()
+        .filter(|t| t.tier == "unit" || t.tier == "component")
+    {
+        assert!(!cell.host_resources.contains("public-network"));
+    }
+}
+
+#[test]
+fn stress_archives_get_independent_build_digests_across_the_workflow_call() {
+    let outputs: BTreeMap<_, _> = render::workflows::outputs(&manifest())
+        .unwrap()
+        .into_iter()
+        .collect();
+    let ci: serde_yaml::Value = serde_yaml::from_str(&outputs[".github/workflows/ci.yml"]).unwrap();
+    let nightly: serde_yaml::Value =
+        serde_yaml::from_str(&outputs[".github/workflows/nightly.yml"]).unwrap();
+    let verifier = nightly["jobs"]["flake-repeat"]["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Verify the downloaded archive"))
+        .unwrap();
+    for (name, env) in [
+        ("archive", "ARCHIVE_SHA256"),
+        ("expected", "EXPECTED_SHA256"),
+        ("binary", "BINARY_SHA256"),
+    ] {
+        let key = format!("{name}_sha256");
+        let exported = format!("linux_x64_default_{key}");
+        assert_eq!(
+            ci["jobs"]["build-linux-x64-default"]["outputs"][&key].as_str(),
+            Some(format!("${{{{ steps.digests.outputs.{key} }}}}").as_str())
+        );
+        assert_eq!(
+            ci["on"]["workflow_call"]["outputs"][&exported]["value"].as_str(),
+            Some(format!("${{{{ jobs.build-linux-x64-default.outputs.{key} }}}}").as_str())
+        );
+        assert_eq!(
+            verifier["env"][env].as_str(),
+            Some(format!("${{{{ needs.full.outputs.{exported} }}}}").as_str())
+        );
+        assert!(verifier["run"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--expect \"{name}=${env}\"")));
+    }
 }

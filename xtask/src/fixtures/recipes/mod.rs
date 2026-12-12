@@ -88,7 +88,7 @@ fn published(opts: &BTreeMap<String, String>) -> Result<()> {
     );
     Ok(())
 }
-fn executable(path: &Path) -> Result<()> {
+pub(super) fn executable(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -521,7 +521,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             }
             let stamp = format!(
                 "{}-{}",
-                chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
+                awman_time::Utc::now().format("%Y%m%dT%H%M%SZ"),
                 std::process::id()
             );
             let base = root.join("target/native-validation").join(stamp);
@@ -574,7 +574,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
                     commit: git(&root, &["rev-parse", "HEAD"])?,
                     tree: git(&root, &["rev-parse", "HEAD^{tree}"])?,
                     target: platform.target.into(),
-                    started: chrono::Utc::now().to_rfc3339(),
+                    started: awman_time::Utc::now().to_rfc3339(),
                     source: source_hashes(&root)?,
                     suites: suites(&m, platform),
                     blocked: blocked_suites(&m, platform),
@@ -588,7 +588,7 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
                 })
             } else { Ok(()) };
             let result = result.and(cleanup);
-            r.packet.finished = chrono::Utc::now().to_rfc3339();
+            r.packet.finished = awman_time::Utc::now().to_rfc3339();
             r.packet.verdict = verdict(&result).into();
             r.packet.error = result.as_ref().err().map(|e| format!("{e:#}"));
             r.packet.files = packet::files(&out)?;

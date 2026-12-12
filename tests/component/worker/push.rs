@@ -30,7 +30,7 @@ fn policy() -> PushRetryPolicy {
         max_attempts: 3,
         base_backoff: Duration::from_millis(1),
         max_backoff: Duration::from_millis(2),
-        deadline: chrono::Utc::now() + chrono::Duration::seconds(60),
+        deadline: awman_time::Utc::now() + awman_time::Duration::seconds(60),
         ..PushRetryPolicy::for_command(None)
     }
 }
@@ -275,7 +275,7 @@ async fn regression_3e8d7e6c_transport_retry_and_cancellation_are_bounded() {
     );
     let observer = Observer::default();
     let mut long = policy();
-    long.deadline = chrono::Utc::now() + chrono::Duration::minutes(10);
+    long.deadline = awman_time::Utc::now() + awman_time::Duration::minutes(10);
     long.base_backoff = Duration::from_secs(60);
     long.max_backoff = Duration::from_secs(60);
     long.window = Duration::from_secs(600);
@@ -321,7 +321,7 @@ async fn expiry_and_revoked_credentials_make_no_transport_request() {
     let url = format!("http://{}/repo.git", listener.local_addr().unwrap());
     let observer = Observer::default();
     let mut expired = policy();
-    expired.deadline = chrono::Utc::now() - chrono::Duration::seconds(1);
+    expired.deadline = awman_time::Utc::now() - awman_time::Duration::seconds(1);
     let failure = pusher(&sandbox, repo.path(), &url, expired)
         .run(&CancellationToken::new(), &observer)
         .await
@@ -348,7 +348,7 @@ async fn expiry_and_revoked_credentials_make_no_transport_request() {
         .unwrap(),
     );
     let failure = pusher(&sandbox, repo.path(), &url, policy())
-        .with_credentials(helper, Arc::new(Revoked), Some(chrono::Utc::now()))
+        .with_credentials(helper, Arc::new(Revoked), Some(awman_time::Utc::now()))
         .run(&CancellationToken::new(), &observer)
         .await
         .unwrap_err();
@@ -487,7 +487,7 @@ fn lease_pusher(
     url: &str,
     policy: PushRetryPolicy,
     heartbeat: Duration,
-    expiry: tokio::sync::watch::Receiver<chrono::DateTime<chrono::Utc>>,
+    expiry: tokio::sync::watch::Receiver<awman_time::DateTime<awman_time::Utc>>,
 ) -> LeasePush {
     let git = GitEngine::with_env(support::env_snapshot(sandbox))
         .isolate_remote_push(repo, url)
@@ -513,7 +513,7 @@ async fn short_lease_expiry_stops_retries_before_fencing_and_never_claims_a_push
         .fault(|_| Some(GitHttpFault::DropBeforeResponse))
         .start();
     let heartbeat = Duration::from_secs(1);
-    let expires = chrono::Utc::now() + chrono::Duration::seconds(4);
+    let expires = awman_time::Utc::now() + awman_time::Duration::seconds(4);
     let (_renewals, expiry) = tokio::sync::watch::channel(expires);
     let policy = PushRetryPolicy {
         max_attempts: 50,
@@ -538,7 +538,10 @@ async fn short_lease_expiry_stops_retries_before_fencing_and_never_claims_a_push
     .await
     .unwrap()
     .unwrap_err();
-    assert!(chrono::Utc::now() < expires, "retries outlived the lease");
+    assert!(
+        awman_time::Utc::now() < expires,
+        "retries outlived the lease"
+    );
     assert_eq!(
         failure.kind,
         LeasePushFailureKind::Unreachable,
@@ -562,7 +565,7 @@ async fn short_lease_expiry_stops_retries_before_fencing_and_never_claims_a_push
     let server = FakeGitHttp::builder(&sandbox, &root)
         .drop_after_receive_pack()
         .start();
-    let expires = chrono::Utc::now() + chrono::Duration::seconds(60);
+    let expires = awman_time::Utc::now() + awman_time::Duration::seconds(60);
     let (renewals, expiry) = tokio::sync::watch::channel(expires);
     let policy = PushRetryPolicy {
         base_backoff: Duration::from_millis(500),
@@ -582,7 +585,7 @@ async fn short_lease_expiry_stops_retries_before_fencing_and_never_claims_a_push
     let lose_lease = async {
         observer.signal.notified().await;
         renewals
-            .send(chrono::Utc::now() - chrono::Duration::seconds(1))
+            .send(awman_time::Utc::now() - awman_time::Duration::seconds(1))
             .unwrap();
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
@@ -616,7 +619,7 @@ async fn lease_retry_emits_the_typed_push_retry_event() {
         .fail_before_response(1)
         .start();
     let url = server.url("origin.git");
-    let expires = chrono::Utc::now() + chrono::Duration::seconds(60);
+    let expires = awman_time::Utc::now() + awman_time::Duration::seconds(60);
     let (_renewals, expiry) = tokio::sync::watch::channel(expires);
     let observer = Observer::default();
     let outcome = lease_pusher(
@@ -671,7 +674,7 @@ async fn lease_cancel_during_backoff_is_cancelled() {
     let server = FakeGitHttp::builder(&sandbox, world.bare.parent().unwrap())
         .fault(|_| Some(GitHttpFault::DropBeforeResponse))
         .start();
-    let expires = chrono::Utc::now() + chrono::Duration::minutes(10);
+    let expires = awman_time::Utc::now() + awman_time::Duration::minutes(10);
     let (_renewals, expiry) = tokio::sync::watch::channel(expires);
     let mut long = policy();
     long.base_backoff = Duration::from_secs(60);

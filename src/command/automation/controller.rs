@@ -796,7 +796,7 @@ pub(super) fn reserve_execution_record(
         active_turn_id: None,
         launch_phase: LaunchPhase::Reserved,
         process_started_at: None,
-        created_at: chrono::Utc::now(),
+        created_at: awman_time::Utc::now(),
         ended_at: None,
         end_failure: None,
         final_assurance: None,
@@ -894,8 +894,10 @@ fn submit_locked(
         ordinal: state.next_ordinal,
         native_session_id: snapshot.native_session_id.clone(),
         native_turn_id: None,
-        accepted_at: chrono::DateTime::from_timestamp_millis(chrono::Utc::now().timestamp_millis())
-            .expect("valid time"),
+        accepted_at: awman_time::DateTime::from_timestamp_millis(
+            awman_time::Utc::now().timestamp_millis(),
+        )
+        .expect("valid time"),
         started_at: None,
         completed_at: None,
         accepted_revision: before.revision,
@@ -1187,7 +1189,7 @@ fn apply_effects(cell: &Arc<Cell>, state: &mut CellState, effects: Vec<Effect>) 
                         &cell.execution_id,
                         snapshot.native_session_id.as_ref(),
                         native_turn_id.as_deref(),
-                        Some(chrono::Utc::now()),
+                        Some(awman_time::Utc::now()),
                     )
                 });
             state.ack_deadline = None;
@@ -1275,7 +1277,7 @@ fn apply_effects(cell: &Arc<Cell>, state: &mut CellState, effects: Vec<Effect>) 
                     .find(|t| &t.turn_id == turn_id)
                     .expect("validated turn");
                 t.result = Some(result.clone());
-                t.completed_at = Some(chrono::Utc::now());
+                t.completed_at = Some(awman_time::Utc::now());
             }
             Err(e) => persistence_failed(cell, state, &e.to_string()),
         }

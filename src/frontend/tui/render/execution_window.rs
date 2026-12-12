@@ -282,7 +282,7 @@ fn render_agents_dashboard(tab: &tabs::Tab, area: Rect, frame: &mut Frame) {
             " Collected at {}",
             overview
                 .collected_at
-                .with_timezone(&chrono::Local)
+                .with_timezone(&awman_time::Local)
                 .format("%H:%M:%S")
         )
     };

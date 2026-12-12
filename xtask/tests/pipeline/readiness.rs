@@ -200,3 +200,41 @@ fn unrelated_pending_guest_pins_do_not_block_a_unit_fixture_fetch() {
     invoke("unit").assert_success();
     assert!(!invoke("guest").exit.success());
 }
+
+#[cfg(unix)]
+#[test]
+fn artifact_fixture_fetch_restores_verified_predecessor_execute_permission() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = sandbox("pipeline::fixtures::executable_predecessor");
+    let mut manifest: toml::Value =
+        toml::from_str(&std::fs::read_to_string(repo_root().join("ci/gates.toml")).unwrap())
+            .unwrap();
+    manifest["fixtures"] = toml::Value::Table(Default::default());
+    let predecessor = &mut manifest["previous_release"]["aarch64-apple-darwin"];
+    let bytes = b"verified predecessor bytes";
+    predecessor["sha256"] = sha(bytes).into();
+    let store = s.work().join("store");
+    let directory = store.join("previous-release/aarch64-apple-darwin");
+    std::fs::create_dir_all(&directory).unwrap();
+    let asset = directory.join(predecessor["asset"].as_str().unwrap());
+    std::fs::write(&asset, bytes).unwrap();
+    std::fs::set_permissions(&asset, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::create_dir_all(s.work().join("ci")).unwrap();
+    std::fs::write(s.work().join("Cargo.toml"), "[workspace]\nmembers=[]\n").unwrap();
+    std::fs::write(
+        s.work().join("ci/gates.toml"),
+        toml::to_string(&manifest).unwrap(),
+    )
+    .unwrap();
+    s.command(awman_test_support::cargo_bin!("xtask"))
+        .env("CARGO_MANIFEST_DIR", s.work().join("xtask"))
+        .args(["fixtures", "fetch", "--tier", "artifact", "--store"])
+        .arg(&store)
+        .run()
+        .assert_success();
+    assert_eq!(std::fs::read(&asset).unwrap(), bytes);
+    assert_eq!(
+        std::fs::metadata(&asset).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+}

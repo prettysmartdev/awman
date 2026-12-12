@@ -375,7 +375,7 @@ impl ExecBridge {
             &output_activity,
         );
         let (done_tx, done) = std::sync::mpsc::sync_channel(1);
-        let started = chrono::Utc::now();
+        let started = awman_time::Utc::now();
         let id = handle.id.clone();
         let output_tail = tail.clone();
         frontend.report_status(AgentStatus::Running {
@@ -442,7 +442,7 @@ impl ExecBridge {
                             exit_code: code,
                             signal: None,
                             started_at: started,
-                            ended_at: chrono::Utc::now(),
+                            ended_at: awman_time::Utc::now(),
                         });
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {

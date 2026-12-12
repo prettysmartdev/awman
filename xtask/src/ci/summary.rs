@@ -9,7 +9,7 @@ use crate::{
     manifest::{self, Manifest},
 };
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, process::ExitCode};
 
@@ -274,7 +274,7 @@ mod tests {
             suite_test_counts: Default::default(),
             main_durations_ms: vec![],
         };
-        let plan = create(&m, "pr", req, chrono::Utc::now().date_naive()).unwrap();
+        let plan = create(&m, "pr", req, awman_time::Utc::now().date_naive()).unwrap();
         let first = plan
             .cells
             .iter()

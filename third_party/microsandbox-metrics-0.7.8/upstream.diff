@@ -1,0 +1,49 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 9cc31c9..4b4592e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -32,3 +32,2 @@ path = "lib/lib.rs"
+-[dependencies.chrono]
+-version = "0.4"
+-features = ["serde"]
++[dependencies.awman-time]
++path = "../../crates/awman-time"
+diff --git a/lib/compatibility.rs b/lib/compatibility.rs
+index 089976e..5cf7aab 100644
+--- a/lib/compatibility.rs
++++ b/lib/compatibility.rs
+@@ -296 +296 @@ mod tests {
+-    use chrono::Utc;
++    use awman_time::Utc;
+@@ -337 +337 @@ mod tests {
+-            (now - chrono::Duration::seconds(3)).timestamp_millis(),
++            (now - awman_time::Duration::seconds(3)).timestamp_millis(),
+diff --git a/lib/registry.rs b/lib/registry.rs
+index 14956ba..f1aedc8 100644
+--- a/lib/registry.rs
++++ b/lib/registry.rs
+@@ -15 +15 @@ use std::time::{Duration, Instant};
+-use chrono::{DateTime, TimeZone, Utc};
++use awman_time::{DateTime, Utc};
+@@ -1031 +1031 @@ fn create_and_init(
+-    header.created_at_unix_ms = chrono::Utc::now().timestamp_millis();
++    header.created_at_unix_ms = awman_time::Utc::now().timestamp_millis();
+@@ -1509,3 +1509,2 @@ pub(crate) fn ms_to_datetime(ms: i64) -> DateTime<Utc> {
+-    Utc.timestamp_millis_opt(ms)
+-        .single()
+-        .unwrap_or_else(|| Utc.timestamp_opt(0, 0).unwrap())
++    DateTime::from_timestamp_millis(ms)
++        .unwrap_or(DateTime::UNIX_EPOCH)
+@@ -1571 +1570 @@ mod tests {
+-        let started_at = Utc::now() - chrono::Duration::seconds(2);
++        let started_at = Utc::now() - awman_time::Duration::seconds(2);
+diff --git a/lib/snapshot.rs b/lib/snapshot.rs
+index 6b26486..e008bda 100644
+--- a/lib/snapshot.rs
++++ b/lib/snapshot.rs
+@@ -38 +38 @@ pub struct LiveMetric {
+-    pub timestamp: chrono::DateTime<chrono::Utc>,
++    pub timestamp: awman_time::DateTime<awman_time::Utc>,
+@@ -109 +109 @@ pub struct SandboxMetrics {
+-    pub timestamp: chrono::DateTime<chrono::Utc>,
++    pub timestamp: awman_time::DateTime<awman_time::Utc>,

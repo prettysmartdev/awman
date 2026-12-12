@@ -10,6 +10,7 @@
 mod args;
 mod cache;
 mod digest;
+mod docker_mirror;
 mod flake;
 mod lint_notice;
 mod lint_shell;
@@ -30,6 +31,7 @@ usage: cargo xtask ci <helper> [args]
   cache-stats --build ID --key K --hit B --out DIR
   digest record --out FILE name=path...      record SHA-256 of build outputs
   digest verify --file FILE [--expect name=sha256]...
+  docker-mirror-config --in FILE --out FILE [--mirrors FILE]
   install-tool NAME                          install a pinned tool from its verified source
   plan-outputs --plan FILE   job-graph outputs of plan.json (GITHUB_OUTPUT lines)
   sweep                                      fail if this run leaked processes, containers or temp roots
@@ -56,6 +58,7 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
         "cache-key" => cache::key_command(&root, rest),
         "cache-stats" => cache::stats_command(rest),
         "digest" => digest::run(rest),
+        "docker-mirror-config" => docker_mirror::run(rest),
         "install-tool" => tools::install_command(&root, rest),
         "plan-outputs" => plan_outputs::run(&root, rest),
         "sweep" => sweep::run(rest),

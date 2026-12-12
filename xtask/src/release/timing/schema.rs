@@ -7,7 +7,7 @@
 //! default); optional identity fields are omitted while unknown, never
 //! filled with invented zero IDs or digests.
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::PathBuf;

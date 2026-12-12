@@ -357,7 +357,7 @@ fn summary(handle: &microsandbox::sandbox::SandboxHandle) -> Result<SandboxSumma
             id: handle.name().into(),
             name,
             image_tag,
-            started_at: handle.created_at().unwrap_or_else(chrono::Utc::now),
+            started_at: handle.created_at().unwrap_or_else(awman_time::Utc::now),
         },
         labels,
         stopped,

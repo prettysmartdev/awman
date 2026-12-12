@@ -1,4 +1,4 @@
-use chrono::Utc;
+use awman_time::Utc;
 use microsandbox_metrics::{
     ActivateSlot, MetricsSlotWriter, ReleaseMode, ReserveSlot, SampleWrite,
 };

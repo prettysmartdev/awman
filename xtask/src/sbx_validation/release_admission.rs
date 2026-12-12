@@ -336,7 +336,7 @@ pub(super) fn admit_with(
         destination: destination.clone(),
         started: now,
         // Staging (60), bounded worker/response (export + 60), cleanup (60).
-        deadline: now + chrono::Duration::seconds((secs + 180) as i64),
+        deadline: now + awman_time::Duration::seconds((secs + 180) as i64),
     };
     // Durable authority precedes staging and every remote mutation.
     write_json(&dir.join("intent.json"), &intent)?;

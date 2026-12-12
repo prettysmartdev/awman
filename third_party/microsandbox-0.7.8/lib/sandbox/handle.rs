@@ -5,6 +5,7 @@
 //! backend-private [`SandboxHandleInner`](crate::backend::SandboxHandleInner)
 //! enum. Users reach variant-specific data via [`SandboxHandle::local`] /
 //! [`SandboxHandle::cloud`].
+use awman_time::NaiveDateTimeExt as _;
 
 use std::sync::Arc;
 
@@ -370,7 +371,7 @@ impl SandboxHandle {
     }
 
     /// When this sandbox was first created, if recorded.
-    pub fn created_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn created_at(&self) -> Option<awman_time::DateTime<awman_time::Utc>> {
         match &self.inner {
             SandboxHandleInner::Local(s) => s.created_at,
             SandboxHandleInner::Cloud(s) => s.created_at,
@@ -384,7 +385,7 @@ impl SandboxHandle {
     /// - Cloud: the most recent of `stopped_at` / `started_at` / `created_at`
     ///   from the msb-cloud response. msb-cloud has no dedicated
     ///   `updated_at` column, so this is synthesised on the client.
-    pub fn updated_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn updated_at(&self) -> Option<awman_time::DateTime<awman_time::Utc>> {
         match &self.inner {
             SandboxHandleInner::Local(s) => s.updated_at,
             SandboxHandleInner::Cloud(s) => s.stopped_at.or(s.started_at).or(s.created_at),
@@ -888,7 +889,7 @@ impl SandboxHandle {
                     status,
                     exit_code: None,
                     signal: None,
-                    observed_at: chrono::Utc::now(),
+                    observed_at: awman_time::Utc::now(),
                     source: Some("refreshed backend state".to_string()),
                 });
             }
@@ -1273,7 +1274,7 @@ mod tests {
                 status_reason: None,
                 spec: None,
                 ephemeral: false,
-                created_at: chrono::Utc::now(),
+                created_at: awman_time::Utc::now(),
                 started_at: None,
                 stopped_at: None,
                 last_failure_message: None,

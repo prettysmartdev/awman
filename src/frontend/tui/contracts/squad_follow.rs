@@ -128,7 +128,7 @@ async fn ctrl_backslash_detaches_squad_instead_of_minimizing() {
             "id": crate::data::ids::TaskId::new(), "name": "selected-task",
             "description": "fixture", "repo_scope": s.work(), "mount_scope": "directory",
             "overlays": [], "interval_secs": 60, "status": "active",
-            "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now()
+            "created_at": awman_time::Utc::now(), "updated_at": awman_time::Utc::now()
         }))
         .unwrap();
         app.active_tab()

@@ -41,7 +41,7 @@ impl Scratch {
             .insert_session(
                 session.as_str(),
                 sandbox.work().to_str().unwrap(),
-                &chrono::Utc::now().to_rfc3339(),
+                &awman_time::Utc::now().to_rfc3339(),
             )
             .unwrap();
         // A running row is never picked up by the push queue; no agent execution
@@ -102,7 +102,7 @@ impl Scratch {
                 self.command.as_str(),
                 status,
                 Some(if status == CommandStatus::Done { 0 } else { 1 }),
-                &chrono::Utc::now().to_rfc3339(),
+                &awman_time::Utc::now().to_rfc3339(),
             )
             .unwrap();
     }
@@ -257,7 +257,7 @@ async fn lists_and_downloads_inflight_complete_failed_and_cancelled_with_honest_
             meta["sha256"],
             "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
         );
-        chrono::DateTime::parse_from_rfc3339(meta["modified_at"].as_str().unwrap()).unwrap();
+        awman_time::DateTime::parse_from_rfc3339(meta["modified_at"].as_str().unwrap()).unwrap();
         assert_private(&list, &sandbox);
         let response = download(
             &server,
@@ -374,7 +374,10 @@ async fn rerun_and_restart_use_only_the_current_attempt_pin() {
     scratch.finish(&server, CommandStatus::Done);
     worker
         .store
-        .close_session_force(scratch.session.as_str(), &chrono::Utc::now().to_rfc3339())
+        .close_session_force(
+            scratch.session.as_str(),
+            &awman_time::Utc::now().to_rfc3339(),
+        )
         .unwrap();
     server.shutdown().await;
     let server = Api::restart_with_config(&sandbox, worker_config()).await;
@@ -450,7 +453,7 @@ async fn close_on_finish_retains_notes_until_the_closed_session_is_purged() {
                 session_id: scratch.session.clone(),
                 command_id: scratch.command.clone(),
                 close_on_finish: true,
-                created_at: chrono::Utc::now().to_rfc3339(),
+                created_at: awman_time::Utc::now().to_rfc3339(),
             })
             .unwrap();
         scratches.push(scratch);
@@ -491,7 +494,7 @@ async fn close_on_finish_retains_notes_until_the_closed_session_is_purged() {
         .unwrap()
         .is_empty());
     assert_eq!(retention.sweep_at_startup(&worker.store), 0);
-    let expired = (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+    let expired = (awman_time::Utc::now() - awman_time::Duration::hours(25)).to_rfc3339();
     worker
         .store
         .with_conn(|conn| {
@@ -736,7 +739,7 @@ fn retention_preserves_shared_invocations_and_retries_unsafe_directory_removal()
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("shared.md"), b"shared").unwrap();
     let mut sessions = Vec::new();
-    let expired = (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+    let expired = (awman_time::Utc::now() - awman_time::Duration::hours(25)).to_rfc3339();
     for _ in 0..2 {
         let session = WorkerSessionId::new();
         let command = CommandId::new();

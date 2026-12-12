@@ -102,7 +102,7 @@ impl Client {
         if let Some(token) = access.as_ref() {
             let still_valid = token
                 .expires_at
-                .is_none_or(|at| at > chrono::Utc::now() + chrono::Duration::seconds(30));
+                .is_none_or(|at| at > awman_time::Utc::now() + awman_time::Duration::seconds(30));
             if still_valid && !token.access_token.is_empty() {
                 return Ok(token.access_token.clone());
             }

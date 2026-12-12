@@ -1,6 +1,34 @@
 //! Caller boundaries that rejoin the common admitted custom-agent builder.
 use super::*;
 
+struct ReleaseHeldFake(awman_test_support::fakes::FakeCli);
+
+impl Drop for ReleaseHeldFake {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+#[test]
+fn held_fake_is_released_when_a_fixture_unwinds() {
+    let s = crate::support::sandbox(
+        "command::project::custom_agents::routes::held_fake_is_released_when_a_fixture_unwinds",
+    );
+    let fake = s.install_fake(crate::support::fake_cli_exe(), "docker");
+    fake.on(&["fixture-hold"]).hold_until_released();
+    let mut child = s.command("docker").arg("fixture-hold").spawn();
+    fake.wait_until_held(std::time::Duration::from_secs(5));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _release = ReleaseHeldFake(fake.clone());
+        panic!("controlled fixture failure");
+    }));
+    assert!(caught.is_err());
+    assert_eq!(
+        child.wait(std::time::Duration::from_secs(5)),
+        awman_test_support::process::Exit::Code(0)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn work_item_input_keeps_setup_authority_and_reaches_the_custom_prompt() {
     let w = world("command::project::custom_agents::routes::work_item_input_keeps_setup_authority_and_reaches_the_custom_prompt");
@@ -571,6 +599,13 @@ async fn merge_repair_uses_the_last_custom_agent_and_projects_keep_the_unsupport
         let w = world("command::project::custom_agents::routes::merge_repair_uses_the_last_custom_agent_and_projects_keep_the_unsupported_boundary");
         define(&w, &w.api, PI);
         for root in [&w.api, &w.web] {
+            // The real repository ignores runtime checkpoints. The fixture
+            // must do so too: an external edit must not sweep a live atomic
+            // checkpoint sibling into `git add -A` while it is renamed.
+            std::fs::write(root.join(".gitignore"), ".awman/workflows/\n").unwrap();
+            let checkpoint = root.join(".awman/workflows/.tmp-fixture-checkpoint");
+            std::fs::create_dir_all(checkpoint.parent().unwrap()).unwrap();
+            std::fs::write(&checkpoint, "runtime only\n").unwrap();
             w.git()
                 .commit_all_logged(
                     root,
@@ -578,6 +613,14 @@ async fn merge_repair_uses_the_last_custom_agent_and_projects_keep_the_unsupport
                     &mut awman::data::message::RecordingMessageSink::default(),
                 )
                 .unwrap();
+            let tracked =
+                w.s.command("git")
+                    .args(["ls-files", "--", ".awman/workflows/.tmp-fixture-checkpoint"])
+                    .current_dir(root)
+                    .run();
+            tracked.assert_success();
+            assert!(tracked.stdout_text().is_empty());
+            assert!(checkpoint.exists(), "ignored runtime state stays present");
         }
         let session = if named {
             let record = w.create("Pi merge boundary", SetupSource::PrimaryRepo);
@@ -600,6 +643,7 @@ async fn merge_repair_uses_the_last_custom_agent_and_projects_keep_the_unsupport
         let original = w.api.clone();
         let feed = async move {
             tokio::task::spawn_blocking(move || {
+                let _release = ReleaseHeldFake(docker.clone());
                 let call = docker.wait_until_held(std::time::Duration::from_secs(20));
                 let guest = if named {
                     ":/workspace/repos/api"
@@ -629,7 +673,6 @@ async fn merge_repair_uses_the_last_custom_agent_and_projects_keep_the_unsupport
                     )
                     .unwrap();
                 }
-                docker.release();
             })
             .await
             .unwrap();
