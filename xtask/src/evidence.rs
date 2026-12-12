@@ -145,7 +145,7 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
             let report = match actions::aggregate(&crate::gates::root(), &m, &p) {
                 Ok(report) => report,
                 Err(error) => {
-                    let report = serde_json::json!({"schema":1,"kind":"gate","gate":gate,"verdict":"blocked","errors":[format!("{error:#}")]});
+                    let report = blocked_report(&p, &error)?;
                     std::fs::write(
                         out.join("gate-evidence.json"),
                         serde_json::to_vec_pretty(&report)?,
@@ -201,6 +201,43 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
             }
         },
     }
+}
+// Transport/inventory failure happens before authenticated aggregation. Retain
+// a schema-complete diagnostic without claiming verified provenance or timing.
+fn blocked_report(
+    plan: &crate::gates::plan::Plan,
+    error: &anyhow::Error,
+) -> anyhow::Result<schema::GateEvidence> {
+    Ok(schema::GateEvidence {
+        schema: 1,
+        kind: "gate".into(),
+        gate: plan.gate.clone(),
+        commit: plan.request.head_sha.clone(),
+        tree: String::new(),
+        satisfies: Vec::new(),
+        manifest_sha256: plan.manifest_version.clone(),
+        manifest_version: plan.manifest_version.clone(),
+        plan_sha256: plan.digest()?,
+        run_id: None,
+        attempt: None,
+        verdict: schema::Outcome::Blocked,
+        cells: Vec::new(),
+        missing: plan
+            .cells
+            .iter()
+            .filter(|cell| cell.selected)
+            .map(|cell| cell.cell.id.clone())
+            .collect(),
+        errors: vec![format!("{error:#}")],
+        release_critical: Vec::new(),
+        quarantine: plan.quarantine.clone(),
+        overrides_applied: Vec::new(),
+        queue_ms: None,
+        execution_ms: None,
+        p95_budget_minutes: None,
+        generated_at: awman_time::Utc::now(),
+        expires_at: None,
+    })
 }
 fn manifest_check(m: &crate::manifest::Manifest) -> anyhow::Result<()> {
     crate::manifest::validate::validate(m, awman_time::Utc::now().date_naive())
