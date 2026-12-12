@@ -18,7 +18,7 @@ Use this skill when the user asks to "prepare for release vX.Y.Z", "bump the ver
 7. Write release notes
 8. Write a blog post
 
-Do **not** run `make release` or push any tags. Stop with the prep committed; the maintainer runs the one release command.
+Do **not** run `make release` or push any tags. Stop with the prep committed; the maintainer runs `make release-doctor LINUX_HOST=user@host EXERCISE=1` on the release Mac, fixes anything it reports, then runs the one release command.
 
 If a required guest fixture in `ci/gates.toml` is still pending, hand off
 `make fixtures-pin` first. It dispatches the Fixtures workflow, which publishes
@@ -278,14 +278,18 @@ Before finishing, verify:
 - [ ] Builtin protocol compatibility checked against the previous tag and the manifest's pinned predecessor; migration blockers reported, with no release-note waiver
 - [ ] Required guest fixtures have published pins; if one is pending, the maintainer runs `make fixtures-pin` before `make release`
 - [ ] `docs/blog/NNNN-slug.md` created
-- [ ] `make release` NOT run and nothing pushed or tagged (the maintainer does that separately)
+- [ ] Hand-off tells the maintainer to run `make release-doctor VERSION=vX.Y.Z LINUX_HOST=user@host EXERCISE=1` on the release Mac and get it passing before `make release`
+- [ ] `make release` and `make release-doctor` NOT run, and nothing pushed or tagged (the maintainer does that separately)
 
 ## Hand-off
 
 When every box above is checked, tell the maintainer to run, from this checkout
-on the Apple Silicon release Mac:
+on the Apple Silicon release Mac, first the exercised doctor (see
+[Release doctor](#release-doctor-required-run-by-the-maintainer)) and, once it
+passes, the release:
 
 ```bash
+make release-doctor VERSION=vX.Y.Z LINUX_HOST=user@host EXERCISE=1
 make release VERSION=vX.Y.Z DECIDED_AT=<exact value printed by release-decide>
 ```
 
@@ -300,10 +304,26 @@ overlapping phases; report elapsed-to-stop and recovery on failure, and never
 claim a verified finish without its receipt. Cohorts are separate by release
 kind and SBX selection; below ten eligible samples p50/p95 are `UNMEASURED`.
 
-`make release-doctor` is read-only by default; `EXERCISE=1` (and, with it,
-`REPAIR=1`) run bounded owned operations on the real hosts and are optional
-maintainer diagnostics, never a preparation step. `make release` itself runs the
-exercised admission, so do not run doctor on the maintainer's behalf.
+### Release doctor (required, run by the maintainer)
+
+Before `make release`, the maintainer must always run the exercised doctor on
+the Apple Silicon release Mac, from this checkout, with the Linux host:
+
+```bash
+make release-doctor VERSION=vX.Y.Z LINUX_HOST=user@host EXERCISE=1
+```
+
+The read-only default only inspects and reports `NOT EXERCISED`; it can miss
+problems such as a signed-out `sbx` account that would otherwise stop the
+release in admission. `EXERCISE=1` runs the real bounded operations (container
+lifecycle, KVM access, SBX kit build and Linux SBX OCI export) with verified
+cleanup. Fix everything it reports, rerun it until it passes, and only then run
+`make release`. Add `REPAIR=1` only when the doctor's own output recommends it.
+
+Do not run doctor yourself: it must run on the release Mac against the real
+hosts, and its result is a readiness check, not release evidence. Hand the
+command to the maintainer with the `make release` command and say it comes
+first.
 
 Do not run `make release` yourself. Resume by default with the same version,
 exact `DECIDED_AT`, and selected `LINUX_HOST`. Use one `SUPERSEDE=1` only after
