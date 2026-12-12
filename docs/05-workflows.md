@@ -1112,7 +1112,7 @@ The hash in the parent directory keeps two checkouts that
 share a folder name (for example two clones both called `app`) apart. Creation,
 resume and recreation use only these canonical names. Unhashed repository
 directories, old GitHub issue names and unencoded workflow names are no longer
-searched or migrated; see the [retirement notes](releases/unreleased.md).
+searched or migrated; see the [v0.14.0 upgrade notes](releases/v0.14.0.md#upgrade-notes).
 
 If the worktree for a run already exists (for example after an interrupted run),
 choose what happens with `--on-existing-worktree`:

@@ -145,7 +145,7 @@ Workflow names that contain unsafe characters or are too long are shortened
 or escaped with a hash suffix. The branch and directory use the same encoded
 name. Creation, resume and recreation use only the canonical path and branch.
 Older naming schemes are no longer searched or migrated. Existing files and
-branches remain on disk; see the [retirement notes](releases/unreleased.md).
+branches remain on disk; see the [v0.14.0 upgrade notes](releases/v0.14.0.md#upgrade-notes).
 
 ### After the run
 
