@@ -70,6 +70,7 @@ pub const TIPS: &[&str] = &[
     "`awman project edit <name> --name <new-name>` renames a project without changing its identity.",
     "`awman project setup --audit` adapts project-owned setup from a named-project tab.",
     "The `context(project)` overlay shares notes across a named project's repositories.",
+    "Custom agents work in named projects by default; `[workspace] projects = false` opts out.",
     // ── Overlays ─────────────────────────────────────────────────────────────
     "`--overlay \"dir(~/notes:/mnt/notes:ro)\"` mounts a host directory into the agent read-only.",
     "The `ssh()` overlay gives the agent your SSH keys so it can push to remotes.",
@@ -119,6 +120,7 @@ pub const TIPS: &[&str] = &[
     // ── API and remote ───────────────────────────────────────────────────────
     "`awman daemon start --background` runs the awman daemon as a background service.",
     "`awman daemon status` shows the daemon's features, listeners and running jobs.",
+    "`awman daemon api --raw POST /v1/config/reload` applies saved config to the running daemon.",
     "`awman link https://work.example.com` connects this machine to a work server.",
     "`awman queue` lists work items offered by your linked work servers.",
     "`awman queue pick` claims a queued work item and runs it here.",

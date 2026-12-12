@@ -27,6 +27,7 @@ pub const TIPS: &[&str] = &[
     "Press `q` in an empty command box to quit, or Ctrl+C to open the quit dialog.",
     // ── Workflows and squad ──────────────────────────────────────────────────
     "Press Ctrl+W during a workflow to open the workflow control board.",
+    "Press Esc to cancel the on-screen agent's yolo countdown and leave it running.",
     "Press Ctrl+O to minimize or maximize the workflow overview.",
     "Use Shift+← / Shift+→ to scroll workflow stages that don't fit on screen.",
     "Press `a` on a squad task card to follow its current run across workflow steps.",
