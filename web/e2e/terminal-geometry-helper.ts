@@ -64,7 +64,7 @@ async fn main() {
     let _frontend = host.attach_frontend(instance.clone(), hello, out).await.unwrap();
     let tab = host.tabs(&instance).unwrap()[0].tab_id.clone();
     let (record, token) = runtime.browser_auth().grants().create(
-        "http://127.0.0.1:3000", "geometry", BrowserScope::Engine, Some("terminal geometry test"), chrono::Utc::now()
+        "http://127.0.0.1:3000", "geometry", BrowserScope::Engine, Some("terminal geometry test"), awman_time::Utc::now()
     ).unwrap();
     runtime.browser_auth().record_instance(&record.id, &instance);
     let grant = BrowserGrantIssued { id: record.id, token, scope: record.scope,
@@ -162,7 +162,7 @@ class GeometryServer {
     this.directory = await mkdtemp(join(tmpdir(), 'awman-terminal-geometry-'));
     const source = join(this.directory, 'src');
     await mkdir(source);
-    const manifest = `[package]\nname="awman-terminal-geometry-fixture"\nversion="0.0.0"\nedition="2021"\n[dependencies]\nawman={path=${JSON.stringify(root)}}\naxum={version="0.8",features=["ws"]}\ntokio={version="1",features=["full"]}\nportable-pty="0.9"\nserde_json="1"\nchrono="0.4"\n`;
+    const manifest = `[package]\nname="awman-terminal-geometry-fixture"\nversion="0.0.0"\nedition="2021"\n[dependencies]\nawman={path=${JSON.stringify(root)}}\naxum={version="0.8",features=["ws"]}\ntokio={version="1",features=["full"]}\nportable-pty="0.9"\nserde_json="1"\nawman-time={path=${JSON.stringify(resolve(root, 'crates/awman-time'))}}\n`;
     await writeFile(join(this.directory, 'Cargo.toml'), manifest);
     await copyFile(resolve(root, 'Cargo.lock'), join(this.directory, 'Cargo.lock'));
     await writeFile(join(source, 'main.rs'), rust);
