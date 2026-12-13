@@ -79,3 +79,17 @@ for host bind mounts and the `exec::git_index::*` guest tests pass without it.
 
 Archive fidelity: applying upstream.diff reproduces every published source
 file; PATCH.md, upstream.diff and LICENSE are the recorded additions.
+
+## December 2026 compatibility migration
+
+Replace abandoned dependency boundaries with maintained `awman-time` (time and
+jiff), `bincode-next`, and `tar` where used by this crate. Preserve existing
+runtime versions, persisted formats, and carried patches. Timestamp JSON/SQL,
+historical snapshot bytes, bounded codec failures and tar streaming contracts
+are covered by the workspace compatibility suites. Existing runtime and Git
+index integrity changes remain in this complete patch.
+
+Published crate SHA-256 (unchanged): `b9748ae73d3b183f52f13bf1c41fe216268978ff24fbd8a3a628f14cf8cc874e`.
+Current complete `upstream.diff` SHA-256: `fa281603678b60af1d5cb13522a2483fa5fd577bb5b40f262bc0d59d16ca0651`.
+Removal: adopt equivalent maintained upstream dependencies with historical-byte,
+database, archive and carried-patch regression coverage.

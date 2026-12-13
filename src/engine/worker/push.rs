@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -113,8 +113,8 @@ impl LeaseGate {
         let Some((helper, source, expires_at)) = &mut self.credentials else {
             return Ok(());
         };
-        let margin = chrono::Duration::from_std(CREDENTIAL_REFRESH_MARGIN)
-            .unwrap_or(chrono::Duration::zero());
+        let margin = awman_time::Duration::from_std(CREDENTIAL_REFRESH_MARGIN)
+            .unwrap_or(awman_time::Duration::zero());
         if expires_at.is_none_or(|at| at > Utc::now() + margin) {
             return Ok(());
         }

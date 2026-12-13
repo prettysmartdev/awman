@@ -119,7 +119,7 @@ impl AgentRuntimeEngine for Runtime {
         }
         if r.replace_on_stop {
             let handle = r.handle.as_mut().unwrap();
-            handle.started_at += chrono::Duration::seconds(1);
+            handle.started_at += awman_time::Duration::seconds(1);
             r.label = Some("replacement-execution".into());
         }
         r.running = false;
@@ -350,7 +350,7 @@ async fn crash_free_lock_never_authorizes_a_second_writer_and_close_is_idempoten
             id: "resource".into(),
             name,
             image_tag: "test".into(),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         });
         r.running = true;
         r.label = Some(id.as_str().into());
@@ -464,7 +464,7 @@ async fn crash_after_generation_commit_never_reexports_partial_run_tree() {
         id: "resource".into(),
         name: owner_name,
         image_tag: "test".into(),
-        started_at: chrono::Utc::now(),
+        started_at: awman_time::Utc::now(),
     });
     runtime.resources.lock().unwrap().label = Some(id.as_str().into());
     let next = m.current_generation + 1;
@@ -523,7 +523,7 @@ async fn runtime_listing_miss_keeps_profile_closing() {
         id: "backend-id".into(),
         name: "runtime-renamed-resource".into(),
         image_tag: "test".into(),
-        started_at: chrono::Utc::now(),
+        started_at: awman_time::Utc::now(),
     });
     runtime.resources.lock().unwrap().label = Some(id.as_str().into());
     runtime.resources.lock().unwrap().running = true;
@@ -561,7 +561,7 @@ async fn missing_definition_close_keeps_previous_generation() {
         id: "resource".into(),
         name: owner_name,
         image_tag: "test".into(),
-        started_at: chrono::Utc::now(),
+        started_at: awman_time::Utc::now(),
     });
     runtime.resources.lock().unwrap().label = Some(id.as_str().into());
     drop(p);
@@ -713,7 +713,7 @@ async fn explicit_close_retains_previous_and_removes_guest_planted_special_file(
         id: "resource".into(),
         name: owner_name,
         image_tag: "test".into(),
-        started_at: chrono::Utc::now(),
+        started_at: awman_time::Utc::now(),
     });
     runtime.resources.lock().unwrap().label = Some(id.as_str().into());
     let credential = p.run_state().run_dir.join(".claude/.credentials.json");
@@ -776,7 +776,7 @@ async fn reused_resource_identity_is_left_alone_and_close_delete_launch_contend(
             id: "other".into(),
             name: format!("awman-profile-{}", id.as_str()),
             image_tag: "test".into(),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         });
         r.running = true;
         r.label = Some("another-execution".into());
@@ -1467,7 +1467,7 @@ async fn orphan_close_rechecks_shutdown_absence_and_same_name_generation() {
                 id: "owned-resource".into(),
                 name: format!("awman-profile-{}", execution_id.as_str()),
                 image_tag: "test".into(),
-                started_at: chrono::Utc::now(),
+                started_at: awman_time::Utc::now(),
             });
             r.label = Some(execution_id.to_string());
             r.running = true;
@@ -1616,7 +1616,7 @@ async fn typed_profile_close_failure_is_visible_with_failure_status() {
         id: "backend-id".into(),
         name: "runtime-renamed-resource".into(),
         image_tag: "test".into(),
-        started_at: chrono::Utc::now(),
+        started_at: awman_time::Utc::now(),
     });
     runtime.resources.lock().unwrap().label = Some(id.as_str().into());
     runtime.resources.lock().unwrap().running = true;
@@ -1774,12 +1774,12 @@ fn checked_removal_refuses_a_stopped_same_name_replacement() {
         id: "same-name".into(),
         name: "same-name".into(),
         image_tag: "fixture".into(),
-        started_at: chrono::Utc::now(),
+        started_at: awman_time::Utc::now(),
     };
     {
         let mut r = runtime.resources.lock().unwrap();
         let mut replacement = observed.clone();
-        replacement.started_at += chrono::Duration::seconds(1);
+        replacement.started_at += awman_time::Duration::seconds(1);
         r.handle = Some(replacement);
         r.label = Some("replacement-execution".into());
     }

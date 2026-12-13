@@ -459,7 +459,7 @@ async fn drive_unattended_agent_with(
                     );
                 }
                 // Fall back to a synthetic killed exit if the backend errors.
-                let now = chrono::Utc::now();
+                let now = awman_time::Utc::now();
                 let exit = waited.ok().and_then(Result::ok).unwrap_or(AgentExitInfo {
                     exit_code: KILLED_EXIT_CODE,
                     signal: None,

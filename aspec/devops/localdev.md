@@ -9,7 +9,8 @@ Cargo workspace: the root `awman` package owns the Layer 0–3 library;
 `crates/awman-cli` owns the single `awman` executable and the integration test
 binaries; `crates/awman-host-shims` owns the builtin worker and native Apple XPC
 transport; `crates/awman-wsp` owns the work-server protocol;
-`crates/awman-test-support` is the test harness; `xtask/` is the repository's
+`crates/awman-time` preserves persisted timestamp and wire formats over the
+maintained time libraries; `crates/awman-test-support` is the test harness; `xtask/` is the repository's
 task runner (`cargo xtask`). The worker remains a private re-exec route of the
 same executable. Use `-p awman-cli --bin awman` when selecting the executable by
 package. Static builds use

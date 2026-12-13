@@ -9,3 +9,17 @@ Verification: the workspace builtin build and `make test-builtin` compile the ad
 Tokio decision: retain upstream's deprecated safe `AsyncFd::new` calls. Do not restore undocumented unsafe edits from the older tree; unsafe integration remains confined to awman-host-shims.
 
 Removal gate: a pinned upstream SDK release must provide equivalent isolated-builder semantics, and hostile user/managed config, installed-runtime coexistence, native boot and final-artifact gates must pass.
+
+## December 2026 compatibility migration
+
+Replace abandoned dependency boundaries with maintained `awman-time` (time and
+jiff), `bincode-next`, and `tar` where used by this crate. Preserve existing
+runtime versions, persisted formats, and carried patches. Timestamp JSON/SQL,
+historical snapshot bytes, bounded codec failures and tar streaming contracts
+are covered by the workspace compatibility suites. Existing runtime and Git
+index integrity changes remain in this complete patch.
+
+Published crate SHA-256 (unchanged): `d4e2876d9ac789a99f9c7641be568ee8996d78eeebd19aa524aa2662273b3e44`.
+Current complete `upstream.diff` SHA-256: `4e21f8f1947b65781822f4420e5b5697e9dfbfd5e63f15c0b6aeba44047c6b66`.
+Removal: adopt equivalent maintained upstream dependencies with historical-byte,
+database, archive and carried-patch regression coverage.

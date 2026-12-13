@@ -22,3 +22,17 @@ The actual SandboxBuilder test `sdk_accepts_every_compiled_network_policy`
 asserts both the stored spec and deserialized runtime NetworkConfig retain it.
 Remove together with the network patch once a pinned upstream version carries
 an equivalent explicit configuration end to end and boundary/native tests pass.
+
+## December 2026 compatibility migration
+
+Replace abandoned dependency boundaries with maintained `awman-time` (time and
+jiff), `bincode-next`, and `tar` where used by this crate. Preserve existing
+runtime versions, persisted formats, and carried patches. Timestamp JSON/SQL,
+historical snapshot bytes, bounded codec failures and tar streaming contracts
+are covered by the workspace compatibility suites. Existing runtime and Git
+index integrity changes remain in this complete patch.
+
+Published crate SHA-256 (unchanged): `74af7e859dcfb714bf612e7e27ad682aaedc946be419ace40e661d7e6ae74ba6`.
+Current complete `upstream.diff` SHA-256: `6993b8a40d5840893dd468dfe4e92e20c52cddd081ee6817bc5a658fbf9eac6e`.
+Removal: adopt equivalent maintained upstream dependencies with historical-byte,
+database, archive and carried-patch regression coverage.

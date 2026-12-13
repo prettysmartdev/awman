@@ -2936,7 +2936,7 @@ fn invocation_for(
             args: Vec::new(),
             status: InvocationStatus::Pending,
             exit_code: None,
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
             finished_at: None,
         },
     };
@@ -2944,7 +2944,7 @@ fn invocation_for(
     invocation.status = status;
     invocation.exit_code = exit_code;
     if terminal && invocation.finished_at.is_none() {
-        invocation.finished_at = Some(chrono::Utc::now());
+        invocation.finished_at = Some(awman_time::Utc::now());
     }
     Some(invocation)
 }

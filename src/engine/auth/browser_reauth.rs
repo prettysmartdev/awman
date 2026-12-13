@@ -22,8 +22,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Instant;
 
+use awman_time::{DateTime, SecondsFormat, Utc};
 use base64::Engine as _;
-use chrono::{DateTime, SecondsFormat, Utc};
 use ring::{agreement, rand::SystemRandom, signature};
 use sha2::{Digest, Sha256};
 
@@ -283,7 +283,7 @@ impl ChallengeTable {
         if on_listener >= REAUTH_CHALLENGES_PER_LISTENER {
             return Err(ChallengeIssueError::ListenerFull);
         }
-        let ttl = chrono::Duration::from_std(REAUTH_CHALLENGE_TTL).expect("30s fits");
+        let ttl = awman_time::Duration::from_std(REAUTH_CHALLENGE_TTL).expect("30s fits");
         // Truncate to the transcript's millisecond precision so the stored
         // instant and the signed string agree.
         let expires_at = DateTime::from_timestamp_millis((now + ttl).timestamp_millis())
@@ -414,7 +414,8 @@ impl Binding {
 
     /// Should this binding still occupy a slot at `now`?
     fn retained(&self, now: DateTime<Utc>) -> bool {
-        let retention = chrono::Duration::from_std(REAUTH_TOMBSTONE_RETENTION).expect("24h fits");
+        let retention =
+            awman_time::Duration::from_std(REAUTH_TOMBSTONE_RETENTION).expect("24h fits");
         match &self.state {
             BindingState::Pending { .. } => now < self.link_expires_at,
             BindingState::Approved { expires_at, .. } | BindingState::Ended { expires_at, .. } => {
@@ -759,7 +760,7 @@ mod tests {
         );
         // Wall time advanced past expiry while monotonic time stood still
         // (suspend), and the reverse (wall clock rolled back).
-        let late = chrono::Duration::seconds(31);
+        let late = awman_time::Duration::seconds(31);
         let c = table.issue(request("a", "l"), now, instant).unwrap();
         assert!(table.take(&c.challenge_id, now + late, instant).is_none());
         let c = table.issue(request("a", "l"), now, instant).unwrap();

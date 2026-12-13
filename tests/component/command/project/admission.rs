@@ -751,7 +751,7 @@ async fn squad_custom_leader_uses_the_target_admitted_project_view() {
     let pi = AgentName::new("pi").unwrap();
     let untrusted = AgentRegistry::load_untrusted(seed.env(), &pi, Some(root)).unwrap();
     AgentRegistry::record_approval(seed.env(), untrusted.definition(), Some(root)).unwrap();
-    let now = chrono::Utc::now();
+    let now = awman_time::Utc::now();
     let task = Task {
         id: TaskId::new(),
         name: "custom-project".into(),

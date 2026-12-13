@@ -26,7 +26,7 @@ impl SandboxDriver for Driver {
                 id: spec.name,
                 name: spec.labels[naming::LABEL_NAME].clone(),
                 image_tag: spec.image,
-                started_at: chrono::Utc::now(),
+                started_at: awman_time::Utc::now(),
             },
             labels: spec.labels,
             stopped: false,
@@ -129,7 +129,7 @@ fn project_recovery_inspects_other_owners_and_stopped_sandboxes() {
             id: "previous-run".into(),
             name: "previous-run".into(),
             image_tag: "fixture".into(),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         },
         labels: [
             ("awman.project".into(), project.to_string()),
@@ -247,7 +247,7 @@ fn explicit_stop_preserves_get_and_remove_checks_current_owner() {
             id: naming::sandbox_name_for(name),
             name: name.into(),
             image_tag: "fixture".into(),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         },
         labels,
         stopped: false,
@@ -263,7 +263,7 @@ fn explicit_stop_preserves_get_and_remove_checks_current_owner() {
     {
         let mut state = driver.0.lock().unwrap();
         let current = state.as_mut().unwrap();
-        current.handle.started_at += chrono::Duration::seconds(1);
+        current.handle.started_at += awman_time::Duration::seconds(1);
         current
             .labels
             .insert(naming::LABEL_OWNER.into(), "test-owner/replacement".into());

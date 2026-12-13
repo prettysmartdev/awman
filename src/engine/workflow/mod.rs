@@ -1007,7 +1007,7 @@ impl WorkflowEngine {
             }
         }
         if self.state.cancelled_at.is_none() {
-            self.state.cancelled_at = Some(chrono::Utc::now());
+            self.state.cancelled_at = Some(awman_time::Utc::now());
         }
         self.persist()?;
         let outcome = WorkflowOutcome::Cancelled;

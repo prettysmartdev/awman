@@ -192,7 +192,10 @@ async fn a_worker_without_a_feature_is_never_offered_it_and_releases_a_forced_of
     let server = FakeWorkServer::start(&sandbox).await;
     let plain = linked(&server, "plain", &[]).await;
     for (item, _) in items() {
-        server.server().enqueue(item, chrono::Utc::now()).unwrap();
+        server
+            .server()
+            .enqueue(item, awman_time::Utc::now())
+            .unwrap();
     }
     assert!(matches!(
         plain.claim(None, 0).await.unwrap(),
@@ -234,7 +237,10 @@ async fn a_worker_without_a_feature_is_never_offered_it_and_releases_a_forced_of
     let plain = linked(&faulty, "plain", &[]).await;
     for (item, feature) in items() {
         let id = item.id.clone();
-        faulty.server().enqueue(item, chrono::Utc::now()).unwrap();
+        faulty
+            .server()
+            .enqueue(item, awman_time::Utc::now())
+            .unwrap();
         let ClaimOutcome::Leased(lease) = plain.claim(Some(&id), 0).await.unwrap() else {
             panic!("{id} was not handed out");
         };
@@ -278,7 +284,7 @@ async fn unknown_or_invalid_exec_fields_from_a_server_fail_closed() {
     let lease = awman_wsp::Lease {
         id: "lease-strict".into(),
         epoch: 7,
-        expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+        expires_at: awman_time::Utc::now() + awman_time::Duration::minutes(5),
         item,
         terminal: false,
         remote_input: false,
@@ -377,7 +383,7 @@ async fn duplicate_secret_keys_fields_and_excess_entries_are_refused_over_http()
     let lease = awman_wsp::Lease {
         id: "duplicate-lease".into(),
         epoch: 19,
-        expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+        expires_at: awman_time::Utc::now() + awman_time::Duration::minutes(5),
         item: awman_wsp::conformance::work_item("duplicate"),
         terminal: false,
         remote_input: false,
@@ -444,13 +450,16 @@ async fn toml_only_overlays_require_features_in_mock_offers_and_reference_worker
             });
             conforming
                 .server()
-                .enqueue(item.clone(), chrono::Utc::now())
+                .enqueue(item.clone(), awman_time::Utc::now())
                 .unwrap();
             assert!(matches!(
                 plain.claim(None, 0).await.unwrap(),
                 ClaimOutcome::Empty
             ));
-            faulty.server().enqueue(item, chrono::Utc::now()).unwrap();
+            faulty
+                .server()
+                .enqueue(item, awman_time::Utc::now())
+                .unwrap();
         }
     }
     let link = faulty.server().link();

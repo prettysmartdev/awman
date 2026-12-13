@@ -196,6 +196,11 @@ report, plus:
 - `flake-hunt`: hosted tiers five times with recorded shuffle seeds under CPU
   contention; any intermittent failure opens a `flaky-test` issue with its
   failure record.
+  Each repetition runs once in its own hosted job, reusing the full gate's
+  exact test archive verified against independent build-job digests. All five
+  recorded seeds, complete selected inventories and passing raw JUnit results
+  must reconcile; incomplete, blocked or skipped repetitions fail the aggregate.
+  Boundary resources are explicitly granted before contention starts.
 - `seeded-defects`: runs known defects from `ci/seeded-defects/` against an
   isolated clean-HEAD baseline and patched checkout. Fresh JUnit output detects
   product failures; each run retains `seeded-defects.evidence`. Compiler
@@ -209,6 +214,14 @@ report, plus:
 - `audit`: `cargo deny check advisories`.
 - `ci-trends`: p50/p95 per gate, queue time, flake rate and cache hit rate
   from the last 30 days of `timing-*` artifacts.
+
+Hosted soak grants public network access only to the suites that require it.
+The private-registry soak provisions an owned, authenticated, read-only TLS
+registry with an ephemeral CA and credentials, proves missing/wrong credentials
+and untrusted TLS are refused, and always removes its owned resources. Scheduled
+macOS shipping prepares and digest-verifies the pinned predecessor executable
+before offline contracts run; Windows records the expected firewall denial and
+runs contracts through the same private HOME canary as ordinary test jobs.
 
 Timing history records measured invocation wall time (including runner startup)
 from `run.json` and individual outcomes from the inventories and JUnit. Shard

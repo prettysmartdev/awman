@@ -242,7 +242,7 @@ impl DeviceFlowClient {
         create_private_dir(&dir)?;
         write_private_json_atomic(
             &dir.join(format!("{name}.json")),
-            &serde_json::json!({"url":self.url.as_str().trim_end_matches('/'),"refresh_token":token,"linked_at":chrono::Utc::now()}),
+            &serde_json::json!({"url":self.url.as_str().trim_end_matches('/'),"refresh_token":token,"linked_at":awman_time::Utc::now()}),
             || Ok(()),
         )?;
         config.save(&path, FileKind::Global)?;

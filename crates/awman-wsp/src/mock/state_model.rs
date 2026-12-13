@@ -1,6 +1,6 @@
 //! Exhaustive short histories against a reference lease state machine.
 use super::*;
-use chrono::TimeZone;
+use awman_time::TimeZone;
 
 #[test]
 fn lease_state_model_exclusive_claim_expiry_completion_and_stale_epoch() {

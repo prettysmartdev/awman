@@ -269,10 +269,10 @@ impl Fixture {
         let task: Task = serde_json::from_value(serde_json::json!({
             "id": TaskId::new(), "name": "selected-task", "description": "fixture",
             "repo_scope": sandbox.work(), "mount_scope": "directory", "overlays": [],
-            "interval_secs": 60, "status": "active", "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now()
+            "interval_secs": 60, "status": "active", "created_at": awman_time::Utc::now(), "updated_at": awman_time::Utc::now()
         })).unwrap();
         let run: Run = serde_json::from_value(serde_json::json!({
-            "id": RunId::new(), "task_id": task.id, "status": "running", "started_at": chrono::Utc::now()
+            "id": RunId::new(), "task_id": task.id, "status": "running", "started_at": awman_time::Utc::now()
         })).unwrap();
         let dir = sandbox.sock_dir().join("f");
         crate::data::fs::private_files::create_private_dir(&dir).unwrap();

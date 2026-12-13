@@ -1,6 +1,6 @@
 //! A transactional in-memory server with an optional loopback HTTP listener.
 use crate::{labels::validate_key, terminal::LeaseTerminalFrame, types::*};
-use chrono::{DateTime, Duration, Utc};
+use awman_time::{DateTime, Duration, Utc};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},

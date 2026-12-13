@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 
 use super::DaemonApi;
 use crate::command::daemon_runtime::network::{BrowserRevocation, BrowserRevocationSink};

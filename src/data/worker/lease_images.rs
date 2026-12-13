@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::data::image_inputs::{InputsHash, RepoKey};
@@ -141,7 +141,7 @@ pub fn select_evictions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use awman_time::TimeZone;
 
     fn record(tag: &str, minute: u32, bytes: u64) -> LeaseImageRecord {
         LeaseImageRecord {

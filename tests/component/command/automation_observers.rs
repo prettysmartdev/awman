@@ -90,7 +90,7 @@ impl Host {
         db.insert_session(
             session.as_str(),
             "/fixture",
-            &chrono::Utc::now().to_rfc3339(),
+            &awman_time::Utc::now().to_rfc3339(),
         )
         .unwrap();
         db.insert_running_lease_command(
@@ -600,7 +600,7 @@ async fn a_finalized_command_never_gains_another_execution() {
             .unwrap()
             .result
             .unwrap(),
-        finished_at: chrono::Utc::now().to_rfc3339(),
+        finished_at: awman_time::Utc::now().to_rfc3339(),
     };
     assert!(host
         .db
@@ -660,8 +660,8 @@ fn store_history(host: &Host, execution: &ExecutionId, count: u64) {
             ordinal,
             native_session_id: None,
             native_turn_id: None,
-            accepted_at: chrono::DateTime::from_timestamp_millis(
-                chrono::Utc::now().timestamp_millis(),
+            accepted_at: awman_time::DateTime::from_timestamp_millis(
+                awman_time::Utc::now().timestamp_millis(),
             )
             .unwrap(),
             started_at: None,

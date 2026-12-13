@@ -143,7 +143,7 @@ impl DaemonFeature for SquadFeature {
             });
         }
         core.task_store()
-            .reconcile_orphaned_runs(chrono::Utc::now())?;
+            .reconcile_orphaned_runs(awman_time::Utc::now())?;
         let mut initialized = self.initialized.lock().await;
         if !*initialized {
             let setting = self.settings.read().unwrap().env_persistence;

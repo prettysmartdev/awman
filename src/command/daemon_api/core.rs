@@ -15,7 +15,7 @@ pub struct FeatureRecord {
     pub oldest_queued_age_ms: Option<u64>,
     pub restarts: u32,
     pub last_error: Option<String>,
-    pub since_at: chrono::DateTime<chrono::Utc>,
+    pub since_at: awman_time::DateTime<awman_time::Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_timeout_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -335,7 +335,7 @@ pub struct GrantResponse {
     pub key: crate::data::fs::prerequisite_grants::GrantKey,
     pub grant: crate::data::fs::prerequisite_grants::RememberedGrant,
     #[serde(with = "crate::data::wire::timestamp")]
-    pub recorded_at: chrono::DateTime<chrono::Utc>,
+    pub recorded_at: awman_time::DateTime<awman_time::Utc>,
 }
 impl TryFrom<GrantRecord> for GrantResponse {
     type Error = CommandError;
@@ -344,9 +344,9 @@ impl TryFrom<GrantRecord> for GrantResponse {
             id: value.id,
             key: value.key,
             grant: value.grant,
-            recorded_at: chrono::DateTime::parse_from_rfc3339(&value.recorded_at)
+            recorded_at: awman_time::DateTime::parse_from_rfc3339(&value.recorded_at)
                 .map_err(|e| CommandError::Other(format!("invalid stored grant timestamp: {e}")))?
-                .with_timezone(&chrono::Utc),
+                .with_timezone(&awman_time::Utc),
         })
     }
 }

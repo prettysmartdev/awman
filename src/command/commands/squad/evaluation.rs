@@ -1929,7 +1929,7 @@ mod leader_tests {
     use crate::data::ids::TaskId;
 
     fn task(agent: Option<&str>, model: Option<&str>) -> Task {
-        let now = chrono::Utc::now();
+        let now = awman_time::Utc::now();
         Task {
             id: TaskId::new(),
             name: "nightly".into(),

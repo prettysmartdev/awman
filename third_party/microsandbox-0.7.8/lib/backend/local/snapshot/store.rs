@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use awman_time::Utc;
 use microsandbox_image::snapshot::migration::V066_DESCRIPTOR_FILENAME;
 use microsandbox_image::snapshot::{
     DEFAULT_UPPER_FILE, DESCRIPTOR_FILENAME, Manifest, SnapshotState,
@@ -248,7 +248,7 @@ pub(super) async fn index_write(
     availability: &str,
     name: Option<String>,
 ) -> MicrosandboxResult<()> {
-    let created_at = chrono::DateTime::parse_from_rfc3339(&manifest.capture.created_at)
+    let created_at = awman_time::DateTime::parse_from_rfc3339(&manifest.capture.created_at)
         .map(|d| d.naive_utc())
         .unwrap_or_else(|_| Utc::now().naive_utc());
     let indexed_at = Utc::now().naive_utc();

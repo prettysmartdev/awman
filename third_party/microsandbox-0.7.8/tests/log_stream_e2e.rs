@@ -96,7 +96,7 @@ async fn log_stream_follow_catches_live_writes() {
     // Start the stream at "now" so the boot-lifecycle entries are
     // skipped and the only matching entry should be from the exec
     // we run below.
-    let cutoff = chrono::Utc::now();
+    let cutoff = awman_time::Utc::now();
     let stream = sandbox
         .log_stream(&LogStreamOptions {
             sources: Vec::new(),

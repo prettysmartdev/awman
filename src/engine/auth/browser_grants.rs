@@ -32,7 +32,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 
 use crate::data::browser_auth::{
@@ -104,7 +104,7 @@ pub struct ManualClock {
 struct ManualState {
     wall: DateTime<Utc>,
     mono: Duration,
-    jumps: Vec<(SamplePoint, chrono::Duration, Duration)>,
+    jumps: Vec<(SamplePoint, awman_time::Duration, Duration)>,
 }
 
 impl ManualClock {
@@ -123,20 +123,20 @@ impl ManualClock {
     /// Ordinary time passing: both clocks move and due timers fire.
     pub fn advance(&self, by: Duration) {
         let mut state = self.lock();
-        state.wall += chrono::Duration::from_std(by).expect("test duration fits");
+        state.wall += awman_time::Duration::from_std(by).expect("test duration fits");
         state.mono += by;
         self.mono.send_replace(state.mono);
     }
 
     /// Only the wall clock moves (forward for a suspend, backward for a
     /// correction). Monotonic time and timers stand still.
-    pub fn jump_wall(&self, by: chrono::Duration) {
+    pub fn jump_wall(&self, by: awman_time::Duration) {
         self.lock().wall += by;
     }
 
     /// The next sample taken at `point` first moves the wall clock by
     /// `wall` and the monotonic clock by `mono`.
-    pub fn jump_at(&self, point: SamplePoint, wall: chrono::Duration, mono: Duration) {
+    pub fn jump_at(&self, point: SamplePoint, wall: awman_time::Duration, mono: Duration) {
         self.lock().jumps.push((point, wall, mono));
     }
 
@@ -207,8 +207,8 @@ impl OperationTime {
         let (wall, mono) = self.clock.sample(point);
         let mono_elapsed = mono.saturating_duration_since(self.mono_start);
         let wall_elapsed = (wall - self.wall_start).to_std().unwrap_or_default();
-        let wall_advance = chrono::Duration::from_std(wall_elapsed.max(mono_elapsed))
-            .unwrap_or(chrono::Duration::MAX);
+        let wall_advance = awman_time::Duration::from_std(wall_elapsed.max(mono_elapsed))
+            .unwrap_or(awman_time::Duration::MAX);
         (self.now + wall_advance, self.instant + mono_elapsed)
     }
 }
@@ -424,7 +424,7 @@ impl BrowserGrantStore {
             listener: listener.to_owned(),
             scope,
             created_at: now,
-            expires_at: now + chrono::Duration::from_std(GRANT_TTL).expect("12h fits"),
+            expires_at: now + awman_time::Duration::from_std(GRANT_TTL).expect("12h fits"),
             last_used_at: None,
             label: label.map(sanitize_label).filter(|l| !l.is_empty()),
         };
@@ -704,8 +704,8 @@ mod tests {
         store
     }
 
-    fn twelve_hours() -> chrono::Duration {
-        chrono::Duration::from_std(GRANT_TTL).unwrap()
+    fn twelve_hours() -> awman_time::Duration {
+        awman_time::Duration::from_std(GRANT_TTL).unwrap()
     }
 
     /// The pre-WI 0160 watch: one sleep until the earlier deadline. Kept
@@ -745,7 +745,7 @@ mod tests {
         });
         tokio::task::yield_now().await;
         // Suspend: the wall clock passes expiry, timers do not run.
-        clock.jump_wall(twelve_hours() + chrono::Duration::hours(1));
+        clock.jump_wall(twelve_hours() + awman_time::Duration::hours(1));
         // After resume, one recheck interval of real (timer) time passes.
         clock.advance(GRANT_WATCH_RECHECK);
         let ended = tokio::time::timeout(Duration::from_secs(5), rechecking)
@@ -768,7 +768,7 @@ mod tests {
             async move { single_sleep_ended(&other).await }
         });
         tokio::task::yield_now().await;
-        clock.jump_wall(twelve_hours() + chrono::Duration::hours(1));
+        clock.jump_wall(twelve_hours() + awman_time::Duration::hours(1));
         clock.advance(GRANT_WATCH_RECHECK);
         assert!(
             tokio::time::timeout(Duration::from_millis(300), single)
@@ -792,7 +792,7 @@ mod tests {
             )
         };
         let (now, _) = clock.sample(SamplePoint::Ordinary);
-        let after = now + twelve_hours() + chrono::Duration::hours(1);
+        let after = now + twelve_hours() + awman_time::Duration::hours(1);
         // Each observation path, on its own grant.
         for path in ["bearer", "ticket", "watch", "proof", "admission"] {
             let (record, token) = store
@@ -838,7 +838,7 @@ mod tests {
         let (a, _) = store
             .create(ORIGIN, "l", BrowserScope::Engine, None, now)
             .unwrap();
-        let later = now + twelve_hours() + chrono::Duration::hours(1);
+        let later = now + twelve_hours() + awman_time::Duration::hours(1);
         store
             .create(ORIGIN, "l", BrowserScope::Engine, None, later)
             .unwrap();

@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 
 use crate::command::commands::agents::AgentsTuiContext;
 use crate::command::commands::squad::indicator::EnvSource;
@@ -3114,7 +3114,7 @@ mod admission_authority_tests {
         let (f, watch) = fixture("command::instance::host::admission_authority_tests::expiry_observed_at_the_admission_check_admits_nothing");
         f.clock.jump_at(
             SamplePoint::Admission,
-            chrono::Duration::hours(13),
+            awman_time::Duration::hours(13),
             Duration::ZERO,
         );
         assert_eq!(
@@ -3124,7 +3124,7 @@ mod admission_authority_tests {
         assert_eq!(f.opened(), 0);
         assert!(!f.started());
         // Final, even back on the original clock.
-        f.clock.jump_wall(-chrono::Duration::hours(13));
+        f.clock.jump_wall(-awman_time::Duration::hours(13));
         assert_eq!(watch.check_now(), Some(GrantRevocationReason::Expired));
     }
 
@@ -3135,7 +3135,7 @@ mod admission_authority_tests {
         // last check before the instance opens.
         f.clock.jump_at(
             SamplePoint::Ordinary,
-            chrono::Duration::hours(13),
+            awman_time::Duration::hours(13),
             Duration::ZERO,
         );
         assert_eq!(

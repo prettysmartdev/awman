@@ -30,3 +30,27 @@ only for the standalone 0.7.2 compatibility probe. It is not a distribution inpu
 or a prerequisite of current builtin builds.
 
 The executable also uses ordinary host ABI libraries and macOS system frameworks.
+
+## Maintained dependency compatibility patches (December 2026)
+
+These published source trees retain their original licenses and versions. Each
+`PATCH.md` records the archive checksum, complete patch checksum and removal
+condition. The changes replace the abandoned dependency implementations; they do
+not copy or rename those implementations to avoid advisory detection.
+
+- `third_party/microsandbox-cli-0.7.8`: timestamp API and SQL time backend.
+- `third_party/microsandbox-db-0.7.8`: persisted entity timestamps use SQL time types.
+- `third_party/microsandbox-image-0.7.8`: maintained tar parser and timestamp API.
+- `third_party/microsandbox-metrics-0.7.8`: timestamp API.
+- `third_party/microsandbox-protocol-0.7.8`: wire-compatible timestamp API.
+- `third_party/msb_krun_devices-0.1.41`: compatible maintained snapshot codec.
+- `third_party/msb_krun_vmm-0.1.41`: compatible maintained snapshot codec.
+- `third_party/oci-client-0.18.0`: timestamp API.
+- `third_party/sea-orm-migration-2.0.4`: explicit maintained time features,
+  preserving the other default features and schema-sync behavior.
+
+The five existing Microsandbox patches also carry the dependency migration.
+`awman-time` is original project code backed by maintained `time` and `jiff`;
+its RFC3339 compatibility tests preserve existing wire and JSON values.
+`bincode-next` retains its MIT/Apache-2.0 licensing. Legacy bincode 2.0.1 byte
+vectors and the actual filesystem framing helper verify compatibility and bounds.

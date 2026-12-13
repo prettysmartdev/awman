@@ -1,0 +1,148 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index beb28d6..6399918 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -69,2 +69,2 @@ package = "msb_krun_arch_gen"
+-[dependencies.bincode]
+-version = "2.0.1"
++[dependencies.bincode-next]
++version = "=3.2.1"
+diff --git a/src/builder.rs b/src/builder.rs
+index 3ed9d9b..3575998 100644
+--- a/src/builder.rs
++++ b/src/builder.rs
+@@ -1034 +1034 @@ impl IrqChipT for WhpIrqChip {
+-        let bytes = bincode::serde::encode_to_vec(
++        let bytes = bincode_next::serde::encode_to_vec(
+@@ -1041 +1041 @@ impl IrqChipT for WhpIrqChip {
+-            bincode::config::standard(),
++            bincode_next::config::standard(),
+@@ -1054 +1054 @@ impl IrqChipT for WhpIrqChip {
+-            bincode::serde::decode_from_slice(
++            bincode_next::serde::decode_from_slice(
+@@ -1056 +1056 @@ impl IrqChipT for WhpIrqChip {
+-                bincode::config::standard().with_limit::<4096>(),
++                bincode_next::config::standard().with_limit::<4096>(),
+diff --git a/src/lib.rs b/src/lib.rs
+index 1808f9a..270a2ef 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1398 +1398 @@ impl Vmm {
+-            bincode::serde::encode_to_vec(
++            bincode_next::serde::encode_to_vec(
+@@ -1403 +1403 @@ impl Vmm {
+-                bincode::config::standard(),
++                bincode_next::config::standard(),
+@@ -1424 +1424 @@ impl Vmm {
+-            bincode::serde::encode_to_vec(
++            bincode_next::serde::encode_to_vec(
+@@ -1426 +1426 @@ impl Vmm {
+-                bincode::config::standard(),
++                bincode_next::config::standard(),
+@@ -1440 +1440 @@ impl Vmm {
+-            bincode::serde::encode_to_vec(
++            bincode_next::serde::encode_to_vec(
+@@ -1442 +1442 @@ impl Vmm {
+-                bincode::config::standard(),
++                bincode_next::config::standard(),
+@@ -1488 +1488 @@ impl Vmm {
+-                bincode::serde::decode_from_slice(state.vm_state(), bincode::config::standard())
++                bincode_next::serde::decode_from_slice(state.vm_state(), bincode_next::config::standard())
+@@ -1509 +1509 @@ impl Vmm {
+-                bincode::serde::decode_from_slice(
++                bincode_next::serde::decode_from_slice(
+@@ -1511 +1511 @@ impl Vmm {
+-                    bincode::config::standard().with_limit::<{ 2 * 1024 * 1024 }>(),
++                    bincode_next::config::standard().with_limit::<{ 2 * 1024 * 1024 }>(),
+@@ -1539 +1539 @@ impl Vmm {
+-                bincode::serde::decode_from_slice(
++                bincode_next::serde::decode_from_slice(
+@@ -1541 +1541 @@ impl Vmm {
+-                    bincode::config::standard().with_limit::<{ 1024 * 1024 }>(),
++                    bincode_next::config::standard().with_limit::<{ 1024 * 1024 }>(),
+diff --git a/src/linux/arm64_state.rs b/src/linux/arm64_state.rs
+index 1218736..6bebe4f 100644
+--- a/src/linux/arm64_state.rs
++++ b/src/linux/arm64_state.rs
+@@ -300 +300 @@ pub(super) fn encode<T: Serialize>(state: &T) -> Result<Vec<u8>> {
+-    bincode::serde::encode_to_vec(state, bincode::config::standard()).map_err(codec)
++    bincode_next::serde::encode_to_vec(state, bincode_next::config::standard()).map_err(codec)
+@@ -304 +304 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T>
+-    let (state, used) = bincode::serde::decode_from_slice(
++    let (state, used) = bincode_next::serde::decode_from_slice(
+@@ -306 +306 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T>
+-        bincode::config::standard().with_limit::<MAX_STATE_BYTES>(),
++        bincode_next::config::standard().with_limit::<MAX_STATE_BYTES>(),
+diff --git a/src/linux/vstate.rs b/src/linux/vstate.rs
+index 2a406dc..c286e60 100644
+--- a/src/linux/vstate.rs
++++ b/src/linux/vstate.rs
+@@ -1073 +1073 @@ impl Vm {
+-        bincode::serde::encode_to_vec(&state, bincode::config::standard())
++        bincode_next::serde::encode_to_vec(&state, bincode_next::config::standard())
+@@ -1081 +1081 @@ impl Vm {
+-            bincode::serde::decode_from_slice(bytes, bincode::config::standard())
++            bincode_next::serde::decode_from_slice(bytes, bincode_next::config::standard())
+@@ -1781 +1781 @@ impl Vcpu {
+-        bincode::serde::encode_to_vec(&state, bincode::config::standard())
++        bincode_next::serde::encode_to_vec(&state, bincode_next::config::standard())
+@@ -1789 +1789 @@ impl Vcpu {
+-            bincode::serde::decode_from_slice(bytes, bincode::config::standard())
++            bincode_next::serde::decode_from_slice(bytes, bincode_next::config::standard())
+diff --git a/src/macos/vstate.rs b/src/macos/vstate.rs
+index e68b959..1b5e851 100644
+--- a/src/macos/vstate.rs
++++ b/src/macos/vstate.rs
+@@ -222 +222 @@ impl Vm {
+-        bincode::serde::encode_to_vec(state, bincode::config::standard())
++        bincode_next::serde::encode_to_vec(state, bincode_next::config::standard())
+@@ -229 +229 @@ impl Vm {
+-            bincode::serde::decode_from_slice(bytes, bincode::config::standard())
++            bincode_next::serde::decode_from_slice(bytes, bincode_next::config::standard())
+@@ -262 +262 @@ impl Vm {
+-            bincode::serde::decode_from_slice(bytes, bincode::config::standard())
++            bincode_next::serde::decode_from_slice(bytes, bincode_next::config::standard())
+@@ -270 +270 @@ impl Vm {
+-        bincode::serde::encode_to_vec(state, bincode::config::standard())
++        bincode_next::serde::encode_to_vec(state, bincode_next::config::standard())
+@@ -1102 +1102 @@ impl Vcpu {
+-        bincode::serde::encode_to_vec(&state, bincode::config::standard())
++        bincode_next::serde::encode_to_vec(&state, bincode_next::config::standard())
+@@ -1112 +1112 @@ impl Vcpu {
+-            bincode::serde::decode_from_slice(bytes, bincode::config::standard())
++            bincode_next::serde::decode_from_slice(bytes, bincode_next::config::standard())
+diff --git a/src/windows/vstate.rs b/src/windows/vstate.rs
+index c94c0c2..1baeb42 100644
+--- a/src/windows/vstate.rs
++++ b/src/windows/vstate.rs
+@@ -1040 +1040 @@ impl Vm {
+-        bincode::serde::encode_to_vec(
++        bincode_next::serde::encode_to_vec(
+@@ -1045 +1045 @@ impl Vm {
+-            bincode::config::standard(),
++            bincode_next::config::standard(),
+@@ -1053 +1053 @@ impl Vm {
+-        let (state, used): (WhpArmVmExecutionState, usize) = bincode::serde::decode_from_slice(
++        let (state, used): (WhpArmVmExecutionState, usize) = bincode_next::serde::decode_from_slice(
+@@ -1055 +1055 @@ impl Vm {
+-            bincode::config::standard().with_limit::<MAX_WHP_OPAQUE_STATE_SIZE>(),
++            bincode_next::config::standard().with_limit::<MAX_WHP_OPAQUE_STATE_SIZE>(),
+@@ -2297 +2297 @@ fn capture_whp_vcpu_state_on_controller(
+-    bincode::serde::encode_to_vec(&state, bincode::config::standard())
++    bincode_next::serde::encode_to_vec(&state, bincode_next::config::standard())
+@@ -2323 +2323 @@ fn restore_whp_vcpu_state_on_controller(
+-        bincode::serde::decode_from_slice(bytes, bincode::config::standard())
++        bincode_next::serde::decode_from_slice(bytes, bincode_next::config::standard())
+diff --git a/src/windows/x86_state.rs b/src/windows/x86_state.rs
+index 4b70e19..7884929 100644
+--- a/src/windows/x86_state.rs
++++ b/src/windows/x86_state.rs
+@@ -250 +250 @@ fn encode<T: Serialize>(state: &T) -> Result<Vec<u8>> {
+-    bincode::serde::encode_to_vec(state, bincode::config::standard()).map_err(codec)
++    bincode_next::serde::encode_to_vec(state, bincode_next::config::standard()).map_err(codec)
+@@ -254 +254 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+-    let (state, used) = bincode::serde::decode_from_slice(
++    let (state, used) = bincode_next::serde::decode_from_slice(
+@@ -256 +256 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+-        bincode::config::standard().with_limit::<{ 64 * 1024 * 1024 }>(),
++        bincode_next::config::standard().with_limit::<{ 64 * 1024 * 1024 }>(),

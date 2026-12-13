@@ -38,3 +38,17 @@ The Apache-2.0 `LICENSE` in each Microsandbox tree has SHA-256 `a276ca3381fefb9c
 ## Payloads and native inputs
 
 Kernel/guest agent release assets are pinned in `msb-payloads/manifest.toml` (Microsandbox `0.7.8`, libkrun `b35c7e118d7a1e48c8fad103b258e64ff5c49147`) and fetched natively with `tools/msb-payloads/`. The release's `vendor/libkrunfw` is `21f169f7e94798c8916315f8ac6f5999d5b88566` (Linux 6.12.111), so the kernel and guest agent changed from 0.7.2. The ARM64 kernel used by Darwin and Linux has SHA-256 `cf6cb036c7b40923588950cc8f80750617114243730668d6859216de4d52ee39`, 24,576,000 bytes, load/entry `0x80000000`. The Linux x86_64 kernel has SHA-256 `c09aba16346d3a72f0aa1728d444ce09a7d82f296716d2955ffe0012e2fc8864`, 21,561,344 bytes, load `0x1000000`, entry `0x1000123`. Payload byte verification is distinct from platform acceptance: Apple Silicon and Linux x86_64 have native acceptance paths; Linux ARM64 remains unreleased until KVM acceptance is recorded. Upstream 0.1.41 replaces `capng` with the pure Rust `caps` crate for capability changes in virtio-fs. Current builds do not link or require libcap-ng; `native/libcap-ng/` is retained solely for the historical 0.7.2 catalog probe.
+
+## December 2026 maintained dependency migration
+
+The existing runtime versions and carried patches remain pinned. Additional
+published source trees listed in NOTICE.third-party.md replace abandoned chrono,
+bincode and astral-tokio-tar boundaries with maintained implementations.
+Each tree's PATCH.md records the original archive checksum and the current full
+upstream.diff checksum, including prior patches. The earlier hash table above
+records the pre-migration patches; use the current per-tree records to reproduce
+this revision. Timestamp JSON and wire precision are preserved by awman-time over
+time and jiff; SQL entities use the maintained time backend. The snapshot codec
+is verified against independent bincode 2.0.1 vectors with both configurations.
+OCI tar parsing uses maintained tar with bounded asynchronous backpressure;
+the snapshot writer retains its sparse-record transport and maintained headers.

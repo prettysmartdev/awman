@@ -63,7 +63,7 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }
-chrono = { workspace = true }
+awman-time = { workspace = true }
 
 # Used only by the builtin_runtime integration tests. These are regular
 # dependencies because Cargo does not allow optional dev-dependencies.

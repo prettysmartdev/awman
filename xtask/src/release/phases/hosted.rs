@@ -365,7 +365,7 @@ fn api_event(
     edge: Edge,
     span: Option<&str>,
     binding: Binding,
-    at: Option<chrono::DateTime<chrono::Utc>>,
+    at: Option<awman_time::DateTime<awman_time::Utc>>,
     source_ref: &str,
 ) -> EventInput {
     let mut input = EventInput::instant("hosted", event)
@@ -3165,7 +3165,7 @@ mod staging_tests {
                 CacheEntry {
                     key_sha256: key.sha256(),
                     key,
-                    observed: chrono::Utc::now(),
+                    observed: awman_time::Utc::now(),
                     ttl_seconds: 3600,
                     record_sha256: "a".repeat(64),
                     does_not_prove: "candidate evidence".into(),

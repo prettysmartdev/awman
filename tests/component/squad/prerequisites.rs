@@ -209,7 +209,7 @@ fn parent_checkout(sandbox: &TestSandbox) -> PathBuf {
 }
 
 fn task(name: &str, root: &Path, mount_scope: MountScope) -> Task {
-    let now = chrono::Utc::now();
+    let now = awman_time::Utc::now();
     Task {
         id: TaskId::new(),
         name: name.into(),

@@ -379,7 +379,7 @@ mod tests {
             .await
             .is_none());
         // Suspend past expiry (timers do not run), then one recheck interval.
-        f.clock.jump_wall(chrono::Duration::hours(13));
+        f.clock.jump_wall(awman_time::Duration::hours(13));
         f.clock.advance(GRANT_WATCH_RECHECK);
         assert_eq!(
             first_message(&mut ws, Duration::from_secs(3)).await,

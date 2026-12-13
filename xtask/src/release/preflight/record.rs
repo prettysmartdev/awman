@@ -1,5 +1,5 @@
 //! Environment readiness, deliberately separate from exact-candidate evidence.
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

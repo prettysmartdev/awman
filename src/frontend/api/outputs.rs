@@ -73,8 +73,8 @@ pub async fn handle_list_outputs(
                     sha256: file.sha256,
                     modified_at: file
                         .modified_at
-                        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(&raw).ok())
-                        .map(|t| t.with_timezone(&chrono::Utc)),
+                        .and_then(|raw| awman_time::DateTime::parse_from_rfc3339(&raw).ok())
+                        .map(|t| t.with_timezone(&awman_time::Utc)),
                 })
                 .collect();
             match crate::command::daemon_api::core::page(files, &query) {
@@ -197,5 +197,5 @@ pub struct OutputEntry {
     pub size_bytes: u64,
     pub sha256: String,
     #[serde(default, with = "crate::data::wire::opt_timestamp")]
-    pub modified_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub modified_at: Option<awman_time::DateTime<awman_time::Utc>>,
 }

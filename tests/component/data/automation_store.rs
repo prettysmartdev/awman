@@ -14,7 +14,7 @@ use awman::data::{
     settings_profile::SettingsProfileName,
     terminal::TerminalFrame,
 };
-use chrono::Utc;
+use awman_time::Utc;
 use std::sync::Arc;
 fn fixture() -> serde_json::Value {
     serde_json::from_str(include_str!(

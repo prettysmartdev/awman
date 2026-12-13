@@ -123,7 +123,7 @@ impl LaunchContextRegistry {
         if self.metadata.contexts.iter().any(|c| c.label == label) {
             return Err(err("conflict", "launch context label already exists"));
         }
-        let now = chrono::Utc::now();
+        let now = awman_time::Utc::now();
         let record = LaunchContextRecord {
             id: LaunchContextId::new(),
             root: root.clone(),
@@ -171,7 +171,7 @@ impl LaunchContextRegistry {
             self.revisions.get(id).copied().unwrap_or(0),
         )
         .map_err(|_| err("invalid_request", "source revision exhausted"))?;
-        c.refreshed_at = chrono::Utc::now();
+        c.refreshed_at = awman_time::Utc::now();
         let root = c.root.clone();
         self.save(&metadata)?;
         self.metadata = metadata;

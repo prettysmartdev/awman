@@ -258,7 +258,7 @@ impl EventBusSender {
         }
         if publication.reserved.is_some() {
             let event = ExecutionEvent {
-                timestamp: chrono::Utc::now(),
+                timestamp: awman_time::Utc::now(),
                 attempt: self.attempt,
                 sequence: publication.next_sequence,
                 source: self
@@ -347,7 +347,7 @@ impl EventBusSender {
         publication.finished = matches!(payload, EventPayload::Done);
         let payload = publication.redaction.redact_event(payload);
         let event = ExecutionEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: awman_time::Utc::now(),
             attempt: self.attempt,
             sequence: publication.next_sequence,
             source: self
@@ -483,7 +483,7 @@ impl LifecyclePublisher {
         let mut events = Vec::new();
         for payload in payloads {
             events.push(ExecutionEvent {
-                timestamp: chrono::Utc::now(),
+                timestamp: awman_time::Utc::now(),
                 attempt: self.sender.attempt,
                 sequence: p.next_sequence,
                 source: self
