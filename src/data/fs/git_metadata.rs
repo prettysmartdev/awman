@@ -224,7 +224,7 @@ mod platform {
     use super::{lock_name, MetadataPublishError};
     use nix::errno::Errno;
     use nix::fcntl::{openat, renameat, OFlag, AT_FDCWD};
-    use nix::sys::stat::{fstat, fstatat, mkdirat, Mode};
+    use nix::sys::stat::{fchmod, fstat, fstatat, mkdirat, Mode};
     use nix::unistd::{unlinkat, UnlinkatFlags};
     use std::ffi::{OsStr, OsString};
     use std::io::{Read, Write};
@@ -406,13 +406,12 @@ mod platform {
             };
             if let Some(mode) = existing_mode {
                 // Keep the replaced file's permissions (umask-independent).
-                use std::os::unix::fs::PermissionsExt;
-                created
-                    .file
-                    .as_ref()
-                    .expect("open lock")
-                    .set_permissions(std::fs::Permissions::from_mode(mode))
-                    .map_err(|e| MetadataPublishError::io(&lock_path, e))?;
+                // `Mode` takes the platform's `mode_t` (u16 on macOS).
+                fchmod(
+                    created.file.as_ref().expect("open lock"),
+                    Mode::from_bits_truncate(mode),
+                )
+                .map_err(|e| MetadataPublishError::io(&lock_path, e.into()))?;
             }
             Ok(created)
         }
