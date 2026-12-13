@@ -52,6 +52,8 @@ mod paths;
 #[cfg_attr(not(awman_builtin), allow(dead_code))]
 mod resources;
 
+#[cfg(all(test, awman_builtin))]
+mod host_replacement_contracts;
 #[cfg(all(test, unix))]
 mod runtime_contracts;
 

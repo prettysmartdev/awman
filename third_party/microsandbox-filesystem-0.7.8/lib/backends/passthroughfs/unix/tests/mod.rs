@@ -9,6 +9,7 @@ mod test_dir_ops;
 mod test_file_ops;
 mod test_flag_translation;
 mod test_host_permissions;
+mod test_host_replacement;
 mod test_init_binary;
 mod test_kill_priv;
 mod test_lookup_inode;

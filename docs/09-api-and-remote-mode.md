@@ -1084,6 +1084,8 @@ or a queued command interrupted by restart reports the same structured failure.
 
 Commands share the clone's working state. Edits left by a failed command remain available for repair and are included if a later successful command leaves them in the clone. Workflow teardown runs before the automatic leftover commit: use `commit_changes` then `push_branch` before `create_pull_request` when the PR must already include those edits. A later automatic push updates the same branch.
 
+Recording the leftover commit in the session clone follows Git's locking. If the clone holds an `index.lock` (or `HEAD.lock`), for example one left by an interrupted Git command, or its index changed while awman was preparing the commit, the push fails with `push_failed` and the clone's index and branch are left as they were. The error names the file. Run the command again once nothing else is writing to the clone; awman does not remove another process's lock.
+
 Push-back retries temporary failures where Git received no response from the
 remote. Authentication failures and remote rejections (such as a protected
 branch, hook refusal or non-fast-forward update) are not retried. A response

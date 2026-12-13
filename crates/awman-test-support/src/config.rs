@@ -242,7 +242,7 @@ allowed_capabilities = ["docker", "local-registry", "git-transports", "apple-con
 [tiers.guest]
 budget_seconds = 300
 guarantees = ["tempdir", "loopback", "subprocess", "awman-binary", "hypervisor", "builtin-payload", "guest-fixtures"]
-allowed_capabilities = ["docker", "apple-containers", "previous-release", "local-registry", "offline"]
+allowed_capabilities = ["docker", "apple-containers", "previous-release", "local-registry", "offline", "local-git"]
 [tiers.artifact]
 budget_seconds = 300
 guarantees = ["tempdir", "loopback", "subprocess", "release-artifact"]

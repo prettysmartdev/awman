@@ -838,7 +838,7 @@ fn inode_data_from_fd(
             fd,
             c"".as_ptr(),
             libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_SYNC_AS_STAT,
-            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
+            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID | libc::STATX_BTIME,
             &mut stx,
         )
     };
@@ -872,6 +872,8 @@ fn inode_data_from_fd(
             dev: stat.st_dev,
             refcount: std::sync::atomic::AtomicU64::new(saved.refcount),
             mnt_id: stx.stx_mnt_id,
+            birth: std::sync::atomic::AtomicU64::new(inode::birth_fingerprint(&stx)),
+            namespace_stale: std::sync::atomic::AtomicBool::new(false),
             anchor_parent: std::sync::atomic::AtomicU64::new(anchor_parent),
             anchor_name: RwLock::new(anchor_name),
             aliases: RwLock::new(aliases),

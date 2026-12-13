@@ -18,7 +18,9 @@ use std::path::Path;
 #[test]
 fn unknown_discovery_without_a_home_skill_directory_still_refuses_competitors() {
     use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
-    let w = World::new("engine::project::skills::unknown_discovery_without_a_home_skill_directory_still_refuses_competitors");
+    let w = World::new(
+        "engine::project::skills::unknown_discovery_without_a_home_skill_directory_still_refuses_competitors",
+    );
     let project = w.create("Unknown", SetupSource::Project);
     let mut session = w.tab(project.metadata.id, None, Some("src"));
     ProjectSessionBinder::new(&w.store(), &w.git())
@@ -84,7 +86,9 @@ fn required_skills_refuse_an_agent_without_native_delivery() {
 #[test]
 fn global_library_all_and_named_delivery_share_one_namespace_without_git_metadata() {
     use awman::data::fs::skill_library::{write_library_meta, SkillLibraryMeta};
-    let s = crate::support::sandbox("engine::project::skills::global_library_all_and_named_delivery_share_one_namespace_without_git_metadata");
+    let s = crate::support::sandbox(
+        "engine::project::skills::global_library_all_and_named_delivery_share_one_namespace_without_git_metadata",
+    );
     let dirs = SkillDirs::from_env(&crate::support::env_snapshot(&s), None).unwrap();
     let root = dirs.library_dir("library");
     std::fs::create_dir_all(root.join("skills/guide")).unwrap();

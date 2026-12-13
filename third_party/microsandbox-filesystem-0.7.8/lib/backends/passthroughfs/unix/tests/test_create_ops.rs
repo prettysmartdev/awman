@@ -347,3 +347,101 @@ fn test_link_init_name_rejected() {
     );
     TestSandbox::assert_errno(result, LINUX_EACCES);
 }
+
+//--------------------------------------------------------------------------------------------------
+// Tests: CREATE on a name another writer already published
+//--------------------------------------------------------------------------------------------------
+
+/// Linux `O_EXCL` as the guest sends it over FUSE.
+const LINUX_O_EXCL: u32 = 0x80;
+
+/// A failed CREATE must never remove a file it did not create.
+///
+/// The guest has no cached entry for a file the host just published, so its
+/// `open(O_CREAT)` arrives as CREATE without `O_EXCL` and lands on the existing
+/// file. The host file is read-only, which makes the metadata update fail for
+/// an unprivileged backend; the rollback used to `unlink` the name, deleting
+/// the host's file.
+#[test]
+fn test_create_failure_keeps_preexisting_host_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = TestSandbox::new();
+    let path = sb.host_create_file("published", b"host bytes");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let result = sb.fuse_create_flags(ROOT_INODE, "published", 0o644, false, libc::O_RDONLY as u32);
+
+    // An unprivileged Linux backend cannot write the override xattr of a
+    // read-only file, so this is the failing-rollback path. (root, and hosts
+    // that allow the owner to set it, simply succeed; the invariant below
+    // holds either way.)
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::geteuid() } != 0 {
+        assert!(
+            result.is_err(),
+            "metadata update on a read-only file must fail"
+        );
+    }
+    drop(result);
+
+    assert_eq!(
+        std::fs::read(&path).expect("a failed CREATE must not unlink an existing file"),
+        b"host bytes"
+    );
+}
+
+/// CREATE without `O_EXCL` on an existing file opens that file, untruncated.
+#[test]
+fn test_create_without_excl_opens_existing_file() {
+    let sb = TestSandbox::new();
+    let path = sb.host_create_file("existing", b"keep me");
+
+    let (entry, handle) = sb
+        .fuse_create_flags(ROOT_INODE, "existing", 0o644, false, libc::O_RDWR as u32)
+        .unwrap();
+
+    assert_eq!(
+        sb.fuse_read(entry.inode, handle, 64, 0).unwrap(),
+        b"keep me"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+}
+
+/// CREATE with `O_EXCL` on an existing file is `EEXIST` and leaves it alone:
+/// the exclusive lock-file protocol (`index.lock`) holds across the boundary.
+#[test]
+fn test_create_excl_on_existing_file_is_eexist_and_keeps_it() {
+    let sb = TestSandbox::new();
+    let path = sb.host_create_file("index.lock", b"held by host");
+
+    let result = sb.fuse_create_flags(
+        ROOT_INODE,
+        "index.lock",
+        0o644,
+        false,
+        libc::O_RDWR as u32 | LINUX_O_EXCL,
+    );
+
+    TestSandbox::assert_errno(result, LINUX_EEXIST);
+    assert_eq!(std::fs::read(&path).unwrap(), b"held by host");
+}
+
+/// CREATE with `O_EXCL` on a free name still creates it.
+#[test]
+fn test_create_excl_on_free_name_creates() {
+    let sb = TestSandbox::new();
+
+    let (entry, handle) = sb
+        .fuse_create_flags(
+            ROOT_INODE,
+            "index.lock",
+            0o644,
+            false,
+            libc::O_RDWR as u32 | LINUX_O_EXCL,
+        )
+        .unwrap();
+    sb.fuse_write(entry.inode, handle, b"guest", 0).unwrap();
+
+    assert_eq!(std::fs::read(sb.root.join("index.lock")).unwrap(), b"guest");
+}

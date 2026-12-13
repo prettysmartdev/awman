@@ -143,7 +143,9 @@ fn private_squad_run_directory_is_available_as_command_mount() {
 
 #[test]
 fn agent_builder_injects_only_overlay_requested_secrets_as_private_overrides() {
-    let mut s = crate::support::sandbox("engine::overlay::agent_builder_injects_only_overlay_requested_secrets_as_private_overrides");
+    let mut s = crate::support::sandbox(
+        "engine::overlay::agent_builder_injects_only_overlay_requested_secrets_as_private_overrides",
+    );
     let value = "test-secret-builder";
     s.redact(value);
     s.env_mut().set("TOKEN", "host-token");
@@ -330,7 +332,9 @@ fn headless_preflight_and_teardown_recheck_accept_only_the_session_git_scope() {
         fn replay_queued(&mut self) {}
     }
     impl WorkflowPrerequisiteFrontend for Frontend {}
-    let s = crate::support::sandbox("engine::overlay::headless_preflight_and_teardown_recheck_accept_only_the_session_git_scope");
+    let s = crate::support::sandbox(
+        "engine::overlay::headless_preflight_and_teardown_recheck_accept_only_the_session_git_scope",
+    );
     let repo = RepoBuilder::new(&s, "app").file("README", "fixture").init();
     let session = Session::open_at_git_root(
         repo.path().into(),

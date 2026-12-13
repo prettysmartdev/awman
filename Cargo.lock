@@ -523,6 +523,7 @@ dependencies = [
  "libc",
  "microsandbox",
  "microsandbox-cli",
+ "microsandbox-filesystem",
  "microsandbox-image",
  "microsandbox-network",
  "msb_krun",

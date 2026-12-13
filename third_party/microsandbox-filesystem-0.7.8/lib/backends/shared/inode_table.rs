@@ -19,8 +19,8 @@ use std::{
 
 /// A BTreeMap that supports 2 types of keys per value.
 ///
-/// There is a 1:1 relationship between the two key types: for each `K1` in the
-/// map there is exactly one `K2` and vice versa.
+/// Each alternate key names one primary key. Retired identities may remain
+/// accessible by primary key until the guest releases its references.
 ///
 /// Copied from msb_krun's `src/devices/src/virtio/fs/multikey.rs` to avoid
 /// depending on msb_krun internals.
@@ -73,6 +73,20 @@ pub(crate) struct InodeData {
     /// Mount ID from statx (Linux only, for cross-mount deduplication).
     #[cfg(target_os = "linux")]
     pub mnt_id: u64,
+
+    /// Birth-time fingerprint of the host object this node currently denotes
+    /// (Linux only; 0 when the host file system does not report a birth time).
+    ///
+    /// Host file systems reuse inode numbers. A later object that inherits this
+    /// node's `(ino, dev, mnt_id)` is still a different object; its birth time
+    /// tells them apart. Recorded by LOOKUP, compared when the node is reopened.
+    #[cfg(target_os = "linux")]
+    pub birth: AtomicU64,
+
+    /// A cached name stopped denoting this object. Retire the guest node so
+    /// another surviving hard link cannot serve old bytes for that name.
+    #[cfg(target_os = "linux")]
+    pub namespace_stale: std::sync::atomic::AtomicBool,
 
     /// Current anchor parent inode for secure reopen-from-root.
     #[cfg(target_os = "linux")]
@@ -144,6 +158,13 @@ where
         }
     }
 
+    /// Stop deduplicating a retired host identity without dropping the guest's
+    /// references to it. A replacement gets a new primary key; FORGET of the
+    /// old node must not remove the replacement's alternate mapping.
+    pub fn retire_alt(&mut self, key: &K2) {
+        self.alt.remove(key);
+    }
+
     /// Insert a new entry with both keys. Returns the old value if either key
     /// was already present.
     pub fn insert(&mut self, k1: K1, k2: K2, v: V) -> Option<V> {
@@ -169,8 +190,10 @@ where
         K1: Borrow<Q>,
         Q: Ord + ?Sized,
     {
-        self.main.remove(key).map(|(k2, v)| {
-            self.alt.remove(&k2);
+        self.main.remove_entry(key).map(|(k1, (k2, v))| {
+            if self.alt.get(&k2) == Some(&k1) {
+                self.alt.remove(&k2);
+            }
             v
         })
     }

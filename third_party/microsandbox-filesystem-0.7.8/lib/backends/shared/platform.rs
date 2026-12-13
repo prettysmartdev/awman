@@ -368,6 +368,15 @@ pub(crate) fn enoent() -> io::Error {
     io::Error::from_raw_os_error(LINUX_ENOENT)
 }
 
+/// The node id no longer denotes the object the guest looked up.
+///
+/// The guest VFS answers `ESTALE` by repeating the path walk with forced
+/// revalidation, so the name is looked up again instead of being reported
+/// missing.
+pub(crate) fn estale() -> io::Error {
+    io::Error::from_raw_os_error(LINUX_ESTALE)
+}
+
 /// Create an `io::Error` with Linux `ENODATA`.
 pub(crate) fn enodata() -> io::Error {
     io::Error::from_raw_os_error(LINUX_ENODATA)

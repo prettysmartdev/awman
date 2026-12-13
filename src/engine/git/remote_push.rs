@@ -8,6 +8,7 @@ use std::process::{Command, Output};
 
 use super::transport::{CredentialSource, HostGitTransport, TransportGuard};
 use super::{CommitIdentity, GitCommand, GitEngine, GitFrontend};
+use crate::data::fs::git_metadata::{GitMetadataCopy, MetadataPublishError, MetadataSnapshot};
 use crate::data::git_transport::{GitTransportOp, SafeRemote};
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::engine::error::EngineError;
@@ -22,6 +23,16 @@ pub struct RemotePushGit {
     transport: HostGitTransport,
     remote: SafeRemote,
     local_guard: Option<TransportGuard>,
+    /// What the destination `HEAD` and `index` held when the private copy
+    /// was taken; publication refuses to replace anything newer.
+    baseline: std::sync::Mutex<MetadataBaseline>,
+}
+
+/// Destination identities recorded at private-snapshot time.
+#[derive(Debug, Clone, Default)]
+struct MetadataBaseline {
+    head: Option<MetadataSnapshot>,
+    index: Option<MetadataSnapshot>,
 }
 
 /// Checked before and throughout every host Git operation of a lease.
@@ -76,6 +87,39 @@ fn copy_regular(source: &Path, dest: &Path) -> Result<()> {
     })
 }
 
+/// Mirror one destination file privately and return the snapshot of exactly
+/// the bytes mirrored, so publication can later prove nothing changed since.
+fn mirror(source: &Path, dest: &Path) -> Result<MetadataSnapshot> {
+    GitMetadataCopy::mirror(source, dest).map_err(|error| {
+        EngineError::Git(format!(
+            "isolating push-back metadata copying {} to {}: {error}",
+            source.display(),
+            dest.display()
+        ))
+    })
+}
+
+fn snapshot(path: &Path) -> Result<MetadataSnapshot> {
+    GitMetadataCopy::snapshot(path).map_err(|error| io_at(path, error))
+}
+
+/// Surface a refused or failed publication, including a directory-sync failure
+/// after a complete replacement. awman never resets or rebuilds the index.
+fn publish_error(what: &str, error: MetadataPublishError) -> EngineError {
+    let hint = match &error {
+        MetadataPublishError::Locked(_) => {
+            " (wait for the other Git command to finish; if none is running, \
+             remove the stale lock yourself)"
+        }
+        MetadataPublishError::Changed(_) => {
+            " (the repository was modified outside this operation; awman left \
+             the newer state in place)"
+        }
+        _ => "",
+    };
+    EngineError::Git(format!("publishing {what}: {error}{hint}"))
+}
+
 impl GitEngine {
     pub fn ensure_workflow_git_source_unchanged(&self, source: &WorkflowGitSource) -> Result<()> {
         if self.capture_workflow_git_source(&source.repo)? != *source {
@@ -111,18 +155,9 @@ impl GitEngine {
         url: &str,
     ) -> Result<RemotePushGit> {
         let mut isolated = self.isolate_transport(&source.repo, &source.common, url)?;
-        // A linked worktree has a distinct HEAD and index.
-        copy_regular(
-            &source.admin.join("HEAD"),
-            &isolated.private.path().join("HEAD"),
-        )?;
-        if source.admin.join("index").exists() {
-            copy_regular(
-                &source.admin.join("index"),
-                &isolated.private.path().join("index"),
-            )?;
-        }
         isolated.original = Some((source.common.clone(), source.admin.clone()));
+        // A linked worktree has a distinct HEAD and index.
+        isolated.mirror_admin()?;
         Ok(isolated)
     }
 
@@ -215,12 +250,22 @@ impl GitEngine {
             transport,
             remote: SafeRemote::from_url(url),
             local_guard,
+            baseline: Default::default(),
         };
         let dir = git.private.path();
         fs::create_dir_all(dir.join("objects"))
             .map_err(|error| io_at(&dir.join("objects"), error))?;
         fs::create_dir_all(dir.join("refs")).map_err(|error| io_at(&dir.join("refs"), error))?;
-        copy_regular(&metadata.join("HEAD"), &dir.join("HEAD"))?;
+        // The private index is rebuilt from HEAD before any commit; only the
+        // destination's identity is recorded so copy-back cannot clobber it.
+        let head = mirror(&metadata.join("HEAD"), &dir.join("HEAD"))?;
+        if head.is_absent() {
+            return Err(EngineError::Git("repository has no HEAD".into()));
+        }
+        *git.baseline.lock().expect("baseline lock") = MetadataBaseline {
+            head: Some(head),
+            index: Some(snapshot(&metadata.join("index"))?),
+        };
         for name in ["refs", "packed-refs", "shallow"] {
             let source = metadata.join(name);
             if source.try_exists().map_err(|error| io_at(&source, error))? {
@@ -325,7 +370,7 @@ impl RemotePushGit {
     }
 
     pub fn refresh_workflow_metadata(&self) -> Result<()> {
-        let Some((common, admin)) = &self.original else {
+        let Some((common, _)) = &self.original else {
             return Ok(());
         };
         for name in ["objects", "refs", "packed-refs", "shallow"] {
@@ -344,23 +389,73 @@ impl RemotePushGit {
                 copy_regular(&source, &self.private.path().join(name))?;
             }
         }
-        for name in ["HEAD", "index"] {
-            let source = admin.join(name);
-            if source.exists() {
-                copy_regular(&source, &self.private.path().join(name))?;
-            }
+        self.mirror_admin()
+    }
+
+    /// Mirror the pinned admin `HEAD` and `index` into the private metadata
+    /// and record exactly what was mirrored as the publication baseline.
+    fn mirror_admin(&self) -> Result<()> {
+        let Some((_, admin)) = &self.original else {
+            return Ok(());
+        };
+        let head = mirror(&admin.join("HEAD"), &self.private.path().join("HEAD"))?;
+        if head.is_absent() {
+            return Err(EngineError::Git("worktree metadata has no HEAD".into()));
         }
+        let index = mirror(&admin.join("index"), &self.private.path().join("index"))?;
+        *self.baseline.lock().expect("baseline lock") = MetadataBaseline {
+            head: Some(head),
+            index: Some(index),
+        };
         Ok(())
     }
 
     /// Publish only inert Git state after an isolated setup fetch/pull.
+    ///
+    /// `HEAD` and `index` are published only when the setup step changed
+    /// them, and only while the live files still match the snapshot taken
+    /// before the step: both `<name>.lock` files are held and verified before
+    /// either is renamed into place. A live index staged meanwhile is
+    /// reported, never overwritten.
     pub fn sync_workflow_metadata(&self) -> Result<()> {
         let Some((common, admin)) = &self.original else {
             return Ok(());
         };
+        let mut baseline = self.baseline.lock().expect("baseline lock");
+        let mut pending = Vec::new();
+        let mut published = baseline.clone();
+        for (name, expected, slot) in [
+            ("index", &baseline.index, &mut published.index),
+            ("HEAD", &baseline.head, &mut published.head),
+        ] {
+            let source = self.private.path().join(name);
+            let current = snapshot(&source)?;
+            // Unchanged by the step, or removed by it: nothing to publish
+            // (awman never deletes a live index or HEAD).
+            let changed = Some(&current) != expected.as_ref();
+            if current.is_absent() || (name == "index" && !changed) {
+                continue;
+            }
+            let expected = expected.as_ref().ok_or_else(|| {
+                EngineError::Git(format!(
+                    "workflow Git {name} has no pre-step snapshot; refusing to publish it"
+                ))
+            })?;
+            let what = format!("workflow setup Git {name}");
+            pending.push((
+                GitMetadataCopy::prepare(&source, &admin.join(name), expected)
+                    .map_err(|error| publish_error(&what, error))?,
+                what,
+                changed,
+            ));
+            *slot = Some(current);
+        }
+        // Refuse an index/HEAD conflict before exposing any setup refs. Even
+        // an unchanged symbolic HEAD is locked and checked: an identical-tree
+        // branch switch can leave index bytes unchanged.
         for name in ["objects", "refs", "packed-refs", "shallow"] {
             let source = self.private.path().join(name);
-            if source.exists() {
+            if source.try_exists().map_err(io)? {
                 if name == "objects" {
                     copy_new_objects(&source, &common.join(name))?;
                 } else {
@@ -368,12 +463,14 @@ impl RemotePushGit {
                 }
             }
         }
-        for name in ["HEAD", "index"] {
-            let source = self.private.path().join(name);
-            if source.exists() {
-                copy_regular(&source, &admin.join(name))?;
+        for (publication, what, changed) in pending {
+            if changed {
+                publication
+                    .commit()
+                    .map_err(|error| publish_error(&what, error))?;
             }
         }
+        *baseline = published;
         Ok(())
     }
     fn run(&self, args: &[&str], transport: bool, sink: &mut dyn GitFrontend) -> Result<Output> {
@@ -499,7 +596,7 @@ impl RemotePushGit {
             _ => {
                 return Err(EngineError::Git(
                     "unsupported push transport operation".into(),
-                ))
+                ));
             }
         };
         self.transport.run(
@@ -784,21 +881,61 @@ impl RemotePushGit {
             &self.private.path().join("objects"),
             &common.join("objects"),
         )?;
-        copy_regular(&self.private.path().join("index"), &admin.join("index"))?;
+        let mut baseline = self.baseline.lock().expect("baseline lock");
+        let no_baseline = |name: &str| {
+            EngineError::Git(format!(
+                "push-back Git {name} has no pre-commit snapshot; refusing to publish it"
+            ))
+        };
+        // Hold and verify every lock before renaming anything, so a refused
+        // index leaves HEAD, its branch ref and the index all unchanged.
+        let index_source = self.private.path().join("index");
+        let published_index = snapshot(&index_source)?;
+        let index = GitMetadataCopy::prepare(
+            &index_source,
+            &admin.join("index"),
+            baseline
+                .index
+                .as_ref()
+                .ok_or_else(|| no_baseline("index"))?,
+        )
+        .map_err(|error| publish_error("push-back Git index", error))?;
+        let head_source = self.private.path().join("HEAD");
+        let published_head = snapshot(&head_source)?;
+        // Keep this guard through branch-ref and index publication even for
+        // symbolic HEAD; dropping an unchanged guard does not replace HEAD.
+        let head_guard = GitMetadataCopy::prepare(
+            &head_source,
+            &admin.join("HEAD"),
+            baseline.head.as_ref().ok_or_else(|| no_baseline("HEAD"))?,
+        )
+        .map_err(|error| publish_error("push-back Git HEAD", error))?;
         let head = fs::read_to_string(self.private.path().join("HEAD")).map_err(io)?;
+        let symbolic = head.trim().starts_with("ref: ");
         if let Some(reference) = head.trim().strip_prefix("ref: ") {
             if !reference.starts_with("refs/heads/")
                 || reference.split('/').any(|s| s == ".." || s.is_empty())
             {
                 return Err(EngineError::Git("unsafe HEAD ref".into()));
             }
+            // Branch refs go through Git's own `<ref>.lock` and a rename.
             copy_regular(
                 &self.private.path().join(reference),
                 &common.join(reference),
             )?;
-        } else {
-            copy_regular(&self.private.path().join("HEAD"), &admin.join("HEAD"))?;
         }
+        index
+            .commit()
+            .map_err(|error| publish_error("push-back Git index", error))?;
+        if symbolic {
+            drop(head_guard);
+        } else {
+            head_guard
+                .commit()
+                .map_err(|error| publish_error("push-back Git HEAD", error))?;
+        }
+        baseline.index = Some(published_index);
+        baseline.head = Some(published_head);
         Ok(())
     }
 

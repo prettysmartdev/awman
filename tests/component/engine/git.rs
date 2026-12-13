@@ -1223,7 +1223,11 @@ fn commit_all_includes_workflow_files_when_not_ignored() {
         .unwrap();
     assert!(matches!(result, CommitAllOutcome::Committed { .. }));
     assert_eq!(
-        git(&sandbox, &up.clone, &["diff", "--name-only", &before, "HEAD"]),
+        git(
+            &sandbox,
+            &up.clone,
+            &["diff", "--name-only", &before, "HEAD"]
+        ),
         ".awman/workflows/deleted.json\n.awman/workflows/dynamic-0042.toml\n.awman/workflows/modified.json\n.awman/workflows/new.json\nwork.txt"
     );
     sandbox.finish();

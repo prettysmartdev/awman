@@ -264,7 +264,7 @@ fn do_lookup_linux(
             fd,
             c"".as_ptr(),
             libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_SYNC_AS_STAT,
-            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
+            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID | libc::STATX_BTIME,
             &mut stx,
         )
     };
@@ -276,6 +276,7 @@ fn do_lookup_linux(
 
     let st = platform::statx_to_stat64(&stx);
     let mnt_id = stx.stx_mnt_id;
+    let birth = birth_fingerprint(&stx);
     let alt_key = InodeAltKey::new(st.st_ino, st.st_dev, mnt_id);
     let alias = NamespaceAlias::new(parent, name.to_bytes());
     let patched = crate::backends::shared::stat_override::patched_stat(
@@ -287,7 +288,11 @@ fn do_lookup_linux(
     )?;
 
     let mut inodes = fs.inodes.write().unwrap();
-    if let Some(data) = inodes.get_alt(&alt_key).cloned() {
+    if let Some(data) = inodes
+        .get_alt(&alt_key)
+        .cloned()
+        .filter(|data| same_birth(data, birth) && !data.namespace_stale.load(Ordering::Acquire))
+    {
         data.refcount.fetch_add(1, Ordering::Acquire);
         register_alias_locked(&mut inodes, &data, alias);
         unsafe { libc::close(fd) };
@@ -301,6 +306,11 @@ fn do_lookup_linux(
         });
     }
 
+    // A different birth time is a different object even when the host reused
+    // its inode number. Keep the old node (and its dependent anchors) stale
+    // until FORGET; never rebind a guest inode underneath cached attributes,
+    // pages, or another concurrent request.
+    inodes.retire_alt(&alt_key);
     let inode_num = fs.next_inode.fetch_add(1, Ordering::Relaxed);
     let data = Arc::new(InodeData {
         inode: inode_num,
@@ -308,6 +318,8 @@ fn do_lookup_linux(
         dev: st.st_dev,
         refcount: std::sync::atomic::AtomicU64::new(1),
         mnt_id,
+        birth: std::sync::atomic::AtomicU64::new(birth),
+        namespace_stale: std::sync::atomic::AtomicBool::new(false),
         anchor_parent: std::sync::atomic::AtomicU64::new(0),
         anchor_name: std::sync::RwLock::new(Vec::new()),
         aliases: std::sync::RwLock::new(std::collections::BTreeSet::new()),
@@ -549,7 +561,8 @@ pub(crate) fn get_inode_fd(fs: &PassthroughFs, inode: u64) -> io::Result<InodeFd
             }
         }
 
-        let fd = open_vol_fd(data.dev, data.ino)?;
+        let fd =
+            open_vol_fd(data.dev, data.ino).map_err(|error| stale_identity_macos(data, error))?;
         Ok(InodeFd { fd, owned: true })
     }
 }
@@ -560,6 +573,10 @@ fn get_inode_fd_linux(fs: &PassthroughFs, inode: u64) -> io::Result<InodeFd> {
     let data = inodes.get(&inode).cloned().ok_or_else(platform::ebadf)?;
     let expected = inode_alt_key(&data);
 
+    if data.namespace_stale.load(Ordering::Acquire) {
+        return Err(platform::estale());
+    }
+
     if let Some(fd) = dup_retained_fd_linux(&data)? {
         return Ok(InodeFd { fd, owned: true });
     }
@@ -569,6 +586,13 @@ fn get_inode_fd_linux(fs: &PassthroughFs, inode: u64) -> io::Result<InodeFd> {
     // Stale-alias failures (ENOENT/ENOTDIR — the path was renamed or removed) mean "try the next alias" and fall through to ENOENT. Any other reopen failure (EMFILE,
     // EACCES, EIO) is a host-side problem, not a missing file: preserve it so fd exhaustion does not masquerade as phantom "No such file or directory" in the guest.
     let mut host_err: Option<io::Error> = None;
+    // A recorded name that resolves, inside the export, to a *different* object
+    // was replaced underneath the guest's cached node id (a host `rename` over
+    // it, as Git publishes `index.lock`). That is a stale handle, not a missing
+    // file: see `stale_or_missing`.
+    let mut replaced = false;
+    let mut missing = false;
+    let mut valid = None;
     for alias in candidates {
         let mut seen = HashSet::new();
         let components = match build_alias_components_locked(&inodes, &alias, &mut seen) {
@@ -580,21 +604,66 @@ fn get_inode_fd_linux(fs: &PassthroughFs, inode: u64) -> io::Result<InodeFd> {
             Err(err) => {
                 if !matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) {
                     host_err = Some(err);
+                } else {
+                    missing = true;
                 }
                 continue;
             }
         };
-        if validate_identity_linux(fd, expected).is_ok() {
-            drop(inodes);
-            if current_anchor.as_ref() != Some(&alias) {
-                repair_anchor(fs, inode, &alias);
+        let candidate = InodeFd { fd, owned: true };
+        match linux_identity_from_fd(fd) {
+            Ok((actual, birth)) if actual == expected && same_birth(&data, birth) => {
+                if valid.is_none() {
+                    valid = Some((candidate, alias));
+                }
             }
-            return Ok(InodeFd { fd, owned: true });
+            Ok(_) => replaced = true,
+            Err(error) => host_err = Some(error),
         }
-        unsafe { libc::close(fd) };
     }
 
-    Err(host_err.unwrap_or_else(platform::enoent))
+    if let Some(error) = host_err {
+        return Err(error);
+    }
+    // OPEN carries a node id, not the pathname the guest used. If any cached
+    // alias changed, serving a surviving alias could return an obsolete index
+    // for the replaced name. Keep this node stale permanently; a name-based
+    // LOOKUP allocates a new node even for the surviving object.
+    if replaced || (missing && valid.is_some()) {
+        data.namespace_stale.store(true, Ordering::Release);
+        return Err(stale_or_missing(true));
+    }
+    if let Some((fd, alias)) = valid {
+        drop(inodes);
+        if current_anchor.as_ref() != Some(&alias) {
+            repair_anchor(fs, inode, &alias);
+        }
+        return Ok(fd);
+    }
+    Err(stale_or_missing(false))
+}
+
+/// The error for a tracked inode that no recorded name reaches any more.
+///
+/// * `replaced`: a recorded name still resolves beneath the export root, but to
+///   another object. The guest holds a node id for an object the host swapped
+///   out. `ESTALE` makes the guest VFS redo the path walk with `LOOKUP_REVAL`,
+///   which sends a fresh LOOKUP for the name relative to its (confined) parent
+///   and adopts the object that is there now. The old object is never reopened
+///   and none of its bytes are served to a new open.
+/// * otherwise no recorded name exists at all: the object is gone as far as the
+///   guest can name it, which stays `ENOENT`.
+///
+/// Returning `ENOENT` for a replacement tells the guest that a file which
+/// exists is missing; Git then treats its index as empty and reports every
+/// tracked file as deleted and untracked.
+#[cfg(target_os = "linux")]
+fn stale_or_missing(replaced: bool) -> io::Error {
+    if replaced {
+        platform::estale()
+    } else {
+        platform::enoent()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -735,23 +804,44 @@ pub(crate) fn secure_open_path_linux(
 }
 
 #[cfg(target_os = "linux")]
-fn validate_identity_linux(fd: RawFd, expected: InodeAltKey) -> io::Result<()> {
-    let actual = linux_alt_key_from_fd(fd)?;
-    if actual != expected {
-        return Err(platform::enoent());
-    }
-    Ok(())
+pub(crate) fn linux_alt_key_from_fd(fd: RawFd) -> io::Result<InodeAltKey> {
+    linux_identity_from_fd(fd).map(|(key, _birth)| key)
 }
 
+/// Birth-time fingerprint of a `statx` result: nonzero when the host file
+/// system reported a birth time, 0 when it did not.
 #[cfg(target_os = "linux")]
-pub(crate) fn linux_alt_key_from_fd(fd: RawFd) -> io::Result<InodeAltKey> {
+pub(crate) fn birth_fingerprint(stx: &libc::statx) -> u64 {
+    if stx.stx_mask & libc::STATX_BTIME == 0 {
+        return 0;
+    }
+    (stx.stx_btime.tv_sec as u64)
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(u64::from(stx.stx_btime.tv_nsec))
+        .max(1)
+}
+
+/// Whether an object with fingerprint `birth` can be the one `data` denotes.
+///
+/// An unknown fingerprint on either side never rejects: a host file system
+/// without birth times keeps the `(ino, dev, mnt_id)` comparison only.
+#[cfg(target_os = "linux")]
+fn same_birth(data: &InodeData, birth: u64) -> bool {
+    let recorded = data.birth.load(Ordering::Acquire);
+    recorded == 0 || birth == 0 || recorded == birth
+}
+
+/// Host identity of an open descriptor: the table key and the birth-time
+/// fingerprint that distinguishes a later object reusing the same inode number.
+#[cfg(target_os = "linux")]
+fn linux_identity_from_fd(fd: RawFd) -> io::Result<(InodeAltKey, u64)> {
     let mut stx: libc::statx = unsafe { std::mem::zeroed() };
     let ret = unsafe {
         libc::statx(
             fd,
             c"".as_ptr(),
             libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_SYNC_AS_STAT,
-            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
+            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID | libc::STATX_BTIME,
             &mut stx,
         )
     };
@@ -759,10 +849,13 @@ pub(crate) fn linux_alt_key_from_fd(fd: RawFd) -> io::Result<InodeAltKey> {
         return Err(platform::linux_error(io::Error::last_os_error()));
     }
 
-    Ok(InodeAltKey::new(
-        stx.stx_ino,
-        platform::statx_to_stat64(&stx).st_dev,
-        stx.stx_mnt_id,
+    Ok((
+        InodeAltKey::new(
+            stx.stx_ino,
+            platform::statx_to_stat64(&stx).st_dev,
+            stx.stx_mnt_id,
+        ),
+        birth_fingerprint(&stx),
     ))
 }
 
@@ -904,6 +997,34 @@ fn maybe_remove_inode_locked(
     }
 }
 
+/// Classify a failed `/.vol/<dev>/<ino>` identity reopen on macOS.
+///
+/// macOS records no name for a tracked inode: the node id is bound to a
+/// device/inode identity only. When that identity no longer exists (`ENOENT`)
+/// and the guest did not unlink it itself (a guest unlink always leaves an
+/// `unlinked_fd` pin on a tracked inode), the host removed the object behind
+/// the guest's cached node id — typically by renaming a replacement over its
+/// name, as Git publishes `index.lock`.
+///
+/// That is a stale handle. `ESTALE` makes the guest VFS redo the path walk
+/// with `LOOKUP_REVAL`, which looks the name up again relative to its confined
+/// parent: a replacement is adopted, and a real deletion is then reported as
+/// `ENOENT` by that fresh LOOKUP. Answering `ENOENT` here instead tells the
+/// guest that a file which exists is missing; Git then treats its index as
+/// empty. The old object is never reopened, so none of its bytes are served.
+///
+/// Every other error (permissions, symlink rejection, descriptor exhaustion,
+/// I/O) and the pinned-unlink path keep their exact previous meaning.
+#[cfg(target_os = "macos")]
+fn stale_identity_macos(data: &InodeData, error: io::Error) -> io::Error {
+    if error.raw_os_error() == platform::enoent().raw_os_error()
+        && data.unlinked_fd.load(Ordering::Acquire) < 0
+    {
+        return platform::estale();
+    }
+    error
+}
+
 /// Open a temporary fd via `/.vol/<dev>/<ino>` on macOS.
 ///
 /// Tries `O_RDONLY | O_DIRECTORY` first (most callers need a parent directory fd),
@@ -970,7 +1091,7 @@ pub(crate) fn open_inode_fd(fs: &PassthroughFs, inode: u64, flags: i32) -> io::R
             return open_unlinked_fd_macos(ufd as i32, flags);
         }
 
-        result
+        result.map_err(|error| stale_identity_macos(data, error))
     }
 }
 
@@ -1085,7 +1206,10 @@ pub(crate) fn stat_inode(fs: &PassthroughFs, inode: u64) -> io::Result<stat64> {
         let mut st = unsafe { std::mem::zeroed::<stat64>() };
         let ret = unsafe { libc::lstat(path.as_ptr(), &mut st) };
         if ret < 0 {
-            return Err(platform::linux_error(io::Error::last_os_error()));
+            return Err(stale_identity_macos(
+                data,
+                platform::linux_error(io::Error::last_os_error()),
+            ));
         }
         open_and_patch_stat_macos(
             data.dev,

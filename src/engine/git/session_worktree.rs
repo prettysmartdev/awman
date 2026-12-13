@@ -176,6 +176,25 @@ fn git_ok<S: AsRef<OsStr>>(
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// [`git_ok`] for a read-only status query: optional index-refresh locks are
+/// disabled so observing a worktree never replaces its index.
+fn git_observe_ok<S: AsRef<OsStr>>(
+    snapshot: &crate::data::config::env::EnvSnapshot,
+    cwd: &Path,
+    args: &[S],
+) -> Result<String, EngineError> {
+    let output = host_command::observation_command(snapshot, cwd)?
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| EngineError::Git(format!("invoke `git {}`: {e}", describe(args))))?;
+    if !output.status.success() {
+        return Err(failed(args, &output));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 /// Validate a remote name before it reaches argv: no option-like, empty,
 /// whitespace, control or refspec-significant characters.
 fn validate_remote_name(remote: &str) -> Result<(), EngineError> {
@@ -211,7 +230,7 @@ fn require_vacant_path(path: &Path) -> Result<(), EngineError> {
             return Err(EngineError::Git(format!(
                 "{} already exists; awman will not overwrite it",
                 path.display()
-            )))
+            )));
         }
     }
     if let Some(parent) = path.parent() {
@@ -748,7 +767,7 @@ impl GitEngine {
         branch: &str,
         created_at: Option<&str>,
     ) -> Result<WorktreeChanges, EngineError> {
-        let status = git_ok(
+        let status = git_observe_ok(
             self.env(),
             worktree,
             &["status", "--porcelain", "--untracked-files=normal"],

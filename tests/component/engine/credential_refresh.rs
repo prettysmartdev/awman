@@ -60,7 +60,9 @@ async fn same_agent_authorities_notify_matching_leases_and_never_rewrite_managed
         sync::{Arc, Mutex},
         time::Duration,
     };
-    let sandbox=crate::support::sandbox("engine::credential_refresh::same_agent_authorities_notify_matching_leases_and_never_rewrite_managed_files");
+    let sandbox = crate::support::sandbox(
+        "engine::credential_refresh::same_agent_authorities_notify_matching_leases_and_never_rewrite_managed_files",
+    );
     let resolver = AuthPathResolver::at_home(sandbox.home());
     let a = sandbox.tmp().join("source-a");
     let b = sandbox.tmp().join("source-b");
@@ -248,7 +250,9 @@ async fn legacy_file_refresh_registers_new_tokens_with_the_launch_redactor() {
         credential_refresh::{CredentialLeaseFactory, CredentialRefreshMonitor, MonitorConfig},
     };
     use std::time::Duration;
-    let sandbox=crate::support::sandbox("engine::credential_refresh::legacy_file_refresh_registers_new_tokens_with_the_launch_redactor");
+    let sandbox = crate::support::sandbox(
+        "engine::credential_refresh::legacy_file_refresh_registers_new_tokens_with_the_launch_redactor",
+    );
     let source = sandbox.tmp().join("source");
     let root = sandbox.tmp().join("staged");
     awman::data::fs::private_files::create_private_dir(&root).unwrap();
@@ -315,7 +319,9 @@ fn helper_retirement_cleans_payload_temporary_files_and_blocks_late_writes() {
         data::{fs::private_files::create_private_dir, secret::SecretString},
         engine::credential_refresh::delivery::HelperDirectory,
     };
-    let sandbox = crate::support::sandbox("engine::credential_refresh::helper_retirement_cleans_payload_temporary_files_and_blocks_late_writes");
+    let sandbox = crate::support::sandbox(
+        "engine::credential_refresh::helper_retirement_cleans_payload_temporary_files_and_blocks_late_writes",
+    );
     let root = sandbox.tmp().join("helper");
     create_private_dir(&root).unwrap();
     std::fs::write(root.join("payload"), "test-secret-crash-left").unwrap();
@@ -350,7 +356,9 @@ fn authority_identity_survives_missing_files_and_keychain_accounts_stay_distinct
     use awman::engine::{
         auth::credential::HostCredentialSource, credential_refresh::authority::source_key,
     };
-    let sandbox = crate::support::sandbox("engine::credential_refresh::authority_identity_survives_missing_files_and_keychain_accounts_stay_distinct");
+    let sandbox = crate::support::sandbox(
+        "engine::credential_refresh::authority_identity_survives_missing_files_and_keychain_accounts_stay_distinct",
+    );
     let real = sandbox.tmp().join("real");
     std::fs::create_dir(&real).unwrap();
     let alias = sandbox.tmp().join("alias");
@@ -392,7 +400,9 @@ async fn authority_lock_uses_private_runtime_root_and_reports_insecure_root_reme
             credential_refresh::authority::{lock_root, lock_source_at},
         },
     };
-    let sandbox = crate::support::sandbox("engine::credential_refresh::authority_lock_uses_private_runtime_root_and_reports_insecure_root_remediation");
+    let sandbox = crate::support::sandbox(
+        "engine::credential_refresh::authority_lock_uses_private_runtime_root_and_reports_insecure_root_remediation",
+    );
     let runtime = sandbox.tmp().join("runtime");
     create_private_dir(&runtime).unwrap();
     let env = EnvSnapshot::from_full_env(std::collections::BTreeMap::from([(
@@ -454,7 +464,9 @@ fn managed_windows_enrollment_refuses_the_legacy_locking_exception() {
             credential_refresh::{lease::SourceSink, CredentialRefreshMonitor, MonitorConfig},
         },
     };
-    let sandbox = crate::support::sandbox("engine::credential_refresh::managed_windows_enrollment_refuses_the_legacy_locking_exception");
+    let sandbox = crate::support::sandbox(
+        "engine::credential_refresh::managed_windows_enrollment_refuses_the_legacy_locking_exception",
+    );
     let binding = CredentialBinding::to_file(
         AuthPathResolver::at_home(sandbox.home()),
         sandbox.tmp().join("source"),

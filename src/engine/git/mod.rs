@@ -51,6 +51,18 @@ fn run_git_logged(
     run_git_logged_env(snapshot, args, cwd, &[], sink)
 }
 
+/// Run a read-only Git query through the normal frontend path, with optional
+/// index refresh locks disabled. Intentional mutations keep using
+/// [`run_git_logged`] and therefore retain Git's normal locking behavior.
+fn run_git_logged_observation(
+    snapshot: &crate::data::config::env::EnvSnapshot,
+    args: &[&str],
+    cwd: &Path,
+    sink: &mut dyn GitFrontend,
+) -> Result<std::process::Output, EngineError> {
+    run_git_logged_env(snapshot, args, cwd, &[("GIT_OPTIONAL_LOCKS", "0")], sink)
+}
+
 /// [`run_git_logged`] with extra environment variables for the child.
 fn run_git_logged_env(
     snapshot: &crate::data::config::env::EnvSnapshot,
@@ -269,8 +281,7 @@ pub enum SparseCloneOutcome {
 }
 
 /// Warning shown when a sparse clone falls back to a plain shallow clone.
-pub const SPARSE_FALLBACK_WARNING: &str =
-    "this git does not support sparse checkout (git 2.25 or newer is required); fell back to a plain shallow clone, which downloads more data";
+pub const SPARSE_FALLBACK_WARNING: &str = "this git does not support sparse checkout (git 2.25 or newer is required); fell back to a plain shallow clone, which downloads more data";
 
 /// Whether a clone failure's stderr indicates git lacks `--sparse` / `sparse-checkout`.
 fn is_sparse_unsupported(stderr: &str) -> bool {
@@ -479,7 +490,7 @@ impl GitEngine {
                 Ok(_) => {
                     return Err(EngineError::Git(
                         "unsupported file in leader mutation guard".into(),
-                    ))
+                    ));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => hash.update(b"missing"),
                 Err(e) => return Err(io(e)),
@@ -524,7 +535,7 @@ impl GitEngine {
 
     /// `git status --porcelain` lines (one per uncommitted file).
     pub fn uncommitted_files(&self, path: &Path) -> Result<Vec<String>, EngineError> {
-        let output = host_command::command(&self.env, path)?
+        let output = host_command::observation_command(&self.env, path)?
             .args(["status", "--porcelain"])
             .current_dir(path)
             .output()
@@ -597,7 +608,7 @@ impl GitEngine {
         // numstat fails when there are no commits (no HEAD). Fall back to an
         // empty list + "no commits" flag so we still render the file set.
         let (numstat, has_commits) =
-            match run_git_summary(&self.env, &["diff", "--numstat", "HEAD"], root) {
+            match run_git_diff_summary(&self.env, &["diff", "--numstat", "HEAD"], root) {
                 Ok(out) => (parse_numstat(&out), true),
                 Err(numstat_error) => {
                     if run_git_summary(&self.env, &["rev-parse", "--verify", "HEAD"], root).is_ok()
@@ -765,7 +776,9 @@ impl GitEngine {
         if actual.as_deref() != Some(branch) {
             return Err(EngineError::Git(format!(
                 "cannot recreate {}: branch '{}' is not checked out here (current branch: {}); check whether it is checked out elsewhere",
-                worktree.display(), branch, actual.as_deref().unwrap_or("detached HEAD"),
+                worktree.display(),
+                branch,
+                actual.as_deref().unwrap_or("detached HEAD"),
             )));
         }
         {
@@ -791,7 +804,10 @@ impl GitEngine {
                         sink,
                     )?;
                     if !restore.status.success() {
-                        return Err(EngineError::Git(format!("{error}; could not restore original branch; worktree files preserved at {}", worktree.display())));
+                        return Err(EngineError::Git(format!(
+                            "{error}; could not restore original branch; worktree files preserved at {}",
+                            worktree.display()
+                        )));
                     }
                 }
                 return Err(error);
@@ -1670,7 +1686,7 @@ impl GitEngine {
         path: &Path,
         sink: &mut dyn GitFrontend,
     ) -> Result<Vec<String>, EngineError> {
-        let output = run_git_logged(&self.env, &["status", "--porcelain"], path, sink)?;
+        let output = run_git_logged_observation(&self.env, &["status", "--porcelain"], path, sink)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(EngineError::Git(format!(
@@ -1954,7 +1970,12 @@ impl GitEngine {
         git_root: &Path,
         sink: &mut dyn GitFrontend,
     ) -> Result<bool, EngineError> {
-        let check = run_git_logged(&self.env, &["diff", "--cached", "--quiet"], git_root, sink)?;
+        let check = run_git_logged_observation(
+            &self.env,
+            &["diff", "--cached", "--quiet"],
+            git_root,
+            sink,
+        )?;
         Ok(!check.status.success())
     }
 
@@ -1964,7 +1985,7 @@ impl GitEngine {
         git_root: &Path,
         sink: &mut dyn GitFrontend,
     ) -> Result<Vec<String>, EngineError> {
-        let output = run_git_logged(
+        let output = run_git_logged_observation(
             &self.env,
             &["diff", "--cached", "--name-only", "-z"],
             git_root,
@@ -1987,15 +2008,18 @@ impl GitEngine {
             .collect()
     }
 
-    /// Unmerged paths in the index: `git diff --name-only --diff-filter=U`.
+    /// Unmerged paths in the index: `git diff-files --name-only --diff-filter=U`.
     pub fn unmerged_paths_logged(
         &self,
         git_root: &Path,
         sink: &mut dyn GitFrontend,
     ) -> Result<Vec<String>, EngineError> {
-        let output = run_git_logged(
+        // Plumbing `diff-files` lists the same unmerged paths without the
+        // index refresh that porcelain `git diff` performs even when optional
+        // locks are disabled.
+        let output = run_git_logged_observation(
             &self.env,
-            &["diff", "--name-only", "--diff-filter=U", "-z"],
+            &["diff-files", "--name-only", "--diff-filter=U", "-z"],
             git_root,
             sink,
         )?;
@@ -2641,11 +2665,36 @@ fn run_git_summary(
     args: &[&str],
     root: &Path,
 ) -> Result<String, EngineError> {
-    let output = host_command::command(snapshot, root)?
+    let output = host_command::observation_command(snapshot, root)?
         .args(args)
         .current_dir(root)
         .output()
         .map_err(|e| EngineError::Git(format!("invoke `git {}`: {e}", args.join(" "))))?;
+    if !output.status.success() {
+        return Err(EngineError::Git(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// `git diff` may refresh index stat data even when optional locks are
+/// disabled. Give this read-only diff a private copy so any Git refresh stays
+/// outside the live repository index.
+fn run_git_diff_summary(
+    snapshot: &crate::data::config::env::EnvSnapshot,
+    args: &[&str],
+    root: &Path,
+) -> Result<String, EngineError> {
+    let (mut command, _private_index) =
+        host_command::private_index_observation_command(snapshot, root)?;
+    let output = command
+        .args(args)
+        .current_dir(root)
+        .output()
+        .map_err(|error| EngineError::Git(format!("invoke `git {}`: {error}", args.join(" "))))?;
     if !output.status.success() {
         return Err(EngineError::Git(format!(
             "git {} failed: {}",

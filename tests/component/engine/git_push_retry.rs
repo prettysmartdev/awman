@@ -187,7 +187,9 @@ async fn one_pre_response_failure_then_recovery_emits_one_retry_and_pushes() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permanent_pre_response_failure_exhausts_into_unreachable_within_the_window() {
-    let s = sandbox("engine::git_push_retry::permanent_pre_response_failure_exhausts_into_unreachable_within_the_window");
+    let s = sandbox(
+        "engine::git_push_retry::permanent_pre_response_failure_exhausts_into_unreachable_within_the_window",
+    );
     let w = world(&s);
     let before = w.remote_main();
     let server = w.server(|b| b.fault(|_| Some(GitHttpFault::DropBeforeResponse)));
@@ -267,7 +269,9 @@ async fn permanent_pre_response_failure_exhausts_into_unreachable_within_the_win
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accepted_push_with_dropped_response_is_resolved_by_the_head_check_without_a_second_push() {
-    let s = sandbox("engine::git_push_retry::accepted_push_with_dropped_response_is_resolved_by_the_head_check_without_a_second_push");
+    let s = sandbox(
+        "engine::git_push_retry::accepted_push_with_dropped_response_is_resolved_by_the_head_check_without_a_second_push",
+    );
     let w = world(&s);
     for close_connections in [false, true] {
         if close_connections {
@@ -379,7 +383,9 @@ async fn auth_hook_and_non_fast_forward_replies_are_never_retried() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn branch_advanced_to_another_commit_during_retry_is_a_rejection_not_success() {
-    let s = sandbox("engine::git_push_retry::branch_advanced_to_another_commit_during_retry_is_a_rejection_not_success");
+    let s = sandbox(
+        "engine::git_push_retry::branch_advanced_to_another_commit_during_retry_is_a_rejection_not_success",
+    );
     let w = world(&s);
     // Another writer's commit, already in the remote's object store.
     w.repo.git(&["checkout", "-q", "-b", "other", "HEAD~1"]);
@@ -424,7 +430,9 @@ async fn branch_advanced_to_another_commit_during_retry_is_a_rejection_not_succe
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn head_check_failing_with_the_same_unreachable_remote_stays_retryable() {
-    let s = sandbox("engine::git_push_retry::head_check_failing_with_the_same_unreachable_remote_stays_retryable");
+    let s = sandbox(
+        "engine::git_push_retry::head_check_failing_with_the_same_unreachable_remote_stays_retryable",
+    );
     let w = world(&s);
     // The push gets no response; then the next head check gets none either.
     let server = w.server(|b| {
@@ -504,7 +512,9 @@ async fn cancellation_during_backoff_returns_cancelled() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timeout_before_any_response_is_transport_and_after_response_is_not() {
-    let s = sandbox("engine::git_push_retry::timeout_before_any_response_is_transport_and_after_response_is_not");
+    let s = sandbox(
+        "engine::git_push_retry::timeout_before_any_response_is_transport_and_after_response_is_not",
+    );
     let w = world(&s);
     let short = PushRetryPolicy {
         first_attempt_timeout: Duration::from_secs(1),
@@ -586,7 +596,9 @@ fn engine_with_password(w: &World) -> GitEngine {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retry_event_carries_attempt_operation_delay_ms_and_safe_remote_only() {
-    let s = sandbox("engine::git_push_retry::retry_event_carries_attempt_operation_delay_ms_and_safe_remote_only");
+    let s = sandbox(
+        "engine::git_push_retry::retry_event_carries_attempt_operation_delay_ms_and_safe_remote_only",
+    );
     let w = world(&s);
     let server = w.server(|b| {
         b.basic_auth("user", PASSWORD)
@@ -718,7 +730,9 @@ async fn retry_head_check_and_push_share_one_process_budget() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_local_probe_exhausting_the_retry_budget_does_not_start_another_attempt() {
-    let s = sandbox("engine::git_push_retry::a_local_probe_exhausting_the_retry_budget_does_not_start_another_attempt");
+    let s = sandbox(
+        "engine::git_push_retry::a_local_probe_exhausting_the_retry_budget_does_not_start_another_attempt",
+    );
     let w = world(&s);
     let http = w.server(|b| b.fail_before_response(1));
     struct HoldLocal<'a> {

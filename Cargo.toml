@@ -111,6 +111,10 @@ microsandbox = { version = "=0.7.8", default-features = false, features = ["loca
 microsandbox-cli = { version = "=0.7.8", default-features = false, features = ["net", "embed-binaries"] }
 microsandbox-image = { version = "=0.7.8" }
 microsandbox-network = { version = "=0.7.8", default-features = false, features = ["engine"] }
+# Direct only for the host-replacement contract test of the vendored passthrough
+# backend (src/engine/container/builtin/host_replacement_contracts.rs); the
+# crate is already in the builtin graph through the SDK.
+microsandbox-filesystem = { version = "=0.7.8", default-features = false }
 sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
 msb_krun = { version = "=0.1.41" }
 
@@ -132,7 +136,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
-builtin-runtime = ["dep:microsandbox", "dep:microsandbox-cli", "dep:microsandbox-image", "dep:microsandbox-network", "dep:sqlx", "dep:msb_krun", "msb_krun/static-krunfw", "dep:hyper-rustls"]
+builtin-runtime = ["dep:microsandbox", "dep:microsandbox-cli", "dep:microsandbox-image", "dep:microsandbox-network", "dep:microsandbox-filesystem", "dep:sqlx", "dep:msb_krun", "msb_krun/static-krunfw", "dep:hyper-rustls"]
 
 [dependencies]
 awman-wsp = { workspace = true, features = ["terminal"] }
@@ -192,6 +196,7 @@ microsandbox = { workspace = true, optional = true }
 microsandbox-cli = { workspace = true, optional = true }
 microsandbox-image = { workspace = true, optional = true }
 microsandbox-network = { workspace = true, optional = true }
+microsandbox-filesystem = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true }
 msb_krun = { workspace = true, optional = true }
 

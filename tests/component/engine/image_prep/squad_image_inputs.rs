@@ -290,7 +290,9 @@ fn seed_default(f: &Fixture, name: &str) -> PathBuf {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unchanged_inputs_reuse_and_changed_recipes_rebuild_exactly_their_dependents() {
-    let f = fixture("engine::image_prep::squad_image_inputs::unchanged_inputs_reuse_and_changed_recipes_rebuild_exactly_their_dependents");
+    let f = fixture(
+        "engine::image_prep::squad_image_inputs::unchanged_inputs_reuse_and_changed_recipes_rebuild_exactly_their_dependents",
+    );
     let root = seed_default(&f, "alpha");
     let task = task("alpha", &root);
     let project = project_image_tag(&root);
@@ -375,7 +377,9 @@ async fn unchanged_inputs_reuse_and_changed_recipes_rebuild_exactly_their_depend
 
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_refresh_keeps_the_old_image_as_stale_and_a_missing_build_fails() {
-    let f = fixture("engine::image_prep::squad_image_inputs::failed_refresh_keeps_the_old_image_as_stale_and_a_missing_build_fails");
+    let f = fixture(
+        "engine::image_prep::squad_image_inputs::failed_refresh_keeps_the_old_image_as_stale_and_a_missing_build_fails",
+    );
     let root = seed_default(&f, "beta");
     let task = task("beta", &root);
     let project = project_image_tag(&root);
@@ -436,7 +440,9 @@ fn task_named(name: &str, root: &Path) -> Task {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn custom_non_git_task_migrates_legacy_recipes_once_and_never_builds_from_its_folder() {
-    let f = fixture("engine::image_prep::squad_image_inputs::custom_non_git_task_migrates_legacy_recipes_once_and_never_builds_from_its_folder");
+    let f = fixture(
+        "engine::image_prep::squad_image_inputs::custom_non_git_task_migrates_legacy_recipes_once_and_never_builds_from_its_folder",
+    );
     // A chosen subdirectory of a larger checkout: still a directory task.
     let parent = f.sandbox.work().join("checkout");
     let custom = parent.join("nested/custom");
@@ -518,7 +524,9 @@ async fn custom_non_git_task_migrates_legacy_recipes_once_and_never_builds_from_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unmovable_legacy_recipe_fails_before_any_build_and_changes_nothing() {
-    let f = fixture("engine::image_prep::squad_image_inputs::unmovable_legacy_recipe_fails_before_any_build_and_changes_nothing");
+    let f = fixture(
+        "engine::image_prep::squad_image_inputs::unmovable_legacy_recipe_fails_before_any_build_and_changes_nothing",
+    );
     let custom = f.sandbox.work().join("whole");
     std::fs::create_dir_all(&custom).unwrap();
     std::fs::write(custom.join("Dockerfile.dev"), "FROM scratch\nCOPY . /src\n").unwrap();
@@ -545,7 +553,9 @@ async fn unmovable_legacy_recipe_fails_before_any_build_and_changes_nothing() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_preparations_build_the_base_once_and_agree_on_one_generation() {
-    let f = fixture("engine::image_prep::squad_image_inputs::concurrent_preparations_build_the_base_once_and_agree_on_one_generation");
+    let f = fixture(
+        "engine::image_prep::squad_image_inputs::concurrent_preparations_build_the_base_once_and_agree_on_one_generation",
+    );
     let root = seed_default(&f, "zeta");
     let task = task("zeta", &root);
     f.docker
@@ -641,7 +651,9 @@ fn inspections(f: &Fixture, project: &str) -> usize {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_image_that_cannot_be_inspected_fails_preparation_instead_of_being_reused() {
-    let f = fixture("engine::image_prep::squad_image_inputs::an_image_that_cannot_be_inspected_fails_preparation_instead_of_being_reused");
+    let f = fixture(
+        "engine::image_prep::squad_image_inputs::an_image_that_cannot_be_inspected_fails_preparation_instead_of_being_reused",
+    );
     let root = seed_default(&f, "delta");
     let task = task("delta", &root);
     prepare(&f, &task).await.prepared.unwrap().unwrap();
@@ -671,7 +683,9 @@ async fn an_image_that_cannot_be_inspected_fails_preparation_instead_of_being_re
 /// the context that the pool does not offer is not built.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_configured_pool_prepares_its_agents_from_the_first_run() {
-    let f = fixture("engine::image_prep::squad_image_inputs::a_configured_pool_prepares_its_agents_from_the_first_run");
+    let f = fixture(
+        "engine::image_prep::squad_image_inputs::a_configured_pool_prepares_its_agents_from_the_first_run",
+    );
     let root = f.paths.task_dir("pool").unwrap();
     std::fs::create_dir_all(&root).unwrap();
     let task = task("pool", &root);
