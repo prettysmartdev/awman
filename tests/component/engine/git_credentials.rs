@@ -131,7 +131,9 @@ fn assert_clean(text: &str, what: &str) {
 
 #[test]
 fn session_credential_clone_fetch_ls_remote_and_push_leave_no_secret_in_argv_env_or_git_config() {
-    let s = sandbox("engine::git_credentials::session_credential_clone_fetch_ls_remote_and_push_leave_no_secret_in_argv_env_or_git_config");
+    let s = sandbox(
+        "engine::git_credentials::session_credential_clone_fetch_ls_remote_and_push_leave_no_secret_in_argv_env_or_git_config",
+    );
     let seed = RepoBuilder::new(&s, "seed").file("a", "a").init();
     seed.bare_remote("origin");
     let http = FakeGitHttp::builder(&s, &s.root().join("remotes"))
@@ -219,7 +221,9 @@ fn running_git_and_helper_processes_carry_no_secret_in_argv_or_environment() {
     // diagnostics, cancellation, worker join and sandbox teardown.
     let readiness = DeadlineBudget::new(Duration::from_secs(16));
     let teardown = DeadlineBudget::new(Duration::from_secs(19));
-    let s = sandbox("engine::git_credentials::running_git_and_helper_processes_carry_no_secret_in_argv_or_environment");
+    let s = sandbox(
+        "engine::git_credentials::running_git_and_helper_processes_carry_no_secret_in_argv_or_environment",
+    );
     let seed = RepoBuilder::new(&s, "seed").file("a", "a").init();
     seed.bare_remote("origin");
     let held = Arc::new(AtomicBool::new(false));
@@ -358,7 +362,9 @@ impl<T> Drop for CloneWorker<T> {
 
 #[test]
 fn missing_authenticated_readiness_reports_diagnostics_and_joins_worker() {
-    let s = sandbox("engine::git_credentials::missing_authenticated_readiness_reports_diagnostics_and_joins_worker");
+    let s = sandbox(
+        "engine::git_credentials::missing_authenticated_readiness_reports_diagnostics_and_joins_worker",
+    );
     let seed = RepoBuilder::new(&s, "seed").file("a", "a").init();
     seed.bare_remote("origin");
     let held = Arc::new(AtomicBool::new(false));
@@ -724,7 +730,9 @@ fn explicit_credentials_never_fall_back_to_netrc_or_http_headers() {
 #[test]
 fn credential_scope_matches_real_git_wire_paths_and_ports_exactly_once() {
     use awman::engine::git::transport::CredentialHelper;
-    let s = sandbox("engine::git_credentials::credential_scope_matches_real_git_wire_paths_and_ports_exactly_once");
+    let s = sandbox(
+        "engine::git_credentials::credential_scope_matches_real_git_wire_paths_and_ports_exactly_once",
+    );
     let sockets = server(&s);
     for url in [
         "https://example.invalid:443/repo.git",

@@ -11,8 +11,29 @@ fn read(
     root: &Path,
     args: &[&str],
 ) -> Result<Vec<u8>, EngineError> {
-    let output = host_command::command(snapshot, root)?
-        .env("GIT_OPTIONAL_LOCKS", "0")
+    let output = host_command::observation_command(snapshot, root)?
+        .args(args)
+        .output()
+        .map_err(|error| EngineError::Git(error.to_string()))?;
+    if !output.status.success() {
+        return Err(EngineError::Git(
+            String::from_utf8_lossy(&output.stderr).trim().into(),
+        ));
+    }
+    Ok(output.stdout)
+}
+
+/// [`read`] for a porcelain `git diff` against the working tree. Such a diff
+/// refreshes and rewrites the index even with optional locks disabled, so it
+/// runs on a private copy and never replaces the checkout's live index.
+fn read_worktree_diff(
+    snapshot: &crate::data::config::env::EnvSnapshot,
+    root: &Path,
+    args: &[&str],
+) -> Result<Vec<u8>, EngineError> {
+    let (mut command, _private_index) =
+        host_command::private_index_observation_command(snapshot, root)?;
+    let output = command
         .args(args)
         .output()
         .map_err(|error| EngineError::Git(error.to_string()))?;
@@ -31,8 +52,7 @@ fn text(
 ) -> Result<Option<String>, EngineError> {
     // A missing ref/non-repository is optional; a failed hardening probe or
     // executable launch is not. Keep that distinction before inspecting status.
-    let output = host_command::command(snapshot, root)?
-        .env("GIT_OPTIONAL_LOCKS", "0")
+    let output = host_command::observation_command(snapshot, root)?
         .args(args)
         .output()
         .map_err(|error| EngineError::Git(error.to_string()))?;
@@ -94,7 +114,7 @@ impl GitEngine {
             None
         };
         if let Some(base) = base.or(empty_tree.as_deref()) {
-            let stats = read(
+            let stats = read_worktree_diff(
                 self.env(),
                 root,
                 &[
@@ -108,7 +128,7 @@ impl GitEngine {
                     "--",
                 ],
             );
-            let names = read(
+            let names = read_worktree_diff(
                 self.env(),
                 root,
                 &[

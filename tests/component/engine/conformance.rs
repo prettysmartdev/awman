@@ -34,7 +34,9 @@ impl AgentFrontend for Frontend {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cli_backends_keep_ordered_phase_transcripts_and_propagate_failed_stop() {
-    let mut s = crate::support::sandbox("engine::conformance::cli_backends_keep_ordered_phase_transcripts_and_propagate_failed_stop");
+    let mut s = crate::support::sandbox(
+        "engine::conformance::cli_backends_keep_ordered_phase_transcripts_and_propagate_failed_stop",
+    );
     s.env_mut().set("AWMAN_TEST_DOCKER", "1");
     s.env_mut().set("AWMAN_TEST_APPLE_CONTAINER", "1");
     let expected = (0..250)

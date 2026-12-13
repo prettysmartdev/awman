@@ -1,4 +1,7 @@
 use crate::support;
+
+#[cfg(unix)]
+mod git_index;
 #[test]
 fn exit_code_and_streams_survive_the_vm_boundary() {
     let s = support::sandbox("exec::exit_code_and_streams_survive_the_vm_boundary");

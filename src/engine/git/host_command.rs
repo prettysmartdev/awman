@@ -18,6 +18,101 @@ pub(super) fn command(
     Ok(command)
 }
 
+/// A host Git command used only to observe repository state. Disabling
+/// optional locks keeps commands such as `status` from refreshing and
+/// replacing the index as a side effect. Commands that intentionally mutate
+/// repository state must continue to use [`command`] so Git can take its
+/// required locks normally.
+pub(super) fn observation_command(
+    snapshot: &EnvSnapshot,
+    cwd: &Path,
+) -> Result<Command, crate::engine::error::EngineError> {
+    let mut command = command(snapshot, cwd)?;
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    Ok(command)
+}
+
+/// A private copy of a checkout's index for one read-only porcelain command.
+///
+/// `git diff` against the working tree refreshes stat data and rewrites the
+/// index even when optional locks are disabled. Pointing `GIT_INDEX_FILE` at
+/// this copy keeps that refresh away from the live index (which a running
+/// guest may be using) while Git still reports accurate results. The copy is
+/// removed when the value is dropped.
+pub(super) struct PrivateIndex {
+    _dir: tempfile::TempDir,
+    path: std::path::PathBuf,
+}
+
+impl PrivateIndex {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// Copy the index of the checkout at `cwd` (the repository's or the linked
+/// worktree's own) into a private temporary file. A missing index is copied as
+/// a missing index, but only when its directory exists, so a mis-resolved path
+/// can never silently turn into an empty index that reports every file deleted.
+pub(super) fn private_index(
+    snapshot: &EnvSnapshot,
+    cwd: &Path,
+) -> Result<PrivateIndex, crate::engine::error::EngineError> {
+    use crate::engine::error::EngineError;
+    // `--path-format=absolute` needs Git 2.31; resolve a relative answer
+    // against `cwd` instead so older supported Git versions work too.
+    let output = observation_command(snapshot, cwd)?
+        .args(["rev-parse", "--git-path", "index"])
+        .output()
+        .map_err(|error| {
+            EngineError::Git(format!("invoke `git rev-parse --git-path index`: {error}"))
+        })?;
+    if !output.status.success() {
+        return Err(EngineError::Git(format!(
+            "git rev-parse --git-path index failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let reported = String::from_utf8(output.stdout).map_err(|_| {
+        EngineError::Git("git reported a non-UTF-8 index path; cannot observe it safely".into())
+    })?;
+    let reported = Path::new(reported.trim_end_matches(['\n', '\r']));
+    let live = if reported.is_absolute() {
+        reported.to_path_buf()
+    } else {
+        cwd.join(reported)
+    };
+
+    let dir = tempfile::tempdir()
+        .map_err(|error| EngineError::Git(format!("create private Git index: {error}")))?;
+    let path = dir.path().join("index");
+    match std::fs::copy(&live, &path) {
+        Ok(_) => {}
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && live.parent().is_some_and(Path::is_dir) => {}
+        Err(error) => {
+            return Err(EngineError::Git(format!(
+                "copy index {} for a read-only Git query: {error}",
+                live.display()
+            )));
+        }
+    }
+    Ok(PrivateIndex { _dir: dir, path })
+}
+
+/// An [`observation_command`] whose index is a [`PrivateIndex`] copy. Keep the
+/// returned index alive until the command has finished.
+pub(super) fn private_index_observation_command(
+    snapshot: &EnvSnapshot,
+    cwd: &Path,
+) -> Result<(Command, PrivateIndex), crate::engine::error::EngineError> {
+    let index = private_index(snapshot, cwd)?;
+    let mut command = observation_command(snapshot, cwd)?;
+    command.env("GIT_INDEX_FILE", index.path());
+    Ok((command, index))
+}
+
 pub(super) fn discovery_command(
     snapshot: &EnvSnapshot,
     cwd: &Path,
@@ -104,9 +199,11 @@ fn discovery_command_guarded(
             }
         }
     } else {
-        return Err(crate::engine::error::EngineError::Git(
-            format!("cannot read Git content driver configuration ({}); repair the Git configuration and retry: {}", output.status, String::from_utf8_lossy(&output.stderr).trim()),
-        ));
+        return Err(crate::engine::error::EngineError::Git(format!(
+            "cannot read Git content driver configuration ({}); repair the Git configuration and retry: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
     Ok(command)
 }
@@ -201,9 +298,11 @@ fn config_keys_with_scope(
         Some(0) => {}
         Some(1) => return Ok(Vec::new()),
         _ => {
-            return Err(crate::engine::error::EngineError::Git(
-                format!("cannot read Git repository configuration ({}); repair the Git configuration and retry: {}", output.status, String::from_utf8_lossy(&output.stderr).trim()),
-            ))
+            return Err(crate::engine::error::EngineError::Git(format!(
+                "cannot read Git repository configuration ({}); repair the Git configuration and retry: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
         }
     }
     let fields: Vec<String> = output

@@ -80,6 +80,27 @@ const EXIT_REASON_STARTUP_COMMAND_FAILED: u8 = 7;
 /// Bounds how long an existing VMM can retain an obsolete fair share after membership changes.
 const WRITEBACK_PRESSURE_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Directory-entry and attribute cache lifetime for host directories bound into the guest.
+///
+/// A bound host directory has writers the guest kernel never hears about: host
+/// tools, editors, and other sandboxes sharing the folder. Until a cache entry
+/// expires the guest answers `stat` from memory, so this value is how long it
+/// can act on a size or name the host has already changed.
+///
+/// Correctness does not rest on it. An object that was *replaced* is reported
+/// as a stale handle by the passthrough backend on the next request that
+/// reaches it, whatever the timeout. The timeout only bounds what never reaches
+/// the backend: a remembered size or mtime of a file rewritten in place (or
+/// whose inode number the host file system reused), and a name that still
+/// reaches the old object through another hard link.
+///
+/// One second is the conventional virtio-fs `cache=auto` bound. Zero would put
+/// a guest/host round trip (tens of microseconds, several hundred times a
+/// cached lookup) on every `stat` in a build or `git status`; the backend
+/// default of five seconds is longer than a host `git add && git commit`
+/// followed by the guest's next status.
+const HOST_SHARED_CACHE_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Virtqueue size retained when the primary agent port carries control traffic only.
 const AGENT_CONTROL_QUEUE_SIZE: u16 = 32;
 
@@ -2346,7 +2367,14 @@ fn build_vm(
                 stale_inodes: external_options.invalid_inodes.clone(),
             });
         }
+        let host_shared = owned_checkpoint.is_none();
+        let cache_defaults = PassthroughConfig::default();
         let cfg = PassthroughConfig {
+            // A host bind mount is shared with host writers the guest cannot
+            // see. Bound how long the guest may act on a remembered name or
+            // size; sandbox-owned volumes keep the backend default.
+            entry_timeout: host_shared_cache_timeout(host_shared, cache_defaults.entry_timeout),
+            attr_timeout: host_shared_cache_timeout(host_shared, cache_defaults.attr_timeout),
             max_state_bytes: vm.fs_state_limit(),
             root_dir: host_path.clone(),
             external_checkpoint: owned_checkpoint.is_none().then_some(external_options),
@@ -3006,6 +3034,16 @@ fn prepare_runtime_restore_namespace(runtime_dir: &Path, oci_root: bool) -> Runt
             "create restored runtime heartbeat {}: {error}",
             heartbeat.display()
         ))),
+    }
+}
+
+/// Cache lifetime for one directory mount: bounded for a host-shared bind
+/// mount, the backend default for a sandbox-owned volume. Never lengthens.
+fn host_shared_cache_timeout(host_shared: bool, backend_default: Duration) -> Duration {
+    if host_shared {
+        backend_default.min(HOST_SHARED_CACHE_TIMEOUT)
+    } else {
+        backend_default
     }
 }
 
@@ -3816,6 +3854,27 @@ mod tests {
             snapshot_owned: true,
             lifecycle_owned: true,
         }
+    }
+
+    #[test]
+    fn host_shared_mounts_bound_the_guest_cache_and_never_lengthen_it() {
+        use super::{HOST_SHARED_CACHE_TIMEOUT, host_shared_cache_timeout};
+        let backend_default = microsandbox_filesystem::PassthroughConfig::default().entry_timeout;
+
+        // A host bind mount is bounded, and stays cached (not disabled).
+        let shared = host_shared_cache_timeout(true, backend_default);
+        assert_eq!(shared, HOST_SHARED_CACHE_TIMEOUT);
+        assert!(shared > Duration::ZERO && shared <= Duration::from_secs(1));
+        // A sandbox-owned volume has no host writers and keeps the default.
+        assert_eq!(
+            host_shared_cache_timeout(false, backend_default),
+            backend_default
+        );
+        // A shorter backend default is never lengthened.
+        assert_eq!(
+            host_shared_cache_timeout(true, Duration::ZERO),
+            Duration::ZERO
+        );
     }
 
     #[test]

@@ -72,7 +72,9 @@ fn view(s: &TestSandbox, readonly: bool) -> ProjectLaunchView {
 }
 #[test]
 fn docker_and_apple_background_translate_every_project_mount_and_cwd() {
-    let mut s=crate::support::sandbox("engine::project::mounts::docker_and_apple_background_translate_every_project_mount_and_cwd");
+    let mut s = crate::support::sandbox(
+        "engine::project::mounts::docker_and_apple_background_translate_every_project_mount_and_cwd",
+    );
     s.env_mut()
         .set("AWMAN_TEST_DOCKER", "1")
         .set("AWMAN_TEST_APPLE_CONTAINER", "1");
@@ -140,7 +142,9 @@ fn docker_and_apple_background_translate_every_project_mount_and_cwd() {
 }
 #[test]
 fn final_union_rejects_hidden_mounts_writable_aliases_and_changed_cwd() {
-    let s=crate::support::sandbox("engine::project::mounts::final_union_rejects_hidden_mounts_writable_aliases_and_changed_cwd");
+    let s = crate::support::sandbox(
+        "engine::project::mounts::final_union_rejects_hidden_mounts_writable_aliases_and_changed_cwd",
+    );
     let v = view(&s, true);
     let env = crate::support::env_snapshot(&s);
     for overlay in [

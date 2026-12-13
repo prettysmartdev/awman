@@ -4,11 +4,11 @@ All sources come from immutable published crates. Their `PATCH.md` files record 
 
 | Patch | Purpose | Removal path |
 |---|---|---|
-| `microsandbox-filesystem-0.7.8` | Target-aware guest-agent build input (`MSB_EMBED_ARTIFACTS_ROOT/<target-arch>/agentd`) | Equivalent upstream build input API |
+| `microsandbox-filesystem-0.7.8` | Target-aware guest-agent build input (`MSB_EMBED_ARTIFACTS_ROOT/<target-arch>/agentd`); stale-handle reporting for host replacement and distinct guest identities after detected inode reuse; failed regular-file create never unlinks a shared name | Equivalent upstream build input API; upstream stale-handle reporting and safe create failure handling plus the host-replacement and guest Git index tests |
 | `microsandbox-0.7.8` | Isolated local backend builder (`build_lazy_isolated`) that ignores installed Microsandbox config | Pinned upstream isolated builder plus hostile-config and native coexistence checks |
 | `microsandbox-network-0.7.8` | Explicit visible-SNI enforcement without interception; exact DNS binding for suffix rules; guest host alias `host.builtin.internal` | Equivalent pinned upstream option plus SDK-boundary and native guest network tests |
 | `microsandbox-types-0.7.8` | Preserve `strict_sni` through local/cloud NetworkSpec conversions | Remove with network patch after configuration roundtrip and native tests |
-| `microsandbox-runtime-0.7.8` | Private kernel memory for Linux x86_64 fresh boots and owner-only Unix lifecycle locks | Equivalent upstream runner plus native concurrent boot and optimized artifact acceptance with umask `0002` |
+| `microsandbox-runtime-0.7.8` | Private kernel memory for Linux x86_64 fresh boots, owner-only Unix lifecycle locks, and a one-second guest cache bound for host-shared directory mounts | Equivalent upstream runner plus native concurrent boot and optimized artifact acceptance with umask `0002`; upstream cache bound or invalidation for host bind mounts |
 
 There is no `msb_krun` patch. WI 0120 removed the vendored `msb_krun-0.1.39` tree: awman depends on the published `msb_krun =0.1.41` (libkrun `b35c7e118d7a1e48c8fad103b258e64ff5c49147`) with its upstream `static-krunfw` feature and supplies the `krunfw_get_kernel` callback itself (`crates/awman-host-shims/src/kernel.rs`). Five crate patches remain: four Microsandbox trees rebased from 0.7.2 onto published 0.7.8, and the Linux x86_64 runner patch against published 0.7.8.
 
@@ -21,10 +21,10 @@ Microsandbox trees are published `0.7.8` crates from upstream revision `7b7b9dc8
 | Tree | Published crate SHA-256 | `upstream.diff` SHA-256 |
 |---|---|---|
 | `microsandbox-0.7.8` | `d4e2876d9ac789a99f9c7641be568ee8996d78eeebd19aa524aa2662273b3e44` | `196167178dc241f18d15aa55ed0abb76e67565a181dbf6e3a319afa46c441e42` |
-| `microsandbox-filesystem-0.7.8` | `e890749fd6c87b7966865a4f7a0add888926adce222fdd4525eb64e047fee30b` | `b87c1e5f67fe0b9b3044bc43ff332601233280012bd35ea4145b6b75b9feab61` |
+| `microsandbox-filesystem-0.7.8` | `e890749fd6c87b7966865a4f7a0add888926adce222fdd4525eb64e047fee30b` | `6890ab06119012cdb407c4aa45c7a25b2fb5b3d0f28c0db4a0b9e4f89112c8ed` |
 | `microsandbox-network-0.7.8` | `9bfc80d59e60d46b44d19c60e3e9abe5c1b3b41c92cad739f661b752376902c2` | `5dbe1bbd4ee65adb2a518ded77e6737c87225dab1d4ad76a39b8c4538c17a665` |
 | `microsandbox-types-0.7.8` | `74af7e859dcfb714bf612e7e27ad682aaedc946be419ace40e661d7e6ae74ba6` | `f0db5e8555259e07288a97a45a4d3dcb66a561a98cd4c1229bbd26b0f4b0fa41` |
-| `microsandbox-runtime-0.7.8` | `b9748ae73d3b183f52f13bf1c41fe216268978ff24fbd8a3a628f14cf8cc874e` | `ad1a9ff8973c5029b85d35ad715652d1605cc88d9e8b2eeddf70d77c8e77caa9` |
+| `microsandbox-runtime-0.7.8` | `b9748ae73d3b183f52f13bf1c41fe216268978ff24fbd8a3a628f14cf8cc874e` | `80741f490617bacb3b4c7998097f9476a8822ef04142b387ea909061dfcff699` |
 
 The Apache-2.0 `LICENSE` in each Microsandbox tree has SHA-256 `a276ca3381fefb9cde42fccae847856085c76027557d62eee83f057eb6c53433`. See [network provenance and boundary](microsandbox-network-0.7.8/PATCH.md), [types provenance](microsandbox-types-0.7.8/PATCH.md), [SDK builder provenance](microsandbox-0.7.8/PATCH.md) and [filesystem provenance](microsandbox-filesystem-0.7.8/PATCH.md).
 
@@ -32,7 +32,7 @@ The Apache-2.0 `LICENSE` in each Microsandbox tree has SHA-256 `a276ca3381fefb9c
 
 - The `microsandbox` builder patch is adapted to 0.7.8's fallible `BackendConfig::new(...).prepare_for_local_backend(...)`, so `build_lazy_isolated` returns `MicrosandboxResult<LocalBackend>`. The behavior has not landed upstream as of `v0.7.8`.
 - The network and types patches add `strict_sni: false` after the new `strict: true` defaults. `strict` itself is upstream's default in 0.7.8.
-- The filesystem patch is still needed: published 0.7.8 handles only `MSB_EMBED_ARTIFACTS_DIR`.
+- The filesystem patch is still needed: published 0.7.8 handles only `MSB_EMBED_ARTIFACTS_DIR`. It also carries the host-replacement (`ESTALE`) and create-rollback fixes described in its `PATCH.md`.
 - Tokio's `AsyncFd::new` deprecation warnings in the pristine 0.7.8 sources are kept. The unsafe edits an earlier carried tree made there were undocumented and were not carried forward.
 
 ## Payloads and native inputs

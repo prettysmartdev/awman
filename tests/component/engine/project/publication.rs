@@ -118,7 +118,9 @@ fn workflow() -> Workflow {
 
 #[test]
 fn push_retry_checks_same_head_and_pr_retry_reuses_existing_request() {
-    let s=Arc::new(crate::support::sandbox("engine::project::publication::push_retry_checks_same_head_and_pr_retry_reuses_existing_request"));
+    let s = Arc::new(crate::support::sandbox(
+        "engine::project::publication::push_retry_checks_same_head_and_pr_retry_reuses_existing_request",
+    ));
     s.require::<LocalGit>();
     let source = RepoBuilder::new(&s, "source")
         .branch("feature")
@@ -219,7 +221,9 @@ fn push_retry_checks_same_head_and_pr_retry_reuses_existing_request() {
 
 #[tokio::test]
 async fn denied_resume_overwrites_saved_success_and_reports_retained_checkout() {
-    let s=crate::support::sandbox("engine::project::publication::denied_resume_overwrites_saved_success_and_reports_retained_checkout");
+    let s = crate::support::sandbox(
+        "engine::project::publication::denied_resume_overwrites_saved_success_and_reports_retained_checkout",
+    );
     let session = Session::open_at_directory_root(
         s.work(),
         SessionOpenOptions {
@@ -333,7 +337,9 @@ async fn denied_resume_overwrites_saved_success_and_reports_retained_checkout() 
 #[test]
 fn secondary_helper_answers_only_its_remote_with_its_separate_token() {
     use awman::engine::workflow::step_commands::{transport_git, PushAuth};
-    let s = Arc::new(crate::support::sandbox("engine::project::publication::secondary_helper_answers_only_its_remote_with_its_separate_token"));
+    let s = Arc::new(crate::support::sandbox(
+        "engine::project::publication::secondary_helper_answers_only_its_remote_with_its_separate_token",
+    ));
     s.require::<LocalGit>();
     let source = RepoBuilder::new(&s, "helper").file("file", "change").init();
     let shell = Shell {
@@ -408,7 +414,10 @@ fn secondary_helper_answers_only_its_remote_with_its_separate_token() {
             .iter()
             .map(|(key, value)| (key.clone(), value.expose().to_string())),
     );
-    let command = format!("printf 'protocol=https\\nhost=secondary.test\\npath=team/web.git\\n\\n' | {} credential fill", transport_git(&opts));
+    let command = format!(
+        "printf 'protocol=https\\nhost=secondary.test\\npath=team/web.git\\n\\n' | {} credential fill",
+        transport_git(&opts)
+    );
     let reply = shell.exec(&command, Some(&env)).unwrap();
     assert_eq!(reply.exit_code, 0);
     assert!(reply.stdout.contains(secondary_token));
@@ -428,7 +437,9 @@ fn secondary_helper_answers_only_its_remote_with_its_separate_token() {
 
 #[test]
 fn pr_creation_returns_a_recorded_url_and_lookup_failure_never_creates() {
-    let s = Arc::new(crate::support::sandbox("engine::project::publication::pr_creation_returns_a_recorded_url_and_lookup_failure_never_creates"));
+    let s = Arc::new(crate::support::sandbox(
+        "engine::project::publication::pr_creation_returns_a_recorded_url_and_lookup_failure_never_creates",
+    ));
     s.require::<LocalGit>();
     let source = RepoBuilder::new(&s, "pr-source")
         .file("file", "change")

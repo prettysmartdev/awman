@@ -310,10 +310,27 @@ impl AgentExec for TransportPhaseContainer {
         env: Option<&HashMap<String, String>>,
         on_line: &mut dyn FnMut(&str),
     ) -> Result<ExecOutput, EngineError> {
+        // Records the live HEAD/index identity the step's publication must
+        // still find before it may replace them.
         self.transport.refresh_workflow_metadata()?;
         let result = self.inner.exec_streaming(command, env, on_line);
         if self.setup {
-            self.transport.sync_workflow_metadata()?;
+            // Publication is Git-lock-coordinated and refuses to overwrite
+            // staging done while the step ran; the live files then keep their
+            // previous complete content.
+            if let Err(error) = self.transport.sync_workflow_metadata() {
+                let message =
+                    format!("setup step Git changes were not published to the repository: {error}");
+                on_line(&message);
+                // Ordinary command failures are Ok(ExecOutput) with a
+                // nonzero exit code. Preserve their transcript and exit code
+                // for workflow recovery, just like runtime/launch errors.
+                let output = result?;
+                if output.exit_code != 0 {
+                    return Ok(output);
+                }
+                return Err(EngineError::Git(message));
+            }
         }
         result
     }
@@ -522,5 +539,117 @@ impl AgentExec for InteractivePhaseContainer {
         _on_line: &mut dyn FnMut(&str),
     ) -> Result<ExecOutput, EngineError> {
         self.run(command, env)
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use awman_test_support::capability::LocalGit;
+    use awman_test_support::fixtures::RepoBuilder;
+    use awman_test_support::{TestCase, TestSandbox};
+
+    struct SetupExit {
+        index: PathBuf,
+        lock: PathBuf,
+        staged: Vec<u8>,
+        exit_code: i32,
+    }
+
+    impl AgentExec for SetupExit {
+        fn exec(
+            &self,
+            _: &str,
+            _: Option<&HashMap<String, String>>,
+        ) -> Result<ExecOutput, EngineError> {
+            std::fs::write(&self.index, &self.staged).unwrap();
+            std::fs::write(&self.lock, "another Git writer").unwrap();
+            Ok(ExecOutput {
+                stdout: "full setup output".into(),
+                stderr: "setup diagnostic".into(),
+                exit_code: self.exit_code,
+            })
+        }
+    }
+
+    #[test]
+    fn publication_conflict_preserves_a_failed_setup_exit_and_transcript() {
+        let s = TestSandbox::for_test(TestCase::component("command::commands::exec_workflow::phase_container::publication_tests::publication_conflict_preserves_a_failed_setup_exit_and_transcript"));
+        s.require::<LocalGit>();
+        #[cfg(windows)]
+        {
+            // Inline lib tests have their own provider statics, distinct from
+            // the awman dependency linked by the native shim dev-dependency.
+            crate::data::fs::git_metadata::GitMetadataCopy::install_windows_publisher(
+                awman_host_shims::publish_git_metadata,
+            );
+            crate::engine::git::transport::install_windows_spawn(awman_host_shims::spawn_git);
+        }
+        let repo = RepoBuilder::new(&s, "repo").file("a.txt", "a").init();
+        let env = crate::data::config::env::EnvSnapshot::from_full_env(
+            s.env()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect(),
+        );
+        let git = crate::engine::git::GitEngine::with_env(env);
+        let source = git.capture_workflow_git_source(repo.path()).unwrap();
+        let staged_path = s.work().join("staged-index");
+        std::fs::copy(repo.path().join(".git/index"), &staged_path).unwrap();
+        repo.write("setup.txt", "setup");
+        s.command("git")
+            .args(["add", "setup.txt"])
+            .current_dir(repo.path())
+            .env("GIT_INDEX_FILE", &staged_path)
+            .label("git add (setup fixture)")
+            .run()
+            .assert_success();
+        let original = std::fs::read(repo.path().join(".git/index")).unwrap();
+        for exit_code in [17, 0] {
+            let transport = Arc::new(
+                git.isolate_workflow_transport(&source, "https://approved.test/o/r")
+                    .unwrap(),
+            );
+            let lock = repo.path().join(".git/index.lock");
+            let container = TransportPhaseContainer {
+                inner: Box::new(SetupExit {
+                    index: transport.metadata_dir().join("index"),
+                    lock: lock.clone(),
+                    staged: std::fs::read(&staged_path).unwrap(),
+                    exit_code,
+                }),
+                transport,
+                setup: true,
+            };
+            let mut transcript = Vec::new();
+            let result = container
+                .exec_streaming("setup", None, &mut |line| transcript.push(line.to_string()));
+            assert!(
+                transcript
+                    .iter()
+                    .any(|line| line.contains("Git changes were not published")
+                        && line.contains("index.lock")),
+                "{transcript:?}"
+            );
+            if exit_code == 0 {
+                assert!(result.unwrap_err().to_string().contains("index.lock"));
+            } else {
+                let output = result.unwrap();
+                assert_eq!(output.exit_code, 17);
+                assert_eq!(output.stdout, "full setup output");
+                assert_eq!(output.stderr, "setup diagnostic");
+            }
+            assert_eq!(
+                std::fs::read(repo.path().join(".git/index")).unwrap(),
+                original
+            );
+            assert_eq!(std::fs::read(&lock).unwrap(), b"another Git writer");
+            std::fs::remove_file(lock).unwrap();
+        }
     }
 }

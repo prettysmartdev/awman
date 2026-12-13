@@ -536,6 +536,58 @@ mod driver {
             )
         };
         match a.scenario.as_str() {
+            // WI 0155: one or more guests share a Git checkout with the host
+            // while the test (the driver's parent) changes the index on the
+            // host. The test owns every decision; this arm only launches the
+            // guests the plan names, over ordinary read-write bind mounts,
+            // and records their streams and exit codes.
+            //
+            // `<work>/git-index.plan`, tab-separated:
+            //   mount <host directory> <guest path>   (read-write, every guest)
+            //   vm    <id>             <guest working directory>
+            "git-index" => {
+                let plan = std::fs::read_to_string(a.work.join("git-index.plan"))
+                    .map_err(|e| format!("git-index plan: {e}"))?;
+                let mut overlays = vec![overlay(&a.scripts, "/contracts", false)];
+                let mut vms = Vec::new();
+                for line in plan.lines().filter(|line| !line.is_empty()) {
+                    let fields: Vec<&str> = line.split('\t').collect();
+                    match fields.as_slice() {
+                        ["mount", host, guest] => {
+                            overlays.push(overlay(Path::new(host), guest, true))
+                        }
+                        ["vm", id, cwd] => vms.push((id.to_string(), cwd.to_string())),
+                        _ => return Err(format!("git-index plan line: {line:?}")),
+                    }
+                }
+                if vms.is_empty() {
+                    return Err("git-index plan names no guest".into());
+                }
+                let mut launched = Vec::new();
+                for (id, cwd) in &vms {
+                    let mut o = options(tag, &name(&format!("git-index-{id}")));
+                    o.overlays = overlays.clone();
+                    o.entrypoint = Some(Entrypoint::new(["/bin/sh", "/contracts/git-index.sh"]));
+                    o.working_dir = Some(cwd.into());
+                    o.env_literal = vec![EnvLiteral {
+                        key: "AWMAN_GIT_INDEX_PROBE".into(),
+                        value: format!("/probe/{id}"),
+                    }];
+                    launched.push((id.clone(), launch(runtime, o, None)?));
+                }
+                for (id, (exec, peer)) in launched {
+                    let outcome = finish(exec, peer).await?;
+                    let _ = std::fs::write(
+                        a.work.join(format!("git-index-{id}.stdout")),
+                        &outcome.stdout,
+                    );
+                    let _ = std::fs::write(
+                        a.work.join(format!("git-index-{id}.stderr")),
+                        &outcome.stderr,
+                    );
+                    println!("VM_EXIT\t{id}\t{}", outcome.exit);
+                }
+            }
             "kernel-repeat" => {
                 // Each completed fake workload tears down its worker/VM before
                 // the next launch, using the same runtime and sandbox name.

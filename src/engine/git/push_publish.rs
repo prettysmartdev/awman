@@ -523,8 +523,12 @@ impl crate::engine::git::GitEngine {
             TeardownStep::PushBranch { .. } => {
                 // Probe before *every* retry. A lost successful push response
                 // cannot cause a second write. Never force or accept refspecs.
-                format!("set -eu; actual=$({git} ls-remote --heads -- {} {}); if [ \"$actual\" != {} ]; then {command}; fi",
-                    quote(remote), quote(&format!("refs/heads/{branch}")), quote(&format!("{head}\trefs/heads/{branch}")))
+                format!(
+                    "set -eu; actual=$({git} ls-remote --heads -- {} {}); if [ \"$actual\" != {} ]; then {command}; fi",
+                    quote(remote),
+                    quote(&format!("refs/heads/{branch}")),
+                    quote(&format!("{head}\trefs/heads/{branch}"))
+                )
             }
             TeardownStep::CreatePullRequest { base, .. } => {
                 let base = base
@@ -541,17 +545,30 @@ impl crate::engine::git::GitEngine {
                 })?;
                 // A pull request proposes what is on the remote branch. Refuse
                 // to report one for a local HEAD that was never pushed.
-                let pushed = format!("set -eu; actual=$({git} ls-remote --heads -- {} {}); if [ \"$actual\" != {} ]; then printf '%s\\n' 'secondary_publication_unpushed_head' >&2; exit 3; fi; ",
-                    quote(remote), quote(&format!("refs/heads/{branch}")), quote(&format!("{head}\trefs/heads/{branch}")));
+                let pushed = format!(
+                    "set -eu; actual=$({git} ls-remote --heads -- {} {}); if [ \"$actual\" != {} ]; then printf '%s\\n' 'secondary_publication_unpushed_head' >&2; exit 3; fi; ",
+                    quote(remote),
+                    quote(&format!("refs/heads/{branch}")),
+                    quote(&format!("{head}\trefs/heads/{branch}"))
+                );
                 // A failed lookup must not be mistaken for an empty result.
                 // If create's response is lost, the next run finds this PR.
                 // Only an *open* PR is reused: a merged or closed one never
                 // proposes the new commits, so a new PR is created.
-                format!("{pushed}export GH_REPO={}; existing=$(gh pr list --repo {} --state open --head {}{base} --json url --jq '.[0].url // empty'); if [ -n \"$existing\" ]; then printf 'awman_existing_pr\\n%s\\n' \"$existing\"; else {command}; fi", quote(&repository), quote(&repository), quote(branch))
+                format!(
+                    "{pushed}export GH_REPO={}; existing=$(gh pr list --repo {} --state open --head {}{base} --json url --jq '.[0].url // empty'); if [ -n \"$existing\" ]; then printf 'awman_existing_pr\\n%s\\n' \"$existing\"; else {command}; fi",
+                    quote(&repository),
+                    quote(&repository),
+                    quote(branch)
+                )
             }
             _ => return Err(EngineError::Git("not a publication step".into())),
         };
-        let command = format!("set -eu; test \"$(git rev-parse HEAD)\" = {} || exit 2; test \"$(git symbolic-ref --short HEAD)\" = {} || exit 2; status=$(git status --porcelain) || exit 2; if [ -n \"$status\" ]; then printf '%s\\n' 'secondary_publication_dirty_checkout' >&2; exit 2; fi; {command}", quote(head), quote(branch));
+        let command = format!(
+            "set -eu; test \"$(git rev-parse HEAD)\" = {} || exit 2; test \"$(git symbolic-ref --short HEAD)\" = {} || exit 2; status=$(git status --porcelain) || exit 2; if [ -n \"$status\" ]; then printf '%s\\n' 'secondary_publication_dirty_checkout' >&2; exit 2; fi; {command}",
+            quote(head),
+            quote(branch)
+        );
         let result = container.exec(&command, env.as_ref())?;
         if result.exit_code != 0 {
             if result

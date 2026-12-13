@@ -4,7 +4,8 @@
 //!
 //! All create-type operations follow: validate name → host syscall → set override xattr →
 //! do_lookup. On partial failure (xattr set fails after file creation), the backing file is
-//! unlinked before returning the error to avoid dangling files that could be misinterpreted.
+//! generally unlinked before returning the error. Regular-file CREATE instead leaves
+//! the name in place: a concurrent host writer may already have replaced it.
 //!
 //! ## Special File Virtualization
 //!
@@ -104,15 +105,13 @@ pub(crate) fn do_create(
         if fs.cfg.mirror_host_permissions()
             && let Err(e) = fchmod_mirror(fd, file_mode, platform::MODE_REG)
         {
-            unsafe { libc::close(fd) };
-            unsafe { libc::unlinkat(parent_fd.raw(), name.as_ptr(), 0) };
+            close_failed_create(fd);
             return Err(e);
         }
 
         let full_mode = platform::MODE_REG | file_mode;
         if let Err(e) = stat_override::set_override(fd, ctx.uid, ctx.gid, full_mode, 0) {
-            unsafe { libc::close(fd) };
-            unsafe { libc::unlinkat(parent_fd.raw(), name.as_ptr(), 0) };
+            close_failed_create(fd);
             return Err(e);
         }
     }
@@ -154,6 +153,39 @@ pub(crate) fn do_create(
     fs.handles.write().unwrap().insert(handle, data);
 
     Ok((entry, Some(handle), fs.cache_open_options()))
+}
+
+/// Close after failed CREATE metadata installation, leaving the name in place.
+///
+/// Even an exclusive create does not own the pathname once another writer can
+/// rename over it. A stat-then-unlink check races with that replacement, and
+/// Unix has no conditional unlink-by-inode operation. Preserve the name and
+/// surface the metadata error; an incomplete newly-created file may remain.
+fn close_failed_create(fd: i32) {
+    unsafe { libc::close(fd) };
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use std::os::fd::IntoRawFd;
+
+    #[test]
+    fn failed_create_cleanup_does_not_remove_a_published_name() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("created");
+        let file = std::fs::File::create_new(&path).unwrap();
+        // Once visible to host writers, even our new name cannot safely be
+        // unlinked: a replacement may land after any identity check.
+        super::close_failed_create(file.into_raw_fd());
+        assert!(path.exists());
+
+        let file = std::fs::File::open(&path).unwrap();
+        let candidate = root.path().join("replacement");
+        std::fs::write(&candidate, b"new host state").unwrap();
+        std::fs::rename(candidate, &path).unwrap();
+        super::close_failed_create(file.into_raw_fd());
+        assert_eq!(std::fs::read(path).unwrap(), b"new host state");
+    }
 }
 
 /// Create a directory.

@@ -15,6 +15,7 @@ pub(crate) mod automation_store;
 pub(crate) mod credential_updates;
 
 mod agent_profiles;
+mod index_publication;
 mod private_files;
 mod store_migration;
 

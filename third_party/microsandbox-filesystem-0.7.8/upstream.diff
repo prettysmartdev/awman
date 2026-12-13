@@ -1,3 +1,43 @@
+--- a/Cargo.toml.orig
++++ /dev/null
+@@ -1,37 +0,0 @@
+-[package]
+-name = "microsandbox-filesystem"
+-description = "Filesystem backends and guest filesystem support for microsandbox."
+-version.workspace = true
+-authors.workspace = true
+-repository.workspace = true
+-license.workspace = true
+-edition.workspace = true
+-
+-[lib]
+-path = "lib/lib.rs"
+-
+-[dependencies]
+-bincode = { version = "2.0.1", features = ["serde"] }
+-crossbeam-channel = "0.5"
+-hex.workspace = true
+-libc.workspace = true
+-microsandbox-utils.workspace = true
+-msb_krun.workspace = true
+-msb_krun_utils.workspace = true
+-sha2.workspace = true
+-scopeguard.workspace = true
+-serde.workspace = true
+-tempfile.workspace = true
+-thiserror.workspace = true
+-tracing.workspace = true
+-
+-[features]
+-default = ["download-binaries", "embed-binaries"]
+-download-binaries = ["embed-binaries", "microsandbox-utils/http-client"]
+-embed-binaries = []
+-
+-[build-dependencies]
+-microsandbox-utils.workspace = true
+-
+-[target.'cfg(windows)'.dependencies]
+-windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_IO", "Win32_System_Memory", "Win32_System_SystemInformation"] }
 --- a/build.rs
 +++ b/build.rs
 @@ -16,6 +16,7 @@
@@ -26,3 +66,1039 @@
      if let Some(artifacts_dir) = std::env::var_os("MSB_EMBED_ARTIFACTS_DIR").map(PathBuf::from) {
          let source = artifacts_dir.join(AGENTD_BINARY);
          if !source.is_file() {
+--- a/lib/backends/passthroughfs/unix/create_ops.rs
++++ b/lib/backends/passthroughfs/unix/create_ops.rs
+@@ -4,7 +4,8 @@
+ //!
+ //! All create-type operations follow: validate name → host syscall → set override xattr →
+ //! do_lookup. On partial failure (xattr set fails after file creation), the backing file is
+-//! unlinked before returning the error to avoid dangling files that could be misinterpreted.
++//! generally unlinked before returning the error. Regular-file CREATE instead leaves
++//! the name in place: a concurrent host writer may already have replaced it.
+ //!
+ //! ## Special File Virtualization
+ //!
+@@ -104,15 +105,13 @@
+         if fs.cfg.mirror_host_permissions()
+             && let Err(e) = fchmod_mirror(fd, file_mode, platform::MODE_REG)
+         {
+-            unsafe { libc::close(fd) };
+-            unsafe { libc::unlinkat(parent_fd.raw(), name.as_ptr(), 0) };
++            close_failed_create(fd);
+             return Err(e);
+         }
+ 
+         let full_mode = platform::MODE_REG | file_mode;
+         if let Err(e) = stat_override::set_override(fd, ctx.uid, ctx.gid, full_mode, 0) {
+-            unsafe { libc::close(fd) };
+-            unsafe { libc::unlinkat(parent_fd.raw(), name.as_ptr(), 0) };
++            close_failed_create(fd);
+             return Err(e);
+         }
+     }
+@@ -156,6 +155,39 @@
+     Ok((entry, Some(handle), fs.cache_open_options()))
+ }
+ 
++/// Close after failed CREATE metadata installation, leaving the name in place.
++///
++/// Even an exclusive create does not own the pathname once another writer can
++/// rename over it. A stat-then-unlink check races with that replacement, and
++/// Unix has no conditional unlink-by-inode operation. Preserve the name and
++/// surface the metadata error; an incomplete newly-created file may remain.
++fn close_failed_create(fd: i32) {
++    unsafe { libc::close(fd) };
++}
++
++#[cfg(test)]
++mod failure_tests {
++    use std::os::fd::IntoRawFd;
++
++    #[test]
++    fn failed_create_cleanup_does_not_remove_a_published_name() {
++        let root = tempfile::tempdir().unwrap();
++        let path = root.path().join("created");
++        let file = std::fs::File::create_new(&path).unwrap();
++        // Once visible to host writers, even our new name cannot safely be
++        // unlinked: a replacement may land after any identity check.
++        super::close_failed_create(file.into_raw_fd());
++        assert!(path.exists());
++
++        let file = std::fs::File::open(&path).unwrap();
++        let candidate = root.path().join("replacement");
++        std::fs::write(&candidate, b"new host state").unwrap();
++        std::fs::rename(candidate, &path).unwrap();
++        super::close_failed_create(file.into_raw_fd());
++        assert_eq!(std::fs::read(path).unwrap(), b"new host state");
++    }
++}
++
+ /// Create a directory.
+ pub(crate) fn do_mkdir(
+     fs: &PassthroughFs,
+--- a/lib/backends/passthroughfs/unix/inode.rs
++++ b/lib/backends/passthroughfs/unix/inode.rs
+@@ -264,7 +264,7 @@
+             fd,
+             c"".as_ptr(),
+             libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_SYNC_AS_STAT,
+-            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
++            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID | libc::STATX_BTIME,
+             &mut stx,
+         )
+     };
+@@ -276,6 +276,7 @@
+ 
+     let st = platform::statx_to_stat64(&stx);
+     let mnt_id = stx.stx_mnt_id;
++    let birth = birth_fingerprint(&stx);
+     let alt_key = InodeAltKey::new(st.st_ino, st.st_dev, mnt_id);
+     let alias = NamespaceAlias::new(parent, name.to_bytes());
+     let patched = crate::backends::shared::stat_override::patched_stat(
+@@ -287,7 +288,11 @@
+     )?;
+ 
+     let mut inodes = fs.inodes.write().unwrap();
+-    if let Some(data) = inodes.get_alt(&alt_key).cloned() {
++    if let Some(data) = inodes
++        .get_alt(&alt_key)
++        .cloned()
++        .filter(|data| same_birth(data, birth) && !data.namespace_stale.load(Ordering::Acquire))
++    {
+         data.refcount.fetch_add(1, Ordering::Acquire);
+         register_alias_locked(&mut inodes, &data, alias);
+         unsafe { libc::close(fd) };
+@@ -301,6 +306,11 @@
+         });
+     }
+ 
++    // A different birth time is a different object even when the host reused
++    // its inode number. Keep the old node (and its dependent anchors) stale
++    // until FORGET; never rebind a guest inode underneath cached attributes,
++    // pages, or another concurrent request.
++    inodes.retire_alt(&alt_key);
+     let inode_num = fs.next_inode.fetch_add(1, Ordering::Relaxed);
+     let data = Arc::new(InodeData {
+         inode: inode_num,
+@@ -308,6 +318,8 @@
+         dev: st.st_dev,
+         refcount: std::sync::atomic::AtomicU64::new(1),
+         mnt_id,
++        birth: std::sync::atomic::AtomicU64::new(birth),
++        namespace_stale: std::sync::atomic::AtomicBool::new(false),
+         anchor_parent: std::sync::atomic::AtomicU64::new(0),
+         anchor_name: std::sync::RwLock::new(Vec::new()),
+         aliases: std::sync::RwLock::new(std::collections::BTreeSet::new()),
+@@ -549,7 +561,8 @@
+             }
+         }
+ 
+-        let fd = open_vol_fd(data.dev, data.ino)?;
++        let fd =
++            open_vol_fd(data.dev, data.ino).map_err(|error| stale_identity_macos(data, error))?;
+         Ok(InodeFd { fd, owned: true })
+     }
+ }
+@@ -560,6 +573,10 @@
+     let data = inodes.get(&inode).cloned().ok_or_else(platform::ebadf)?;
+     let expected = inode_alt_key(&data);
+ 
++    if data.namespace_stale.load(Ordering::Acquire) {
++        return Err(platform::estale());
++    }
++
+     if let Some(fd) = dup_retained_fd_linux(&data)? {
+         return Ok(InodeFd { fd, owned: true });
+     }
+@@ -569,6 +586,13 @@
+     // Stale-alias failures (ENOENT/ENOTDIR — the path was renamed or removed) mean "try the next alias" and fall through to ENOENT. Any other reopen failure (EMFILE,
+     // EACCES, EIO) is a host-side problem, not a missing file: preserve it so fd exhaustion does not masquerade as phantom "No such file or directory" in the guest.
+     let mut host_err: Option<io::Error> = None;
++    // A recorded name that resolves, inside the export, to a *different* object
++    // was replaced underneath the guest's cached node id (a host `rename` over
++    // it, as Git publishes `index.lock`). That is a stale handle, not a missing
++    // file: see `stale_or_missing`.
++    let mut replaced = false;
++    let mut missing = false;
++    let mut valid = None;
+     for alias in candidates {
+         let mut seen = HashSet::new();
+         let components = match build_alias_components_locked(&inodes, &alias, &mut seen) {
+@@ -580,21 +604,66 @@
+             Err(err) => {
+                 if !matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) {
+                     host_err = Some(err);
++                } else {
++                    missing = true;
+                 }
+                 continue;
+             }
+         };
+-        if validate_identity_linux(fd, expected).is_ok() {
+-            drop(inodes);
+-            if current_anchor.as_ref() != Some(&alias) {
+-                repair_anchor(fs, inode, &alias);
++        let candidate = InodeFd { fd, owned: true };
++        match linux_identity_from_fd(fd) {
++            Ok((actual, birth)) if actual == expected && same_birth(&data, birth) => {
++                if valid.is_none() {
++                    valid = Some((candidate, alias));
++                }
+             }
+-            return Ok(InodeFd { fd, owned: true });
++            Ok(_) => replaced = true,
++            Err(error) => host_err = Some(error),
+         }
+-        unsafe { libc::close(fd) };
+     }
+ 
+-    Err(host_err.unwrap_or_else(platform::enoent))
++    if let Some(error) = host_err {
++        return Err(error);
++    }
++    // OPEN carries a node id, not the pathname the guest used. If any cached
++    // alias changed, serving a surviving alias could return an obsolete index
++    // for the replaced name. Keep this node stale permanently; a name-based
++    // LOOKUP allocates a new node even for the surviving object.
++    if replaced || (missing && valid.is_some()) {
++        data.namespace_stale.store(true, Ordering::Release);
++        return Err(stale_or_missing(true));
++    }
++    if let Some((fd, alias)) = valid {
++        drop(inodes);
++        if current_anchor.as_ref() != Some(&alias) {
++            repair_anchor(fs, inode, &alias);
++        }
++        return Ok(fd);
++    }
++    Err(stale_or_missing(false))
++}
++
++/// The error for a tracked inode that no recorded name reaches any more.
++///
++/// * `replaced`: a recorded name still resolves beneath the export root, but to
++///   another object. The guest holds a node id for an object the host swapped
++///   out. `ESTALE` makes the guest VFS redo the path walk with `LOOKUP_REVAL`,
++///   which sends a fresh LOOKUP for the name relative to its (confined) parent
++///   and adopts the object that is there now. The old object is never reopened
++///   and none of its bytes are served to a new open.
++/// * otherwise no recorded name exists at all: the object is gone as far as the
++///   guest can name it, which stays `ENOENT`.
++///
++/// Returning `ENOENT` for a replacement tells the guest that a file which
++/// exists is missing; Git then treats its index as empty and reports every
++/// tracked file as deleted and untracked.
++#[cfg(target_os = "linux")]
++fn stale_or_missing(replaced: bool) -> io::Error {
++    if replaced {
++        platform::estale()
++    } else {
++        platform::enoent()
++    }
+ }
+ 
+ #[cfg(target_os = "linux")]
+@@ -735,23 +804,44 @@
+ }
+ 
+ #[cfg(target_os = "linux")]
+-fn validate_identity_linux(fd: RawFd, expected: InodeAltKey) -> io::Result<()> {
+-    let actual = linux_alt_key_from_fd(fd)?;
+-    if actual != expected {
+-        return Err(platform::enoent());
++pub(crate) fn linux_alt_key_from_fd(fd: RawFd) -> io::Result<InodeAltKey> {
++    linux_identity_from_fd(fd).map(|(key, _birth)| key)
++}
++
++/// Birth-time fingerprint of a `statx` result: nonzero when the host file
++/// system reported a birth time, 0 when it did not.
++#[cfg(target_os = "linux")]
++pub(crate) fn birth_fingerprint(stx: &libc::statx) -> u64 {
++    if stx.stx_mask & libc::STATX_BTIME == 0 {
++        return 0;
+     }
+-    Ok(())
++    (stx.stx_btime.tv_sec as u64)
++        .wrapping_mul(1_000_000_000)
++        .wrapping_add(u64::from(stx.stx_btime.tv_nsec))
++        .max(1)
+ }
+ 
++/// Whether an object with fingerprint `birth` can be the one `data` denotes.
++///
++/// An unknown fingerprint on either side never rejects: a host file system
++/// without birth times keeps the `(ino, dev, mnt_id)` comparison only.
+ #[cfg(target_os = "linux")]
+-pub(crate) fn linux_alt_key_from_fd(fd: RawFd) -> io::Result<InodeAltKey> {
++fn same_birth(data: &InodeData, birth: u64) -> bool {
++    let recorded = data.birth.load(Ordering::Acquire);
++    recorded == 0 || birth == 0 || recorded == birth
++}
++
++/// Host identity of an open descriptor: the table key and the birth-time
++/// fingerprint that distinguishes a later object reusing the same inode number.
++#[cfg(target_os = "linux")]
++fn linux_identity_from_fd(fd: RawFd) -> io::Result<(InodeAltKey, u64)> {
+     let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+     let ret = unsafe {
+         libc::statx(
+             fd,
+             c"".as_ptr(),
+             libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_SYNC_AS_STAT,
+-            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
++            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID | libc::STATX_BTIME,
+             &mut stx,
+         )
+     };
+@@ -759,10 +849,13 @@
+         return Err(platform::linux_error(io::Error::last_os_error()));
+     }
+ 
+-    Ok(InodeAltKey::new(
+-        stx.stx_ino,
+-        platform::statx_to_stat64(&stx).st_dev,
+-        stx.stx_mnt_id,
++    Ok((
++        InodeAltKey::new(
++            stx.stx_ino,
++            platform::statx_to_stat64(&stx).st_dev,
++            stx.stx_mnt_id,
++        ),
++        birth_fingerprint(&stx),
+     ))
+ }
+ 
+@@ -904,6 +997,34 @@
+     }
+ }
+ 
++/// Classify a failed `/.vol/<dev>/<ino>` identity reopen on macOS.
++///
++/// macOS records no name for a tracked inode: the node id is bound to a
++/// device/inode identity only. When that identity no longer exists (`ENOENT`)
++/// and the guest did not unlink it itself (a guest unlink always leaves an
++/// `unlinked_fd` pin on a tracked inode), the host removed the object behind
++/// the guest's cached node id — typically by renaming a replacement over its
++/// name, as Git publishes `index.lock`.
++///
++/// That is a stale handle. `ESTALE` makes the guest VFS redo the path walk
++/// with `LOOKUP_REVAL`, which looks the name up again relative to its confined
++/// parent: a replacement is adopted, and a real deletion is then reported as
++/// `ENOENT` by that fresh LOOKUP. Answering `ENOENT` here instead tells the
++/// guest that a file which exists is missing; Git then treats its index as
++/// empty. The old object is never reopened, so none of its bytes are served.
++///
++/// Every other error (permissions, symlink rejection, descriptor exhaustion,
++/// I/O) and the pinned-unlink path keep their exact previous meaning.
++#[cfg(target_os = "macos")]
++fn stale_identity_macos(data: &InodeData, error: io::Error) -> io::Error {
++    if error.raw_os_error() == platform::enoent().raw_os_error()
++        && data.unlinked_fd.load(Ordering::Acquire) < 0
++    {
++        return platform::estale();
++    }
++    error
++}
++
+ /// Open a temporary fd via `/.vol/<dev>/<ino>` on macOS.
+ ///
+ /// Tries `O_RDONLY | O_DIRECTORY` first (most callers need a parent directory fd),
+@@ -970,7 +1091,7 @@
+             return open_unlinked_fd_macos(ufd as i32, flags);
+         }
+ 
+-        result
++        result.map_err(|error| stale_identity_macos(data, error))
+     }
+ }
+ 
+@@ -1085,7 +1206,10 @@
+         let mut st = unsafe { std::mem::zeroed::<stat64>() };
+         let ret = unsafe { libc::lstat(path.as_ptr(), &mut st) };
+         if ret < 0 {
+-            return Err(platform::linux_error(io::Error::last_os_error()));
++            return Err(stale_identity_macos(
++                data,
++                platform::linux_error(io::Error::last_os_error()),
++            ));
+         }
+         open_and_patch_stat_macos(
+             data.dev,
+--- a/lib/backends/passthroughfs/unix/mobility.rs
++++ b/lib/backends/passthroughfs/unix/mobility.rs
+@@ -838,7 +838,7 @@
+             fd,
+             c"".as_ptr(),
+             libc::AT_EMPTY_PATH | libc::AT_SYMLINK_NOFOLLOW | libc::AT_STATX_SYNC_AS_STAT,
+-            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID,
++            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID | libc::STATX_BTIME,
+             &mut stx,
+         )
+     };
+@@ -872,6 +872,8 @@
+             dev: stat.st_dev,
+             refcount: std::sync::atomic::AtomicU64::new(saved.refcount),
+             mnt_id: stx.stx_mnt_id,
++            birth: std::sync::atomic::AtomicU64::new(inode::birth_fingerprint(&stx)),
++            namespace_stale: std::sync::atomic::AtomicBool::new(false),
+             anchor_parent: std::sync::atomic::AtomicU64::new(anchor_parent),
+             anchor_name: RwLock::new(anchor_name),
+             aliases: RwLock::new(aliases),
+--- a/lib/backends/passthroughfs/unix/mod.rs
++++ b/lib/backends/passthroughfs/unix/mod.rs
+@@ -457,6 +457,11 @@
+             refcount: AtomicU64::new(2), // libfuse convention: root gets refcount 2
+             #[cfg(target_os = "linux")]
+             mnt_id,
++            // The root is addressed through `root_fd`, never revalidated by name.
++            #[cfg(target_os = "linux")]
++            birth: AtomicU64::new(0),
++            #[cfg(target_os = "linux")]
++            namespace_stale: AtomicBool::new(false),
+             #[cfg(target_os = "linux")]
+             anchor_parent: AtomicU64::new(0),
+             #[cfg(target_os = "linux")]
+--- a/lib/backends/passthroughfs/unix/tests/mod.rs
++++ b/lib/backends/passthroughfs/unix/tests/mod.rs
+@@ -9,6 +9,7 @@
+ mod test_file_ops;
+ mod test_flag_translation;
+ mod test_host_permissions;
++mod test_host_replacement;
+ mod test_init_binary;
+ mod test_kill_priv;
+ mod test_lookup_inode;
+--- a/lib/backends/passthroughfs/unix/tests/test_create_ops.rs
++++ b/lib/backends/passthroughfs/unix/tests/test_create_ops.rs
+@@ -347,3 +347,101 @@
+     );
+     TestSandbox::assert_errno(result, LINUX_EACCES);
+ }
++
++//--------------------------------------------------------------------------------------------------
++// Tests: CREATE on a name another writer already published
++//--------------------------------------------------------------------------------------------------
++
++/// Linux `O_EXCL` as the guest sends it over FUSE.
++const LINUX_O_EXCL: u32 = 0x80;
++
++/// A failed CREATE must never remove a file it did not create.
++///
++/// The guest has no cached entry for a file the host just published, so its
++/// `open(O_CREAT)` arrives as CREATE without `O_EXCL` and lands on the existing
++/// file. The host file is read-only, which makes the metadata update fail for
++/// an unprivileged backend; the rollback used to `unlink` the name, deleting
++/// the host's file.
++#[test]
++fn test_create_failure_keeps_preexisting_host_file() {
++    use std::os::unix::fs::PermissionsExt;
++
++    let sb = TestSandbox::new();
++    let path = sb.host_create_file("published", b"host bytes");
++    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
++
++    let result = sb.fuse_create_flags(ROOT_INODE, "published", 0o644, false, libc::O_RDONLY as u32);
++
++    // An unprivileged Linux backend cannot write the override xattr of a
++    // read-only file, so this is the failing-rollback path. (root, and hosts
++    // that allow the owner to set it, simply succeed; the invariant below
++    // holds either way.)
++    #[cfg(target_os = "linux")]
++    if unsafe { libc::geteuid() } != 0 {
++        assert!(
++            result.is_err(),
++            "metadata update on a read-only file must fail"
++        );
++    }
++    drop(result);
++
++    assert_eq!(
++        std::fs::read(&path).expect("a failed CREATE must not unlink an existing file"),
++        b"host bytes"
++    );
++}
++
++/// CREATE without `O_EXCL` on an existing file opens that file, untruncated.
++#[test]
++fn test_create_without_excl_opens_existing_file() {
++    let sb = TestSandbox::new();
++    let path = sb.host_create_file("existing", b"keep me");
++
++    let (entry, handle) = sb
++        .fuse_create_flags(ROOT_INODE, "existing", 0o644, false, libc::O_RDWR as u32)
++        .unwrap();
++
++    assert_eq!(
++        sb.fuse_read(entry.inode, handle, 64, 0).unwrap(),
++        b"keep me"
++    );
++    assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
++}
++
++/// CREATE with `O_EXCL` on an existing file is `EEXIST` and leaves it alone:
++/// the exclusive lock-file protocol (`index.lock`) holds across the boundary.
++#[test]
++fn test_create_excl_on_existing_file_is_eexist_and_keeps_it() {
++    let sb = TestSandbox::new();
++    let path = sb.host_create_file("index.lock", b"held by host");
++
++    let result = sb.fuse_create_flags(
++        ROOT_INODE,
++        "index.lock",
++        0o644,
++        false,
++        libc::O_RDWR as u32 | LINUX_O_EXCL,
++    );
++
++    TestSandbox::assert_errno(result, LINUX_EEXIST);
++    assert_eq!(std::fs::read(&path).unwrap(), b"held by host");
++}
++
++/// CREATE with `O_EXCL` on a free name still creates it.
++#[test]
++fn test_create_excl_on_free_name_creates() {
++    let sb = TestSandbox::new();
++
++    let (entry, handle) = sb
++        .fuse_create_flags(
++            ROOT_INODE,
++            "index.lock",
++            0o644,
++            false,
++            libc::O_RDWR as u32 | LINUX_O_EXCL,
++        )
++        .unwrap();
++    sb.fuse_write(entry.inode, handle, b"guest", 0).unwrap();
++
++    assert_eq!(std::fs::read(sb.root.join("index.lock")).unwrap(), b"guest");
++}
+--- /dev/null
++++ b/lib/backends/passthroughfs/unix/tests/test_host_replacement.rs
+@@ -0,0 +1,448 @@
++//! Host-side replacement of an object the guest already looked up.
++//!
++//! The guest kernel caches a directory entry for `entry_timeout` and keeps
++//! addressing the object by the node id it was given, without a new LOOKUP.
++//! A host writer that publishes by `rename(2)` (Git's `index.lock` → `index`)
++//! changes which object the pathname names underneath that cached node id.
++//!
++//! The backend must then say that the *handle* is stale (`ESTALE`), so the
++//! guest VFS repeats the path walk and looks the name up again. Answering
++//! `ENOENT` makes the guest believe the file does not exist — Git reads a
++//! missing index as an empty one and reports every tracked file as deleted and
++//! untracked. Serving the old object's bytes instead would hide the newer host
++//! state.
++//!
++//! These tests drive the backend exactly as the guest kernel does: LOOKUP once,
++//! then address the object only by the returned node id.
++
++use super::*;
++
++/// Linux `ESTALE`: the FUSE reply code that makes the guest VFS revalidate.
++const LINUX_ESTALE: i32 = 116;
++
++//--------------------------------------------------------------------------------------------------
++// Helpers
++//--------------------------------------------------------------------------------------------------
++
++/// Publish `contents` at `rel` the way Git publishes its index: write a
++/// complete sibling `<name>.lock`, then rename it over the destination.
++fn host_atomic_replace(sb: &TestSandbox, rel: &str, contents: &[u8]) {
++    let dest = sb.root.join(rel);
++    let mut lock = dest.clone().into_os_string();
++    lock.push(".lock");
++    let lock = PathBuf::from(lock);
++    std::fs::write(&lock, contents).unwrap();
++    std::fs::rename(&lock, &dest).unwrap();
++}
++
++/// A repository-shaped tree with a looked-up (guest-cached) `.git/index`.
++/// Returns the `.git` directory entry and the cached index entry.
++fn cached_index(sb: &TestSandbox, contents: &[u8]) -> (Entry, Entry) {
++    sb.host_create_dir(".git");
++    sb.host_create_file(".git/index", contents);
++    let git = sb.lookup_root(".git").unwrap();
++    let index = sb.lookup(git.inode, "index").unwrap();
++    (git, index)
++}
++
++fn read_all(sb: &TestSandbox, inode: u64) -> Vec<u8> {
++    let handle = sb.fuse_open(inode, libc::O_RDONLY as u32).unwrap();
++    let data = sb.fuse_read(inode, handle, 1 << 16, 0).unwrap();
++    sb.fs
++        .release(sb.ctx(), inode, 0, handle, false, false, None)
++        .unwrap();
++    data
++}
++
++//--------------------------------------------------------------------------------------------------
++// Tests: lookup → host atomic replacement → access through the cached identity
++//--------------------------------------------------------------------------------------------------
++
++/// The reported failure: OPEN through the cached node id after a host rename.
++///
++/// Linux reaches this through `get_inode_fd_linux` (alias reopen + identity
++/// check); macOS through the `/.vol/<dev>/<ino>` reopen in `open_inode_fd`.
++#[test]
++fn test_host_replace_open_via_cached_inode_is_stale_not_missing() {
++    let sb = TestSandbox::new();
++    let (git, cached) = cached_index(&sb, b"index-v1");
++
++    host_atomic_replace(&sb, ".git/index", b"index-v2-staged");
++
++    // The pathname still names a file; the guest must not be told otherwise.
++    assert!(sb.root.join(".git/index").exists());
++    TestSandbox::assert_errno(
++        sb.fuse_open(cached.inode, libc::O_RDONLY as u32),
++        LINUX_ESTALE,
++    );
++
++    // What the guest VFS does on ESTALE: look the name up again in the same
++    // (confined) parent. It must get a different node and the new bytes.
++    let fresh = sb.lookup(git.inode, "index").unwrap();
++    assert_ne!(fresh.inode, cached.inode, "replacement must be a new node");
++    assert_eq!(read_all(&sb, fresh.inode), b"index-v2-staged");
++}
++
++/// GETATTR without a handle takes the same identity path (`stat_inode`).
++#[test]
++fn test_host_replace_getattr_via_cached_inode_is_stale_not_missing() {
++    let sb = TestSandbox::new();
++    let (git, cached) = cached_index(&sb, b"index-v1");
++
++    host_atomic_replace(&sb, ".git/index", b"index-v2-longer");
++
++    TestSandbox::assert_errno(sb.fs.getattr(sb.ctx(), cached.inode, None), LINUX_ESTALE);
++
++    let fresh = sb.lookup(git.inode, "index").unwrap();
++    assert_eq!(fresh.attr.st_size as usize, b"index-v2-longer".len());
++}
++
++/// Repeated host publications (a background `git status` refreshing the index
++/// every poll) never surface as a missing file, and each re-lookup observes
++/// exactly the latest published bytes.
++#[test]
++fn test_repeated_host_replace_never_reports_missing_index() {
++    let sb = TestSandbox::new();
++    let (git, mut cached) = cached_index(&sb, b"generation-0");
++
++    for generation in 1..=25 {
++        let contents = format!("generation-{generation}");
++        host_atomic_replace(&sb, ".git/index", contents.as_bytes());
++
++        TestSandbox::assert_errno(
++            sb.fuse_open(cached.inode, libc::O_RDONLY as u32),
++            LINUX_ESTALE,
++        );
++        let fresh = sb.lookup(git.inode, "index").unwrap();
++        assert_eq!(read_all(&sb, fresh.inode), contents.as_bytes());
++
++        // The kernel drops the invalidated dentry and forgets the old node.
++        sb.fs.forget(sb.ctx(), cached.inode, 1);
++        cached = fresh;
++    }
++}
++
++/// A handle opened before the replacement keeps reading the object it opened
++/// (ordinary POSIX semantics for an open file), while new opens by name see
++/// the replacement. Old bytes are never served to a *new* open.
++#[test]
++fn test_host_replace_open_handle_keeps_old_object_new_open_sees_new() {
++    let sb = TestSandbox::new();
++    let (git, cached) = cached_index(&sb, b"index-v1");
++    let handle = sb.fuse_open(cached.inode, libc::O_RDONLY as u32).unwrap();
++
++    host_atomic_replace(&sb, ".git/index", b"index-v2");
++
++    assert_eq!(
++        sb.fuse_read(cached.inode, handle, 1024, 0).unwrap(),
++        b"index-v1"
++    );
++    TestSandbox::assert_errno(
++        sb.fuse_open(cached.inode, libc::O_RDONLY as u32),
++        LINUX_ESTALE,
++    );
++    let fresh = sb.lookup(git.inode, "index").unwrap();
++    assert_eq!(read_all(&sb, fresh.inode), b"index-v2");
++}
++
++/// A replaced *directory* is stale for operations that use it as a parent, so
++/// the guest re-resolves the whole path instead of seeing an empty tree.
++#[test]
++fn test_host_replace_parent_directory_is_stale_for_child_lookup() {
++    let sb = TestSandbox::new();
++    sb.host_create_dir("repo");
++    sb.host_create_file("repo/tracked.txt", b"old");
++    let cached_dir = sb.lookup_root("repo").unwrap();
++
++    sb.host_create_dir("repo.new");
++    sb.host_create_file("repo.new/tracked.txt", b"new");
++    std::fs::rename(sb.root.join("repo"), sb.root.join("repo.old")).unwrap();
++    std::fs::rename(sb.root.join("repo.new"), sb.root.join("repo")).unwrap();
++    std::fs::remove_dir_all(sb.root.join("repo.old")).unwrap();
++
++    TestSandbox::assert_errno(sb.lookup(cached_dir.inode, "tracked.txt"), LINUX_ESTALE);
++
++    let fresh_dir = sb.lookup_root("repo").unwrap();
++    let fresh = sb.lookup(fresh_dir.inode, "tracked.txt").unwrap();
++    assert_eq!(read_all(&sb, fresh.inode), b"new");
++}
++
++//--------------------------------------------------------------------------------------------------
++// Tests: a host file system that reuses inode numbers
++//--------------------------------------------------------------------------------------------------
++
++/// Two replacements between guest accesses. Host file systems reuse inode
++/// numbers, so the third object may carry the first one's number. Whatever
++/// the host does, the node the guest cached for the first object is either
++/// stale or denotes the object now at the name — never missing, never an
++/// earlier object's bytes — and a re-lookup reports the current size.
++#[test]
++fn test_double_host_replace_is_stale_or_current_never_missing_or_old() {
++    for _ in 0..20 {
++        let sb = TestSandbox::new();
++        let (git, cached) = cached_index(&sb, b"index-v1");
++
++        host_atomic_replace(&sb, ".git/index", b"index-v2-longer");
++        host_atomic_replace(&sb, ".git/index", b"index-v3-the-longest-of-all");
++
++        match sb.fuse_open(cached.inode, libc::O_RDONLY as u32) {
++            Err(error) => assert_eq!(
++                error.raw_os_error(),
++                Some(LINUX_ESTALE),
++                "a replaced index must be stale, not {error:?}"
++            ),
++            Ok(handle) => assert_eq!(
++                sb.fuse_read(cached.inode, handle, 1 << 16, 0).unwrap(),
++                b"index-v3-the-longest-of-all",
++                "an earlier object's bytes were served through the cached node"
++            ),
++        }
++
++        let fresh = sb.lookup(git.inode, "index").unwrap();
++        assert_eq!(
++            fresh.attr.st_size as usize,
++            b"index-v3-the-longest-of-all".len()
++        );
++        assert_eq!(read_all(&sb, fresh.inode), b"index-v3-the-longest-of-all");
++    }
++}
++
++/// A stale response cannot adopt the replacement for concurrent requests.
++/// A new LOOKUP must allocate a new guest inode, and forgetting the old node
++/// must not discard the replacement's deduplication mapping.
++#[cfg(target_os = "linux")]
++#[test]
++fn test_reused_inode_number_stays_stale_and_lookup_allocates_a_new_node() {
++    use std::sync::atomic::Ordering;
++
++    let sb = TestSandbox::new();
++    let (git, cached) = cached_index(&sb, b"index-v1");
++    let data = sb
++        .fs
++        .inodes
++        .read()
++        .unwrap()
++        .get(&cached.inode)
++        .cloned()
++        .unwrap();
++    let recorded = data.birth.load(Ordering::Acquire);
++    if recorded == 0 {
++        // Birth-time reuse protection cannot be qualified on this filesystem.
++        assert_eq!(read_all(&sb, cached.inode), b"index-v1");
++        return;
++    }
++    data.birth
++        .store(recorded.wrapping_add(7).max(1), Ordering::Release);
++    for _ in 0..3 {
++        TestSandbox::assert_errno(
++            sb.fuse_open(cached.inode, libc::O_RDONLY as u32),
++            LINUX_ESTALE,
++        );
++    }
++    let fresh = sb.lookup(git.inode, "index").unwrap();
++    assert_ne!(fresh.inode, cached.inode);
++    assert_eq!(read_all(&sb, fresh.inode), b"index-v1");
++    TestSandbox::assert_errno(
++        sb.fuse_open(cached.inode, libc::O_RDONLY as u32),
++        LINUX_ESTALE,
++    );
++    sb.fs.forget(sb.ctx(), cached.inode, 1);
++    assert_eq!(sb.lookup(git.inode, "index").unwrap().inode, fresh.inode);
++}
++
++/// A directory node cannot silently change identity just because a second
++/// request arrived without a pathname the guest could revalidate.
++#[cfg(target_os = "linux")]
++#[test]
++fn test_reused_directory_node_never_adopts_another_directory() {
++    use std::sync::atomic::Ordering;
++
++    let sb = TestSandbox::new();
++    sb.host_create_dir("dir");
++    sb.host_create_file("dir/child.txt", b"child");
++    let dir = sb.lookup_root("dir").unwrap();
++    let data = sb
++        .fs
++        .inodes
++        .read()
++        .unwrap()
++        .get(&dir.inode)
++        .cloned()
++        .unwrap();
++    let recorded = data.birth.load(Ordering::Acquire);
++    if recorded == 0 {
++        return;
++    }
++    data.birth
++        .store(recorded.wrapping_add(7).max(1), Ordering::Release);
++    for _ in 0..3 {
++        TestSandbox::assert_errno(sb.lookup(dir.inode, "child.txt"), LINUX_ESTALE);
++    }
++    let fresh = sb.lookup_root("dir").unwrap();
++    assert_ne!(fresh.inode, dir.inode);
++    assert_eq!(
++        read_all(&sb, sb.lookup(fresh.inode, "child.txt").unwrap().inode),
++        b"child"
++    );
++}
++
++//--------------------------------------------------------------------------------------------------
++// Tests: error semantics that must not change
++//--------------------------------------------------------------------------------------------------
++
++/// A name that is really gone is still reported by LOOKUP as `ENOENT`; the
++/// stale-handle answer never invents a file.
++#[test]
++fn test_host_delete_lookup_is_still_enoent() {
++    let sb = TestSandbox::new();
++    let (git, _cached) = cached_index(&sb, b"index-v1");
++
++    std::fs::remove_file(sb.root.join(".git/index")).unwrap();
++
++    TestSandbox::assert_errno(sb.lookup(git.inode, "index"), LINUX_ENOENT);
++}
++
++/// Linux records the guest-visible names of an inode, so it can tell "the
++/// name now names something else" (stale) from "no known name reaches this
++/// object any more" (missing). A host delete keeps the exact `ENOENT`.
++#[cfg(target_os = "linux")]
++#[test]
++fn test_host_delete_open_via_cached_inode_is_enoent_on_linux() {
++    let sb = TestSandbox::new();
++    let (_git, cached) = cached_index(&sb, b"index-v1");
++
++    std::fs::remove_file(sb.root.join(".git/index")).unwrap();
++
++    TestSandbox::assert_errno(
++        sb.fuse_open(cached.inode, libc::O_RDONLY as u32),
++        LINUX_ENOENT,
++    );
++    TestSandbox::assert_errno(sb.fs.getattr(sb.ctx(), cached.inode, None), LINUX_ENOENT);
++}
++
++/// macOS addresses a node only by `/.vol/<dev>/<ino>` and records no name. An
++/// identity the host removed — replaced or deleted — is a stale handle; the
++/// guest's re-lookup then yields the exact answer (`ENOENT` for a deletion,
++/// covered by `test_host_delete_lookup_is_still_enoent`).
++#[cfg(target_os = "macos")]
++#[test]
++fn test_host_delete_open_via_cached_inode_is_stale_on_macos() {
++    let sb = TestSandbox::new();
++    let (_git, cached) = cached_index(&sb, b"index-v1");
++
++    std::fs::remove_file(sb.root.join(".git/index")).unwrap();
++
++    TestSandbox::assert_errno(
++        sb.fuse_open(cached.inode, libc::O_RDONLY as u32),
++        LINUX_ESTALE,
++    );
++    TestSandbox::assert_errno(sb.fs.getattr(sb.ctx(), cached.inode, None), LINUX_ESTALE);
++}
++
++/// A guest-side unlink is not a host replacement: the guest removed the name
++/// itself and the existing open-after-unlink pin keeps working.
++#[test]
++fn test_guest_unlink_then_reopen_is_not_reported_stale() {
++    let sb = TestSandbox::new();
++    let (entry, handle) = sb.fuse_create_root("scratch.txt").unwrap();
++    sb.fuse_write(entry.inode, handle, b"pinned", 0).unwrap();
++    sb.fs
++        .unlink(sb.ctx(), ROOT_INODE, &TestSandbox::cstr("scratch.txt"))
++        .unwrap();
++
++    let reopened = sb.fuse_open(entry.inode, libc::O_RDONLY as u32).unwrap();
++    assert_eq!(
++        sb.fuse_read(entry.inode, reopened, 1024, 0).unwrap(),
++        b"pinned"
++    );
++}
++
++/// A host permission failure on the way to the object is preserved; it is
++/// neither "missing" nor "stale".
++#[cfg(target_os = "linux")]
++#[test]
++fn test_host_permission_error_is_not_reported_stale() {
++    use std::os::unix::fs::PermissionsExt;
++
++    // Root bypasses directory search permission; the case is then vacuous.
++    if unsafe { libc::geteuid() } == 0 {
++        return;
++    }
++    let sb = TestSandbox::new();
++    sb.host_create_dir("locked");
++    sb.host_create_file("locked/file.txt", b"secret");
++    let dir = sb.lookup_root("locked").unwrap();
++    let cached = sb.lookup(dir.inode, "file.txt").unwrap();
++
++    let locked = sb.root.join("locked");
++    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
++    let result = sb.fuse_open(cached.inode, libc::O_RDONLY as u32);
++    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
++
++    TestSandbox::assert_errno(result, LINUX_EACCES);
++}
++
++/// Confinement: a host replacement by a symlink that points outside the
++/// export never makes the cached node resolve through it.
++#[test]
++fn test_host_replace_with_escaping_symlink_is_not_followed() {
++    let sb = TestSandbox::new();
++    let outside = tempfile::tempdir().unwrap();
++    std::fs::write(outside.path().join("secret"), b"outside-secret").unwrap();
++    let (git, cached) = cached_index(&sb, b"index-v1");
++
++    std::fs::remove_file(sb.root.join(".git/index")).unwrap();
++    std::os::unix::fs::symlink(outside.path().join("secret"), sb.root.join(".git/index")).unwrap();
++
++    // The cached node is stale (the name now names another object), never the
++    // symlink target.
++    let stale = sb.fuse_open(cached.inode, libc::O_RDONLY as u32);
++    assert!(stale.is_err(), "a replaced node must not open");
++    assert_ne!(stale.err().unwrap().raw_os_error(), Some(0));
++
++    // A fresh lookup yields the link itself; opening it never follows it.
++    let link = sb.lookup(git.inode, "index").unwrap();
++    assert_eq!(
++        link.attr.st_mode as u32 & libc::S_IFMT as u32,
++        libc::S_IFLNK as u32
++    );
++    match sb.fuse_open(link.inode, libc::O_RDONLY as u32) {
++        Err(_) => {}
++        Ok(handle) => {
++            let data = sb
++                .fuse_read(link.inode, handle, 1024, 0)
++                .unwrap_or_default();
++            assert_ne!(data, b"outside-secret", "symlink target leaked");
++        }
++    }
++}
++
++/// OPEN cannot identify which cached hard-link name the guest used. A live
++/// backup alias must never serve old index bytes for a replaced index name.
++#[cfg(target_os = "linux")]
++#[test]
++fn test_host_replacement_with_surviving_alias_retires_the_old_node() {
++    let sb = TestSandbox::new();
++    let (git, cached) = cached_index(&sb, b"old index");
++    std::fs::hard_link(sb.root.join(".git/index"), sb.root.join("backup")).unwrap();
++    assert_eq!(sb.lookup_root("backup").unwrap().inode, cached.inode);
++    host_atomic_replace(&sb, ".git/index", b"new staged index");
++    for _ in 0..2 {
++        TestSandbox::assert_errno(
++            sb.fuse_open(cached.inode, libc::O_RDONLY as u32),
++            LINUX_ESTALE,
++        );
++    }
++    let backup = sb.lookup_root("backup").unwrap();
++    assert_ne!(backup.inode, cached.inode);
++    assert_eq!(read_all(&sb, backup.inode), b"old index");
++    let current = sb.lookup(git.inode, "index").unwrap();
++    assert_eq!(read_all(&sb, current.inode), b"new staged index");
++    // Looking up the backup must not revive the old cached index node.
++    TestSandbox::assert_errno(
++        sb.fuse_open(cached.inode, libc::O_RDONLY as u32),
++        LINUX_ESTALE,
++    );
++    sb.fs.forget(sb.ctx(), cached.inode, 2);
++    assert_eq!(sb.lookup_root("backup").unwrap().inode, backup.inode);
++}
+--- a/lib/backends/shared/inode_table.rs
++++ b/lib/backends/shared/inode_table.rs
+@@ -19,8 +19,8 @@
+ 
+ /// A BTreeMap that supports 2 types of keys per value.
+ ///
+-/// There is a 1:1 relationship between the two key types: for each `K1` in the
+-/// map there is exactly one `K2` and vice versa.
++/// Each alternate key names one primary key. Retired identities may remain
++/// accessible by primary key until the guest releases its references.
+ ///
+ /// Copied from msb_krun's `src/devices/src/virtio/fs/multikey.rs` to avoid
+ /// depending on msb_krun internals.
+@@ -74,6 +74,20 @@
+     #[cfg(target_os = "linux")]
+     pub mnt_id: u64,
+ 
++    /// Birth-time fingerprint of the host object this node currently denotes
++    /// (Linux only; 0 when the host file system does not report a birth time).
++    ///
++    /// Host file systems reuse inode numbers. A later object that inherits this
++    /// node's `(ino, dev, mnt_id)` is still a different object; its birth time
++    /// tells them apart. Recorded by LOOKUP, compared when the node is reopened.
++    #[cfg(target_os = "linux")]
++    pub birth: AtomicU64,
++
++    /// A cached name stopped denoting this object. Retire the guest node so
++    /// another surviving hard link cannot serve old bytes for that name.
++    #[cfg(target_os = "linux")]
++    pub namespace_stale: std::sync::atomic::AtomicBool,
++
+     /// Current anchor parent inode for secure reopen-from-root.
+     #[cfg(target_os = "linux")]
+     pub anchor_parent: AtomicU64,
+@@ -144,6 +158,13 @@
+         }
+     }
+ 
++    /// Stop deduplicating a retired host identity without dropping the guest's
++    /// references to it. A replacement gets a new primary key; FORGET of the
++    /// old node must not remove the replacement's alternate mapping.
++    pub fn retire_alt(&mut self, key: &K2) {
++        self.alt.remove(key);
++    }
++
+     /// Insert a new entry with both keys. Returns the old value if either key
+     /// was already present.
+     pub fn insert(&mut self, k1: K1, k2: K2, v: V) -> Option<V> {
+@@ -169,8 +190,10 @@
+         K1: Borrow<Q>,
+         Q: Ord + ?Sized,
+     {
+-        self.main.remove(key).map(|(k2, v)| {
+-            self.alt.remove(&k2);
++        self.main.remove_entry(key).map(|(k1, (k2, v))| {
++            if self.alt.get(&k2) == Some(&k1) {
++                self.alt.remove(&k2);
++            }
+             v
+         })
+     }
+--- a/lib/backends/shared/platform.rs
++++ b/lib/backends/shared/platform.rs
+@@ -368,6 +368,15 @@
+     io::Error::from_raw_os_error(LINUX_ENOENT)
+ }
+ 
++/// The node id no longer denotes the object the guest looked up.
++///
++/// The guest VFS answers `ESTALE` by repeating the path walk with forced
++/// revalidation, so the name is looked up again instead of being reported
++/// missing.
++pub(crate) fn estale() -> io::Error {
++    io::Error::from_raw_os_error(LINUX_ESTALE)
++}
++
+ /// Create an `io::Error` with Linux `ENODATA`.
+ pub(crate) fn enodata() -> io::Error {
+     io::Error::from_raw_os_error(LINUX_ENODATA)

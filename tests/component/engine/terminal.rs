@@ -321,7 +321,9 @@ async fn absent_controller_refuses_without_bytes_and_replays_are_private_without
         automation_records::SubmitTurnRequest,
         terminal::{TerminalClientFrame, ViewerIdentity},
     };
-    let _sandbox=crate::support::sandbox("engine::terminal::absent_controller_refuses_without_bytes_and_replays_are_private_without_a_grant");
+    let _sandbox = crate::support::sandbox(
+        "engine::terminal::absent_controller_refuses_without_bytes_and_replays_are_private_without_a_grant",
+    );
     let hub = Arc::new(TerminalHub::new(Default::default()));
     let (stdin, mut input) = awman::engine::terminal_hub::input_channel();
     let handle = hub.register(

@@ -433,6 +433,13 @@ impl SandboxDriver for MsbDriver {
             for path in spec.tmpfs {
                 builder = builder.volume(path, |m| m.tmpfs().nosuid().nodev());
             }
+            // Host bind mounts are shared with writers the guest never sees
+            // (host Git, editors, another sandbox on the same checkout). The
+            // vendored runtime gives these mounts a one-second guest entry and
+            // attribute cache, and the vendored passthrough backend reports an
+            // object the host replaced as a stale handle so the guest looks
+            // the name up again. Nothing is selected here: the SDK volume
+            // builder has no cache option, and caching stays enabled.
             for mount in spec.mounts {
                 let owner = spec.mount_owner;
                 let quota = spec.mount_quota_mib;

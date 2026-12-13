@@ -84,7 +84,9 @@ fn no_secret(sink: &RecordingMessageSink, error: &str, repo: &Path) {
 
 #[test]
 fn system_helper_is_ignored_and_global_helper_authenticates_clone_fetch_ls_remote_and_push() {
-    let s = sandbox("engine::git_transport::system_helper_is_ignored_and_global_helper_authenticates_clone_fetch_ls_remote_and_push");
+    let s = sandbox(
+        "engine::git_transport::system_helper_is_ignored_and_global_helper_authenticates_clone_fetch_ls_remote_and_push",
+    );
     let seed = RepoBuilder::new(&s, "seed").file("a", "a").init();
     seed.bare_remote("origin");
     let server = FakeGitHttp::builder(&s, &s.root().join("remotes"))
@@ -133,7 +135,9 @@ fn system_helper_is_ignored_and_global_helper_authenticates_clone_fetch_ls_remot
 
 #[test]
 fn lease_transport_ignores_system_and_global_helpers_for_clone_fetch_ls_remote_and_push() {
-    let s = sandbox("engine::git_transport::lease_transport_ignores_system_and_global_helpers_for_clone_fetch_ls_remote_and_push");
+    let s = sandbox(
+        "engine::git_transport::lease_transport_ignores_system_and_global_helpers_for_clone_fetch_ls_remote_and_push",
+    );
     let seed = RepoBuilder::new(&s, "seed").file("a", "a").init();
     seed.bare_remote("origin");
     let server = FakeGitHttp::builder(&s, &s.root().join("remotes"))
@@ -196,7 +200,9 @@ fn lease_transport_ignores_system_and_global_helpers_for_clone_fetch_ls_remote_a
 
 #[test]
 fn auth_failure_at_each_operation_is_git_auth_with_operation_and_safe_remote() {
-    let s = sandbox("engine::git_transport::auth_failure_at_each_operation_is_git_auth_with_operation_and_safe_remote");
+    let s = sandbox(
+        "engine::git_transport::auth_failure_at_each_operation_is_git_auth_with_operation_and_safe_remote",
+    );
     let repo = RepoBuilder::new(&s, "local").file("a", "a").init();
     repo.bare_remote("origin");
     let server = FakeGitHttp::builder(&s, &s.root().join("remotes"))
@@ -359,7 +365,9 @@ fn url_with_embedded_credentials_is_refused_before_git_runs() {
 
 #[test]
 fn every_operation_of_a_transport_has_the_same_config_env_and_helper_args() {
-    let s = sandbox("engine::git_transport::every_operation_of_a_transport_has_the_same_config_env_and_helper_args");
+    let s = sandbox(
+        "engine::git_transport::every_operation_of_a_transport_has_the_same_config_env_and_helper_args",
+    );
     let repo = RepoBuilder::new(&s, "repo").file("a", "a").init();
     let g = GitEngine::with_env(support::env_snapshot(&s));
     for t in [
@@ -456,7 +464,9 @@ fn hook_rejection_does_not_echo_remote_stderr_or_become_auth_failure() {
 #[test]
 fn actual_clone_fetch_ls_remote_and_push_launches_share_transport_policy() {
     use std::os::unix::fs::PermissionsExt;
-    let s = sandbox("engine::git_transport::actual_clone_fetch_ls_remote_and_push_launches_share_transport_policy");
+    let s = sandbox(
+        "engine::git_transport::actual_clone_fetch_ls_remote_and_push_launches_share_transport_policy",
+    );
     let seed = RepoBuilder::new(&s, "seed").file("a", "a").init();
     seed.bare_remote("origin");
     let http = FakeGitHttp::start(&s, &s.root().join("remotes"));
@@ -545,7 +555,9 @@ fn actual_clone_fetch_ls_remote_and_push_launches_share_transport_policy() {
 #[test]
 fn active_clone_outlives_inactivity_limit_and_ignores_parent_repository_config() {
     use std::os::unix::fs::PermissionsExt;
-    let s = sandbox("engine::git_transport::active_clone_outlives_inactivity_limit_and_ignores_parent_repository_config");
+    let s = sandbox(
+        "engine::git_transport::active_clone_outlives_inactivity_limit_and_ignores_parent_repository_config",
+    );
     let seed = RepoBuilder::new(&s, "seed").file("a", "a").init();
     seed.bare_remote("origin");
     let http = FakeGitHttp::start(&s, &s.root().join("remotes"));
@@ -625,7 +637,9 @@ fn config_probe_deadline_and_cancellation_stop_before_transport() {
 
 #[test]
 fn cancellation_during_a_config_probe_reaps_it_without_transport_start() {
-    let s = sandbox("engine::git_transport::cancellation_during_a_config_probe_reaps_it_without_transport_start");
+    let s = sandbox(
+        "engine::git_transport::cancellation_during_a_config_probe_reaps_it_without_transport_start",
+    );
     let fake = s.install_fake(support::fake_cli_exe(), "git");
     fake.on(&["config"]).hold_until_released();
     let g = GitEngine::with_env(support::env_snapshot(&s));

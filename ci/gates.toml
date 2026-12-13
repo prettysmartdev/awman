@@ -116,7 +116,7 @@ allowed_capabilities = ["docker", "local-registry", "git-transports", "apple-con
 [tiers.guest]
 budget_seconds = 300
 guarantees = ["tempdir", "loopback", "subprocess", "awman-binary", "hypervisor", "builtin-payload", "guest-fixtures"]
-allowed_capabilities = ["docker", "apple-containers", "previous-release", "local-registry", "offline"]
+allowed_capabilities = ["docker", "apple-containers", "previous-release", "local-registry", "offline", "local-git"]
 
 [tiers.artifact]
 budget_seconds = 300
@@ -348,6 +348,10 @@ requires = []
 paths = []
 always = true
 
+# WI 0155 engine::container::builtin::host_replacement_contracts: lookup, host atomic
+# replacement, then access through the cached node id against the vendored passthrough
+# backend (stale handle, never ENOENT or old bytes) and the CREATE rollback. Hosted on
+# Linux x86_64 and arm64 in the pr gate; the macOS /.vol path runs in native-diagnostic.
 [suites.unit-awman-builtin]
 tier = "component"
 kind = "nextest"
@@ -667,13 +671,19 @@ group = "vm"
 [suites.guest-exec]
 # WI 0142 exec::a_custom_agent_reads_project_markers_and_its_first_prompt_in_the_guest
 # invokes the shared boundary/support/project_mounts synthetic CLI via the guest driver.
+# WI 0155 exec::git_index::* (main checkout, linked worktree, two guests sharing one
+# checkout): the guest reopens its Git index through a cached entry after the host
+# replaced it (background `git status` with optional locks enabled, `git add`, another
+# guest's lock-file publication) and never sees it missing, stale or partial. It runs
+# with this suite in the native-diagnostic cells for macos-arm64-ci-guest-builtin
+# (Apple Silicon) and linux-x64-native-builtin (Linux x86_64 KVM).
 tier = "guest"
 kind = "nextest"
 package = "awman-cli"
 target = "test:guest"
 contracts = ["guest-exec"]
-requires = []
-paths = ["src/engine/**", "tests/guest/**", "src/command/project/**", "src/data/project/**", "tests/drivers/**", "tests/boundary/support/project_mounts.rs"]
+requires = ["local-git"]
+paths = ["src/engine/**", "tests/guest/**", "src/command/project/**", "src/data/project/**", "tests/drivers/**", "tests/boundary/support/project_mounts.rs", "third_party/microsandbox-filesystem-0.7.8/**", "third_party/microsandbox-runtime-0.7.8/**"]
 filter = "test(/^exec::/)"
 group = "vm"
 

@@ -457,6 +457,11 @@ impl PassthroughFs {
             refcount: AtomicU64::new(2), // libfuse convention: root gets refcount 2
             #[cfg(target_os = "linux")]
             mnt_id,
+            // The root is addressed through `root_fd`, never revalidated by name.
+            #[cfg(target_os = "linux")]
+            birth: AtomicU64::new(0),
+            #[cfg(target_os = "linux")]
+            namespace_stale: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             anchor_parent: AtomicU64::new(0),
             #[cfg(target_os = "linux")]

@@ -546,6 +546,36 @@ For a newer catalog, use the newer awman. Otherwise quit any awman still using t
 | `builtin exec output lagged; reconnect or restart the agent` | Your attached connection fell too far behind the live output and was closed rather than risk showing a false clean exit. Reconnect, or restart the agent if it isn't responding. |
 | `cannot attach to <name>: its launching awman process has exited; …` or `cannot attach to <name>: no live attach endpoint (...); the launching awman must remain alive, and reattachment after its exit is unsupported` | The awman process that started this session has exited. Start a new session; reattaching to one whose launcher is gone is not supported. |
 | `builtin runtime is busy: another awman process held …` | Retry shortly; another awman is importing an image or updating its catalog. |
+| `Stale file handle` inside an agent or workflow step | A file in a mounted directory was replaced on the host while the VM was opening it, typically more than once in quick succession. Run the command again. |
+
+### Sharing a checkout with the host
+
+Mounted directories are live in both directions: the agent sees files that your editor, your own Git commands or another agent change. The VM remembers file names and attributes in a mounted directory for at most one second, so a change made on the host can take about that long to appear. When a file is replaced on the host, as Git does with its index, the VM looks it up again instead of reporting it as missing.
+
+Git's own locking still applies. If two processes write to the same checkout at once, one of them may stop with an `index.lock` error. To give a workflow an index of its own, run it in a [separate worktree](05-workflows.md#worktrees).
+
+### Git reports a missing index
+
+The symptom is that `git status` suddenly lists tracked files as both deleted and untracked, or an agent says the index has disappeared. Git treats an index it cannot find as an empty one, so this does not by itself mean that the file is gone or that staged work is lost.
+
+Do not run `git reset`, and do not delete or rebuild the index: that discards staged changes. First collect the following, both on the host (in the checkout or worktree the agent is using) and in the agent's session (you can ask the agent to run the commands):
+
+```bash
+git rev-parse --show-toplevel --git-dir
+git rev-parse --git-path index
+ls -li "$(git rev-parse --git-path index)"
+git hash-object "$(git rev-parse --git-path index)"
+git --no-optional-locks status
+```
+
+`--no-optional-locks` keeps `status` from rewriting the index while you look. Compare the path, size and hash between the two (the inode number printed by `ls -li` need not match). If the host has a valid index and the agent's session cannot open it, or the hashes still differ while nothing is writing, the fault is in how the directory is shared with the agent. If the index is missing on the host too, something there removed it.
+
+Report the output together with:
+
+- the awman version (`awman --version`), the runtime (`runtime.kind`) and the host operating system;
+- the agent, and the workflow step or phase that was running;
+- anything else using the same checkout, such as other sessions, an editor or your own Git commands;
+- the exact error text and roughly when it happened.
 
 See [Cleaning Up](13-cleaning-up.md#builtin-runtime-state) for reclaiming disk space.
 

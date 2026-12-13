@@ -263,7 +263,9 @@ fn plant_socket(sandbox: &awman_test_support::TestSandbox, destination: &Path) {
 #[test]
 fn custom_settings_are_explicit_private_inputs_with_no_runtime_guessing() {
     use awman::data::fs::agent_dirs::AgentDirs;
-    let world = World::new("engine::host_settings::custom_settings_are_explicit_private_inputs_with_no_runtime_guessing");
+    let world = World::new(
+        "engine::host_settings::custom_settings_are_explicit_private_inputs_with_no_runtime_guessing",
+    );
     let definitions = AgentDirs::from_env(&world.env, None).unwrap().global_dir();
     fs::create_dir_all(&definitions).unwrap();
     fs::write(definitions.join("custom.toml"), "schema = 1\ndisplay_name = 'Custom'\n[run]\ncommand = ['custom-agent']\n[settings]\nhost_dir = '.custom-settings'\n[system_prompt]\ndelivery = 'none'\n[image]\nneeds_node = false\ninstall = ['true']\n").unwrap();
@@ -311,7 +313,9 @@ fn custom_settings_are_explicit_private_inputs_with_no_runtime_guessing() {
 #[test]
 fn claude_keeps_policy_and_executable_hooks_but_never_host_credentials() {
     use std::os::unix::fs::PermissionsExt;
-    let world = World::new("engine::host_settings::claude_keeps_policy_and_executable_hooks_but_never_host_credentials");
+    let world = World::new(
+        "engine::host_settings::claude_keeps_policy_and_executable_hooks_but_never_host_credentials",
+    );
     let source = world.s.home().join(".claude");
     fs::create_dir_all(source.join("hooks")).unwrap();
     fs::write(
@@ -385,7 +389,9 @@ fn claude_keeps_policy_and_executable_hooks_but_never_host_credentials() {
 #[test]
 fn claude_atomic_config_updates_round_trip_through_the_canonical_profile_layout() {
     use awman::engine::agent::{first_party::first_party, profile_state::ProfileRunState};
-    let world = World::new("engine::host_settings::claude_atomic_config_updates_round_trip_through_the_canonical_profile_layout");
+    let world = World::new(
+        "engine::host_settings::claude_atomic_config_updates_round_trip_through_the_canonical_profile_layout",
+    );
     let spec = first_party("claude").unwrap().profile_state.unwrap();
     let run = world.s.work().join("profile-run");
     spec.ensure_roots(&run).unwrap();

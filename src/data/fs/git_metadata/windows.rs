@@ -8,17 +8,12 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Storage::FileSystem::DELETE;
 
+use super::{is_lock_name, lock_name, MetadataPublishError};
+
 const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const REPARSE_POINT: u32 = 0x0000_0400;
 const SHARE_READ: u32 = 1;
-
-// Close the non-delete-sharing file before removing its temporary name on an
-// error. NamedTempFile normally drops its path first (its files share delete).
-struct PendingFile {
-    file: File,
-    path: tempfile::TempPath,
-}
 
 fn context(operation: &str, path: &Path, error: io::Error) -> io::Error {
     io::Error::new(
@@ -44,7 +39,10 @@ fn pinned(path: &Path) -> io::Result<File> {
         .open(path)
         .map_err(|e| context("pin metadata", path, e))?;
     if file.metadata()?.file_attributes() & REPARSE_POINT != 0 {
-        return Err(io::Error::other("Git metadata traverses a reparse point"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Git metadata traverses a reparse point",
+        ));
     }
     Ok(file)
 }
@@ -100,10 +98,168 @@ fn parents(path: &Path, create: bool) -> io::Result<(PathBuf, Vec<File>)> {
     Ok((path, handles))
 }
 
+/// Read a regular file without following a reparse point; `None` if absent.
+pub(super) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let (path, _parents) = match parents(path, false) {
+        Ok(found) => found,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    read_pinned(&path)
+}
+
+fn read_pinned(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut file = match pinned(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("Git metadata is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+pub(super) fn remove(path: &Path) -> io::Result<()> {
+    let (path, _parents) = match parents(path, false) {
+        Ok(found) => found,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    match pinned(&path) {
+        Ok(existing) if !existing.metadata()?.is_file() => {
+            return Err(io::Error::other("Git metadata is not a regular file"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    match fs::remove_file(&path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(context("remove metadata", &path, e)),
+        _ => Ok(()),
+    }
+}
+
+/// An exclusively created `<name>.lock` owned by this process. Its handle
+/// shares only reading, so no other process can write, rename or delete it
+/// while it is held; the native publisher renames this handle over the
+/// destination (replacing the directory entry, never writing the old file).
+pub(super) struct Lock {
+    _parents: Vec<File>,
+    destination: PathBuf,
+    lock_path: PathBuf,
+    file: Option<File>,
+    committed: bool,
+}
+
+impl Lock {
+    pub(super) fn acquire(destination: &Path) -> Result<Self, MetadataPublishError> {
+        let original = destination;
+        if PUBLISHER.get().is_none() {
+            return Err(MetadataPublishError::io(
+                original,
+                io::Error::other("native Windows metadata publisher is not installed"),
+            ));
+        }
+        let (destination, parents) =
+            parents(destination, true).map_err(|e| MetadataPublishError::io(original, e))?;
+        match pinned(&destination) {
+            Ok(existing) => {
+                let is_file = existing
+                    .metadata()
+                    .map_err(|e| MetadataPublishError::io(original, e))?
+                    .is_file();
+                if !is_file {
+                    return Err(MetadataPublishError::Unsafe {
+                        path: original.into(),
+                        reason: "destination is not a regular file",
+                    });
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                return Err(MetadataPublishError::Unsafe {
+                    path: original.into(),
+                    reason: "destination is a reparse point",
+                })
+            }
+            Err(e) => return Err(MetadataPublishError::io(original, e)),
+        }
+        let name = destination
+            .file_name()
+            .ok_or_else(|| MetadataPublishError::io(original, io::Error::other("no filename")))?;
+        let lock_path = destination.with_file_name(lock_name(name));
+        // CREATE_NEW: an existing lock (or reparse point) is never reused.
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .share_mode(SHARE_READ)
+            .custom_flags(OPEN_REPARSE_POINT)
+            .open(&lock_path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(MetadataPublishError::Locked(lock_path))
+            }
+            Err(e) => return Err(MetadataPublishError::io(&lock_path, e)),
+        };
+        Ok(Self {
+            _parents: parents,
+            destination,
+            lock_path,
+            file: Some(file),
+            committed: false,
+        })
+    }
+
+    pub(super) fn current(&self) -> io::Result<Option<Vec<u8>>> {
+        read_pinned(&self.destination)
+    }
+
+    pub(super) fn write_all_from(&mut self, input: &mut dyn std::io::Read) -> io::Result<()> {
+        let file = self.file.as_mut().expect("open lock");
+        io::copy(input, file).map_err(|e| context("copy metadata bytes", &self.lock_path, e))?;
+        file.sync_all()
+            .map_err(|e| context("sync metadata", &self.lock_path, e))
+    }
+
+    pub(super) fn commit(mut self) -> Result<(), MetadataPublishError> {
+        let publish = PUBLISHER.get().ok_or_else(|| {
+            MetadataPublishError::io(
+                &self.destination,
+                io::Error::other("native Windows metadata publisher is not installed"),
+            )
+        })?;
+        let name = self.destination.file_name().expect("checked filename");
+        publish(self.file.as_ref().expect("open lock"), name)
+            .map_err(|e| MetadataPublishError::io(&self.destination, e))?;
+        // The handle now names the destination; the lock name is gone.
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Close the non-delete-sharing handle before removing its name.
+        self.file.take();
+        if !self.committed {
+            let _ = fs::remove_file(&self.lock_path);
+        }
+    }
+}
+
 pub(super) fn copy(source: &Path, destination: &Path) -> io::Result<()> {
-    let publish = PUBLISHER
-        .get()
-        .ok_or_else(|| io::Error::other("native Windows metadata publisher is not installed"))?;
+    if PUBLISHER.get().is_none() {
+        return Err(io::Error::other(
+            "native Windows metadata publisher is not installed",
+        ));
+    }
     let (source, _source_parents) = parents(source, false)?;
     let (destination, _destination_parents) = parents(destination, true)?;
     let mut input = pinned(&source)?;
@@ -120,43 +276,17 @@ pub(super) fn copy(source: &Path, destination: &Path) -> io::Result<()> {
         }
         for entry in fs::read_dir(&source).map_err(|e| context("list metadata", &source, e))? {
             let entry = entry?;
+            // Another writer's lock is never metadata to copy.
+            if is_lock_name(&entry.file_name()) {
+                continue;
+            }
             copy(&entry.path(), &destination.join(entry.file_name()))?;
         }
     } else if metadata.is_file() {
-        match pinned(&destination) {
-            Ok(existing) if !existing.metadata()?.is_file() => {
-                return Err(io::Error::other("unsafe metadata destination"));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        // Replace the directory entry rather than truncating an existing inode:
-        // even a concurrently substituted hard link cannot modify another file.
-        let temporary = tempfile::Builder::new()
-            .make_in(destination.parent().unwrap(), |path| {
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
-                    // Only our handle may write or rename this new entry.
-                    .share_mode(SHARE_READ)
-                    .open(path)
-            })
-            .map_err(|e| context("create metadata temporary file", &destination, e))?;
-        let (file, path) = temporary.into_parts();
-        let mut output = PendingFile { file, path };
-        io::copy(&mut input, &mut output.file)
-            .map_err(|e| context("copy metadata bytes", &destination, e))?;
-        output
-            .file
-            .sync_all()
-            .map_err(|e| context("sync metadata", &destination, e))?;
-        publish(&output.file, destination.file_name().unwrap())
-            .map_err(|e| context("publish metadata", &destination, e))?;
-        // The handle now names destination; the temporary pathname is gone.
-        output.path.disable_cleanup(true);
+        // Replace the directory entry through `<name>.lock` rather than
+        // truncating an existing file: even a concurrently substituted hard
+        // link cannot modify another file, and Git's lock is honoured.
+        super::GitMetadataCopy::prepare_from(&mut input, &destination, None)?.commit()?;
     } else {
         return Err(io::Error::other("unsafe Git metadata"));
     }

@@ -270,6 +270,11 @@ credential refusal and remote rejection stop retrying. Git cannot undo a
 commit the remote accepted just before cancellation, but awman fences later
 work and reporting.
 
+Recording a lease's leftover commit also follows Git's locking. If the run left
+an `index.lock` or `HEAD.lock` in the lease checkout, or the index changed while
+awman was preparing the commit, nothing is pushed and the lease reports
+`push_failed`.
+
 The default daemon stop waits for running pulled work to finish. `awman daemon
 stop --now` releases shutdown before cancelling remaining worker commands.
 Disabling the worker or pull setting stops new work and lets accepted leases
