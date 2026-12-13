@@ -71,7 +71,8 @@ fn snapshot_index(path: &Path) -> IndexSnapshot {
 
 fn touch_without_changing_bytes(path: &Path) {
     let before = std::fs::read(path).unwrap();
-    let file = std::fs::OpenOptions::new().read(true).open(path).unwrap();
+    // Windows needs write-attribute access to set times; nothing is written.
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
     let future = SystemTime::now() + Duration::from_secs(10);
     file.set_times(std::fs::FileTimes::new().set_modified(future))
         .unwrap();

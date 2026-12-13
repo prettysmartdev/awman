@@ -10,7 +10,7 @@ use awman::engine::git::GitEngine;
 use awman_test_support::capability::LocalGit;
 use awman_test_support::fixtures::{Repo, RepoBuilder};
 use awman_test_support::TestSandbox;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn sandbox(id: &'static str) -> TestSandbox {
     let sandbox = support::sandbox(id);
@@ -34,6 +34,16 @@ fn bare_remote(sandbox: &TestSandbox) -> String {
     remote.to_string_lossy().into_owned()
 }
 
+/// `metadata_dir()` is canonical, so on Windows it carries the verbatim `\\?\`
+/// prefix that Git for Windows cannot open as `GIT_DIR`.
+fn git_path(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(plain) if cfg!(windows) => PathBuf::from(plain),
+        _ => path.to_path_buf(),
+    }
+}
+
 /// Stage `file` into the private metadata as an isolated setup step would.
 fn stage_privately(sandbox: &TestSandbox, metadata: &Path, repo: &Repo<'_>, file: &str) {
     repo.write(file, "from setup");
@@ -41,7 +51,7 @@ fn stage_privately(sandbox: &TestSandbox, metadata: &Path, repo: &Repo<'_>, file
         .command("git")
         .args(["add", file])
         .current_dir(repo.path())
-        .env("GIT_DIR", metadata)
+        .env("GIT_DIR", git_path(metadata))
         .env("GIT_WORK_TREE", repo.path())
         .label("git add (isolated setup)")
         .run()
@@ -232,7 +242,7 @@ fn setup_index_conflict_does_not_publish_its_commit_ref() {
         .command("git")
         .args(["commit", "-m", "setup"])
         .current_dir(repo.path())
-        .env("GIT_DIR", isolated.metadata_dir())
+        .env("GIT_DIR", git_path(isolated.metadata_dir()))
         .env("GIT_WORK_TREE", repo.path())
         .label("git commit (isolated setup)")
         .run()
@@ -346,7 +356,7 @@ fn two_publishers_share_the_linked_worktree_index_without_touching_the_main_inde
             .command("git")
             .args(["add", file])
             .current_dir(&linked)
-            .env("GIT_DIR", publication.metadata_dir())
+            .env("GIT_DIR", git_path(publication.metadata_dir()))
             .env("GIT_WORK_TREE", &linked)
             .label("git add (shared linked worktree)")
             .run()
