@@ -665,7 +665,7 @@ Any CLI coding agent that awman does not ship with can be added as a **custom ag
 
 ## Agent sessions in a project
 
-A tab in a named [project](01-concepts.md#projects) runs `chat`, `exec prompt` and `exec workflow` with all the project's repositories. Open one from the [TUI](02-using-the-tui.md#tabs-in-a-project) or the [web app](20-webapp.md#projects). Commands you run from your shell, such as `awman chat`, always use the Default project, even inside a project's repository. Default sessions work as described in the rest of this guide, with the repository at `/workspace`.
+A tab in a named [project](01-concepts.md#projects) runs `chat`, `exec prompt` and `exec workflow` with all the project's repositories. Open one from the [TUI](02-using-the-tui.md#tabs-in-a-project). Commands you run from your shell, such as `awman chat`, use the Default project unless you pass `--project`. Default sessions work as described in the rest of this guide, with the repository at `/workspace`.
 
 ### What is mounted
 
@@ -793,7 +793,7 @@ A launch that cannot work stops before the agent starts: `agent <name> cannot ac
 
 ### Not yet supported
 
-Named projects run from the TUI and web app on the machine that holds the repositories. There is no `--project` selector for shell `chat`/`exec` or `awman remote`; remote commands issued from a named-project tab use the target-issued admission described in [API and remote mode](09-api-and-remote-mode.md#target-issued-project-admission). These are not available for named projects:
+Named projects run from the TUI or from shell commands using `--project` on the machine that holds the repositories. `awman remote` uses target-issued admission for remote commands issued from a named-project tab, as described in [API and remote mode](09-api-and-remote-mode.md#target-issued-project-admission). These are not available for named projects:
 
 - named-project jobs submitted directly through the ordinary worker command API;
 - squad tasks and work-server leases.

@@ -422,19 +422,19 @@ code-keyed table to the relayed code and message.
   availability, reason), so every frontend renders the same words and
   derives no availability of its own; the engine refuses a choice the board
   did not offer. Esc dismisses a running step's board and pauses otherwise.
-  The TUI keeps its arrows, Enter and Ctrl-C for the same choices; the web
-  keeps its buttons and glyphs; the CLI prints the keys and labels.
+  The TUI keeps its arrows, Enter and Ctrl-C for the same choices; the CLI
+  prints the keys and labels.
 - The mount-scope question is raised as a typed dialog carrying its Layer 2
   `Prompt<D>` and is answered with the prompt's own decision
   (`mount_git_root` / `mount_current_dir_only` / `abort`), never a
-  character; its keys come from the prompt in every frontend (the web holds
-  none of its own). Esc answers the prompt's dismissal default (abort). A
+  character; its keys come from the prompt in every frontend. Esc answers the
+  prompt's dismissal default (abort). A
   headless CLI answers from its profile without asking.
 - Every other keyed question (worktree, merge-back, resume, capacity, init
   and ready questions, queue checkout) is a Layer 2 `Prompt<D>` sent as a
   `custom` dialog (or a scrolling `review`), and decoded through the same
-  prompt, so a key means the same answer in the TUI, the web, a relayed CLI
-  and a local CLI. Layer 2 always names Esc: `dismiss_label` is the label of
+  prompt, so a key means the same answer in the TUI, a relayed CLI and a local
+  CLI. Layer 2 always names Esc: `dismiss_label` is the label of
   the prompt's dismissal answer, or `prompts::ABORT_LABEL` ("Cancel") when
   dismissing aborts; every frontend shows that label and none has a
   fallback of its own. A `'
@@ -454,14 +454,12 @@ code-keyed table to the relayed code and message.
   names no key.
 - Init's Dockerfile question, `new spec`'s kind, the squad interview's
   workspace, mount-scope and yes/no steps, `squad remove`'s directory
-  question, `clean`'s confirmation, browser-link approval and `ready`'s
+  question, `clean`'s confirmation and `ready`'s
   image-source questions are all such keyed prompts. Dismissing init's
   Dockerfile question (or the path after "use an existing one") skips the
   step and writes no file; a headless run still answers `CreateNew`.
   Dismissing any image-source question leaves the source unconfigured and
-  writes nothing. Browser-link approval grants only on its approve key; any
-  dismissal or ended input denies, a stdin that is not a terminal is refused,
-  and Ctrl-C aborts without sending a decision.
+  writes nothing.
 - A relayed list of data rows (`ListPicker`, the queue's work-item picker)
   is numbered with no default: an empty line or Esc dismisses and a typo is
   asked again.
@@ -507,7 +505,7 @@ code-keyed table to the relayed code and message.
   owner on the local listener, only with `--automation`, `--settings-profile`
   and effective interactive mode (admission fails `invalid_request` otherwise,
   `forbidden` for any other principal or listener, including forwarded, network,
-  browser and relay origins; the owner/listener check is re-run when a queued
+  and relay origins; the owner/listener check is re-run when a queued
   command starts). The PTY is owned by the daemon's execution, not by the HTTP
   request: it outlives viewers and is driven through the single terminal
   protocol with ownership, revision and idempotency fences. All other
@@ -534,7 +532,9 @@ code-keyed table to the relayed code and message.
   the `features` list reported by `GET /v1/status` in the same change. The
   list must not contain duplicates; a test asserts this.
 - A route is never removed within `v1`. When a resource gets a better path,
-  the old path keeps being served and the docs point to the new one.
+  the old path keeps being served and the docs point to the new one. The one
+  exception is a route that only ever served a prerelease feature that has
+  itself been removed (the web app routes, WI 0156).
 - The API server binds `127.0.0.1` only, with no option to listen elsewhere;
   a client on another machine reaches it through an SSH tunnel or a reverse
   proxy on the server host. A configurable bind address — with TLS required
@@ -690,8 +690,8 @@ unsupported-attachment error; named sessions are never relabeled Default.
   config, whose narrowing policies apply in both setup modes; an invalid file
   is shown on the review page before the project can be saved.
   Errors keep the user's input. Success
-  selects the project; the TUI opens its first tab if none exists, while the
-  browser offers one. With project-owned setup the success dialog explains
+  selects the project; the TUI opens its first tab if none exists. With
+  project-owned setup the success dialog explains
   that `ready --refresh` in its tab runs the combined-repository Dockerfile
   agent. The same operations are
   available noninteractively, where the refresh agent runs only on an
@@ -721,10 +721,6 @@ unsupported-attachment error; named sessions are never relabeled Default.
   that project's last tab. The `+` stays reachable when the strip
   overflows, and a terminal too narrow for the strip gets a picker with
   the same entries.
-- **Web controls.** The browser has its own left strip of project squares
-  and a `+` button, present from the Default-only state, with full-name
-  accessible labels, selection and attention states and a compact
-  alternative. It does not bind Ctrl-P and does not copy the TUI keymap.
 - **Background work is never interrupted.** Tabs of other projects keep
   running and reporting; a project's square shows pending attention and
   leads back to it without switching automatically. An empty project is
@@ -736,7 +732,7 @@ unsupported-attachment error; named sessions are never relabeled Default.
   its sessions cannot start new launches until it is repaired, and it is
   never treated as Default.
 - **Managing projects (WI 0118).** `project create|list|show|edit|approve|delete` are owner-local
-  commands over the same typed operations the TUI and browser use. They are not offered through
+  commands over the same typed operations the TUI uses. They are not offered through
   the API or a relay. `show` prints repositories, mount scopes, primary, setup source and status,
   and for a project that needs approval the binding review (or `previous binding details
   unavailable` plus every current binding for a legacy approval). `approve` prints that review and
@@ -746,7 +742,7 @@ unsupported-attachment error; named sessions are never relabeled Default.
   ordinary value with its effective value and provenance and writes only the project file.
 - **`--project <name|id>` (WI 0118).** `chat`, `exec prompt`, `exec workflow`, `ready` and `init`
   accept one shared selector that runs the command in that named project. It is a local-owner
-  flag: browsers, API keys and relays cannot use it. The command pins and authorizes the project
+  flag: API keys and relays cannot use it. The command pins and authorizes the project
   like a project tab does. An unknown, ambiguous, unapproved or unavailable selector is an error;
   nothing falls back to Default. Without the flag every command behaves as before.
 - **TUI project editor (WI 0118).** While the strip is in selection mode and a **named** project
@@ -778,12 +774,6 @@ unsupported-attachment error; named sessions are never relabeled Default.
   the approval review, and a project that needs approval stays read-only until explicit approval
   succeeds. The dialogs use the existing centered-dialog, focus and narrow-terminal patterns and
   never interrupt background tabs.
-- **Browser project editor (WI 0118).** The browser shows project details and offers the metadata
-  edits its launch-context authority permits, through the same candidate/preview/save operation,
-  with one clear primary Save, field-level errors, focus restoration, screen-reader status text
-  and layouts that work from desktop to narrow screens (WI 0160 shell and design tokens).
-  Approval, deletion and project-config changes are owner-only: the browser shows owner-shell
-  guidance from the action projection and exposes no control or request for them.
 - **Read-only observers** see project state and cannot create, edit,
   approve, delete or select projects or open tabs.
 
@@ -1140,7 +1130,7 @@ independently of the awman `session_id`.
 `agents profile list [--agent NAME] [--json]`, `delete NAME --agent NAME --yes
 [--json]`, and `close NAME --agent NAME [--json]` are local data operations with
 no image requirement. Daemon use requires the authenticated owner on the local
-listener, rechecked on queued execution; network, browser and relay callers are
+listener, rechecked on queued execution; network and relay callers are
 refused. Listing exposes state and counts, never native IDs, host paths or history.
 Deletion requires inactive state under the lease. Close is idempotent for inactive
 profiles; it cannot displace a live awman lease. Runtime uncertainty preserves

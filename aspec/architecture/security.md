@@ -68,6 +68,16 @@ failure tails, and protects secrets spanning byte chunks.
 
 ## Guidance:
 
+### Daemon caller identity and network requests
+
+The daemon recognizes two authenticated principals: `Owner`, established by
+the owner-only local socket or named pipe, and `ApiKey { id }`, established by
+a named API key on a TLS network listener. Request origin is separate from
+principal identity and never authenticates a caller. On a network listener,
+requests carrying `Origin` or `Sec-Fetch-*` headers are refused with
+`origin_not_allowed` before authentication; the local socket ignores `Origin`.
+The daemon sends no CORS headers.
+
 - **Trusted work item providers** — `workItems.source` may be repository
   scoped, but `workItems.providers.<name>` definitions are global-only. A
   repository checkout is untrusted input and cannot choose the destination
@@ -123,8 +133,8 @@ failure tails, and protects secrets spanning byte chunks.
     exception for a distinct purpose.
 - **Credential delivery** — For Claude on container-class runtimes, credentials are delivered as an awman-authored, refresh-token-free credential file inside the staged settings overlay (mode `0600`, atomically replaced via `rename`); the host's own credential files and refresh tokens are never mounted into a container.
 - **Native plan mode is not a filesystem boundary** — `--plan` only selects the agent's own starting mode; the guarantee that files cannot change is `--read-only-workspace`, an independent runtime mount restriction. Neither option reads the other. awman refuses (`agent_mode_conflict`) contradictory provider mode selectors, drops `OPENCODE_PERMISSION` from a plan launch, and refuses an OpenCode config it cannot inspect (symlinked, relocated, oversized, or a mount replacing an inspected file) rather than assume plan mode will hold. A route that cannot carry the mode is refused before image setup, never launched with write access instead.
-- **Settings profiles** — Profile stores live under the private data home (directories `0700`, files `0600`, symlinked ancestors inside the store refused, never inside the mounted workspace). Imports and retained snapshots go through the descriptor-relative, no-follow, bounded copier; credentials, credential-bearing endpoints, executable hooks, plugins and permissive approval rules never enter a retained snapshot, and restrictive rules that cannot be kept cause refusal. Only the execution's private run tree is mounted. One OS-held lease per profile name serializes writers; liveness is decided from saved runtime resource identity, never from a free lock alone, and uncertainty leaves the profile `closing`. Profile selection and `agents profile *` are local-owner operations (UID/SID plus data-home binding), re-checked when a queued command starts; network, browser, forwarded and relay callers cannot select a profile, even through workflow steps. Listings never expose native IDs, transcripts or host paths.
-- **Automation ownership** — Automation executions, guarded turns and credential operations are authorized by the owner-local origin (default deny for unknown, network, browser, work-server and relay origins) and by actual possession of the terminal's `InputGrant`; neither a client-supplied argument nor a listener name grants authority. Each owned terminal accepts exactly one writer path for guarded bytes, authorization is re-evaluated at write ingress under the admission lock, and cancellation or revocation drops queued writes. The native lifecycle channel is a private `0700` directory mounted at `/awman/automation` with a per-execution 256-bit nonce; foreign nonces and non-regular or symlinked record files are protocol failures, not trusted input. Prompts, native records and results are redacted before persistence, events or transport, and task text is never logged.
+- **Settings profiles** — Profile stores live under the private data home (directories `0700`, files `0600`, symlinked ancestors inside the store refused, never inside the mounted workspace). Imports and retained snapshots go through the descriptor-relative, no-follow, bounded copier; credentials, credential-bearing endpoints, executable hooks, plugins and permissive approval rules never enter a retained snapshot, and restrictive rules that cannot be kept cause refusal. Only the execution's private run tree is mounted. One OS-held lease per profile name serializes writers; liveness is decided from saved runtime resource identity, never from a free lock alone, and uncertainty leaves the profile `closing`. Profile selection and `agents profile *` are local-owner operations (UID/SID plus data-home binding), re-checked when a queued command starts; network, forwarded and relay callers cannot select a profile, even through workflow steps. Listings never expose native IDs, transcripts or host paths.
+- **Automation ownership** — Automation executions, guarded turns and credential operations are authorized by the owner-local origin (default deny for unknown, network, work-server and relay origins) and by actual possession of the terminal's `InputGrant`; neither a client-supplied argument nor a listener name grants authority. Each owned terminal accepts exactly one writer path for guarded bytes, authorization is re-evaluated at write ingress under the admission lock, and cancellation or revocation drops queued writes. The native lifecycle channel is a private `0700` directory mounted at `/awman/automation` with a per-execution 256-bit nonce; foreign nonces and non-regular or symlinked record files are protocol failures, not trusted input. Prompts, native records and results are redacted before persistence, events or transport, and task text is never logged.
 - **Credential material in transit** — Replacement credentials travel only as request-only secret carriers (`SecretString`/`CommandSecrets`) with a strict duplicate-rejecting decoder, bounded bodies, static error text, constant-time equality and zeroing; they are never stored, hashed for deduplication or echoed. Metadata persisted for idempotency is non-secret and canonical. Helper payloads are written atomically through held directory descriptors with no-follow opens and hard-link/symlink rejection; a rename never counts as the agent consuming a credential. Each agent credential has one refresh owner and awman never runs a second refresher. Credential live-update and restart capabilities are withheld until real native consumption is evidenced.
 - **Builtin microVM boundary** — The builtin runtime executes untrusted agent code inside a Linux microVM. Its worker is the same awman executable re-executed in a private internal mode; the kernel and guest-agent payloads are embedded build inputs with pinned provenance and verified hashes. Runtime execution must not extract or download a host executable, firmware DSO, or helper bundle. KVM on Linux or the required Hypervisor.framework entitlement on Apple Silicon is mandatory; missing access is a clear startup error, never a host-execution or weaker-backend fallback. Explicit `builtin.builder.enabled` is an image preparation exception, owned by the Layer 1 `AgentImagePreparer`: it may invoke only the local Docker or Apple Containers CLI selected by the resolved `docker-local` (Unix socket) or `apple-local` source, reached only through the `LocalImageBuilder` build handle, and the built image is imported from that same source. Only callers whose `BuildPolicy` permits it may build. With an enabled compatible local builder, `awman ready` (`Ready`), API session setup, the `chat`/`exec prompt` launch check, workflow prerequisite solves (including dynamic workflows and worker leases), and squad evaluation compare source input hashes and may build missing or stale images, even when an older copy is installed. This follows the image freshness contract in the architecture design and WI 0163. Installed images therefore still permit read-only source metadata inspection when that builder is enabled; a failed session preparation retains the previous image with a stale-image warning so the session can repair its build inputs. Explicit `ready --build` fails on a preparation error. `ImportOnly` and `CheckOnly` policies never build or probe a builder; launches with the builder disabled or without a buildable source retain check-only behavior for installed images. These CLIs do not execute agents or start/manage VMs, and agent execution never leaves the builtin runtime; other sources never cause a host build, and a disabled builder, an incompatible source or a missing builder fails closed to normal source import rather than to another source or runtime.
 - **Per-session builtin launch settings** — The builtin guest network policy, vCPU count and memory are resolved from each session's effective config at every launch (foreground and background alike), never fixed once per process, so a repo's narrowing of the global network policy applies wherever an agent for that repo runs. A repo block that would widen the global policy is a configuration error at launch. The builtin state directory is process-wide: a repo-level `builtin.stateDir` that resolves to a different directory than the process's is rejected, naming both paths, and is never silently ignored or followed.
@@ -264,8 +274,8 @@ Project membership is organization, not authorization: it never grants filesyste
 ### Individually authorized roots
 
 - Every binding is authorized on its own, by the same rule a single-directory session would use for
-  that directory: the local owner's confirmed directory or Git root (CLI/TUI), a directory inside
-  the browser's launch context, or the API working-directory allowlist / an awman-owned clone
+  that directory: the local owner's confirmed directory or Git root (CLI/TUI), or the API
+  working-directory allowlist / an awman-owned clone
   (API and remote). The mount scope of a binding (its Git root, or exactly that directory) is an
   explicit, stored choice; a directory inside a Git repository is never widened to the repository
   root, or to any parent, without that choice.
@@ -309,7 +319,7 @@ user creates, edits or explicitly approves the project. The approval store is a 
 awman data home (mode `0600`, atomic writes, never inside a project folder, never mounted); a
 malformed or unsafe store approves nothing. A project whose metadata no longer matches is shown but
 cannot launch, and approving it re-validates and re-authorizes every binding first. Approval is a
-local-owner action: a browser, an API key and a read-only observer cannot approve.
+local-owner action: an API key and a read-only observer cannot approve.
 On Unix, before committing a new project awman tightens an existing owner-owned, real data home
 to owner-only permissions and checks that the approval store can be read and locked. Links and
 foreign-owned homes are refused. A failed approval removes only the exact project just created;
@@ -394,11 +404,11 @@ This is the one sanctioned case of mounting part of the awman home into a contai
 - Approval remains an explicit local-owner action that re-validates and re-authorizes every
   binding. A typed edit, a rename, an editor save or an agent's write never approves an unapproved
   base. Approval review, like approval, is owner-only: `GET /v1/projects/{id}/approval` is refused
-  to browsers and API keys.
+  to API keys.
 
 ### Project editor batch save (WI 0118)
 
-The project editor (TUI, browser, CLI, HTTP) edits through one typed candidate/preview/save
+The project editor (TUI, CLI, HTTP) edits through one typed candidate/preview/save
 operation over the existing project operations and config service.
 
 - A **candidate** is the complete intended result (name, the whole repository list with mount
@@ -420,7 +430,7 @@ operation over the existing project operations and config service.
   and the approval record unchanged, and returns the issues with a fresh baseline. The frontend
   keeps the draft; nothing is merged automatically against changed authority.
 - **Owner-only fields.** Ordinary project-config changes require owner-local authority, like
-  `config set --project`. A candidate from a browser or API key that carries any config change is
+  `config set --project`. A candidate from an API key that carries any config change is
   refused as a whole; its metadata part is not applied either. Approval and deletion are not part
   of a candidate at all. Project metadata (`project.*`) is never reachable through the config part,
   and config changes obey the project layer's trust limits (no global-only keys, narrowing only).
@@ -616,8 +626,8 @@ proof, at startup and before a project mutation or deletion:
   a catalog error is not an absence proof. Runtime absence is accepted only from that same endpoint: a
   different runtime, Docker context or `DOCKER_HOST`, or a launching marker with no recorded
   endpoint, is `RuntimeUnqueryable`. Startup reconciles every project under this rule.
-- Recovery is owner-local: only local-owner project operations and startup reconcile. Browser,
-  API-key and observer callers never remove markers or inspect the runtime.
+- Recovery is owner-local: only local-owner project operations and startup reconcile. API-key
+  and observer callers never remove markers or inspect the runtime.
 - The exact marker that was examined is removed only when both proofs hold and the marker on disk
   is unchanged. An unreachable runtime, a runtime without the inspection capability, a live
   container, a changed marker or an ambiguous owner leaves the marker in place with a recovery

@@ -130,8 +130,7 @@ Sessions and commands accept [labels](#labels). A label key is `<namespace>/<nam
     "network": {
       "default": {
         "enabled": true, "listen": "0.0.0.0:9876", "bound": "0.0.0.0:9876", "error": null,
-        "transport": "tls", "features": ["worker"], "api_keys": 2,
-        "browser_links": false, "browser_grants": 0, "allowed_origins": []
+        "transport": "tls", "features": ["worker"], "api_keys": 2
       }
     }
   }
@@ -188,10 +187,8 @@ as `[image] warning: …`):
 (for example, a Dockerfile that cannot be used). `reason` is one redacted line
 of at most 300 characters.
 
-The `listeners.network` object is keyed by listener name. Browser linking is
-available through the built-in loopback listener when it serves the engine and
-allows the requesting origin. Other listener configurations may report
-`browser_links: false`.
+The `listeners.network` object is keyed by listener name. Each entry reports
+the listener's configuration and current bind status.
 
 ### Features and access
 
@@ -604,10 +601,9 @@ previous key by its `key_…` ID:
 awman daemon api keys.delete id=key_…
 ```
 
-HTTP clients authenticate with `Authorization: Bearer <key>`. Ordinary network
-API requests require a named API key. Browser access uses owner-approved grants
-on an eligible loopback engine listener. The local owner-only listener does
-not need a key.
+HTTP clients authenticate with `Authorization: Bearer <key>`. Network API
+requests require a named API key. The local owner-only listener does not need
+a key.
 
 ---
 
@@ -812,23 +808,10 @@ This is the complete route table. Request and response details for the worker pu
 | `POST` | `/v1/engine/instances/{id}/dialogs/{dialog_id}/answer` | engine | owner/local | Answer a pending dialog (`409 dialog_answered` if someone already did) |
 | `POST` | `/v1/engine/instances/{id}/ui_requests` | engine | owner/local | Ask the instance to open or close a tab, change focus, and so on |
 | `GET` | `/v1/engine/instances/{id}/frontend` | engine | owner/local | WebSocket a TUI attaches through |
-| `GET` | `/v1/engine/catalogue` | engine | owner/local or browser grant | Command catalogue projection (`ETag`/`If-None-Match`) |
-| `GET` | `/v1/engine/prompts` | engine | owner/local or browser grant | Confirmation prompt wording for `?kind=…` |
-| `GET` | `/v1/engine/launch_contexts` | engine | owner/local or browser grant | Registered workspaces (never environment values) |
-| `POST` | `/v1/engine/launch_contexts` | engine | owner/local | Register the calling shell's directory and environment |
-| `POST` | `/v1/engine/launch_contexts/{id}/refresh` | engine | owner/local | Refresh a workspace from its root |
-| `DELETE` | `/v1/engine/launch_contexts/{id}` | engine | owner/local | Remove a workspace |
-| `POST` | `/v1/browser-links` | engine | allowed browser origin, loopback listener | Request a `web-` link code |
-| `POST` | `/v1/browser-links/{id}/poll` | engine | allowed browser origin + polling secret | Poll a pending link; approval returns the grant |
-| `GET` | `/v1/browser-links?code=web-…` | engine | owner/local | Look up a pending link (`awman link web-<code>`) |
-| `POST` | `/v1/browser-links/{id}/decision` | engine | owner/local | Approve or deny a pending link |
-| `GET` | `/v1/browsers` | core | owner/local | List browser grants (`awman daemon api browsers.list`) |
-| `DELETE` | `/v1/browsers/{id}` | core | owner/local | Revoke a grant and close its connections (`browsers.delete`) |
-| `POST` | `/v1/browser-tickets` | engine | browser grant | One-use WebSocket upgrade ticket |
 
 ### Engine routes
 
-The `/v1/engine/*` routes belong to the daemon's engine feature, which hosts [TUI instances](19-engine-and-frontends.md). The TUI attaches through the owner-only local socket or named pipe. The engine feature can be selected on a named network listener only when it binds to loopback. The hosted web frontend uses the loopback listener after the owner approves a browser link with `awman link web-<code>`. These routes are not reachable through `awman remote`. From the command line, use `awman daemon api instances.list`, `instances.get`, `dialogs.list`, `dialogs.answer` and `ui.request`. Routes for an engine that is off answer `503 feature_disabled`.
+The `/v1/engine/*` routes belong to the daemon's engine feature, which hosts [TUI instances](19-engine-and-frontends.md). The TUI attaches through the owner-only local socket or named pipe. The engine feature can be selected on a named network listener only when it binds to a loopback address. These routes are not reachable through `awman remote`. From the command line, use `awman daemon api instances.list`, `instances.get`, `dialogs.list`, `dialogs.answer` and `ui.request`. Routes for an engine that is off answer `503 feature_disabled`.
 
 Squad task and run bodies use `snake_case` fields; a task's interval is `interval_ms` and must be a multiple of 1000. Unlisted routes answer `404 not_found`.
 
@@ -2133,14 +2116,7 @@ Match on `code`, not on the `error` text. Existing messages are preserved for co
 | `precondition_failed` | 412 | A context `PUT` or `DELETE` whose `If-Match` does not match the file's current hash, or names a file that does not exist |
 | `conflict` | 409 | A context write whose parent path is an existing file |
 | `unsupported_media_type` | 415 | The request content type is unsupported |
-| `origin_not_allowed` | 403 | A browser `Origin` that is not in the receiving listener's `allowedOrigins` (no CORS headers are sent) |
-| `host_mismatch` | 421 | A plain-HTTP loopback request whose `Host` is not exactly the listener's configured address |
-| `browser_grant_required` | 401 | A browser request without an approved grant |
-| `browser_grant_invalid` | 401 | The grant is unknown, expired, revoked, or bound to another origin or listener |
-| `browser_ticket_invalid` | 401 | A WebSocket upgrade without a valid one-use ticket, or a ticket on a non-upgrade request |
-| `link_gone` | 410 | A browser link that is unknown, consumed or expired, or a poll with the wrong secret |
-| `link_not_found` | 404 | `awman link web-<code>` named an unknown, expired or already decided code |
-| `rate_limited` | 429 | Too many link creations, poll failures or lookups; see `Retry-After` |
+| `origin_not_allowed` | 403 | A request on a network listener has an `Origin` or `Sec-Fetch-*` header |
 | `feature_disabled` | 503 | The route belongs to a [feature](#api-conventions) this daemon is not running |
 | `config_invalid` | 422 | `POST /v1/config/reload` found a config file that fails validation; the body also carries `errors: [string]` |
 | `task_not_found` / `run_not_found` / `grant_not_found` | 404 | No squad task, squad run or grant with that ID |
@@ -2327,7 +2303,7 @@ worker's global prerequisite policy is refused with
 also register the separate WSP feature `lease_prerequisites` for prerequisite
 choices on workflow leases.
 
-New capabilities are added to `capabilities`, never removed, so check for a capability rather than comparing versions.
+New capabilities are added to `capabilities`, and a capability stays for as long as its feature exists, so check for a capability rather than comparing versions.
 
 Git and credential capabilities describe current API behavior:
 `git_auth_failure` advertises structured Git authentication failures;
@@ -2700,9 +2676,8 @@ SSE, `?format=json` and WSP forward the same public event projection: `emitted_a
 Automation lets a local program own an agent's whole lifecycle: start it with a settings
 profile, learn when it is ready, hand it tasks one turn at a time and see exactly how
 much awman could verify. It is available only to the **local owner** of the daemon —
-the owner-only socket or named pipe, or an authenticated owner request on the loopback
-listener. Requests from a network listener, a browser grant, a forwarded/relayed hop or
-a work server are refused with HTTP 403 `forbidden`. Remote TCP integration with
+through the owner-only socket or named pipe. Requests from a network listener, a
+forwarded/relayed hop or a work server are refused with HTTP 403 `forbidden`. Remote TCP integration with
 automation is not qualified.
 
 **Idle chat versus a task.**
@@ -2776,8 +2751,8 @@ you acted on; a mismatch is `stale_revision`, and an ended or replaced execution
 `stale_execution`. A prompt is at most 64 KiB. Only the owner holding input control
 (`take_control`) can submit; others get `input_not_allowed`. Typing into the terminal by
 hand while a turn is active is refused. A turn result does not replace the terminal's
-final `exit` frame. Browsers observe these notifications but cannot send guarded
-operations; work-server terminal relays carry only the ordinary frame subset.
+final `exit` frame. Work-server terminal relays carry only the ordinary frame
+subset.
 
 **Readiness and refusals.** `state` moves through `starting`, `unknown`, `ready`,
 `submitting`, `working`, `blocked_auth`, `blocked_permission`, `blocked_input`,

@@ -1,4 +1,4 @@
-//! Work-server device transport. This module never reads browser grant storage.
+//! Work-server device transport.
 use super::{HttpClientOptions, HttpCore};
 use crate::data::config::{
     env::EnvSnapshot,
@@ -13,7 +13,7 @@ use crate::engine::{auth::device_flow::PollSchedule, error::EngineError};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// A server refresh credential; deliberately unrelated to a browser grant.
+/// A server refresh credential.
 #[derive(Serialize)]
 #[serde(transparent)]
 pub struct RefreshToken(String);

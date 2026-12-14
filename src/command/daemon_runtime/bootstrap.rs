@@ -113,11 +113,9 @@ impl DaemonRuntime {
             max_concurrent_jobs: settings.max_concurrent_jobs,
             terminal_hub: b.terminal_hub,
         })?;
+        remove_retired_web_state(core.daemon_paths());
         let engines = Engines::from_core(&core, built.global_config.clone());
         let keys = ApiKeyStore::open(core.daemon_paths().api_keys_file())?;
-        let browser = crate::command::daemon_api::browser::BrowserAuth::open(
-            core.daemon_paths().browser_grants_file(),
-        )?;
         let tls =
             network::prepare_tls(&engines.auth_engine, core.daemon_paths(), &settings.network)?;
         let recovered = WorkerServices::from_core(
@@ -216,7 +214,6 @@ impl DaemonRuntime {
             worker,
             event_buses,
             keys,
-            browser,
             network: NetworkControl::new(ListenersDesired::new(&settings.network, tls, None)),
             listeners: RwLock::new(ListenerStatus::default()),
             guard,
@@ -230,7 +227,6 @@ impl DaemonRuntime {
             shutdown_done: std::sync::atomic::AtomicBool::new(false),
             terminals: Default::default(),
         });
-        runtime.install_browser_revocations();
         // Before any feature starts a PTY: the lifecycle publisher subscribes here.
         runtime.terminals();
         for (f, enabled) in [
@@ -251,10 +247,22 @@ impl DaemonRuntime {
             }
         }
         Self::spawn_idle_watch(&runtime, std::time::Duration::from_secs(5));
-        // Browser grant expiry finishes without waiting for traffic.
-        runtime
-            .browser
-            .spawn_expiry_sweeper(runtime.core.shutdown());
         Ok(runtime)
+    }
+}
+
+/// Delete what the removed web app left behind: browser credential material and
+/// host paths that no one can revoke any more. Best effort; a file that cannot
+/// be removed never stops the daemon.
+fn remove_retired_web_state(paths: &crate::data::fs::daemon_paths::DaemonPaths) {
+    for path in paths.retired_web_state_files() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => tracing::warn!(
+                "could not delete the removed web app's state file {}: {error}",
+                path.display()
+            ),
+        }
     }
 }

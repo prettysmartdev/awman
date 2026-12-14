@@ -88,16 +88,10 @@ fn edited_metadata_needs_local_owner_approval_and_cannot_add_protected_roots() {
         .code,
         ProjectErrorCode::ProjectNeedsApproval
     );
-    // A browser primary may never approve.
-    let roots = [api.path().to_path_buf(), ssh.clone()];
-    let web = ProjectOperations::new(
-        &store,
-        &git,
-        &env,
-        BindingAuthorizer::LaunchContext { roots: &roots },
-    );
+    // An API-key frontend may never approve.
+    let api_key = ProjectOperations::new(&store, &git, &env, BindingAuthorizer::ApiKeyFrontend);
     assert_eq!(
-        web.approve(id, &edited.revision).unwrap_err().code,
+        api_key.approve(id, &edited.revision).unwrap_err().code,
         ProjectErrorCode::ProjectBindingUnauthorized
     );
     // The local owner's approval re-validates every binding: the protected

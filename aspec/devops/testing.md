@@ -394,7 +394,7 @@ approval laundering, unauthorized UUID-based context access, direct metadata ove
 policy intersection, immutable image/config/definition retry and queue behavior, forged agent-visible
 state, same-workflow concurrent runs, changed source identities, per-step cwd/agent prompt agreement,
 named-project planning writes, all-binding session isolation, secondary teardown publishing, native
-and web old/new negotiation, same-cwd instance isolation, lifecycle-lease deletion and post-create
+same-cwd instance isolation, lifecycle-lease deletion and post-create
 audit cancellation. Exercise complete foreground/background phase mounts on Docker, Apple and builtin;
 assert SBX/WSP refusal before allocation. Use existing domain suites and registered boundary/guest
 capabilities. Missing infrastructure is blocked evidence. Design review alone does not claim runtime

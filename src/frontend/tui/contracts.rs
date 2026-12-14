@@ -892,7 +892,7 @@ async fn squad_new_tab_cancel_opens_nothing_and_relative_confirm_uses_home() {
     s.finish();
 }
 
-/// Ask through the instance frontend (the TUI's, the web's and a relayed
+/// Ask through the instance frontend (the TUI's and a relayed
 /// CLI's) and answer each dialog it raises with `answer`.
 fn instance_answer<T: Send>(
     ask: impl FnOnce(
@@ -1078,7 +1078,7 @@ async fn ctrl_c_at_a_command_question_aborts_instead_of_answering() {
     s.finish();
 }
 
-/// The TUI, the web and a relayed CLI get init's Dockerfile question and
+/// The TUI and a relayed CLI get init's Dockerfile question and
 /// `ready`'s image-source questions as keyed dialogs from Layer 2's prompts:
 /// a dismissal writes nothing (`Skip`, `LeaveUnconfigured`) and an interrupt
 /// is `Aborted`, never an answer.

@@ -17,10 +17,7 @@ use awman::data::{
 use chrono::Utc;
 use std::sync::Arc;
 fn fixture() -> serde_json::Value {
-    serde_json::from_str(include_str!(
-        "../../../web/test/lib/fixtures/terminal-frames.json"
-    ))
-    .unwrap()
+    serde_json::from_str(include_str!("../../fixtures/terminal-frames.json")).unwrap()
 }
 pub(crate) fn setup(
     root: &std::path::Path,

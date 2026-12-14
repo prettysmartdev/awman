@@ -383,11 +383,11 @@ package = "awman-cli"
 target = "test:component"
 contracts = ["component-data"]
 requires = []
-paths = ["tests/component/data/**", "src/data/**", "web/test/lib/fixtures/terminal-frames.json", "tests/component/data/project/**"]
+paths = ["tests/component/data/**", "src/data/**", "tests/fixtures/**", "tests/component/data/project/**"]
 filter = "test(/^data::/) - test(/^data::agent_profiles::/)"
 
 # Includes engine::terminal: deferred EOF/drain, reconnect, replacement fences
-# and private TerminalAutomation replies. Fixtures are shared with the browser/WSP.
+# and private TerminalAutomation replies. Fixtures are shared with WSP in tests/fixtures.
 [suites.component-engine]
 tier = "component"
 kind = "nextest"
@@ -395,7 +395,7 @@ package = "awman-cli"
 target = "test:component"
 contracts = ["component-engine"]
 requires = []
-paths = ["tests/component/engine/**", "src/engine/**", "src/data/terminal.rs", "src/command/terminals/**", "web/test/lib/fixtures/terminal-frames.json", "src/frontend/api/terminals.rs", "src/data/fs/squad_paths/**", "src/command/commands/squad/evaluation/**", "src/command/commands/squad/evaluation.rs", "src/command/commands/workflow_preflight.rs", "src/data/project/**", "src/command/project/**", "src/data/skill_warning.rs", "src/data/fs/skill_dirs.rs", "src/data/fs/skill_dirs/**"]
+paths = ["tests/component/engine/**", "src/engine/**", "src/data/terminal.rs", "src/command/terminals/**", "tests/fixtures/**", "src/frontend/api/terminals.rs", "src/data/fs/squad_paths/**", "src/command/commands/squad/evaluation/**", "src/command/commands/squad/evaluation.rs", "src/command/commands/workflow_preflight.rs", "src/data/project/**", "src/command/project/**", "src/data/skill_warning.rs", "src/data/fs/skill_dirs.rs", "src/data/fs/skill_dirs/**"]
 filter = "test(/^engine::/)"
 
 # Includes command::{misplaced_flags,wait_failures,agent_version_policy}; the
@@ -1022,14 +1022,6 @@ paths = []
 packages = ["awman", "awman-wsp"]
 always = true
 
-[suites.web]
-tier = "component"
-kind = "command"
-contracts = ["web"]
-requires = []
-paths = ["web/**"]
-command = ["make", "test-web"]
-
 [gates.pr]
 budget_minutes = 10
 required_check = "gate"
@@ -1052,7 +1044,7 @@ suites = ["unit-host-shims"]
 builds = ["linux-x64-default", "macos-arm64-default"]
 
 [[gates.pr.cells]]
-suites = ["lint-fmt", "lint-clippy", "lint-architecture", "lint-hygiene", "lint-shell", "lint-workflows", "lint-deny", "lint-notice", "doctests", "web"]
+suites = ["lint-fmt", "lint-clippy", "lint-architecture", "lint-hygiene", "lint-shell", "lint-workflows", "lint-deny", "lint-notice", "doctests"]
 builds = ["linux-x64-default"]
 
 [[gates.pr.cells]]

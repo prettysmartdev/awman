@@ -141,16 +141,6 @@ pub trait CommandFrontend: UserMessageSink + Send + Sync {
     /// bytes on a host terminal.
     fn set_host_output_policy(&mut self, _policy: crate::data::terminal::HostOutputPolicy) {}
 
-    /// Ask `prompt` (`command::prompts::browser_link_approval`). Only a
-    /// frontend that can put it to the person at this terminal overrides
-    /// this; every other one denies.
-    fn confirm_browser_link(
-        &mut self,
-        _prompt: &crate::data::prompt::Prompt<bool>,
-    ) -> Result<bool, CommandError> {
-        Ok(false)
-    }
-
     fn read_link_token(&mut self) -> Result<String, CommandError> {
         Err(CommandError::Other("token input unavailable".into()))
     }
@@ -327,9 +317,9 @@ pub struct Dispatch<F: CommandFrontend> {
         crate::command::worker::queue_source::SharedQueueSource,
         crate::data::worker::queue::PickRun,
     )>,
-    /// Launch-context roots of a web primary; `None` = local owner. Named
-    /// project bindings are authorized against them at every invocation.
-    project_roots: Option<Vec<std::path::PathBuf>>,
+    /// Dispatched for an API-key engine frontend: not the local owner, and
+    /// no named-project binding is authorized for it.
+    project_api_key: bool,
 }
 
 impl<F: CommandFrontend> Dispatch<F> {
@@ -355,7 +345,7 @@ impl<F: CommandFrontend> Dispatch<F> {
             cancel: tokio_util::sync::CancellationToken::new(),
             output_dir: None,
             picked_lease: None,
-            project_roots: None,
+            project_api_key: false,
         }
     }
 
@@ -375,10 +365,10 @@ impl<F: CommandFrontend> Dispatch<F> {
     }
 
     /// Whether commands dispatched here act with the local owner's project
-    /// authority: no web launch-context roots, and a session that was not
+    /// authority: not an API-key frontend, and a session that was not
     /// admitted by API policy.
     fn project_local_owner(&self, session: &Session) -> bool {
-        self.project_roots.is_none()
+        !self.project_api_key
             && !session
                 .project()
                 .is_some_and(|p| p.primary_binding().authority.is_policy_granted())
@@ -398,10 +388,10 @@ impl<F: CommandFrontend> Dispatch<F> {
             .project()
             .filter(|p| p.primary_binding().authority.is_policy_granted())
             .cloned();
-        let authorizer = match (&previous, &self.project_roots) {
+        let authorizer = match (&previous, self.project_api_key) {
             (Some(previous), _) => BindingAuthorizer::Pinned { previous },
-            (None, None) => BindingAuthorizer::LocalOwner,
-            (None, Some(roots)) => BindingAuthorizer::LaunchContext { roots },
+            (None, false) => BindingAuthorizer::LocalOwner,
+            (None, true) => BindingAuthorizer::ApiKeyFrontend,
         };
         ProjectSessionBinder::new(&store, &self.engines.git_engine)
             .with_env(&env)
@@ -458,9 +448,9 @@ impl<F: CommandFrontend> Dispatch<F> {
         })
     }
 
-    /// Authorize named-project bindings against a web primary's roots.
-    pub fn with_project_roots(mut self, roots: Option<Vec<std::path::PathBuf>>) -> Self {
-        self.project_roots = roots;
+    /// Dispatch for an API-key engine frontend instead of the local owner.
+    pub fn with_project_api_key(mut self, api_key: bool) -> Self {
+        self.project_api_key = api_key;
         self
     }
 
@@ -924,7 +914,6 @@ impl<F: DispatchFrontend + CliRelayFrontend> Dispatch<F> {
             stdout_is_tty: facts.stdout_is_tty,
             view: None,
             resume: None,
-            launch_context: None,
         };
         // No command has been submitted yet. A failure here can safely take
         // auto's builtin branch. After Submit, a failure must be reported.

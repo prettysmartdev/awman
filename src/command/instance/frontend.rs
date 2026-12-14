@@ -371,7 +371,7 @@ impl InstanceCommandFrontend {
     /// Draw a `Prompt<D>` as a `Custom` dialog — title, body, one line per
     /// choice under its own hotkey, and Esc named after the dismissal answer
     /// — and map the answer back. The one renderer for every keyed question
-    /// the TUI, the web and a relayed CLI are asked. A dismissal means
+    /// the TUI and a relayed CLI are asked. A dismissal means
     /// `default_on_dismiss`, and `Aborted` when the prompt has none; an
     /// interrupt is `Aborted` (`ask_dialog`). There is no other prompt
     /// renderer, so a question is never a numbered list with a default row.

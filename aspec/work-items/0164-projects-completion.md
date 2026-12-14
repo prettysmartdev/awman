@@ -127,4 +127,5 @@ use projects with workers and remote daemons.
 Update `docs/07-configuration.md` (Managing projects; remove the raw daemon-API workaround and the
 manual lease-removal step), `docs/03-agent-sessions.md`, `docs/05-workflows.md`,
 `docs/09-api-and-remote-mode.md` (project routes, admissions), `docs/14-command-reference.md`
-(regenerated), `docs/02-using-the-tui.md`, `docs/20-webapp.md`.
+(regenerated), `docs/02-using-the-tui.md`, and the former web app guide
+(removed by WI 0156).

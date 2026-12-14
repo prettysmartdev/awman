@@ -7,6 +7,10 @@
 - **Project skills are not tied to `.claude/skills`.** awman uses `skills.setupDir`, then the folders the agent scans, then `.agents/skills`.
 - **Pi example.** `awman new agent pi --from pi`, and custom agents can declare `settings.repo_skill_discovery`.
 
+## Changes
+
+- The prerelease web app and its browser-only daemon features have been removed. `awman link` no longer approves browser codes (`awman link web-…` now fails with an explanation); `awman link <server-url>` still links a work server. The daemon API routes that only the web app used are gone: `/v1/browser-links*`, `/v1/browsers*`, `/v1/browser-tickets`, `/v1/browser-reauth/*`, `/v1/engine/launch_contexts*`, `/v1/engine/catalogue` and `/v1/engine/prompts`, with their capabilities and the `browsers.*` and `launch_contexts.*` actions of `awman daemon api`. See the upgrade notes for existing `loopback` listener configuration.
+
 ## Fixes
 
 - Fixed a custom agent such as Pi being refused in a named project whose repository has `.agents/skills`.
@@ -19,6 +23,9 @@
 
 - With primary-repository setup, `.claude/skills` no longer has special priority. If your project's skills live there and you use `codex` or `antigravity`, explicitly select it by setting `skills.setupDir` to `.claude/skills`.
 - Queued project jobs are refused when the folder selected this way exists, which can include `.agents/skills`.
+- An existing global `daemon.network.listeners.loopback` config block loads with one warning and is ignored; it does not start a listener.
+- A custom listener with the removed `loopback_http` transport is ignored the same way, as is `allowedOrigins` on any listener. awman drops these entries the next time it writes the global config, and the listener name `loopback` stays reserved.
+- The daemon deletes the web app's leftover `$HOME/.awman/daemon/browser_grants.json` and `launch_contexts.json` when it starts.
 - A stale `index.lock` or `HEAD.lock` that earlier versions overwrote past now has to be removed before awman can publish to that repository.
 
 ---

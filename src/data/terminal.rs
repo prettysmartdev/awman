@@ -468,10 +468,7 @@ mod history_frame_tests {
     use super::*;
 
     fn fixture() -> serde_json::Value {
-        serde_json::from_str(include_str!(
-            "../../web/test/lib/fixtures/terminal-frames.json"
-        ))
-        .unwrap()
+        serde_json::from_str(include_str!("../../tests/fixtures/terminal-frames.json")).unwrap()
     }
 
     #[test]
@@ -523,10 +520,7 @@ mod history_frame_tests {
 mod automation_frame_tests {
     use super::*;
     fn fixture() -> serde_json::Value {
-        serde_json::from_str(include_str!(
-            "../../web/test/lib/fixtures/terminal-frames.json"
-        ))
-        .unwrap()
+        serde_json::from_str(include_str!("../../tests/fixtures/terminal-frames.json")).unwrap()
     }
     #[test]
     fn shared_v1_frames_round_trip_and_reject_malformed_identity() {
@@ -567,25 +561,6 @@ mod automation_frame_tests {
         assert!(state.get("snapshot").is_none());
         assert!(state.get("automation").is_none());
         assert!(state.get("execution_id").is_some());
-        let types = include_str!("../../web/src/lib/client/types.ts");
-        let matrix = include_str!("../../web/acceptance/action-matrix.json");
-        for frame in [
-            "automation_state",
-            "turn_accepted",
-            "turn_result",
-            "execution_closed",
-            "execution_replaced",
-            "operation_error",
-            "submit_turn",
-            "close_execution",
-        ] {
-            assert!(matrix.contains(&format!("term.{frame}")));
-        }
-        for direction in ["server", "client"] {
-            for frame in fixture[direction].as_array().unwrap() {
-                assert!(types.contains(&format!("'{}'", frame["type"].as_str().unwrap())));
-            }
-        }
     }
     #[test]
     fn uuid_comparison_is_by_value_and_counters_do_not_wrap() {

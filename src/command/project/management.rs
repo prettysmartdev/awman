@@ -363,7 +363,7 @@ impl ProjectManageCommand {
     }
 
     /// Run the request. Owner-local only: a dispatcher without the local
-    /// owner's project authority (a browser, an API-admitted session) is
+    /// owner's project authority (an API-key frontend, an API-admitted session) is
     /// refused before anything is read.
     pub fn run(&self) -> Result<ProjectManageView, CommandError> {
         if !self.local_owner {

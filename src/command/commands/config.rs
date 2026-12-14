@@ -841,7 +841,7 @@ impl Command for ConfigCommand {
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
         // Security review M5: reading or writing a project by name is a
-        // local-owner action; a web primary or an API-admitted session may
+        // local-owner action; an API-admitted session may
         // only use the project it was admitted to (through its own tab).
         let targets_project = self.project_name.is_some()
             || matches!(
@@ -1074,8 +1074,8 @@ mod project_authority_tests {
         }
     }
 
-    /// Security review M5: without the local owner's project authority (a web
-    /// primary or an API-admitted session), `config set/unset --project`
+    /// Security review M5: without the local owner's project authority (an
+    /// API-admitted session), `config set/unset --project`
     /// is refused before any project is looked up or written.
     #[tokio::test]
     async fn project_targets_require_the_local_owner() {

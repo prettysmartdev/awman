@@ -10,9 +10,9 @@ use std::{
     process::{Command, ExitCode},
 };
 
-/// Path components that are never linted: build output, VCS data, node
-/// dependencies, vendored upstream trees and vendored upstream trees.
-const SKIP_COMPONENTS: [&str; 4] = ["target", ".git", "node_modules", "third_party"];
+/// Path components that are never linted: build output, VCS data and vendored
+/// upstream trees.
+const SKIP_COMPONENTS: [&str; 3] = ["target", ".git", "third_party"];
 
 pub fn skipped(path: &Path) -> bool {
     path.components()
@@ -173,7 +173,6 @@ mod tests {
     fn vendored_trees_are_skipped_but_test_scripts_are_linted() {
         assert!(skipped(Path::new("third_party/x/build.sh")));
         assert!(!skipped(Path::new("tests/guest/support/mount-contract.sh")));
-        assert!(skipped(Path::new("web/node_modules/y/z.sh")));
         assert!(!skipped(Path::new("tools/install.sh")));
     }
 

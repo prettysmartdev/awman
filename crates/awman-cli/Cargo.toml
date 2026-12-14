@@ -102,6 +102,8 @@ ring = { workspace = true }
 rustls = { workspace = true }
 async-trait = { workspace = true }
 futures-util = { workspace = true }
+# The engine frontend socket contract is driven with raw WebSocket frames.
+tokio-tungstenite = { workspace = true }
 nix = { workspace = true, features = ["signal", "process", "fs", "poll", "user"] }
 libc = { workspace = true }
 # WI 0144 test infrastructure (the support crate never depends on awman).

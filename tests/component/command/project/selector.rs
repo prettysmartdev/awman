@@ -137,8 +137,7 @@ async fn the_selector_honours_membership_and_local_owner_authority() {
         Some(shop.metadata.id)
     );
 
-    // A dispatcher with a browser's launch-context roots is not the local
-    // owner, even when the roots cover every binding.
+    // A dispatcher for an API-key frontend is not the local owner.
     let session = shared(w.default_session(&w.api));
     let engines = Engines::for_env(w.env.clone()).unwrap();
     let bus = EventBus::new(256);
@@ -150,7 +149,7 @@ async fn the_selector_honours_membership_and_local_owner_authority() {
         ApiDispatchFrontend::for_frontend("exec prompt", &argv, bus.sender(), FrontendKind::Cli)
             .deferring_done();
     let error = Dispatch::new(frontend, session.clone(), engines)
-        .with_project_roots(Some(vec![w.api.clone(), w.web.clone()]))
+        .with_project_api_key(true)
         .run_command(&["exec", "prompt"])
         .await
         .unwrap_err();

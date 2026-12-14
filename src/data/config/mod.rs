@@ -26,6 +26,7 @@ pub mod overlays;
 pub mod overrides;
 pub mod remote;
 pub mod resolved_builtin;
+pub mod retired;
 pub mod runtime;
 pub mod show;
 pub mod squad;

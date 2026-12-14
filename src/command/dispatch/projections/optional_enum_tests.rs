@@ -314,12 +314,9 @@ fn clap_uses_the_same_syntax() {
 }
 
 #[test]
-fn the_reference_and_web_catalogue_describe_the_optional_value() {
+fn the_reference_describes_the_optional_value() {
     let reference = CommandCatalogue::get().markdown_reference();
     assert!(reference.contains(
         "| `--automation` | enum, optional (`=value` only; bare = `auto`): auto, require_full |"
     ));
-    let web = crate::command::daemon_api::web_projections::catalogue().to_string();
-    assert!(web.contains("\"optional_enum\""));
-    assert!(web.contains("\"missing\":\"auto\""));
 }

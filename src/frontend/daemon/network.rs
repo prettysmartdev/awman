@@ -1,7 +1,7 @@
 //! Independent network hosts following Layer 2's named desired state.
 use crate::command::daemon_api::DaemonApi;
 use crate::command::daemon_runtime::{network::ListenerDesired, DaemonRuntime};
-use crate::data::config::network::{binds_overlap, ListenerTransport};
+use crate::data::config::network::binds_overlap;
 use crate::frontend::api::routes::{build_router_for_listener, ListenerPolicy};
 use std::{collections::HashMap, sync::Arc};
 use tokio_util::sync::CancellationToken;
@@ -10,7 +10,7 @@ mod connections;
 pub struct NetworkListener(tokio::task::JoinHandle<()>);
 struct Bound {
     desired: ListenerDesired,
-    tls: Option<axum_server::tls_rustls::RustlsConfig>,
+    tls: axum_server::tls_rustls::RustlsConfig,
     handle: axum_server::Handle<std::net::SocketAddr>,
     streams: CancellationToken,
     clients: Arc<std::sync::atomic::AtomicUsize>,
@@ -73,9 +73,7 @@ impl NetworkListener {
                         if current.desired.tls != l.tls {
                             match l.tls_server_config() {
                                 Ok(config) => {
-                                    if let Some(tls) = &current.tls {
-                                        tls.reload_from_config(config);
-                                    }
+                                    current.tls.reload_from_config(config);
                                     current.desired = l.clone();
                                     effects.push(crate::command::daemon_api::core::ReloadEffect::CertificateReloaded { listener: name.clone() });
                                 }
@@ -104,11 +102,6 @@ impl NetworkListener {
                             .await
                             .map_err(|e| e.to_string())?
                             .collect::<Vec<_>>();
-                        if l.transport == ListenerTransport::LoopbackHttp
-                            && addresses.iter().any(|a| !a.ip().is_loopback())
-                        {
-                            return Err("loopback_http resolved to a non-loopback address".into());
-                        }
                         let listener = std::net::TcpListener::bind(addresses.as_slice())
                             .map_err(|e| e.to_string())?;
                         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -123,33 +116,18 @@ impl NetworkListener {
                         .layer(axum::Extension(streams.clone()));
                         let service =
                             router.into_make_service_with_connect_info::<std::net::SocketAddr>();
-                        let (tls, task) = match l.transport {
-                            ListenerTransport::Tls => {
-                                let tls = axum_server::tls_rustls::RustlsConfig::from_config(
-                                    l.tls_server_config().map_err(|e| e.to_string())?,
-                                );
-                                let server = axum_server::from_tcp_rustls(listener, tls.clone())
-                                    .map_err(|e| e.to_string())?
-                                    .handle(handle.clone())
-                                    .map(|inner| connections::CountingAcceptor {
-                                        inner,
-                                        clients: clients.clone(),
-                                        closed: streams.clone(),
-                                    });
-                                (Some(tls), tokio::spawn(server.serve(service)))
-                            }
-                            ListenerTransport::LoopbackHttp => {
-                                let server = axum_server::from_tcp(listener)
-                                    .map_err(|e| e.to_string())?
-                                    .handle(handle.clone())
-                                    .map(|inner| connections::CountingAcceptor {
-                                        inner,
-                                        clients: clients.clone(),
-                                        closed: streams.clone(),
-                                    });
-                                (None, tokio::spawn(server.serve(service)))
-                            }
-                        };
+                        let tls = axum_server::tls_rustls::RustlsConfig::from_config(
+                            l.tls_server_config().map_err(|e| e.to_string())?,
+                        );
+                        let server = axum_server::from_tcp_rustls(listener, tls.clone())
+                            .map_err(|e| e.to_string())?
+                            .handle(handle.clone())
+                            .map(|inner| connections::CountingAcceptor {
+                                inner,
+                                clients: clients.clone(),
+                                closed: streams.clone(),
+                            });
+                        let task = tokio::spawn(server.serve(service));
                         runtime.report_listener_bound(name, addr);
                         Ok::<_, String>(Bound {
                             desired: l.clone(),

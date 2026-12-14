@@ -17,6 +17,7 @@ use crate::data::config::daemon::DaemonConfig;
 use crate::data::config::env::EnvSnapshot;
 use crate::data::config::fields::{self, KeyError};
 use crate::data::config::remote::RemoteConfig;
+use crate::data::config::retired;
 use crate::data::config::runtime::RuntimeConfig;
 use crate::data::config::tui::TuiConfig;
 use crate::data::config::work_items::WorkItemsConfig;
@@ -84,8 +85,14 @@ impl ConfigFile {
     /// Table-driven validation (unknown keys, scope, names, values), then
     /// serde, then semantic checks. `path` names the file in errors.
     pub fn parse(text: &str, kind: FileKind, path: &Path) -> Result<Self, DataError> {
-        let value: serde_json::Value =
+        let mut value: serde_json::Value =
             serde_json::from_str(text).map_err(|e| DataError::config_parse(path, e))?;
+        if kind == FileKind::Global {
+            let ignored = retired::strip_listener_settings(&mut value);
+            if !ignored.is_empty() {
+                retired::warn_ignored(&ignored);
+            }
+        }
         Self::from_value_at(value, kind, path)
     }
 

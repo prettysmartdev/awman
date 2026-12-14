@@ -349,7 +349,6 @@ pub fn validate(m: &Manifest, today: NaiveDate) -> Result<()> {
                 "boundary-conformance",
                 "boundary-offline",
                 "boundary-templates",
-                "web",
             ]
             .contains(id)
         {

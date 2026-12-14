@@ -850,19 +850,11 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ),
     row(
         "daemon.network.listeners.*.transport",
-        ValueKind::Enum(&["tls", "loopback_http"]),
+        ValueKind::Enum(&["tls"]),
         "\"tls\"",
         Global,
         true,
-        "Listener transport; plain HTTP requires a literal loopback address.",
-    ),
-    row(
-        "daemon.network.listeners.*.allowedOrigins",
-        StringList,
-        "[]",
-        Global,
-        true,
-        "Exact browser origins allowed on this listener.",
+        "Listener transport.",
     ),
     row(
         "daemon.features.squad.enabled",
@@ -1883,9 +1875,6 @@ pub fn validate_value(key: &ConfigKey, value: &Value) -> Result<(), KeyError> {
                         "daemon.network.listeners.*.tlsSans" => {
                             super::network::TlsSan::parse(s).is_ok()
                         }
-                        "daemon.network.listeners.*.allowedOrigins" => {
-                            super::network::BrowserOrigin::parse(s).is_ok()
-                        }
                         "daemon.network.listeners.*.features" => {
                             ["squad", "worker", "engine"].contains(&s)
                         }
@@ -1902,9 +1891,6 @@ pub fn validate_value(key: &ConfigKey, value: &Value) -> Result<(), KeyError> {
             if !ok {
                 let expected = match key.path {
                     "daemon.network.listeners.*.tlsSans" => "a list of DNS names or IP literals",
-                    "daemon.network.listeners.*.allowedOrigins" => {
-                        "exact origin like https://host or http://localhost:3000; no wildcard, null, path or userinfo"
-                    }
                     "daemon.network.listeners.*.features" => {
                         "a list containing only squad, worker, or engine"
                     }
@@ -2186,10 +2172,7 @@ pub fn render_docs_table() -> String {
 /// Map members supplied by the built-in configuration even without a file.
 pub fn builtin_member_names(prefix: &str) -> &'static [&'static str] {
     match prefix {
-        "daemon.network.listeners" => &[
-            super::network::DEFAULT_LISTENER,
-            super::network::LOOPBACK_LISTENER,
-        ],
+        "daemon.network.listeners" => &[super::network::DEFAULT_LISTENER],
         _ => &[],
     }
 }

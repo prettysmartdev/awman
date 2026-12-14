@@ -61,13 +61,6 @@ pub fn outputs(m: &Manifest, plan: &Plan) -> Result<BTreeMap<String, Value>> {
             list.push(entry);
         }
     }
-    if plan
-        .cells
-        .iter()
-        .any(|c| c.selected && c.cell.suite == "web")
-    {
-        jobs.insert("web".into());
-    }
     Ok(BTreeMap::from([
         ("gate".to_string(), Value::String(plan.gate.clone())),
         ("builds".to_string(), json!(builds)),
@@ -125,7 +118,6 @@ mod tests {
             .unwrap()
             .into_iter()
             .map(|t| t.id)
-            .chain(["web".to_string()])
             .collect();
         let planned: BTreeSet<String> = serde_json::from_value(o["jobs"].clone()).unwrap();
         assert!(!planned.is_empty());
@@ -162,13 +154,11 @@ mod tests {
         assert!(jobs.iter().all(|job| !job.contains("macos-arm64-sbx")));
         let shards = o["shards"].as_object().unwrap();
         for job in &jobs {
-            if job != "web" {
-                let entries = shards[job].as_array().unwrap();
-                assert!(!entries.is_empty());
-                assert!(entries
-                    .iter()
-                    .all(|e| !e["suites"].as_str().unwrap().is_empty()));
-            }
+            let entries = shards[job].as_array().unwrap();
+            assert!(!entries.is_empty());
+            assert!(entries
+                .iter()
+                .all(|e| !e["suites"].as_str().unwrap().is_empty()));
         }
     }
     #[test]

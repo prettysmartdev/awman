@@ -154,12 +154,6 @@ impl DaemonRuntime {
                 return Err(error);
             }
         };
-        let previous_network = self.config().daemon().network;
-        self.network
-            .revoke_browser_grants(network::browser_revocations_between(
-                &previous_network,
-                &settings.network,
-            ));
         self.squad_feature
             .apply_settings(settings.squad.clone())
             .await;

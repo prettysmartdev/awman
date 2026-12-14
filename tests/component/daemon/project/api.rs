@@ -48,7 +48,7 @@ fn legacy_payloads_without_project_fields_mean_default() {
     // A legacy Hello (no capability field) is still the only Hello shape:
     // unknown fields stay refused, so a new frontend never adds them.
     let hello = json!({
-        "type": "hello", "protocol": FRONTEND_SUBPROTOCOL, "build": "x", "kind": "web",
+        "type": "hello", "protocol": FRONTEND_SUBPROTOCOL, "build": "x", "kind": "tui",
         "role": "primary", "annotations": {}, "term_size": {"cols": 80, "rows": 24},
         "view": null, "resume": null
     });
@@ -246,7 +246,6 @@ fn hello(
         cwd: sandbox.work(),
         argv: vec!["awman".into()],
         env: env.to_hello_env(),
-        launch_context: None,
         term_size: TermSize { cols: 80, rows: 24 },
         stdin_is_tty: false,
         stdout_is_tty: false,
@@ -531,7 +530,6 @@ async fn api_key_frontends_never_get_local_owner_project_authority() {
             keyed,
             hello(&sandbox, FrontendKindWire::Cli, FrontendRole::Primary),
             ktx,
-            None,
             true,
         )
         .await

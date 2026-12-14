@@ -1,7 +1,7 @@
 //! Project action projection: which management actions a caller may be
 //! offered for a project, with contextual help (WI 0118, F11).
 //!
-//! The TUI and browser render exactly this projection (key hints, buttons,
+//! The TUI and other frontends render exactly this projection (key hints, buttons,
 //! owner-shell guidance); they never decide availability themselves. Its help
 //! text is complete and names fixes only as `awman` commands, so frontends
 //! show it as is and use the unavailable reason only to disable the action.
@@ -18,8 +18,6 @@ use crate::data::project::{
 pub enum ActionCaller {
     /// The local owner (CLI or TUI on this machine).
     LocalOwner,
-    /// A browser primary acting within its launch-context roots.
-    Browser,
     /// An API-key caller.
     ApiKey,
     /// Any read-only observer (every secondary frontend).
@@ -82,7 +80,7 @@ pub struct ProjectActions {
     open_sessions: usize,
 }
 
-/// The owner-shell guidance a browser or API-key caller sees.
+/// The owner-shell guidance an API-key caller sees.
 fn owner_shell(command: &str) -> String {
     format!("Only the local owner can do this: run `awman project {command}` on the machine that owns the project.")
 }
@@ -98,25 +96,21 @@ impl ProjectActions {
     }
 
     /// The caller an instance projection is built for: the local owner, or a
-    /// browser primary limited to its launch-context roots.
+    /// non-owner limited to the roots it may see.
     pub fn for_authorizer(authorizer: &super::session::BindingAuthorizer<'_>) -> Self {
         use super::session::BindingAuthorizer;
         let caller = match authorizer {
             BindingAuthorizer::LocalOwner => ActionCaller::LocalOwner,
-            BindingAuthorizer::LaunchContext { .. } => ActionCaller::Browser,
-            BindingAuthorizer::ApiPolicy { .. } | BindingAuthorizer::Pinned { .. } => {
-                ActionCaller::ApiKey
-            }
+            BindingAuthorizer::ApiKeyFrontend
+            | BindingAuthorizer::ApiPolicy { .. }
+            | BindingAuthorizer::Pinned { .. } => ActionCaller::ApiKey,
         };
         let mut this = Self::new(caller);
         if !authorizer.is_local_owner() {
             // Resolve the visible roots once; a non-owner never edits a
             // project it cannot see completely.
             let roots: Vec<std::path::PathBuf> = match authorizer {
-                BindingAuthorizer::LaunchContext { roots } => roots
-                    .iter()
-                    .map(|r| r.canonicalize().unwrap_or_else(|_| r.clone()))
-                    .collect(),
+                BindingAuthorizer::ApiKeyFrontend => vec![],
                 BindingAuthorizer::ApiPolicy { policy, .. } => policy
                     .workdirs
                     .iter()
@@ -287,7 +281,7 @@ pub fn decide(
     // Ordinary project configuration (owner-only).
     actions.push(match caller {
         ActionCaller::Observer => state(A::EditConfig, Some(U::Observer), "Settings", observer_hint()),
-        ActionCaller::Browser | ActionCaller::ApiKey => state(
+        ActionCaller::ApiKey => state(
             A::EditConfig,
             Some(U::OwnerOnly),
             "Settings",
@@ -316,13 +310,13 @@ pub fn decide(
     // Approval (owner-only).
     actions.push(match caller {
         ActionCaller::Observer => state(A::Approve, Some(U::Observer), "Approve", observer_hint()),
-        ActionCaller::Browser | ActionCaller::ApiKey if approved => state(
+        ActionCaller::ApiKey if approved => state(
             A::Approve,
             Some(U::NotApplicable),
             "Approve",
             "This project is approved.".into(),
         ),
-        ActionCaller::Browser | ActionCaller::ApiKey => state(
+        ActionCaller::ApiKey => state(
             A::Approve,
             Some(U::OwnerOnly),
             "Approve",
@@ -346,7 +340,7 @@ pub fn decide(
     let in_use = uses.unknown || uses.open_sessions > 0 || uses.lifecycle_uses > 0;
     actions.push(match caller {
         ActionCaller::Observer => state(A::Delete, Some(U::Observer), "Delete", observer_hint()),
-        ActionCaller::Browser | ActionCaller::ApiKey => state(
+        ActionCaller::ApiKey => state(
             A::Delete,
             Some(U::OwnerOnly),
             "Delete",
@@ -437,9 +431,9 @@ mod tests {
     }
 
     #[test]
-    fn a_browser_gets_owner_shell_guidance_and_no_owner_only_action() {
+    fn an_api_key_gets_owner_shell_guidance_and_no_owner_only_action() {
         let p = decide(
-            ActionCaller::Browser,
+            ActionCaller::ApiKey,
             false,
             true,
             "My Shop",
@@ -541,7 +535,7 @@ mod tests {
     #[test]
     fn a_project_the_caller_cannot_fully_see_offers_nothing() {
         let p = decide(
-            ActionCaller::Browser,
+            ActionCaller::ApiKey,
             true,
             false,
             "S",

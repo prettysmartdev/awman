@@ -2,8 +2,6 @@ mod lifecycle;
 
 mod api;
 mod automation_routes;
-mod browser;
-mod browser_reauth;
 mod git_results;
 mod init_api;
 mod read_only_status;

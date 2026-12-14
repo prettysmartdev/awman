@@ -46,10 +46,8 @@ impl OwnerEventLog for NoLog {
 }
 
 fn fixture_snapshot() -> AutomationSnapshot {
-    let fx: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../web/test/lib/fixtures/terminal-frames.json"
-    ))
-    .unwrap();
+    let fx: serde_json::Value =
+        serde_json::from_str(include_str!("../../fixtures/terminal-frames.json")).unwrap();
     serde_json::from_value(fx["automation_examples"]["snapshot"].clone()).unwrap()
 }
 
@@ -843,19 +841,19 @@ async fn unauthorized_viewers_cannot_submit_and_manual_input_follows_the_state_t
     );
     rig.osc_state("state=idle");
     let mut network = ViewerIdentity::local();
-    network.origin = awman::data::daemon_state::RequestOrigin::Browser;
-    let mut browser = rig
+    network.origin = awman::data::daemon_state::RequestOrigin::Network;
+    let mut network_viewer = rig
         .ops
         .open(rig.terminal.as_ref().unwrap(), network)
         .unwrap();
     let r = rig.submit(
-        &mut browser,
+        &mut network_viewer,
         uuid::Uuid::new_v4(),
         rig.state().revision,
         "x",
     );
     assert_eq!(refusal(&r), Some(codes::INPUT_NOT_ALLOWED));
-    drop(browser);
+    drop(network_viewer);
     let mut session = rig.session();
     // Without the grant: input_not_allowed.
     let r = rig.submit(

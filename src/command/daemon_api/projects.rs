@@ -2,9 +2,8 @@
 //! decodes requests and maps `ProjectOpError::http_status`; every decision
 //! is made by [`ProjectOperations`].
 //!
-//! Callers: the owner (local socket) is the local owner; a browser primary
-//! may bind only directories inside the daemon's launch contexts; an API key
-//! may bind only directories its worker workdir policy admits. Approve and
+//! Callers: the owner (local socket) is the local owner; an API key may bind
+//! only directories its worker workdir policy admits. Approve and
 //! delete are local-owner only.
 use crate::data::project::ProjectErrorCode;
 use std::path::PathBuf;
@@ -28,10 +27,6 @@ use crate::engine::git::GitEngine;
 /// Who is calling the HTTP project routes.
 pub enum ProjectCaller {
     Owner,
-    /// Browser: the daemon's launch-context roots.
-    Browser {
-        roots: Vec<PathBuf>,
-    },
     /// API key: the worker's workdir allowlist.
     ApiKey {
         workdirs: Vec<PathBuf>,
@@ -118,7 +113,6 @@ impl<'a> ProjectsApi<'a> {
         let policy;
         let authorizer = match &self.caller {
             ProjectCaller::Owner => BindingAuthorizer::LocalOwner,
-            ProjectCaller::Browser { roots } => BindingAuthorizer::LaunchContext { roots },
             ProjectCaller::ApiKey {
                 workdirs,
                 workdir_roots,

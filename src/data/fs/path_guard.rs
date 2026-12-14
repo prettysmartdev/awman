@@ -151,3 +151,29 @@ pub(crate) fn canonicalize_lenient(path: &Path) -> PathBuf {
     }
     resolved
 }
+
+/// Whether `root` overlaps a protected host location: awman's data and
+/// config homes or a credential directory under the user's home. The rule is
+/// bidirectional, like settings mounts: a protected location and every one of
+/// its ancestors are refused. Missing protected leaves are still resolved
+/// through symlinks.
+pub fn protected_root(root: &Path, env: &crate::data::config::env::EnvSnapshot) -> bool {
+    let mut protected = vec![];
+    if let Some(home) = env.home_dir() {
+        protected.extend(
+            crate::data::config::agent_definition::HOST_DIR_DENY_LIST
+                .iter()
+                .map(|dir| home.join(dir)),
+        );
+    }
+    if let Ok(data) = super::data_paths::data_home(env) {
+        protected.push(data.into());
+    }
+    if let Ok(config) = super::data_paths::config_home(env) {
+        protected.push(config);
+    }
+    protected
+        .iter()
+        .map(|p| canonicalize_lenient(p))
+        .any(|p| root.starts_with(&p) || p.starts_with(root))
+}

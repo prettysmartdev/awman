@@ -57,16 +57,6 @@ impl AccessPolicy {
         }
         match viewer.listener {
             CommandListener::Local => true,
-            // A browser viewer on a browser listener is an instance frontend,
-            // not a remote network viewer: `remoteInput` does not gate it (D13).
-            CommandListener::Network
-                if matches!(
-                    viewer.principal,
-                    crate::data::daemon_state::Principal::Browser { .. }
-                ) =>
-            {
-                true
-            }
             CommandListener::Network => {
                 self.remote_input
                     && record.allow_remote_input

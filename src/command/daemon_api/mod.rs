@@ -1,5 +1,4 @@
 //! Resource operations shared by the daemon transports and clients.
-pub mod browser;
 pub mod capabilities;
 pub mod command_context;
 pub mod contexts;
@@ -53,5 +52,3 @@ impl DaemonApi {
         self.runtime.grants()
     }
 }
-
-pub mod web_projections;
