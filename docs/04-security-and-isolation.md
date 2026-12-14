@@ -201,6 +201,8 @@ Overlays extend the base isolation model: they are the *only* supported way to g
 
 **What an overlay can and cannot reach.** With overlays in play, the agent can access your Git repo **plus exactly the listed overlay directories, variables, and skills** — nothing more. There is no wildcard that exposes the host filesystem, and no overlay type that grants a shell on the host.
 
+**Skills and your repositories.** awman never hides folders in a mounted repository, so an agent can discover skills in any repository it can read. Skill name collisions [warn rather than block](03-agent-sessions.md#skill-collisions-and-warnings); an agent can already read every file in a mounted repository, so treat skills in repositories you do not trust the way you treat their code.
+
 **Read-only by default.** `dir()` mounts default to `:ro` when no permission is given. Only use `:rw` when the agent genuinely has to write there, and only with agent images you trust. Skills overlays are **always** mounted read-only regardless of source, so an agent can never modify a skill file.
 
 **Missing paths fail closed.** If an overlay's host path does not exist at launch, awman stops before starting any container, rather than letting the runtime create an empty mount source:

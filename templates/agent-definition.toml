@@ -45,6 +45,7 @@ command = ["agent"] # required argv entrypoint; no shell
 [settings]
 # host_dir = ".agent" # private copy from host $HOME; deny-list applies; no write-back
 # skills_dir = ".agent/skills" # relative to container $HOME
+# repo_skill_discovery = [".agents/skills"] # repository-relative folders the CLI scans; used for setup selection and warnings
 
 # Named projects work with no declaration here. Uncomment only to change that.
 # [workspace]

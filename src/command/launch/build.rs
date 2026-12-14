@@ -205,6 +205,12 @@ fn resolve_and_build<E: From<EngineError>>(
         None => resolved,
     };
     check(engines, &resolved)?;
+    if let ResolvedAgentOptions::Container(options) = &resolved {
+        let warnings: std::collections::BTreeSet<_> = options.skill_warnings.iter().collect();
+        for warning in warnings {
+            reports.write_message(warning.to_user_message());
+        }
+    }
     for note in LaunchPolicy::launch_notices(&agent, &run_opts) {
         reports.write_message(match step {
             Some(step) => UserMessage {

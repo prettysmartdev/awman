@@ -33,9 +33,25 @@ fn fixture_for(
     awman::command::session_create::SessionCreatePolicy,
     Arc<super::chat_exec::Runtime>,
 ) {
-    let mut f = super::launch_plan::fixture(s, true, false);
+    fixture_with_setup(s, docker_adapter, true, None)
+}
+fn fixture_with_setup(
+    s: &awman_test_support::TestSandbox,
+    docker_adapter: bool,
+    project_owned: bool,
+    setup_dir: Option<&str>,
+) -> (
+    WorkerApi,
+    awman::data::session::Session,
+    awman::command::session_create::SessionCreatePolicy,
+    Arc<super::chat_exec::Runtime>,
+) {
+    let mut f = super::launch_plan::fixture(s, project_owned, false);
     let roots: Vec<_> = f.pin.bindings.iter().map(|b| b.host_root.clone()).collect();
-    let config = serde_json::json!({"agents":{"default":"codex","auth":{"mode":"none","refresh":{"enabled":false}}},"daemon":{"features":{"worker":{"enabled":true,"push":{"enabled":true,"workDirs":{"allow":roots}}}}}});
+    let mut config = serde_json::json!({"agents":{"default":"codex","auth":{"mode":"none","refresh":{"enabled":false}}},"daemon":{"features":{"worker":{"enabled":true,"push":{"enabled":true,"workDirs":{"allow":roots}}}}}});
+    if let Some(dir) = setup_dir {
+        config["skills"] = serde_json::json!({"setupDir": dir});
+    }
     let path = awman::data::config::file::global_config_path(&f.env).unwrap();
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     f.session.reload_config().unwrap();
@@ -430,85 +446,173 @@ async fn live_keychain_delivery_is_refused_at_issue() {
 /// issued must stop the job, at dequeue and again at launch.
 #[tokio::test]
 async fn a_skill_added_after_admission_never_reaches_a_queued_agent() {
-    let s = crate::support::sandbox(
+    for (owned, configured, folder) in [
+        (true, None, ".awman/skills"),
+        (false, None, ".codex/skills"),
+        (false, None, ".agents/skills"),
+        (false, Some("team/skills"), "team/skills"),
+    ] {
+        let s = crate::support::sandbox(
         "command::project::admission::a_skill_added_after_admission_never_reaches_a_queued_agent",
     );
-    let (api, seed, policy, runtime) = fixture(&s);
-    let project = seed.project().unwrap().project_id;
-    let codex = awman::data::session::AgentName::new("codex").unwrap();
-    let skills = awman::data::fs::SkillDirs::from_setup_root(
-        seed.env(),
-        &seed.project().unwrap().setup_root,
-    )
-    .unwrap()
-    .repo_dir()
-    .unwrap();
-    let add_skill = || {
-        std::fs::create_dir_all(skills.join("late")).unwrap();
-        std::fs::write(skills.join("late/SKILL.md"), "added after admission").unwrap();
-    };
+        let (api, seed, policy, runtime) = fixture_with_setup(&s, false, owned, configured);
+        let project = seed.project().unwrap().project_id;
+        let codex = awman::data::session::AgentName::new("codex").unwrap();
+        // Expected paths are independent of the selector being protected.
+        let skills = seed.project().unwrap().setup_root.path().join(folder);
+        let assert_refused = |error: awman::command::error::CommandError| {
+            assert_eq!(
+                error.code(),
+                "project_admission_unsupported",
+                "{owned}/{folder}: {error}"
+            );
+            assert!(
+                error
+                    .to_string()
+                    .contains("queued project skills require frozen delivery"),
+                "{owned}/{folder}: {error}"
+            );
+        };
+        let add_skill = || {
+            std::fs::create_dir_all(skills.join("late")).unwrap();
+            std::fs::write(skills.join("late/SKILL.md"), "added after admission").unwrap();
+        };
 
-    let mut commands = Vec::new();
-    for _ in 0..2 {
-        let issued = service().issue(&api, project, request()).await.unwrap();
-        let job = service()
-            .enqueue(&api, project, enqueue(issued.admission_token))
-            .await
+        let mut commands = Vec::new();
+        for _ in 0..2 {
+            let issued = service().issue(&api, project, request()).await.unwrap();
+            let job = service()
+                .enqueue(&api, project, enqueue(issued.admission_token))
+                .await
+                .unwrap();
+            commands.push(
+                api.store
+                    .get_command(job["id"].as_str().unwrap())
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        // Added after dequeue, before the launch resolves its options.
+        let admitted = dequeue(&seed, &api.engines, &policy, &commands[0])
+            .unwrap()
             .unwrap();
-        commands.push(
-            api.store
-                .get_command(job["id"].as_str().unwrap())
-                .unwrap()
+        add_skill();
+        assert_refused(admitted.recheck_launch(&api.engines, &codex).unwrap_err());
+        let built = awman::command::project::admission::queue::build(
+            admitted,
+            &commands[0],
+            api.engines.clone(),
+            Default::default(),
+            api.paths
+                .command_output_dir(&commands[0].session_id, &commands[0].id),
+            awman::command::dispatch::catalogue::FrontendKind::Daemon {
+                feature: awman::data::daemon_state::FeatureName::Worker,
+                listener: awman::data::daemon_state::CommandListener::Local,
+            },
+        )
+        .unwrap();
+        assert_refused(
+            built
+                .run_with_frontend(super::chat_exec::frontend("exec prompt"))
+                .await
+                .unwrap_err(),
+        );
+        // Added while the job waited in the queue.
+        assert_refused(
+            dequeue(&seed, &api.engines, &policy, &commands[1])
+                .err()
                 .unwrap(),
         );
+        // And a new admission is refused while the directory exists.
+        assert_refused(service().issue(&api, project, request()).await.unwrap_err());
+        // Folder presence itself is unfrozen, including an empty selection.
+        std::fs::remove_dir_all(&skills).unwrap();
+        std::fs::create_dir_all(&skills).unwrap();
+        assert_refused(service().issue(&api, project, request()).await.unwrap_err());
+        assert!(runtime.launches.lock().unwrap().is_empty());
     }
-    // Added after dequeue, before the launch resolves its options.
-    let admitted = dequeue(&seed, &api.engines, &policy, &commands[0])
+}
+
+/// WI 0160: a skill folder the agent merely discovers in a bound repository
+/// is not awman's delivery, so it never refuses a queued job: issue,
+/// enqueue, dequeue and the launch recheck proceed, even when the folder
+/// appears after admission, and the launch reports it. The selected
+/// (frozen) source keeps its admission rule (see the test above).
+#[tokio::test]
+async fn a_discovered_repository_skill_folder_never_refuses_a_queued_job() {
+    use awman::data::skill_warning::{SkillOutcome, SkillWarningKind};
+    let s = crate::support::sandbox(
+        "command::project::admission::a_discovered_repository_skill_folder_never_refuses_a_queued_job",
+    );
+    let (api, seed, policy, runtime) = fixture(&s);
+    let pin = seed.project().unwrap().clone();
+    let codex = awman::data::session::AgentName::new("codex").unwrap();
+    let put = |folder: &std::path::Path, name: &str| {
+        std::fs::create_dir_all(folder.join(name)).unwrap();
+        std::fs::write(folder.join(name).join("SKILL.md"), "SENTINEL-BODY-0160").unwrap();
+    };
+    for binding in &pin.bindings {
+        put(&binding.host_root.join(".agents/skills"), "discovered");
+    }
+    let issued = service()
+        .issue(&api, pin.project_id, request())
+        .await
+        .unwrap();
+    let job = service()
+        .enqueue(&api, pin.project_id, enqueue(issued.admission_token))
+        .await
+        .unwrap();
+    let command = api
+        .store
+        .get_command(job["id"].as_str().unwrap())
         .unwrap()
         .unwrap();
-    add_skill();
-    assert_eq!(
-        admitted
-            .recheck_launch(&api.engines, &codex)
-            .unwrap_err()
-            .code(),
-        "project_admission_unsupported"
-    );
+    // A further folder appears while the job waits.
+    for binding in &pin.bindings {
+        put(&binding.host_root.join(".codex/skills"), "late");
+    }
+    let admitted = dequeue(&seed, &api.engines, &policy, &command)
+        .unwrap()
+        .unwrap();
+    admitted.recheck_launch(&api.engines, &codex).unwrap();
     let built = awman::command::project::admission::queue::build(
         admitted,
-        &commands[0],
+        &command,
         api.engines.clone(),
         Default::default(),
         api.paths
-            .command_output_dir(&commands[0].session_id, &commands[0].id),
+            .command_output_dir(&command.session_id, &command.id),
         awman::command::dispatch::catalogue::FrontendKind::Daemon {
             feature: awman::data::daemon_state::FeatureName::Worker,
             listener: awman::data::daemon_state::CommandListener::Local,
         },
     )
     .unwrap();
-    assert!(built
+    let error = built
         .run_with_frontend(super::chat_exec::frontend("exec prompt"))
         .await
-        .is_err());
-    // Added while the job waited in the queue.
-    assert_eq!(
-        dequeue(&seed, &api.engines, &policy, &commands[1])
-            .err()
-            .unwrap()
-            .code(),
-        "project_admission_unsupported"
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("captured project launch"),
+        "{error}"
     );
-    // And a new admission is refused while the directory exists.
-    assert_eq!(
-        service()
-            .issue(&api, project, request())
-            .await
-            .unwrap_err()
-            .code(),
-        "project_admission_unsupported"
-    );
-    assert!(runtime.launches.lock().unwrap().is_empty());
+    let launches = runtime.launches.lock().unwrap();
+    assert_eq!(launches.len(), 1);
+    for binding in &pin.bindings {
+        for folder in [".agents/skills", ".codex/skills"] {
+            let path = binding.host_root.join(folder);
+            let warning = launches[0]
+                .skill_warnings
+                .iter()
+                .find(|w| {
+                    w.kind == SkillWarningKind::RepositoryDiscovery
+                        && w.other.as_ref().is_some_and(|o| o.path == path)
+                })
+                .unwrap_or_else(|| panic!("{}: {:#?}", path.display(), launches[0].skill_warnings));
+            assert_eq!(warning.outcome, SkillOutcome::AgentDecides);
+            assert!(!warning.text().contains("SENTINEL-BODY-0160"));
+        }
+    }
 }
 
 /// Deliveries that are not frozen into the snapshot refuse admission outright.

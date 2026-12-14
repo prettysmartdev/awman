@@ -1,14 +1,24 @@
-//! #141 through the production chat/exec launch path; runtime creation is recorded.
+//! #141 and #160 through the production chat/exec launch path; runtime
+//! creation is recorded. Skill collisions warn and never refuse, and no
+//! repository folder is ever masked.
 use super::*;
 use crate::command::project::journeys::World;
 use awman::{
     command::dispatch::catalogue::SessionWorktreeTarget,
-    data::{fs::SkillDirs, message::RecordingMessageSink, project::SetupSource},
+    data::{
+        fs::SkillDirs,
+        message::RecordingMessageSink,
+        project::SetupSource,
+        skill_warning::{SkillOutcome, SkillResolution, SkillSourceKind, SkillWarningKind},
+    },
 };
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
+
+/// Written into every repository skill body; never part of a warning.
+const SENTINEL: &str = "SENTINEL-BODY-0160";
 
 fn put(root: &Path, name: &str, body: &str) {
     std::fs::create_dir_all(root.join(name)).unwrap();
@@ -39,11 +49,70 @@ fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
+/// The definition from issue #160, reduced to what a launch needs: a native
+/// home skills directory and no `repo_skill_discovery` declaration.
+const PI: &str = "schema = 1\ndisplay_name = 'Pi'\n[run]\ncommand = ['pi']\nnon_interactive = '--print'\n[settings]\nskills_dir = '.pi/agent/skills'\n[image]\ninstall = ['true']\n";
+
+/// The minimal #160 layout selects `.agents/skills`; with no competing
+/// folder, an undeclared adapter launches without a false warning.
 #[tokio::test]
-async fn a_project_enabled_custom_agent_without_discovery_knowledge_refuses_before_preparation() {
+async fn an_undeclared_custom_agent_selects_the_only_agents_folder_without_a_false_collision() {
     use crate::command::project::journeys::shared;
     use awman::engine::agent::registry::AgentRegistry;
-    let w = World::new("command::project::chat_exec::skill_delivery::a_project_enabled_custom_agent_without_discovery_knowledge_refuses_before_preparation");
+    let w = World::new("command::project::chat_exec::skill_delivery::an_undeclared_custom_agent_selects_the_only_agents_folder_without_a_false_collision");
+    w.docker.on(&["run"]).read_stdin();
+    put(&w.api.join(".agents/skills"), "guide", SENTINEL);
+    let project = w.create("Only agents skills", SetupSource::PrimaryRepo);
+    let path = w.api.join(".awman/agents/pi.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, PI).unwrap();
+    let name = AgentName::new("pi").unwrap();
+    let untrusted = AgentRegistry::load_untrusted(&w.env, &name, Some(&w.api)).unwrap();
+    AgentRegistry::record_approval(&w.env, untrusted.definition(), Some(&w.api)).unwrap();
+    let ran = w
+        .run(
+            &shared(w.tab(project.metadata.id, None, None)),
+            "chat",
+            &["--agent", "pi", "--headless"],
+        )
+        .await;
+    ran.succeeded();
+    let launch = ran
+        .launches
+        .iter()
+        .find(|l| l.argv.iter().any(|a| a == "pi"))
+        .unwrap();
+    assert!(launch
+        .mounts
+        .iter()
+        .any(|(guest, (_, read_only))| guest.ends_with("/.pi/agent/skills") && *read_only));
+    for guest in launch
+        .mounts
+        .keys()
+        .filter(|guest| guest.starts_with("/workspace/repos/"))
+    {
+        assert!(
+            ["/workspace/repos/api", "/workspace/repos/web"].contains(&guest.as_str()),
+            "unexpected repository overlay: {guest}"
+        );
+    }
+    assert!(!ran.output.contains("skill collision:"), "{}", ran.output);
+    assert!(!ran.output.contains(SENTINEL), "{}", ran.output);
+}
+
+/// With further discoverable folders, the same adapter launches under both
+/// setup sources and every overlay variant, and names the competing paths.
+#[tokio::test]
+async fn a_custom_agent_without_discovery_declaration_launches_with_agents_skills_and_warns() {
+    use crate::command::project::journeys::shared;
+    use awman::engine::agent::registry::AgentRegistry;
+    let w = World::new("command::project::chat_exec::skill_delivery::a_custom_agent_without_discovery_declaration_launches_with_agents_skills_and_warns");
+    w.docker.on(&["run"]).read_stdin();
+    // The reporter's layout: the primary repository's `.agents/skills`, and
+    // further folders the agent discovers on its own.
+    put(&w.api.join(".agents/skills"), "guide", SENTINEL);
+    put(&w.api.join(".claude/skills"), "other", SENTINEL);
+    put(&w.web.join(".pi/skills"), "sibling", SENTINEL);
     for source in [SetupSource::PrimaryRepo, SetupSource::Project] {
         let project = w.create(
             if source == SetupSource::Project {
@@ -54,40 +123,137 @@ async fn a_project_enabled_custom_agent_without_discovery_knowledge_refuses_befo
             source,
         );
         let root = if source == SetupSource::Project {
-            &project.dir
+            put(&project.dir.join(".awman/skills"), "guide", SENTINEL);
+            project.dir.clone()
         } else {
-            &w.api
+            w.api.clone()
         };
         let definition = root.join(".awman/agents/pi.toml");
         std::fs::create_dir_all(definition.parent().unwrap()).unwrap();
-        std::fs::write(&definition, "schema = 1\ndisplay_name = 'Pi'\n[run]\ncommand = ['pi']\nnon_interactive = '--print'\n[image]\ninstall = ['true']\n").unwrap();
+        std::fs::write(&definition, PI).unwrap();
         let agent = AgentName::new("pi").unwrap();
-        let untrusted = AgentRegistry::load_untrusted(&w.env, &agent, Some(root)).unwrap();
-        AgentRegistry::record_approval(&w.env, untrusted.definition(), Some(root)).unwrap();
-        put(
-            &w.web.join(".agents/skills"),
-            "unselected",
-            "secondary repository",
-        );
+        let untrusted = AgentRegistry::load_untrusted(&w.env, &agent, Some(&root)).unwrap();
+        AgentRegistry::record_approval(&w.env, untrusted.definition(), Some(&root)).unwrap();
         for overlay in [None, Some("skill(*)"), Some("skill(guide)")] {
+            let context = format!("{source:?}/{overlay:?}");
             let session = shared(w.tab(project.metadata.id, None, None));
             let mut args = vec!["--agent", "pi", "--headless"];
             if let Some(overlay) = overlay {
                 args.extend(["--overlay", overlay]);
             }
-            let mark = w.docker.calls().len();
-            let result = w.run(&session, "chat", &args).await;
-            let error = result.result.unwrap_err().to_string();
+            let ran = w.run(&session, "chat", &args).await;
+            ran.succeeded();
+            let launch = ran
+                .launches
+                .iter()
+                .find(|launch| launch.argv.iter().any(|a| a == "pi"))
+                .unwrap_or_else(|| panic!("{context}: no pi launch\n{}", ran.output));
+            for guest in launch.mounts.keys() {
+                if guest.starts_with("/workspace/repos/") {
+                    assert!(
+                        ["/workspace/repos/api", "/workspace/repos/web"].contains(&guest.as_str()),
+                        "{context}: mount inside a repository: {guest}"
+                    );
+                }
+            }
+            let (_, (_, read_only)) = launch
+                .mounts
+                .iter()
+                .find(|(guest, _)| guest.ends_with("/.pi/agent/skills"))
+                .unwrap_or_else(|| panic!("{context}: no native skills mount {:?}", launch.mounts));
+            assert!(*read_only, "{context}");
+            let output = &ran.output;
+            assert!(output.contains("skill collision:"), "{context}\n{output}");
+            // The other folders the agent discovers are named with their
+            // repository, and the fix names the definition setting.
+            for folder in [w.api.join(".claude/skills"), w.web.join(".pi/skills")] {
+                assert!(
+                    output.contains(&folder.display().to_string()),
+                    "{context}: {}\n{output}",
+                    folder.display()
+                );
+            }
             assert!(
-                error.contains("skill_delivery_unsupported") && error.contains("cannot isolate"),
-                "{source:?}/{overlay:?}: {error}"
+                output.contains("settings.repo_skill_discovery in the pi agent definition"),
+                "{context}\n{output}"
             );
-            assert!(w.docker.calls().iter().skip(mark).all(|call| call
-                .argv
-                .first()
-                .is_none_or(|verb| !["build", "run", "exec", "image"].contains(&verb.as_str()))));
+            assert!(
+                output.contains("the agent's own precedence decides"),
+                "{context}\n{output}"
+            );
+            if source == SetupSource::Project {
+                // The repository's `.agents/skills/guide` shares the selected
+                // skill's name; awman cannot choose for the agent.
+                assert!(
+                    output.contains(&w.api.join(".agents/skills").display().to_string()),
+                    "{context}\n{output}"
+                );
+            }
+            assert!(!output.contains(SENTINEL), "{context}: contents leaked");
+            assert!(!output.contains("skill_delivery_unsupported"), "{context}");
         }
     }
+}
+
+/// The definition `awman new agent <name> --from pi` writes validates and
+/// approves as-is, declares Pi's folders, and its first declared folder
+/// (`.pi/skills`) is the primary repository's setup source. The other
+/// existing candidate is named in a warning with the setting that picks
+/// one, and the launch goes ahead.
+#[tokio::test]
+async fn the_shipped_pi_example_validates_and_selects_its_first_declared_folder() {
+    use crate::command::project::journeys::shared;
+    use awman::{
+        command::commands::new::agent::EXAMPLE_PI, engine::agent::registry::AgentRegistry,
+    };
+    let w = World::new("command::project::chat_exec::skill_delivery::the_shipped_pi_example_validates_and_selects_its_first_declared_folder");
+    w.docker.on(&["run"]).read_stdin();
+    put(&w.api.join(".pi/skills"), "declared", SENTINEL);
+    put(&w.api.join(".agents/skills"), "fallback", SENTINEL);
+    let project = w.create("Pi example", SetupSource::PrimaryRepo);
+    let definition = w.api.join(".awman/agents/pi.toml");
+    std::fs::create_dir_all(definition.parent().unwrap()).unwrap();
+    std::fs::write(&definition, EXAMPLE_PI).unwrap();
+    let agent = AgentName::new("pi").unwrap();
+    let untrusted = AgentRegistry::load_untrusted(&w.env, &agent, Some(&w.api)).unwrap();
+    AgentRegistry::record_approval(&w.env, untrusted.definition(), Some(&w.api)).unwrap();
+    let mut session = w.tab(project.metadata.id, None, None);
+    awman::command::project::session::ProjectSessionBinder::new(&w.store(), &w.git())
+        .with_env(&w.env)
+        .pin_for_invocation(
+            &mut session,
+            &awman::command::project::session::BindingAuthorizer::LocalOwner,
+        )
+        .unwrap();
+    let resolved = AgentRegistry::resolve_for_session(&session, &agent).unwrap();
+    let def = resolved.definition();
+    assert_eq!(
+        def.repo_skill_discovery.as_deref(),
+        Some(&[".pi/skills".to_string(), ".agents/skills".to_string()][..])
+    );
+    let discovered = awman::command::project::skills::discover(&session, &def, false, &[]).unwrap();
+    assert_eq!(discovered.names(), ["declared"]);
+    let warning = discovered
+        .warnings
+        .iter()
+        .find(|w| w.kind == SkillWarningKind::SetupCandidateNotSelected)
+        .unwrap_or_else(|| panic!("{:#?}", discovered.warnings));
+    assert_eq!(warning.subject.path, w.api.join(".pi/skills"));
+    assert_eq!(
+        warning.other.as_ref().unwrap().path,
+        w.api.join(".agents/skills")
+    );
+    assert_eq!(warning.resolution, SkillResolution::SetSetupDir);
+    let ran = w
+        .run(&shared(session), "chat", &["--agent", "pi", "--headless"])
+        .await;
+    ran.succeeded();
+    assert!(ran
+        .launches
+        .iter()
+        .any(|l| l.argv.iter().any(|a| a == "pi")));
+    assert!(ran.output.contains("skills.setupDir"), "{}", ran.output);
+    assert!(!ran.output.contains(SENTINEL));
 }
 
 /// A launch target: the tab's primary repository slug and subdirectory.
@@ -217,6 +383,12 @@ mod project_owned_setup_keeps_the_selected_source_across_checkouts_and_overlays 
     }
 }
 
+/// One cell of the matrix. The selected source (codex's first declared
+/// folder `.codex/skills` in the tab's primary repository, or the project's
+/// `.awman/skills`) is delivered whole; every `.agents/skills` on the way to
+/// the working directory, in every mounted checkout, stays visible and is
+/// reported exactly once; nothing is mounted inside a repository; and no
+/// source file is changed.
 async fn check_source(
     source: SetupSource,
     worktree: bool,
@@ -236,11 +408,11 @@ async fn check_source(
     let setup = if source == SetupSource::Project {
         project.dir.join(".awman/skills")
     } else {
-        w.api.join(".claude/skills")
+        w.api.join(".codex/skills")
     };
     put(&setup, "guide", "selected");
     if source == SetupSource::PrimaryRepo {
-        put(&w.web.join(".claude/skills"), "guide", "selected web");
+        put(&w.web.join(".codex/skills"), "guide", "selected web");
     }
     let globals = SkillDirs::from_env(&w.env, None).unwrap().global_dir();
     put(&globals, "guide", "global shadow");
@@ -250,7 +422,7 @@ async fn check_source(
     )
     .unwrap();
     put(&globals, "extra", "requested global");
-    // Distinct files prove that worktree masks use the real mounted checkouts.
+    // Distinct files prove that the inventory reads the real mounted checkouts.
     let mut roots = vec![w.api.clone(), w.web.clone()];
     let branch = if source == SetupSource::Project {
         "owned-skills"
@@ -267,6 +439,16 @@ async fn check_source(
                 &mut RecordingMessageSink::default(),
             )
             .unwrap();
+        if source == SetupSource::PrimaryRepo {
+            // The worktree's copy of the selected folder is the selected
+            // source seen at its own path, never a collision.
+            let body = if slug == "web" {
+                "selected web"
+            } else {
+                "selected"
+            };
+            put(&checkout.join(".codex/skills"), "guide", body);
+        }
         roots.push(checkout);
     }
     for root in &roots {
@@ -274,7 +456,7 @@ async fn check_source(
             put(
                 &root.join(ancestor).join(".agents/skills"),
                 "unselected",
-                &root.to_string_lossy(),
+                SENTINEL,
             );
         }
     }
@@ -293,7 +475,7 @@ async fn check_source(
             ["", "src", "src/nested"].map(|part| root.join(part).join(".agents/skills"))
         })
         .chain([setup.clone(), globals.to_path_buf()])
-        .chain((source == SetupSource::PrimaryRepo).then(|| w.web.join(".claude/skills")))
+        .chain((source == SetupSource::PrimaryRepo).then(|| w.web.join(".codex/skills")))
         .collect();
     let before: Vec<_> = trees.iter().map(|p| files(p)).collect();
     for &(primary, subdir) in targets {
@@ -313,6 +495,10 @@ async fn check_source(
             launch_flags.overlay = overlay.into_iter().map(str::to_string).collect();
             launch_flags.session_worktree =
                 worktree.then(|| SessionWorktreeTarget::Branch(branch.into()));
+            let bus = EventBus::new(4096);
+            let mut log = bus.subscribe_log();
+            let command = if exec { "exec prompt" } else { "chat" };
+            let frontend = ApiDispatchFrontend::new(command, &[], bus.sender());
             let result = if exec {
                 ExecPromptCommand::new(
                     ExecPromptCommandFlags {
@@ -323,16 +509,23 @@ async fn check_source(
                     e,
                     session,
                 )
-                .run_with_frontend(Box::new(frontend("exec prompt")))
+                .run_with_frontend(Box::new(frontend))
                 .await
             } else {
                 ChatCommand::new(launch_flags, e, session)
-                    .run_with_frontend(Box::new(frontend("chat")))
+                    .run_with_frontend(Box::new(frontend))
                     .await
             };
+            let mut output = String::new();
+            while let Ok(event) = log.try_recv() {
+                output.push_str(&serde_json::to_string(&event).unwrap());
+                output.push('\n');
+            }
             let context = format!(
                 "{source:?}/{primary:?}/{subdir:?}/worktree={worktree}/{overlay:?}/exec={exec}"
             );
+            // The recording runtime stops every launch at build: the launch
+            // went ahead past every skill check.
             let error = result.unwrap_err();
             assert!(
                 error.to_string().contains("captured project launch"),
@@ -373,8 +566,37 @@ async fn check_source(
                 if overlay.is_some() { 4 } else { 2 },
                 "{context}: {delivered:?}"
             );
-            for repo in launch.project_workspace.as_ref().unwrap().plan().repos() {
+            assert!(!delivered.contains_key(Path::new("unselected/SKILL.md")));
+            let view = launch.project_workspace.as_ref().unwrap();
+            let guests: Vec<_> = view
+                .plan()
+                .repos()
+                .iter()
+                .map(|r| r.guest_path.clone())
+                .collect();
+            for mount in &launch.overlays {
+                if mount.container_path.starts_with("/workspace/repos") {
+                    assert!(
+                        guests.contains(&mount.container_path),
+                        "{context}: mount inside a repository: {mount:?}"
+                    );
+                }
+            }
+            for repo in view.plan().repos() {
                 assert_eq!(repo.host_path != repo.original_root, worktree, "{context}");
+                if source == SetupSource::PrimaryRepo
+                    && repo.original_root == setup_root(&w, primary)
+                {
+                    let own = repo.host_path.join(".codex/skills");
+                    assert!(
+                        !launch
+                            .skill_warnings
+                            .iter()
+                            .any(|w| w.other.as_ref().is_some_and(|o| o.path == own)),
+                        "{context}: the selected folder warned about itself: {:#?}",
+                        launch.skill_warnings
+                    );
+                }
                 let nested = launch
                     .working_dir
                     .as_ref()
@@ -385,27 +607,93 @@ async fn check_source(
                 } else {
                     vec![""]
                 } {
-                    let guest = repo.guest_path.join(ancestor).join(".agents/skills");
-                    let mask_at = launch
-                        .overlays
+                    let folder = repo.host_path.join(ancestor).join(".agents/skills");
+                    let warning = launch
+                        .skill_warnings
                         .iter()
-                        .position(|m| m.container_path == guest)
-                        .unwrap();
-                    let root_at = launch
-                        .overlays
-                        .iter()
-                        .position(|m| m.container_path == repo.guest_path)
-                        .unwrap();
-                    assert!(root_at < mask_at, "{context}: parent-first masks");
-                    let mask = &launch.overlays[mask_at];
-                    assert_eq!(
-                        mask.permission,
-                        awman::data::config::overlays::OverlayPermission::ReadOnly
+                        .find(|w| {
+                            w.kind == SkillWarningKind::RepositoryDiscovery
+                                && w.other.as_ref().is_some_and(|o| o.path == folder)
+                        })
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{context}: {}: {:#?}",
+                                folder.display(),
+                                launch.skill_warnings
+                            )
+                        });
+                    assert_eq!(warning.outcome, SkillOutcome::AgentDecides, "{context}");
+                    assert!(
+                        matches!(
+                            &warning.other.as_ref().unwrap().source,
+                            SkillSourceKind::RepositoryDiscovery { repository, declared: true }
+                                if repository.as_str() == repo.slug.as_str()
+                        ),
+                        "{context}: {warning:?}"
                     );
-                    assert!(files(&mask.host_path).is_empty(), "{context}");
+                    // The visible folder is still the repository's own. (A
+                    // failed build removes attempt-owned session worktrees.)
+                    if !worktree {
+                        assert!(folder.join("unselected/SKILL.md").is_file(), "{context}");
+                    }
                 }
             }
+            if source == SetupSource::PrimaryRepo {
+                // The primary's `.agents/skills` is also a setup candidate
+                // that lost to the declared `.codex/skills`.
+                let primary_root = setup_root(&w, primary);
+                let warning = launch
+                    .skill_warnings
+                    .iter()
+                    .find(|w| w.kind == SkillWarningKind::SetupCandidateNotSelected)
+                    .unwrap_or_else(|| panic!("{context}: {:#?}", launch.skill_warnings));
+                assert_eq!(
+                    warning.subject.path,
+                    primary_root.join(".codex/skills"),
+                    "{context}"
+                );
+                assert_eq!(
+                    warning.other.as_ref().unwrap().path,
+                    primary_root.join(".agents/skills"),
+                    "{context}"
+                );
+                assert_eq!(warning.resolution, SkillResolution::SetSetupDir);
+            }
+            if overlay == Some("skill(*)") {
+                // The selected skill replaces the whole global one.
+                let collision = launch
+                    .skill_warnings
+                    .iter()
+                    .find(|w| w.kind == SkillWarningKind::DeliveredNameCollision)
+                    .unwrap_or_else(|| panic!("{context}: {:#?}", launch.skill_warnings));
+                assert_eq!(collision.subject.source, SkillSourceKind::SelectedSetup);
+                assert_eq!(
+                    collision.other.as_ref().unwrap().path,
+                    globals.join("guide"),
+                    "{context}"
+                );
+            }
+            // Each warning reaches the user once, before the agent starts,
+            // and none carries skill contents.
+            assert!(!launch.skill_warnings.is_empty(), "{context}");
+            for warning in &launch.skill_warnings {
+                assert_eq!(
+                    output.matches(&warning.text()).count(),
+                    1,
+                    "{context}: {}\n{output}",
+                    warning.text()
+                );
+            }
+            assert!(!output.contains(SENTINEL), "{context}: contents leaked");
         }
     }
     assert_eq!(trees.iter().map(|p| files(p)).collect::<Vec<_>>(), before);
+}
+
+/// The primary repository a tab selects (the setup root for primary-repo setup).
+fn setup_root(w: &World, primary: Option<&str>) -> PathBuf {
+    match primary {
+        Some("web") => w.web.clone(),
+        _ => w.api.clone(),
+    }
 }

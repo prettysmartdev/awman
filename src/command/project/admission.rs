@@ -333,9 +333,9 @@ fn supported_delivery(
     {
         return Err(refusal(AdmissionRefusal::Unsupported));
     }
-    crate::command::worker::project::refuse_unfrozen_skills(seed, pin)?;
     for agent in names {
         let definition = engines.agent_engine.resolve_definition(seed, agent)?;
+        crate::command::worker::project::refuse_unfrozen_skills(seed, pin, &definition)?;
         if definition
             .session_storage_dirs
             .iter()

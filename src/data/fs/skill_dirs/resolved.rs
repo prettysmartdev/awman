@@ -2,9 +2,10 @@
 //!
 //! Selected names win over global plain skills, which win over whole libraries.
 //! Library skills are delivered under their own name at the agent's native
-//! depth; two different global skills with one name are refused. No bound-repo
+//! depth; a deterministic winner and a warning settle collisions. No bound-repo
 //! search occurs here. Delivery consumes these bytes, never reopens the mutable source.
 use super::SkillDirs;
+use crate::data::skill_warning::*;
 use crate::data::{
     error::DataError,
     fs::{path_guard::TrustedBase, safe_tree::TreeTrust},
@@ -21,12 +22,16 @@ const MAX_ENTRIES: usize = 4096;
 pub struct ResolvedSkills {
     /// Native-directory relative names and their verified contents.
     pub files: BTreeMap<PathBuf, Vec<u8>>,
+    pub warnings: Vec<SkillWarning>,
+    pub origins: BTreeMap<String, SkillSide>,
 }
 impl ResolvedSkills {
     pub fn names(&self) -> Vec<String> {
         self.files
             .keys()
-            .filter(|p| p.file_name().is_some_and(|n| n == "SKILL.md"))
+            .filter(|p| {
+                p.components().count() == 2 && p.file_name().is_some_and(|n| n == "SKILL.md")
+            })
             .filter_map(|p| {
                 p.parent().map(|parent| {
                     parent
@@ -53,9 +58,92 @@ fn normal(path: &Path) -> bool {
                 .all(|part| !matches!(part, "" | "." | "..") && !part.contains('\\'))
         })
 }
+/// Shared precedence for both frozen project delivery and Default mounts.
+/// Smaller sorts first: selected, exact request, hand-authored, library slug.
+pub fn skill_precedence(
+    selected: bool,
+    exact: bool,
+    library: Option<&str>,
+) -> (bool, bool, bool, String) {
+    (
+        !selected,
+        !exact,
+        library.is_some(),
+        library.unwrap_or_default().into(),
+    )
+}
+
+pub fn delivered_collision(winner: SkillSide, loser: SkillSide) -> SkillWarning {
+    let resolution = match (&winner.source, &loser.source) {
+        (SkillSourceKind::Overlay { reference }, _)
+        | (_, SkillSourceKind::Overlay { reference }) => SkillResolution::ChangeSkillOverlay {
+            reference: reference.clone(),
+        },
+        _ => SkillResolution::RenameOrRemoveSkill,
+    };
+    SkillWarning {
+        kind: SkillWarningKind::DeliveredNameCollision,
+        subject: winner,
+        other: Some(loser),
+        outcome: SkillOutcome::SubjectWins,
+        resolution,
+    }
+}
+
+struct Candidate {
+    side: SkillSide,
+    rank: (bool, bool, bool, String),
+    files: BTreeMap<PathBuf, Vec<u8>>,
+}
+
+fn add_candidates(
+    candidates: &mut BTreeMap<String, Vec<Candidate>>,
+    files: BTreeMap<PathBuf, Vec<u8>>,
+    root: &Path,
+    library: Option<&str>,
+    selected: bool,
+    names: &[String],
+) {
+    let mut groups: BTreeMap<String, BTreeMap<PathBuf, Vec<u8>>> = BTreeMap::new();
+    for (path, bytes) in files {
+        let name = path
+            .components()
+            .next()
+            .expect("skill path")
+            .as_os_str()
+            .to_string_lossy()
+            .into_owned();
+        groups.entry(name).or_default().insert(path, bytes);
+    }
+    for (name, files) in groups {
+        let reference = library.map_or_else(|| name.clone(), |lib| format!("{lib}/{name}"));
+        let exact = names.contains(&reference);
+        let source = if selected {
+            SkillSourceKind::SelectedSetup
+        } else if exact {
+            SkillSourceKind::Overlay { reference }
+        } else if let Some(library) = library {
+            SkillSourceKind::Library {
+                library: library.into(),
+            }
+        } else {
+            SkillSourceKind::Global
+        };
+        candidates.entry(name.clone()).or_default().push(Candidate {
+            side: SkillSide {
+                skills: vec![name.clone()],
+                path: root.join(&name),
+                source,
+            },
+            rank: skill_precedence(selected, exact, library),
+            files,
+        });
+    }
+}
+
 impl SkillDirs {
-    /// Resolve selected skills automatically; global skills only when requested.
-    /// A missing selected directory is empty, never a grant to a sibling repo.
+    /// One selected setup source plus requested globals, with all collision
+    /// winners decided before any files are staged.
     pub fn resolve(
         &self,
         include_all: bool,
@@ -66,167 +154,211 @@ impl SkillDirs {
             return Err(bad(&self.global_dir(), "too many skill references"));
         }
         for name in names {
-            if !normal(Path::new(name)) || name.split('/').count() > 2 {
+            if !normal(Path::new(name))
+                || name.chars().any(char::is_control)
+                || name.split('/').count() > 2
+            {
                 return Err(bad(Path::new(name), "invalid skill reference"));
             }
         }
-        let mut selected = BTreeMap::new();
-        if let Some(dir) = self.repo_dir() {
-            let trust = TreeTrust::GuestWritable {
-                staging: self.pin_staging()?,
-            };
-            selected = read_tree(&dir, true, &trust)?;
-            retain_skills(&mut selected);
+        let mut result = ResolvedSkills {
+            warnings: self.selection_warnings.clone(),
+            ..Default::default()
+        };
+        let mut candidates = BTreeMap::new();
+        if let Some(root) = self.repo_dir() {
+            let mut files = read_tree(
+                &root,
+                true,
+                &TreeTrust::GuestWritable {
+                    staging: self.pin_staging()?,
+                },
+            )?;
+            retain_skills(&mut files);
+            add_candidates(&mut candidates, files, &root, None, true, names);
         }
         let mut global = BTreeMap::new();
-        if include_all || !names.is_empty() {
-            if include_all {
-                global = read_tree(&self.global_dir(), true, &TreeTrust::HostOwned)?;
-                retain_skills(&mut global);
-            } else {
-                for name in names
-                    .iter()
-                    .filter(|name| !name.contains('/') && !has_name(&selected, name))
-                {
-                    if std::time::Instant::now() > deadline {
-                        return Err(bad(&self.global_dir(), "resolution deadline exceeded"));
-                    }
-                    let files = read_tree(
-                        &self.global_dir().beneath(name),
-                        true,
-                        &TreeTrust::HostOwned,
-                    )?;
-                    if files.contains_key(Path::new("SKILL.md")) {
-                        for (relative, bytes) in files {
-                            global.insert(PathBuf::from(name).join(relative), bytes);
-                        }
-                        if global.len() > MAX_ENTRIES
-                            || global.values().map(Vec::len).sum::<usize>() > MAX_BYTES
-                        {
-                            return Err(bad(&self.global_dir(), "resolved set exceeds size limit"));
-                        }
-                    } else if std::fs::symlink_metadata(self.global_dir().join(name)).is_ok() {
-                        return Err(bad(
-                            &self.global_dir().join(name),
-                            "plain skill has no SKILL.md",
-                        ));
-                    }
-                }
-            }
-            let mut libraries = if include_all {
-                self.list_libraries()
-            } else {
-                Vec::new()
-            };
-            if libraries.len() > MAX_ENTRIES {
-                return Err(bad(&self.library_root(), "too many libraries"));
-            }
-            // Explicit references also surface malformed/missing library metadata.
-            for name in names {
-                if let Some((lib, _)) = name.split_once('/') {
-                    if !libraries.iter().any(|l| l == lib) {
-                        libraries.push(lib.into());
-                    }
-                } else if !has_name(&selected, name)
-                    && !has_name(&global, name)
-                    && !libraries.contains(name)
-                {
-                    libraries.push(name.clone());
-                }
-            }
-            // Library skills land at the native depth under their own name
-            // (`<skill>/SKILL.md`), where every agent discovers them. Flat
-            // name -> the `library/skill` reference that supplied it.
-            let mut from_libraries = BTreeMap::new();
-            let mut origins: BTreeMap<String, String> = BTreeMap::new();
-            for lib in libraries {
+        if include_all {
+            global = read_tree(&self.global_dir(), true, &TreeTrust::HostOwned)?;
+            retain_skills(&mut global);
+        } else {
+            for name in names.iter().filter(|name| !name.contains('/')) {
                 if std::time::Instant::now() > deadline {
-                    return Err(bad(&self.library_root(), "resolution deadline exceeded"));
+                    return Err(bad(&self.global_dir(), "resolution deadline exceeded"));
                 }
-                if !normal(Path::new(&lib)) || lib.contains('/') {
-                    return Err(bad(Path::new(&lib), "invalid library name"));
-                }
-                let prefix = format!("{lib}/");
-                let children: Vec<&str> = names
-                    .iter()
-                    .filter_map(|n| n.strip_prefix(&prefix))
-                    .collect();
-                // A selected or plain global skill of the same name wins over
-                // the whole library; an explicit `library/skill` still reaches it.
-                let shadowed =
-                    has_name(&selected, &lib) || (has_name(&global, &lib) && children.is_empty());
-                let whole = !shadowed && (include_all || names.contains(&lib));
-                if shadowed || (!whole && children.is_empty()) {
-                    continue;
-                }
-                let root = self.library_dir(&lib);
-                let meta = crate::data::fs::skill_library::read_library_meta(&root)?;
-                if meta.subdir.is_empty()
-                    || !Path::new(&meta.subdir)
-                        .components()
-                        .all(|c| matches!(c, Component::Normal(_)))
-                {
-                    return Err(bad(&root, "invalid library subdirectory"));
-                }
-                let mut files =
-                    read_tree(&root.beneath(&meta.subdir), false, &TreeTrust::HostOwned)?;
-                retain_skills(&mut files);
-                for (path, bytes) in files {
-                    let Some(skill) = path
-                        .components()
-                        .next()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    else {
-                        continue;
-                    };
-                    if !whole && !children.contains(&skill.as_str()) {
-                        continue;
+                let files = read_tree(
+                    &self.global_dir().beneath(name),
+                    true,
+                    &TreeTrust::HostOwned,
+                )?;
+                if files.contains_key(Path::new("SKILL.md")) {
+                    for (relative, bytes) in files {
+                        global.insert(PathBuf::from(name).join(relative), bytes);
                     }
-                    let reference = format!("{lib}/{skill}");
-                    if has_name(&global, &skill) {
-                        return Err(collision(&skill, &skill, &reference));
-                    }
-                    match origins.get(&skill) {
-                        Some(other) if *other != reference => {
-                            return Err(collision(&skill, other, &reference));
-                        }
-                        Some(_) => {}
-                        None => {
-                            origins.insert(skill, reference);
-                        }
-                    }
-                    from_libraries.insert(path, bytes);
+                } else if std::fs::symlink_metadata(self.global_dir().join(name)).is_ok() {
+                    return Err(bad(
+                        &self.global_dir().join(name),
+                        "plain skill has no SKILL.md",
+                    ));
                 }
-                if from_libraries.len() > MAX_ENTRIES
-                    || from_libraries.values().map(Vec::len).sum::<usize>() > MAX_BYTES
+                if global.len() > MAX_ENTRIES
+                    || global.values().map(Vec::len).sum::<usize>() > MAX_BYTES
                 {
                     return Err(bad(&self.global_dir(), "resolved set exceeds size limit"));
                 }
             }
-            if !include_all {
-                for name in names {
-                    let found = has_name(&selected, name)
-                        || has_name(&global, name)
-                        || origins.values().any(|reference| {
-                            reference == name || reference.starts_with(&format!("{name}/"))
-                        });
-                    if !found {
-                        return Err(bad(
-                            Path::new(name),
-                            "named skill not found in selected setup or global library",
-                        ));
-                    }
+        }
+        add_candidates(
+            &mut candidates,
+            global,
+            &self.global_dir(),
+            None,
+            false,
+            names,
+        );
+        let mut found: std::collections::BTreeSet<String> = candidates.keys().cloned().collect();
+        let mut libraries = if include_all {
+            self.list_libraries()
+        } else {
+            Vec::new()
+        };
+        for name in names {
+            let lib = name.split('/').next().expect("validated reference");
+            if (name.contains('/')
+                || !found.contains(name)
+                || std::fs::symlink_metadata(self.library_dir(lib).as_path()).is_ok())
+                && !libraries.iter().any(|known| known == lib)
+            {
+                libraries.push(lib.into());
+            }
+        }
+        libraries.sort();
+        libraries.dedup();
+        if libraries.len() > MAX_ENTRIES {
+            return Err(bad(&self.library_root(), "too many libraries"));
+        }
+        for lib in libraries {
+            if std::time::Instant::now() > deadline {
+                return Err(bad(&self.library_root(), "resolution deadline exceeded"));
+            }
+            if !normal(Path::new(&lib)) || lib.contains('/') {
+                return Err(bad(Path::new(&lib), "invalid library name"));
+            }
+            let root = self.library_dir(&lib);
+            let prefix = format!("{lib}/");
+            let children: Vec<&str> = names
+                .iter()
+                .filter_map(|n| n.strip_prefix(&prefix))
+                .collect();
+            let shadow = candidates
+                .get(&lib)
+                .and_then(|c| c.iter().min_by_key(|c| &c.rank));
+            let whole_requested = include_all || names.contains(&lib);
+            if let Some(winner) = shadow.filter(|_| whole_requested) {
+                result.warnings.push(delivered_collision(
+                    winner.side.clone(),
+                    SkillSide::folder(
+                        root.as_path(),
+                        SkillSourceKind::Library {
+                            library: lib.clone(),
+                        },
+                    ),
+                ));
+            }
+            let whole = whole_requested && shadow.is_none();
+            if !whole && children.is_empty() {
+                continue;
+            }
+            let meta = crate::data::fs::skill_library::read_library_meta(&root)?;
+            if !normal(Path::new(&meta.subdir)) {
+                return Err(bad(&root, "invalid library subdirectory"));
+            }
+            let skill_root = root.beneath(&meta.subdir);
+            let mut files = read_tree(&skill_root, false, &TreeTrust::HostOwned)?;
+            retain_skills(&mut files);
+            files.retain(|path, _| {
+                let skill = path
+                    .components()
+                    .next()
+                    .expect("skill path")
+                    .as_os_str()
+                    .to_string_lossy();
+                whole || children.contains(&skill.as_ref())
+            });
+            for path in files.keys().filter(|p| {
+                p.components().count() == 2 && p.file_name().is_some_and(|n| n == "SKILL.md")
+            }) {
+                let skill = path
+                    .components()
+                    .next()
+                    .expect("skill path")
+                    .as_os_str()
+                    .to_string_lossy();
+                found.insert(format!("{lib}/{skill}"));
+                found.insert(lib.clone());
+            }
+            add_candidates(
+                &mut candidates,
+                files,
+                &skill_root,
+                Some(&lib),
+                false,
+                names,
+            );
+            let entries: usize = candidates
+                .values()
+                .flatten()
+                .map(|candidate| candidate.files.len())
+                .sum();
+            let bytes: usize = candidates
+                .values()
+                .flatten()
+                .flat_map(|candidate| candidate.files.values())
+                .map(Vec::len)
+                .sum();
+            if entries > MAX_ENTRIES || bytes > MAX_BYTES {
+                return Err(bad(&self.global_dir(), "resolved set exceeds size limit"));
+            }
+        }
+        for name in names {
+            if !found.contains(name) {
+                return Err(bad(
+                    Path::new(name),
+                    "named skill not found in selected setup or global library",
+                ));
+            }
+        }
+        for (_, mut group) in candidates {
+            group.sort_by(|a, b| {
+                a.rank
+                    .cmp(&b.rank)
+                    .then_with(|| a.side.path.cmp(&b.side.path))
+            });
+            let winner = group.remove(0);
+            let mut seen = std::collections::BTreeSet::from([winner.side.path.clone()]);
+            for loser in group {
+                if seen.insert(loser.side.path.clone()) {
+                    result
+                        .warnings
+                        .push(delivered_collision(winner.side.clone(), loser.side));
                 }
             }
-            global.extend(from_libraries);
+            let name = winner.side.skills[0].clone();
+            result.origins.insert(name, winner.side);
+            result.files.extend(winner.files);
         }
-        let global = merge_selected(selected, global);
-        if global.len() > MAX_ENTRIES || global.values().map(Vec::len).sum::<usize>() > MAX_BYTES {
+        if result.files.len() > MAX_ENTRIES
+            || result.files.values().map(Vec::len).sum::<usize>() > MAX_BYTES
+        {
             return Err(bad(&self.global_dir(), "resolved set exceeds size limit"));
         }
-        Ok(ResolvedSkills { files: global })
+        result.warnings.sort();
+        result.warnings.dedup();
+        Ok(result)
     }
 }
+
+#[cfg(test)]
 fn merge_selected(
     selected: BTreeMap<PathBuf, Vec<u8>>,
     mut global: BTreeMap<PathBuf, Vec<u8>>,
@@ -240,15 +372,7 @@ fn merge_selected(
     global.extend(selected);
     global
 }
-fn collision(skill: &str, first: &str, second: &str) -> DataError {
-    bad(
-        Path::new(skill),
-        format!(
-            "skill name collision: '{skill}' is delivered by both skill({first}) and \
-             skill({second}); an agent sees one skill per name, so request only one of them"
-        ),
-    )
-}
+#[cfg(test)]
 fn has_name(files: &BTreeMap<PathBuf, Vec<u8>>, name: &str) -> bool {
     files
         .keys()
@@ -489,5 +613,104 @@ mod tests {
         assert!(merge_selected(BTreeMap::new(), BTreeMap::new()).is_empty());
         let globals = [("library/guide/SKILL.md".into(), b"explicit global".to_vec())].into();
         assert_eq!(merge_selected(BTreeMap::new(), globals).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod precedence_tests {
+    use super::*;
+
+    #[test]
+    fn selected_then_exact_then_plain_then_library_slug_decides() {
+        assert!(skill_precedence(true, false, None) < skill_precedence(false, true, None));
+        assert!(skill_precedence(false, true, Some("z")) < skill_precedence(false, false, None));
+        assert!(skill_precedence(false, false, None) < skill_precedence(false, false, Some("a")));
+        assert!(
+            skill_precedence(false, false, Some("a")) < skill_precedence(false, false, Some("z"))
+        );
+    }
+
+    #[test]
+    fn resolver_warns_and_replaces_entire_losing_subtrees() {
+        use crate::data::fs::skill_library::{write_library_meta, SkillLibraryMeta};
+        let sandbox = awman_test_support::TestSandbox::new();
+        let env = crate::data::config::env::EnvSnapshot::with_overrides([(
+            "AWMAN_HOME",
+            sandbox.awman_home().to_string_lossy().into_owned(),
+        )]);
+        let dirs = SkillDirs::from_env(&env, None).unwrap();
+        for library in ["a", "z"] {
+            let root = dirs.library_dir(library);
+            let skill = root.join("skills/review");
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(skill.join("SKILL.md"), library).unwrap();
+            std::fs::write(skill.join(format!("{library}.txt")), library).unwrap();
+            write_library_meta(
+                &root,
+                &SkillLibraryMeta {
+                    source: "https://example.com/o/r".into(),
+                    owner: "o".into(),
+                    repo: "r".into(),
+                    subdir: "skills".into(),
+                    sparse: true,
+                },
+            )
+            .unwrap();
+        }
+        let bulk = dirs.resolve(true, &[]).unwrap();
+        assert_eq!(bulk.files[Path::new("review/SKILL.md")], b"a");
+        assert!(!bulk.files.contains_key(Path::new("review/z.txt")));
+        assert_eq!(bulk.warnings.len(), 1);
+        assert_eq!(
+            bulk.warnings[0].kind,
+            SkillWarningKind::DeliveredNameCollision
+        );
+        assert_eq!(bulk.warnings[0].outcome, SkillOutcome::SubjectWins);
+        let explicit = dirs.resolve(true, &["z/review".into()]).unwrap();
+        assert_eq!(explicit.files[Path::new("review/SKILL.md")], b"z");
+        assert_eq!(explicit.warnings.len(), 1);
+        let plain = dirs.global_dir().join("review");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("SKILL.md"), "plain").unwrap();
+        let bulk = dirs.resolve(true, &[]).unwrap();
+        assert_eq!(bulk.files[Path::new("review/SKILL.md")], b"plain");
+        assert_eq!(bulk.warnings.len(), 2);
+        let exact_library = dirs.resolve(true, &["z/review".into()]).unwrap();
+        assert_eq!(exact_library.files[Path::new("review/SKILL.md")], b"z");
+        let exact_plain = dirs.resolve(true, &["review".into()]).unwrap();
+        assert_eq!(exact_plain.files[Path::new("review/SKILL.md")], b"plain");
+        let duplicate = dirs
+            .resolve(false, &["a/review".into(), "a/review".into()])
+            .unwrap();
+        assert!(duplicate.warnings.is_empty());
+        let selected = sandbox.work().join(".agents/skills/review");
+        std::fs::create_dir_all(&selected).unwrap();
+        std::fs::write(selected.join("SKILL.md"), "selected").unwrap();
+        let dirs = SkillDirs::from_setup_root(
+            &env,
+            &crate::data::project::SetupRoot::Repo {
+                root: sandbox.work(),
+            },
+        )
+        .unwrap();
+        let resolved = dirs.resolve(true, &["z/review".into()]).unwrap();
+        assert_eq!(resolved.files[Path::new("review/SKILL.md")], b"selected");
+        assert!(!resolved.files.contains_key(Path::new("review/a.txt")));
+        assert!(!resolved.files.contains_key(Path::new("review/z.txt")));
+        assert_eq!(resolved.warnings.len(), 3);
+        assert!(resolved
+            .warnings
+            .iter()
+            .all(|w| w.subject.source == SkillSourceKind::SelectedSetup));
+        let plain = dirs.global_dir().join("a");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("SKILL.md"), "plain a").unwrap();
+        let ambiguity = dirs.resolve(false, &["a".into()]).unwrap();
+        assert_eq!(ambiguity.files[Path::new("a/SKILL.md")], b"plain a");
+        assert_eq!(ambiguity.warnings.len(), 1);
+        assert!(ambiguity.warnings[0].text().contains("skill(a/SKILL)"));
+        let child = dirs.resolve(false, &["a/review".into()]).unwrap();
+        assert!(child.files.contains_key(Path::new("review/SKILL.md")));
+        assert_eq!(child.warnings.len(), 1);
     }
 }

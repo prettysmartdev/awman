@@ -527,6 +527,12 @@ impl EffectiveConfig {
         self.provenance = provenance;
         self
     }
+    pub fn skills_setup_dir(&self) -> Option<&str> {
+        self.merged
+            .skills
+            .as_ref()
+            .and_then(|skills| skills.setup_dir.as_deref())
+    }
     pub fn setup_source(&self) -> Option<crate::data::project::SetupSource> {
         self.layers.project.as_ref().map(|p| p.setup_source)
     }

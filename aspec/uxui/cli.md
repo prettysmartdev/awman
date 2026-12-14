@@ -873,6 +873,57 @@ project"; this is its user-visible surface.
   directory overlay may not target, contain or sit inside any of those
   paths.
 
+### Skill sources and collision warnings
+
+The rules are in `aspec/architecture/security.md` ("Prelaunch worktree cleanup and project
+skills"). This section fixes the names users see.
+
+- **`skills.setupDir`** is an ordinary configuration key: a string, default unset, allowed in
+  the repository, project and global config files (not task config, no environment variable or
+  flag). It names the folder of the primary repository that supplies a named project's setup
+  skills, relative to the repository root, for example `.agents/skills`. The value must be a
+  normalised relative path of at most 255 bytes: non-empty, no `.` or `..` component, not absolute, no backslash or
+  control character. `config set` and file validation reject anything else and name the key.
+  `config show` and `config get` report it with its layer like any other key. It has no effect
+  with project-owned setup (`<project>/.awman/skills` is used) or in a Default session.
+- **Setup-source order** for a project that uses primary-repository setup: `skills.setupDir`
+  when set, then the launched agent's `repo_skill_discovery` folders in order, then
+  `.agents/skills`. The first one that exists is used. `.claude/skills` has no special standing:
+  it is used when the agent declares it (Claude does) or when `skills.setupDir` names it.
+- **`settings.repo_skill_discovery`** in a custom agent definition is an optional list of the
+  repository-relative folders that agent's CLI scans for skills, most preferred first, for
+  example `[".pi/skills", ".agents/skills"]`. At most 64 entries are allowed. Each is a
+  non-empty normalized relative path of at most 1024 bytes, with no absolute or drive-qualified
+  path, `.`, `..`, empty components, backslashes or control characters; filesystem links are
+  never followed. It feeds the setup-source order and makes warnings precise; it never
+  hides a folder. Editing it invalidates existing approval under the normal definition trust
+  rules, like any other edit.
+  A definition without it is checked against awman's known folder names, for warnings only.
+- **Warnings, never refusals.** A skill collision never fails a command and never changes its
+  exit code. Each one is a single `Warning`-level user message, shown before the agent starts:
+  in the TUI status log, on standard error in command mode, and as a warning message event over
+  the API and in the browser. Machine-readable output on standard output is unchanged. The text
+  has one fixed shape, so it can be recognised and searched for:
+
+  ```
+  skill collision: <what> (<source>, <full path>) and <what> (<source>, <full path>): <which one wins | the agent's own precedence decides>. To resolve: <the exact setting or action>.
+  ```
+
+  `<source>` is one of `selected setup`, `global skill`, `library <name>`, `overlay skill(<ref>)`,
+  `agent settings for <agent>`, or `repository discovery in <repository>`. The resolution names what to
+  change: rename or remove a skill, change the `skill(...)` overlay, set `skills.setupDir`, or
+  declare or adjust `settings.repo_skill_discovery` in the custom agent definition. A warning
+  that has only one side (a folder that is not a real directory, a configured folder that does
+  not exist, a skill folder no candidate matches, setup skills an agent cannot receive) uses
+  the same prefix and the same `To resolve:` ending. Warnings contain names and paths only.
+- `new skill` and `edit skill` in a named project with primary-repository setup use the folder
+  the setup-source order selects for the authoring agent. When none exists yet, `new skill`
+  creates the first candidate: `skills.setupDir` when set, else the agent's first
+  `repo_skill_discovery` folder, else `.agents/skills`. Default sessions and `--global` are
+  unchanged.
+- `new agent <name> --from <example>` accepts `crush`, `maki` and `pi`. The `pi` example
+  declares `repo_skill_discovery = [".pi/skills", ".agents/skills"]`.
+
 ## Runtime and image-source configuration
 
 User-facing labels and explanations call the embedded backend the "builtin

@@ -302,9 +302,6 @@ pub enum EngineError {
     #[error("invalid configuration: {0}")]
     Config(String),
 
-    #[error(transparent)]
-    SkillMaskRefused(#[from] crate::engine::container::options::SkillMaskRefusal),
-
     /// An agent's host settings could not be delivered.
     #[error("{agent} host settings (~/{relative}): {source}")]
     HostSettings {
@@ -1141,7 +1138,6 @@ impl EngineError {
             | EngineError::ImageSourceFailure { .. }
             | EngineError::Auth(..)
             | EngineError::Config(..)
-            | EngineError::SkillMaskRefused(..)
             | EngineError::HostSettings { .. }
             | EngineError::AgentDockerfileDownloadFailed { .. }
             | EngineError::AgentImageBuildFailed { .. }

@@ -145,14 +145,18 @@ pub(super) async fn run(
                 });
             }
             let summary = f.input.summary(headless, || frontend.ask_skill_summary())?;
-            // Project-owned setup keeps skills in the project folder's
-            // `.awman/skills`; a repository setup uses its `.claude/skills`.
+            // Author into the same folder this agent selects for delivery.
             let setup = crate::command::project::authoring::authoring_setup_root(&command.session);
             let dirs = SkillDirs::from_setup_root(command.session.env(), &setup)?;
             let dir = if f.global {
                 dirs.global_dir().into()
-            } else if setup.is_project_owned() {
-                setup.skills_dir()
+            } else if command.session.project().is_some() {
+                crate::command::project::skills::selection(
+                    &command.session,
+                    &setup,
+                    &prepared.definition(),
+                )
+                .authoring
             } else {
                 SkillDirs::repo_dir_for(setup.path())
             }

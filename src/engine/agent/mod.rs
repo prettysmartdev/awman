@@ -2021,50 +2021,6 @@ impl AgentEngine {
                 session.working_dir(),
             )?;
         }
-        // Check the actual run checkouts as well as the admitted original roots:
-        // a worktree can contain a competing repository-native skill directory.
-        if let Some(view) = &view {
-            let dirs = crate::data::fs::skill_dirs::SkillDirs::from_setup_root(
-                session.env(),
-                &view.plan().pin().setup_root,
-            )?;
-            // The guest cwd maps back to the host checkout that contains it.
-            let cwd = view.plan().repos().iter().find_map(|repo| {
-                view.cwd()
-                    .strip_prefix(&repo.guest_path)
-                    .ok()
-                    .map(|relative| repo.host_path.join(relative))
-            });
-            let directories = crate::data::fs::skill_dirs::discovery_directories(
-                view.plan()
-                    .repos()
-                    .iter()
-                    .map(|repo| repo.host_path.as_path()),
-                cwd.as_deref(),
-            );
-            // Capture absence too, before deriving masks. The final backend
-            // check refuses any native path created during preparation.
-            options.push(ContainerOption::ProjectSkillDiscovery(
-                crate::engine::container::options::ProjectSkillDiscovery::prepare(
-                    directories.clone(),
-                    def.repo_skill_discovery.as_deref(),
-                    def.skills_mount.as_deref().map(Path::new),
-                )?,
-            ));
-            let masks = dirs.repository_discovery_for(
-                &directories,
-                def.repo_skill_discovery.as_deref(),
-                def.skills_mount.as_deref().map(Path::new),
-            )?;
-            let temp_dir = session.env().temp_dir();
-            for source in masks {
-                options.push(ContainerOption::ProjectSkillMask(
-                    crate::engine::container::options::ProjectSkillMask::prepare(
-                        view, &source, &temp_dir,
-                    )?,
-                ));
-            }
-        }
         let request = OverlayRequest {
             directories: run.directory_overlays.clone(),
             ssh_directories: run.ssh_directories.clone(),
@@ -2085,6 +2041,9 @@ impl AgentEngine {
             credentials: staged_credentials,
             settings,
             settings_skills,
+            mut skill_warnings,
+            skill_sources,
+            selected_skills,
         } = self.overlay_engine.build_scoped_profile_overlays(
             session,
             &request,
@@ -2092,6 +2051,23 @@ impl AgentEngine {
             &run.command_mounts,
             run.profile_state.as_ref(),
         )?;
+        skill_warnings.extend(skill_warnings::repository_warnings(
+            session,
+            &def,
+            view.as_ref(),
+            &skill_sources,
+            selected_skills.as_deref(),
+            run.include_all_skills || !run.named_skills.is_empty(),
+        ));
+        // Selection and inventory may both encounter one unreadable folder.
+        let mut unreadable = std::collections::BTreeSet::new();
+        skill_warnings.retain(|warning| {
+            warning.kind != crate::data::skill_warning::SkillWarningKind::NotARealDirectory
+                || unreadable.insert(warning.subject.path.clone())
+        });
+        skill_warnings.sort();
+        skill_warnings.dedup();
+        options.push(ContainerOption::SkillWarnings(skill_warnings));
         if matches!(def.settings_mount, definition::SettingsMount::Claude) {
             options.push(ContainerOption::EnvLiteral(
                 crate::engine::container::options::EnvLiteral {
@@ -2156,12 +2132,26 @@ impl AgentEngine {
             if let Some(spec) = &def.profile_state {
                 let home = Path::new(guest_home);
                 for mount in &overlays {
-                    if skill_guards.contains_key(&mount.host_path)
-                        && session.project_membership().is_some()
-                        && def
-                            .skills_mount
-                            .as_ref()
-                            .is_some_and(|native| mount.container_path == home.join(native))
+                    // Canonical Default skill mounts have already passed
+                    // confinement and the exact settings/skill overlap check.
+                    let default_skill = session.project_membership().is_none()
+                        && mount.permission
+                            == crate::engine::container::options::OverlayPermission::ReadOnly
+                        && def.skills_mount.as_ref().is_some_and(|native| {
+                            skill_sources.iter().any(|source| {
+                                source.path == mount.host_path
+                                    && source.skills.iter().any(|name| {
+                                        mount.container_path == home.join(native).join(name)
+                                    })
+                            })
+                        });
+                    if default_skill
+                        || (skill_guards.contains_key(&mount.host_path)
+                            && session.project_membership().is_some()
+                            && def
+                                .skills_mount
+                                .as_ref()
+                                .is_some_and(|native| mount.container_path == home.join(native)))
                     {
                         continue;
                     }
@@ -4079,3 +4069,5 @@ mod native_plan_option_tests {
 }
 
 pub mod credential_routes;
+
+mod skill_warnings;

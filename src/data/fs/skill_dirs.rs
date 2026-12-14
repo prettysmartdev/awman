@@ -19,9 +19,9 @@ pub const LIBRARY_SUBDIR: &str = ".library";
 
 /// Repository-relative skill directories that coding-agent CLIs discover in
 /// a working tree (and its ancestors), by any first-party agent's convention.
-/// Named-project launches isolate a competing one in a bound repository; see
-/// [`SkillDirs::repository_discovery`].
+/// These conventions are advisory when an adapter declares no discovery paths.
 pub const REPOSITORY_SKILL_DISCOVERY_PATHS: &[&str] = &[
+    ".pi/skills",
     ".claude/skills",
     ".agents/skills",
     ".agent/skills",
@@ -65,8 +65,7 @@ pub fn discovery_directories<'a>(
     directories
 }
 
-/// Candidate paths are also retained for the final launch check, including
-/// locations that do not yet exist when options are prepared.
+/// Declared paths, or known conventions for an unknown adapter.
 pub(crate) fn repository_discovery_paths(
     discovery: Option<&[String]>,
     native_home: Option<&Path>,
@@ -86,32 +85,12 @@ pub(crate) fn repository_discovery_paths(
     paths
 }
 
-/// Enumerate without following links. Both option preparation and the final
-/// backend check use this reader so a new competing source cannot go unseen.
-pub(crate) fn repository_sources(
-    directories: &[PathBuf],
-    paths: &[PathBuf],
-) -> Result<Vec<PathBuf>, DataError> {
-    for relative in paths {
-        validate_native_relative(relative)?;
-    }
-    let mut sources = Vec::new();
-    for root in directories {
-        for relative in paths {
-            let path = root.join(relative);
-            if native_dir_exists(root, relative)? && !sources.contains(&path) {
-                sources.push(path);
-            }
-        }
-    }
-    Ok(sources)
-}
-
 /// Resolves global and per-repo skill directories.
 #[derive(Debug, Clone)]
 pub struct SkillDirs {
     global_home: TrustedBase,
     selected_dir: Option<PathBuf>,
+    selection_warnings: Vec<crate::data::skill_warning::SkillWarning>,
 }
 
 impl SkillDirs {
@@ -129,11 +108,24 @@ impl SkillDirs {
         env: &EnvSnapshot,
         root: &crate::data::project::SetupRoot,
     ) -> Result<Self, DataError> {
+        Self::from_setup_selection(
+            env,
+            select_setup_source(SetupSelectionInput {
+                setup_root: root,
+                setup_dir: None,
+                repo_skill_discovery: None,
+                repo_label: "primary",
+            }),
+        )
+    }
+
+    pub fn from_setup_selection(
+        env: &EnvSnapshot,
+        selection: SetupSelection,
+    ) -> Result<Self, DataError> {
         let mut dirs = Self::from_env(env, None)?;
-        dirs.selected_dir = Some(match root {
-            crate::data::project::SetupRoot::Repo { root } => Self::repo_dir_for(root),
-            crate::data::project::SetupRoot::Project { .. } => root.skills_dir(),
-        });
+        dirs.selected_dir = selection.selected;
+        dirs.selection_warnings = selection.warnings;
         Ok(dirs)
     }
 
@@ -143,6 +135,7 @@ impl SkillDirs {
         Ok(Self {
             global_home,
             selected_dir: git_root.as_deref().map(Self::repo_dir_for),
+            selection_warnings: Vec::new(),
         })
     }
 
@@ -165,7 +158,7 @@ impl SkillDirs {
 
     /// Selected setup's skill directory (the historical method name is kept
     /// for authoring callers). Project setup uses `.awman/skills`; repository
-    /// setup uses `.claude/skills`.
+    /// setup uses the setup-source selection order.
     pub fn repo_dir(&self) -> Option<PathBuf> {
         self.selected_dir.clone()
     }
@@ -173,72 +166,6 @@ impl SkillDirs {
     /// Path to the per-repo skills directory, given an explicit git root.
     pub fn repo_dir_for(git_root: &Path) -> PathBuf {
         git_root.join(".claude").join(REPO_SKILLS_SUBDIR)
-    }
-
-    /// A provider that also searches this native path inside repositories
-    /// cannot isolate a competing source using a home-directory mount alone.
-    /// Refuse that delivery rather than let native discovery override setup.
-    pub fn check_native_repo_sources<'a>(
-        &self,
-        roots: impl IntoIterator<Item = &'a Path>,
-        native_relative: &Path,
-    ) -> Result<(), DataError> {
-        validate_native_relative(native_relative)?;
-        for root in roots {
-            let candidate = root.join(native_relative);
-            // A link or non-directory on the way refuses delivery too.
-            if self.selected_dir.as_ref() != Some(&candidate)
-                && native_dir_exists(root, native_relative)?
-            {
-                return Err(DataError::InvalidPath {
-                    path: candidate,
-                    reason: "skill_delivery_unsupported: repository-native discovery can override the selected setup source; this adapter cannot isolate the competing skill directory; select a project-capable adapter with known discovery rules, or use a Default session".into(),
-                });
-            }
-        }
-        Ok(())
-    }
-
-    /// Repository skill discovery for a named-project launch across
-    /// `directories` (every bound repository root, and each directory between
-    /// a root and the launch's working directory).
-    ///
-    /// The agent's home skills path (`native_home`, where awman delivers
-    /// skills) says nothing about where a CLI looks *inside a repository*, so
-    /// it is always covered in addition to `discovery`:
-    ///
-    /// - a known adapter (`discovery` is the agent definition's repository
-    ///   discovery paths) gets the existing native directories back, to hide
-    ///   with private, read-only mounts;
-    /// - an unknown adapter (`None`) cannot mask, so a competing directory
-    ///   under any known convention that is not the selected setup source
-    ///   refuses the launch, and no masks are returned.
-    pub fn repository_discovery(
-        &self,
-        directories: &[PathBuf],
-        discovery: Option<&[String]>,
-        native_home: &Path,
-    ) -> Result<Vec<PathBuf>, DataError> {
-        self.repository_discovery_for(directories, discovery, Some(native_home))
-    }
-
-    /// Discovery knowledge is independent of home-directory delivery. An
-    /// adapter without a native home path must still refuse competing sources
-    /// when its repository discovery rules are unknown.
-    pub fn repository_discovery_for(
-        &self,
-        directories: &[PathBuf],
-        discovery: Option<&[String]>,
-        native_home: Option<&Path>,
-    ) -> Result<Vec<PathBuf>, DataError> {
-        let paths = repository_discovery_paths(discovery, native_home);
-        if discovery.is_none() {
-            for path in paths {
-                self.check_native_repo_sources(directories.iter().map(PathBuf::as_path), &path)?;
-            }
-            return Ok(Vec::new());
-        }
-        repository_sources(directories, &paths)
     }
 
     /// Create the global skills directory on disk, if missing.
@@ -352,78 +279,15 @@ impl SkillDirs {
     }
 }
 
-/// Whether `<root>/<relative>` is an existing native skill directory, walked
-/// from a held descriptor with no-follow opens: the root is guest-writable,
-/// so a link or non-directory on the way refuses delivery rather than being
-/// followed (design.md "Host settings delivery").
-#[cfg(unix)]
-fn native_dir_exists(root: &Path, relative: &Path) -> Result<bool, DataError> {
-    use crate::data::fs::safe_tree::platform;
-    let classify = |path: PathBuf, error: std::io::Error| match error.raw_os_error() {
-        Some(libc::ENOENT) => Ok(false),
-        Some(libc::ELOOP | libc::ENOTDIR) => Err(not_a_real_directory(path)),
-        _ => Err(DataError::io(&path, error)),
-    };
-    let mut dir = match platform::context_root(root, false) {
-        Ok(dir) => dir,
-        Err(error) => return classify(root.to_path_buf(), error),
-    };
-    let mut cursor = root.to_path_buf();
-    for component in relative.components() {
-        cursor.push(component);
-        dir = match platform::open_dir_at(&dir, component.as_os_str()) {
-            Ok(child) => child,
-            Err(error) => return classify(cursor, error),
-        };
-    }
-    Ok(true)
-}
-
-/// Platforms without descriptor-relative no-follow opens check each
-/// component's own metadata.
-#[cfg(not(unix))]
-fn native_dir_exists(root: &Path, relative: &Path) -> Result<bool, DataError> {
-    let mut cursor = root.to_path_buf();
-    for component in relative.components() {
-        cursor.push(component);
-        match std::fs::symlink_metadata(&cursor) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(DataError::io(&cursor, e)),
-            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
-                return Err(not_a_real_directory(cursor))
-            }
-            Ok(_) => {}
-        }
-    }
-    Ok(true)
-}
-
-/// A native skills path must be a non-empty run of normal components: it is
-/// joined onto guest-writable roots and becomes a mount destination.
-fn validate_native_relative(relative: &Path) -> Result<(), DataError> {
-    if relative.as_os_str().is_empty()
-        || !relative
-            .components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)))
-    {
-        return Err(DataError::InvalidPath {
-            path: relative.to_path_buf(),
-            reason: "skill_delivery_unsupported: invalid native skills path".into(),
-        });
-    }
-    Ok(())
-}
-
-fn not_a_real_directory(path: PathBuf) -> DataError {
-    DataError::InvalidPath {
-        path,
-        reason: "skill_delivery_unsupported: native skill paths must be real directories".into(),
-    }
-}
+mod discovery;
+pub use discovery::{
+    host_skill_exists, repository_inventory, select_setup_source, DiscoveredFolder, SetupSelection,
+    SetupSelectionInput,
+};
 
 mod resolved;
 pub(crate) use resolved::read_host_file;
-pub use resolved::ResolvedSkills;
+pub use resolved::{delivered_collision, skill_precedence, ResolvedSkills};
 
 #[cfg(test)]
 mod tests {
@@ -438,7 +302,7 @@ mod tests {
         };
         assert_eq!(
             SkillDirs::from_setup_root(&env, &repo).unwrap().repo_dir(),
-            Some("/bound/primary/.claude/skills".into())
+            None
         );
         let id = ProjectId::new();
         let root = SetupRoot::Project {

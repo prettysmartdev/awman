@@ -239,6 +239,10 @@ pub struct SettingsTable {
     pub host_dir: Option<String>,
     #[serde(default)]
     pub skills_dir: Option<String>,
+    /// Repository-relative directories scanned by the agent CLI for skills.
+    /// This is inventory metadata only; awman never masks these paths.
+    #[serde(default)]
+    pub repo_skill_discovery: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -468,6 +472,11 @@ fn check_binary(field: &str, binary: &str, problems: &mut Vec<String>) {
 fn normal_relative(value: &str) -> bool {
     !value.is_empty()
         && !value.contains(['\0', '\\'])
+        // Keep definitions portable across hosts: on Unix, `C:/...` is not
+        // considered absolute by Path, but it is a rooted Windows path.
+        && !value.as_bytes().get(1).is_some_and(|colon| {
+            *colon == b':' && value.as_bytes()[0].is_ascii_alphabetic()
+        })
         && value
             .split('/')
             .all(|part| !part.is_empty() && part != "." && part != "..")
@@ -638,6 +647,22 @@ impl AgentDefinitionFile {
                     problems.push(
                         "settings.skills_dir: must be a non-empty, normalised relative path".into(),
                     );
+                }
+            }
+            if let Some(discovery_dirs) = &settings.repo_skill_discovery {
+                check_array_len(
+                    "settings.repo_skill_discovery",
+                    discovery_dirs.len(),
+                    &mut problems,
+                );
+                for (index, path) in discovery_dirs.iter().enumerate() {
+                    let field = format!("settings.repo_skill_discovery[{index}]");
+                    check_token(&field, path, &mut problems);
+                    if !normal_relative(path) {
+                        problems.push(format!(
+                            "{field}: must be a non-empty, normalised relative path (no '.', '..' or leading '/')"
+                        ));
+                    }
                 }
             }
         }
@@ -1237,5 +1262,82 @@ mod workspace_projects_tests {
                 .iter()
                 .any(|p| p.contains("requires additional_dirs = flag")));
         }
+    }
+}
+
+#[cfg(test)]
+mod repo_skill_discovery_tests {
+    use super::*;
+
+    const BASE: &str = "schema = 1\ndisplay_name = \"Pi\"\n[run]\ncommand = [\"pi\"]\n\
+                        [image]\ninstall = [\"true\"]\n";
+
+    fn parse(extra: &str) -> AgentDefinitionFile {
+        toml::from_str(&format!("{BASE}{extra}")).unwrap()
+    }
+
+    #[test]
+    fn repository_skill_discovery_is_optional_and_parsed_in_settings() {
+        let absent = parse("");
+        assert_eq!(absent.settings, None);
+
+        let declared =
+            parse("[settings]\nrepo_skill_discovery = [\".pi/skills\", \".agents/skills\"]\n");
+        assert!(declared.validate().is_empty(), "{:?}", declared.validate());
+        let settings = declared.settings.as_ref().unwrap();
+        assert_eq!(
+            settings.repo_skill_discovery,
+            Some(vec![".pi/skills".into(), ".agents/skills".into()])
+        );
+    }
+
+    #[test]
+    fn repository_skill_discovery_rejects_unsafe_paths_and_oversized_lists() {
+        for path in [
+            "",
+            ".",
+            "../skills",
+            "/tmp/skills",
+            "C:/skills",
+            "C:skills",
+            "a//skills",
+            "a\\skills",
+        ] {
+            let definition = parse(&format!("[settings]\nrepo_skill_discovery = [{path:?}]\n"));
+            assert!(
+                definition
+                    .validate()
+                    .iter()
+                    .any(|problem| problem.starts_with("settings.repo_skill_discovery[0]:")),
+                "accepted {path:?}"
+            );
+        }
+        let paths = (0..=MAX_ARRAY_LEN)
+            .map(|index| format!("\"skills/{index}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let definition = parse(&format!("[settings]\nrepo_skill_discovery = [{paths}]\n"));
+        assert!(definition
+            .validate()
+            .iter()
+            .any(|problem| problem.contains("settings.repo_skill_discovery")
+                && problem.contains("array exceeds 64 entries")));
+    }
+
+    #[test]
+    fn shipped_pi_example_parses_and_validates() {
+        let definition: AgentDefinitionFile = toml::from_str(include_str!(
+            "../../../skills/create-custom-agent/examples/pi.toml"
+        ))
+        .unwrap();
+        assert!(
+            definition.validate().is_empty(),
+            "{:?}",
+            definition.validate()
+        );
+        assert_eq!(
+            definition.settings.unwrap().repo_skill_discovery,
+            Some(vec![".pi/skills".into(), ".agents/skills".into()])
+        );
     }
 }

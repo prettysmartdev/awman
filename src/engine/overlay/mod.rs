@@ -141,6 +141,9 @@ pub struct ResolvedOverlays {
     pub credentials: Vec<StagedCredentialFile>,
     pub settings: Vec<StagedSettings>,
     pub settings_skills: Vec<crate::engine::container::options::SettingsSkillMount>,
+    pub skill_warnings: Vec<crate::data::skill_warning::SkillWarning>,
+    pub skill_sources: Vec<crate::data::skill_warning::SkillSide>,
+    pub selected_skills: Option<PathBuf>,
 }
 
 pub struct OverlayEngine {
@@ -655,80 +658,68 @@ impl OverlayEngine {
             }
         }
 
-        // 3. Skills. A named project delivers its one selected setup source
-        // (globals only on request); a Default session mounts each requested
-        // global skill at the agent's native skills depth.
+        // Resolve one skill set, then compose its mounts with private settings.
+        let mut skill_warnings = Vec::new();
+        let mut skill_sources = Vec::new();
+        let mut selected_skills = None;
         if let Some(agent) = &request.agent {
-            if session.project_membership().is_some() {
+            let delivery = if session.project_membership().is_some() {
                 let pin = session.project().ok_or_else(|| {
                     EngineError::Config("project skills require an admitted setup root".into())
                 })?;
-                let dirs = crate::data::fs::skill_dirs::SkillDirs::from_setup_root(
+                let selection = crate::data::fs::skill_dirs::select_setup_source(
+                    crate::data::fs::skill_dirs::SetupSelectionInput {
+                        setup_root: &pin.setup_root,
+                        setup_dir: session.effective_config().skills_setup_dir(),
+                        repo_skill_discovery: definition
+                            .as_deref()
+                            .and_then(|def| def.repo_skill_discovery.as_deref()),
+                        repo_label: pin.primary_binding().slug.as_str(),
+                    },
+                );
+                selected_skills = selection.selected.clone();
+                let dirs = crate::data::fs::skill_dirs::SkillDirs::from_setup_selection(
                     session.env(),
-                    &pin.setup_root,
-                )
-                .map_err(EngineError::Data)?;
-                let project_definition = definition.as_deref().ok_or_else(|| {
-                    EngineError::Config(format!(
-                        "skill_delivery_unsupported: cannot determine repository skill discovery for {agent}; select a known adapter or an approved custom definition"
-                    ))
-                })?;
-                // Known adapters isolate native discovery through sealed masks
-                // in AgentEngine. Unknown adapters retain the source refusal.
-                if project_definition.repo_skill_discovery.is_none() {
-                    let cwd = pin.subdir.as_ref().map_or_else(
-                        || pin.primary_binding().host_root.clone(),
-                        |subdir| pin.primary_binding().host_root.join(subdir),
-                    );
-                    let directories = crate::data::fs::skill_dirs::discovery_directories(
-                        pin.bindings
-                            .iter()
-                            .map(|binding| binding.host_root.as_path()),
-                        Some(&cwd),
-                    );
-                    dirs.repository_discovery_for(
-                        &directories,
-                        None,
-                        project_definition.skills_mount.as_deref().map(Path::new),
-                    )
-                    .map_err(EngineError::Data)?;
-                }
-                for spec in self.resolved_skill_overlays(
+                    selection,
+                )?;
+                self.resolved_skill_overlays(
                     &dirs,
                     definition.as_deref(),
                     agent,
                     request.include_all_skills,
                     &request.named_skills,
                     &request.container_home,
-                )? {
-                    nested_skills.extend(self.prepare_nested_skill_mount(
-                        &by_key,
-                        &settings_keys,
-                        &spec,
-                    )?);
-                    let key = OverlayPathResolver::conflict_key(&spec.host_path);
-                    insert_or_merge(&mut by_key, key, spec);
-                }
+                )?
             } else {
-                for spec in self.skill_overlays_for_with_env(
+                self.skill_overlays_for_with_env(
                     session.env(),
                     definition.as_deref(),
                     agent,
                     request.include_all_skills,
                     &request.named_skills,
                     &request.container_home,
-                )? {
-                    // Each skill nests in the agent's private settings copy:
-                    // create its mount point there and pair the two, exactly
-                    // as a named project's carrier is.
-                    nested_skills.extend(self.prepare_nested_skill_mount(
-                        &by_key,
-                        &settings_keys,
-                        &spec,
-                    )?);
-                    let key = OverlayPathResolver::conflict_key(&spec.host_path);
-                    insert_or_merge(&mut by_key, key, spec);
+                )?
+            };
+            skill_warnings.extend(delivery.warnings);
+            skill_sources = delivery.sources;
+            if profile.is_none() {
+                if let Some(definition) = definition.as_deref() {
+                    skill_warnings.extend(skills::host_skill_warnings(
+                        session.env(),
+                        definition,
+                        agent,
+                        &skill_sources,
+                    ));
                 }
+            }
+            for spec in delivery.overlays {
+                nested_skills.extend(self.prepare_nested_skill_mount(
+                    &by_key,
+                    &settings_keys,
+                    &spec,
+                )?);
+                let key = OverlayPathResolver::conflict_key(&spec.host_path);
+                insert_or_merge(&mut by_key, key, spec);
             }
         }
 
@@ -795,6 +786,9 @@ impl OverlayEngine {
             credentials: staged_credentials,
             settings,
             settings_skills,
+            skill_warnings,
+            skill_sources,
+            selected_skills,
         })
     }
 
@@ -949,7 +943,7 @@ pub mod prerequisite_grants;
 mod project_contexts;
 use project_contexts::ProjectContextHome;
 mod skills;
-pub use skills::SkillStatus;
+pub use skills::{SkillDelivery, SkillStatus};
 
 pub(crate) use claude::*;
 pub(crate) use credential_file::*;
