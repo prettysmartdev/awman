@@ -24,7 +24,6 @@ use axum::routing::{MethodFilter, MethodRouter};
 use axum::Json;
 use tracing::instrument::WithSubscriber;
 
-use crate::command::daemon_api::browser::{may_view_terminal, BrowserPrincipal};
 use crate::command::daemon_api::terminals::{terminals_get, terminals_list, terminals_open_with};
 use crate::command::daemon_api::{DaemonApi, Operation};
 use crate::command::terminals::{TerminalRefusal, TerminalSession};
@@ -35,7 +34,6 @@ use crate::data::terminal::{
     TerminalFrame, ViewerIdentity, ACTOR_HEADER, TERMINAL_SUBPROTOCOL,
 };
 use crate::data::wire::ListQuery;
-use crate::engine::auth::browser_grants::GrantWatch;
 
 use super::error::ApiError;
 
@@ -141,25 +139,6 @@ fn viewer_identity(
     })
 }
 
-/// Resolves when a browser grant ends; never for other viewers.
-async fn grant_ended(grant: Option<&GrantWatch>) -> &'static str {
-    match grant {
-        Some(grant) => grant.ended().await.close_reason(),
-        None => std::future::pending().await,
-    }
-}
-
-/// Set the authenticated principal. A browser viewer is an instance
-/// frontend named by its grant (D13): `x-awman-actor` is ignored and the
-/// input holder is `Actor(<grant id>)`.
-fn browser_viewer(viewer: &mut ViewerIdentity, principal: crate::data::daemon_state::Principal) {
-    if let Some(browser) = BrowserPrincipal::from_principal(&principal) {
-        viewer.origin = crate::data::daemon_state::RequestOrigin::Browser;
-        viewer.actor = Some(browser.grant_id.to_string());
-    }
-    viewer.principal = principal;
-}
-
 fn listener_of(listener: Option<axum::Extension<CommandListener>>) -> CommandListener {
     listener.map(|l| l.0).unwrap_or(CommandListener::Local)
 }
@@ -205,16 +184,9 @@ async fn handle_list(
         Err(error) => return error.into_response(),
     };
     viewer.listener_name = receiving.map(|r| r.0 .0);
-    browser_viewer(&mut viewer, principal.0);
+    viewer.principal = principal.0;
     match terminals_list(&api.terminals, owner_id.as_deref(), &page, &viewer) {
-        Ok(mut list) => {
-            // A browser sees only terminals of resources its grant may use.
-            if let Some(browser) = BrowserPrincipal::from_principal(&viewer.principal) {
-                list.items
-                    .retain(|record| may_view_terminal(&api, &browser, record));
-            }
-            Json(list).into_response()
-        }
+        Ok(list) => Json(list).into_response(),
         Err(refusal) => refusal_error(&refusal).into_response(),
     }
 }
@@ -229,10 +201,7 @@ async fn handle_get(
         Option<axum::Extension<super::routes::ReceivingListener>>,
         axum::Extension<crate::data::daemon_state::Principal>,
     ),
-    (shutdown, grant): (
-        Option<axum::Extension<tokio_util::sync::CancellationToken>>,
-        Option<axum::Extension<GrantWatch>>,
-    ),
+    shutdown: Option<axum::Extension<tokio_util::sync::CancellationToken>>,
     headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
     Query(pairs): Query<Vec<(String, String)>>,
@@ -264,23 +233,7 @@ async fn handle_get(
         Err(error) => return error.into_response(),
     };
     viewer.listener_name = receiving.map(|r| r.0 .0);
-    browser_viewer(&mut viewer, principal.0);
-    // Browsers: ownership is checked on every read and again at upgrade
-    // (the ticket was checked when it was issued).
-    if let Some(browser) = BrowserPrincipal::from_principal(&viewer.principal) {
-        if upgrade.is_some() && grant.is_none() {
-            return ApiError::browser_ticket_invalid("the browser grant has ended").into_response();
-        }
-        let visible = api
-            .terminals
-            .hub()
-            .get(&id)
-            .ok()
-            .is_some_and(|record| may_view_terminal(&api, &browser, &record));
-        if !visible {
-            return ApiError::terminal_not_found("terminal not found").into_response();
-        }
-    }
+    viewer.principal = principal.0;
     let Some(upgrade) = upgrade else {
         return match terminals_get(&api.terminals, &id, &viewer) {
             Ok(record) => Json(record).into_response(),
@@ -299,13 +252,11 @@ async fn handle_get(
         Err(refusal) => return refusal_error(&refusal).into_response(),
     };
     let shutdown = shutdown.map(|s| s.0).unwrap_or_default();
-    let grant = grant.map(|g| g.0);
-    // Only the real subprotocol is selected; a ticket offer is never echoed.
     upgrade
         .protocols([TERMINAL_SUBPROTOCOL])
         .max_message_size(MAX_CLIENT_MESSAGE_BYTES)
         .max_frame_size(MAX_CLIENT_MESSAGE_BYTES)
-        .on_upgrade(move |socket| serve_terminal_socket(socket, session, shutdown, grant))
+        .on_upgrade(move |socket| serve_terminal_socket(socket, session, shutdown))
 }
 
 fn offers_subprotocol(headers: &HeaderMap) -> bool {
@@ -379,17 +330,11 @@ pub(super) async fn serve_terminal_socket(
     mut socket: WebSocket,
     mut session: TerminalSession,
     shutdown: tokio_util::sync::CancellationToken,
-    grant: Option<GrantWatch>,
 ) {
     loop {
-        // Biased: when a grant ending or shutdown is ready together with
-        // client input, the ending wins and no further input reaches the PTY.
+        // Shutdown takes priority over client input.
         tokio::select! {
             biased;
-            reason = grant_ended(grant.as_ref()) => {
-                close(&mut socket, 1008, reason).await;
-                break;
-            }
             _ = shutdown.cancelled() => {
                 close(&mut socket, 1001, "listener stopping").await;
                 break;

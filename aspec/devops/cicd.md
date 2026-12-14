@@ -53,7 +53,7 @@ twice.
 
 | Gate | Runs on | Contents |
 |---|---|---|
-| `pr` | pull requests and merge groups | every lint (fmt, clippy, architecture, hygiene, shell, workflows, deny, notice), doctests, the web app, the `unit` and `component` tiers on Linux x86_64, macOS arm64 and Windows x86_64, the `boundary` tier on Linux with Docker, the builtin-feature unit tests on Linux arm64, the xtask, release-contract, pipeline and CI-helper suites, and a static musl build smoke |
+| `pr` | pull requests and merge groups | every lint (fmt, clippy, architecture, hygiene, shell, workflows, deny, notice), doctests, the `unit` and `component` tiers on Linux x86_64, macOS arm64 and Windows x86_64, the `boundary` tier on Linux with Docker, the builtin-feature unit tests on Linux arm64, the xtask, release-contract, pipeline and CI-helper suites, and a static musl build smoke |
 | `main` | pushes to `main`, or `workflow_dispatch` with `gate=main` | the full hosted `pr` gate; no hardware runner is required |
 | `release` | `workflow_dispatch` with `gate=release` and a `key`, started by `make release` | four Linux x86_64 default cells: security, builtin parity, offline boundary and release contract. The remaining unit, component, boundary and xtask suites run in `pr`, `main` and `nightly` and are advisory for unmerged release source |
 | `nightly` | 03:23 UTC schedule | everything in `main`, plus hosted soak suites and the nightly modes below |
@@ -97,7 +97,7 @@ SBX selection.
 
 | Coverage | Now |
 |---|---|
-| macOS and Windows host unit/component suites, arm64 builtin units, musl, lint, doctests, web | `pr` and `main`, inherited by `nightly`; advisory for unmerged release source |
+| macOS and Windows host unit/component suites, arm64 builtin units, musl, lint, doctests | `pr` and `main`, inherited by `nightly`; advisory for unmerged release source |
 | Artifact dependency/helper scan, upgrade policy, measurement on all four assets | `nightly-artifacts` |
 | Native guest boot/exec/import/network/builder/strategy, builtin Mac units, guest soak, Apple and Linux Docker, registry and Git boundaries, template, offline and private-memory suites, Linux replacement and published-predecessor upgrade | `native-diagnostic`, run by an operator with no schedule. A missing predecessor or infrastructure is blocked evidence, never a pass |
 | Standalone kit relocation | `nightly-kit` (it now also removes the duplicate `tests.tar.zst` before relocating, proving the minimal kit layout) |
@@ -161,7 +161,6 @@ moves before dispatch or if the branch's fixture inputs differ from `main`.
 ### `ci.yml` job graph
 
 `plan` → `lint`, `build-*`, `test-*`, `boundary-linux-docker`, `static-musl`,
-`web` → `gate`.
 
 - `plan` checks out the commit, runs `cargo xtask gates check`, resolves the
   gate from the event, selects suites from the changed paths and emits the build

@@ -1533,21 +1533,13 @@ pub fn default_document() -> Value {
             None => set_path(&mut doc, &segments, key.default_value()),
         }
     }
-    for name in ["default", "loopback"] {
-        for leaf in [
-            "enabled",
-            "listen",
-            "transport",
-            "features",
-            "tlsSans",
-            "allowedOrigins",
-        ] {
-            set_path(
-                &mut doc,
-                &["daemon", "network", "listeners", name, leaf],
-                super::network::builtin_leaf(name, leaf).unwrap(),
-            );
-        }
+    let name = super::network::DEFAULT_LISTENER;
+    for leaf in ["enabled", "listen", "transport", "features", "tlsSans"] {
+        set_path(
+            &mut doc,
+            &["daemon", "network", "listeners", name, leaf],
+            super::network::builtin_leaf(name, leaf).unwrap(),
+        );
     }
     doc
 }
@@ -1710,6 +1702,10 @@ fn merge(layers: &ConfigLayers) -> Result<(Value, BTreeMap<String, Layer>), Data
     }
     for (layer, overrides) in [(Layer::Env, &layers.env), (Layer::Set, &layers.set)] {
         for (path, value) in overrides.iter() {
+            if super::retired::is_retired_override(path) {
+                super::retired::warn_ignored(std::slice::from_ref(path));
+                continue;
+            }
             apply_override(&mut doc, path, value.clone(), layer, &mut provenance)?;
         }
     }

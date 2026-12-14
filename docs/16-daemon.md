@@ -192,29 +192,27 @@ remote`.
 ## Network listener
 
 Each named network listener has its own address, transport, feature list,
-browser-origin allowlist and TLS certificate names. The built-in `default`
-listener is disabled and serves `worker` over TLS at `127.0.0.1:9876` when
-enabled. The built-in `loopback` listener is disabled and intended for
-same-machine browser access: it uses `loopback_http` at `127.0.0.1:9877`,
-serves `engine`, and allows the hosted web app's origin. Custom listeners start
-disabled with no features or allowed origins and need an explicit `listen`
-address. A listener exposes only the features listed for it. The feature
-choices are `worker`, `squad` and `engine`; `engine` is permitted only on a
-loopback address.
+and TLS certificate names. The built-in `default` listener is disabled and
+serves `worker` over TLS at `127.0.0.1:9876` when enabled. Custom listeners
+start disabled with no features and need an explicit `listen` address. A
+listener exposes only the features listed for it. The feature choices are
+`worker`, `squad` and `engine`; `engine` is permitted only on a listener bound
+to a loopback address.
 
-The `enabled`, `listen`, `transport`, `features`, `tlsSans` and `allowedOrigins`
-fields belong under `daemon.network.listeners.<name>`. `listen` is a
+The `enabled`, `listen`, `transport`, `features` and `tlsSans` fields belong
+under `daemon.network.listeners.<name>`. A leftover global config block for
+`daemon.network.listeners.loopback`, any listener whose `transport` is
+`loopback_http`, or an `allowedOrigins` field is ignored with one warning when
+loaded; awman drops these obsolete entries the next time it writes the global
+config. The listener
+name `loopback` stays reserved, so `awman config set` refuses it, and `--set` or
+environment values for it are ignored with the same warning. `listen` is a
 `host:port` address (bracket IPv6 literals); changing it requires a daemon
-restart. The other settings reload live. Changing a bound listener's
-`transport` rebinds only that listener; its connected clients are disconnected,
-and `awman config set` reports how many. Other listeners and the local
-socket are unaffected. `transport` is `tls` or `loopback_http`. Plain HTTP is accepted only for the literal loopback addresses
-`127.0.0.1` and `[::1]`; `tlsSans` is available only with TLS. TLS certificates
-include the listener IP unless it is unspecified, plus configured `tlsSans`
-DNS names or IP addresses. TLS listeners use named API keys created through
-`awman daemon api keys.create` for ordinary network requests; without a key,
-those requests are refused. Browser links are available on the loopback engine
-listener when its `allowedOrigins` includes the requesting browser's origin.
+restart. The other settings reload live. `tls` is the only `transport`: network
+listeners always use TLS. Certificates include the
+listener IP unless it is unspecified, plus configured `tlsSans` DNS names or
+IP addresses. Network requests use named API keys created through
+`awman daemon api keys.create`; without a key, those requests are refused.
 
 For example, enable the default worker listener with:
 
@@ -224,23 +222,6 @@ awman config set daemon.network.listeners.default.listen 0.0.0.0:9876
 awman config set daemon.network.listeners.default.features worker
 awman config set daemon.network.listeners.default.tlsSans api.example.org
 ```
-
-`allowedOrigins` is a list of exact browser origins, including scheme and
-port, for example `https://awman.prettysmart.dev` or
-`http://127.0.0.1:3000`. It controls which browser origins may connect; it is
-not itself authentication. Browser linking requires an allowed origin and an
-owner's approval on the local daemon. The `loopback` listener allows the hosted
-web app and both local development origins by default. If `allowedOrigins` has
-been overridden, include both local origins explicitly:
-
-```sh
-awman config set daemon.network.listeners.loopback.allowedOrigins https://awman.prettysmart.dev,http://127.0.0.1:3000,http://localhost:3000
-```
-
-Origins must match exactly.
-Review and revoke browser grants through the local daemon API with
-`awman daemon api browsers.list` and `awman daemon api browsers.delete
-id=<browser-id>`. See the [Web App guide](20-webapp.md) for setup.
 
 If the network address cannot be bound, `awman daemon status` reports the address and error. The local listener and enabled features keep running.
 
@@ -263,8 +244,8 @@ terminal WebSocket. See [Automation, turns and terminals](09-api-and-remote-mode
 for the protocol.
 
 - **Local owner only.** Profile selection, `agents profile list|close|delete` and the
-  automation `chat` are refused on the network listener, to browsers, through a
-  forwarded hop and to work servers (HTTP 403 `forbidden`). The owner check is repeated
+  automation `chat` are refused on the network listener, through a forwarded
+  hop and to work servers (HTTP 403 `forbidden`). The owner check is repeated
   when a queued command actually starts. Remote TCP use of these features is not
   qualified.
 - **The daemon owns the terminal.** The agent keeps running with no client attached.

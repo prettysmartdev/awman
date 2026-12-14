@@ -31,7 +31,7 @@ pub struct PickRun {
     pub server: String,
     pub cwd: PathBuf,
     pub command_line: String,
-    /// Engine-ready argv; browsers do not parse shell syntax themselves.
+    /// Engine-ready argv; clients do not parse shell syntax themselves.
     #[serde(default)]
     pub argv: Vec<String>,
 }

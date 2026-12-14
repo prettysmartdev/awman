@@ -121,37 +121,6 @@ const UI_REQUESTS: &[&str] = &[
 
 pub const ACTIONS: &[Action] = &[
     Action {
-        name: "launch_contexts.list",
-        method: "GET",
-        path: "/v1/engine/launch_contexts",
-        args: &[],
-        doc: "List authorised launch contexts (no environment values)",
-    },
-    Action {
-        name: "launch_contexts.create",
-        method: "POST",
-        path: "/v1/engine/launch_contexts",
-        args: &[
-            optional_body("label", ArgKind::Name),
-            optional_body("default", ArgKind::Json),
-        ],
-        doc: "Capture this shell and directory as a launch context",
-    },
-    Action {
-        name: "launch_contexts.refresh",
-        method: "POST",
-        path: "/v1/engine/launch_contexts/{id}/refresh",
-        args: &[arg("id", Location::Path, ArgKind::Id("lc"))],
-        doc: "Refresh environment from the context root",
-    },
-    Action {
-        name: "launch_contexts.delete",
-        method: "DELETE",
-        path: "/v1/engine/launch_contexts/{id}",
-        args: &[arg("id", Location::Path, ArgKind::Id("lc"))],
-        doc: "Remove a launch context",
-    },
-    Action {
         name: "features.list",
         method: "GET",
         path: "/v1/features",
@@ -199,20 +168,6 @@ pub const ACTIONS: &[Action] = &[
         path: "/v1/grants/{id}",
         args: &[arg("id", Location::Path, ArgKind::Id("grant"))],
         doc: "Delete one prerequisite grant",
-    },
-    Action {
-        name: "browsers.list",
-        method: "GET",
-        path: "/v1/browsers",
-        args: PAGE,
-        doc: "Paired browser grants: origin, listener, expiry (never the token)",
-    },
-    Action {
-        name: "browsers.delete",
-        method: "DELETE",
-        path: "/v1/browsers/{id}",
-        args: &[arg("id", Location::Path, ArgKind::Id("brw"))],
-        doc: "Revoke a browser grant at once and close its connections (id=brw_…)",
     },
     Action {
         name: "jobs.cancel",

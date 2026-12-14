@@ -32,10 +32,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn fixture_snapshot() -> AutomationSnapshot {
-    let fx: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../web/test/lib/fixtures/terminal-frames.json"
-    ))
-    .unwrap();
+    let fx: serde_json::Value =
+        serde_json::from_str(include_str!("../../fixtures/terminal-frames.json")).unwrap();
     serde_json::from_value(fx["automation_examples"]["snapshot"].clone()).unwrap()
 }
 

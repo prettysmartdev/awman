@@ -73,14 +73,6 @@ pub const CAPABILITIES: &[&str] = &[
     "outputs_mount_state",
     // WI 0143: instance-owned queue requests over awman.frontend.v1.
     "worker_queue",
-    // WI 0159: `/v1/browser-links*` pairing and `/v1/browsers*` grant
-    // management (browser listeners / owner socket).
-    "browser_links",
-    // WI 0159: `/v1/browser-tickets` and ticketed WebSocket upgrades.
-    "browser_tickets",
-    "launch_contexts",
-    "engine_catalogue",
-    "web_frontend",
     // WI 0045: `/v1/projects*` and the frontend-socket project contract
     // (`Welcome.capabilities`, `Capabilities`, `Project` frames).
     crate::data::frontend_protocol::PROJECTS_CAPABILITY,

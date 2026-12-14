@@ -1,7 +1,7 @@
 //! The image-source questions in order (WI 0158), asked through a
 //! frontend's own renderers.
 //!
-//! The CLI and the instance frontend (TUI, web, relayed CLI) both answer an
+//! The CLI and the instance frontend (TUI, relayed CLI) both answer an
 //! [`ImageSourcePrompt`] by running [`ask`] over their keyed and text
 //! renderers, so the questions, their words and what a dismissal means are
 //! `command::prompts`' and the same everywhere. A frontend only renders.

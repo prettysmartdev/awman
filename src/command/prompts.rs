@@ -39,9 +39,8 @@ mod workflow;
 mod worktree;
 
 pub use confirm::{
-    browser_link_approval, clean_confirm, delete_task_dir, squad_non_git_workspace,
-    squad_parent_directory_workspace, squad_replace_agent_pool, squad_replace_overlays,
-    squad_use_global_config,
+    clean_confirm, delete_task_dir, squad_non_git_workspace, squad_parent_directory_workspace,
+    squad_replace_agent_pool, squad_replace_overlays, squad_use_global_config,
 };
 pub use image_source::{
     image_source_builder, image_source_field, image_source_kind, image_source_save,
@@ -403,35 +402,6 @@ pub fn squad_task_confirm(
     Some(Prompt::new(
         title,
         question,
-        vec![
-            Choice::new('y', verb, SquadConfirmDecision::Dispatch),
-            Choice::new('n', "back", SquadConfirmDecision::Dismiss),
-        ],
-        Some(SquadConfirmDecision::Dismiss),
-    ))
-}
-
-/// Browser confirmation projection. Native resume remains an immediate
-/// action; native callers keep using `squad_task_confirm` above.
-pub fn squad_task_confirmation_view(
-    action: FrontendAction,
-    name: &str,
-) -> Option<Prompt<SquadConfirmDecision>> {
-    if let Some(prompt) = squad_task_confirm(action, name) {
-        return Some(prompt);
-    }
-    let (title, body, verb) = match action {
-        FrontendAction::ResumeSquadTask => {
-            ("Resume task", format!("Resume task \"{name}\"?"), "resume")
-        }
-        FrontendAction::RemoveSquadTask => {
-            ("Delete task", format!("Delete task \"{name}\"?"), "delete")
-        }
-        _ => return None,
-    };
-    Some(Prompt::new(
-        title,
-        body,
         vec![
             Choice::new('y', verb, SquadConfirmDecision::Dispatch),
             Choice::new('n', "back", SquadConfirmDecision::Dismiss),
@@ -1229,20 +1199,18 @@ mod dismiss_label_tests {
     }
 }
 
-/// Choice values of [`frontend_prompt`] prompts: the wire contract the web
-/// mirrors as `FRONTEND_CHOICE` in `web/src/lib/client/types.ts`.
+/// Choice values of [`frontend_prompt`] prompts.
 pub mod frontend_choice {
     pub const QUIT: &str = "quit";
     pub const CLOSE_TAB: &str = "close_tab";
     pub const CANCEL_WORKFLOW: &str = "cancel_workflow";
-    pub const OPEN_TAB: &str = "open_tab";
     pub const DISMISS: &str = "dismiss";
 }
 
-/// Presenter confirmations. The daemon and TUI consume the same copy; each
-/// frontend adds its own key hints for the choices.
+/// Presenter confirmations; the frontend adds its own key hints for the
+/// choices.
 pub fn frontend_prompt(kind: &str) -> Option<Prompt<String>> {
-    use frontend_choice::{CANCEL_WORKFLOW, CLOSE_TAB, DISMISS, OPEN_TAB, QUIT};
+    use frontend_choice::{CANCEL_WORKFLOW, CLOSE_TAB, DISMISS, QUIT};
     let choice = |key, label, value: &str| Choice::new(key, label, value.to_string());
     let (title, body, choices): (&str, &str, Vec<Choice<String>>) = match kind {
         "quit_confirm" => (
@@ -1266,14 +1234,6 @@ pub fn frontend_prompt(kind: &str) -> Option<Prompt<String>> {
             vec![
                 choice('y', "cancel execution", CANCEL_WORKFLOW),
                 choice('n', "keep running", DISMISS),
-            ],
-        ),
-        "new_tab" => (
-            "New tab",
-            "Select an authorised launch context and a directory beneath its root.",
-            vec![
-                choice('y', "open tab", OPEN_TAB),
-                choice('n', "cancel", DISMISS),
             ],
         ),
         _ => return None,

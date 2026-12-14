@@ -820,48 +820,6 @@ pub const ROUTES: &[RouteSpec] = &[
     },
     RouteSpec {
         method: "GET",
-        path: "/v1/engine/catalogue",
-        op: Operation::EngineCatalogue,
-        local_only: false,
-        capability: Some("engine_catalogue"),
-    },
-    RouteSpec {
-        method: "GET",
-        path: "/v1/engine/prompts",
-        op: Operation::EnginePrompts,
-        local_only: false,
-        capability: Some("engine_catalogue"),
-    },
-    RouteSpec {
-        method: "GET",
-        path: "/v1/engine/launch_contexts",
-        op: Operation::EngineLaunchContextsList,
-        local_only: false,
-        capability: Some("launch_contexts"),
-    },
-    RouteSpec {
-        method: "POST",
-        path: "/v1/engine/launch_contexts",
-        op: Operation::EngineLaunchContextsCreate,
-        local_only: true,
-        capability: Some("launch_contexts"),
-    },
-    RouteSpec {
-        method: "POST",
-        path: "/v1/engine/launch_contexts/{id}/refresh",
-        op: Operation::EngineLaunchContextsRefresh,
-        local_only: true,
-        capability: Some("launch_contexts"),
-    },
-    RouteSpec {
-        method: "DELETE",
-        path: "/v1/engine/launch_contexts/{id}",
-        op: Operation::EngineLaunchContextsDelete,
-        local_only: true,
-        capability: Some("launch_contexts"),
-    },
-    RouteSpec {
-        method: "GET",
         path: "/v1/engine/instances",
         op: Operation::EngineInstancesList,
         local_only: false,
@@ -1441,72 +1399,6 @@ pub const ROUTES: &[RouteSpec] = &[
         local_only: false,
         capability: None,
     },
-    // WI 0159: browser pairing (browser listeners) and grant management
-    // (owner socket).
-    RouteSpec {
-        method: "POST",
-        path: "/v1/browser-links",
-        op: Operation::BrowserLinksCreate,
-        local_only: false,
-        capability: Some("browser_links"),
-    },
-    RouteSpec {
-        method: "GET",
-        path: "/v1/browser-links",
-        op: Operation::BrowserLinksLookup,
-        local_only: true,
-        capability: Some("browser_links"),
-    },
-    RouteSpec {
-        method: "POST",
-        path: "/v1/browser-links/{id}/poll",
-        op: Operation::BrowserLinksPoll,
-        local_only: false,
-        capability: Some("browser_links"),
-    },
-    RouteSpec {
-        method: "POST",
-        path: "/v1/browser-links/{id}/decision",
-        op: Operation::BrowserLinksDecide,
-        local_only: true,
-        capability: Some("browser_links"),
-    },
-    RouteSpec {
-        method: "GET",
-        path: "/v1/browsers",
-        op: Operation::BrowsersList,
-        local_only: true,
-        capability: Some("browser_links"),
-    },
-    RouteSpec {
-        method: "DELETE",
-        path: "/v1/browsers/{id}",
-        op: Operation::BrowsersDelete,
-        local_only: true,
-        capability: Some("browser_links"),
-    },
-    RouteSpec {
-        method: "POST",
-        path: "/v1/browser-tickets",
-        op: Operation::BrowserTicketsCreate,
-        local_only: false,
-        capability: Some("browser_tickets"),
-    },
-    // WI 0160: reload-safe reauthorization (browser listeners only).
-    RouteSpec {
-        method: "POST",
-        path: "/v1/browser-reauth/challenge",
-        op: Operation::BrowserReauthChallenge,
-        local_only: false,
-        capability: Some("browser_reauth"),
-    },
-    RouteSpec {
-        method: "POST",
-        path: "/v1/browser-reauth/complete",
-        op: Operation::BrowserReauthComplete,
-        local_only: false,
-        capability: Some("browser_reauth"),
-    },
 ];
 /// Listener exposure controls owner-only paths; feature state controls whether
 /// a feature route is available and reports disabled features as 503. Network
@@ -1537,11 +1429,6 @@ pub fn build_router_for_listener(api: Arc<DaemonApi>, policy: ListenerPolicy) ->
             _ if super::command_context::route(spec.op, filter).is_some() => {
                 super::command_context::route(spec.op, filter)
                     .expect("workflow context route")
-                    .with_state(api.clone())
-            }
-            _ if super::browser::route(spec.op, filter).is_some() => {
-                super::browser::route(spec.op, filter)
-                    .expect("browser route")
                     .with_state(api.clone())
             }
             _ if super::terminals::route(spec.op, filter).is_some() => {
@@ -1588,12 +1475,12 @@ pub fn build_router_for_listener(api: Arc<DaemonApi>, policy: ListenerPolicy) ->
                                     | crate::data::daemon_state::RequestOrigin::LocalProcess
                             )
                         });
-                    let browser_or_forwarded = request.headers().contains_key("origin")
+                    let origin_or_forwarded = request.headers().contains_key("origin")
                         || request.headers().contains_key("forwarded")
                         || request.headers().contains_key("x-forwarded-for");
                     if (matches!(&policy, ListenerPolicy::Network { .. })
                         || foreign_origin
-                        || browser_or_forwarded)
+                        || origin_or_forwarded)
                         && spec.op.owner_local_automation()
                     {
                         return ApiError::request_forbidden(
@@ -1802,9 +1689,7 @@ async fn daemon_auth(
         .get::<crate::data::daemon_state::RequestOrigin>()
         .is_none()
     {
-        let origin = if request.extensions().get::<BrowserRequest>().is_some() {
-            crate::data::daemon_state::RequestOrigin::Browser
-        } else if matches!(policy, ListenerPolicy::Network { .. }) {
+        let origin = if matches!(policy, ListenerPolicy::Network { .. }) {
             crate::data::daemon_state::RequestOrigin::Network
         } else {
             crate::data::daemon_state::RequestOrigin::Unknown
@@ -1818,11 +1703,6 @@ async fn daemon_auth(
     {
         request.extensions_mut().insert(Principal::Owner);
         return next.run(request).await;
-    }
-    if let Some(browser) = request.extensions().get::<BrowserRequest>().cloned() {
-        // Browser requests are authenticated by grants and tickets only; they
-        // never reach API-key verification below (D1).
-        return browser_auth(&api, selected.copied(), browser, request, next).await;
     }
     if request.extensions().get::<Operation>() == Some(&Operation::CoreHealth)
         || request.uri().path() == "/v1/health"
@@ -1866,161 +1746,6 @@ async fn daemon_auth(
             }
         }
     }
-}
-
-/// The browser branch of `daemon_auth` (WI 0159, §2.3/§2.7).
-///
-/// * health and the two pairing routes need no principal (they are still
-///   Origin/Host gated);
-/// * a WebSocket upgrade to the frontend or terminal socket authenticates
-///   with a one-use ticket offered as `awman.ticket.<t>`;
-/// * everything else needs `Authorization: Bearer awb_…` for this exact
-///   origin and listener.
-///
-/// The resulting `Principal::Browser` must pass `Operation::allowed_for`
-/// and, for instance-scoped engine routes, resource ownership (D3);
-/// refusals look like a missing route.
-async fn browser_auth(
-    api: &Arc<DaemonApi>,
-    selected: Option<RouteSpec>,
-    browser: BrowserRequest,
-    mut request: axum::http::Request<axum::body::Body>,
-    next: axum::middleware::Next,
-) -> Response {
-    use crate::command::daemon_api::browser::{may_touch_instance, BrowserPrincipal};
-    use crate::data::browser_auth::TicketRoute;
-    use crate::engine::auth::browser_grants::GrantVerdict;
-    let Some(spec) = selected else {
-        // Unknown path or method: the fallbacks answer without data.
-        return next.run(request).await;
-    };
-    let Some(settings) = api.runtime.listener_settings(&browser.listener) else {
-        return ApiError::not_found("resource not found").into_response();
-    };
-    let ctx = super::browser::context(&browser);
-    // The principal a pairing route would act for, used only for the
-    // listener/route authority check.
-    let anonymous = Principal::Browser {
-        grant_id: String::new(),
-        origin: ctx.origin.clone(),
-        listener: ctx.listener.clone(),
-    };
-    match spec.op {
-        Operation::CoreHealth => return next.run(request).await,
-        // WI 0160: recovery proves key possession instead of presenting a
-        // credential. Never consults Authorization, API keys or tickets.
-        Operation::BrowserLinksCreate
-        | Operation::BrowserLinksPoll
-        | Operation::BrowserReauthChallenge
-        | Operation::BrowserReauthComplete => {
-            if !spec.op.allowed_for(&anonymous, &settings) {
-                return ApiError::not_found("resource not found").into_response();
-            }
-            return next.run(request).await;
-        }
-        _ => {}
-    }
-    let upgrade = request
-        .headers()
-        .get(axum::http::header::UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
-    let socket_route = match spec.op {
-        Operation::EngineInstancesFrontend => Some((TicketRoute::Frontend, 4)),
-        Operation::CoreTerminalsGet => Some((TicketRoute::Terminal, 3)),
-        _ => None,
-    };
-    let ticket = match super::browser::offered_ticket(request.headers()) {
-        Ok(ticket) => ticket,
-        Err(()) => {
-            return ApiError::browser_ticket_invalid("invalid WebSocket ticket offer")
-                .into_response()
-        }
-    };
-    let principal = match (upgrade, socket_route) {
-        (true, Some((route, segment))) => {
-            let resource = request
-                .uri()
-                .path()
-                .split('/')
-                .nth(segment)
-                .unwrap_or("")
-                .to_owned();
-            let consumed = ticket.as_deref().and_then(|t| {
-                api.runtime
-                    .browser_auth()
-                    .consume_ticket(t, route, &resource, &ctx)
-            });
-            match consumed {
-                Some(principal) => principal,
-                None => {
-                    return ApiError::browser_ticket_invalid(
-                        "a valid one-use WebSocket ticket is required",
-                    )
-                    .into_response()
-                }
-            }
-        }
-        // Browsers cannot upgrade anything else, and tickets are only for
-        // upgrades.
-        (true, None) => return ApiError::not_found("resource not found").into_response(),
-        (false, _) if ticket.is_some() => {
-            return ApiError::browser_ticket_invalid("tickets are only valid for upgrades")
-                .into_response()
-        }
-        (false, _) => {
-            let header = request
-                .headers()
-                .get(axum::http::header::AUTHORIZATION)
-                .map(|v| v.to_str().unwrap_or(""));
-            match api.runtime.browser_auth().authenticate(header, &ctx) {
-                Ok(principal) => principal,
-                Err(GrantVerdict::Missing) => {
-                    return ApiError::browser_grant_required("A browser grant is required")
-                        .into_response()
-                }
-                Err(_) => {
-                    return ApiError::browser_grant_invalid(
-                        "The browser grant is invalid, expired or revoked",
-                    )
-                    .into_response()
-                }
-            }
-        }
-    };
-
-    // Deletion can win after bearer/ticket validation. A browser principal
-    // without a retained cancellation token must never reach either socket.
-    let Some(watch) = api.runtime.browser_auth().watch(&principal.grant_id) else {
-        return if upgrade {
-            ApiError::browser_ticket_invalid("the browser grant has ended")
-        } else {
-            ApiError::browser_grant_invalid("the browser grant has ended")
-        }
-        .into_response();
-    };
-    if !spec.op.allowed_for(&principal.principal(), &settings) {
-        return ApiError::not_found("resource not found").into_response();
-    }
-    // Instance-scoped engine routes: only instances this browser may touch.
-    if spec.op.owner() == Feature::Engine && spec.path.starts_with("/v1/engine/instances/{id}") {
-        let visible = request
-            .uri()
-            .path()
-            .split('/')
-            .nth(4)
-            .and_then(|id| crate::data::ids::InstanceId::parse(id).ok())
-            .is_some_and(|id| may_touch_instance(api, &principal, &id));
-        if !visible {
-            return ApiError::not_found("instance not found").into_response();
-        }
-    }
-    request.extensions_mut().insert(watch);
-    request.extensions_mut().insert(principal.principal());
-    request
-        .extensions_mut()
-        .insert::<BrowserPrincipal>(principal);
-    next.run(request).await
 }
 
 // Handlers
@@ -3067,28 +2792,19 @@ fn keyed_response<T: Serialize>(
 #[derive(Clone)]
 pub struct ReceivingListener(pub String);
 
-/// Exact browser request context established by `listener_gate`.
-/// Browser authentication consumes this in the browser-auth workflow lane.
-#[derive(Clone, Debug)]
-pub struct BrowserRequest {
-    pub origin: crate::data::config::network::BrowserOrigin,
-    pub listener: String,
-}
-
 async fn listener_gate(
     State((api, policy)): State<(Arc<DaemonApi>, ListenerPolicy)>,
-    mut request: axum::http::Request<axum::body::Body>,
+    request: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Response {
-    use crate::data::config::network::ListenerTransport;
     let ListenerPolicy::Network { name } = policy else {
-        if super::browser::query_carries_credentials(request.uri()) {
+        if query_carries_credentials(request.uri()) {
             return ApiError::invalid_request("credentials are never accepted in the URL")
                 .into_response();
         }
         return next.run(request).await;
     };
-    let Some(settings) = api.runtime.listener_settings(&name).filter(|l| l.enabled) else {
+    let Some(_) = api.runtime.listener_settings(&name).filter(|l| l.enabled) else {
         return ApiError::not_found("resource not found").into_response();
     };
     if request
@@ -3114,194 +2830,37 @@ async fn listener_gate(
                     .feature_name()
                     .is_some_and(|f| !api.runtime.listener_serves(&name, f))
         });
-    // Keep TLS feature hiding unchanged. On loopback, validate the browser
-    // origin first so an allowed origin can read the ordinary 404 response.
-    if hidden && settings.transport != ListenerTransport::LoopbackHttp {
+    // Hidden routes stay hidden before any header or authentication checks.
+    if hidden {
         return ApiError::not_found("resource not found").into_response();
     }
-    if settings.transport == ListenerTransport::LoopbackHttp
-        && (request.headers().get_all("host").iter().count() != 1
-            || request.headers().get("host").and_then(|h| h.to_str().ok())
-                != Some(settings.listen.to_string().as_str()))
-    {
-        return ApiError::host_mismatch("Host must match the listener address").into_response();
-    }
-    let browser = request.headers().contains_key("origin")
+    // Network requests with web fetch provenance remain refused. There is no
+    // origin allowlist or alternate authentication path.
+    if request.headers().contains_key("origin")
         || request
             .headers()
             .keys()
-            .any(|h| h.as_str().starts_with("sec-fetch-"));
-    if !browser {
-        if super::browser::query_carries_credentials(request.uri()) {
-            return ApiError::invalid_request("credentials are never accepted in the URL")
-                .into_response();
-        }
-        if hidden {
-            return ApiError::not_found("resource not found").into_response();
-        }
-        return next.run(request).await;
-    }
-    let origin = request
-        .headers()
-        .get("origin")
-        .and_then(|h| h.to_str().ok());
-    let allowed = settings.transport == ListenerTransport::LoopbackHttp
-        && request.headers().get_all("origin").iter().count() == 1
-        && origin.is_some_and(|o| {
-            settings
-                .allowed_origins
-                .iter()
-                .any(|allowed| allowed.as_str() == o)
-        });
-    if !allowed {
+            .any(|h| h.as_str().starts_with("sec-fetch-"))
+    {
         return ApiError::origin_not_allowed("Origin is not allowed").into_response();
     }
-    let origin = request.headers()["origin"].clone();
-    let parsed_origin = match origin
-        .to_str()
-        .ok()
-        .and_then(|s| crate::data::config::network::BrowserOrigin::parse(s).ok())
-    {
-        Some(origin) => origin,
-        None => return ApiError::origin_not_allowed("Origin is not allowed").into_response(),
-    };
-    let private_network = request
-        .headers()
-        .get("access-control-request-private-network")
-        .is_some_and(|v| v == "true");
-    let preflight = request.method() == axum::http::Method::OPTIONS;
-    let health = request.uri().path() == "/v1/health";
-    // Origin/Host refusal remains first, without CORS. Once allowed, apply
-    // URL policy before health, preflight, hidden routes or method fallbacks.
-    let mut response = if super::browser::query_carries_credentials(request.uri()) {
-        ApiError::invalid_request("credentials are never accepted in the URL").into_response()
-    } else if preflight {
-        StatusCode::NO_CONTENT.into_response()
-    } else if hidden {
-        ApiError::not_found("resource not found").into_response()
-    } else if health {
-        let listener_status = api.runtime.listeners();
-        let record = listener_status.network.get(&name);
-        let browser_links = record.is_some_and(|r| r.browser_links);
-        let engine_state = api
-            .runtime
-            .feature_state(crate::data::daemon_state::FeatureName::Engine)
-            .state;
-        let mut protocols = serde_json::json!({"api":1,"frontend":1,"terminal":1});
-        let mut capabilities = api.runtime.status_snapshot().capabilities;
-        if browser_links {
-            protocols["browser"] = serde_json::json!(1);
-        }
-        let mut body = serde_json::json!({
-            "status":"ok",
-            "build":env!("CARGO_PKG_VERSION"),
-            "protocols":protocols,
-            "listener":{"name":name,"transport":settings.transport,"features":settings.features.into_iter().filter(|f| api.runtime.listener_serves(&name,*f)).collect::<Vec<_>>()},
-            "engine":{"state":engine_state},
-            "browser_links":browser_links
-        });
-        // WI 0160: advertised only where a browser can link (eligible
-        // loopback listener serving `engine`). Epochs are public identifiers.
-        if browser_links
-            && api
-                .runtime
-                .listener_serves(&name, crate::data::daemon_state::FeatureName::Engine)
-        {
-            let auth = api.runtime.browser_auth();
-            body["protocols"]["browser_reauth"] = serde_json::json!(1);
-            body["browser_reauth"] = serde_json::json!({
-                "version": crate::data::browser_auth::REAUTH_VERSION,
-                "daemon_epoch": auth.daemon_epoch(),
-                "listener_epoch": auth.listener_epoch(&name),
-            });
-            capabilities.push("browser_reauth".into());
-        }
-        body["capabilities"] = serde_json::json!(capabilities);
-        Json(body).into_response()
-    } else {
-        let method = request.method();
-        if [
-            axum::http::Method::POST,
-            axum::http::Method::PATCH,
-            axum::http::Method::DELETE,
-        ]
-        .contains(method)
-            && !request
-                .headers()
-                .get(axum::http::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| {
-                    v.split(';')
-                        .next()
-                        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
-                })
-        {
-            ApiError::unsupported_media_type("Browser requests require application/json")
-                .into_response()
-        } else if request
-            .headers()
-            .get(axum::http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok())
-            .is_some_and(|n| n > crate::data::browser_auth::BROWSER_BODY_LIMIT as u64)
-        {
-            ApiError::request_too_large("Browser request bodies are limited to 64 KiB")
-                .into_response()
-        } else {
-            request.extensions_mut().insert(BrowserRequest {
-                origin: parsed_origin,
-                listener: name.clone(),
-            });
-            // Chunked bodies are bounded while they are read (413 on overflow).
-            let request = request.map(|body| {
-                axum::body::Body::new(http_body_util::Limited::new(
-                    body,
-                    crate::data::browser_auth::BROWSER_BODY_LIMIT,
-                ))
-            });
-            next.run(request).await
-        }
-    };
-    let headers = response.headers_mut();
-    headers.insert("access-control-allow-origin", origin);
-    headers.insert("vary", axum::http::HeaderValue::from_static("Origin"));
-    headers.insert(
-        "access-control-expose-headers",
-        axum::http::HeaderValue::from_static("Retry-After, ETag"),
-    );
-    headers.insert(
-        "cache-control",
-        axum::http::HeaderValue::from_static("no-store"),
-    );
-    headers.insert(
-        "x-content-type-options",
-        axum::http::HeaderValue::from_static("nosniff"),
-    );
-    headers.insert(
-        "referrer-policy",
-        axum::http::HeaderValue::from_static("no-referrer"),
-    );
-    if preflight {
-        headers.insert(
-            "access-control-allow-methods",
-            axum::http::HeaderValue::from_static("GET, POST, PATCH, DELETE, OPTIONS"),
-        );
-        headers.insert(
-            "access-control-allow-headers",
-            axum::http::HeaderValue::from_static("Authorization, Content-Type, If-None-Match"),
-        );
-        headers.insert(
-            "access-control-max-age",
-            axum::http::HeaderValue::from_static("600"),
-        );
-        if private_network {
-            headers.insert(
-                "access-control-allow-private-network",
-                axum::http::HeaderValue::from_static("true"),
-            );
-        }
+    if query_carries_credentials(request.uri()) {
+        return ApiError::invalid_request("credentials are never accepted in the URL")
+            .into_response();
     }
-    response
+    next.run(request).await
+}
+
+pub(super) fn query_carries_credentials(uri: &axum::http::Uri) -> bool {
+    uri.query().is_some_and(|q| {
+        let mut url = reqwest::Url::parse("http://localhost").expect("static URL");
+        url.set_query(Some(q));
+        url.query_pairs().any(|(key, _)| {
+            key.eq_ignore_ascii_case("ticket")
+                || key.eq_ignore_ascii_case("token")
+                || key.eq_ignore_ascii_case("access_token")
+        })
+    })
 }
 
 fn credential_api_error(code: &'static str) -> ApiError {

@@ -108,13 +108,13 @@ impl DaemonPaths {
     pub fn api_keys_file(&self) -> PathBuf {
         self.root.join("api_keys.json")
     }
-    /// Browser grant metadata (hashes only), owner-private like the keys.
-    pub fn launch_contexts_file(&self) -> PathBuf {
-        self.root.join("launch_contexts.json")
-    }
-
-    pub fn browser_grants_file(&self) -> PathBuf {
-        self.root.join("browser_grants.json")
+    /// State files of the removed web app (WI 0156): browser grants and
+    /// launch contexts. Nothing reads them; daemon startup deletes them.
+    pub fn retired_web_state_files(&self) -> [PathBuf; 2] {
+        [
+            self.root.join("browser_grants.json"),
+            self.root.join("launch_contexts.json"),
+        ]
     }
     pub fn tls_dir(&self) -> PathBuf {
         self.root.join("tls")

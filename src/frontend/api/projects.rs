@@ -47,17 +47,7 @@ fn op_error(e: ProjectOpError) -> Response {
         .into_response()
 }
 
-fn caller(api: &DaemonApi, principal: Option<&Principal>, browser: bool) -> ProjectCaller {
-    if browser {
-        let roots = api
-            .runtime
-            .engine_host()
-            .launch_contexts()
-            .list()
-            .map(|list| list.items.into_iter().map(|c| c.record.root).collect())
-            .unwrap_or_default();
-        return ProjectCaller::Browser { roots };
-    }
+fn caller(api: &DaemonApi, principal: Option<&Principal>) -> ProjectCaller {
     match principal {
         None | Some(Principal::Owner) => ProjectCaller::Owner,
         Some(_) => {
@@ -85,7 +75,6 @@ pub(super) fn handle(
     api: &Arc<DaemonApi>,
     op: Operation,
     principal: Option<&Principal>,
-    browser: bool,
     params: &HashMap<String, String>,
     pairs: &[(String, String)],
     body: &[u8],
@@ -93,7 +82,7 @@ pub(super) fn handle(
     // The daemon's own environment (configured homes), never the caller's.
     let git = api.engines.git_engine.clone();
     let env = git.env().clone();
-    let projects = match ProjectsApi::new(&env, &git, caller(api, principal, browser))
+    let projects = match ProjectsApi::new(&env, &git, caller(api, principal))
         .and_then(|p| p.with_runtime(api.engines.runtime.clone()))
     {
         Ok(p) => p,

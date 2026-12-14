@@ -56,22 +56,8 @@ constructors! {
     invalid_secrets => ("invalid_secrets", BAD_REQUEST),
     // WI 0145 session Git credentials.
     invalid_git_auth => ("invalid_git_auth", BAD_REQUEST),
-    host_mismatch => ("host_mismatch", MISDIRECTED_REQUEST),
     origin_not_allowed => ("origin_not_allowed", FORBIDDEN),
-    browser_grant_required => ("browser_grant_required", UNAUTHORIZED),
-    browser_grant_invalid => ("browser_grant_invalid", UNAUTHORIZED),
-    // WI 0159 browser pairing.
-    browser_ticket_invalid => ("browser_ticket_invalid", UNAUTHORIZED),
-    link_gone => ("link_gone", GONE),
-    link_not_found => ("link_not_found", NOT_FOUND),
     rate_limited => ("rate_limited", TOO_MANY_REQUESTS),
-    // WI 0160 browser reauthorization.
-    credential_exists => ("credential_exists", CONFLICT),
-    daemon_restarted => ("daemon_restarted", CONFLICT),
-    listener_changed => ("listener_changed", CONFLICT),
-    reauth_failed => ("reauth_failed", UNAUTHORIZED),
-    authorization_expired => ("authorization_expired", FORBIDDEN),
-    authorization_revoked => ("authorization_revoked", FORBIDDEN),
     unauthorized => ("unauthorized", UNAUTHORIZED),
     invalid_request => (failure_codes::INVALID_REQUEST, BAD_REQUEST),
     request_forbidden => ("forbidden", FORBIDDEN),

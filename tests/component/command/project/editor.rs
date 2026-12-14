@@ -2,7 +2,7 @@
 //!
 //! Sandboxes are named `command::project::editor::<test name>`.
 //!
-//! Drives `ProjectEditor` — the operation the TUI, browser, CLI and HTTP
+//! Drives `ProjectEditor` — the operation the TUI, CLI and HTTP
 //! routes share — over private homes and repositories.
 use super::journeys::World;
 use awman::command::project::editor::{candidate_from_baseline, ProjectEditor};

@@ -2,8 +2,8 @@
 //! when a workflow's worktree is merged back.
 //!
 //! Every frontend renders these and maps a key back to the value, so the
-//! same key means the same answer in the local CLI, a relayed CLI, the TUI
-//! and the web. Each dismissal is the answer that changes nothing that cannot
+//! same key means the same answer in the local CLI, a relayed CLI and the
+//! TUI. Each dismissal is the answer that changes nothing that cannot
 //! be redone: resume a worktree, keep it, leave its branch, abort.
 
 use std::path::Path;

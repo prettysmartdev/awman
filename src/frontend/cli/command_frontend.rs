@@ -666,9 +666,6 @@ impl CommandFrontend for CliFrontend {
 
     /// The CLI is the one frontend whose answer is not a property of its kind:
     /// it can ask a human only when stdin is a terminal.
-    fn confirm_browser_link(&mut self, prompt: &Prompt<bool>) -> Result<bool, CommandError> {
-        super::per_command::link::confirm(self, prompt, self.input_available())
-    }
     fn read_link_token(&mut self) -> Result<String, CommandError> {
         super::per_command::link::read_token()
     }

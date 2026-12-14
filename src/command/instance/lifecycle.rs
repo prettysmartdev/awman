@@ -93,7 +93,6 @@ pub struct FrontendLifecycle {
     primary: Primary,
     secondaries: BTreeSet<FrontendId>,
     ended: Option<QuitReason>,
-    grace: Duration,
 }
 
 impl FrontendLifecycle {
@@ -105,12 +104,7 @@ impl FrontendLifecycle {
             },
             secondaries: BTreeSet::new(),
             ended: None,
-            grace: PRIMARY_RECONNECT_GRACE,
         }
-    }
-
-    pub fn set_reconnect_grace(&mut self, grace: Duration) {
-        self.grace = grace;
     }
 
     pub fn ended(&self) -> Option<QuitReason> {
@@ -205,7 +199,7 @@ impl FrontendLifecycle {
         }
         match &self.primary {
             Primary::Connected(primary) if primary == id => {
-                let deadline = now + self.grace;
+                let deadline = now + PRIMARY_RECONNECT_GRACE;
                 self.primary = Primary::Reconnecting {
                     id: id.clone(),
                     deadline,

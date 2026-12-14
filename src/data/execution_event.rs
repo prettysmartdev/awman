@@ -773,10 +773,9 @@ mod automation_event_tests {
     use super::*;
     #[test]
     fn lifecycle_events_keep_sources_and_do_not_become_pty_text() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../web/test/lib/fixtures/terminal-frames.json"
-        ))
-        .unwrap();
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/terminal-frames.json"))
+                .unwrap();
         let snapshot: crate::data::automation_records::AutomationSnapshot =
             serde_json::from_value(fixture["automation_examples"]["snapshot"].clone()).unwrap();
         let result =

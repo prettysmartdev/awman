@@ -7,7 +7,6 @@
 
 pub mod agent_output_format;
 pub mod api_lifecycle_store;
-pub mod browser_auth;
 pub mod builtin_runtime;
 #[cfg(unix)]
 pub mod builtin_state;
@@ -97,7 +96,6 @@ pub mod launch_metadata;
 pub mod secret;
 
 pub mod git_transport;
-pub mod launch_context;
 pub mod workspace;
 
 // WI 0070 — shared Layer 0 vocabulary for native modes, preparation,

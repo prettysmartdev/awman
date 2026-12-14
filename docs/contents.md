@@ -17,7 +17,6 @@ Start with [Getting started](00-getting-started.md). Then use the guides for wha
 - [Dynamic workflows](06-dynamic-workflows.md) — let an agent design the steps for a work item.
 - [GitHub and Linear work items](10-github-integration.md) — use issue trackers as work items and use GitHub pull request worktrees.
 - [Squad](12-squad.md) — run recurring tasks with a group of agents.
-- [Web app (prerelease)](20-webapp.md) — documentation for the upcoming browser interface.
 
 ## Set up and operate
 

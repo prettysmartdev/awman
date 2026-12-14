@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::data::config::network::{BrowserOrigin, ListenAddr, ListenerTransport, TlsSan};
+use crate::data::config::network::{ListenAddr, ListenerTransport, TlsSan};
 use crate::data::config::units::DurationStr;
 use crate::data::config::work_servers::ResolvedWorkServer;
 use crate::data::daemon_state::FeatureName;
@@ -69,7 +69,7 @@ section!(DaemonTerminalConfig {
 });
 
 section!(DaemonNetworkConfig { listeners: BTreeMap<String, ListenerConfig>, });
-section!(ListenerConfig { enabled: bool, listen: ListenAddr, transport: ListenerTransport, features: Vec<FeatureName>, tls_sans: Vec<TlsSan>, allowed_origins: Vec<BrowserOrigin>, });
+section!(ListenerConfig { enabled: bool, listen: ListenAddr, transport: ListenerTransport, features: Vec<FeatureName>, tls_sans: Vec<TlsSan>, });
 
 section!(FeaturesConfig {
     squad: SquadFeatureConfig,
@@ -147,7 +147,6 @@ pub struct ListenerSettings {
     pub transport: ListenerTransport,
     pub features: Vec<FeatureName>,
     pub tls_sans: Vec<TlsSan>,
-    pub allowed_origins: Vec<BrowserOrigin>,
     pub builtin: bool,
 }
 

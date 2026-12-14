@@ -160,7 +160,7 @@ An invalid or unavailable runtime is never replaced by Docker. If the global fil
 
 ## Projects
 
-A named [project](01-concepts.md#projects) groups several repositories and has its own configuration. Create one in the [TUI](02-using-the-tui.md#creating-a-project) or the [web app](20-webapp.md#projects). The Default project has no folder and no file: it uses the repository and global files described above.
+A named [project](01-concepts.md#projects) groups several repositories and has its own configuration. Create one in the [TUI](02-using-the-tui.md#creating-a-project). The Default project has no folder and no file: it uses the repository and global files described above.
 
 Named projects work on macOS and Linux, not Windows, and need a [runtime that supports them](11-runtimes.md#projects-and-runtimes).
 
@@ -370,7 +370,7 @@ Create and edit validate every resulting binding before saving. Edit applies
 all requested metadata and setting changes in one save; `--dry-run` shows the
 preview, affected repositories, and any problems. A stale `--revision` refuses
 the whole change. Projects remain local-owner operations and are not available
-through browser/API-key or relayed authority. TUI project tabs can also edit
+through API-key or relayed authority. TUI project tabs can also edit
 details and settings through their project overview.
 
 **Settings.** Use `--project` with the project's name or folder name:
@@ -384,7 +384,7 @@ awman config unset agents.default --project Payments
 
 A value that comes from the project file shows `project` as its source; `--json` also includes each project value and the setup source. Inside a project tab, name the project when you want to change it. With project-owned setup, `config set` and `config unset` without `--project` or `--global` refuse, because the repository file they would write is ignored; with primary-repository setup they write the primary repository's file. The TUI config dialog edits only global and repository files.
 
-`--project` is for the local owner: it is refused for a browser session and for a session admitted through an API key. `config show --project` and `config get --project` need an approved project, because they read each bound repository's settings.
+`--project` is for the local owner: it is refused for a session admitted through an API key. `config show --project` and `config get --project` need an approved project, because they read each bound repository's settings.
 
 #### Editing and approving a project
 
@@ -416,7 +416,7 @@ running awman workspace still has the session open as a tab. The check is made
 against the same runtime that started the run: after you switch runtime,
 Docker context, `DOCKER_HOST` or builtin state directory, switch back to clear the marker. If the runtime
 cannot prove that no project container remains, the project stays protected
-and the operation reports that it is still in use. Browser and API-key callers
+and the operation reports that it is still in use. API-key callers
 never clear markers; recover from the owner's shell. Builtin checks its sandbox catalog,
 including stopped VMs, in the state directory used by the run. Its image source and
 builder settings do not affect this check. Apple Containers does not currently provide
@@ -980,7 +980,7 @@ awman config set runtime.dockerfile docker/Dockerfile.base
 
 In a named project, the path is resolved and limited by the project's [setup source](#precedence-in-a-named-project).
 
-If the configured file doesn't exist, commands report the exact configured path rather than silently falling back to the default. `awman init` also offers to point at an existing Dockerfile interactively when no `Dockerfile.dev` is found. Its choices are to create `Dockerfile.dev` from the built-in template, use an existing Dockerfile, or skip. Dismissing the question (Esc), or leaving the path empty after choosing an existing Dockerfile, skips the step and creates no file. A headless `awman init` still creates `Dockerfile.dev` from the template. If the existing Dockerfile you name does not exist, is not a usable file or is outside the repository, `awman init` refuses it with an error before saving anything for the Dockerfile: no config is saved and no Dockerfile is created. (An `aspec/` folder you asked `awman init --aspec` to download earlier in the same run stays in place.) Pick a path that exists, or choose the template. `awman init` asks the work items directory and template questions with the same wording in the terminal, the TUI, the web app and a remote client; leaving the directory empty skips work items, and leaving the template empty means none.
+If the configured file doesn't exist, commands report the exact configured path rather than silently falling back to the default. `awman init` also offers to point at an existing Dockerfile interactively when no `Dockerfile.dev` is found. Its choices are to create `Dockerfile.dev` from the built-in template, use an existing Dockerfile, or skip. Dismissing the question (Esc), or leaving the path empty after choosing an existing Dockerfile, skips the step and creates no file. A headless `awman init` still creates `Dockerfile.dev` from the template. If the existing Dockerfile you name does not exist, is not a usable file or is outside the repository, `awman init` refuses it with an error before saving anything for the Dockerfile: no config is saved and no Dockerfile is created. (An `aspec/` folder you asked `awman init --aspec` to download earlier in the same run stays in place.) Pick a path that exists, or choose the template. `awman init` asks the work items directory and template questions with the same wording in the terminal, the TUI and a remote client; leaving the directory empty skips work items, and leaving the template empty means none.
 
 ### Restrict tools in yolo mode
 
@@ -1223,18 +1223,15 @@ The scalar keys can be set with `awman config set`; the object-valued ones (`ima
 This table is generated from the same key table awman validates against, so it is always current. **Scope** says which files may hold the key (`global`: the global file only; `repo`: global or repo file; `task`: global, repo or a squad task file). **Live** says whether a running daemon applies a change without a restart. **Env** is the derived environment variable (`<NAME>` stands for a map entry's name, upper-cased, `-` as `_`); `—` means the key is not settable from the environment because it holds an object. Durations are written `500ms`, `30s`, `15m`, `2h`; sizes `512MiB`, `4GiB`.
 
 Network listener keys use the form `daemon.network.listeners.<name>.<field>`.
-The effective built-in defaults are: `default` is `127.0.0.1:9876`, TLS,
-worker feature; `loopback` is `127.0.0.1:9877`, loopback HTTP, engine feature,
-and the hosted web app origin. Both are disabled. A custom named listener
-starts disabled, with no features or allowed browser origins, and needs an
-explicit `listen` address. The feature choices are `worker`, `squad`, and
-`engine`; engine must use a loopback address. `transport` is `tls` or
-`loopback_http`; plain HTTP requires the literal address `127.0.0.1` or
-`[::1]`. `allowedOrigins` contains exact `http` or `https` origins, including
-any port, and is not itself authentication. `tlsSans` is a list of DNS names
-or IP literals used in a TLS certificate and is only valid with TLS. The
-per-field defaults in the table apply to custom listeners; built-in listeners
-have the effective defaults above.
+The built-in `default` listener is `127.0.0.1:9876`, uses TLS, and serves the
+worker feature; it is disabled until enabled. Custom named listeners start
+disabled, with no features, and need an explicit `listen` address. The feature
+choices are `worker`, `squad`, and `engine`. `tlsSans` is a list of DNS names
+or IP literals used in a TLS certificate. The per-field defaults in the table
+apply to custom listeners. Existing global configuration for the removed
+`loopback` listener, any listener whose `transport` is `loopback_http`, or an
+`allowedOrigins` field is ignored with one warning when the config is loaded;
+the obsolete entries are dropped the next time awman writes the global config.
 
 <!-- key-table:start -->
 | Key | Type | Default | Scope | Sensitive | Live | Env | Meaning |
@@ -1314,8 +1311,7 @@ have the effective defaults above.
 | `daemon.network.listeners.*.listen` | string | `null` | global | no | no | `AWMAN_DAEMON_NETWORK_LISTENERS_<NAME>_LISTEN` | host:port the API listener binds; changing it needs a daemon restart. |
 | `daemon.network.listeners.*.tlsSans` | list<string> | `[]` | global | no | yes | `AWMAN_DAEMON_NETWORK_LISTENERS_<NAME>_TLS_SANS` | Extra names in the listener's TLS certificate. |
 | `daemon.network.listeners.*.features` | list<string> | `[]` | global | no | yes | `AWMAN_DAEMON_NETWORK_LISTENERS_<NAME>_FEATURES` | Features served on the network listener. |
-| `daemon.network.listeners.*.transport` | enum `tls\|loopback_http` | `"tls"` | global | no | yes | `AWMAN_DAEMON_NETWORK_LISTENERS_<NAME>_TRANSPORT` | Listener transport; plain HTTP requires a literal loopback address. |
-| `daemon.network.listeners.*.allowedOrigins` | list<string> | `[]` | global | no | yes | `AWMAN_DAEMON_NETWORK_LISTENERS_<NAME>_ALLOWED_ORIGINS` | Exact browser origins allowed on this listener. |
+| `daemon.network.listeners.*.transport` | enum `tls` | `"tls"` | global | no | yes | `AWMAN_DAEMON_NETWORK_LISTENERS_<NAME>_TRANSPORT` | Listener transport. |
 | `daemon.features.squad.enabled` | bool | `false` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_ENABLED` | Run the squad scheduler. |
 | `daemon.features.squad.interaction` | enum `interactive\|headless` | `"interactive"` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_INTERACTION` | How squad evaluations interact. |
 | `daemon.features.squad.allowOverride` | bool | `true` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_ALLOW_OVERRIDE` | Let a squad task choose its own interaction. |

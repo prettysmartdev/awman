@@ -74,14 +74,13 @@ fn new_tabs_inherit_bindings_and_each_invocation_pins_the_current_record() {
             "{escape} must not leave the binding"
         );
     }
-    // A browser may open only tabs whose every binding is in its contexts.
-    let roots = [api.path().to_path_buf()];
+    // An API-key frontend is not the local owner: it may open no project tab.
     let refused = binder
         .membership_for_tab(
             record.metadata.id,
             Some(web_id),
             None,
-            &BindingAuthorizer::LaunchContext { roots: &roots },
+            &BindingAuthorizer::ApiKeyFrontend,
         )
         .unwrap_err();
     assert_eq!(

@@ -46,8 +46,6 @@ pub struct DaemonRuntime {
     worker: Arc<WorkerShared>,
     event_buses: Arc<tokio::sync::Mutex<HashMap<String, Arc<EventBus>>>>,
     keys: Arc<ApiKeyStore>,
-    /// Browser grants, pending links and upgrade tickets (WI 0159).
-    browser: Arc<crate::command::daemon_api::browser::BrowserAuth>,
     network: network::NetworkControl,
     listeners: RwLock<ListenerStatus>,
     grants: Mutex<PrerequisiteGrantStore>,
@@ -100,16 +98,6 @@ impl DaemonRuntime {
     }
     pub fn keys(&self) -> &Arc<ApiKeyStore> {
         &self.keys
-    }
-    /// The browser authority: grants, links, tickets (WI 0159).
-    pub fn browser_auth(&self) -> &crate::command::daemon_api::browser::BrowserAuth {
-        &self.browser
-    }
-    /// Route reload revocations (origin removed, listener closed, engine
-    /// no longer served) to the browser authority. Called by every constructor.
-    fn install_browser_revocations(&self) {
-        self.network
-            .set_browser_revocation_sink(self.browser.clone());
     }
     pub fn worker(&self) -> &Arc<WorkerShared> {
         &self.worker
@@ -222,9 +210,6 @@ impl DaemonRuntime {
     pub fn network_control(&self) -> tokio::sync::watch::Receiver<ListenersDesired> {
         self.network.subscribe()
     }
-    pub fn set_browser_revocation_sink(&self, sink: Arc<dyn network::BrowserRevocationSink>) {
-        self.network.set_browser_revocation_sink(sink);
-    }
     fn network_record(
         &self,
         name: &str,
@@ -244,19 +229,11 @@ impl DaemonRuntime {
             listen,
             bound,
             error,
-            transport: desired.transport,
+            transport: desired.transport.to_string(),
             tls: desired.tls.as_ref().map(|identity| network::TlsStatus {
                 fingerprint_sha256: identity.material.fingerprint_sha256_hex.clone(),
                 sans: identity.sans.clone(),
             }),
-            browser_links: desired.transport
-                == crate::data::config::network::ListenerTransport::LoopbackHttp
-                && features.contains(&FeatureName::Engine),
-            allowed_origins: self
-                .listener_settings(name)
-                .map(|l| l.allowed_origins)
-                .unwrap_or_default(),
-            browser_grants: self.browser.count_for_listener(name),
             features,
             api_keys: self.keys.count(),
         })
@@ -319,10 +296,6 @@ impl DaemonRuntime {
             return;
         }
         self.core.shutdown().cancel();
-        // Every browser grant ends with the daemon; live browser sockets close
-        // with 1008 "daemon stopping".
-        self.browser
-            .revoke_all(crate::data::browser_auth::GrantRevocationReason::DaemonStopping);
         // Engine frontends are told the daemon is stopping, not that the
         // feature was disabled.
         self.engine_feature

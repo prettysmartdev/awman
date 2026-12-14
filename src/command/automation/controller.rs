@@ -216,7 +216,7 @@ pub fn global() -> Arc<ExecutionController> {
 }
 
 /// Whether a viewer is the authenticated local owner on the owner socket
-/// (or the local process). Network, browser, work-server, relay and
+/// (or the local process). Network, work-server, relay and
 /// unknown origins never are, even across a local hop.
 pub fn is_local_owner(viewer: &ViewerIdentity) -> bool {
     viewer.principal == Principal::Owner

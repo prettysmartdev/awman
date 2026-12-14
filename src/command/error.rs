@@ -39,8 +39,6 @@ pub enum CommandError {
         #[source]
         source: Box<CommandError>,
     },
-    #[error(transparent)]
-    LaunchContext(#[from] crate::command::instance::launch_contexts::ContextError),
     #[error("queue checkout: {0}")]
     QueueCheckout(#[source] crate::data::worker::queue::PickError),
     #[error("queue pick: {0}")]
@@ -885,12 +883,6 @@ impl CommandError {
         match self {
             Self::Relayed(error) => u8::try_from(error.exit_code).unwrap_or(1),
             Self::Startup { source, .. } => source.exit_code(),
-            Self::LaunchContext(error) => match error.code {
-                "not_found" => 4,
-                "invalid_request" | "invalid_secrets" | "forbidden_workdir"
-                | "dir_outside_context" | "conflict" | "credentials_lost" => 2,
-                _ => 1,
-            },
             Self::QueueCheckout(_) | Self::QueuePick(_) | Self::CapacitySavedNotApplied { .. } => 1,
             CommandError::ProjectNotFound { .. }
             | CommandError::ProjectUnavailable { .. }
@@ -1053,8 +1045,7 @@ impl CommandError {
             "agent_untrusted"
             | "forbidden"
             | "forbidden_workdir"
-            | "prerequisite_widening_refused"
-            | "dir_outside_context" => 403,
+            | "prerequisite_widening_refused" => 403,
             "unknown_agent"
             | "native_session_not_found"
             | "not_found"
@@ -1188,10 +1179,9 @@ impl CommandError {
         match self {
             Self::Startup { source, .. } => source.stage(),
             Self::Relayed(_) => STEP,
-            Self::LaunchContext(_)
-            | Self::QueueCheckout(_)
-            | Self::QueuePick(_)
-            | Self::CapacitySavedNotApplied { .. } => PREFLIGHT,
+            Self::QueueCheckout(_) | Self::QueuePick(_) | Self::CapacitySavedNotApplied { .. } => {
+                PREFLIGHT
+            }
             CommandError::ProjectNotFound { .. }
             | CommandError::ProjectUnavailable { .. }
             | CommandError::ProjectNeedsApproval { .. }
@@ -1395,7 +1385,6 @@ impl CommandError {
         match self {
             Self::Relayed(error) => &error.code,
             Self::Startup { source, .. } => source.code(),
-            Self::LaunchContext(error) => error.code,
             Self::QueueCheckout(error) | Self::QueuePick(error) => match error {
                 crate::data::worker::queue::PickError::Taken => "taken",
                 crate::data::worker::queue::PickError::Ineligible(_) => "ineligible",
@@ -1703,28 +1692,7 @@ mod propagation_tests {
     use super::*;
 
     #[test]
-    fn context_and_squad_sources_keep_their_classification() {
-        use crate::command::instance::launch_contexts::ContextError;
-        for (code, exit, status) in [
-            ("invalid_request", 2, 400),
-            ("not_found", 4, 404),
-            ("dir_outside_context", 2, 403),
-            ("context_store_unavailable", 1, 500),
-        ] {
-            let error = CommandError::from(ContextError {
-                code,
-                message: "context reason".into(),
-            });
-            assert_eq!(
-                (
-                    error.code(),
-                    error.exit_code(),
-                    error.http_status(),
-                    error.stage()
-                ),
-                (code, exit, status, "preflight")
-            );
-        }
+    fn squad_sources_keep_their_classification() {
         let error = CommandError::from(
             crate::command::commands::squad::supervisor::SquadStartError::SandboxRuntime(
                 "select a container runtime".into(),

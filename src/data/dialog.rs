@@ -454,13 +454,13 @@ impl DialogResponse {
 }
 
 #[cfg(test)]
-mod web_fixture_tests {
+mod fixture_tests {
     use super::*;
     use std::collections::BTreeSet;
 
     /// Every request kind. A new variant fails to compile in `kind_name` and
     /// in `listed` below until it is named here, and then fails the test
-    /// until the web has a fixture for it.
+    /// until it has a fixture.
     const REQUEST_KINDS: &[&str] = &[
         "yes_no",
         "text_input",
@@ -531,15 +531,13 @@ mod web_fixture_tests {
         serde_json::from_str(text).unwrap()
     }
 
-    /// The web's dialog fixtures are the wire Rust speaks: every request and
+    /// The dialog fixtures are the wire Rust speaks: every request and
     /// answer decodes and encodes back to the same JSON, and together they
     /// cover every kind there is.
     #[test]
-    fn the_web_dialog_fixtures_round_trip_every_kind() {
+    fn the_dialog_fixtures_round_trip_every_kind() {
         let mut seen = BTreeSet::new();
-        for value in fixtures(include_str!(
-            "../../web/test/lib/fixtures/dialog-requests.json"
-        )) {
+        for value in fixtures(include_str!("../../tests/fixtures/dialog-requests.json")) {
             let request: DialogRequest =
                 serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{e}: {value}"));
             assert_eq!(serde_json::to_value(&request).unwrap(), value);
@@ -549,9 +547,7 @@ mod web_fixture_tests {
         assert_eq!(seen, REQUEST_KINDS.iter().copied().collect::<BTreeSet<_>>());
 
         let mut seen = BTreeSet::new();
-        for value in fixtures(include_str!(
-            "../../web/test/lib/fixtures/dialog-responses.json"
-        )) {
+        for value in fixtures(include_str!("../../tests/fixtures/dialog-responses.json")) {
             let response: DialogResponse =
                 serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{e}: {value}"));
             assert_eq!(serde_json::to_value(&response).unwrap(), value);

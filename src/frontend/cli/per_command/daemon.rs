@@ -301,23 +301,6 @@ pub fn render_status(status: &StatusResponse) -> String {
         }
         out.push(format!("    Features: {features}"));
         out.push(format!("    API keys: {}", network.api_keys));
-        if network.transport == crate::data::config::network::ListenerTransport::LoopbackHttp {
-            out.push(format!(
-                "    Origins: {}\n    Browsers: {}\n    Browser links: {}",
-                if network.allowed_origins.is_empty() {
-                    "none".into()
-                } else {
-                    network
-                        .allowed_origins
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                },
-                network.browser_grants,
-                if network.browser_links { "on" } else { "off" }
-            ));
-        }
         if network.api_keys == 0 {
             out.push(
                 "    Warning: no API keys, so every network request is refused\n    Create a key: awman daemon api keys.create name=…"

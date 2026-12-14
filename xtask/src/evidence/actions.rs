@@ -505,23 +505,15 @@ pub fn aggregate(root: &Path, m: &Manifest, p: &Plan) -> Result<GateEvidence> {
             }
         }
     }
-    for (job, title) in [
-        ("lint", "Lint"),
-        ("web", "Web app, edge Worker and browser acceptance"),
-    ] {
+    for (job, title) in [("lint", "Lint")] {
         let selected: Vec<_> = p
             .cells
             .iter()
             .filter(|c| {
                 c.selected
-                    && m.suites.get(&c.cell.suite).is_some_and(|s| {
-                        s.kind != "nextest"
-                            && if job == "web" {
-                                c.cell.suite == "web"
-                            } else {
-                                c.cell.suite != "web"
-                            }
-                    })
+                    && m.suites
+                        .get(&c.cell.suite)
+                        .is_some_and(|s| s.kind != "nextest")
             })
             .collect();
         if selected.is_empty() {

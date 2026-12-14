@@ -254,10 +254,9 @@ mod tests {
     use super::*;
     #[test]
     fn shared_fixture_pins_the_ordinary_wsp_subset_and_rejects_guarded_input() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../web/test/lib/fixtures/terminal-frames.json"
-        ))
-        .unwrap();
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../tests/fixtures/terminal-frames.json"))
+                .unwrap();
         assert_eq!(SUBPROTOCOL, "awman.terminal.v1");
         for frame in fixture["server"].as_array().unwrap() {
             let allowed = fixture["wsp"]["server"]

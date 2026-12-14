@@ -983,9 +983,9 @@ Available via: CLI, TUI
 
 ## `awman link`
 
-Link this machine to a work server, or approve a browser link requested on this machine.
+Link this machine to a work server.
 
-Use awman link https://server.example or awman link web-XXXX-XXXX. Browser approval requires an interactive terminal.
+Use awman link https://server.example.
 
 Available via: CLI, TUI
 
@@ -993,7 +993,7 @@ Runs without a working agent runtime — reachable even when the configured runt
 
 | Argument | Kind | Required | Help |
 |---|---|---|---|
-| `target` | string | yes | A work server URL, or a browser code shown by the web app (web-XXXX-XXXX). |
+| `target` | string | yes | A work server URL. |
 
 | Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
 |---|---|---|---|---|---|---|

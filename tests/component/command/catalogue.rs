@@ -119,7 +119,7 @@ const WORKER_COMMANDS: &[&str] = &[
 
 /// Owner-local commands (WI 0070): declared for the API, but only for the
 /// authenticated local owner on the local listener. Until that admission is
-/// wired they are refused for network, browser and relay callers, like a disabled
+/// wired they are refused for network and relay callers, like a disabled
 /// command. An independent oracle, like `WORKER_COMMANDS`.
 const LOCAL_OWNER_COMMANDS: &[&str] = &[
     "agents profile list",

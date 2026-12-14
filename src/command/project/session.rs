@@ -21,8 +21,10 @@ use std::path::{Path, PathBuf};
 pub enum BindingAuthorizer<'a> {
     /// CLI/TUI local owner: the metadata approval is the grant.
     LocalOwner,
-    /// Web primary: every local root must lie inside a launch-context root.
-    LaunchContext { roots: &'a [PathBuf] },
+    /// An API-key engine frontend: not the local owner, and authorized for
+    /// no host directory. Every local binding is refused and no host path is
+    /// shown.
+    ApiKeyFrontend,
     /// API worker session: `SessionCreatePolicy::validate_workdir` per root.
     ApiPolicy {
         policy: &'a SessionCreatePolicy,
@@ -39,7 +41,7 @@ impl BindingAuthorizer<'_> {
     pub fn principal(&self) -> &'static str {
         match self {
             Self::LocalOwner => "local-owner",
-            Self::LaunchContext { .. } => "web-primary",
+            Self::ApiKeyFrontend => "api-key",
             Self::ApiPolicy { .. } | Self::Pinned { .. } => "api-policy",
         }
     }
@@ -50,10 +52,7 @@ impl BindingAuthorizer<'_> {
     pub fn may_see(&self, path: &Path) -> bool {
         match self {
             Self::LocalOwner => true,
-            Self::LaunchContext { roots } => roots.iter().any(|r| {
-                let r = r.canonicalize().unwrap_or_else(|_| r.clone());
-                path.starts_with(r)
-            }),
+            Self::ApiKeyFrontend => false,
             Self::ApiPolicy { policy, .. } => policy
                 .workdirs
                 .iter()
@@ -83,17 +82,10 @@ pub(crate) fn authorize_root(
     };
     match authorizer {
         BindingAuthorizer::LocalOwner => Ok(MountAuthority::local_invocation(root)),
-        BindingAuthorizer::LaunchContext { roots } => {
-            if authorizer.may_see(root) {
-                let _ = roots;
-                Ok(MountAuthority::local_invocation(root))
-            } else {
-                Err(refuse(format!(
-                    "{} is outside this browser's launch contexts",
-                    root.display()
-                )))
-            }
-        }
+        BindingAuthorizer::ApiKeyFrontend => Err(refuse(format!(
+            "{} is not available to an API key; only the local owner can bind host directories",
+            root.display()
+        ))),
         BindingAuthorizer::ApiPolicy { policy, git } => policy
             .validate_workdir(root, *git)
             .map_err(|e| refuse(e.to_string())),
@@ -190,7 +182,7 @@ pub(crate) fn overlap_problems(roots: &[RootCheck<'_>]) -> Vec<(usize, ProjectEr
 /// projects folder and every context store) plus credential directories.
 pub(crate) fn is_protected(root: &Path, store: &ProjectStore, env: Option<&EnvSnapshot>) -> bool {
     if let Some(env) = env {
-        if crate::data::fs::launch_context_store::protected_root(root, env) {
+        if crate::data::fs::path_guard::protected_root(root, env) {
             return true;
         }
     }

@@ -1113,7 +1113,7 @@ Release is deliberately narrower than the broad gates. The following can reach
 a release without blocking it:
 
 - A macOS or Windows host-code regression, lint, licence or advisory finding,
-  web, musl and dependency or helper-scan result in changes that never ran the
+  musl and dependency or helper-scan result in changes that never ran the
   broad `pr`/`main` gate. Those run on pull requests and `main` and nightly, and
   are shown as advisory lines at confirmation.
 - The release CI gate runs only `component-security`, `component-parity-builtin`,

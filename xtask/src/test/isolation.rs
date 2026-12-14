@@ -72,7 +72,6 @@ fn inherited_input(name: &str) -> bool {
         "AWMAN_TEST_SBX_ANTHROPIC_KEY_FILE",
         "AWMAN_TEST_SBX_PROVIDER_KEYS_DIR",
         "CI",
-        "PLAYWRIGHT_BROWSERS_PATH",
     ]
     .contains(&name)
         // Windows artifact tests compile their harness inside this private

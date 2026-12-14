@@ -943,7 +943,7 @@ async fn project_setup_runs_the_refresh_audit_from_a_project_tab_and_reports_fai
     let w = World::new(
         "command::project::journeys::project_setup_runs_the_refresh_audit_from_a_project_tab_and_reports_failure",
     );
-    // The command box and the web `argv` submission parse the same command.
+    // The command box and an `argv` submission parse the same command.
     let parsed = Dispatch::<ApiDispatchFrontend>::parse_command_box_input("project setup --audit")
         .expect("the wizard's audit command parses");
     assert_eq!(parsed.path, ["project", "setup"]);

@@ -115,8 +115,8 @@ versions. Existing files are not deleted or renamed by path resolution.
 **Core messages** (Layers 0–2: errors, warnings, hints, help text):
 - Name a fix as a full CLI command, e.g. `` run `awman ready --build` ``. A
   command works from a shell whichever interface the user is in.
-- Never name interface-specific UI: TUI tabs, keys or screens; web buttons or
-  pages; editor sections such as Project settings.
+- Never name interface-specific UI: TUI tabs, keys or screens; editor sections
+  such as Project settings.
 - A frontend that has its own way to do the fix appends that step itself,
   keyed by the error's stable code or type (for example
   `src/frontend/tui/project_remediation.rs`). It does not repeat a command the
@@ -163,7 +163,7 @@ versions. Existing files are not deleted or renamed by path resolution.
   its `Prompt<D>` and is answered with its decision
 - Hold a key, label or dismissal answer of their own: every keyed question
   is a Layer 2 `command::prompts` constructor, rendered by the instance
-  frontend's `pick_from_keyed_prompt` (TUI, web, relayed CLI) or the CLI's
+  frontend's `pick_from_keyed_prompt` (TUI, relayed CLI) or the CLI's
   `pick_from_prompt`, which both decode the key through the prompt, and
   every text question a `TextPrompt` asked through `ask_text_prompt`. What
   Esc is called comes from `prompts::dismiss_label` (the dismissal
@@ -200,7 +200,7 @@ the same token and reads no SIGINT of its own; it may still read SIGTERM and
 SIGHUP. An instance dialog answered `Interrupted` (a relayed Ctrl-C, or
 Ctrl-C at any TUI command dialog — Esc is that dialog's dismissal) is
 `Aborted` too (`InstanceCommandFrontend::ask_dialog`). A question asked from
-async command code that blocks on the person's input (browser-link approval)
+async command code that blocks on the person's input
 is asked off the executor (`spawn_blocking`), as is blocking file I/O on a
 launch path (`launch::off_executor`). The daemon itself reads
 only SIGTERM, from a service manager.
@@ -1070,8 +1070,8 @@ by all clients. Guarded `submit_turn` and `close_execution` use typed UUID reque
 identities and execution/revision fences. Notifications are `automation_state`
 (flattened snapshot), `turn_accepted`, `turn_result`, `execution_closed`,
 `execution_replaced` and correlated `operation_error`. No legacy codec or
-protocol negotiation is introduced. Browser clients observe these notifications;
-they do not expose guarded mutation methods.
+protocol negotiation is introduced. Guarded mutation methods require the
+owner's terminal input control.
 
 Layer 0 stores execution, turn and dedup records on the existing shared SQLite
 connection. Command records project automation from `active_execution_id` rather
@@ -1149,7 +1149,7 @@ updated through the project store, never a second `.awman/config.json`. Existing
 artifact fallback remains available; sibling-repo setup fallback is forbidden.
 
 Mutable frontend state uses a durable random instance-owner ID and exclusive owner lease, not a hash
-of cwd or launch context. Reconnect retains the owner; independent same-cwd instances do not share it.
+of cwd or prior process state. Reconnect retains the owner; independent same-cwd instances do not share it.
 Project lifecycle leases cover active sessions, runs and admitted jobs across processes. Authoritative
 deletion and config mutations follow the security contract, not an in-memory session count. Revision
 checks serialize cooperating awman writers, not arbitrary external filesystem editors.
@@ -1157,7 +1157,7 @@ checks serialize cooperating awman writers, not arbitrary external filesystem ed
 Shared types/registrations and fail-closed interfaces must exist before parallel implementation steps
 start. Each concrete file has one owner; required Rust struct field migrations happen in the sequential
 data bootstrap. Serde defaults are not source compatibility. Context sorting belongs to the context
-resolver; shared daemon/frontend contracts precede TUI/web and launch consumers. Both native socket
+resolver; shared daemon/frontend contracts precede the TUI and launch consumers. Both native socket
 and HTTP capability negotiation preserve old/new Default behavior without exposing named tabs as
 Default. See the work item's reviewed design ownership and handoff tables for exact APIs.
 
@@ -1173,10 +1173,10 @@ target-issued admission, secondary publication, crash-lease reconciliation). The
 | 2 `command::project` | `management` (catalogue commands), `editor`, `approval_diff`, `actions`, `selector` (`--project`), `admission`, `publication`, `lease_reconcile`, `worktree_guard`, `skills`, `authoring`. Every decision, authorization and persistence call. |
 | 3 frontends | Key capture, dialogs, forms and HTTP/frame translation. A frontend shows what the action projection and previews say; it never decides availability, validates a candidate or persists a project. |
 
-The TUI highlight and the browser's selected project are display state. A command acts on its
+The TUI highlight and selected project are display state. A command acts on its
 `Session` and a freshly authorized project pin; an editor or delete action acts on the project ID
 it names, re-authorized by Layer 2 for that caller. `ProjectRequest` frames and `/v1/projects/*`
-routes carry the same typed values, so CLI, TUI, browser and API cannot diverge.
+routes carry the same typed values, so CLI, TUI and API cannot diverge.
 
 A project groups sessions and binds one or more repositories or working directories. This section
 states the architecture every layer must follow; types and signatures are in the work item's
@@ -1527,8 +1527,8 @@ project `context(repo)` also mounts each secondary repository's context at
 
 Project grouping is a projection over the flat session/tab list supplied by Layer 2; frontends
 never store authoritative project data and never group by vector index. All sessions keep being
-ticked while another project is selected. The TUI and the web app present the same operations with
-their own controls (see [`../uxui/cli.md`](../uxui/cli.md)).
+ticked while another project is selected. The TUI presents these operations
+with its controls (see [`../uxui/cli.md`](../uxui/cli.md)).
 
 ## Shared runtime, storage and streaming contracts (WI 0078)
 

@@ -22,7 +22,6 @@
 
 use crate::data::project::ProjectErrorCode;
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -52,7 +51,7 @@ use crate::data::frontend_protocol::{
     FrontendKindWire, FrontendRole, Hello, OpenTabOptions, ProtocolError, Seq, SubmitInput,
     TabKindWire, TermSize, UiOutcome, UiRequest, FRONTEND_SUBPROTOCOL,
 };
-use crate::data::ids::{BrowserGrantId, DialogId, FrontendId, InstanceId, TabId, TerminalId};
+use crate::data::ids::{DialogId, FrontendId, InstanceId, TabId, TerminalId};
 use crate::data::instance_snapshot::{
     AnnotationTarget, DialogAnswerOutcome, FrontendSummary, InstanceDelta, InstanceDetail,
     InstanceSnapshot, InstanceSummary, PendingDialog, SquadHealthWire, TabSnapshot,
@@ -61,7 +60,6 @@ use crate::data::message::MessageLevel;
 use crate::data::session::SessionOpenOptions;
 use crate::data::session_manager::SessionManager;
 use crate::data::wire::{Cursor, List, Page};
-use crate::engine::auth::browser_grants::GrantWatch;
 use crate::engine::daemon::executor::SharedExecutor;
 use crate::engine::daemon::features::engine::{EngineActivity, EngineHost, EngineStopReason};
 use crate::engine::terminal_hub::TerminalHub;
@@ -99,8 +97,6 @@ pub enum HostError {
     /// 404 `not_found`.
     #[error("dialog not found")]
     UnknownDialog,
-    #[error("directory is outside the launch contexts")]
-    DirOutsideContext,
     /// 400 `invalid_annotation`.
     #[error(transparent)]
     InvalidAnnotation(#[from] AnnotationError),
@@ -117,7 +113,6 @@ impl HostError {
             Self::NotFound | Self::UnknownTab | Self::UnknownDialog => "not_found",
             Self::InvalidAnnotation(_) => AnnotationError::CODE,
             Self::Draining => "feature_disabled",
-            Self::DirOutsideContext => "dir_outside_context",
             Self::Command(error) => error.code(),
         }
     }
@@ -249,7 +244,7 @@ impl InstanceOpener for StartupOpener {
             HostedOptions {
                 id,
                 kind: match kind {
-                    FrontendKindWire::Tui | FrontendKindWire::Web => FrontendKind::RELAYED_TUI,
+                    FrontendKindWire::Tui => FrontendKind::RELAYED_TUI,
                     FrontendKindWire::Cli => FrontendKind::RELAYED_CLI,
                 },
                 hub: Some(hub),
@@ -310,12 +305,7 @@ struct InstanceState {
     /// The primary's environment, cwd and argv: memory only, dropped at end.
     env: Option<EnvSnapshot>,
     annotations: Annotations,
-    context_roots: Vec<PathBuf>,
     primary_kind: Option<FrontendKindWire>,
-    /// WI 0160 C5: the authority (a browser grant ID) that admitted the
-    /// current primary. A resume must present the same authority; owner
-    /// and API-key frontends carry none.
-    primary_authority: Option<BrowserGrantId>,
     frontends: Vec<FrontendRecord>,
     tabs: Vec<TabRelay>,
     pending: Vec<PendingDialog>,
@@ -371,7 +361,7 @@ impl InstanceState {
             frame,
             EngineFrame::Delta(InstanceDelta::SlotLaunchDescribed { .. })
         );
-        // A reader without the description delta (the web client, an older
+        // A reader without the description delta (an older
         // native viewer) gets the described slot again as an upsert it has
         // always understood, so its title and agent fields follow the launch.
         let mut refresh: Option<Option<EngineFrame>> = None;
@@ -455,18 +445,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Run `f` while a browser frontend's grant is live, serialized with its
-/// revocation and expiry; owner and API-key frontends (`None`) always run.
-fn while_authorized<T>(
-    authority: Option<&GrantWatch>,
-    f: impl FnOnce() -> T,
-) -> Result<T, AttachRefusal> {
-    match authority {
-        Some(grant) => grant.while_live(f).map_err(AttachRefusal::GrantEnded),
-        None => Ok(f()),
-    }
-}
-
 fn with_presenter_scope<T>(instance: &InstanceId, f: impl FnOnce() -> T) -> T {
     let previous = PRESENTER_SCOPE.with(|s| s.borrow_mut().replace(instance.clone()));
     let result = f();
@@ -490,7 +468,6 @@ pub struct EngineInstanceHost {
     share: AtomicUsize,
     settings: Mutex<Option<EngineSettings>>,
     pump_started: AtomicBool,
-    launch_contexts: Mutex<super::launch_contexts::LaunchContextRegistry>,
 }
 
 /// The presenters' view of the host's annotation store (namespace already
@@ -586,19 +563,8 @@ impl EngineInstanceHost {
                 share: AtomicUsize::new(0),
                 settings: Mutex::new(None),
                 pump_started: AtomicBool::new(false),
-                launch_contexts: Mutex::new(Default::default()),
             }
         })
-    }
-
-    pub fn configure_launch_contexts(&self, path: PathBuf, env: EnvSnapshot) {
-        *self.launch_contexts.lock().unwrap() =
-            super::launch_contexts::LaunchContextRegistry::open(path, env);
-    }
-    pub fn launch_contexts(&self) -> MutexGuard<'_, super::launch_contexts::LaunchContextRegistry> {
-        self.launch_contexts
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
     }
 
     fn list_instances(&self) -> Vec<Arc<HostedInstance>> {
@@ -664,9 +630,7 @@ impl EngineInstanceHost {
                 instance: None,
                 env: None,
                 annotations,
-                context_roots: vec![],
                 primary_kind: None,
-                primary_authority: None,
                 frontends: Vec::new(),
                 tabs: Vec::new(),
                 pending: Vec::new(),
@@ -1143,33 +1107,10 @@ impl EngineInstanceHost {
         hello: Hello,
         outbound: tokio::sync::mpsc::Sender<EngineFrame>,
     ) -> Result<FrontendSession, AttachRefusal> {
-        self.attach_frontend_as(id, hello, outbound, None).await
+        self.attach_frontend_for(id, hello, outbound, false).await
     }
 
-    /// [`Self::attach_frontend`] for an authenticated caller (WI 0160 C5).
-    /// `authority` is the live grant of a browser frontend, `None` for owner
-    /// and API-key frontends. A new primary records the grant ID atomically
-    /// with admission; a primary `resume` must present the same grant or is
-    /// refused as `primary_exists`, before any `Welcome`.
-    ///
-    /// A browser grant must still be live at every step that changes the
-    /// instance: the lifecycle mutation and the `Welcome` run under the
-    /// instance lock *and* [`GrantWatch::while_live`] (serialized with
-    /// revocation and expiry), and the grant is checked again right before
-    /// a first primary opens the instance. A grant that ended first gets
-    /// [`AttachRefusal::GrantEnded`] and no `Welcome`.
-    pub async fn attach_frontend_as(
-        &self,
-        id: InstanceId,
-        hello: Hello,
-        outbound: tokio::sync::mpsc::Sender<EngineFrame>,
-        authority: Option<GrantWatch>,
-    ) -> Result<FrontendSession, AttachRefusal> {
-        self.attach_frontend_for(id, hello, outbound, authority, false)
-            .await
-    }
-
-    /// [`Self::attach_frontend_as`] that also records whether the caller
+    /// [`Self::attach_frontend`] that also records whether the caller
     /// authenticated with an API key. An API-key frontend never gets the
     /// local owner's project authority (WI 0045): a primary it starts has no
     /// project launch roots, so binding, opening, approving and deleting
@@ -1180,31 +1121,18 @@ impl EngineInstanceHost {
         id: InstanceId,
         hello: Hello,
         outbound: tokio::sync::mpsc::Sender<EngineFrame>,
-        authority: Option<GrantWatch>,
         api_key: bool,
     ) -> Result<FrontendSession, AttachRefusal> {
         let hosted = self.find(&id).ok_or(AttachRefusal::NotFound)?;
-        let authority = authority.as_ref();
         let admitted = {
             let mut state = hosted.state();
-            while_authorized(authority, || {
-                let admitted =
-                    self.admit_locked(&mut state, &hello, authority.map(|g| g.grant_id()))?;
-                // Nothing to open: Welcome in the same critical section, so
-                // the grant cannot end between admission and Welcome.
-                if !matches!(admitted, Admitted::StartingPrimary { .. }) {
-                    self.welcome_locked(&hosted, &mut state, &hello, &outbound, &admitted);
-                }
-                Ok::<_, AttachRefusal>(admitted)
-            })??
+            let admitted = self.admit_locked(&mut state, &hello)?;
+            if !matches!(admitted, Admitted::StartingPrimary { .. }) {
+                self.welcome_locked(&hosted, &mut state, &hello, &outbound, &admitted);
+            }
+            admitted
         };
         if let Admitted::StartingPrimary { .. } = admitted {
-            // Last check before the instance opens (start cannot run under
-            // a lock). An ended grant leaves nothing started.
-            if let Some(reason) = authority.and_then(GrantWatch::check_now) {
-                self.end_unwelcomed(&hosted, QuitReason::NeverAttached);
-                return Err(AttachRefusal::GrantEnded(reason));
-            }
             match self.start_instance(&hosted, &hello, api_key).await {
                 Ok(outbox) => self.dispatch_presenter_events(&id, outbox),
                 Err(error) => {
@@ -1218,19 +1146,8 @@ impl EngineInstanceHost {
                     ));
                 }
             }
-            let welcomed = {
-                let mut state = hosted.state();
-                while_authorized(authority, || {
-                    self.welcome_locked(&hosted, &mut state, &hello, &outbound, &admitted)
-                })
-            };
-            if let Err(refusal) = welcomed {
-                // The grant ended while the instance opened: its primary
-                // never gets a Welcome, so the instance ends as if that
-                // primary were lost.
-                self.end_unwelcomed(&hosted, QuitReason::PrimaryLost);
-                return Err(refusal);
-            }
+            let mut state = hosted.state();
+            self.welcome_locked(&hosted, &mut state, &hello, &outbound, &admitted);
         }
         let frontend_id = admitted.frontend_id().clone();
         let role = admitted.role();
@@ -1251,29 +1168,19 @@ impl EngineInstanceHost {
         })
     }
 
-    /// The admission decision under the instance lock: kind, resume
-    /// authority, then the lifecycle mutation (and, for a first primary,
-    /// recording the grant that admitted it).
+    /// Check the frontend kind and mutate the lifecycle under the instance lock.
     fn admit_locked(
         &self,
         state: &mut InstanceState,
         hello: &Hello,
-        grant: Option<&BrowserGrantId>,
     ) -> Result<Admitted, AttachRefusal> {
         let draining = self.draining.load(Ordering::SeqCst);
         let tab_ids: Vec<TabId> = state.tabs.iter().map(|t| t.tab_id().clone()).collect();
-        if (hello.resume.is_some() && state.primary_kind != Some(hello.kind))
-            || (hello.kind == FrontendKindWire::Web
-                && hello.role == FrontendRole::Secondary
-                && state.primary_kind != Some(FrontendKindWire::Web))
-        {
+        if hello.resume.is_some() && state.primary_kind != Some(hello.kind) {
             return Err(AttachRefusal::ProtocolError(
                 "frontend kind does not match the instance".into(),
             ));
         }
-        // C5: only the grant that admitted the primary may resume it. Same
-        // refusal as any other second primary.
-        super::admission::check_resume_authority(hello, state.primary_authority.as_ref(), grant)?;
         let admitted = admit(
             hello,
             draining,
@@ -1281,9 +1188,6 @@ impl EngineInstanceHost {
             |tab| tab_ids.contains(tab),
             Instant::now(),
         )?;
-        if let Admitted::StartingPrimary { .. } = admitted {
-            state.primary_authority = grant.cloned();
-        }
         Ok(admitted)
     }
 
@@ -1401,30 +1305,14 @@ impl EngineInstanceHost {
         hello: &Hello,
         api_key: bool,
     ) -> Result<Outbox, CommandError> {
-        let (env, stale, roots) = if hello.kind == FrontendKindWire::Web {
-            let contexts = self.launch_contexts();
-            let id = hello.launch_context.as_ref().ok_or_else(|| {
-                CommandError::InvalidRequest(
-                    "missing launch_context; choose a launch context before opening a web instance"
-                        .into(),
-                )
-            })?;
-            let (env, stale) = contexts.resolve_env(id).map_err(CommandError::from)?;
-            (env, stale, contexts.roots())
-        } else {
-            (
-                EnvSnapshot::from_instance_env(
-                    hello.env.clone().into_inner().into_iter().collect(),
-                    hello.cwd.clone(),
-                    hello.argv.clone(),
-                ),
-                false,
-                vec![],
-            )
-        };
+        let env = EnvSnapshot::from_instance_env(
+            hello.env.clone().into_inner().into_iter().collect(),
+            hello.cwd.clone(),
+            hello.argv.clone(),
+        );
         let request = OpenInstanceRequest {
             kind: hello.kind,
-            input_available: hello.kind == FrontendKindWire::Web || hello.stdin_is_tty,
+            input_available: hello.stdin_is_tty,
             id: hosted.id.clone(),
             env: env.clone(),
             term_size: hello.term_size,
@@ -1448,20 +1336,10 @@ impl EngineInstanceHost {
         let size = (hello.term_size.cols, hello.term_size.rows);
         let mut state = hosted.state();
         state.env = Some(env);
-        // A web primary may bind and open only directories inside its
-        // launch contexts (WI 0045 §11.2).
-        if hello.kind == FrontendKindWire::Web {
-            instance.set_project_launch_roots(Some(roots.clone()));
-        } else if api_key {
-            // An API key is not the local owner: no directory is a project
-            // launch root for it, so every binding is refused.
-            instance.set_project_launch_roots(Some(Vec::new()));
-        }
-        state.context_roots = roots;
+        // An API key is not the local owner: it has no project authority
+        // over any host directory, so every binding is refused.
+        instance.set_project_api_key_caller(api_key);
         state.notices = notices;
-        if stale {
-            state.notices.push(format!("Environment stale; run awman daemon api launch_contexts.refresh id={} from the context root to refresh shell PATH and credentials.", hello.launch_context.as_ref().expect("web context resolved")));
-        }
         let mut events = Vec::new();
         match initial {
             InitialTabOpened::Normal { tab } => {
@@ -1597,28 +1475,9 @@ impl EngineInstanceHost {
             return Err(HostError::Draining);
         }
         let hosted = self.find(id).ok_or(HostError::NotFound)?;
-        let (instance, size, web_context) = {
+        let (instance, size) = {
             let state = hosted.state();
-            let web_context = if state.primary_kind == Some(FrontendKindWire::Web)
-                && options.kind != TabKindWire::Squad
-            {
-                Some((
-                    state.context_roots.clone(),
-                    state
-                        .env
-                        .as_ref()
-                        .ok_or(HostError::NotFound)?
-                        .cwd()
-                        .to_path_buf(),
-                ))
-            } else {
-                None
-            };
-            (
-                state.running()?,
-                Self::frontend_size(&state, from),
-                web_context,
-            )
+            (state.running()?, Self::frontend_size(&state, from))
         };
         let kind = options.kind.clone();
         let opened = if let Some(project) = options.project.clone() {
@@ -1641,41 +1500,18 @@ impl EngineInstanceHost {
                 },
                 options.startup != crate::data::frontend_protocol::StartupSpawn::None,
             )?
+        } else if kind == TabKindWire::Squad {
+            let session = instance.open_squad_session().map_err(CommandError::from)?;
+            instance.opened(session, false, size)
         } else {
-            let dir = if let Some((roots, cwd)) = web_context {
-                if let Some(lease_id) = options.lease_id.as_deref() {
-                    // The instance's own worker prepared this path for this exact
-                    // lease. A browser cannot use the lease field to name any
-                    // other directory outside its launch context.
-                    let prepared = instance
-                        .prepared_lease_run(lease_id)
-                        .is_some_and(|run| run.cwd == dir);
-                    if !prepared
-                        || options.startup != crate::data::frontend_protocol::StartupSpawn::None
-                    {
-                        return Err(HostError::DirOutsideContext);
-                    }
-                    dir
-                } else {
-                    super::launch_contexts::LaunchContextRegistry::resolve_dir(&roots, &cwd, &dir)
-                        .map_err(|_| HostError::DirOutsideContext)?
-                }
-            } else {
-                dir
-            };
-            if kind == TabKindWire::Squad {
-                let session = instance.open_squad_session().map_err(CommandError::from)?;
-                instance.opened(session, false, size)
-            } else {
-                instance.open_tab_with_startup(
-                    OpenTabRequest {
-                        dir,
-                        options: SessionOpenOptions::default(),
-                        pty_size: size,
-                    },
-                    options.startup != crate::data::frontend_protocol::StartupSpawn::None,
-                )?
-            }
+            instance.open_tab_with_startup(
+                OpenTabRequest {
+                    dir,
+                    options: SessionOpenOptions::default(),
+                    pty_size: size,
+                },
+                options.startup != crate::data::frontend_protocol::StartupSpawn::None,
+            )?
         };
         let session_id = opened.session.id();
         let mut state = hosted.state();
@@ -2502,7 +2338,7 @@ impl FrontendSession {
         };
         let id = &self.instance_id;
         let me = &self.frontend_id;
-        // WI 0045: no observer (native or web) and no API-key frontend may
+        // WI 0045: no observer and no API-key frontend may
         // open project tabs.
         if (self.role == FrontendRole::Secondary || self.api_key)
             && matches!(&frame, FrontendFrame::OpenTab { options, .. } if options.project.is_some())
@@ -2522,45 +2358,6 @@ impl FrontendSession {
                 );
             }
             return Ok(());
-        }
-        // A web secondary inherits the instance but cannot perform the
-        // primary's close/quit actions. Native frontend behavior is unchanged.
-        if self.role == FrontendRole::Secondary
-            && matches!(
-                &frame,
-                FrontendFrame::Quit
-                    | FrontendFrame::CloseTab { .. }
-                    | FrontendFrame::OpenTab { .. }
-                    | FrontendFrame::Submit { .. }
-                    | FrontendFrame::DialogResponse { .. }
-                    | FrontendFrame::Cancel { .. }
-                    | FrontendFrame::CancelCountdown { .. }
-                    | FrontendFrame::WorkflowRequest { .. }
-                    | FrontendFrame::UiRequest(_)
-                    | FrontendFrame::WorkerQueue {
-                        request: crate::data::worker::queue::QueueRequest::Pick { .. }
-                            | crate::data::worker::queue::QueueRequest::Checkout { .. }
-                            | crate::data::worker::queue::QueueRequest::Finish { .. },
-                        ..
-                    }
-            )
-        {
-            if let Some(hosted) = host.find(id) {
-                let state = hosted.state();
-                if state
-                    .frontend(me)
-                    .is_some_and(|f| f.summary.kind == FrontendKindWire::Web)
-                {
-                    state.send_to(
-                        me,
-                        EngineFrame::Notice {
-                            level: MessageLevel::Error,
-                            text: "only the primary frontend may change this instance".into(),
-                        },
-                    );
-                    return Ok(());
-                }
-            }
         }
         match frame {
             FrontendFrame::WorkerQueue {
@@ -2929,261 +2726,6 @@ impl std::fmt::Debug for EngineInstanceHost {
     }
 }
 
-/// Hosts for unit tests: a real [`EngineInstanceHost`] whose opener never
-/// opens anything and counts how often it was asked to.
-#[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-
-    #[derive(Default)]
-    pub(crate) struct RefusingOpener {
-        pub(crate) opened: AtomicUsize,
-    }
-
-    impl InstanceOpener for RefusingOpener {
-        fn open(&self, _: OpenInstanceRequest) -> Result<OpenedInstance, CommandError> {
-            self.opened.fetch_add(1, Ordering::SeqCst);
-            Err(CommandError::Other("test opener opens nothing".into()))
-        }
-    }
-
-    pub(crate) fn host(opener: Arc<RefusingOpener>) -> Arc<EngineInstanceHost> {
-        EngineInstanceHost::new(HostParts {
-            hub: Arc::new(TerminalHub::new(
-                crate::engine::terminal_hub::TerminalHubConfig::default(),
-            )),
-            catalogue: CommandCatalogue::get(),
-            registry: crate::command::integrations::IntegrationRegistry::compiled_in(),
-            opener,
-            executor: None,
-            build: "test".into(),
-        })
-    }
-
-    /// A first web primary `Hello`.
-    pub(crate) fn web_primary_hello() -> Hello {
-        Hello {
-            protocol: FRONTEND_SUBPROTOCOL.to_string(),
-            build: "test".into(),
-            kind: FrontendKindWire::Web,
-            role: FrontendRole::Primary,
-            annotations: Annotations::new(),
-            cwd: Default::default(),
-            argv: vec![],
-            env: Default::default(),
-            launch_context: Some(crate::data::ids::LaunchContextId::new()),
-            term_size: crate::data::frontend_protocol::TermSize { cols: 80, rows: 24 },
-            stdin_is_tty: false,
-            stdout_is_tty: false,
-            view: None,
-            resume: None,
-        }
-    }
-}
-
-#[cfg(test)]
-mod admission_authority_tests {
-    use super::test_support::{host, web_primary_hello, RefusingOpener};
-    use super::*;
-    use crate::data::browser_auth::{BrowserScope, GrantRevocationReason};
-    use crate::engine::auth::browser_grants::{BrowserGrantStore, ManualClock, SamplePoint};
-
-    struct Fixture {
-        _sandbox: awman_test_support::TestSandbox,
-        clock: Arc<ManualClock>,
-        grants: Arc<BrowserGrantStore>,
-        opener: Arc<RefusingOpener>,
-        host: Arc<EngineInstanceHost>,
-        instance: InstanceId,
-    }
-
-    fn fixture(id: &'static str) -> (Fixture, GrantWatch) {
-        let sandbox =
-            awman_test_support::TestSandbox::for_test(awman_test_support::TestCase::component(id));
-        let clock = ManualClock::new();
-        let path = sandbox.work().join("daemon").join("grants.json");
-        let grants = BrowserGrantStore::open(path).unwrap();
-        grants.set_clock(clock.clone());
-        let (now, _) =
-            crate::engine::auth::browser_grants::GrantClock::sample(&*clock, SamplePoint::Ordinary);
-        let (record, _) = grants
-            .create(
-                "http://127.0.0.1:3000",
-                "l",
-                BrowserScope::Engine,
-                None,
-                now,
-            )
-            .unwrap();
-        let watch = grants.watch(&record.id).unwrap();
-        let opener = Arc::new(RefusingOpener::default());
-        let host = host(opener.clone());
-        let instance = host.create_instance(Annotations::new()).unwrap();
-        (
-            Fixture {
-                _sandbox: sandbox,
-                clock,
-                grants,
-                opener,
-                host,
-                instance,
-            },
-            watch,
-        )
-    }
-
-    impl Fixture {
-        fn opened(&self) -> usize {
-            self.opener.opened.load(Ordering::SeqCst)
-        }
-        fn started(&self) -> bool {
-            self.host
-                .find(&self.instance)
-                .is_some_and(|i| i.state().lifecycle.started())
-        }
-        async fn attach(&self, watch: GrantWatch) -> Result<FrontendSession, AttachRefusal> {
-            let (tx, _rx) = tokio::sync::mpsc::channel(64);
-            self.host
-                .attach_frontend_as(self.instance.clone(), web_primary_hello(), tx, Some(watch))
-                .await
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_live_grant_reaches_instance_start() {
-        // Positive control: with a live grant the same call path passes
-        // admission and goes on to start the instance (which fails here:
-        // the test registered no launch context).
-        let (f, watch) = fixture("command::instance::host::admission_authority_tests::a_live_grant_reaches_instance_start");
-        assert!(matches!(
-            f.attach(watch).await,
-            Err(AttachRefusal::StartFailed(_))
-        ));
-        assert!(
-            f.host.find(&f.instance).is_none(),
-            "the failed start ended it"
-        );
-    }
-
-    #[test]
-    fn revocation_while_admission_waits_for_the_instance_lock_admits_nothing() {
-        // Built outside a runtime, so no pump task touches the instance.
-        let (f, watch) = fixture("command::instance::host::admission_authority_tests::revocation_while_admission_waits_for_the_instance_lock_admits_nothing");
-        let grant = watch.grant_id().clone();
-        let hosted = f.host.find(&f.instance).unwrap();
-        let unclaimed = Arc::strong_count(&hosted);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let held = hosted.state();
-        let attaching = runtime.spawn({
-            let host = f.host.clone();
-            let instance = f.instance.clone();
-            async move {
-                let (tx, _rx) = tokio::sync::mpsc::channel(64);
-                host.attach_frontend_as(instance, web_primary_hello(), tx, Some(watch))
-                    .await
-                    .map(|_| ())
-            }
-        });
-        // Admission found the instance (holding a reference) and now waits
-        // for its lock.
-        awman_test_support::wait_for(
-            "admission to wait for the instance lock",
-            Duration::from_secs(5),
-            || (Arc::strong_count(&hosted) > unclaimed).then_some(()),
-        );
-        f.grants
-            .delete(&grant, GrantRevocationReason::Deleted)
-            .unwrap();
-        drop(held);
-        assert_eq!(
-            runtime.block_on(attaching).unwrap(),
-            Err(AttachRefusal::GrantEnded(GrantRevocationReason::Deleted))
-        );
-        assert_eq!(f.opened(), 0);
-        assert!(!f.started(), "no lifecycle mutation");
-        assert!(hosted.state().primary_authority.is_none());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn expiry_observed_at_the_admission_check_admits_nothing() {
-        let (f, watch) = fixture("command::instance::host::admission_authority_tests::expiry_observed_at_the_admission_check_admits_nothing");
-        f.clock.jump_at(
-            SamplePoint::Admission,
-            chrono::Duration::hours(13),
-            Duration::ZERO,
-        );
-        assert_eq!(
-            f.attach(watch.clone()).await.map(|_| ()),
-            Err(AttachRefusal::GrantEnded(GrantRevocationReason::Expired))
-        );
-        assert_eq!(f.opened(), 0);
-        assert!(!f.started());
-        // Final, even back on the original clock.
-        f.clock.jump_wall(-chrono::Duration::hours(13));
-        assert_eq!(watch.check_now(), Some(GrantRevocationReason::Expired));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn expiry_after_admission_and_before_start_never_opens_the_instance() {
-        let (f, watch) = fixture("command::instance::host::admission_authority_tests::expiry_after_admission_and_before_start_never_opens_the_instance");
-        // Admission samples at `Admission`; the next ordinary sample is the
-        // last check before the instance opens.
-        f.clock.jump_at(
-            SamplePoint::Ordinary,
-            chrono::Duration::hours(13),
-            Duration::ZERO,
-        );
-        assert_eq!(
-            f.attach(watch).await.map(|_| ()),
-            Err(AttachRefusal::GrantEnded(GrantRevocationReason::Expired))
-        );
-        assert_eq!(f.opened(), 0);
-        assert!(f.host.find(&f.instance).is_none(), "the reservation ended");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_resume_needs_the_same_live_grant() {
-        let (f, watch) = fixture("command::instance::host::admission_authority_tests::a_resume_needs_the_same_live_grant");
-        let grant = watch.grant_id().clone();
-        let hosted = f.host.find(&f.instance).unwrap();
-        // A primary admitted under `grant`, now inside its reconnect grace.
-        let resume = {
-            let mut state = hosted.state();
-            let admitted = f
-                .host
-                .admit_locked(&mut state, &web_primary_hello(), Some(&grant))
-                .unwrap();
-            let _ = state
-                .lifecycle
-                .disconnected(admitted.frontend_id(), Instant::now());
-            state.primary_kind = Some(FrontendKindWire::Web);
-            let mut resume = web_primary_hello();
-            resume.launch_context = None;
-            resume.resume = Some(admitted.frontend_id().clone());
-            resume
-        };
-        {
-            f.grants
-                .delete(&grant, GrantRevocationReason::Deleted)
-                .unwrap();
-            let (tx, _rx) = tokio::sync::mpsc::channel(64);
-            assert_eq!(
-                f.host
-                    .attach_frontend_as(f.instance.clone(), resume, tx, Some(watch))
-                    .await
-                    .map(|_| ()),
-                Err(AttachRefusal::GrantEnded(GrantRevocationReason::Deleted))
-            );
-            assert!(hosted.state().lifecycle.reconnecting().is_some());
-        }
-    }
-}
-
 #[cfg(test)]
 mod workflow_dialog_contracts {
     use super::*;
@@ -3339,8 +2881,8 @@ mod workflow_dialog_contracts {
     }
 
     /// WI 0113 F4: a description published after a viewer connected reaches
-    /// a reader without the description delta (the web client, an older
-    /// native viewer) as an upsert of the described slot it already decodes.
+    /// a reader without the description delta (an older native
+    /// viewer) as an upsert of the described slot it already decodes.
     #[test]
     fn a_late_description_refreshes_readers_without_the_capability() {
         use crate::data::launch_metadata::{LaunchFacts, LaunchMetadata};
@@ -3394,7 +2936,7 @@ mod workflow_dialog_contracts {
             state.frontends.push(FrontendRecord {
                 summary: FrontendSummary {
                     frontend_id: FrontendId::new(),
-                    kind: FrontendKindWire::Web,
+                    kind: FrontendKindWire::Tui,
                     role: FrontendRole::Secondary,
                     annotations: Default::default(),
                     connected_at: Utc::now(),
@@ -3408,7 +2950,7 @@ mod workflow_dialog_contracts {
             });
             rx
         };
-        let mut web = viewer(false);
+        let mut legacy = viewer(false);
         let mut native = viewer(true);
         let described = LaunchMetadata::new(
             bound,
@@ -3420,7 +2962,7 @@ mod workflow_dialog_contracts {
         host.apply_events(&hosted, &mut state, events, &mut Outbox::default());
 
         let mut refreshed = None;
-        while let Ok(frame) = web.try_recv() {
+        while let Ok(frame) = legacy.try_recv() {
             assert!(!matches!(
                 frame,
                 EngineFrame::Delta(InstanceDelta::SlotLaunchDescribed { .. })
@@ -3448,38 +2990,7 @@ mod workflow_dialog_contracts {
 
 #[cfg(test)]
 mod error_propagation_tests {
-    use super::test_support::{host, web_primary_hello, RefusingOpener};
     use super::*;
-
-    #[tokio::test]
-    async fn web_start_requires_a_context_and_retains_context_refusals() {
-        let opener = Arc::new(RefusingOpener::default());
-        let host = host(opener.clone());
-        let id = host.create_instance(Annotations::new()).unwrap();
-        let hosted = host.find(&id).unwrap();
-        let mut hello = web_primary_hello();
-        hello.launch_context = None;
-        let error = host
-            .start_instance(&hosted, &hello, false)
-            .await
-            .err()
-            .expect("web startup must refuse this context");
-        assert_eq!(
-            (error.code(), error.exit_code(), error.http_status()),
-            ("invalid_request", 2, 400)
-        );
-        hello.launch_context = Some(crate::data::ids::LaunchContextId::new());
-        let error = host
-            .start_instance(&hosted, &hello, false)
-            .await
-            .err()
-            .expect("web startup must refuse this context");
-        assert_eq!(
-            (error.code(), error.exit_code(), error.http_status()),
-            ("not_found", 4, 404)
-        );
-        assert_eq!(opener.opened.load(Ordering::SeqCst), 0);
-    }
 
     #[test]
     fn startup_opener_classifies_invalid_set_as_invalid_usage() {

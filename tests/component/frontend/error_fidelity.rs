@@ -28,7 +28,7 @@ async fn remote_codes_and_context_statuses_survive_http_serialization() {
 }
 
 #[tokio::test]
-async fn instance_attach_retains_startup_usage_and_context_errors() {
+async fn instance_attach_retains_startup_usage_errors() {
     use awman::command::dispatch::catalogue::CommandCatalogue;
     use awman::command::instance::host::{EngineInstanceHost, HostParts, StartupOpener};
     use awman::command::integrations::IntegrationRegistry;
@@ -36,7 +36,7 @@ async fn instance_attach_retains_startup_usage_and_context_errors() {
     use awman::engine::terminal_hub::TerminalHub;
     use std::sync::Arc;
     let s = crate::support::sandbox(
-        "frontend::error_fidelity::instance_attach_retains_startup_usage_and_context_errors",
+        "frontend::error_fidelity::instance_attach_retains_startup_usage_errors",
     );
     let host = EngineInstanceHost::new(HostParts {
         hub: Arc::new(TerminalHub::new(Default::default())),
@@ -48,59 +48,39 @@ async fn instance_attach_retains_startup_usage_and_context_errors() {
         executor: None,
         build: "test".into(),
     });
-    for (kind, context, expected) in [
-        (FrontendKindWire::Tui, None, "invalid_flag_value"),
-        (
-            FrontendKindWire::Web,
-            Some(awman::data::ids::LaunchContextId::new()),
-            "not_found",
-        ),
-        (FrontendKindWire::Web, None, "invalid_request"),
-    ] {
-        let local = kind == FrontendKindWire::Tui;
-        let hello = Hello {
-            protocol: FRONTEND_SUBPROTOCOL.into(),
-            build: "test".into(),
-            kind,
-            role: FrontendRole::Primary,
-            annotations: Default::default(),
-            cwd: if local { s.work() } else { Default::default() },
-            argv: if local {
-                vec!["awman".into(), "--set".into(), "invalid-key=value".into()]
-            } else {
-                vec![]
-            },
-            env: if local {
-                HelloEnv::from_pairs(s.env().iter().map(|(k, v)| {
-                    (
-                        k.to_string_lossy().into_owned(),
-                        v.to_string_lossy().into_owned(),
-                    )
-                }))
-            } else {
-                Default::default()
-            },
-            term_size: TermSize { cols: 80, rows: 24 },
-            stdin_is_tty: false,
-            stdout_is_tty: false,
-            view: None,
-            resume: None,
-            launch_context: context,
-        };
-        let id = host.create_instance(Default::default()).unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-        let error = host
-            .attach_frontend(id.clone(), hello, tx)
-            .await
-            .map(|_| ())
-            .expect_err("startup must refuse");
-        assert_eq!(error.code(), expected, "{error}");
-        assert!(rx.try_recv().is_err(), "refusal sends no Welcome");
-        assert!(
-            host.get(&id).is_some() == (expected == "invalid_request"),
-            "failed startup ends the reservation"
-        );
-    }
+    let hello = Hello {
+        protocol: FRONTEND_SUBPROTOCOL.into(),
+        build: "test".into(),
+        kind: FrontendKindWire::Tui,
+        role: FrontendRole::Primary,
+        annotations: Default::default(),
+        cwd: s.work(),
+        argv: vec!["awman".into(), "--set".into(), "invalid-key=value".into()],
+        env: HelloEnv::from_pairs(s.env().iter().map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })),
+        term_size: TermSize { cols: 80, rows: 24 },
+        stdin_is_tty: false,
+        stdout_is_tty: false,
+        view: None,
+        resume: None,
+    };
+    let id = host.create_instance(Default::default()).unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let error = host
+        .attach_frontend(id.clone(), hello, tx)
+        .await
+        .map(|_| ())
+        .expect_err("startup must refuse");
+    assert_eq!(error.code(), "invalid_flag_value", "{error}");
+    assert!(rx.try_recv().is_err(), "refusal sends no Welcome");
+    assert!(
+        host.get(&id).is_none(),
+        "failed startup ends the reservation"
+    );
 }
 
 #[test]

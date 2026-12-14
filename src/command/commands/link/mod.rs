@@ -1,45 +1,18 @@
-//! Link policy. Browser grants and work-server credentials never share stores.
-use crate::command::commands::daemon::{actions::Request, client::DaemonClient};
+//! Link this machine to a work server.
 use crate::command::{
     dispatch::{BuildContext, CommandFrontend},
     error::CommandError,
 };
-use crate::data::prompt::Prompt;
 use crate::data::{
     message::{MessageLevel, UserMessage, UserMessageSink},
     session::Session,
 };
-use crate::engine::auth::device_flow::ShortCode;
 
-/// The facts a person approves a browser on: what is asking, through which
-/// listener, and for how long. Every string is already terminal-safe.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BrowserLinkRequest {
-    pub code: String,
-    pub origin: String,
-    pub listener: String,
-    pub listen: String,
-    pub transport: String,
-    pub expires_in_secs: i64,
-    /// The browser may reconnect without another approval until expiry.
-    pub reconnect: bool,
-}
 use crate::engine::remote::work_server_link::{DeviceFlowClient, RefreshToken};
 pub trait LinkFrontend: UserMessageSink + Send + Sync {
-    fn interactive(&self) -> bool;
-    /// Ask `prompt` (`command::prompts::browser_link_approval`). Only its
-    /// "approve" choice is `true`; a dismissal is a denial and an interrupt
-    /// is `Aborted`.
-    fn confirm(&mut self, prompt: &Prompt<bool>) -> Result<bool, CommandError>;
     fn token_input(&mut self) -> Result<String, CommandError>;
 }
 impl<T: CommandFrontend> LinkFrontend for T {
-    fn interactive(&self) -> bool {
-        self.input_available()
-    }
-    fn confirm(&mut self, prompt: &Prompt<bool>) -> Result<bool, CommandError> {
-        self.confirm_browser_link(prompt)
-    }
     fn token_input(&mut self) -> Result<String, CommandError> {
         self.read_link_token()
     }
@@ -53,18 +26,17 @@ pub fn invalid(reason: &str) -> CommandError {
 }
 #[derive(Debug, PartialEq)]
 pub enum LinkTarget {
-    Browser(String),
     WorkServer(String),
 }
 impl LinkTarget {
     pub fn parse(target: &str) -> Result<Self, CommandError> {
         if target.to_ascii_lowercase().starts_with("web-") {
-            return ShortCode::parse(target, "web")
-                .map(|c| Self::Browser(c.as_str().into()))
-                .ok_or_else(|| invalid("expected web-XXXX-XXXX or https://server.example"));
+            return Err(invalid(
+                "browser linking was removed with the web app; expected https://server.example",
+            ));
         }
         DeviceFlowClient::validate_url(target)
-            .map_err(|_| invalid("expected web-XXXX-XXXX or https://server.example"))?;
+            .map_err(|_| invalid("expected https://server.example"))?;
         Ok(Self::WorkServer(target.trim_end_matches('/').into()))
     }
 }
@@ -81,13 +53,6 @@ impl LinkCommand {
         let name = ctx.flags.string("name");
         let labels = ctx.flags.strs("label").to_vec();
         let token = ctx.flags.string("token");
-        if matches!(target, LinkTarget::Browser(_))
-            && (name.is_some() || !labels.is_empty() || token.is_some())
-        {
-            return Err(invalid(
-                "--name, --label and --token are not valid for a browser code",
-            ));
-        }
         Ok(Self {
             session: ctx.session.clone(),
             target,
@@ -109,74 +74,6 @@ impl super::Command for LinkCommand {
     type Outcome = String;
     async fn run_with_frontend(self, mut f: Self::Frontend) -> Result<String, CommandError> {
         match self.target {
-            LinkTarget::Browser(code) => {
-                if !f.interactive() {
-                    return Err(invalid("run this command in an interactive terminal"));
-                }
-                let client = DaemonClient::connect(self.session.env())?;
-                let view = client
-                    .call(&Request::get("/v1/browser-links").with_query("code", &code))
-                    .await?;
-                let status = client.call(&Request::get("/v1/status")).await?;
-                let listener = view["listener"].as_str().unwrap_or("");
-                let details = &status["listeners"]["network"][listener];
-                let expiry = view["expires_at"]
-                    .as_str()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|t| {
-                        (t.with_timezone(&chrono::Utc) - chrono::Utc::now())
-                            .num_seconds()
-                            .max(0)
-                    })
-                    .unwrap_or(0);
-                let safe = |s: &str| {
-                    s.chars()
-                        .flat_map(|c| {
-                            if c.is_control() {
-                                c.escape_default().collect::<Vec<_>>()
-                            } else {
-                                vec![c]
-                            }
-                        })
-                        .collect::<String>()
-                };
-                let prompt = crate::command::prompts::browser_link_approval(&BrowserLinkRequest {
-                    code: safe(&code),
-                    origin: safe(view["origin"].as_str().unwrap_or("")),
-                    listener: safe(listener),
-                    listen: safe(details["listen"].as_str().unwrap_or("unknown")),
-                    transport: safe(details["transport"].as_str().unwrap_or("loopback_http")),
-                    expires_in_secs: expiry,
-                    // WI 0160: a key-bound link can be recovered after reload.
-                    reconnect: view["reauth"].is_object(),
-                });
-                // The question blocks on the person's input, so it is asked
-                // off the executor.
-                let approve = tokio::task::spawn_blocking(move || f.confirm(&prompt))
-                    .await
-                    .map_err(|e| {
-                        CommandError::Other(format!("browser link approval failed: {e}"))
-                    })??;
-                client
-                    .call(&Request {
-                        method: "POST".into(),
-                        path: format!(
-                            "/v1/browser-links/{}/decision",
-                            view["id"]
-                                .as_str()
-                                .ok_or_else(|| invalid("invalid link response"))?
-                        ),
-                        query: vec![],
-                        body: Some(serde_json::json!({"approve":approve})),
-                    })
-                    .await?;
-                Ok(if approve {
-                    "Approved. The browser will finish connecting."
-                } else {
-                    "Denied."
-                }
-                .into())
-            }
             LinkTarget::WorkServer(url) => {
                 let client = DeviceFlowClient::new(&url)?;
                 let token = match self.token {
@@ -202,5 +99,30 @@ impl super::Command for LinkCommand {
                 Ok(format!("Linked work server {name}."))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A browser code from the removed web app is refused with the reason,
+    /// in any letter case; a work-server URL still parses.
+    #[test]
+    fn a_browser_code_is_refused_and_a_work_server_url_parses() {
+        for code in ["web-ABCD-EFGH", "WEB-abcd-efgh", "web-"] {
+            let error = LinkTarget::parse(code).unwrap_err().to_string();
+            assert!(
+                error.contains("browser linking was removed with the web app"),
+                "{code}: {error}"
+            );
+        }
+        let error = LinkTarget::parse("not a url").unwrap_err().to_string();
+        assert!(!error.contains("browser"), "{error}");
+        assert!(error.contains("https://server.example"), "{error}");
+        assert_eq!(
+            LinkTarget::parse("https://server.example/").unwrap(),
+            LinkTarget::WorkServer("https://server.example".into())
+        );
     }
 }

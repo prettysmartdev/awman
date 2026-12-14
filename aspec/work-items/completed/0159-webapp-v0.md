@@ -1,7 +1,8 @@
 # Work Item: Feature
 
-Title: webapp v0
+Title: webapp v0 (Superseded by WI 0156)
 Issue: issuelink
+Status: Superseded by WI 0156; retained as a historical record.
 
 Depends on: 0139–0143 (unified daemon API, terminal hub, engine/frontend protocol and worker views). This item follows 0158 in the README implementation order; its screen/action inventory must use the completed contracts of other TUI/API features it presents. Reconcile changes before implementation.
 

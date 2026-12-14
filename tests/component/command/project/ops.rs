@@ -334,14 +334,20 @@ fn stale_revisions_conflict_and_edits_reauthorize_the_whole_result() {
         .unwrap()
         .record;
     assert_eq!(owned.metadata.setup_source, SetupSource::Project);
-    // A browser primary cannot approve, and cannot add roots outside its
-    // launch contexts.
-    let roots = [web.path().to_path_buf()];
+    // An API key whose worker policy admits only the web repository cannot
+    // approve, and cannot edit a project with a binding outside its policy.
+    let web_policy = awman::command::session_create::SessionCreatePolicy::new(
+        vec![web.path().canonicalize().unwrap()],
+        s.work().join("clones"),
+    );
     let web_ops = ProjectOperations::new(
         &f.store,
         &f.git,
         &f.env,
-        BindingAuthorizer::LaunchContext { roots: &roots },
+        BindingAuthorizer::ApiPolicy {
+            policy: &web_policy,
+            git: &f.git,
+        },
     );
     assert_eq!(
         web_ops.approve(id, &owned.revision).unwrap_err().code,
@@ -357,7 +363,7 @@ fn stale_revisions_conflict_and_edits_reauthorize_the_whole_result() {
             .unwrap_err()
             .code,
         ProjectErrorCode::ProjectBindingUnauthorized,
-        "the api binding is outside this browser's scope"
+        "the api binding is outside this API key's policy"
     );
     // Security review M6: a caller other than the local owner does not see a
     // project it could not bind, nor the awman home, and validation is not
@@ -393,12 +399,21 @@ fn stale_revisions_conflict_and_edits_reauthorize_the_whole_result() {
         owner_view.project_dir,
         awman::command::project::ops::HIDDEN_PATH
     );
-    let web_only = [api.path().to_path_buf(), web.path().to_path_buf()];
+    let both_policy = awman::command::session_create::SessionCreatePolicy::new(
+        vec![
+            api.path().canonicalize().unwrap(),
+            web.path().canonicalize().unwrap(),
+        ],
+        s.work().join("clones"),
+    );
     let both = ProjectOperations::new(
         &f.store,
         &f.git,
         &f.env,
-        BindingAuthorizer::LaunchContext { roots: &web_only },
+        BindingAuthorizer::ApiPolicy {
+            policy: &both_policy,
+            git: &f.git,
+        },
     );
     assert_eq!(
         both.show(id)

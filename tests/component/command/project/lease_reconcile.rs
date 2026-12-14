@@ -241,11 +241,11 @@ fn a_session_a_live_instance_still_lists_keeps_its_marker() {
     assert!(!path.exists());
 }
 
-/// Review finding L5: recovery is owner-local. A browser caller opening the
-/// editor neither inspects the runtime nor removes a marker.
+/// Review finding L5: recovery is owner-local. A non-owner (API-key) caller
+/// opening the editor neither inspects the runtime nor removes a marker.
 #[test]
-fn a_browser_editor_read_never_reconciles() {
-    let world = World::new("command::project::lease_reconcile::browser_read_never_reconciles");
+fn an_api_key_editor_read_never_reconciles() {
+    let world = World::new("command::project::lease_reconcile::api_key_read_never_reconciles");
     let project = world.create("Lease", awman::data::project::SetupSource::PrimaryRepo);
     let id = project.metadata.id;
     let (_, path) = crashed_session(&world, id);
@@ -253,10 +253,16 @@ fn a_browser_editor_read_never_reconciles() {
     let git = GitEngine::with_env(world.env.clone());
     let store = world.store();
     let reconciler = reconciler(&world);
-    let roots: Vec<std::path::PathBuf> = vec![world.s.work().to_path_buf()];
-    let browser = BindingAuthorizer::LaunchContext { roots: &roots };
+    let policy = awman::command::session_create::SessionCreatePolicy::new(
+        vec![world.s.work().to_path_buf()],
+        world.s.work().join("clones"),
+    );
+    let api_key = BindingAuthorizer::ApiPolicy {
+        policy: &policy,
+        git: &git,
+    };
     let ops =
-        ProjectOperations::new(&store, &git, &world.env, browser).with_reconciler(&reconciler);
+        ProjectOperations::new(&store, &git, &world.env, api_key).with_reconciler(&reconciler);
     let _ = awman::command::project::editor::ProjectEditor::new(&ops).open(id);
     assert!(path.exists());
     assert!(world.docker.calls().iter().all(|c| c.argv[0] != "ps"));
