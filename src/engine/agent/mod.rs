@@ -4283,7 +4283,7 @@ mod companion_recipe_tests {
 
     #[test]
     fn global_companion_agent_launches_and_describes_the_project_recipe() {
-        let s = TestSandbox::for_test(TestCase::component(
+        let s = crate::data::project::testing::sandbox(TestCase::component(
             "engine::agent::companion_recipe_tests::global_companion_agent_launches_and_describes_the_project_recipe",
         ));
         let f = project(&s);
@@ -4297,7 +4297,7 @@ mod companion_recipe_tests {
 
     #[test]
     fn setup_local_companion_agent_describes_the_recipe_not_the_source() {
-        let s = TestSandbox::for_test(TestCase::component(
+        let s = crate::data::project::testing::sandbox(TestCase::component(
             "engine::agent::companion_recipe_tests::setup_local_companion_agent_describes_the_recipe_not_the_source",
         ));
         let f = project(&s);

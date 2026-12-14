@@ -1014,7 +1014,8 @@ async fn host_paths_decide_queued_admission_and_a_changed_selection_is_refused()
     let error = service().issue(&api, project, req()).await.unwrap_err();
     assert_eq!(error.code(), "project_admission_unsupported", "{error}");
 
-    // Nothing selected: admitted, queued and launched with the admitted view.
+    // Nothing selected: admitted and queued. Windows named-project execution
+    // remains unsupported; supported hosts launch with the admitted view.
     approve("[]");
     let issued = service().issue(&api, project, req()).await.unwrap();
     let job = service()
@@ -1046,11 +1047,23 @@ async fn host_paths_decide_queued_admission_and_a_changed_selection_is_refused()
         .run_with_frontend(super::chat_exec::frontend("exec prompt"))
         .await
         .unwrap_err();
+    #[cfg(windows)]
+    {
+        assert_eq!(error.code(), "project_remote_mismatch", "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("unsealed project mount delivery is unsupported at /awman/output"),
+            "{error}"
+        );
+    }
+    #[cfg(not(windows))]
     assert!(
         error.to_string().contains("captured project launch"),
         "{error}"
     );
-    assert_eq!(runtime.launches.lock().unwrap().len(), 1);
+    let expected_launches = usize::from(!cfg!(windows));
+    assert_eq!(runtime.launches.lock().unwrap().len(), expected_launches);
 
     // Queued with `[]`, then the selection changes (and is approved): the
     // frozen definition differs, so the job is refused before any launch.
@@ -1070,5 +1083,5 @@ async fn host_paths_decide_queued_admission_and_a_changed_selection_is_refused()
         .expect("a changed selection is refused");
     assert_eq!(error.code(), "project_remote_mismatch", "{error}");
     assert!(error.to_string().contains("definition differs"), "{error}");
-    assert_eq!(runtime.launches.lock().unwrap().len(), 1);
+    assert_eq!(runtime.launches.lock().unwrap().len(), expected_launches);
 }
