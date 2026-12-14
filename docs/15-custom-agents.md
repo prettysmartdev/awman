@@ -16,7 +16,7 @@ Custom agents still run only inside containers. Nothing about a definition lets 
 
 The file name (without `.toml`) is the agent name. Names must match `^[a-z0-9][a-z0-9_-]{0,63}$` and cannot be one of the built-in agent names. A named project's selected setup source supplies its definitions: project-owned setup uses the project folder, while primary-repository setup uses the selected primary repository. A project session does not search sibling repositories. In Default sessions, if a name exists in both repo and global scope, the **repo definition wins**.
 
-Referenced Dockerfiles (see [Escape-hatch Dockerfile](#escape-hatch-dockerfile)) live next to the TOML file.
+Referenced Dockerfiles (see [Escape-hatch Dockerfile](#escape-hatch-dockerfile)) live next to the TOML file. A global definition and its companion Dockerfile are available in project tabs too. For a project-owned setup, awman uses the companion source under the definition's normal trust rules to create or update that project's effective recipe at `/awman/project/.awman/Dockerfile.<name>`; the global definition directory is not mounted. A hand-maintained project recipe at that path is used as-is.
 
 ---
 
@@ -98,7 +98,7 @@ A definition is a TOML file with `schema = 1`. Unknown keys are rejected, so a t
 | `[system_prompt]` | table | no | How awman delivers system prompt text (default `delivery = "none"`) |
 | `[acp]` | table | no | Presence enables ACP launch mode |
 | `[ping]` | table | no | Optional host check run by `awman ready` |
-| `[settings]` | table | no | Host settings directory and skills directory |
+| `[settings]` | table | no | Host settings directory and optional selection of its contents, plus skills directory |
 | `[auth]` | table | no | Host environment variables to pass through |
 | `[image]` | table | yes | How to build the agent image |
 
@@ -124,8 +124,12 @@ them, the agent keeps its normal approval behavior; awman does not enable yolo.
 In a named project these reviews mount every repository; nothing needs declaring for that (see [`[workspace]`](#workspace)). awman refuses a missing capability before launch rather than leaving repositories out of the review.
 
 Settings are mounted as private writable directories, including when project
-skills are delivered beneath them. Agents can save configuration by atomically
-replacing files; writes never propagate to your host settings. A custom agent
+skills are delivered beneath them. Skills are read-only. In named projects,
+when skills are delivered, `skills_dir` may be separate from `host_dir` or
+nested inside it (for example, `.pi/agent/skills`). A `skills_dir` equal to or
+above `host_dir` is refused because its read-only mount would hide writable
+settings. Agents can save configuration by atomically replacing files; writes
+never propagate to your host settings. A custom agent
 with its own folder-trust mechanism should declare the required startup flags in
 `run.command` or its approved settings rather than relying on a built-in agent's
 trust format.
@@ -204,14 +208,26 @@ See [The optional host check](#the-optional-host-check-ping).
 | Key | Meaning |
 |-----|---------|
 | `host_dir` | Directory relative to your host `$HOME` (for example `".config/pi"`), copied into a private read-write directory at the same relative path inside the container |
-| `skills_dir` | Directory relative to the container home where `skill()` overlays are mounted, one directory per skill (`<skills_dir>/<skill>/SKILL.md`). If omitted, a launch with a `skill()` overlay is refused because the agent has no native skill directory; a project's setup skills are skipped with a warning |
+| `host_paths` | Optional list of files and folders within `host_dir` to copy. Omitted copies the whole directory; `[]` copies nothing |
+| `skills_dir` | Directory relative to the container home where `skill()` overlays are mounted read-only, one directory per skill (`<skills_dir>/<skill>/SKILL.md`). If omitted, an explicit skill request that needs delivery is refused; a project's automatic setup skills are skipped with a warning |
 | `repo_skill_discovery` | Folders, relative to a repository root, that the agent's CLI scans for skills, most preferred first. Optional |
 
 ```toml
 [settings]
+host_dir = ".pi/agent"
+host_paths = ["settings.json"] # copy only this file from the host settings directory
 skills_dir = ".pi/agent/skills"
 repo_skill_discovery = [".pi/skills", ".agents/skills"]
 ```
+
+`host_paths` is relative to `host_dir`; entries are literal paths, not globs.
+Selected unsafe files or trees are refused before images are prepared. A parent
+of a listed path must be a directory; awman never copies a file in its place.
+For example, the Pi settings above copy only `~/.pi/agent/settings.json` into
+the session. Use `skills_dir = ".awman/skills"` instead when you want a
+separate skills destination. With skills to deliver in a named project, a
+skills directory can also be nested below the writable settings directory, as
+in this example. If no skills are delivered, awman makes no skill mount.
 
 `repo_skill_discovery` tells awman where the agent looks for skills in your repositories. awman uses it to [choose a project's setup skill folder](03-agent-sessions.md#which-repository-folder-is-used) and to make [skill warnings](03-agent-sessions.md#skill-collisions-and-warnings) precise. It never hides a folder. Without it, awman checks a list of well-known skill folders, for warnings only; for setup skills it falls back to `skills.setupDir` and `.agents/skills`. Changing the field invalidates any existing [approval](#security-and-approval); definitions that require approval must be reviewed again.
 
@@ -253,7 +269,8 @@ awman reports every problem it finds in one pass. The file is capped at 64 KiB a
 | `run.env` keys | POSIX environment names; `HOME`, `PATH`, `USER`, `AWMAN_*` and `LD_*` are rejected |
 | `auth.env` | POSIX environment names; `AWMAN_*` and `SSH_AUTH_SOCK` are rejected |
 | `settings.host_dir` | Relative, no `..`, not empty or `.`, and not on or under the [deny-list](#security-and-approval) |
-| `settings.skills_dir` | Relative, no `..` |
+| `settings.host_paths` | Requires `settings.host_dir`; at most 64 entries, each at most 1024 bytes and a non-empty normalized relative path (no `.`, `..`, absolute or drive path, empty component or backslash). Entries cannot contain control or bidirectional-formatting characters, reach a deny-listed host path, duplicate or overlap another entry. Missing selected paths are skipped; an empty list is valid |
+| `settings.skills_dir` | Relative, no `..`; when a named project delivers skills, it must be separate from `settings.host_dir` or nested inside it |
 | `settings.repo_skill_discovery` | At most 64 entries, each a relative path of at most 1024 bytes with no `.`, `..`, empty parts, backslashes or control characters. Links are never followed |
 | `image.install` entries | Non-empty, single line, at most 4096 bytes |
 | `image.apt` | Each entry matches `^[a-z0-9][a-z0-9+.-]*$` |
@@ -310,7 +327,17 @@ The generated file is `.awman/Dockerfile.<name>` and starts with a two-line head
 ```
 
 - `awman ready --agent <name>` writes the file when it is missing or when the definition changed (different hash), then builds the image. Use `--build` / `--no-cache` as usual to force a rebuild.
-- If you change the definition and launch a session without running `ready`, awman warns `agent definition '<name>' changed since its image was built; run 'awman ready --agent <name> --build'` and keeps using the image you already have; it does not rebuild automatically.
+- After an edited definition is approved, the next launch updates its generated recipe. Docker and Apple Containers rebuild a stale image during launch. A hand-maintained recipe remains yours and is used as-is. To prepare the updated image immediately for your runtime, run `awman ready --agent <name> --build`.
+
+Agent image names preserve ordinary lowercase names such as `pi`. Names that
+are not valid image-name components receive a readable stem and a 12-character
+hash of the exact agent name (for example, `pi-` becomes `pi.c5ad6cc121a4`),
+so names such as `pi`, `pi-` and `pi_` keep distinct images. Older awman
+versions may have built one of those agents under a different or shared image
+name. The next launch builds it under the new name;
+to rebuild immediately, run `awman ready --agent <name> --build`. awman leaves
+the old image in place; remove it with `docker image rm <old-reference>` (or
+the equivalent command for your runtime).
 
 ### Taking ownership of a rendered Dockerfile
 
@@ -342,7 +369,7 @@ awman: Approve agent definition 'pi'?
 choice [y/n]:
 ```
 
-The review shows, in order: the host command (if any — see below), the agent's display name, where the definition was loaded from, the homepage, the install steps (or the hand-written Dockerfile's path and size), the settings directory that will be copied into a private read-write session directory (with a warning if it overlaps a built-in agent's settings directory), the names of the auth variables, the run environment, any note about an existing Dockerfile, and the definition's SHA-256.
+The review shows, in order: the host command (if any — see below), the agent's display name, where the definition was loaded from, the homepage, the install steps (or the hand-written Dockerfile's path and size), the settings directory that will be copied into a private read-write session directory (with the `host_paths` selection shown as `copies only: ...` or `copies nothing`, and a warning if it overlaps a built-in agent's settings directory), the names of the auth variables, the run environment, any note about an existing Dockerfile, and the definition's SHA-256.
 
 In the TUI the same review appears in a scrollable dialog: long commands wrap, ↑/↓ and PgUp/PgDn scroll, and a status line says whether more of the review is below. `y` is accepted only once you have scrolled to the end of the review (on a terminal too small to show it, approve from a larger one or from the CLI); `n` and Esc decline at any time. Control and bidirectional-formatting characters are shown as visible escapes (`\u{1b}`) everywhere in the review and in error messages, and are rejected in definition strings.
 

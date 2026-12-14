@@ -159,7 +159,20 @@ awman delivers one skill per name. If two of the skills you request share a name
 
 A skill directory that is a link to somewhere outside `~/.awman/skills/` (or, for a library skill, outside that library) is refused rather than followed.
 
-To receive skills you request, the agent must have a skills directory. Every builtin agent does. A [custom agent](15-custom-agents.md) needs `skills_dir`. Without one, a launch that requests skills is refused with a message saying the agent has no native skill directory. An empty `skill(*)` request needs no skills directory. In a Default session that means no hand-authored global skills; in a named project it means no global or library skills to deliver. A project's automatic setup skills are skipped with a warning, including alongside `skill(*)` when no global or library skills remain to deliver.
+To receive skills you request, the agent must have a skills directory. Every builtin agent does. A [custom agent](15-custom-agents.md) needs `settings.skills_dir` for an explicit `skill(...)` request. Without one, awman refuses before image preparation with `skill_delivery_unsupported`, naming the requested skill or skills and suggesting that you remove the overlay or set `settings.skills_dir`. In a named project, `skill(*)` is refused the same way if it resolves skills that must be delivered. An empty `skill(*)` request needs no skills directory. In a Default session that means no hand-authored global skills; in a named project it means no global or library skills to deliver. A project's automatic setup skills are skipped with a warning, including alongside `skill(*)` when no global or library skills remain to deliver.
+
+In Default sessions too, a nonempty `skill(*)` request without a destination
+is refused before image preparation.
+
+Settings from `settings.host_dir` are copied to private writable storage;
+delivered skills are read-only. In named projects, a `skills_dir` that is
+equal to or above `host_dir` is refused when there are skills to deliver,
+because the read-only mount would hide writable settings. Use a separate
+destination or nest skills beneath the settings directory, such as
+`settings.host_dir = ".pi/agent"` and
+`settings.skills_dir = ".pi/agent/skills"`. See [custom agent
+settings](15-custom-agents.md#settings) for the full geometry rule and
+[agent sessions](03-agent-sessions.md#skills-in-a-project) for the refusal text.
 
 Pulled libraries and their skills are read from `~/.awman/skills/.library/<library>/`, using the subdirectory selected when the library was pulled. A named skill that cannot be found is reported before the container launches. Names can contain at most one `/`; `skill(a/b/c)` is rejected with `skill(name) supports at most one '/' (library/skill); got 'a/b/c'`. Each part of the name must be a plain directory name: empty, `.` and `..` parts (as in `skill(superpowers/..)`) are rejected with `skill(name) segments must not be empty, '.' or '..'`.
 

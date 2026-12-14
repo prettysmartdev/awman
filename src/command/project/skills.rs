@@ -7,7 +7,7 @@ use crate::{
             select_setup_source, ResolvedSkills, SetupSelection, SetupSelectionInput, SkillDirs,
         },
         project::SetupRoot,
-        session::Session,
+        session::{AgentName, Session},
     },
     engine::agent::definition::AgentDefinition,
 };
@@ -44,5 +44,39 @@ pub fn discover(
 /// without native delivery are reported by the engine, without refusing.
 pub fn preflight(session: &Session, def: &AgentDefinition) -> Result<(), CommandError> {
     discover(session, def, false, &[])?;
+    Ok(())
+}
+
+/// Refuse an undeliverable request before image preparation. Reads the same
+/// sources as launch discovery; stages nothing and creates no mounts.
+pub fn preflight_delivery(
+    session: &Session,
+    agent: &AgentName,
+    def: &AgentDefinition,
+    include_all: bool,
+    names: &[String],
+) -> Result<(), CommandError> {
+    use crate::data::skill_warning::SkillSourceKind;
+    use crate::engine::overlay::{OverlayEngine, SkillDeliveryCheck};
+    let project = session.project_membership().is_some();
+    let mut check = SkillDeliveryCheck {
+        names,
+        project,
+        delivers_files: false,
+        bulk_requested: false,
+    };
+    OverlayEngine::check_skill_delivery(def, agent, &check)?;
+    if project {
+        let resolved = discover(session, def, include_all, names)?;
+        check.delivers_files = !resolved.files.is_empty();
+        check.bulk_requested = include_all
+            && resolved
+                .origins
+                .values()
+                .any(|side| side.source != SkillSourceKind::SelectedSetup);
+        OverlayEngine::check_skill_delivery(def, agent, &check)?;
+    } else {
+        OverlayEngine::preflight_default_skill_delivery(session.env(), def, agent, include_all)?;
+    }
     Ok(())
 }

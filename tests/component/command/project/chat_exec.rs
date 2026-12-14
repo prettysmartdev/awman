@@ -41,8 +41,8 @@ mod matrix;
 mod skill_delivery;
 
 pub(super) struct Runtime {
-    name: &'static str,
-    caps: Capabilities,
+    pub name: &'static str,
+    pub caps: Capabilities,
     pub launches: Mutex<Vec<ResolvedContainerOptions>>,
 }
 impl Runtime {

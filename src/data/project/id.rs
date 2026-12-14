@@ -121,6 +121,7 @@ impl ProjectName {
         self.0.to_lowercase()
     }
 }
+
 fn device(name: &str) -> bool {
     matches!(name, "con" | "prn" | "aux" | "nul")
         || (name.len() == 4
@@ -197,5 +198,15 @@ impl RepoSlug {
             n += 1;
         }
         Self(candidate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProjectName;
+
+    #[test]
+    fn creation_rejects_project_names_over_64_characters() {
+        assert!(ProjectName::parse(&"🚀".repeat(65)).is_err());
     }
 }

@@ -363,6 +363,16 @@ This is the one sanctioned case of mounting part of the awman home into a contai
   exact content hash, keyed to the setup root (the project folder in project-owned mode). A
   definition or Dockerfile edited through `/awman/project` is untrusted again until re-approved.
   Divergent headerless agent Dockerfiles keep their warning on every use.
+- A custom agent's approved source (its definition and any companion `image.dockerfile`) is
+  separate from the effective recipe an image is built from, which is always
+  `<setup root>/.awman/Dockerfile.<agent>` (`/awman/project/.awman/Dockerfile.<agent>` in a
+  project-owned launch). The source keeps its approval for the exact bytes, its hash
+  revalidation when the recipe is rendered and its no-follow, contained reads. It is never a
+  mount source and its location never has to be inside the setup root, so an approved global
+  definition is usable with project-owned setup. The global definition directory is never
+  mounted, and its host path never appears in a prompt: prompts carry guest paths only. The
+  setup mount stays confined to the setup root, and the effective recipe is read through the
+  setup root's confined reader.
 - Project-owned image builds use the project folder as the only build context. Repository code is
   never part of it, and the awman home or a common parent is never a build context.
 - The Dockerfile refresh agent offered at project creation runs only inside the configured
@@ -731,6 +741,13 @@ proof, at startup and before a project mutation or deletion:
   for a skill folder found in a repository.
   An empty `skill(*)` request needs no native directory; in a named project, automatically
   selected setup skills alone still follow the warning rule even alongside `skill(*)`.
+  A request that names skills for an agent with no native skills directory is refused at
+  admission, before any image is prepared, and the refusal names the requested skill and
+  `settings.skills_dir`.
+- A skill mount exists only when there are skills to deliver. A named project with an empty
+  resolved set stages no carrier and mounts nothing at the native skills path, even when a
+  setup skill folder exists; an empty mount never blocks a launch and never removes anything
+  from the settings copy.
 - Host settings delivery uses one bounded, private, no-follow copy path for every
   container-class runtime and frontend, including setup/audit launches. Each built-in
   definition positively selects its configuration, policy, customizations and permitted
@@ -745,14 +762,36 @@ proof, at startup and before a project mutation or deletion:
   Claude credentials remain excluded at every depth; only the existing access-token
   materializer may plant them. Antigravity credentials use its existing secret provider.
   Cursor still receives no host settings/auth; OpenCode 2 receives configuration only,
-  never the host credential database. Custom definitions explicitly select their entire
-  approved settings directory; unknown content there must fail validation, not be guessed
-  to be runtime state. Copies never write back to the host.
+  never the host credential database. A custom definition selects its entire approved
+  settings directory, or, when it sets `settings.host_paths`, exactly the listed files and
+  subtrees of it. The list is part of the approved definition bytes (changing it requires
+  approval again) and is shown in the approval review. Entries are validated like other
+  definition paths (relative to `settings.host_dir`, normalised, no `.` or `..`, no absolute or
+  drive-qualified path, no backslash or control character, not on the host directory
+  deny-list, no duplicate or nested entries) and are literal: there are no patterns. Selection
+  runs before traversal: an unselected entry is never opened, inspected or counted, so
+  unselected history, links or sockets do not affect a launch. The same selection decides
+  which ancestors must be directories; a file occupying such an ancestor is refused
+  without reading it. Custom-agent admission validates selected input before image
+  preparation without staging it, and staging rechecks the mutable source.
+  Selection is shared by staging, session-storage seeding and queued admission.
+  Everything selected keeps the entry
+  and byte limits and every file check; a selected link, special file, hard link, foreign-owned
+  entry or over-budget tree still refuses the launch, naming the entry and the remedy (remove
+  it, or select a narrower path). awman never guesses a provider's layout, never truncates a
+  selected tree, and unknown content inside a selected subtree must fail validation, not be
+  guessed to be runtime state. Copies never write back to the host.
 - Agent settings remain writable directory mounts so atomic config replacement
   works. A selected read-only skills directory may nest inside an owned private
   settings directory through a typed, exact mount-pair exception; arbitrary
   overlapping mounts remain refused. Never split settings into file mounts to
-  deliver skills. Startup folder trust is seeded only for the invocation's
+  deliver skills. A named project's skills destination that equals or contains
+  the settings directory cannot be mounted without hiding the writable
+  settings; when there are skills to deliver, that launch is refused before
+  image preparation with `skill_destination_conflict`, naming both paths and
+  suggesting a separate or nested `settings.skills_dir`. A carrier staged for a
+  launch that is then refused is removed with the refusal; no pending staging
+  directory survives it. Startup folder trust is seeded only for the invocation's
   actual cwd, repository roots and setup directory, through the agent's declared
   native mechanism. This trust never changes tool approval or mount permissions,
   and never writes to host settings. Claude's global config lives inside its
@@ -760,7 +799,12 @@ proof, at startup and before a project mutation or deletion:
   Empty private settings storage and launch-derived trust contain no host
   configuration; queued admission still refuses unfrozen provider settings.
 - For named projects exclude replaced host skill subtrees before copying, including
-  nested native skill paths. Default sessions retain native skills. Explicit profile run
+  nested native skill paths. Default sessions retain native skills. The exclusion covers a
+  skills directory strictly inside the settings directory. A `settings.skills_dir` equal to
+  the settings directory, or containing it, does not turn the settings into a skill
+  directory: the selected settings are still copied, and a definition that must keep host
+  skills out of such a layout lists its configuration in `settings.host_paths` or uses a
+  nested skills directory. Explicit profile run
   trees already have their own settings/history contract: never re-copy their history
   through a settings/skill byte budget when composing mounts for project skills.
 - A home-directory skill mount does not control what an agent CLI discovers inside a mounted

@@ -1686,7 +1686,7 @@ impl AgentEngine {
         pins: &mut LaunchMountPins,
     ) -> Result<Vec<ContainerOption>, EngineError> {
         let def = def.clone();
-        let view = self.project_view_for(session, agent, &def, run)?;
+        let view = self.project_view_for(session, agent, run)?;
         if session
             .lease_images()
             .is_some_and(|images| !images.agents.contains_key(agent.as_str()))
@@ -1990,7 +1990,7 @@ impl AgentEngine {
                     session.env().home_dir().as_ref(),
                     Some(&*crate::data::fs::data_paths::data_home(session.env())?),
                     seed,
-                    dir.path(),
+                    Some(dir.path()),
                     session.project_membership().is_some(),
                 )?;
             }
@@ -2051,6 +2051,18 @@ impl AgentEngine {
             &run.command_mounts,
             run.profile_state.as_ref(),
         )?;
+        // Take each skill carrier now, before any later step can fail: if
+        // this build fails before a launch owns it, dropping the guard
+        // removes the staged copy, so no carrier stays pending.
+        let mut skill_guards = std::collections::HashMap::new();
+        for spec in &overlays {
+            if let Some(guard) = self
+                .overlay_engine
+                .take_skill_mount_guard(&spec.host_path)?
+            {
+                skill_guards.insert(spec.host_path.clone(), guard);
+            }
+        }
         skill_warnings.extend(skill_warnings::repository_warnings(
             session,
             &def,
@@ -2112,17 +2124,6 @@ impl AgentEngine {
             ));
         }
         prepare_native_plan(session, &def, run, env_pass, &private_dirs)?;
-        // Take each skill carrier now: if this build fails before a launch
-        // owns it, dropping it here removes the staged copy.
-        let mut skill_guards = std::collections::HashMap::new();
-        for spec in &overlays {
-            if let Some(guard) = self
-                .overlay_engine
-                .take_skill_mount_guard(&spec.host_path)?
-            {
-                skill_guards.insert(spec.host_path.clone(), guard);
-            }
-        }
         options.extend(
             settings_skills
                 .into_iter()
@@ -2767,28 +2768,29 @@ impl AgentEngine {
                 agent: def.name.clone(),
             });
         }
+        // Render the project section now, so an unrenderable value (an
+        // over-long path, an unsafe character) refuses before any image is
+        // prepared rather than in the option builder.
+        crate::engine::context_prompt::ProjectPromptSection::for_plan(view)?;
         Ok(())
     }
 
     /// The project view of a launch, as the option builder mounts and
-    /// describes it (a custom definition's own Dockerfile included). `None`
-    /// outside a named project.
+    /// describes it. `None` outside a named project.
+    ///
+    /// The view names the effective recipe
+    /// (`<setup guest>/.awman/Dockerfile.<agent>`) for every image source.
+    /// A custom definition's companion Dockerfile is only the approved
+    /// source the recipe is rendered from: its host path (possibly in the
+    /// global definition directory, which is never mounted) must not reach
+    /// a mount or the prompt.
     fn project_view_for(
         &self,
         session: &Session,
         agent: &AgentName,
-        def: &AgentDefinition,
         run: &AgentRunOptions,
     ) -> Result<Option<crate::data::project::ProjectLaunchView>, EngineError> {
-        let Some(view) = self.project_launch_view(session, agent, run)? else {
-            return Ok(None);
-        };
-        Ok(Some(match &def.image {
-            definition::AgentImageSource::UserDockerfile { path } => view
-                .with_agent_dockerfile(path)
-                .map_err(|e| EngineError::Config(e.to_string()))?,
-            _ => view,
-        }))
+        self.project_launch_view(session, agent, run)
     }
 
     /// The rendered project context this launch must put in front of its
@@ -2812,7 +2814,7 @@ impl AgentEngine {
         definition: &ResolvedAgent,
         run: &AgentRunOptions,
     ) -> Result<Option<String>, EngineError> {
-        let Some(view) = self.project_view_for(session, agent, definition, run)? else {
+        let Some(view) = self.project_view_for(session, agent, run)? else {
             return Ok(None);
         };
         Self::first_prompt_context(&view, definition, run)
@@ -4071,3 +4073,236 @@ mod native_plan_option_tests {
 pub mod credential_routes;
 
 mod skill_warnings;
+
+#[cfg(test)]
+mod companion_recipe_tests {
+    //! A custom agent's companion Dockerfile is an approved source, never the
+    //! recipe a named project describes or mounts. The effective recipe is
+    //! always `<setup guest>/.awman/Dockerfile.<agent>`.
+    use super::*;
+    use crate::data::project::*;
+    use awman_test_support::{fixtures::RepoBuilder, TestCase, TestSandbox};
+
+    const MAKI: &str = include_str!("../../../skills/create-custom-agent/examples/maki.toml");
+    const MAKI_DOCKERFILE: &str =
+        include_str!("../../../skills/create-custom-agent/examples/maki.Dockerfile");
+
+    struct Fixture {
+        session: Session,
+        setup_root: std::path::PathBuf,
+        runtime: Arc<image_freshness::test_runtime::BuildRuntime>,
+    }
+
+    /// A two-repository named project with project-owned setup.
+    fn project(s: &TestSandbox) -> Fixture {
+        let api = RepoBuilder::new(s, "api")
+            .file("Dockerfile.dev", "FROM scratch\n")
+            .init();
+        let web = RepoBuilder::new(s, "web")
+            .file("Dockerfile.dev", "FROM scratch\n")
+            .init();
+        let env = crate::data::config::env::EnvSnapshot::from_full_env(
+            s.env()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect(),
+        );
+        let store = ProjectStore::from_env(&env).unwrap();
+        let bindings: Vec<_> = [("api", api.path()), ("web", web.path())]
+            .into_iter()
+            .map(|(slug, path)| RepoBinding {
+                id: RepoBindingId::new(),
+                slug: RepoSlug::parse(slug).unwrap(),
+                source: BindingSource::Local {
+                    root: path.canonicalize().unwrap(),
+                },
+                mount_scope: BindingMountScope::GitRoot,
+            })
+            .collect();
+        let r = store
+            .create(NewProject {
+                name: ProjectName::parse("Payments").unwrap(),
+                primary_repo_id: bindings[0].id,
+                repos: bindings.clone(),
+                setup_source: SetupSource::Project,
+                default_agent: None,
+            })
+            .unwrap();
+        std::fs::create_dir_all(r.dir.join(".awman")).unwrap();
+        std::fs::write(r.dir.join("Dockerfile.dev"), "FROM scratch\n").unwrap();
+        let proof =
+            AuthorizedProjectAccess::checked(&r, "local-owner".into(), ProjectAction::Approve)
+                .unwrap();
+        let r = store.approve_authorized(&proof).unwrap();
+        let pin = ProjectPin {
+            project_id: r.metadata.id,
+            name: r.metadata.name.clone(),
+            dir_name: r.dir_name.clone(),
+            config_revision: r.revision.clone(),
+            metadata_digest: r.metadata.digest(),
+            setup_source: SetupSource::Project,
+            setup_root: SetupRoot::Project {
+                root: r.dir.clone(),
+                project_id: r.metadata.id,
+                dir_name: r.dir_name.clone(),
+            },
+            bindings: bindings
+                .iter()
+                .map(|b| {
+                    let BindingSource::Local { root } = &b.source else {
+                        unreachable!()
+                    };
+                    PinnedBinding {
+                        id: b.id,
+                        slug: b.slug.clone(),
+                        mount_scope: b.mount_scope,
+                        host_root: root.clone(),
+                        authority: crate::data::mount_authority::MountAuthority::exact_workdir(
+                            root,
+                        )
+                        .unwrap(),
+                        is_git: true,
+                    }
+                })
+                .collect(),
+            primary: bindings[0].id,
+            subdir: None,
+        };
+        let root = pin.primary_binding().host_root.clone();
+        let mut session = Session::open_at_git_root(
+            root.clone(),
+            root,
+            crate::data::session::SessionOpenOptions {
+                env: Some(env),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        session.pin_project(pin, &r).unwrap();
+        Fixture {
+            session,
+            setup_root: r.dir.clone(),
+            runtime: Arc::new(image_freshness::test_runtime::BuildRuntime::default()),
+        }
+    }
+
+    /// Write the shipped Maki example and its companion into `dir` and
+    /// approve exactly those bytes, as the review step does.
+    fn define_maki(f: &Fixture, dir: &Path, scope_root: Option<&Path>) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("maki.toml"), MAKI).unwrap();
+        std::fs::write(dir.join("maki.Dockerfile"), MAKI_DOCKERFILE).unwrap();
+        let agent = AgentName::new("maki").unwrap();
+        let untrusted =
+            registry::AgentRegistry::load_untrusted(f.session.env(), &agent, scope_root).unwrap();
+        registry::AgentRegistry::record_approval(
+            f.session.env(),
+            untrusted.definition(),
+            scope_root,
+        )
+        .unwrap();
+    }
+
+    fn run_options(f: &Fixture) -> AgentRunOptions {
+        // What admission resolves (`resolve_launch_plan`), without the
+        // command layer: the pinned plan for `maki`, layout and sources
+        // validated.
+        let pin = f.session.project().unwrap();
+        let dockerfile = f
+            .session
+            .effective_config()
+            .dockerfile_path(pin.setup_root.path());
+        let plan = ResolvedProjectWorkspace::build(ProjectWorkspaceInput {
+            pin,
+            access: crate::data::workspace::WorkspaceAccess::ReadWrite,
+            project_dockerfile_override: Some(&dockerfile),
+            agent: Some("maki"),
+            other_guest_paths: &[],
+        })
+        .unwrap();
+        plan.validate_layout(&[]).unwrap();
+        crate::engine::container::options::validate_project_sources(&plan, f.session.env())
+            .unwrap();
+        AgentRunOptions {
+            workspace_plan: Some(Arc::new(plan)),
+            ..Default::default()
+        }
+    }
+
+    /// Builds options and the first-prompt context, and checks both name
+    /// the effective recipe and never the companion's source location.
+    fn assert_recipe_described(f: &Fixture, source_dir: &Path) {
+        let engine = AgentEngine::new(
+            Arc::new(OverlayEngine::new(&f.session).unwrap()),
+            f.runtime.clone(),
+        );
+        let agent = AgentName::new("maki").unwrap();
+        let definition = engine.resolve_definition(&f.session, &agent).unwrap();
+        assert!(matches!(
+            definition.image,
+            definition::AgentImageSource::UserDockerfile { .. }
+        ));
+        let run = run_options(f);
+        let options = engine
+            .build_options_for(
+                &f.session,
+                &agent,
+                &definition,
+                &run,
+                &AgentCredentials::default(),
+            )
+            .expect("a companion-built agent launches in a project-owned setup");
+        let resolved = crate::engine::container::options::ResolvedContainerOptions::resolve_in(
+            options,
+            f.session.env(),
+        )
+        .unwrap();
+        let source = source_dir.display().to_string();
+        // The definition directory itself is never mounted.
+        assert!(resolved
+            .overlays
+            .iter()
+            .all(|o| !o.host_path.starts_with(source_dir)));
+        let context = engine
+            .project_first_prompt_context(&f.session, &agent, &definition, &run)
+            .unwrap()
+            .expect("Maki receives the project context in its first prompt");
+        assert!(
+            context.contains("\"agentDockerfile\":\"/awman/project/.awman/Dockerfile.maki\""),
+            "{context}"
+        );
+        assert!(!context.contains(".awman/agents"), "{context}");
+        assert!(!context.contains("maki.Dockerfile"), "{context}");
+        assert!(!context.contains(&source), "{context}");
+    }
+
+    #[test]
+    fn global_companion_agent_launches_and_describes_the_project_recipe() {
+        let s = TestSandbox::for_test(TestCase::component(
+            "engine::agent::companion_recipe_tests::global_companion_agent_launches_and_describes_the_project_recipe",
+        ));
+        let f = project(&s);
+        let global = crate::data::fs::data_paths::data_home(f.session.env())
+            .unwrap()
+            .as_path()
+            .join("agents");
+        define_maki(&f, &global, None);
+        assert_recipe_described(&f, &global);
+    }
+
+    #[test]
+    fn setup_local_companion_agent_describes_the_recipe_not_the_source() {
+        let s = TestSandbox::for_test(TestCase::component(
+            "engine::agent::companion_recipe_tests::setup_local_companion_agent_describes_the_recipe_not_the_source",
+        ));
+        let f = project(&s);
+        let local = f.setup_root.join(".awman/agents");
+        define_maki(&f, &local, Some(&f.setup_root));
+        assert_recipe_described(&f, &local);
+    }
+}

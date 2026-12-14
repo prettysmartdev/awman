@@ -114,13 +114,10 @@ fn secondary_cwd_and_read_only_access_have_one_consistent_view() {
             .access(),
         WorkspaceAccess::ReadOnly
     );
-    let custom = view
-        .with_agent_dockerfile(&f.pin.setup_root.path().join(".awman/Dockerfile.custom"))
-        .unwrap();
-    assert!(ProjectPromptSection::for_plan(&custom)
+    assert!(ProjectPromptSection::for_plan(&view)
         .unwrap()
         .as_str()
-        .contains("/awman/project/.awman/Dockerfile.custom"));
+        .contains("\"agentDockerfile\":\"/awman/project/.awman/Dockerfile.codex\""));
 }
 #[test]
 fn prompt_and_directory_capabilities_are_validated_before_execution() {
@@ -227,6 +224,18 @@ fn native_trust_covers_every_repository_and_config_supports_atomic_replacement()
         Arc::new(OverlayEngine::new(&f.session).unwrap()),
         Arc::new(Runtime::new(true)),
     );
+    // A real selected setup skill, so each agent's skills are carried
+    // nested inside its writable settings (an empty set stages no carrier).
+    let skills = awman::data::fs::SkillDirs::from_setup_root(&f.env, &f.pin.setup_root)
+        .unwrap()
+        .repo_dir()
+        .unwrap();
+    std::fs::create_dir_all(skills.join("guide")).unwrap();
+    std::fs::write(
+        skills.join("guide/SKILL.md"),
+        "---\nname: guide\ndescription: setup\n---\n",
+    )
+    .unwrap();
     for (agent, source, runtime_file, content) in [
         (
             "codex",
@@ -336,6 +345,10 @@ fn native_trust_covers_every_repository_and_config_supports_atomic_replacement()
             // Ordinary overlaps must still fail, even with the same paths.
             let view = resolved.project_workspace.clone().unwrap();
             assert!(resolved.validate_project_workspace(&view).is_ok());
+            assert!(
+                !resolved.settings_skill_mounts.is_empty(),
+                "{agent}: skills nested in the settings"
+            );
             resolved.settings_skill_mounts.clear();
             assert!(resolved.validate_project_workspace(&view).is_err());
         }

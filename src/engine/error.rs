@@ -60,6 +60,18 @@ pub enum EngineError {
     /// refused before anything is prepared, for every named-project launch.
     #[error("agent '{agent}' is not available in named projects: its definition {definition} sets workspace.projects = false; remove that line (or set it to true) and approve the definition again, or launch outside a project, or select another agent")]
     AgentProjectsDisabled { agent: String, definition: String },
+    #[error("skill_delivery_unsupported: agent '{agent}' cannot receive {}: its definition sets no settings.skills_dir. Remove the overlay, or set settings.skills_dir in the agent definition.", if requested.is_empty() { "skill(*)".to_string() } else { requested.iter().map(|name| format!("skill({name})")).collect::<Vec<_>>().join(", ") })]
+    SkillDeliveryUnsupported {
+        agent: String,
+        requested: Vec<String>,
+    },
+    #[error("skill_destination_conflict: agent '{agent}' delivers skills to ~/{skills_dir} (settings.skills_dir), which {} its settings directory ~/{settings_dir} (settings.host_dir); read-only skills would hide the writable settings. Set settings.skills_dir to a separate directory, or to one nested inside the settings directory (for example \"{settings_dir}/skills\").", if *contains { "contains" } else { "is" })]
+    SkillDestinationConflict {
+        agent: String,
+        skills_dir: String,
+        settings_dir: String,
+        contains: bool,
+    },
     #[error(transparent)]
     ProjectWorkspace(#[from] crate::data::project::ProjectWorkspaceError),
     #[error("agent '{agent}' cannot resume: {reason}")]
@@ -1033,6 +1045,8 @@ impl EngineError {
             Self::AgentModeConflict { .. } => "agent_mode_conflict",
             Self::AgentModeUnsupported { .. } => "agent_mode_unsupported",
             Self::AgentProjectsDisabled { .. } => "agent_projects_disabled",
+            Self::SkillDeliveryUnsupported { .. } => "skill_delivery_unsupported",
+            Self::SkillDestinationConflict { .. } => "skill_destination_conflict",
             e if e.is_native_capability_unavailable() => "native_capability_unavailable",
             Self::Data(e) => e.refusal_code().unwrap_or("internal"),
             _ => "internal",
@@ -1055,6 +1069,8 @@ impl EngineError {
                     | Self::AgentModeConflict { .. }
                     | Self::AgentModeUnsupported { .. }
                     | Self::AgentProjectsDisabled { .. }
+                    | Self::SkillDeliveryUnsupported { .. }
+                    | Self::SkillDestinationConflict { .. }
             )
             || matches!(self, Self::Data(e) if e.refusal_code().is_some())
         {
@@ -1095,7 +1111,9 @@ impl EngineError {
             | EngineError::AgentModeUnsupported { .. }
             // A definition that opted out of named projects: choose another
             // agent or session (WI 0142 §3a).
-            | EngineError::AgentProjectsDisabled { .. } => 2,
+            | EngineError::AgentProjectsDisabled { .. }
+            | EngineError::SkillDeliveryUnsupported { .. }
+            | EngineError::SkillDestinationConflict { .. } => 2,
             // A workflow definition the user must fix is invalid usage; any
             // other Layer 0 failure is an engine failure.
             EngineError::Data(e) => e.exit_code(),

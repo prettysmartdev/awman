@@ -914,6 +914,55 @@ skills"). This section fixes the names users see.
 - `new agent <name> --from <example>` accepts `crush`, `maki` and `pi`. The `pi` example
   declares `repo_skill_discovery = [".pi/skills", ".agents/skills"]`.
 
+### Custom agents in named projects
+
+- **Any approved definition, either setup source.** An approved global or setup-local custom
+  agent launches from a project tab (default-agent chat, `chat --agent`, `exec prompt`, workflow
+  steps) with primary-repository or project-owned setup. A definition that uses
+  `image.dockerfile` needs no copy inside the project: the image is built from
+  `<setup root>/.awman/Dockerfile.<agent>`, and with project-owned setup the project context
+  names it as `/awman/project/.awman/Dockerfile.<agent>`.
+- **`settings.host_paths`** in a custom agent definition is an optional list of the files and
+  folders of `settings.host_dir` to copy into the session, for example
+  `host_paths = ["settings.json", "models.json", "extensions"]`. Omitted, the whole directory is
+  copied as before. A listed folder is copied whole; anything not listed is skipped without
+  being read, so history, caches, links or sockets elsewhere in the directory do not affect
+  the launch. An empty list copies nothing and still gives the agent a private writable
+  directory. A listed path that does not exist is skipped. It requires `settings.host_dir`. At
+  most 64 entries are allowed; each is a non-empty normalized relative path of at most 1024
+  bytes with no absolute or drive-qualified path, `.`, `..`, empty components, backslashes or
+  control characters, and `<host_dir>/<entry>` must not be on the host directory deny-list. An
+  entry may not repeat or lie inside another entry. Entries are literal paths, not patterns.
+  Size and entry limits and the file checks still apply to what is listed; an unsafe listed
+  entry refuses the launch and names the entry. Editing the list invalidates existing
+  approval, and the approval review shows it.
+- **Settings and skills destinations.** The settings directory is writable and delivered
+  skills are read-only. With nothing to deliver no skill mount is made, whatever
+  `settings.skills_dir` is. With skills to deliver in a named project, `settings.skills_dir`
+  must be separate from `settings.host_dir` or nested inside it. Otherwise the launch is
+  refused before any image is prepared (exit 2):
+
+  ```
+  skill_destination_conflict: agent '<agent>' delivers skills to ~/<skills_dir> (settings.skills_dir), which <is|contains> its settings directory ~/<host_dir> (settings.host_dir); read-only skills would hide the writable settings. Set settings.skills_dir to a separate directory, or to one nested inside the settings directory (for example "<host_dir>/skills").
+  ```
+- **Explicit skills need a destination.** A named `skill(...)` overlay, or a bulk
+  request that resolves skills needing delivery, for an agent without `settings.skills_dir` is
+  refused before any image is prepared (exit 2):
+
+  ```
+  skill_delivery_unsupported: agent '<agent>' cannot receive <skill(NAME), ...>: its definition sets no settings.skills_dir. Remove the overlay, or set settings.skills_dir in the agent definition.
+  ```
+- **Image names.** An agent's image is `awman-<repository>-<agent>:latest`, or
+  `awman-project-<dir name>-<id prefix>-<agent>:latest` with project-owned setup. A name that
+  is not itself a valid image name component (for example one ending in `-` or `_`) is written
+  as `<readable stem>.<12 hex digits>`, derived from the exact name, so `pi`, `pi-` and `pi_`
+  have three different images. Such agents were built under a different or shared name by
+  earlier versions: awman rebuilds them under the new name on the next launch or
+  `awman ready --agent <name> --build`, and leaves the earlier image in place. It can be
+  removed with the runtime's image command (`docker image rm <reference>`).
+- **Project names.** Every project name that can be created (up to 64 characters, any
+  script) is delivered in the project context; a long non-ASCII name never fails a launch.
+
 ## Runtime and image-source configuration
 
 User-facing labels and explanations call the embedded backend the "builtin

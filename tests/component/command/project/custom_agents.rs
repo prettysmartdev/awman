@@ -815,4 +815,10 @@ mod engine_boundary {
     }
 }
 
+#[cfg(unix)]
+mod identity_and_trust;
+#[cfg(unix)] // named projects are Unix-only
+mod named_projects;
 mod routes;
+#[cfg(unix)]
+mod settings_and_skills;

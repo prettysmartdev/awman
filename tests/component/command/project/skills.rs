@@ -133,8 +133,9 @@ fn launch(
 }
 
 /// An empty selected set masks nothing: the repositories' own skill folders
-/// are reported, an undeclared adapter passes preflight, and the agent's
-/// home skills are still replaced by the empty read-only carrier.
+/// are reported, an undeclared adapter passes preflight, and no skill carrier
+/// is staged (WI 0161). The host's native skills still never reach the agent:
+/// the private settings copy leaves out the nested skills directory.
 #[cfg(unix)]
 #[test]
 fn an_empty_selected_set_reports_repository_folders_and_masks_nothing() {
@@ -151,6 +152,12 @@ fn an_empty_selected_set_reports_repository_folders_and_masks_nothing() {
             // The primary setup folder exists but holds no skill.
             std::fs::create_dir_all(primary.join(".codex/skills")).unwrap();
         }
+        // A native skill in the host's own codex home.
+        put(
+            &s.home().join(".codex/skills"),
+            "native",
+            "NATIVE-HOST-SKILL",
+        );
         put(
             &secondary.join(".agents/skills"),
             "unselected",
@@ -167,13 +174,31 @@ fn an_empty_selected_set_reports_repository_folders_and_masks_nothing() {
         let engines = super::chat_exec::engines(&s, &f.session, runtime);
         let launch = launch(&f, &engines, "codex", AgentRunOptions::default());
         assert_no_repository_masks(&launch, &format!("owned={owned}"));
-        let carrier = launch
+        assert!(
+            !launch
+                .overlays
+                .iter()
+                .any(|m| m.container_path == Path::new("/home/awman/.codex/skills")),
+            "owned={owned}: no carrier for an empty set"
+        );
+        assert!(
+            launch
+                .overlays
+                .iter()
+                .any(|m| m.container_path == Path::new("/home/awman/.codex")),
+            "owned={owned}: the private settings copy is mounted"
+        );
+        for m in launch
             .overlays
             .iter()
-            .find(|m| m.container_path == Path::new("/home/awman/.codex/skills"))
-            .unwrap();
-        assert_eq!(std::fs::read_dir(&carrier.host_path).unwrap().count(), 0);
-        assert_eq!(carrier.permission, OverlayPermission::ReadOnly);
+            .filter(|m| m.container_path.starts_with("/home/awman/.codex"))
+        {
+            assert!(
+                !m.host_path.join("skills/native/SKILL.md").exists(),
+                "owned={owned}: native host skills copied into {}",
+                m.container_path.display()
+            );
+        }
         let folder = secondary.join(".agents/skills");
         let warning = discovery_warning(&launch.skill_warnings, &folder);
         assert_eq!(warning.outcome, SkillOutcome::AgentDecides);

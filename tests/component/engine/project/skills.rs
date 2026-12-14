@@ -331,7 +331,8 @@ fn project_skills_refuse_a_colliding_user_mount() {
     let world = World::new("engine::project::skills::project_skills_refuse_a_colliding_user_mount");
     let project = world.create("Shop", SetupSource::PrimaryRepo);
     // The selected setup folder, so the skills carrier claims its mount.
-    std::fs::create_dir_all(world.api.join(".agents/skills")).unwrap();
+    std::fs::create_dir_all(world.api.join(".agents/skills/guide")).unwrap();
+    std::fs::write(world.api.join(".agents/skills/guide/SKILL.md"), "guide").unwrap();
     let mut session = world.tab(project.metadata.id, None, None);
     let (git, store) = (world.git(), world.store());
     ProjectSessionBinder::new(&store, &git)
@@ -340,7 +341,8 @@ fn project_skills_refuse_a_colliding_user_mount() {
         .unwrap();
     let agent = AgentName::new("codex").unwrap();
     let def = AgentRegistry::resolve_for_session(&session, &agent).unwrap();
-    let engine = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(world.s.home()));
+    let engine = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(world.s.home()))
+        .with_env(world.env.clone());
     let err = engine
         .build_scoped_profile_overlays(
             &session,
@@ -361,6 +363,22 @@ fn project_skills_refuse_a_colliding_user_mount() {
         )
         .unwrap_err();
     assert!(err.to_string().contains("collid"), "{err}");
+    assert_eq!(engine.pending_skill_carriers(), 0);
+    assert_eq!(
+        std::fs::read_dir(world.s.tmp())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("awman-agent-settings-")
+            })
+            .count(),
+        0,
+        "refused overlay build retained its settings staging directory"
+    );
 }
 
 #[cfg(unix)]
@@ -386,11 +404,13 @@ fn check_codex_settings_exclude_runtime_state(test_name: &'static str, setup_sou
     use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
     let world = World::new(test_name);
     let project = world.create("Shop", setup_source);
-    if setup_source == SetupSource::PrimaryRepo {
-        // The primary repository's (empty) setup folder: the order selects
-        // `.agents/skills` for codex, so its read-only carrier is staged.
-        std::fs::create_dir_all(world.api.join(".agents/skills")).unwrap();
-    }
+    let selected = if setup_source == SetupSource::PrimaryRepo {
+        world.api.join(".agents/skills/guide")
+    } else {
+        project.dir.join(".awman/skills/guide")
+    };
+    std::fs::create_dir_all(&selected).unwrap();
+    std::fs::write(selected.join("SKILL.md"), "guide").unwrap();
     let mut session = world.tab(project.metadata.id, None, None);
     let (git, store) = (world.git(), world.store());
     ProjectSessionBinder::new(&store, &git)
@@ -669,9 +689,8 @@ fn default_sessions_mount_each_requested_global_skill_from_its_own_directory() {
         .contains("absent"));
 }
 
-/// An empty selected setup folder still replaces the agent's home skills
-/// with an empty read-only carrier: this hides host skills, never a
-/// repository folder.
+/// An empty selected setup folder stages no carrier. Native skill isolation
+/// is handled by the settings selection before traversal.
 #[test]
 fn empty_selected_setup_still_replaces_host_native_skills() {
     let s = crate::support::sandbox(
@@ -710,16 +729,143 @@ fn empty_selected_setup_still_replaces_host_native_skills() {
         )
         .unwrap();
     assert!(mounts.warnings.is_empty(), "{:#?}", mounts.warnings);
-    let mounts = mounts.overlays;
-    assert_eq!(mounts.len(), 1);
-    assert_eq!(
-        mounts[0].container_path,
-        Path::new("/home/agent/.codex/skills")
-    );
-    assert!(std::fs::read_dir(&mounts[0].host_path)
-        .unwrap()
-        .next()
-        .is_none());
+    assert!(mounts.overlays.is_empty());
+    assert_eq!(engine.pending_skill_carriers(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn overlapping_pi_destinations_keep_settings_until_there_are_skills_to_deliver() {
+    use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
+    use awman::engine::{agent::definition::SettingsMount, error::EngineError};
+    let world = World::new("engine::project::skills::overlapping_pi_destinations_keep_settings_until_there_are_skills_to_deliver");
+    let source = world.s.home().join(".pi/agent");
+    std::fs::create_dir_all(source.join("skills/native")).unwrap();
+    std::fs::write(source.join("settings.json"), "SEEDED-SETTINGS").unwrap();
+    std::fs::write(source.join("skills/native/SKILL.md"), "host native").unwrap();
+    std::fs::create_dir_all(world.api.join(".agents/skills")).unwrap();
+    let agent = AgentName::new("pi").unwrap();
+    for setup in [SetupSource::PrimaryRepo, SetupSource::Project] {
+        let project = world.create(
+            if setup == SetupSource::Project {
+                "Owned"
+            } else {
+                "Primary"
+            },
+            setup,
+        );
+        let selected = if setup == SetupSource::Project {
+            project.dir.join(".awman/skills")
+        } else {
+            world.api.join(".agents/skills")
+        };
+        std::fs::create_dir_all(&selected).unwrap();
+        let mut session = world.tab(project.metadata.id, None, None);
+        ProjectSessionBinder::new(&world.store(), &world.git())
+            .with_env(&world.env)
+            .pin_for_invocation(&mut session, &BindingAuthorizer::LocalOwner)
+            .unwrap();
+        let engine = OverlayEngine::new(&session).unwrap();
+        let mut def = awman::engine::agent::first_party::first_party("codex").unwrap();
+        def.settings_mount = SettingsMount::Direct(".pi/agent".into());
+        def.host_settings = None;
+        for destination in [".pi/agent", ".pi", ".pi/agent/skills"] {
+            def.skills_mount = Some(destination.into());
+            let request = OverlayRequest {
+                agent: Some(agent.clone()),
+                definition: Some(std::sync::Arc::new(def.clone())),
+                container_home: Some("/home/agent".into()),
+                ..Default::default()
+            };
+            let mounts = engine
+                .build_scoped_profile_overlays(&session, &request, None, &[], None)
+                .unwrap();
+            assert_eq!(mounts.overlays.len(), 1);
+            let settings = &mounts.overlays[0];
+            assert_eq!(settings.permission, OverlayPermission::ReadWrite);
+            assert_eq!(
+                std::fs::read_to_string(settings.host_path.join("settings.json")).unwrap(),
+                "SEEDED-SETTINGS"
+            );
+            assert_eq!(
+                settings.host_path.join("skills/native/SKILL.md").exists(),
+                destination != ".pi/agent/skills"
+            );
+            assert_eq!(engine.pending_skill_carriers(), 0);
+            drop(mounts);
+        }
+        std::fs::create_dir_all(selected.join("guide")).unwrap();
+        std::fs::write(selected.join("guide/SKILL.md"), "guide").unwrap();
+        for destination in [".pi/agent", ".pi"] {
+            def.skills_mount = Some(destination.into());
+            assert!(matches!(
+                awman::command::project::skills::preflight_delivery(
+                    &session,
+                    &agent,
+                    &def,
+                    false,
+                    &[]
+                ),
+                Err(awman::command::error::CommandError::Engine(
+                    EngineError::SkillDestinationConflict { .. }
+                ))
+            ));
+            let request = OverlayRequest {
+                agent: Some(agent.clone()),
+                definition: Some(std::sync::Arc::new(def.clone())),
+                ..Default::default()
+            };
+            assert!(matches!(
+                engine.build_scoped_profile_overlays(&session, &request, None, &[], None),
+                Err(EngineError::SkillDestinationConflict { .. })
+            ));
+            assert_eq!(engine.pending_skill_carriers(), 0);
+        }
+        def.skills_mount = Some(".pi/agent/skills".into());
+        let request = OverlayRequest {
+            agent: Some(agent.clone()),
+            definition: Some(std::sync::Arc::new(def.clone())),
+            container_home: Some("/home/agent".into()),
+            ..Default::default()
+        };
+        let mounts = engine
+            .build_scoped_profile_overlays(&session, &request, None, &[], None)
+            .unwrap();
+        let settings = mounts
+            .overlays
+            .iter()
+            .find(|mount| mount.container_path == Path::new("/home/agent/.pi/agent"))
+            .unwrap();
+        let skills = mounts
+            .overlays
+            .iter()
+            .find(|mount| mount.container_path == Path::new("/home/agent/.pi/agent/skills"))
+            .unwrap();
+        assert_eq!(settings.permission, OverlayPermission::ReadWrite);
+        assert_eq!(skills.permission, OverlayPermission::ReadOnly);
+        assert_eq!(mounts.settings_skills.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(skills.host_path.join("guide/SKILL.md")).unwrap(),
+            "guide"
+        );
+        assert!(!settings.host_path.join("skills/native").exists());
+        std::fs::write(settings.host_path.join("replacement"), "GUEST-EDIT").unwrap();
+        std::fs::rename(
+            settings.host_path.join("replacement"),
+            settings.host_path.join("settings.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(source.join("settings.json")).unwrap(),
+            "SEEDED-SETTINGS"
+        );
+        let (settings_root, skills_root) = (settings.host_path.clone(), skills.host_path.clone());
+        drop(mounts);
+        drop(engine);
+        assert!(!settings_root.exists());
+        assert!(!skills_root.exists());
+        std::fs::remove_dir_all(selected.join("guide")).unwrap();
+    }
 }
 
 /// Default session: an explicit `skill(guide)` replaces the same-named

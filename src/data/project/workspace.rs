@@ -915,20 +915,14 @@ impl ProjectLaunchView {
             )
             .collect()
     }
+    /// The guest path of the effective agent recipe,
+    /// `<setup guest>/.awman/Dockerfile.<agent>`, for every image source
+    /// (generated, rendered from an approved companion Dockerfile, or
+    /// hand-maintained). A custom definition's companion is an approved
+    /// source, not the recipe, and is never described here. `None` without
+    /// a project-owned setup mount.
     pub fn agent_dockerfile_guest_path(&self) -> Option<PathBuf> {
         self.agent_dockerfile.clone()
-    }
-    /// Pin a selected custom agent Dockerfile, constrained to the live selected setup mount.
-    pub fn with_agent_dockerfile(mut self, host: &Path) -> Result<Self, ProjectWorkspaceError> {
-        if let Some(setup) = self.plan.setup_mount() {
-            let relative = host.strip_prefix(&setup.host_path).map_err(|_| {
-                ProjectWorkspaceError::SetupDockerfileOutsideProject { path: host.into() }
-            })?;
-            normal_relative(relative)?;
-            self.agent_dockerfile =
-                Some(super::paths::guest_path_join(&setup.guest_path, relative));
-        }
-        Ok(self)
     }
     pub fn verify_sources(&self) -> Result<(), ProjectWorkspaceError> {
         self.plan.verify_sources()?;
@@ -979,4 +973,75 @@ fn directory_access(path: &Path, access: WorkspaceAccess) -> Result<(), ProjectW
     }
     std::fs::read_dir(path).map_err(invalid)?;
     Ok(())
+}
+
+/// A pinned two-directory project plan for unit tests: `api` (primary) and
+/// `web` under `work`, with project-owned setup at `setup_root` when given,
+/// otherwise primary-repository setup.
+#[cfg(test)]
+pub(crate) fn test_plan(
+    work: &Path,
+    setup_root: Option<&Path>,
+    agent: Option<&str>,
+) -> std::sync::Arc<ResolvedProjectWorkspace> {
+    let bindings: Vec<_> = ["api", "web"]
+        .into_iter()
+        .map(|slug| {
+            let root = work.join(slug);
+            std::fs::create_dir_all(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            PinnedBinding {
+                id: RepoBindingId::new(),
+                slug: RepoSlug::parse(slug).unwrap(),
+                mount_scope: BindingMountScope::Directory,
+                authority: MountAuthority::exact_workdir(&root).unwrap(),
+                host_root: root,
+                is_git: false,
+            }
+        })
+        .collect();
+    let id = ProjectId::new();
+    let name = ProjectName::parse("Payments").unwrap();
+    let dir = ProjectDirName::derive(&name, id, &[]);
+    let (setup_source, setup_root) = match setup_root {
+        Some(root) => {
+            std::fs::create_dir_all(root).unwrap();
+            (
+                SetupSource::Project,
+                SetupRoot::Project {
+                    root: root.canonicalize().unwrap(),
+                    project_id: id,
+                    dir_name: dir.clone(),
+                },
+            )
+        }
+        None => (
+            SetupSource::PrimaryRepo,
+            SetupRoot::Repo {
+                root: bindings[0].host_root.clone(),
+            },
+        ),
+    };
+    let pin = ProjectPin {
+        project_id: id,
+        name,
+        dir_name: dir,
+        config_revision: ProjectRevision::of_bytes(b"{}"),
+        metadata_digest: "test".into(),
+        setup_source,
+        setup_root,
+        primary: bindings[0].id,
+        bindings,
+        subdir: None,
+    };
+    std::sync::Arc::new(
+        ResolvedProjectWorkspace::build(ProjectWorkspaceInput {
+            pin: &pin,
+            access: WorkspaceAccess::ReadWrite,
+            project_dockerfile_override: None,
+            agent,
+            other_guest_paths: &[],
+        })
+        .unwrap(),
+    )
 }

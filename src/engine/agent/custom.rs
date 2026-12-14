@@ -155,7 +155,13 @@ pub fn convert(
             .map(SettingsMount::Direct)
             .unwrap_or(SettingsMount::None),
         extra_settings_mounts: Vec::new(),
-        host_settings: None,
+        host_settings: file.settings.as_ref().and_then(|settings| {
+            let (dir, paths) = (settings.host_dir.as_ref()?, settings.host_paths.as_ref()?);
+            Some(super::host_settings::HostSettingsSpec {
+                paths: paths.iter().map(|path| format!("{dir}/{path}")).collect(),
+                ..Default::default()
+            })
+        }),
         session_storage_dirs: Vec::new(),
         read_only_workspace_redirects: Vec::new(),
         skills_mount: file.settings.as_ref().and_then(|s| s.skills_dir.clone()),
@@ -367,6 +373,40 @@ mod project_capability_tests {
             "pi",
             DefinitionScope::Global,
         )
+    }
+
+    #[test]
+    fn host_selection_is_approved_and_part_of_frozen_inputs() {
+        let omitted = definition("[settings]\nhost_dir = '.pi/agent'\n");
+        assert!(omitted.host_settings.is_none());
+        let selected = definition(
+            "[settings]\nhost_dir = '.pi/agent'\nhost_paths = ['settings.json', 'extensions']\n",
+        );
+        assert_eq!(
+            selected.host_settings.as_ref().unwrap().paths,
+            [".pi/agent/settings.json", ".pi/agent/extensions"]
+        );
+        let empty = definition("[settings]\nhost_dir = '.pi/agent'\nhost_paths = []\n");
+        assert!(empty.host_settings.as_ref().unwrap().paths.is_empty());
+        let hash = |def: &AgentDefinition| match &def.origin {
+            AgentOrigin::Custom { sha256, .. } => sha256.clone(),
+            _ => unreachable!(),
+        };
+        for changed in [&omitted, &empty] {
+            assert_ne!(
+                hash(&selected),
+                hash(changed),
+                "selection changes require approval"
+            );
+            let frozen = crate::data::project::ProjectDefinitionSnapshot::new(
+                format!("{selected:?}").into_bytes(),
+            );
+            assert_ne!(
+                frozen.bytes,
+                format!("{changed:?}").as_bytes(),
+                "queued admission detects ConfigChanged"
+            );
+        }
     }
 
     #[test]
