@@ -242,6 +242,71 @@ async fn finish<T: Send + 'static>(task: tokio::task::JoinHandle<T>) -> T {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pi_seed_creation_and_discovery_only_edits_obey_definition_approval() {
+    use awman::command::commands::new::{
+        agent::EXAMPLE_PI, NewAgentFlags, NewCommand, NewInput, NewOutcome, NewSubcommand,
+    };
+    for global in [false, true] {
+        let w = world("command::edit_artifacts::pi_seed_creation_and_discovery_only_edits_obey_definition_approval", &[]);
+        let command = NewCommand::new(
+            NewSubcommand::Agent(NewAgentFlags {
+                name: "pi".into(),
+                from: Some("pi".into()),
+                global,
+                input: NewInput {
+                    summary: Some("Keep the shipped definition".into()),
+                    ..Default::default()
+                },
+            }),
+            headless(),
+            w.engines.clone(),
+            w.session.clone(),
+        );
+        let task = tokio::spawn(command.run_with_frontend(Box::new(Front(Messages::default()))));
+        held(&w.docker, 0).await;
+        let path = if global {
+            w._sandbox.awman_home().join("agents/pi.toml")
+        } else {
+            w.root.join(".awman/agents/pi.toml")
+        };
+        // Check the actual seed while authoring is held. Writing the fixture
+        // ourselves would miss a broken --from dispatch or publication path.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXAMPLE_PI);
+        w.docker.release();
+        let NewOutcome::Agent(outcome) = finish(task).await.unwrap() else {
+            panic!("new agent returned another artifact");
+        };
+        let written: Vec<_> = outcome.files_written.iter().map(Path::new).collect();
+        assert_eq!(written, [path.as_path()]);
+        let name = AgentName::new("pi").unwrap();
+        let load = || AgentRegistry::load_untrusted(w.session.env(), &name, Some(&w.root)).unwrap();
+        let original = load();
+        assert_eq!(
+            original.definition().repo_skill_discovery.as_deref(),
+            Some(&[".pi/skills".to_string(), ".agents/skills".to_string()][..])
+        );
+        AgentRegistry::record_approval(w.session.env(), original.definition(), Some(&w.root))
+            .unwrap();
+        assert_eq!(
+            AgentRegistry::trust_status(w.session.env(), original.definition(), Some(&w.root))
+                .unwrap(),
+            TrustStatus::Approved
+        );
+        let edited = EXAMPLE_PI.replace(
+            "repo_skill_discovery = [\".pi/skills\", \".agents/skills\"]",
+            "repo_skill_discovery = [\".agents/skills\", \".pi/skills\"]",
+        );
+        assert_ne!(edited, EXAMPLE_PI);
+        std::fs::write(&path, edited).unwrap();
+        assert_eq!(
+            AgentRegistry::trust_status(w.session.env(), load().definition(), Some(&w.root))
+                .unwrap(),
+            TrustStatus::Pending
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn creation_authors_scoped_files_with_supplied_brief_and_yolo() {
     use awman::command::commands::new::{
         NewAgentFlags, NewCommand, NewInput, NewSkillFlags, NewSubcommand, NewWorkflowFlags,

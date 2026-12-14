@@ -8,6 +8,9 @@ pub const SKELETON: &str = include_str!("../../../../templates/agent-definition.
 /// Install-steps example (also the builtin skill's reference example).
 pub const EXAMPLE_CRUSH: &str =
     include_str!("../../../../skills/create-custom-agent/examples/crush.toml");
+/// Pi definition example with Pi's repository skill discovery paths.
+pub const EXAMPLE_PI: &str =
+    include_str!("../../../../skills/create-custom-agent/examples/pi.toml");
 /// Escape-hatch example; references [`EXAMPLE_MAKI_DOCKERFILE`].
 pub const EXAMPLE_MAKI: &str =
     include_str!("../../../../skills/create-custom-agent/examples/maki.toml");
@@ -23,11 +26,16 @@ fn files_for(name: &str, from: Option<&str>) -> Result<Vec<(String, &'static str
     Ok(match from {
         None => vec![(toml, SKELETON)],
         Some("crush") => vec![(toml, EXAMPLE_CRUSH)],
+        Some("pi") => vec![(toml, EXAMPLE_PI)],
         Some("maki") => vec![
             (toml, EXAMPLE_MAKI),
             (MAKI_DOCKERFILE_NAME.to_string(), EXAMPLE_MAKI_DOCKERFILE),
         ],
-        Some(other) => return Err(format!("unknown example '{other}'; expected crush or maki")),
+        Some(other) => {
+            return Err(format!(
+                "unknown example '{other}'; expected crush, maki or pi"
+            ))
+        }
     })
 }
 
@@ -127,5 +135,27 @@ impl NewAgentOutcome {
             self.path,
             self.next_step
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_example_is_a_single_definition_seed() {
+        let files = files_for("pi", Some("pi")).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "pi.toml");
+        let definition: crate::data::config::agent_definition::AgentDefinitionFile =
+            toml::from_str(files[0].1).unwrap();
+        assert!(
+            definition.validate().is_empty(),
+            "{:?}",
+            definition.validate()
+        );
+        assert!(files_for("pi", Some("unsupported"))
+            .unwrap_err()
+            .contains("crush, maki or pi"));
     }
 }

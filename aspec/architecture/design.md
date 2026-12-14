@@ -1209,7 +1209,10 @@ design record.
 
 `project.setupSource` is `primaryRepo` (default) or `project`. It selects, together and only
 together: Dockerfiles, base and agent images, ordinary configuration, agent definitions, workflows,
-skills and generated workflow files. Work-item configuration is independent of this choice:
+skills and generated workflow files. With `primaryRepo`, the skill folder inside the primary
+repository is chosen per launched agent by the setup-source order (`skills.setupDir`, then the
+agent's `repo_skill_discovery`, then `.agents/skills`; see "Skill sources and warnings").
+Work-item configuration is independent of this choice:
 defaults → global → primary repository → project → task → environment → `--set`, per leaf.
 This applies to directory, template, source and provider selection (including GitHub repository
 and Linear team). HTTP endpoint/credential definitions remain trusted-global-only.
@@ -1271,7 +1274,8 @@ Lowest to highest:
 - The `project` section is metadata, not an effective setting. It is accepted only in a project
   file and cannot come from a global, repo or task file, the environment or `--set`.
 - Path-valued settings resolve against the directory of the layer that supplied them, except
-  `workItems` paths, whose relative paths always use the primary root. Work-item project settings
+  `workItems` paths and `skills.setupDir`, whose relative paths always use the primary root.
+  `skills.setupDir` is ignored with project-owned setup. Work-item project settings
   override the primary setting in both setup modes; task, environment and `--set` retain
   their higher precedence. Diagnostics name the supplying layer.
 
@@ -1803,7 +1807,8 @@ before the shared secure session seed reader opens entries; both overlays and
 private session-storage seeds use it. Custom definitions select their declared
 settings root in full. All container-class runtimes receive private copies, with
 no write-back or live-directory fallback. Project skill replacement excludes
-native host skill paths at selection time. Profile run trees remain governed by
+native host skill paths at selection time; a host skill that a delivered skill
+replaces is named in a skill warning (below). Profile run trees remain governed by
 the profile settings/history contract and are not re-snapshotted as host settings.
 Mount guards transfer staged settings ownership to the launch.
 
@@ -1842,6 +1847,37 @@ Host trees are read by trust class, never by spelling:
   guest-writable file is refused on its first change. Reading never creates
   links or entries in any host-owned directory, so concurrent launches cannot
   disturb each other's identity checks.
+
+### Skill sources and warnings
+
+The rules are in `security.md` ("Prelaunch worktree cleanup and project
+skills"); this is where they live in the code.
+
+- **No masks.** There is no container option, mount or backend check that
+  hides a repository skill folder. In a named project only the plan's own
+  repository roots may be mounted beneath `/workspace/repos`; directory
+  overlays do not create an exception to that restriction.
+- **Selection** is a pure Layer 0 decision in `data::fs::skill_dirs`: given
+  the setup root, the effective `skills.setupDir` and the launched agent's
+  `repo_skill_discovery`, it returns the one selected folder and the other
+  candidates it saw. Launch, discovery listing, authoring and queued
+  admission all call it, so they cannot disagree.
+- **Resolution** (`SkillDirs::resolve`) returns the delivered files and the
+  collisions it settled, each with its winner. It never returns an error for
+  a collision.
+- **Inventory** of repository discovery is a read in the same module, over
+  the mounted roots and the directories down to the working directory. It
+  returns folders and skill names, never file contents, and never fails a
+  launch.
+- **One warning type** (`data::skill_warning::SkillWarning`) carries both
+  sides, the outcome and the resolution as data; one function renders its
+  text. Engines return warnings beside the options they build; the Layer 2
+  launch path writes each one once to the `UserMessageSink`
+  (`MessageLevel::Warning`) before the agent starts. Engines never write to a
+  sink for this, and no frontend composes the text.
+- `skill_delivery_unsupported` remains only for capability refusals: skills
+  named explicitly for an agent with no native skills directory, and an
+  invalid native skills path.
 
 Provider layouts were reviewed against the [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference),
 [OpenCode configuration](https://opencode.ai/docs/config/),

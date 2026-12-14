@@ -206,7 +206,7 @@ pub(super) const NEW_SKILL: CommandSpec = CommandSpec {
 };
 
 /// The examples `new agent --from` can use as a seed (the builtin skill's examples).
-pub(super) const AGENT_EXAMPLE_VALUES: &[&str] = &["crush", "maki"];
+pub(super) const AGENT_EXAMPLE_VALUES: &[&str] = &["crush", "maki", "pi"];
 
 pub(super) const NEW_AGENT: CommandSpec = CommandSpec {
     name: "agent",

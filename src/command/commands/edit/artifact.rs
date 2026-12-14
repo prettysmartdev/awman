@@ -31,8 +31,8 @@ use crate::command::work_item::edit::{
 };
 use crate::data::fs::edit_stage::{stage_paths, EditStage};
 use crate::data::fs::edit_target::{
-    check_in_place, resolve_artifact_target, ArtifactFileRole, ArtifactKind, ArtifactRequest,
-    ArtifactScope, ArtifactTarget,
+    check_in_place, resolve_artifact_target_with_skills, ArtifactFileRole, ArtifactKind,
+    ArtifactRequest, ArtifactScope, ArtifactTarget,
 };
 use crate::data::WorkflowFormat;
 
@@ -67,17 +67,34 @@ pub(crate) async fn run(
     let setup_root = authoring_setup_root(session);
     let project_setup = session.project().map(|_| &setup_root);
 
+    // Resolve the skill folder using the same agent declaration as delivery.
+    let skill_dir = if kind == ArtifactKind::Skill && project_setup.is_some() {
+        let definition = if let Some(prepared) = &prepared {
+            prepared.definition()
+        } else {
+            let agent = LaunchPolicy::for_session(session).resolve_agent(&common.agent)?;
+            engines.agent_engine.resolve_definition(session, &agent)?
+        };
+        Some(
+            crate::command::project::skills::selection(session, &setup_root, &definition).authoring,
+        )
+    } else {
+        None
+    };
     // 1. Resolve the typed target. Lookup only; nothing is created.
-    let target = resolve_artifact_target(&ArtifactRequest {
-        kind,
-        reference: &common.reference,
-        global: flags.global,
-        env: session.env(),
-        git_root: session.git_root(),
-        definition_root: session.definition_root(),
-        cwd: session.working_dir(),
-        setup_root: project_setup,
-    })
+    let target = resolve_artifact_target_with_skills(
+        &ArtifactRequest {
+            kind,
+            reference: &common.reference,
+            global: flags.global,
+            env: session.env(),
+            git_root: session.git_root(),
+            definition_root: session.definition_root(),
+            cwd: session.working_dir(),
+            setup_root: project_setup,
+        },
+        skill_dir,
+    )
     .map_err(|e| {
         let text = e.to_string();
         error(frontend, label, &text);

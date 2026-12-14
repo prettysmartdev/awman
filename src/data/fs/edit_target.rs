@@ -253,11 +253,20 @@ fn not_found_message(
 pub fn resolve_artifact_target(
     request: &ArtifactRequest<'_>,
 ) -> Result<ArtifactTarget, EditTargetError> {
+    resolve_artifact_target_with_skills(request, None)
+}
+
+/// Resolve using the launched agent's selected project skill folder.
+pub fn resolve_artifact_target_with_skills(
+    request: &ArtifactRequest<'_>,
+    skills_dir: Option<PathBuf>,
+) -> Result<ArtifactTarget, EditTargetError> {
     let reference = request.reference.trim();
     if reference.is_empty() || reference.contains('\0') {
         return Err(invalid(request.kind, reference, "the reference is empty"));
     }
-    let ctx = Ctx::new(request)?;
+    let mut ctx = Ctx::new(request)?;
+    ctx.project_skills_dir = skills_dir;
     let path = if is_path_reference(request.kind, reference, request.global) {
         ctx.expand_path(reference)?
     } else {
@@ -364,6 +373,7 @@ struct Ctx<'a> {
     definition_root: PathBuf,
     workflows: WorkflowDirs,
     skills: SkillDirs,
+    project_skills_dir: Option<PathBuf>,
     agents: AgentDirs,
 }
 
@@ -372,11 +382,13 @@ impl<'a> Ctx<'a> {
         let project_owned = req.setup_root.is_some_and(|root| root.is_project_owned());
         let (repo_root, definition_root) = match req.setup_root {
             Some(root) if project_owned => (root.path(), root.path()),
+            Some(root) if req.kind == ArtifactKind::Skill => (root.path(), req.definition_root),
             _ => (req.git_root, req.definition_root),
         };
         let git_root = std::fs::canonicalize(repo_root).map_err(|e| DataError::io(repo_root, e))?;
         Ok(Self {
             req,
+            project_skills_dir: None,
             project_owned,
             definition_root: definition_root.to_path_buf(),
             workflows: WorkflowDirs::from_env(req.env, Some(git_root.clone()))?,
@@ -386,10 +398,12 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    /// `<setup>/.awman/skills` for a project-owned setup, else the
-    /// checkout's `.claude/skills`.
+    /// Agent-specific project selection, project-owned `.awman/skills`, or
+    /// the historical `.claude/skills` for Default-session authoring.
     fn repo_skills_dir(&self) -> PathBuf {
-        if self.project_owned {
+        if let Some(path) = &self.project_skills_dir {
+            path.clone()
+        } else if self.project_owned {
             self.git_root.join(".awman").join("skills")
         } else {
             SkillDirs::repo_dir_for(&self.git_root)

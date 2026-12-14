@@ -231,6 +231,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     row("project.repos", Object, "null", KeyScope::ProjectMeta, false, "Ordered repository bindings (managed by project operations)."),
     row("project.primaryRepoId", ValueKind::String, "null", KeyScope::ProjectMeta, false, "Default primary binding UUID."),
     row("project.setupSource", ValueKind::Enum(&["primaryRepo", "project"]), "null", KeyScope::ProjectMeta, false, "One source for the complete project setup."),
+    row("skills.setupDir", ValueKind::String, "null", Repo, false, "Primary repository setup skill folder, relative to the repository root."),
     // agents
     row(
         "agents.default",
@@ -1396,7 +1397,8 @@ impl ConfigKey {
 
     /// Whether the key has an environment-variable form (objects do not).
     pub fn has_env(&self) -> bool {
-        self.kind != ValueKind::Object && self.path != "workServers.*.labels.*"
+        self.kind != ValueKind::Object
+            && !matches!(self.path, "workServers.*.labels.*" | "skills.setupDir")
     }
 
     /// `AWMAN_` + SCREAMING_SNAKE(path), `*` kept as a placeholder:
@@ -1809,6 +1811,25 @@ pub fn validate_value(key: &ConfigKey, value: &Value) -> Result<(), KeyError> {
             if !value.is_string() {
                 return Err(invalid(format!("expected a string, got {shown}")));
             }
+            if key.path == "skills.setupDir" {
+                let path = value.as_str().unwrap();
+                if path.is_empty()
+                    || path.len() > 255
+                    || path.as_bytes().get(1).is_some_and(|colon| {
+                        *colon == b':' && path.as_bytes()[0].is_ascii_alphabetic()
+                    })
+                    || path.contains('\\')
+                    || path.chars().any(char::is_control)
+                    || !path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+                    || !std::path::Path::new(path)
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_)))
+                {
+                    return Err(invalid(
+                        "expected a repository-relative folder such as .agents/skills".into(),
+                    ));
+                }
+            }
             if key.path == "daemon.network.listeners.*.listen" {
                 super::network::ListenAddr::parse(value.as_str().unwrap())
                     .map_err(|e| invalid(e.to_string()))?;
@@ -2153,5 +2174,39 @@ pub fn builtin_member_names(prefix: &str) -> &'static [&'static str] {
     match prefix {
         "daemon.network.listeners" => &[super::network::DEFAULT_LISTENER],
         _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod skills_setup_tests {
+    use super::*;
+    #[test]
+    fn setup_dir_accepts_only_normal_repository_relative_paths() {
+        let key = CONFIG_KEYS
+            .iter()
+            .find(|key| key.path == "skills.setupDir")
+            .unwrap();
+        assert!(!key.has_env());
+        for value in [".agents/skills", "custom/skills", ".pi/skills"] {
+            validate_value(key, &serde_json::json!(value)).unwrap();
+        }
+        for value in [
+            "",
+            "/absolute",
+            "../escape",
+            "a/../b",
+            "a/./b",
+            "a//b",
+            "a/",
+            "a\\b",
+            "a\nb",
+        ] {
+            let error = validate_value(key, &serde_json::json!(value))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("skills.setupDir"));
+            assert!(error.contains("repository-relative folder"));
+        }
+        assert!(validate_value(key, &serde_json::json!("a".repeat(256))).is_err());
     }
 }

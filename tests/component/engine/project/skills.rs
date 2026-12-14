@@ -1,10 +1,15 @@
-//! Explicit native delivery capability, namespaced global libraries and collisions.
+//! Explicit native delivery capability, namespaced global libraries and
+//! collision warnings: a collision names both sides and a deterministic
+//! winner, and never refuses (WI 0160).
 use crate::command::project::journeys::World;
 use awman::{
     data::{
         fs::{AuthPathResolver, SkillDirs},
-        project::SetupSource,
+        project::{ProjectDirName, ProjectId, ProjectName, SetupRoot, SetupSource},
         session::{AgentName, Session, SessionOpenOptions},
+        skill_warning::{
+            SkillOutcome, SkillResolution, SkillSourceKind, SkillWarning, SkillWarningKind,
+        },
     },
     engine::{
         agent::registry::AgentRegistry,
@@ -15,13 +20,20 @@ use awman::{
 use awman_test_support::fixtures::RepoBuilder;
 use std::path::Path;
 
+/// An agent with neither a home skills directory nor a discovery
+/// declaration launches in a project whose repositories hold skill folders.
+/// Its automatic setup skills are reported as undeliverable, never refused,
+/// and no repository folder is overlaid.
 #[test]
-fn unknown_discovery_without_a_home_skill_directory_still_refuses_competitors() {
+fn undeclared_discovery_without_a_home_skill_directory_launches_and_reports() {
     use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
     let w = World::new(
-        "engine::project::skills::unknown_discovery_without_a_home_skill_directory_still_refuses_competitors",
+        "engine::project::skills::undeclared_discovery_without_a_home_skill_directory_launches_and_reports",
     );
     let project = w.create("Unknown", SetupSource::Project);
+    let selected = project.dir.join(".awman/skills/guide");
+    std::fs::create_dir_all(&selected).unwrap();
+    std::fs::write(selected.join("SKILL.md"), "SENTINEL-BODY-0160").unwrap();
     let mut session = w.tab(project.metadata.id, None, Some("src"));
     ProjectSessionBinder::new(&w.store(), &w.git())
         .with_env(&w.env)
@@ -40,25 +52,44 @@ fn unknown_discovery_without_a_home_skill_directory_still_refuses_competitors() 
         let skills = root.join(".agents/skills/unselected");
         std::fs::create_dir_all(&skills).unwrap();
         std::fs::write(skills.join("SKILL.md"), "unselected").unwrap();
-        let preflight = awman::command::project::skills::preflight(
+        awman::command::project::skills::preflight(
             &session,
             request.definition.as_deref().unwrap(),
         )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            preflight.contains("skill_delivery_unsupported"),
-            "{preflight}"
-        );
-        let error = engine
+        .unwrap();
+        let resolved = engine
             .build_scoped_profile_overlays(&session, &request, None, &[], None)
-            .expect_err("unknown discovery must not become disabled isolation")
-            .to_string();
-        assert!(error.contains("skill_delivery_unsupported"), "{error}");
+            .unwrap_or_else(|e| panic!("{}: {e}", root.display()));
+        assert!(
+            !resolved
+                .overlays
+                .iter()
+                .any(|m| m.container_path.starts_with("/workspace/repos")
+                    && m.container_path.ends_with("skills")),
+            "{:?}",
+            resolved.overlays
+        );
+        let notice = resolved
+            .skill_warnings
+            .iter()
+            .find(|w| w.kind == SkillWarningKind::NoNativeSkillsDirectory)
+            .unwrap_or_else(|| panic!("{:#?}", resolved.skill_warnings));
+        assert_eq!(
+            notice.resolution,
+            SkillResolution::SetSkillsDir {
+                agent: "codex".into()
+            }
+        );
+        let text = notice.text();
+        assert!(text.contains("no native skills directory"), "{text}");
+        assert!(text.contains("settings.skills_dir"), "{text}");
+        assert!(!text.contains("SENTINEL-BODY-0160"), "{text}");
         std::fs::remove_dir_all(root.join(".agents")).unwrap();
     }
 }
 
+/// An explicit skill request still needs a native skills directory: that is
+/// a capability refusal, not a collision.
 #[test]
 fn required_skills_refuse_an_agent_without_native_delivery() {
     let s = crate::support::sandbox(
@@ -70,7 +101,25 @@ fn required_skills_refuse_an_agent_without_native_delivery() {
     std::fs::create_dir_all(&skill).unwrap();
     std::fs::write(skill.join("SKILL.md"), "guide").unwrap();
     let engine = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(s.home()));
-    let err = engine
+    for (all, names) in [(true, vec![]), (false, vec!["guide".to_string()])] {
+        let err = engine
+            .resolved_skill_overlays(
+                &dirs,
+                None,
+                &AgentName::new("unknown").unwrap(),
+                all,
+                &names,
+                &Some("/home/agent".into()),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("skill_delivery_unsupported"),
+            "{err}"
+        );
+    }
+    // Empty bulk needs no native directory in the project resolver either.
+    std::fs::remove_dir_all(&skill).unwrap();
+    let empty = engine
         .resolved_skill_overlays(
             &dirs,
             None,
@@ -79,8 +128,46 @@ fn required_skills_refuse_an_agent_without_native_delivery() {
             &[],
             &Some("/home/agent".into()),
         )
-        .unwrap_err();
-    assert!(err.to_string().contains("skill_delivery_unsupported"));
+        .unwrap();
+    assert!(empty.overlays.is_empty());
+    assert!(empty.warnings.is_empty());
+    // Automatic setup skills alone are reported and delivered nowhere,
+    // including alongside a bulk request with no globals to deliver.
+    let root = s.work().join("project");
+    let id = ProjectId::new();
+    let setup = SetupRoot::Project {
+        root: root.clone(),
+        project_id: id,
+        dir_name: ProjectDirName::derive(&ProjectName::parse("Example").unwrap(), id, &[]),
+    };
+    let dirs = SkillDirs::from_setup_root(&env, &setup).unwrap();
+    let selected = dirs.repo_dir().unwrap();
+    std::fs::create_dir_all(selected.join("setup")).unwrap();
+    std::fs::write(selected.join("setup/SKILL.md"), "setup").unwrap();
+    for include_all in [false, true] {
+        let delivery = engine
+            .resolved_skill_overlays(
+                &dirs,
+                None,
+                &AgentName::new("unknown").unwrap(),
+                include_all,
+                &[],
+                &Some("/home/agent".into()),
+            )
+            .unwrap();
+        assert!(delivery.overlays.is_empty());
+        assert_eq!(
+            delivery
+                .warnings
+                .iter()
+                .map(|w| (w.kind, w.subject.path.clone()))
+                .collect::<Vec<_>>(),
+            [(SkillWarningKind::NoNativeSkillsDirectory, selected.clone())]
+        );
+        assert!(delivery.warnings[0]
+            .text()
+            .contains("set settings.skills_dir in the unknown agent definition"));
+    }
 }
 
 #[test]
@@ -110,13 +197,23 @@ fn global_library_all_and_named_delivery_share_one_namespace_without_git_metadat
     // Library skills sit at the native depth under their own name, where
     // every agent discovers them (`<native>/guide/SKILL.md`).
     assert_eq!(all.names(), ["guide"]);
-    assert_eq!(dirs.resolve(false, &["library/guide".into()]).unwrap(), all);
-    assert_eq!(dirs.resolve(false, &["library".into()]).unwrap(), all);
+    // The same bytes; only the recorded origin (overlay or library) differs.
+    assert_eq!(
+        dirs.resolve(false, &["library/guide".into()])
+            .unwrap()
+            .files,
+        all.files
+    );
+    assert_eq!(
+        dirs.resolve(false, &["library".into()]).unwrap().files,
+        all.files
+    );
     assert!(!all
         .files
         .keys()
         .any(|p| p.starts_with(".library") || p.starts_with(".git")));
-    // Two different skills with one name are refused, never shadowed.
+    // Two different skills with one name: a deterministic winner by the
+    // documented precedence, and a warning naming both. Never a refusal.
     let other = dirs.library_dir("other");
     std::fs::create_dir_all(other.join("skills/guide")).unwrap();
     std::fs::write(other.join("skills/guide/SKILL.md"), "other guide").unwrap();
@@ -131,27 +228,100 @@ fn global_library_all_and_named_delivery_share_one_namespace_without_git_metadat
         },
     )
     .unwrap();
-    let error = dirs
-        .resolve(false, &["library".into(), "other".into()])
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("collision") && error.contains("library/guide"),
-        "{error}"
+    let library_guide = root.join("skills").join("guide");
+    let other_guide = other.join("skills").join("guide");
+    let only_collision = |resolved: &awman::data::fs::skill_dirs::ResolvedSkills| -> SkillWarning {
+        let collisions: Vec<_> = resolved
+            .warnings
+            .iter()
+            .filter(|w| w.kind == SkillWarningKind::DeliveredNameCollision)
+            .cloned()
+            .collect();
+        assert_eq!(collisions.len(), 1, "{:#?}", resolved.warnings);
+        collisions.into_iter().next().unwrap()
+    };
+    // Two whole libraries: the lower slug wins, whatever the request order.
+    for request in [["library", "other"], ["other", "library"]] {
+        let request: Vec<String> = request.map(String::from).to_vec();
+        let resolved = dirs.resolve(false, &request).unwrap();
+        assert_eq!(resolved.names(), ["guide"]);
+        assert_eq!(
+            resolved.files[Path::new("guide/SKILL.md")],
+            b"library guide"
+        );
+        let warning = only_collision(&resolved);
+        assert_eq!(warning.outcome, SkillOutcome::SubjectWins);
+        assert_eq!(warning.subject.path, library_guide);
+        assert_eq!(
+            warning.subject.source,
+            SkillSourceKind::Library {
+                library: "library".into()
+            }
+        );
+        let loser = warning.other.as_ref().unwrap();
+        assert_eq!(loser.path, other_guide);
+        assert_eq!(
+            loser.source,
+            SkillSourceKind::Library {
+                library: "other".into()
+            }
+        );
+        assert_eq!(warning.resolution, SkillResolution::RenameOrRemoveSkill);
+        let text = warning.text();
+        for fragment in [
+            "skill 'guide'",
+            "library library",
+            "library other",
+            "the library library wins for this session",
+            "To resolve: rename or remove one of the two skills",
+        ] {
+            assert!(text.contains(fragment), "{fragment}: {text}");
+        }
+        assert!(
+            text.contains(&library_guide.display().to_string()),
+            "{text}"
+        );
+        assert!(text.contains(&other_guide.display().to_string()), "{text}");
+        assert!(!text.contains("other guide"), "no file contents: {text}");
+    }
+    // An exact `LIB/SKILL` request beats a whole library.
+    let resolved = dirs
+        .resolve(false, &["library".into(), "other/guide".into()])
+        .unwrap();
+    assert_eq!(resolved.files[Path::new("guide/SKILL.md")], b"other guide");
+    let warning = only_collision(&resolved);
+    assert_eq!(
+        warning.subject.source,
+        SkillSourceKind::Overlay {
+            reference: "other/guide".into()
+        }
     );
+    assert_eq!(
+        warning.resolution,
+        SkillResolution::ChangeSkillOverlay {
+            reference: "other/guide".into()
+        }
+    );
+    assert!(warning
+        .text()
+        .contains("change the skill(other/guide) overlay"));
+    // A hand-authored global skill beats a library skill of the same name.
     std::fs::create_dir_all(dirs.global_dir().join("guide")).unwrap();
     std::fs::write(dirs.global_dir().join("guide/SKILL.md"), "plain").unwrap();
-    let error = dirs
+    let resolved = dirs
         .resolve(false, &["guide".into(), "library/guide".into()])
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("collision"), "{error}");
+        .unwrap();
+    assert_eq!(resolved.files[Path::new("guide/SKILL.md")], b"plain");
+    let warning = only_collision(&resolved);
+    assert_eq!(warning.subject.path, dirs.global_dir().join("guide"));
+    assert_eq!(warning.other.as_ref().unwrap().path, library_guide);
     // One library requested twice delivers its skill once.
     std::fs::remove_dir_all(dirs.global_dir().join("guide")).unwrap();
     assert_eq!(
         dirs.resolve(false, &["library".into(), "library/guide".into()])
-            .unwrap(),
-        all
+            .unwrap()
+            .files,
+        all.files
     );
 }
 
@@ -160,6 +330,8 @@ fn project_skills_refuse_a_colliding_user_mount() {
     use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
     let world = World::new("engine::project::skills::project_skills_refuse_a_colliding_user_mount");
     let project = world.create("Shop", SetupSource::PrimaryRepo);
+    // The selected setup folder, so the skills carrier claims its mount.
+    std::fs::create_dir_all(world.api.join(".agents/skills")).unwrap();
     let mut session = world.tab(project.metadata.id, None, None);
     let (git, store) = (world.git(), world.store());
     ProjectSessionBinder::new(&store, &git)
@@ -214,6 +386,11 @@ fn check_codex_settings_exclude_runtime_state(test_name: &'static str, setup_sou
     use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
     let world = World::new(test_name);
     let project = world.create("Shop", setup_source);
+    if setup_source == SetupSource::PrimaryRepo {
+        // The primary repository's (empty) setup folder: the order selects
+        // `.agents/skills` for codex, so its read-only carrier is staged.
+        std::fs::create_dir_all(world.api.join(".agents/skills")).unwrap();
+    }
     let mut session = world.tab(project.metadata.id, None, None);
     let (git, store) = (world.git(), world.store());
     ProjectSessionBinder::new(&store, &git)
@@ -492,14 +669,17 @@ fn default_sessions_mount_each_requested_global_skill_from_its_own_directory() {
         .contains("absent"));
 }
 
+/// An empty selected setup folder still replaces the agent's home skills
+/// with an empty read-only carrier: this hides host skills, never a
+/// repository folder.
 #[test]
-fn empty_selected_setup_still_masks_host_native_skills() {
-    use awman::data::project::SetupRoot;
+fn empty_selected_setup_still_replaces_host_native_skills() {
     let s = crate::support::sandbox(
-        "engine::project::skills::empty_selected_setup_still_masks_host_native_skills",
+        "engine::project::skills::empty_selected_setup_still_replaces_host_native_skills",
     );
     let env = crate::support::env_snapshot(&s);
     let repo = RepoBuilder::new(&s, "app").file("README", "fixture").init();
+    std::fs::create_dir_all(repo.path().join(".agents/skills")).unwrap();
     let session = Session::open_at_git_root(
         repo.path().into(),
         repo.path().into(),
@@ -529,6 +709,8 @@ fn empty_selected_setup_still_masks_host_native_skills() {
             &Some("/home/agent".into()),
         )
         .unwrap();
+    assert!(mounts.warnings.is_empty(), "{:#?}", mounts.warnings);
+    let mounts = mounts.overlays;
     assert_eq!(mounts.len(), 1);
     assert_eq!(
         mounts[0].container_path,
@@ -538,6 +720,135 @@ fn empty_selected_setup_still_masks_host_native_skills() {
         .unwrap()
         .next()
         .is_none());
+}
+
+/// Default session: an explicit `skill(guide)` replaces the same-named
+/// skill in the agent's configured home skills directory, and a warning
+/// names both paths, the winner and the overlay to change.
+#[cfg(unix)] // secure session config copying (host settings) is Unix-only
+#[test]
+fn an_explicit_skill_replaces_the_agents_home_skill_in_a_default_session_and_warns() {
+    let s = crate::support::sandbox(
+        "engine::project::skills::an_explicit_skill_replaces_the_agents_home_skill_in_a_default_session_and_warns",
+    );
+    let env = crate::support::env_snapshot(&s);
+    let repo = RepoBuilder::new(&s, "app").file("README", "fixture").init();
+    let session = Session::open_at_git_root(
+        repo.path().into(),
+        repo.path().into(),
+        SessionOpenOptions {
+            env: Some(env.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let dirs = SkillDirs::from_env(&env, None).unwrap();
+    std::fs::create_dir_all(dirs.global_dir().join("guide")).unwrap();
+    std::fs::write(dirs.global_dir().join("guide/SKILL.md"), "chosen").unwrap();
+    let home_skill = s.home().join(".codex/skills/guide");
+    std::fs::create_dir_all(&home_skill).unwrap();
+    std::fs::write(home_skill.join("SKILL.md"), "SENTINEL-BODY-0160").unwrap();
+    std::fs::write(
+        s.home().join(".codex/config.toml"),
+        "approval_policy = 'on-request'\n",
+    )
+    .unwrap();
+    let agent = AgentName::new("codex").unwrap();
+    let def = AgentRegistry::resolve_for_session(&session, &agent).unwrap();
+    let engine = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(s.home()));
+    let resolved = engine
+        .build_scoped_profile_overlays(
+            &session,
+            &OverlayRequest {
+                named_skills: vec!["guide".into()],
+                agent: Some(agent.clone()),
+                definition: Some(def.definition()),
+                container_home: Some("/home/agent".into()),
+                ..Default::default()
+            },
+            None,
+            &[],
+            None,
+        )
+        .unwrap();
+    let guide = resolved
+        .overlays
+        .iter()
+        .find(|m| m.container_path == Path::new("/home/agent/.codex/skills/guide"))
+        .unwrap();
+    assert_eq!(
+        guide.host_path,
+        dirs.global_dir().join("guide").canonicalize().unwrap()
+    );
+    // The explicit skill is mounted beneath the private settings copy, after
+    // it, so the agent sees the chosen skill in place of the host one.
+    let guide_at = resolved
+        .overlays
+        .iter()
+        .position(|m| m.container_path == Path::new("/home/agent/.codex/skills/guide"))
+        .unwrap();
+    let settings_at = resolved
+        .overlays
+        .iter()
+        .position(|m| m.container_path == Path::new("/home/agent/.codex"))
+        .expect("fixture's native settings must be copied");
+    assert!(settings_at < guide_at, "{:?}", resolved.overlays);
+    assert_ne!(
+        resolved.overlays[settings_at].host_path,
+        s.home().join(".codex")
+    );
+    assert_eq!(
+        guide.permission,
+        awman::data::config::overlays::OverlayPermission::ReadOnly
+    );
+    assert_eq!(
+        std::fs::read_to_string(guide.host_path.join("SKILL.md")).unwrap(),
+        "chosen"
+    );
+    assert_eq!(
+        std::fs::read_to_string(home_skill.join("SKILL.md")).unwrap(),
+        "SENTINEL-BODY-0160"
+    );
+    let warnings: Vec<_> = resolved
+        .skill_warnings
+        .iter()
+        .filter(|w| w.kind == SkillWarningKind::AgentSettingsReplaced)
+        .collect();
+    assert_eq!(warnings.len(), 1, "{:#?}", resolved.skill_warnings);
+    let warning = warnings[0];
+    assert_eq!(
+        warning.subject.source,
+        SkillSourceKind::Overlay {
+            reference: "guide".into()
+        }
+    );
+    let other = warning.other.as_ref().unwrap();
+    assert_eq!(other.path, home_skill);
+    assert_eq!(
+        other.source,
+        SkillSourceKind::AgentSettings {
+            agent: "codex".into()
+        }
+    );
+    assert_eq!(warning.outcome, SkillOutcome::SubjectWins);
+    assert_eq!(
+        warning.resolution,
+        SkillResolution::ChangeSkillOverlay {
+            reference: "guide".into()
+        }
+    );
+    let text = warning.text();
+    for fragment in [
+        "skill collision:",
+        "overlay skill(guide)",
+        "agent settings for codex",
+        "the overlay skill(guide) wins for this session",
+        "change the skill(guide) overlay",
+    ] {
+        assert!(text.contains(fragment), "{fragment}: {text}");
+    }
+    assert!(text.contains(&home_skill.display().to_string()), "{text}");
+    assert!(!text.contains("SENTINEL-BODY-0160"), "{text}");
 }
 
 /// Review finding L4: a named Default-session skill is mounted from exactly

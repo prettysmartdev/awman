@@ -25,15 +25,19 @@ Referenced Dockerfiles (see [Escape-hatch Dockerfile](#escape-hatch-dockerfile))
 ### `awman new agent`
 
 ```sh
-awman new agent <name> [--global] [--from crush|maki]
+awman new agent <name> [--global] [--from crush|maki|pi]
+awman new agent pi --from pi
 awman new agent pi --headless --prompt "Define the pi coding agent with its documented install and launch commands" --yolo
 ```
 
 Awman collects a summary and launches an agent to author the definition. The
 name identifies `.awman/agents/<name>.toml`; `--global` selects the personal
 store. `--from` seeds the session with a shipped example, and `--from maki`
-also provides its companion Dockerfile. Existing targets are refused; use
-`edit agent` to change them.
+also provides its companion Dockerfile. `--from pi` starts from a definition
+for the [pi coding agent](https://pi.dev) that already declares the skill
+folders pi scans (`.pi/skills` and `.agents/skills`), passes common provider
+API key variables through, and declares a `[ping]` host check to review before
+approval. Existing targets are refused; use `edit agent` to change them.
 
 A container-capable runtime and repository are required. `--prompt` supplies
 the summary for headless use; `--json` implies headless mode. `--yolo` launches
@@ -200,7 +204,16 @@ See [The optional host check](#the-optional-host-check-ping).
 | Key | Meaning |
 |-----|---------|
 | `host_dir` | Directory relative to your host `$HOME` (for example `".config/pi"`), copied into a private read-write directory at the same relative path inside the container |
-| `skills_dir` | Directory relative to the container home where `skill()` overlays are mounted, one directory per skill (`<skills_dir>/<skill>/SKILL.md`). If omitted, a launch with a `skill()` overlay is refused (`skill_delivery_unsupported`) |
+| `skills_dir` | Directory relative to the container home where `skill()` overlays are mounted, one directory per skill (`<skills_dir>/<skill>/SKILL.md`). If omitted, a launch with a `skill()` overlay is refused because the agent has no native skill directory; a project's setup skills are skipped with a warning |
+| `repo_skill_discovery` | Folders, relative to a repository root, that the agent's CLI scans for skills, most preferred first. Optional |
+
+```toml
+[settings]
+skills_dir = ".pi/agent/skills"
+repo_skill_discovery = [".pi/skills", ".agents/skills"]
+```
+
+`repo_skill_discovery` tells awman where the agent looks for skills in your repositories. awman uses it to [choose a project's setup skill folder](03-agent-sessions.md#which-repository-folder-is-used) and to make [skill warnings](03-agent-sessions.md#skill-collisions-and-warnings) precise. It never hides a folder. Without it, awman checks a list of well-known skill folders, for warnings only; for setup skills it falls back to `skills.setupDir` and `.agents/skills`. Changing the field invalidates any existing [approval](#security-and-approval); definitions that require approval must be reviewed again.
 
 `host_dir` is checked against a deny-list of sensitive directories — see [Security](#security-and-approval).
 
@@ -241,6 +254,7 @@ awman reports every problem it finds in one pass. The file is capped at 64 KiB a
 | `auth.env` | POSIX environment names; `AWMAN_*` and `SSH_AUTH_SOCK` are rejected |
 | `settings.host_dir` | Relative, no `..`, not empty or `.`, and not on or under the [deny-list](#security-and-approval) |
 | `settings.skills_dir` | Relative, no `..` |
+| `settings.repo_skill_discovery` | At most 64 entries, each a relative path of at most 1024 bytes with no `.`, `..`, empty parts, backslashes or control characters. Links are never followed |
 | `image.install` entries | Non-empty, single line, at most 4096 bytes |
 | `image.apt` | Each entry matches `^[a-z0-9][a-z0-9+.-]*$` |
 | `image.dockerfile` | A relative path inside the TOML's own directory (no `..`, no symlink escaping it); exclusive with `install`, `apt` and `needs_node` |

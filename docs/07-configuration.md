@@ -247,7 +247,25 @@ With **project-owned setup**, creating the project adds `config.json`, a `Docker
 
 If a required setup file is missing or unreadable, awman says so and stops. Adding a repository or changing the primary does not change the setup source. Workflow arguments can also name files in the invoking directory; [prerequisite review resolves colliding names](05-workflows.md#selecting-workflow-inputs).
 
-**Project skills.** A named project uses skills from its selected setup source: `<project>/.awman/skills/` with project-owned setup, or the primary repository's `.claude/skills/` with primary-repository setup. Bound sibling repositories are not searched. A selected project skill takes precedence over a same-named global skill; explicitly requested global skills remain available through [`skill()` overlays](08-overlays.md#skillname). If another bound repository (or a folder between a repository root and the working directory) has a skill directory the agent's CLI would discover there, such as `.claude/skills`, `.agents/skills`, `.opencode/skill` or `.github/skills`, awman's built-in agent adapters hide those directories inside the container and deliver the selected setup's skills separately. Your repository files stay unchanged. Custom agents with unknown discovery rules, and native skill paths containing symlinks, still refuse unsafe delivery. On macOS, awman reads skills from a repository by pinning each file in its data home (`~/.awman` by default), which must be on the same volume as the repository. A primary repository on another volume (for example an external drive) is refused with a message naming the file: move the repository to the data home's volume, or install the skill in the global skill library (`~/.awman/skills/`) and request it with [`skill()`](08-overlays.md#skillname). Named-project ACP and sandbox launches are not supported.
+#### Project skills
+
+A named project takes skills from its selected setup source: `<project>/.awman/skills/` with project-owned setup, or a folder of the primary repository with primary-repository setup. In the second case awman uses the first folder that exists of: `skills.setupDir`, the folders the launched agent scans for skills, then `.agents/skills`. See [which repository folder is used](03-agent-sessions.md#which-repository-folder-is-used).
+
+`skills.setupDir` names that folder yourself. It is relative to the primary repository root, and may go in the repository, project or global config file:
+
+```json
+{ "skills": { "setupDir": ".agents/skills" } }
+```
+
+```sh
+awman config set skills.setupDir .agents/skills
+```
+
+The value must be a relative path inside the repository, with no `.`, `..` or backslashes, at most 255 bytes. It has no environment variable, and has no effect with project-owned setup or in a Default session.
+
+Bound sibling repositories are never selected. A selected skill takes precedence over a same-named global skill; you can still request global skills with [`skill()` overlays](08-overlays.md#skillname). Name collisions [warn and never block](03-agent-sessions.md#skill-collisions-and-warnings), and awman does not hide skill folders in your repositories.
+
+On macOS, awman reads skills from a repository by pinning each file in its data home (`~/.awman` by default), which must be on the same volume as the repository. A primary repository on another volume (for example an external drive) is refused with a message naming the file: move the repository to the data home's volume, or install the skill in the global skill library (`~/.awman/skills/`) and request it with [`skill()`](08-overlays.md#skillname). Built-in ACP agents and Docker Sandboxes do not support named-project launches; capable [custom ACP agents](03-agent-sessions.md#which-agents-work-in-a-project) do.
 
 ### The project-folder build context
 
@@ -1236,6 +1254,7 @@ the obsolete entries are dropped the next time awman writes the global config.
 <!-- key-table:start -->
 | Key | Type | Default | Scope | Sensitive | Live | Env | Meaning |
 |---|---|---|---|---|---|---|---|
+| `skills.setupDir` | string | `null` | repo | no | no | — | Primary repository setup skill folder, relative to the repository root. |
 | `agents.default` | string | `null` | task | no | no | `AWMAN_AGENTS_DEFAULT` | Agent used when no --agent flag names one. |
 | `agents.stuckTimeout` | duration | `"30s"` | task | no | no | `AWMAN_AGENTS_STUCK_TIMEOUT` | Inactivity after which an agent is reported as stuck. |
 | `agents.launchMode` | enum `stdio\|acp` | `"stdio"` | task | no | no | `AWMAN_AGENTS_LAUNCH_MODE` | How an agent process is connected to awman. |

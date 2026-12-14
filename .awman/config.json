@@ -1,6 +1,7 @@
 {
   "agents": {
-    "default": "codex"
+    "default": "codex",
+    "stuckTimeout": "71s"
   },
   "workItems": {
     "source": "github"

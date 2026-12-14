@@ -654,27 +654,83 @@ proof, at startup and before a project mutation or deletion:
   (`update-ref -d <ref> <creation commit>`) succeeds; a moved branch is kept. A new worktree that
   cannot be verified after creation is kept and named, never force-removed. In `exec workflow`, ownership transfers
   when the first container (setup, leader or step) starts; a paused run keeps its checkouts.
-- A project launch delivers skills from exactly one selected source: the primary repository's
-  supported skill path, or `<project>/.awman/skills` for project-owned setup. Global library skills
-  are resolved separately with documented precedence. A sibling repository never supplies or
-  shadows skills and a missing directory never falls back to one. Discovery and delivery use the
-  same resolved set, read with the held, no-follow, bounded readers above; an unsupported required
-  delivery mode is refused or reported, never silently dropped.
-- Primary-repository setup reads `<primary>/.claude/skills`. Selected setup skills are delivered
-  automatically; global skills only through `skill(*)` or explicit names. A selected skill replaces
-  the whole same-named global skill including its helpers, and a global plain skill wins over a whole
-  same-named library. Every skill, library skills included, is delivered at the agent's native
-  depth under its own name (`<native>/<skill>/SKILL.md`, the only depth agents discover); two
-  different global skills that would share a name are refused, never shadowed. The verified bytes
-  are staged into one private read-only directory mounted at the agent's native skills path. The
-  launch that mounts it owns that directory and it is removed when the launch releases it; the
-  overlay engine keeps no copy. Default sessions mount each delivered skill read-only at
+- **Skill collisions warn and never block; awman never hides repository folders (WI 0160,
+  developer decision).** A skill collision anywhere in awman never refuses, delays or changes the
+  admission of a launch: in named projects and Default sessions, for `skill(...)` overlays,
+  workflows, squads and queued jobs alike. Each collision produces one warning through the user
+  message sink, and the launch goes ahead. The risk is small, because an agent can already read
+  every file in a repository mounted into its session, and a refusal blocks work the user asked
+  for. Skill delivery never mounts anything over a repository folder to hide it and never
+  creates, renames or removes one: there are no skill masks. Authoring commands still create
+  and edit skills in the selected setup folder. An agent CLI may discover skills in any
+  repository mounted into its session, sibling repositories included; awman cannot prevent that
+  and does not try to. A collision is two skills that would have one name for the agent, or a
+  second skill folder the agent can discover beside the one awman selected. The refusals this
+  section keeps are about unsafe reads and missing capabilities, never about a collision.
+- A project launch selects exactly one setup skill source: `<project>/.awman/skills` for
+  project-owned setup, or one folder of the primary repository chosen by the setup-source order
+  below. Global library skills are resolved separately with the documented precedence. A sibling
+  repository is never *selected* as a skill source, and a missing directory never falls back to
+  one; the agent may still discover a sibling's skills by itself, and awman warns when it can see
+  that. Discovery and delivery use the same resolved set, read with the held, no-follow, bounded
+  readers above; an unsupported required delivery mode is refused or reported, never silently
+  dropped.
+- **Setup-source order for primary-repository setup.** No folder name is authoritative. The
+  candidates are, in order: the folder named by the `skills.setupDir` setting when it is set;
+  then the launched agent's declared repository skill folders (`repo_skill_discovery`), in their
+  declared order; then `.agents/skills`. The first candidate that exists as a real directory
+  below the primary repository root is the selected source. Every other candidate that exists is
+  named in a warning that also names `skills.setupDir` as the setting that picks one. A candidate
+  that is a link, is not a directory, or is reached through a link is never followed and never
+  selected: it is named in a warning and the next candidate is tried. A `skills.setupDir` that
+  does not exist is named in a warning and the order continues. When no candidate exists there
+  are no setup skills and no warning, unless the primary repository holds a skill folder under a
+  known convention that is not a candidate for this agent (for example `.claude/skills` for an
+  agent that does not scan it): that folder is named in a warning with `skills.setupDir`, so
+  skills are never dropped silently. The selection is made per launched agent, so two agents in
+  one project may select different folders. `skills.setupDir` is a normalised relative path
+  (non-empty, no `.` or `..` component, not absolute, no backslash or control character). It is
+  ordinary configuration: primary-repository configuration overrides project configuration,
+  which overrides global configuration. It
+  is ignored for project-owned setup and outside named projects.
+- Selected setup skills are delivered automatically; global skills only through `skill(*)` or
+  explicit names. Every skill, library skills included, is delivered at the agent's native depth
+  under its own name (`<native>/<skill>/SKILL.md`, the only depth agents discover), so two
+  delivered skills cannot keep one name. The winner is decided in this order, and every loser is
+  named in a warning with the winner:
+  1. a selected setup skill replaces the whole same-named global or library skill, including its
+     helpers;
+  2. a skill named exactly (`skill(NAME)` or `skill(LIBRARY/SKILL)`) wins over one that arrives
+     in bulk (`skill(*)` or a whole `skill(LIBRARY)`);
+  3. a hand-authored global skill wins over a library skill, and over a whole library whose
+     name it shares (`skill(LIBRARY/SKILL)` still reaches that library);
+  4. between two library skills, the library whose name sorts first wins.
+
+  The same skill reached twice from one source is not a collision. The verified bytes of the
+  winners are staged into one private read-only directory mounted at the agent's native skills
+  path. The launch that mounts it owns that directory and it is removed when the launch releases
+  it; the overlay engine keeps no copy. Default sessions mount each delivered skill read-only at
   `<native>/<skill>` from the canonical path its confinement check approved: the global skills
   directory for a hand-authored skill, the library's own directory for a library skill (a link out
-  of it refuses the launch). `skill(*)` mounts each hand-authored skill, never the managed
-  `.library` tree. An agent with no native skills directory refuses a launch that would deliver
-  skills. Mounts are emitted parent-first, so a skill inside the agent's settings copy is never
-  hidden by it.
+  of it refuses the launch). In Default sessions `skill(*)` mounts each hand-authored skill;
+  in named projects it also resolves the skills of pulled libraries. Neither mode mounts the
+  managed `.library` tree itself: library skills are delivered individually at native depth.
+  Mounts are emitted parent-first, so a skill inside the agent's settings copy is
+  never hidden by it.
+- A skill awman delivers wins over a same-named skill in the agent's own configured skills
+  directory (the native home path, for example `settings.skills_dir`). In a Default session the
+  delivered skill is mounted over that name in the private settings copy; in a named project the
+  host's native skill directories are not copied at all. Either way the host skill is named in a
+  warning that says it was replaced for this session. Host settings are never written.
+- An agent with no native skills directory cannot receive skills. A launch that names skills
+  explicitly (`skill(...)` or skill names) for such an agent is refused with
+  `skill_delivery_unsupported`, because the request cannot be honoured. Automatically selected
+  setup skills are not a request: they are not delivered, a warning names the folder and the
+  definition field that would deliver them (`settings.skills_dir`), and the launch goes ahead.
+  `skill_delivery_unsupported` is a capability code only; it is never raised for a collision or
+  for a skill folder found in a repository.
+  An empty `skill(*)` request needs no native directory; in a named project, automatically
+  selected setup skills alone still follow the warning rule even alongside `skill(*)`.
 - Host settings delivery uses one bounded, private, no-follow copy path for every
   container-class runtime and frontend, including setup/audit launches. Each built-in
   definition positively selects its configuration, policy, customizations and permitted
@@ -707,37 +763,61 @@ proof, at startup and before a project mutation or deletion:
   nested native skill paths. Default sessions retain native skills. Explicit profile run
   trees already have their own settings/history contract: never re-copy their history
   through a settings/skill byte budget when composing mounts for project skills.
-- A home-directory skill mount does not isolate a provider that also discovers skills inside a
-  bound repository. Each agent definition declares the repository-relative skill directories its
-  CLI discovers (`repo_skill_discovery`, separate from its home `skills_mount`); a definition that
-  does not (every custom agent) is checked against all known conventions. When any bound
-  repository, or any directory from a repository root down to the launch's working directory,
-  exposes one of those directories (or the native path), a known adapter masks that native
-  directory with an execution-private empty read-only directory. A sealed engine-owned mask
-  is the only permitted nested repository overlay: it must stay below an admitted repository,
-  may not hide the cwd, and its host destination chain must contain only real directories.
-  The final backend check revalidates that chain, the empty source, exact mount and access;
-  user overlays cannot mint masks or replace them. The mask seals the identity of its private
-  empty directory and of every real directory component of its destination, so replacing either
-  with another real directory or a symlink between validation and launch is refused, not followed.
-  The final check also re-enumerates the sealed discovery inventory, including paths that were
-  absent during option construction. A newly created native discovery directory refuses launch;
-  awman never creates repository directories just to mask an absent path.
-  Selected skills are delivered from the frozen
-  home carrier, even when their original repository path is masked. Unknown discovery rules
-  retain the competing-source refusal, and it applies even when the definition declares no home
-  skills directory: discovery is judged against the admitted checkouts and the launch's working
-  directory regardless of whether anything is delivered. An empty selected set still masks
-  repository discovery. A custom agent that cannot isolate a competing directory is refused with an
-  actionable message before any image, worktree or container exists.
-  Unsafe mask paths fail with `skill_delivery_unsupported`. Primary and secondary repositories may
-  contain skills, but only the one selected setup source is a skill source; mounting a repository
-  never merges its skills.
-  Custom ACP delivery requires the same selected-source isolation and project roots/context
-  delivery as stdio. Adapters without those capabilities, and sandbox runtimes without project
-  mounts, remain capability refusals.
+- A home-directory skill mount does not control what an agent CLI discovers inside a mounted
+  repository, and awman does not try to. Each agent definition may declare the
+  repository-relative skill directories its CLI scans (`repo_skill_discovery`, separate from its
+  home `skills_mount`). Built-in definitions declare theirs; a custom definition declares them in
+  `settings.repo_skill_discovery`. Entries are validated like other definition paths
+  (normalised, relative, no `.` or `..`, no link followed), and the field is part of the
+  definition bytes, so changing it invalidates existing approval like any other definition edit,
+  under the normal definition trust rules. The
+  declaration is used for three things only: the setup-source order, delivery, and precise
+  warnings. It is never used to hide a folder. A definition that declares nothing is checked
+  against awman's list of known conventions, for warnings only.
+- **Repository discovery inventory.** Before a launch awman lists the skill folders the agent
+  can discover: each declared (or known-convention) directory, and the agent's native skills
+  path, below every mounted repository root and below each directory from a repository root down
+  to the launch's working directory. The actual run checkouts (worktrees) are inspected, not only
+  the admitted originals. The inventory is read once, with held, no-follow, bounded readers; it
+  takes skill names only and never opens a skill's files. A path that is a link or not a real
+  directory is never followed and is reported by path alone. The inventory is not sealed and not
+  re-read at the final backend check: a folder that appears later is simply not reported, and
+  nothing about it refuses or delays the launch. It applies whether or not the definition has a
+  home skills directory and whether or not anything is delivered.
+  - In a named project, every discovered folder other than the selected setup source that holds
+    at least one skill is named in a warning, in the primary repository or a sibling. The warning
+    lists the names that also belong to delivered skills. An empty selected set changes nothing:
+    discovered folders are only reported. The selected folder seen at its own repository path is
+    not a collision.
+  - In a Default session, where the repository is not a setup source, a warning is produced only
+    when a delivered `skill(...)` name is also found in a discovered folder.
+  - awman cannot control the CLI's own precedence between a delivered skill and one the CLI
+    discovers in a repository. The warning names both paths and says that the agent's own
+    precedence decides, or names the winner when the agent's rule is known. An explicitly passed
+    skill has no guaranteed precedence over a repository skill, and the warning says so.
+
+  Selected skills are still delivered from the frozen home carrier. Primary and secondary
+  repositories may contain skills, but awman selects only the one setup source and never merges
+  another repository's skills into what it delivers.
+  Custom ACP delivery uses the same selected source, the same warnings and the same project
+  roots/context delivery as stdio. Adapters without project roots/context delivery, and sandbox
+  runtimes without project mounts, remain capability refusals.
+- **Skill warnings.** There is one warning type for every case above. It states what collides
+  (the skill name or folder, its full path and its source: selected setup, global skill, library,
+  `skill(...)` overlay, agent settings, or repository discovery in a named repository), what it
+  collides with (the same details), which side wins or that the agent's own precedence decides,
+  and how to resolve it by naming the exact setting: rename or remove a skill, change the
+  `skill(...)` overlay, set `skills.setupDir`, or declare or adjust the custom agent's
+  `settings.repo_skill_discovery`. Each collision is reported once per launch, before the agent
+  starts, through the user message sink, so it reaches the TUI, CLI standard error and API/web
+  events alike. A warning carries names and paths only: never file contents, environment values
+  or credentials.
 - Queued (target-admitted) jobs have no frozen skill delivery: a selected skills directory refuses
-  admission, and one that appears later refuses dequeue and launch.
+  admission, and one that appears later refuses dequeue and launch. The selected directory is the
+  one the setup-source order gives for an admitted agent. This is a delivery rule, not a
+  collision rule: a skill folder that is only discovered in a repository, and any skill
+  collision, produces the same warning as elsewhere and never refuses admission, dequeue or
+  launch.
 - `edit` and `new` in a named project resolve and authorize the bindings, definition and Dockerfile
   trust, the writable setup lease, runtime capability and the agent launch before any local seed or
   remote draft is created, and write only under the admitted setup root.

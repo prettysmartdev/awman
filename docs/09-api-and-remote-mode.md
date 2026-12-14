@@ -695,7 +695,11 @@ refuses workflows and workflow pools, custom agent definitions, API-key
 adoption, secrets or provider credentials, selected project skills or
 explicitly requested global skills, host agent settings or native host state,
 environment and directory overlays, and configuration that cannot be frozen
-and rechecked. Changes to project settings, bindings or the prepared image
+and rechecked. "Selected project skills" means the
+[setup folder](03-agent-sessions.md#which-repository-folder-is-used) chosen for
+the admitted agent. Skill folders the agent could only discover in a repository
+do not cause a refusal; they produce [warnings](03-agent-sessions.md#skill-collisions-and-warnings).
+Changes to project settings, bindings or the prepared image
 before execution invalidate the admission. Docker Sandboxes and unsupported
 runtime or binding changes are refused too. Ordinary worker command
 submissions without project admission cannot run a named-project job. Windows

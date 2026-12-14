@@ -159,8 +159,10 @@ pub fn convert(
         session_storage_dirs: Vec::new(),
         read_only_workspace_redirects: Vec::new(),
         skills_mount: file.settings.as_ref().and_then(|s| s.skills_dir.clone()),
-        // A custom CLI's repository discovery is unknown.
-        repo_skill_discovery: None,
+        repo_skill_discovery: file
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.repo_skill_discovery.clone()),
         credential_source: CredentialSource::None,
         ping_argv: file.ping.as_ref().map(|p| p.command.clone()),
         static_env: file
@@ -444,6 +446,16 @@ mod project_capability_tests {
         assert_eq!(parsed, generated);
         assert!(generated.projects);
         assert_eq!(generated.additional_dirs, AdditionalDirsMode::Mounted);
+    }
+
+    #[test]
+    fn declared_repository_skill_discovery_reaches_the_agent_definition() {
+        let def =
+            definition("[settings]\nrepo_skill_discovery = [\".pi/skills\", \".agents/skills\"]\n");
+        assert_eq!(
+            def.repo_skill_discovery,
+            Some(vec![".pi/skills".into(), ".agents/skills".into()])
+        );
     }
 
     /// The source hash an approval is recorded against covers the file's

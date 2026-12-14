@@ -857,7 +857,7 @@ Available via: CLI, TUI
 | `--yolo` | bool | false | — | — | CLI, TUI, API | Launch the authoring agent in its most permissive mode. |
 | `-n, --headless` | bool | false | — | — | CLI, TUI, API | Run the authoring agent headless. |
 | `--global` | bool | false | — | — | CLI, TUI, API | Write to ~/.awman/agents/<name>.toml instead of the current repo. |
-| `--from` | enum: crush, maki | — | — | — | CLI, TUI, API | Seed the agent session with a shipped example definition. |
+| `--from` | enum: crush, maki, pi | — | — | — | CLI, TUI, API | Seed the agent session with a shipped example definition. |
 
 ---
 

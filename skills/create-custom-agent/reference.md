@@ -17,7 +17,7 @@ A custom agent definition is a TOML file named `<name>.toml` in `.awman/agents/`
 | `[workspace]` | table | no | Named-project eligibility (`projects`, default `true`) and how extra directories are passed. |
 | `[acp]` | table | no | Presence enables ACP with its own argv command. |
 | `[ping]` | table | no | Optional argv command run on the host only by `awman ready`, after approval. |
-| `[settings]` | table | no | Host settings directory and in-container skills directory. |
+| `[settings]` | table | no | Host settings directory, in-container skills directory, and repository skill discovery folders. |
 | `[auth]` | table | no | Host environment variable names passed through when set. |
 | `[image]` | table | yes | Install steps or a user Dockerfile escape hatch. |
 
@@ -66,7 +66,8 @@ Without a `[system_prompt]` delivery (or with `delivery = "none"`) the project d
 - `[acp] command`: required argv array; its presence means the agent supports ACP.
 - `[ping] command`: optional host argv array. It runs only during `awman ready`, in an empty temporary directory, and the fixed greeting is appended as the final argument. It does not receive `run.env` or `auth.env`. A definition with `[ping]` requires trust approval in either scope; the approval review shows the host command.
 - `[settings] host_dir`: optional normalized path relative to the host `$HOME`, mounted read-write at the same relative path under the container home when it exists.
-- `[settings] skills_dir`: optional relative path under container `$HOME`; when absent, the skills overlay is skipped.
+- `[settings] skills_dir`: optional relative path under container `$HOME`. Without it, explicit nonempty skill requests are refused; automatic project setup skills are skipped with a warning.
+- `[settings] repo_skill_discovery`: optional array of repository-relative folders scanned by the CLI for skills. awman uses the ordered paths for setup skill selection and collision warnings; it never masks repository folders. When omitted, awman uses its known convention list for warnings.
 - `[auth] env`: optional array of POSIX environment variable names. Set host variables are passed through; unset names are skipped.
 
 ### `[image]`
@@ -80,6 +81,10 @@ Without a `[system_prompt]` delivery (or with `delivery = "none"`) the project d
 | `dockerfile` | string | Optional path relative to this TOML, for a hand-written Dockerfile escape hatch. Mutually exclusive with `needs_node`, `apt`, and `install`. |
 
 Install steps are shell commands executed only during image build. Keep each step on one line. The escape-hatch Dockerfile should start with `FROM {{AWMAN_BASE_IMAGE}}` to layer on awman's project image. awman copies it into the repo build context and substitutes the placeholder.
+
+## Seed examples
+
+`awman new agent <name> --from crush`, `--from maki`, and `--from pi` write the corresponding definition example. The Pi example declares `.pi/skills` and `.agents/skills` as its repository skill discovery folders.
 
 ## Validation table
 
@@ -96,6 +101,7 @@ Validation reports every violation found. TOML tables reject unknown keys. The f
 | `auth.env` | Must be POSIX env names. `AWMAN_*` and `SSH_AUTH_SOCK` are rejected. |
 | `settings.host_dir` | Must be relative and normalised: no `..`, no leading `/`, not empty and not `.`. It must not be on or under the **deny-list**: `.ssh`, `.gnupg`, `.aws`, `.azure`, `.config/gcloud`, `.kube`, `.docker`, `.awman`, `.netrc`, `.git-credentials`, `.config/gh`, `.password-store`, `.local/share/keyrings`, `Library/Keychains`. |
 | `settings.skills_dir` | Must be relative with no `..`. |
+| `settings.repo_skill_discovery` | Optional array of at most 64 non-empty, normalized relative paths. Absolute paths, `.`, `..`, empty components, backslashes and control characters are rejected. Repository paths are inspected without following links. Discovery uses the declaration to explain possible collisions; it does not hide those paths. |
 | `image.install` entries | Must be non-empty, single-line (no `\n`) and at most 4096 bytes. Multi-step installs use multiple entries, because heredoc `RUN` would require BuildKit, which the Apple and builtin builders do not guarantee. |
 | `image.apt` | Each entry must match `^[a-z0-9][a-z0-9+.-]*$`. |
 | `image.dockerfile` | Must be a relative path inside the TOML's own directory (no `..`, no symlink escaping it). It is mutually exclusive with `install`, `apt` and `needs_node`. If neither `install` nor `dockerfile` is set, the file is invalid. |

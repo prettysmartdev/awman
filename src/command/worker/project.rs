@@ -43,10 +43,14 @@ fn queued_skills_unsupported() -> CommandError {
 pub(crate) fn refuse_unfrozen_skills(
     session: &Session,
     pin: &ProjectPin,
+    definition: &crate::engine::agent::definition::AgentDefinition,
 ) -> Result<(), CommandError> {
-    if SkillDirs::from_setup_root(session.env(), &pin.setup_root)?
-        .repo_dir()
-        .is_some_and(|path| path.try_exists().unwrap_or(true))
+    if SkillDirs::from_setup_selection(
+        session.env(),
+        crate::command::project::skills::selection(session, &pin.setup_root, definition),
+    )?
+    .repo_dir()
+    .is_some_and(|path| path.try_exists().unwrap_or(true))
     {
         return Err(queued_skills_unsupported());
     }
@@ -114,8 +118,8 @@ impl AdmittedProjectJob {
             settings_skill_mounts: _,
             image: _,
             overlays: _,
-            project_skill_masks: _,
-            project_skill_discovery: _,
+            // Notices carry no delivered host paths.
+            skill_warnings: _,
             agent_settings: _,
             system_prompt_file: _,
             system_prompt_env_file: _,
@@ -264,7 +268,6 @@ impl AdmittedProjectJob {
         Ok(())
     }
     pub fn recheck_launch(&self, engines: &Engines, agent: &AgentName) -> Result<(), CommandError> {
-        refuse_unfrozen_skills(&self.session, self.snapshot.pin())?;
         self.snapshot.reverify_sources()?;
         let store = ProjectStore::from_env(self.session.env())?;
         let reference = self
@@ -289,6 +292,7 @@ impl AdmittedProjectJob {
         let definition = engines
             .agent_engine
             .resolve_definition(&self.session, agent)?;
+        refuse_unfrozen_skills(&self.session, self.snapshot.pin(), &definition)?;
         if self
             .snapshot
             .definition_for(agent.as_str())

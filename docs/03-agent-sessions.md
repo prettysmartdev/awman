@@ -679,22 +679,44 @@ The agent starts in `/workspace/repos/<slug>` for the primary repository, or in 
 
 ### Skills in a project
 
-Named-project sessions discover and deliver skills from the selected setup
-source: `<project>/.awman/skills/` for project-owned setup, or the primary
-repository's `.claude/skills/` for primary-repository setup. Sibling
-repositories are never searched, even if the selected source has no matching
-skill. Project skills take precedence over same-named global skills, including
-their supporting files; awman does not combine files from the shadowed global
-skill. Explicit `skill(name)` and `skill(*)` overlays can add global skills
-that are not shadowed by the selected source. For details on global and pulled
-libraries, see [Skills](#skills).
+A named-project session takes its skills from **one** setup source:
 
-Primary and secondary repositories may each contain skill folders, but only the
-selected setup source is a skill source: mounting a repository never merges its
-skills. Choosing a different primary entry for a tab also chooses that entry's
-setup source when setup is primary-repository-owned. Skills are delivered
-without any change to the repository folders; awman hides competing folders
-from the agent for that session only.
+- **Project-owned setup:** `<project>/.awman/skills/`.
+- **Primary-repository setup:** one folder of the tab's primary repository, chosen as below.
+
+Selected setup skills are delivered automatically. Global and library skills are added only when you ask with [`skill()` overlays](08-overlays.md#skillname). Choosing a different primary repository for a tab also changes where its setup skills come from. awman never selects a sibling repository's skills, even when the primary has none.
+
+#### Which repository folder is used
+
+With primary-repository setup, awman checks these folders, in order, and uses the first one that exists:
+
+1. The folder named by the [`skills.setupDir`](07-configuration.md#project-skills) setting, if set.
+2. The folders the launched agent scans for skills (the table below, or a custom agent's [`repo_skill_discovery`](15-custom-agents.md#settings)), in order.
+3. `.agents/skills`.
+
+| Agent | Folders it scans, in order |
+|---|---|
+| `claude` | `.claude/skills` |
+| `codex` | `.codex/skills`, `.agents/skills` |
+| `opencode`, `opencode-v2` | `.opencode/skill`, `.opencode/skills`, `.claude/skills`, `.agents/skills` |
+| `cursor` | `.cursor/skills`, `.claude/skills`, `.agents/skills` |
+| `copilot` | `.github/skills`, `.claude/skills`, `.agents/skills`, `.copilot/skills` |
+| `cline` | `.cline/skills`, `.clinerules/skills`, `.claude/skills`, `.agents/skills` |
+| `antigravity` | `.agent/skills`, `.agents/skills`, `.gemini/skills` |
+
+The choice is made for each launched agent, so two agents in one project can use different folders. To make them all use the same one, set it:
+
+```sh
+awman config set skills.setupDir .agents/skills --project Payments
+```
+
+If several of these folders exist, awman uses the first and warns about the others. A folder that is a symlink (or is reached through one) is never followed: awman warns and tries the next. If nothing matches but the repository has skills in another well-known folder (for example only `.claude/skills` when you launch `codex`), awman warns you so the skills are not dropped silently. If there is no skill folder at all, the session simply has no setup skills.
+
+#### Repository folders stay visible
+
+When delivering skills for a launch, awman leaves repository skill folders visible and unchanged. Each repository is mounted as it is, so an agent may discover skills there by itself, including in sibling repositories and in folders between a repository root and the working directory. awman cannot control which copy an agent prefers. It [warns you](#skill-collisions-and-warnings) about the folders it finds and starts the agent. Authoring commands such as `new skill` still create files in the selected setup folder.
+
+Built-in agents cannot use ACP in a named project. [Custom agents](#which-agents-work-in-a-project) can use it when their definition supports the required directory and project-description delivery. Docker Sandboxes do not support named-project launches.
 
 Agent settings are copied into private session directories. Changes in a session
 do not modify your host settings. Awman copies supported configuration and
@@ -730,19 +752,6 @@ including when that set is empty. Default sessions retain native skills.
 Explicitly selected settings profiles retain their own supported history; it is
 not copied again through the settings size limit when adding project skills.
 
-
-The project skill directory must be isolated from competing repository-native
-skill discovery. awman checks the skill folders each agent's CLI discovers
-inside a repository (for example `.claude/skills` for Claude, OpenCode,
-Cursor, Copilot and Cline; `.codex/skills` and `.agents/skills` for Codex;
-`.opencode/skill` for OpenCode; `.github/skills` for Copilot) in every bound
-repository and in each folder between a repository root and the working
-directory. A custom agent is checked against all of these, even when it declares
-no `skills_dir`. For the built-in agents awman hides a competing folder from
-the agent for that session. A custom agent whose discovery rules awman cannot
-know is refused with an explanation before anything starts, rather than using
-that repository's skills. Named
-project ACP and sandbox launches are also unsupported.
 
 awman tells the agent, in its system prompt, the project's name, each repository's path and whether it is writable, the current directory, the setup source and, with project-owned setup, which setup files it can edit. Your context and workflow instructions follow.
 
@@ -856,7 +865,7 @@ Every leaf takes one required `ref` that identifies the target:
 |---|---|---|
 | `edit spec <ref>` | A work item reference: a number, `github:84`, `linear:ENG-123`, `owner/repo#84`, or an issue URL | The configured work item source (see [work item sources](07-configuration.md#work-item-sources)) |
 | `edit workflow <ref>` | A workflow name, or a path to a workflow file | `.awman/workflows/` or `aspec/workflows/` in the repo; `~/.awman/workflows/` with `--global` |
-| `edit skill <ref>` | A skill name (`<library>/<skill>` for pulled library skills) | `.claude/skills/` in the repo; `~/.awman/skills/` with `--global` |
+| `edit skill <ref>` | A skill name (`<library>/<skill>` for pulled library skills) | `.claude/skills/` in the repo (in a project tab, the [setup folder](#which-repository-folder-is-used)); `~/.awman/skills/` with `--global` |
 | `edit agent <ref>` | A custom agent name | `.awman/agents/` in the repo; `~/.awman/agents/` with `--global` |
 
 ### Choosing the target and scope
@@ -910,6 +919,43 @@ Editing a custom agent definition does not approve or run it. After a change, aw
 
 ---
 
+## Skill collisions and warnings
+
+awman delivers one skill per name. Your agent may also discover skills in repository folders that awman did not choose. **A skill collision never stops a launch and never changes a command's exit code.** awman warns you and carries on. This applies to Default and project sessions, workflows, squad tasks and worker jobs.
+
+Warnings appear before the agent starts: in the TUI status log, on standard error from the command line, and as warning messages over the API and in the web app. Each one is reported once per launch, so a workflow or squad can repeat it for each agent it starts. A warning names the skills or folders, their sources and full paths, which one wins, and what to change. It never includes file contents.
+
+```
+skill collision: skill 'review' (overlay skill(review), /home/you/.awman/skills/review) and skill 'review' (agent settings for pi, /home/you/.pi/agent/skills/review): the overlay skill(review) wins for this session. To resolve: rename or remove one of the two skills, or change the skill(review) overlay.
+```
+
+### Which skill wins
+
+When two skills that awman delivers share a name, the first of these applies:
+
+1. A project's selected setup skill replaces a global or library skill, including its supporting files. Files are never mixed.
+2. A skill you named (`skill(NAME)` or `skill(LIBRARY/SKILL)`) beats one that arrived in bulk (`skill(*)` or a whole `skill(LIBRARY)`).
+3. Your own global skill beats a library skill. It also beats a whole library of the same name; `skill(LIBRARY/SKILL)` still reaches into that library.
+4. Between two libraries, the library whose name sorts first wins.
+
+A skill awman delivers also replaces a same-named skill in the agent's own skills folder for that session. Your files on the host are not changed.
+
+A skill in a **repository** folder is different: the agent's own rules decide whether it or the delivered skill is used, and the warning says so. In a Default session you are only warned about repository folders that contain a name you requested with `skill()`. In a project session you are also told about other skill folders the agent could discover.
+
+### Resolving a warning
+
+| The warning is about | What to do |
+|---|---|
+| Two skills with one name | Rename or remove one, or change which you request with `skill()` |
+| A skill in your agent's settings folder | Rename or remove one of the two, or drop the `skill()` overlay |
+| More than one setup folder, a missing `skills.setupDir` folder, or skills in a folder awman does not use | Set [`skills.setupDir`](07-configuration.md#project-skills) to the folder you want, or remove the other folder |
+| A skill folder the agent may discover in a repository | Rename or remove a skill, or set `skills.setupDir` if it is in the primary repository |
+| A custom agent with no declared folders | Add [`repo_skill_discovery`](15-custom-agents.md#settings) to its definition |
+| A folder that is a link or cannot be read | Replace the link with a real directory, or point `skills.setupDir` elsewhere |
+| An agent with no skills directory | Add `skills_dir` to the [custom agent definition](15-custom-agents.md#settings) |
+
+---
+
 ## Creating skills
 
 Skills are reusable instructions packaged as a directory containing `SKILL.md`.
@@ -922,7 +968,12 @@ awman new skill
 awman new skill --headless --title run-tests --prompt "Run the project tests and explain failures" --yolo
 ```
 
-Repository skills are saved in `.claude/skills/<name>/SKILL.md`. Creation refuses
+In a Default session, repository skills are saved in `.claude/skills/<name>/SKILL.md`.
+In a named project tab with primary-repository setup, they are saved in the
+[setup folder selected](#which-repository-folder-is-used) for the authoring agent;
+if none exists yet, awman creates `skills.setupDir` when set, otherwise the first
+folder that agent scans, otherwise `.agents/skills`. With project-owned setup they
+go in `<project>/.awman/skills/`. Creation refuses
 an existing target. The seed includes YAML `name` and `description` frontmatter;
 the agent follows the [Agent Skills specification](https://agentskills.io/specification)
 and keeps supporting resources inside the selected directory.

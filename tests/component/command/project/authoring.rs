@@ -515,9 +515,10 @@ async fn new_with_a_primary_repo_setup_authors_the_primary_never_the_sibling() {
                 primary(&f).join("aspec/workflows/release-flow.toml"),
                 "/workspace/repos/api/aspec/workflows/release-flow.toml",
             ),
+            // WI 0160: the launched agent's (codex) first declared setup folder.
             "skill" => (
-                primary(&f).join(".claude/skills/release-skill/SKILL.md"),
-                "/workspace/repos/api/.claude/skills/release-skill/SKILL.md",
+                primary(&f).join(".codex/skills/release-skill/SKILL.md"),
+                "/workspace/repos/api/.codex/skills/release-skill/SKILL.md",
             ),
             _ => (
                 primary(&f).join(".awman/agents/release-bot.toml"),
@@ -797,8 +798,9 @@ async fn edit_with_a_primary_repo_setup_opens_the_primary_guest_path() {
         "command::project::authoring::edit_with_a_primary_repo_setup_opens_the_primary_guest_path",
     );
     let f = project(&s, false);
+    // WI 0160: codex's setup source is its first declared folder.
     write(
-        &primary(&f).join(".claude/skills/notes/SKILL.md"),
+        &primary(&f).join(".codex/skills/notes/SKILL.md"),
         "---\nname: notes\ndescription: primary\n---\n",
     );
     let rt = Runtime::new(true);
@@ -818,7 +820,7 @@ async fn edit_with_a_primary_repo_setup_opens_the_primary_guest_path() {
     let launches = rt.launches.lock().unwrap();
     let text = launch_text(launches.last().unwrap());
     assert!(
-        text.contains("/workspace/repos/api/.claude/skills/notes/SKILL.md"),
+        text.contains("/workspace/repos/api/.codex/skills/notes/SKILL.md"),
         "{text}"
     );
 }

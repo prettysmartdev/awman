@@ -1266,6 +1266,10 @@ mod linear_sync {
     #[tokio::test(flavor = "multi_thread")]
     async fn omitted_description_never_overwrites_a_competing_empty_baseline_edit() {
         let mut f = LinearDraft::with_body("command::draft_sync::linear_sync::omitted_description_never_overwrites_a_competing_empty_baseline_edit", Some("")).await;
+        // This exercises final upload. Stop the poller before writing so a
+        // safe-read warning about an in-progress save cannot precede the
+        // malformed-response warning being asserted below.
+        let stopped = f.running.take().unwrap().stop().await.unwrap();
         f.api.edit(linear::ISSUE_ID, |i| {
             i.description = Some("COMPETING REMOTE EDIT".into())
         });
@@ -1275,20 +1279,13 @@ mod linear_sync {
             f.api.script("AwmanIssue", Reply::Json(200, json!({"data":{"organization":{"id":linear::WORKSPACE_ID,"urlKey":"acme"},"issue":data}})));
         }
         f.edit("my next edit");
-        let result = f
-            .running
-            .take()
-            .unwrap()
-            .stop()
-            .await
-            .unwrap()
-            .final_upload()
-            .await;
+        let result = stopped.final_upload().await;
         assert!(result
             .unwrap_err()
             .to_string()
             .contains("malformed GraphQL response"));
-        assert!(f.warning().await.contains("malformed GraphQL response"));
+        let warning = f.warning().await;
+        assert!(warning.contains("malformed GraphQL response"), "{warning}");
         assert_eq!(f.updates(), 0);
         assert_eq!(
             f.api

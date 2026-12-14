@@ -4,9 +4,7 @@
 //! option requires one variant and one branch in `ResolvedContainerOptions::ingest`.
 
 mod project_skills;
-pub use project_skills::{
-    ProjectSkillDiscovery, ProjectSkillMask, SettingsSkillMount, SkillMaskRefusal,
-};
+pub use project_skills::SettingsSkillMount;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -207,9 +205,8 @@ pub enum ContainerOption {
     ProgramStatus(crate::engine::agent_runtime::program_status::ProgramStatusBridgeConfig),
     /// Retain an execution-private source whose overlay was emitted separately.
     RetainMountGuard(MountGuard),
-    ProjectSkillMask(ProjectSkillMask),
-    ProjectSkillDiscovery(ProjectSkillDiscovery),
     SettingsSkillMount(SettingsSkillMount),
+    SkillWarnings(Vec<crate::data::skill_warning::SkillWarning>),
     Image(ImageRef),
     Entrypoint(Entrypoint),
     Overlay(OverlaySpec),
@@ -548,8 +545,7 @@ pub(crate) const OUTPUT_SECRET_ENV_LABEL: &str = "awman.output-secret-env";
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedContainerOptions {
     pub project_workspace: Option<crate::data::project::ProjectLaunchView>,
-    pub project_skill_masks: Vec<ProjectSkillMask>,
-    pub project_skill_discovery: Option<ProjectSkillDiscovery>,
+    pub skill_warnings: Vec<crate::data::skill_warning::SkillWarning>,
     pub settings_skill_mounts: Vec<SettingsSkillMount>,
     pub mount_guard: Option<crate::data::mount_authority::MountSourceGuard>,
     pub output_redaction: crate::engine::auth::redaction::RedactionSet,
@@ -986,22 +982,6 @@ impl ResolvedContainerOptions {
             });
         }
         let expected = project_mounts(view.plan());
-        if let Some(discovery) = &self.project_skill_discovery {
-            discovery.verify(view, &self.project_skill_masks)?;
-        } else if self.agent_identity.is_some() {
-            return Err(SkillMaskRefusal::Changed.into());
-        }
-        for mask in &self.project_skill_masks {
-            mask.verify(view)?;
-            if mounts.iter().filter(|m| *m == mask.overlay()).count() != 1 {
-                return Err(bad("project skill mask is missing or duplicated"));
-            }
-        }
-        let is_mask = |mount: &OverlaySpec| {
-            self.project_skill_masks
-                .iter()
-                .any(|m| m.overlay() == mount)
-        };
         for required in &expected {
             let actual: Vec<_> = mounts
                 .iter()
@@ -1023,32 +1003,20 @@ impl ResolvedContainerOptions {
             // Only the plan's own repository mounts live under
             // `/workspace/repos`; any other mount there would look like an
             // unlisted repository (security review L11).
-            if a.container_path.starts_with("/workspace/repos")
-                && !expected.contains(a)
-                && !is_mask(a)
-            {
+            if a.container_path.starts_with("/workspace/repos") && !expected.contains(a) {
                 return Err(bad(
                     "only the project's repositories may be mounted under /workspace/repos",
                 ));
             }
             for b in mounts.iter().skip(i + 1) {
-                if a.container_path.starts_with(&b.container_path)
-                    || b.container_path.starts_with(&a.container_path)
+                if (a.container_path.starts_with(&b.container_path)
+                    || b.container_path.starts_with(&a.container_path))
+                    && !self
+                        .settings_skill_mounts
+                        .iter()
+                        .any(|pair| pair.allows(a, b))
                 {
-                    let masked_child = (is_mask(a)
-                        && expected.contains(b)
-                        && a.container_path.starts_with(&b.container_path))
-                        || (is_mask(b)
-                            && expected.contains(a)
-                            && b.container_path.starts_with(&a.container_path));
-                    if !masked_child
-                        && !self
-                            .settings_skill_mounts
-                            .iter()
-                            .any(|pair| pair.allows(a, b))
-                    {
-                        return Err(bad("project mount destinations overlap"));
-                    }
+                    return Err(bad("project mount destinations overlap"));
                 }
                 let ah =
                     std::fs::canonicalize(&a.host_path).unwrap_or_else(|_| a.host_path.clone());
@@ -1196,18 +1164,7 @@ impl ResolvedContainerOptions {
             }
             ContainerOption::ProgramStatus(config) => self.program_status = config,
             ContainerOption::RetainMountGuard(guard) => self.prompt_files.push(guard),
-            ContainerOption::ProjectSkillMask(mask) => {
-                self.overlays.push(mask.overlay().clone());
-                self.prompt_files.push(mask.guard().clone());
-                self.project_skill_masks.push(mask);
-            }
-            ContainerOption::ProjectSkillDiscovery(discovery) => {
-                if self.project_skill_discovery.replace(discovery).is_some() {
-                    return Err(ResolveError::Conflict(
-                        "duplicate project skill discovery".into(),
-                    ));
-                }
-            }
+            ContainerOption::SkillWarnings(warnings) => self.skill_warnings.extend(warnings),
             ContainerOption::SettingsSkillMount(pair) => self.settings_skill_mounts.push(pair),
             ContainerOption::Image(v) => self.image = Some(v),
             ContainerOption::Entrypoint(v) => self.entrypoint = Some(v),

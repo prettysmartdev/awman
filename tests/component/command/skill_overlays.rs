@@ -456,6 +456,355 @@ fn a_custom_agent_receives_library_skills_in_its_skills_dir_and_one_without_is_r
     s.finish();
 }
 
+/// Pull a second library, `zeta`, whose `alpha` skill shares a name with
+/// the `kpsh` library's.
+fn pull_zeta(f: &Fixture) -> std::path::PathBuf {
+    let library = SkillDirs::from_env(f.session.env(), None)
+        .unwrap()
+        .library_dir("zeta");
+    let dir = library.join("skills/alpha");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: alpha\ndescription: SENTINEL-BODY-0160\n---\n",
+    )
+    .unwrap();
+    write_library_meta(
+        &library,
+        &SkillLibraryMeta {
+            source: "https://github.com/example/zeta".into(),
+            owner: "example".into(),
+            repo: "zeta".into(),
+            subdir: "skills".into(),
+            sparse: false,
+        },
+    )
+    .unwrap();
+    library.to_path_buf()
+}
+
+/// `exec prompt` in a Default session with `overlays`; returns the result
+/// and the frontend's event log.
+async fn prompt_with(
+    f: &Fixture,
+    agent: &str,
+    overlays: &[&str],
+) -> (Result<(), CommandError>, String) {
+    let bus = EventBus::new(1024);
+    let mut log = bus.subscribe_log();
+    let frontend = ApiDispatchFrontend::new("exec prompt", &[], bus.sender());
+    let flags = ExecPromptCommandFlags {
+        prompt: Some("use the skills".into()),
+        session: SessionLaunchFlags {
+            overlay: overlays.iter().map(|o| o.to_string()).collect(),
+            ..session_flags(agent, true)
+        },
+        ..Default::default()
+    };
+    let result = ExecPromptCommand::new(flags, f.engines.clone(), f.session.clone())
+        .run_with_frontend(Box::new(frontend))
+        .await
+        .map(|_| ());
+    let mut output = String::new();
+    while let Ok(event) = log.try_recv() {
+        output.push_str(&serde_json::to_string(&event).unwrap());
+        output.push('\n');
+    }
+    (result, output)
+}
+
+fn reported_warning_count(output: &str, text: &str) -> usize {
+    use awman::data::execution_event::{EventPayload, ExecutionEvent};
+    output
+        .lines()
+        .map(|line| serde_json::from_str::<ExecutionEvent>(line).unwrap())
+        .filter(|event| {
+            matches!(&event.payload, EventPayload::StatusMessage { phase, message }
+                if phase == "warn" && message == text)
+        })
+        .count()
+}
+
+/// WI 0160, Default session: two libraries delivering one skill name launch
+/// with a deterministic winner (the lower library slug, whatever the overlay
+/// order) and a warning naming both, the winner and the fix. An explicit
+/// `skill(LIB/SKILL)` wins over a whole library.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_libraries_sharing_a_skill_name_warn_with_a_deterministic_winner() {
+    use awman::data::skill_warning::{
+        SkillOutcome, SkillResolution, SkillSourceKind, SkillWarningKind,
+    };
+    let s = support::sandbox(
+        "command::skill_overlays::two_libraries_sharing_a_skill_name_warn_with_a_deterministic_winner",
+    );
+    let f = fixture(&s, "skills-collide");
+    let zeta = pull_zeta(&f);
+    let kpsh = SkillDirs::from_env(f.session.env(), None)
+        .unwrap()
+        .library_dir("kpsh")
+        .to_path_buf();
+    for (overlays, winner, loser, explicit) in [
+        (["skill(kpsh)", "skill(zeta)"], &kpsh, &zeta, false),
+        (["skill(zeta)", "skill(kpsh)"], &kpsh, &zeta, false),
+        (["skill(kpsh)", "skill(zeta/alpha)"], &zeta, &kpsh, true),
+    ] {
+        let context = format!("{overlays:?}");
+        let (result, output) = prompt_with(&f, "codex", &overlays).await;
+        let launches = f.take_launches();
+        assert_eq!(launches.len(), 1, "{context}: {result:?}");
+        let launch = &launches[0];
+        let alpha = launch
+            .overlays
+            .iter()
+            .find(|m| m.container_path.ends_with(".codex/skills/alpha"))
+            .unwrap();
+        assert_eq!(
+            alpha.host_path,
+            winner.join("skills/alpha").canonicalize().unwrap(),
+            "{context}"
+        );
+        assert_eq!(
+            launch
+                .overlays
+                .iter()
+                .filter(|m| m.container_path == alpha.container_path)
+                .count(),
+            1
+        );
+        let collisions: Vec<_> = launch
+            .skill_warnings
+            .iter()
+            .filter(|w| w.kind == SkillWarningKind::DeliveredNameCollision)
+            .collect();
+        assert_eq!(
+            collisions.len(),
+            1,
+            "{context}: {:#?}",
+            launch.skill_warnings
+        );
+        let warning = collisions[0];
+        assert_eq!(warning.outcome, SkillOutcome::SubjectWins);
+        assert_eq!(warning.subject.skills, ["alpha"]);
+        assert_eq!(
+            warning.subject.path,
+            winner.join("skills/alpha").canonicalize().unwrap()
+        );
+        assert_eq!(
+            warning.other.as_ref().unwrap().path,
+            loser.join("skills/alpha").canonicalize().unwrap()
+        );
+        if explicit {
+            assert_eq!(
+                warning.subject.source,
+                SkillSourceKind::Overlay {
+                    reference: "zeta/alpha".into()
+                }
+            );
+            assert_eq!(
+                warning.resolution,
+                SkillResolution::ChangeSkillOverlay {
+                    reference: "zeta/alpha".into()
+                }
+            );
+        } else {
+            assert_eq!(
+                warning.subject.source,
+                SkillSourceKind::Library {
+                    library: "kpsh".into()
+                }
+            );
+            assert_eq!(warning.resolution, SkillResolution::RenameOrRemoveSkill);
+            assert!(warning
+                .text()
+                .contains("the library kpsh wins for this session"));
+        }
+        // Reported once, through the frontend, with names and paths only.
+        assert_eq!(
+            reported_warning_count(&output, &warning.text()),
+            1,
+            "{context}\n{output}"
+        );
+        assert!(!output.contains("SENTINEL-BODY-0160"), "{context}");
+        assert!(!warning.text().contains("SENTINEL-BODY-0160"));
+    }
+    s.finish();
+}
+
+/// WI 0160, Default session: an explicitly requested skill that the agent
+/// also discovers in the repository launches; the warning names both paths
+/// and says the agent's own precedence decides.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_default_session_skill_also_found_in_the_repository_warns_and_launches() {
+    use awman::data::skill_warning::{SkillOutcome, SkillSourceKind, SkillWarningKind};
+    let s = support::sandbox(
+        "command::skill_overlays::a_default_session_skill_also_found_in_the_repository_warns_and_launches",
+    );
+    let f = fixture(&s, "skills-repo");
+    let folder = f.session.git_root().join(".agents/skills");
+    std::fs::create_dir_all(folder.join("alpha")).unwrap();
+    std::fs::write(folder.join("alpha/SKILL.md"), "SENTINEL-BODY-0160").unwrap();
+    let home_skill = s.home().join(".codex/skills/alpha");
+    // Native settings copying is Unix-only. Exercise repository collisions
+    // everywhere, and prove the unsupported-copy refusal below on Windows.
+    if cfg!(unix) {
+        std::fs::create_dir_all(&home_skill).unwrap();
+        std::fs::write(home_skill.join("SKILL.md"), "NATIVE-SKILL-SENTINEL").unwrap();
+    }
+    // Parent folders are outside the mounted repository. Even a same-named
+    // skill there must neither warn nor be mounted into this session.
+    let outside = f
+        .session
+        .git_root()
+        .parent()
+        .unwrap()
+        .join(".agents/skills/beta");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("SKILL.md"), "OUTSIDE-REPO-SENTINEL").unwrap();
+    for reference in ["skill(kpsh)", "skill(kpsh/alpha)"] {
+        let (result, output) = prompt_with(&f, "codex", &[reference]).await;
+        let launches = f.take_launches();
+        assert_eq!(launches.len(), 1, "{result:?}");
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("captured by test runtime"));
+        let chosen = SkillDirs::from_env(f.session.env(), None)
+            .unwrap()
+            .library_dir("kpsh")
+            .join("skills/alpha")
+            .canonicalize()
+            .unwrap();
+        let mounted = launches[0]
+            .overlays
+            .iter()
+            .find(|m| m.container_path.ends_with(".codex/skills/alpha"))
+            .expect("the requested skill must actually be delivered");
+        assert_eq!(mounted.host_path, chosen);
+        assert_eq!(mounted.permission, OverlayPermission::ReadOnly);
+        for mount in &launches[0].overlays {
+            assert!(
+                !mount.container_path.starts_with("/workspace/.agents"),
+                "repository was hidden: {mount:?}"
+            );
+            assert!(
+                !mount.host_path.starts_with(outside.parent().unwrap()),
+                "parent skills were mounted: {mount:?}"
+            );
+            assert!(
+                !mount
+                    .host_path
+                    .to_string_lossy()
+                    .contains("awman-skill-mask"),
+                "{mount:?}"
+            );
+        }
+        let warning = launches[0]
+            .skill_warnings
+            .iter()
+            .find(|w| w.kind == SkillWarningKind::RepositoryDiscovery)
+            .unwrap_or_else(|| panic!("{:#?}", launches[0].skill_warnings));
+        assert_eq!(warning.outcome, SkillOutcome::AgentDecides);
+        assert_eq!(warning.subject.skills, ["alpha"]);
+        let other = warning.other.as_ref().unwrap();
+        assert_eq!(other.path, folder);
+        assert_eq!(other.skills, ["alpha"]);
+        assert!(matches!(
+            other.source,
+            SkillSourceKind::RepositoryDiscovery { declared: true, .. }
+        ));
+        let text = warning.text();
+        assert!(
+            text.contains("the agent's own precedence decides"),
+            "{text}"
+        );
+        assert!(text.contains(&folder.display().to_string()), "{text}");
+        assert_eq!(reported_warning_count(&output, &text), 1, "{output}");
+        assert!(!output.contains("SENTINEL-BODY-0160"));
+        assert!(!output.contains("OUTSIDE-REPO-SENTINEL"));
+        assert!(!output.contains("NATIVE-SKILL-SENTINEL"));
+        assert_eq!(
+            launches[0].skill_warnings.len(),
+            if cfg!(unix) { 2 } else { 1 },
+            "{:#?}",
+            launches[0].skill_warnings
+        );
+        assert!(text.contains("alpha"));
+        assert!(
+            text.contains("To resolve: rename or remove one of the two skills"),
+            "{text}"
+        );
+        assert_eq!(warning.subject.path, chosen);
+        if !cfg!(unix) {
+            continue;
+        }
+        let replaced = launches[0]
+            .skill_warnings
+            .iter()
+            .find(|w| w.kind == SkillWarningKind::AgentSettingsReplaced)
+            .expect("native replacement warning must reach the launch");
+        assert_eq!(replaced.subject.path, chosen);
+        assert_eq!(replaced.subject.skills, ["alpha"]);
+        assert_eq!(replaced.outcome, SkillOutcome::SubjectWins);
+        let native = replaced.other.as_ref().unwrap();
+        assert_eq!(native.path, home_skill);
+        assert_eq!(
+            native.source,
+            SkillSourceKind::AgentSettings {
+                agent: "codex".into()
+            }
+        );
+        let text = replaced.text();
+        assert!(text.contains("agent settings for codex"), "{text}");
+        assert!(text.contains(&home_skill.display().to_string()), "{text}");
+        assert!(
+            text.contains("wins for this session. To resolve:"),
+            "{text}"
+        );
+        assert_eq!(reported_warning_count(&output, &text), 1, "{output}");
+    }
+    // Repository folders alone, or names unrelated to the requested skill,
+    // do not generate Default-session collision warnings.
+    for overlays in [vec![], vec!["skill(kpsh/beta)"]] {
+        let (result, output) = prompt_with(&f, "codex", &overlays).await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("captured by test runtime"));
+        let launches = f.take_launches();
+        assert_eq!(launches.len(), 1);
+        assert!(
+            launches[0].skill_warnings.is_empty(),
+            "{:#?}",
+            launches[0].skill_warnings
+        );
+        assert!(!output.contains("skill collision:"), "{output}");
+    }
+    if !cfg!(unix) {
+        std::fs::create_dir_all(&home_skill).unwrap();
+        std::fs::write(home_skill.join("SKILL.md"), "NATIVE-SKILL-SENTINEL").unwrap();
+        for reference in ["skill(kpsh)", "skill(kpsh/alpha)"] {
+            let (result, _) = prompt_with(&f, "codex", &[reference]).await;
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    CommandError::Engine(EngineError::HostSettings { agent, relative, source })
+                        if agent == "codex" && relative == ".codex"
+                            && matches!(source.as_ref(), EngineError::Config(message)
+                                if message == "secure session config copying is unavailable on this platform")
+                ),
+                "{error:?}"
+            );
+            assert!(f.take_launches().is_empty());
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(home_skill.join("SKILL.md")).unwrap(),
+        "NATIVE-SKILL-SENTINEL"
+    );
+    s.finish();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_library_skill_linking_out_of_the_library_is_refused_and_one_skill_can_be_chosen() {

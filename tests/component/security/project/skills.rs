@@ -1,4 +1,5 @@
 //! Skills are copied from held no-follow handles, never from host aliases.
+//! Repository skill folders are inventoried for warnings and never masked.
 #[cfg(unix)]
 mod unix {
     use awman::data::{
@@ -7,8 +8,43 @@ mod unix {
     };
     use std::{fs, os::unix::fs::symlink};
 
+    /// Every mount beneath `/workspace/repos` is one of the plan's own
+    /// repository roots, and no mask carrier exists: awman never hides a
+    /// folder inside a repository (WI 0160).
+    fn assert_no_repository_masks(
+        launch: &awman::engine::container::options::ResolvedContainerOptions,
+        context: &str,
+    ) {
+        let view = launch.project_workspace.as_ref().expect("project launch");
+        let roots: Vec<_> = view
+            .plan()
+            .repos()
+            .iter()
+            .map(|repo| repo.guest_path.clone())
+            .collect();
+        for mount in &launch.overlays {
+            if mount.container_path.starts_with("/workspace/repos") {
+                assert!(
+                    roots.contains(&mount.container_path),
+                    "{context}: extra mount inside a repository: {mount:?}"
+                );
+            }
+            assert!(
+                !mount
+                    .host_path
+                    .to_string_lossy()
+                    .contains("awman-skill-mask"),
+                "{context}: mask carrier {mount:?}"
+            );
+        }
+    }
+
+    /// A skill folder in a sibling repository is visible to the agent and
+    /// reported, never masked; the working directory may even be inside it.
+    /// Only the plan's own mounts may sit beneath `/workspace/repos`, so a
+    /// forged extra mount there is still refused.
     #[test]
-    fn native_masks_revalidate_directory_identity_and_exact_mount_pairs() {
+    fn repository_skill_folders_are_reported_never_masked_and_extra_repo_mounts_stay_refused() {
         use crate::command::project::journeys::World;
         use awman::{
             command::{
@@ -18,14 +54,19 @@ mod unix {
                     session::{BindingAuthorizer, ProjectSessionBinder},
                 },
             },
-            data::{project::SetupSource, session::AgentName, workspace::WorkspaceAccess},
+            data::{
+                project::SetupSource,
+                session::AgentName,
+                skill_warning::{SkillOutcome, SkillSourceKind, SkillWarningKind},
+                workspace::WorkspaceAccess,
+            },
             engine::{
                 agent::AgentRunOptions,
-                container::options::{OverlayPermission, ResolvedContainerOptions},
+                container::options::{OverlayPermission, OverlaySpec, ResolvedContainerOptions},
             },
         };
-        let w = World::new("security::project::skills::unix::native_masks_revalidate_directory_identity_and_exact_mount_pairs");
-        let project = w.create("Masks", SetupSource::Project);
+        let w = World::new("security::project::skills::unix::repository_skill_folders_are_reported_never_masked_and_extra_repo_mounts_stay_refused");
+        let project = w.create("Visible", SetupSource::Project);
         let mut session = w.tab(project.metadata.id, None, None);
         ProjectSessionBinder::new(&w.store(), &w.git())
             .with_env(&w.env)
@@ -33,7 +74,7 @@ mod unix {
             .unwrap();
         let source = w.web.join(".agents/skills");
         fs::create_dir_all(source.join("unselected")).unwrap();
-        fs::write(source.join("unselected/SKILL.md"), "unselected").unwrap();
+        fs::write(source.join("unselected/SKILL.md"), "SENTINEL-BODY-0160").unwrap();
         let engines = Engines::for_env(w.env.clone()).unwrap();
         let agent = AgentName::new("codex").unwrap();
         let plan = resolve_launch_plan(
@@ -48,115 +89,72 @@ mod unix {
             },
         )
         .unwrap();
-        let options = engines
-            .agent_engine
-            .build_options(
-                &session,
-                &agent,
-                &AgentRunOptions {
-                    workspace_plan: plan.clone(),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        let error = engines
-            .agent_engine
-            .build_options(
-                &session,
-                &agent,
-                &AgentRunOptions {
-                    workspace_plan: plan,
-                    working_dir_override: Some("/workspace/repos/web/.agents/skills".into()),
-                    ..Default::default()
-                },
-            )
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("skill_delivery_unsupported") && error.contains("working directory"),
-            "{error}"
-        );
-        let launch = ResolvedContainerOptions::resolve_in(options, &w.env).unwrap();
-        let validate = |options: &ResolvedContainerOptions| {
-            options.validate_project_workspace(options.project_workspace.as_ref().unwrap())
-        };
-        validate(&launch).unwrap();
-        // An absent discovery location needs a final check too: another
-        // process can create it while image/build preparation is in flight.
-        let late = w.api.join(".agents/skills");
-        fs::create_dir_all(late.join("injected")).unwrap();
-        fs::write(late.join("injected/SKILL.md"), "not selected").unwrap();
-        let late_refused = validate(&launch).is_err();
-        fs::remove_dir_all(&late).unwrap();
-        assert!(late_refused, "new secondary native discovery directory");
-        let index = launch
-            .overlays
-            .iter()
-            .position(|m| {
-                m.container_path == std::path::Path::new("/workspace/repos/web/.agents/skills")
-            })
-            .unwrap();
-        for mutation in 0..7 {
-            let mut forged = launch.clone();
-            match mutation {
-                0 => forged.overlays[index].permission = OverlayPermission::ReadWrite,
-                1 => forged.overlays[index].container_path.push("other"),
-                2 => {
-                    let mount = forged.overlays[index].clone();
-                    forged.overlays.push(mount);
-                }
-                3 => {
-                    forged.overlays.remove(index);
-                }
-                4 => forged.overlays[index].host_path = source.clone(),
-                5 => forged.project_skill_discovery = None,
-                _ => {
-                    forged.project_skill_masks.clear();
-                    forged.overlays.remove(index);
-                }
-            }
-            assert!(validate(&forged).is_err(), "mask mutation {mutation}");
-        }
-        // Replacement by a real empty directory is a source change too; it
-        // must not pass merely because no symlink or extra file is present.
-        let carrier = &launch.overlays[index].host_path;
-        fs::write(carrier.join("injected"), "not empty").unwrap();
-        assert!(validate(&launch).is_err(), "nonempty mask carrier");
-        fs::remove_file(carrier.join("injected")).unwrap();
-        let saved_carrier = carrier.with_extension("saved");
-        fs::rename(carrier, &saved_carrier).unwrap();
-        fs::create_dir(carrier).unwrap();
-        let carrier_refused = validate(&launch).is_err();
-        fs::remove_dir(carrier).unwrap();
-        symlink(&saved_carrier, carrier).unwrap();
-        let carrier_link_refused = validate(&launch).is_err();
-        fs::remove_file(carrier).unwrap();
-        fs::rename(&saved_carrier, carrier).unwrap();
-        let ancestor = w.web.join(".agents");
-        for destination in [&source, &ancestor] {
-            let saved = destination.with_extension("saved");
-            fs::rename(destination, &saved).unwrap();
-            fs::create_dir_all(&source).unwrap();
-            let refused = validate(&launch).is_err();
-            fs::remove_dir_all(destination).unwrap();
-            fs::rename(&saved, destination).unwrap();
+        for cwd in [None, Some("/workspace/repos/web/.agents/skills")] {
+            let options = engines
+                .agent_engine
+                .build_options(
+                    &session,
+                    &agent,
+                    &AgentRunOptions {
+                        workspace_plan: plan.clone(),
+                        working_dir_override: cwd.map(Into::into),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{cwd:?}: {e}"));
+            let launch = ResolvedContainerOptions::resolve_in(options, &w.env).unwrap();
+            let validate = |options: &ResolvedContainerOptions| {
+                options.validate_project_workspace(options.project_workspace.as_ref().unwrap())
+            };
+            validate(&launch).unwrap();
+            assert_no_repository_masks(&launch, &format!("{cwd:?}"));
+            let warning = launch
+                .skill_warnings
+                .iter()
+                .find(|w| {
+                    w.kind == SkillWarningKind::RepositoryDiscovery
+                        && w.other.as_ref().is_some_and(|o| o.path == source)
+                })
+                .unwrap_or_else(|| panic!("{cwd:?}: {:?}", launch.skill_warnings));
+            assert_eq!(warning.outcome, SkillOutcome::AgentDecides);
             assert!(
-                refused,
-                "replaced native directory {}",
-                destination.display()
+                matches!(
+                    &warning.other.as_ref().unwrap().source,
+                    SkillSourceKind::RepositoryDiscovery { repository, declared: true }
+                        if repository == "web"
+                ),
+                "{warning:?}"
+            );
+            let text = warning.text();
+            assert!(
+                text.contains("the agent's own precedence decides"),
+                "{text}"
+            );
+            assert!(text.contains(&source.display().to_string()), "{text}");
+            assert!(text.contains("To resolve:"), "{text}");
+            assert!(!text.contains("SENTINEL-BODY-0160"), "{text}");
+            let mut forged = launch.clone();
+            forged.overlays.push(OverlaySpec {
+                host_path: w.s.work().to_path_buf(),
+                container_path: "/workspace/repos/web/.agents/skills".into(),
+                permission: OverlayPermission::ReadOnly,
+            });
+            assert!(
+                validate(&forged).is_err(),
+                "{cwd:?}: forged repository mount"
             );
         }
-        validate(&launch).unwrap();
-        assert!(carrier_refused, "replaced private empty mask carrier");
-        assert!(carrier_link_refused, "symlinked private empty mask carrier");
         assert_eq!(
             fs::read_to_string(source.join("unselected/SKILL.md")).unwrap(),
-            "unselected"
+            "SENTINEL-BODY-0160"
         );
     }
 
+    /// A discovery folder (or a link) created after the options were built
+    /// never fails the final validation, for a known or an undeclared
+    /// adapter: the inventory is advisory and nothing was sealed.
     #[test]
-    fn late_discovery_is_refused_for_empty_selection_and_unknown_adapters() {
+    fn late_discovery_never_refuses_a_launch_for_known_or_undeclared_adapters() {
         use crate::command::project::journeys::World;
         use awman::{
             command::{
@@ -172,7 +170,7 @@ mod unix {
                 container::options::ResolvedContainerOptions,
             },
         };
-        let w = World::new("security::project::skills::unix::late_discovery_is_refused_for_empty_selection_and_unknown_adapters");
+        let w = World::new("security::project::skills::unix::late_discovery_never_refuses_a_launch_for_known_or_undeclared_adapters");
         let project = w.create("Empty", SetupSource::Project);
         let path = project.dir.join(".awman/agents/reviewer.toml");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -212,7 +210,7 @@ mod unix {
                 )
                 .unwrap();
             let launch = ResolvedContainerOptions::resolve_in(options, &w.env).unwrap();
-            assert!(launch.project_skill_masks.is_empty());
+            assert_no_repository_masks(&launch, agent.as_str());
             let validate =
                 || launch.validate_project_workspace(launch.project_workspace.as_ref().unwrap());
             validate().unwrap();
@@ -220,15 +218,15 @@ mod unix {
                 let late = root.join(".agents/skills");
                 fs::create_dir_all(late.join("injected")).unwrap();
                 fs::write(late.join("injected/SKILL.md"), "unselected").unwrap();
-                let refused = validate().is_err();
+                let created = validate();
                 fs::remove_dir_all(&late).unwrap();
-                assert!(refused, "{agent}: newly created {}", late.display());
-                // No-follow still applies to newly appearing paths.
+                created
+                    .unwrap_or_else(|e| panic!("{agent}: newly created {}: {e}", late.display()));
+                // Links are never followed, and never refuse either.
                 symlink(w.s.home(), &late).unwrap();
-                let link_refused = validate().is_err();
+                let linked = validate();
                 fs::remove_file(&late).unwrap();
-                assert!(link_refused, "{agent}: symlink {}", late.display());
-                validate().unwrap();
+                linked.unwrap_or_else(|e| panic!("{agent}: symlink {}: {e}", late.display()));
             }
         }
     }

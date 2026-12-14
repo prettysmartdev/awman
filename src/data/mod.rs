@@ -113,3 +113,5 @@ pub mod automation_records;
 pub mod automation_store;
 
 pub mod project;
+
+pub mod skill_warning;

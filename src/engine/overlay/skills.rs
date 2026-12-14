@@ -7,6 +7,28 @@
 //! `overlay`, so it reaches `OverlayEngine`'s private items unchanged.
 
 use super::*;
+use crate::data::skill_warning::*;
+
+/// Native delivery plus the structured notices and original source paths.
+#[derive(Debug, Default)]
+pub struct SkillDelivery {
+    pub overlays: Vec<OverlaySpec>,
+    pub warnings: Vec<SkillWarning>,
+    pub sources: Vec<SkillSide>,
+}
+
+fn validate_native_skill_path(path: &str) -> Result<(), EngineError> {
+    if path.is_empty()
+        || !Path::new(path)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err(EngineError::Config(
+            "skill_delivery_unsupported: invalid native skill directory".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Whether a reviewed lease skill resolves using the normal mount search order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,7 +144,7 @@ impl OverlayEngine {
     /// `skill(*)` delivers each hand-authored global skill; `skill(LIB)`
     /// delivers each skill of a pulled library under its own name, and
     /// `skill(LIB/SKILL)` that one skill. Two different skills that would
-    /// land on the same name are refused, never silently shadowed. Named
+    /// land on the same name produce a warning with a deterministic winner. Named
     /// projects use [`Self::resolved_skill_overlays`] instead.
     pub(crate) fn skill_overlays_for_with_env(
         &self,
@@ -132,14 +154,17 @@ impl OverlayEngine {
         include_all: bool,
         names: &[String],
         container_home_override: &Option<String>,
-    ) -> Result<Vec<OverlaySpec>, EngineError> {
+    ) -> Result<SkillDelivery, EngineError> {
+        use crate::data::fs::skill_dirs::{delivered_collision, skill_precedence};
+        let mut delivery = SkillDelivery::default();
         if !include_all && names.is_empty() {
-            return Ok(vec![]);
+            return Ok(delivery);
         }
         let dirs = crate::data::fs::skill_dirs::SkillDirs::from_env(env, None)
             .map_err(EngineError::Data)?;
         let global = dirs.global_dir();
         let mut skills = Vec::new();
+        let libraries = dirs.list_libraries();
         if include_all {
             // The managed `.library` (a dot entry) is never part of `*`.
             skills.extend(skill_children(&global, &global, None)?);
@@ -148,50 +173,69 @@ impl OverlayEngine {
             skills.extend(named_skill_sources(&dirs, name)?);
         }
         if skills.is_empty() {
+            // `skill(*)` with no hand-authored skills has nothing to deliver.
             tracing::warn!(
                 path = %global.display(),
                 "no global skills; skill(*) mounts nothing"
             );
-            return Ok(vec![]);
+            return Ok(delivery);
         }
-        let Some(native) = definition.and_then(|def| def.skills_mount.as_deref()) else {
-            return Err(EngineError::Config(format!(
-                "skill_delivery_unsupported: agent '{}' has no native skills directory, so its \
-                 skill() overlays cannot be delivered; remove the skill() overlay, or set \
-                 skills_dir in a custom agent definition",
-                agent.as_str()
-            )));
-        };
+        let native = definition.and_then(|def| def.skills_mount.as_deref()).ok_or_else(|| EngineError::Config(format!("skill_delivery_unsupported: agent '{agent}' has no native skills directory; remove the skill() overlay, or set settings.skills_dir in its definition")))?;
+        validate_native_skill_path(native)?;
+        // Exact requests beat bulk; global plain skills then beat libraries;
+        // two libraries are ordered by slug. One canonical source reached
+        // more than once is one candidate, regardless of overlay order.
+        skills.sort_by_key(|skill| {
+            skill_precedence(
+                false,
+                names.contains(&skill.reference),
+                skill.library.as_deref(),
+            )
+        });
         let container_home = container_home_override
             .clone()
             .unwrap_or_else(|| crate::engine::container::DEFAULT_CONTAINER_HOME.into());
-        let destination = Path::new(&container_home).join(native.trim_start_matches('/'));
-        // Flat name -> (reference that delivered it, canonical source).
-        let mut delivered: std::collections::BTreeMap<String, (String, PathBuf)> =
-            Default::default();
+        let destination = Path::new(&container_home).join(native);
+        let mut delivered: std::collections::BTreeMap<String, DefaultSkill> = Default::default();
+        let mut seen = std::collections::BTreeSet::new();
         for skill in skills {
-            match delivered.get(&skill.name) {
-                Some((_, source)) if *source == skill.source => {}
-                Some((other, _)) => {
-                    return Err(EngineError::Config(format!(
-                        "skill name collision: '{}' is delivered by both skill({other}) and \
-                         skill({}); an agent sees one skill per name, so request only one of them",
-                        skill.name, skill.reference
-                    )));
-                }
-                None => {
-                    delivered.insert(skill.name, (skill.reference, skill.source));
+            if !seen.insert((skill.name.clone(), skill.source.clone())) {
+                continue;
+            }
+            if let Some(winner) = delivered.get(&skill.name) {
+                delivery
+                    .warnings
+                    .push(delivered_collision(winner.side(names), skill.side(names)));
+            } else {
+                delivered.insert(skill.name.clone(), skill);
+            }
+        }
+        for library in libraries {
+            // A plain skill shadows a whole library only when the library
+            // was requested by name; `*` never includes libraries.
+            if names.contains(&library) && global.join(&library).exists() {
+                if let Some(winner) = delivered.get(&library) {
+                    delivery.warnings.push(delivered_collision(
+                        winner.side(names),
+                        SkillSide::folder(
+                            dirs.library_dir(&library).as_path(),
+                            SkillSourceKind::Library {
+                                library: library.clone(),
+                            },
+                        ),
+                    ));
                 }
             }
         }
-        Ok(delivered
-            .into_iter()
-            .map(|(name, (_, source))| OverlaySpec {
-                host_path: source,
+        for (name, skill) in delivered {
+            delivery.sources.push(skill.side(names));
+            delivery.overlays.push(OverlaySpec {
+                host_path: skill.source,
                 container_path: destination.join(name),
                 permission: OverlayPermission::ReadOnly,
-            })
-            .collect())
+            });
+        }
+        Ok(delivery)
     }
 
     /// Named-project delivery. Both stdio and ACP use this native-directory
@@ -205,33 +249,49 @@ impl OverlayEngine {
         include_all: bool,
         names: &[String],
         container_home_override: &Option<String>,
-    ) -> Result<Vec<OverlaySpec>, EngineError> {
+    ) -> Result<SkillDelivery, EngineError> {
         let resolved = dirs
             .resolve(include_all, names)
             .map_err(EngineError::Data)?;
-        if resolved.files.is_empty()
-            && (dirs.repo_dir().is_none()
-                || definition.is_some_and(|def| def.skills_mount.is_none()))
-        {
-            return Ok(vec![]);
+        let mut delivery = SkillDelivery {
+            warnings: resolved.warnings,
+            sources: resolved.origins.into_values().collect(),
+            ..Default::default()
+        };
+        let Some(rel) = definition.and_then(|def| def.skills_mount.as_deref()) else {
+            // A named skill always resolves (or failed above). `skill(*)`
+            // is refused only when it actually requested something to
+            // deliver; with no global skills it has nothing to deliver.
+            let requested = !names.is_empty()
+                || (include_all
+                    && delivery
+                        .sources
+                        .iter()
+                        .any(|side| side.source != SkillSourceKind::SelectedSetup));
+            if requested {
+                return Err(EngineError::Config(format!(
+                    "skill_delivery_unsupported: {agent} has no native skill directory"
+                )));
+            }
+            if !resolved.files.is_empty() {
+                delivery.warnings.push(SkillWarning::notice(
+                    SkillWarningKind::NoNativeSkillsDirectory,
+                    SkillSide::folder(
+                        dirs.repo_dir().unwrap_or_default(),
+                        SkillSourceKind::SelectedSetup,
+                    ),
+                    SkillResolution::SetSkillsDir {
+                        agent: agent.to_string(),
+                    },
+                ));
+            }
+            delivery.sources.clear();
+            return Ok(delivery);
+        };
+        if resolved.files.is_empty() && dirs.repo_dir().is_none() {
+            return Ok(delivery);
         }
-        let rel = definition
-            .and_then(|def| def.skills_mount.as_deref())
-            .ok_or_else(|| {
-                EngineError::Config(format!(
-                    "skill_delivery_unsupported: {} has no native skill directory",
-                    agent.as_str()
-                ))
-            })?;
-        if rel.is_empty()
-            || !Path::new(rel)
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-        {
-            return Err(EngineError::Config(
-                "skill_delivery_unsupported: invalid native skill directory".into(),
-            ));
-        }
+        validate_native_skill_path(rel)?;
         let container_home = container_home_override
             .clone()
             .unwrap_or_else(|| crate::engine::container::DEFAULT_CONTAINER_HOME.into());
@@ -252,11 +312,12 @@ impl OverlayEngine {
             .lock()
             .map_err(|_| EngineError::Config("skill carrier lock unavailable".into()))?
             .insert(host_path.clone(), guard);
-        Ok(vec![OverlaySpec {
+        delivery.overlays.push(OverlaySpec {
             host_path,
             container_path: Path::new(&container_home).join(rel),
             permission: OverlayPermission::ReadOnly,
-        }])
+        });
+        Ok(delivery)
     }
 
     /// Hand the carrier's ownership to the launch that mounts it (runtime
@@ -288,9 +349,31 @@ impl OverlayEngine {
 /// canonical directory its confinement check approved (mounted exactly, so
 /// an entry swapped for a link after the check is not followed).
 struct DefaultSkill {
+    library: Option<String>,
     name: String,
     reference: String,
     source: PathBuf,
+}
+
+impl DefaultSkill {
+    fn side(&self, names: &[String]) -> SkillSide {
+        let source = if names.contains(&self.reference) {
+            SkillSourceKind::Overlay {
+                reference: self.reference.clone(),
+            }
+        } else if let Some(library) = &self.library {
+            SkillSourceKind::Library {
+                library: library.clone(),
+            }
+        } else {
+            SkillSourceKind::Global
+        };
+        SkillSide {
+            skills: vec![self.name.clone()],
+            path: self.source.clone(),
+            source,
+        }
+    }
 }
 
 /// The skill directories `name` (a `skill()` reference) delivers.
@@ -402,6 +485,11 @@ fn checked_skill(
     }
     let source = path.canonicalize().map_err(|e| EngineError::io(path, e))?;
     Ok(Some(DefaultSkill {
+        library: confine
+            .parent()
+            .filter(|parent| parent.file_name().is_some_and(|name| name == ".library"))
+            .and_then(|_| confine.file_name())
+            .map(|name| name.to_string_lossy().into_owned()),
         name: name.to_owned(),
         reference: reference.to_owned(),
         source,
@@ -556,6 +644,137 @@ mod lease_skill_tests {
         assert_eq!(
             OverlayEngine::lease_skill_status(&env, "escape"),
             SkillStatus::Missing
+        );
+    }
+}
+
+/// Host skills are inspected by path only; no skill bodies enter a notice.
+pub(super) fn host_skill_warnings(
+    env: &crate::data::config::env::EnvSnapshot,
+    definition: &AgentDefinition,
+    agent: &AgentName,
+    sources: &[SkillSide],
+) -> Vec<SkillWarning> {
+    use crate::data::fs::skill_dirs::host_skill_exists;
+    let Some(home) = env.home_dir() else {
+        return Vec::new();
+    };
+    let mut paths: std::collections::BTreeSet<&str> =
+        definition.skills_mount.as_deref().into_iter().collect();
+    if let Some(spec) = &definition.host_settings {
+        paths.extend(spec.skill_paths.iter().map(String::as_str));
+    }
+    let mut warnings = Vec::new();
+    for source in sources {
+        for name in &source.skills {
+            for native in &paths {
+                let relative = Path::new(native).join(name);
+                if host_skill_exists(&home, &relative) {
+                    warnings.push(SkillWarning {
+                        kind: SkillWarningKind::AgentSettingsReplaced,
+                        subject: source.clone(),
+                        other: Some(SkillSide {
+                            skills: vec![name.clone()],
+                            path: home.join(relative),
+                            source: SkillSourceKind::AgentSettings {
+                                agent: agent.to_string(),
+                            },
+                        }),
+                        outcome: SkillOutcome::SubjectWins,
+                        resolution: match &source.source {
+                            SkillSourceKind::Overlay { reference } => {
+                                SkillResolution::ChangeSkillOverlay {
+                                    reference: reference.clone(),
+                                }
+                            }
+                            _ => SkillResolution::RenameOrRemoveSkill,
+                        },
+                    });
+                }
+            }
+        }
+    }
+    warnings
+}
+
+#[cfg(test)]
+mod default_delivery_tests {
+    use super::*;
+    use crate::data::fs::skill_library::{write_library_meta, SkillLibraryMeta};
+
+    fn skill(dir: &Path, body: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), body).unwrap();
+    }
+
+    /// `skill(*)` delivers hand-authored skills only, and with none it has
+    /// nothing to deliver, so an agent without a skills directory is not
+    /// refused for it. A library is delivered only when named.
+    #[test]
+    fn bulk_requests_never_include_libraries_and_empty_bulk_needs_no_native_dir() {
+        let sandbox = awman_test_support::TestSandbox::for_test(awman_test_support::TestCase::component("engine::overlay::skills::default_delivery_tests::bulk_requests_never_include_libraries_and_empty_bulk_needs_no_native_dir"));
+        let env = crate::data::config::env::EnvSnapshot::with_overrides([(
+            "AWMAN_HOME",
+            sandbox.root().join("data").to_string_lossy().into_owned(),
+        )]);
+        let dirs = crate::data::fs::skill_dirs::SkillDirs::from_env(&env, None).unwrap();
+        let library = dirs.library_dir("team");
+        skill(&library.join("skills/review"), "library");
+        write_library_meta(
+            &library,
+            &SkillLibraryMeta {
+                source: "https://example.com/o/r".into(),
+                owner: "o".into(),
+                repo: "r".into(),
+                subdir: "skills".into(),
+                sparse: true,
+            },
+        )
+        .unwrap();
+        let engine = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(sandbox.home()));
+        let agent = AgentName::new("custom").unwrap();
+        let mut definition = crate::engine::agent::first_party::first_party("codex").unwrap();
+        definition.skills_mount = None;
+        let home = Some("/home/agent".to_string());
+        let empty = engine
+            .skill_overlays_for_with_env(&env, Some(&definition), &agent, true, &[], &home)
+            .unwrap();
+        assert!(empty.overlays.is_empty() && empty.warnings.is_empty());
+        let refused = engine
+            .skill_overlays_for_with_env(
+                &env,
+                Some(&definition),
+                &agent,
+                false,
+                &["team".into()],
+                &home,
+            )
+            .unwrap_err();
+        assert!(refused.to_string().contains("skill_delivery_unsupported"));
+
+        let codex = crate::engine::agent::first_party::first_party("codex").unwrap();
+        skill(&dirs.global_dir().join("plain"), "plain");
+        // A plain skill named like the library shadows it only when the
+        // library is requested by name.
+        skill(&dirs.global_dir().join("team"), "plain team");
+        let bulk = engine
+            .skill_overlays_for_with_env(&env, Some(&codex), &agent, true, &[], &home)
+            .unwrap();
+        let names: Vec<_> = bulk
+            .overlays
+            .iter()
+            .map(|m| m.container_path.file_name().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["plain", "team"]);
+        assert!(bulk.warnings.is_empty(), "{:?}", bulk.warnings);
+        let named = engine
+            .skill_overlays_for_with_env(&env, Some(&codex), &agent, true, &["team".into()], &home)
+            .unwrap();
+        assert_eq!(named.overlays.len(), 2);
+        assert_eq!(named.warnings.len(), 1);
+        assert_eq!(
+            named.warnings[0].kind,
+            SkillWarningKind::DeliveredNameCollision
         );
     }
 }

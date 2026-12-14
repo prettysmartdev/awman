@@ -116,14 +116,14 @@ overlays = ["env(GITHUB_TOKEN)"]
 
 ### `skill(*)`
 
-Mounts all hand-authored global awman skills into the agent container. Pulled libraries are not implicitly included by this wildcard; choose them explicitly with `skill(LIBRARY)` or `skill(LIBRARY/SKILL)`.
+Mounts hand-authored global awman skills into the agent container. In a Default session, choose pulled libraries explicitly with `skill(LIBRARY)` or `skill(LIBRARY/SKILL)`. In a named project, this wildcard also includes pulled library skills.
 
 **Syntax:**
 ```
 skill(*)
 ```
 
-This makes every hand-authored skill in `~/.awman/skills/` (each directory with a `SKILL.md`) available inside the container. Each skill is mounted on its own into the agent's skills directory; other files in `~/.awman/skills/` are not. Pulled libraries live below `.library/` and are opt-in. You can combine them with the wildcard, for example `skill(*), skill(superpowers)`.
+This makes every hand-authored skill in `~/.awman/skills/` (each directory with a `SKILL.md`) available inside the container. Each delivered skill appears under its own name in the agent's skills directory; unrelated files outside skill folders are not included. Pulled libraries are stored below `.library/`. In a Default session, add their references explicitly, for example `skill(*), skill(superpowers)`.
 
 ### `skill(name)`
 
@@ -153,13 +153,13 @@ skill(lint), skill(review)
 
 `skill(superpowers)` mounts every skill in the pulled library. `skill(superpowers/brainstorming)` mounts only the `brainstorming` skill from that library. Each skill appears in the agent's skills directory under its own name. For example, Claude sees `~/.claude/skills/brainstorming/SKILL.md`, not `~/.claude/skills/superpowers/brainstorming/`, because agents only discover skills at that depth. A hand-authored skill takes precedence when it has the same name as a pulled library, so `~/.awman/skills/superpowers/` wins over `~/.awman/skills/.library/superpowers/`.
 
-An agent can see only one skill per name. If two of the skills you request share a name, for example a hand-authored `review` and `skill(team)` where the `team` library also has a `review`, the launch is refused with `skill name collision` and names both. Request only one of them. In a named project, a skill from the project's own setup still replaces a global skill with the same name.
+awman delivers one skill per name. If two of the skills you request share a name, for example a hand-authored `review` and `skill(team)` where the `team` library also has a `review`, the launch goes ahead: awman delivers one and warns you which was left out. A skill you named beats one that arrived through `skill(*)` or a whole library, a hand-authored skill beats a library skill, and between two libraries the one whose name sorts first wins. A skill you request also replaces a same-named skill in the agent's own skills folder for that session, with a warning. See [Skill collisions and warnings](03-agent-sessions.md#skill-collisions-and-warnings).
 
-**Which skills a named project delivers.** A project launch delivers skills from exactly one selected setup source: `<primary>/.claude/skills` for primary-repository setup, or `<project>/.awman/skills` for project-owned setup, automatically. Global skills are added only by `skill(*)` or a named `skill()`. A selected skill replaces the whole same-named global skill, helpers included, and a plain global skill takes precedence over a same-named library skill. Primary and secondary repositories may contain skill folders, but they are not automatically merged sources: mounting a repository never contributes its skills, and a secondary repository is never searched. For the built-in agents, awman hides competing skill folders in the mounted repositories from the agent for that session without changing them. A custom agent whose discovery folders awman cannot know is refused with an explanation instead. See [Skills in a project](03-agent-sessions.md#skills-in-a-project).
+**Which skills a named project delivers.** A project launch delivers the skills of one selected setup source automatically: `<project>/.awman/skills` for project-owned setup, or a folder of the primary repository for primary-repository setup (`skills.setupDir`, then the folders the agent scans, then `.agents/skills`). Global skills are added only by `skill(*)` or a named `skill()`. A selected setup skill replaces the whole same-named global or library skill, helpers included, with a warning. A secondary repository is never selected as a source, but your repositories are mounted unchanged, so an agent may still discover skill folders in any of them. See [Skills in a project](03-agent-sessions.md#skills-in-a-project).
 
 A skill directory that is a link to somewhere outside `~/.awman/skills/` (or, for a library skill, outside that library) is refused rather than followed.
 
-The agent must have a skills directory. Every builtin agent does. A [custom agent](15-custom-agents.md) needs `skills_dir`. Without one, a launch that requests skills is refused with `skill_delivery_unsupported`. The exception is `skill(*)` when you have no hand-authored skills, because then there is nothing to deliver.
+To receive skills you request, the agent must have a skills directory. Every builtin agent does. A [custom agent](15-custom-agents.md) needs `skills_dir`. Without one, a launch that requests skills is refused with a message saying the agent has no native skill directory. An empty `skill(*)` request needs no skills directory. In a Default session that means no hand-authored global skills; in a named project it means no global or library skills to deliver. A project's automatic setup skills are skipped with a warning, including alongside `skill(*)` when no global or library skills remain to deliver.
 
 Pulled libraries and their skills are read from `~/.awman/skills/.library/<library>/`, using the subdirectory selected when the library was pulled. A named skill that cannot be found is reported before the container launches. Names can contain at most one `/`; `skill(a/b/c)` is rejected with `skill(name) supports at most one '/' (library/skill); got 'a/b/c'`. Each part of the name must be a plain directory name: empty, `.` and `..` parts (as in `skill(superpowers/..)`) are rejected with `skill(name) segments must not be empty, '.' or '..'`.
 
@@ -285,9 +285,11 @@ Different host paths mapped to the **same container path** are both passed to th
 ### Skills overlays
 
 Skills use **union/additive** semantics:
-- If *any* source specifies `skill(*)`, all hand-authored global skills are mounted; pulled libraries still require an explicit library or library/skill reference.
+- If *any* source specifies `skill(*)`, all hand-authored global skills are mounted. In a Default session, pulled libraries require an explicit library or library/skill reference. In a named project, `skill(*)` also includes pulled library skills, with the same collision precedence as named requests.
 - Named skills from all sources are accumulated. If global config specifies `skill(foo)` and a per-step overlay specifies `skill(bar)`, both `foo` and `bar` are mounted.
 - When `skill(*)` is active from any source, named hand-authored skills are already included; named pulled libraries and library skills are still mounted alongside them.
+
+Requested skills that share a name never stop a launch; see [Skill collisions and warnings](03-agent-sessions.md#skill-collisions-and-warnings).
 
 If a session needs a pulled library, use its explicit `skill(library)` or `skill(library/skill)` reference instead of relying on `skill(*)`.
 
@@ -947,6 +949,7 @@ If you see this error for a path that should exist, check:
 - Is `skill(*)` or `skill(skillname)` configured?
 - For a hand-authored skill, does it exist in `~/.awman/skills/<name>/`?
 - For a pulled library, does it exist in `~/.awman/skills/.library/<library>/` and is the requested library or library/skill name correct?
+- Check the launch warnings: another skill with the same name may have [taken its place](03-agent-sessions.md#skill-collisions-and-warnings).
 - Check the full Docker command printed before the session — it should include `-v` mounts for each skill.
 
 ### Git operations failing with "Permission denied"
