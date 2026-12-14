@@ -2,7 +2,7 @@
 //!
 //! Sandboxes are named `security::project::editor_authority::<test name>`.
 //!
-//! The browser's batch save cannot carry owner-only configuration, approval
+//! A non-owner's batch save cannot carry owner-only configuration, approval
 //! or deletion; observers mutate nothing; non-owner reads are filtered; and
 //! the action projection offers nothing the operation would refuse.
 use crate::support;
@@ -10,6 +10,7 @@ use awman::command::project::approval_diff::ApprovalReview;
 use awman::command::project::editor::{candidate_from_baseline, ProjectEditor};
 use awman::command::project::ops::*;
 use awman::command::project::session::BindingAuthorizer;
+use awman::command::session_create::SessionCreatePolicy;
 use awman::data::config::EnvSnapshot;
 use awman::data::project::ProjectErrorCode;
 use awman::data::project::*;
@@ -24,6 +25,8 @@ struct Fixture {
     git: GitEngine,
     store: ProjectStore,
     roots: Vec<PathBuf>,
+    /// An API worker policy that admits every binding of the project.
+    policy: SessionCreatePolicy,
     record: ProjectRecord,
 }
 
@@ -60,20 +63,28 @@ impl Fixture {
             })
             .unwrap()
             .record;
+        let policy =
+            SessionCreatePolicy::new(vec![api.clone(), web.clone()], s.work().join("clones"));
         Self {
             s,
             env,
             git,
             store,
             roots: vec![api, web],
+            policy,
             record,
         }
     }
     fn ops<'a>(&'a self, authorizer: BindingAuthorizer<'a>) -> ProjectOperations<'a> {
         ProjectOperations::new(&self.store, &self.git, &self.env, authorizer)
     }
-    fn browser(&self) -> ProjectOperations<'_> {
-        self.ops(BindingAuthorizer::LaunchContext { roots: &self.roots })
+    /// A non-owner that may see every binding: an API key under a worker
+    /// policy that admits them all.
+    fn api_key(&self) -> ProjectOperations<'_> {
+        self.ops(BindingAuthorizer::ApiPolicy {
+            policy: &self.policy,
+            git: &self.git,
+        })
     }
     fn bytes(&self) -> String {
         std::fs::read_to_string(&self.record.config_path).unwrap()
@@ -84,14 +95,14 @@ impl Fixture {
 }
 
 #[test]
-fn a_browser_cannot_smuggle_owner_only_config_through_a_metadata_save() {
+fn an_api_key_cannot_smuggle_owner_only_config_through_a_metadata_save() {
     let f = Fixture::new(
-        "security::project::editor_authority::a_browser_cannot_smuggle_owner_only_config_through_a_metadata_save",
+        "security::project::editor_authority::an_api_key_cannot_smuggle_owner_only_config_through_a_metadata_save",
     );
-    let ops = f.browser();
+    let ops = f.api_key();
     let editor = ProjectEditor::new(&ops);
     let baseline = editor.open(f.id()).unwrap();
-    // A browser reads no project configuration and no host project folder.
+    // An API key reads no project configuration and no host project folder.
     assert!(baseline.config.is_empty());
     assert_eq!(baseline.project_dir, HIDDEN_PATH);
     assert!(baseline
@@ -144,21 +155,12 @@ fn a_browser_cannot_smuggle_owner_only_config_through_a_metadata_save() {
 }
 
 #[test]
-fn browsers_and_api_keys_cannot_approve_delete_or_read_the_approval_review() {
+fn api_keys_cannot_approve_delete_or_read_the_approval_review() {
     let f = Fixture::new(
-        "security::project::editor_authority::browsers_and_api_keys_cannot_approve_delete_or_read_the_approval_review",
+        "security::project::editor_authority::api_keys_cannot_approve_delete_or_read_the_approval_review",
     );
-    let policy = awman::command::session_create::SessionCreatePolicy::new(
-        f.roots.clone(),
-        f.s.work().join("clones"),
-    );
-    let callers = [
-        f.browser(),
-        f.ops(BindingAuthorizer::ApiPolicy {
-            policy: &policy,
-            git: &f.git,
-        }),
-    ];
+    // An API worker session, and an API-key engine frontend (no roots).
+    let callers = [f.api_key(), f.ops(BindingAuthorizer::ApiKeyFrontend)];
     for ops in &callers {
         let revision = f.store.find(f.id()).unwrap().revision;
         let err = ops.approve(f.id(), &revision).unwrap_err();
@@ -167,9 +169,18 @@ fn browsers_and_api_keys_cannot_approve_delete_or_read_the_approval_review() {
         assert_eq!(err.code, ProjectErrorCode::ProjectBindingUnauthorized);
         let err = ApprovalReview::new(ops).review(f.id()).unwrap_err();
         assert_eq!(err.code, ProjectErrorCode::ProjectBindingUnauthorized);
-        let projection = ProjectEditor::new(ops).open(f.id()).unwrap().actions;
-        assert!(!projection.is_available(ProjectManagementAction::Approve));
-        assert!(!projection.is_available(ProjectManagementAction::Delete));
+        match ProjectEditor::new(ops).open(f.id()) {
+            Ok(baseline) => {
+                assert!(!baseline
+                    .actions
+                    .is_available(ProjectManagementAction::Approve));
+                assert!(!baseline
+                    .actions
+                    .is_available(ProjectManagementAction::Delete));
+            }
+            // A caller that may see no binding cannot even find the project.
+            Err(err) => assert_eq!(err.code, ProjectErrorCode::ProjectNotFound),
+        }
     }
     assert!(f.record.dir.is_dir());
 }
@@ -220,8 +231,11 @@ fn a_caller_that_cannot_see_every_binding_cannot_find_or_edit_the_project() {
     let f = Fixture::new(
         "security::project::editor_authority::a_caller_that_cannot_see_every_binding_cannot_find_or_edit_the_project",
     );
-    let only_api = vec![f.roots[0].clone()];
-    let ops = f.ops(BindingAuthorizer::LaunchContext { roots: &only_api });
+    let only_api = SessionCreatePolicy::new(vec![f.roots[0].clone()], f.s.work().join("clones"));
+    let ops = f.ops(BindingAuthorizer::ApiPolicy {
+        policy: &only_api,
+        git: &f.git,
+    });
     assert!(ops.list().projects.is_empty());
     let editor = ProjectEditor::new(&ops);
     assert_eq!(

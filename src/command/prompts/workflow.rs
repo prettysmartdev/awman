@@ -5,7 +5,7 @@
 //! The board and the step-complete question are tables (choices with
 //! availability and reasons) rather than `Prompt<D>`s; the functions here
 //! build them and decode an answer into the engine's `NextAction`, so every
-//! frontend (the TUI, the web, a relayed CLI and the local CLI) shows the
+//! frontend (the TUI, a relayed CLI and the local CLI) shows the
 //! same choices and acts on them the same way.
 
 use crate::command::commands::exec_workflow::{WorkflowResumeDecision, WorkflowResumePrompt};

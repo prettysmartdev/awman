@@ -1576,55 +1576,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  web:
-    name: Web app, edge Worker and browser acceptance
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'web') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    env:
-      GATE: ${{ needs.plan.outputs.gate }}
-    steps:
-      - name: Check out the commit under test
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.ref || github.sha }}
-          persist-credentials: false
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)
-        with:
-          toolchain: "1.94.0"
-      - name: Install Node.js
-        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
-        with:
-          node-version: "22"
-      - name: Install npm 11
-        run: npm install --global npm@11.17.0
-      - name: Install pinned web dependencies
-        run: |
-          npm --prefix web ci --ignore-scripts
-          npm --prefix web/edge ci --ignore-scripts
-          npm --prefix web/e2e ci --ignore-scripts
-      - name: Install Playwright browsers
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
-        run: npm --prefix web/e2e exec -- playwright install --with-deps chromium firefox
-      - name: Web gates with evidence
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
-        run: bash tools/ci-test-home.sh cargo xtask test run --suite web --build linux-x64-default --evidence-dir evidence
-      - name: Upload evidence
-        if: ${{ always() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: evidence-${{ env.GATE }}-${{ inputs.mode }}-web
-          path: evidence
-          if-no-files-found: warn
-          retention-days: 30
-
   gate:
     name: gate
-    needs: [plan, lint, build-linux-arm64-builtin, build-linux-x64-builtin, build-linux-x64-default, static-musl, build-macos-arm64-default, build-windows-x64-default, boundary-linux-docker, builtin-hermetic-linux-arm64, builtin-hermetic-linux-x64-release, test-component-linux-x64, test-component-macos-arm64, test-component-windows-x64, test-soak-linux-x64, test-soak-linux-x64-private-registry, test-unit-linux-x64, test-unit-macos-arm64, test-unit-windows-x64, web]
+    needs: [plan, lint, build-linux-arm64-builtin, build-linux-x64-builtin, build-linux-x64-default, static-musl, build-macos-arm64-default, build-windows-x64-default, boundary-linux-docker, builtin-hermetic-linux-arm64, builtin-hermetic-linux-x64-release, test-component-linux-x64, test-component-macos-arm64, test-component-windows-x64, test-soak-linux-x64, test-soak-linux-x64-private-registry, test-unit-linux-x64, test-unit-macos-arm64, test-unit-windows-x64]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20

@@ -3,7 +3,7 @@
 //! The graph (design 11.3, with the job names of WI 4.2): `plan` -> `lint`,
 //! `build-<build id>` (one nextest archive + debug binary per build cell),
 //! `test-<tier>-<platform>` consuming those archives, `boundary-linux-docker`,
-//! `static-musl`, `builtin-hermetic-linux-arm64`, `web`, guest tiers on the
+//! `static-musl`, `builtin-hermetic-linux-arm64`, guest tiers on the
 //! self-hosted CI Mac, and `gate`, the only required check. Which of them run
 //! is decided at run time by `plan` (path selection, gate); what exists, on
 //! which runner and with which toolchain is decided here, from the manifest.
@@ -337,46 +337,6 @@ fn test_job(m: &Manifest, t: &TestJob) -> String {
     s
 }
 
-const WEB: &str = r##"  web:
-    name: Web app, edge Worker and browser acceptance
-    needs: plan
-    if: ${{ !cancelled() && needs.plan.result == 'success' && contains(fromJSON(needs.plan.outputs.jobs), 'web') }}
-    runs-on: @@RUNS_ON@@
-    timeout-minutes: 40
-    env:
-      GATE: ${{ needs.plan.outputs.gate }}
-    steps:
-@@CHECKOUT@@
-@@RUST@@
-      - name: Install Node.js
-        uses: @@NODE@@
-        with:
-          node-version: "22"
-      - name: Install npm 11
-        run: npm install --global npm@11.17.0
-      - name: Install pinned web dependencies
-        run: |
-          npm --prefix web ci --ignore-scripts
-          npm --prefix web/edge ci --ignore-scripts
-          npm --prefix web/e2e ci --ignore-scripts
-      - name: Install Playwright browsers
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
-        run: npm --prefix web/e2e exec -- playwright install --with-deps chromium firefox
-      - name: Web gates with evidence
-        env:
-          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
-        run: bash tools/ci-test-home.sh cargo xtask test run --suite web --build linux-x64-default --evidence-dir evidence
-      - name: Upload evidence
-        if: ${{ always() }}
-        uses: @@UPLOAD@@
-        with:
-          name: evidence-${{ env.GATE }}-${{ inputs.mode }}-web
-          path: evidence
-          if-no-files-found: warn
-          retention-days: 30
-"##;
-
 const GATE: &str = r##"  gate:
     name: @@REQUIRED@@
     needs: [@@NEEDS@@]
@@ -502,19 +462,6 @@ pub fn render(m: &Manifest) -> Result<String> {
     for t in &tests {
         jobs.push((t.id.clone(), test_job(m, t)));
     }
-    jobs.push((
-        "web".into(),
-        tpl(
-            WEB,
-            &[
-                ("RUNS_ON", &hosted_runs_on),
-                ("CHECKOUT", &indent(&checkout(false), 6)),
-                ("RUST", &indent(&rust(&linux.toolchain, &[]), 6)),
-                ("NODE", NODE),
-                ("UPLOAD", UPLOAD),
-            ],
-        ),
-    ));
     let needs: Vec<String> = jobs.iter().map(|(id, _)| id.clone()).collect();
     let required = m.gates["pr"]
         .required_check

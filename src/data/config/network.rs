@@ -160,107 +160,17 @@ fn valid_dns_name(name: &str) -> bool {
 
 pub type ListenerName = String;
 pub const DEFAULT_LISTENER: &str = "default";
-pub const LOOPBACK_LISTENER: &str = "loopback";
-pub const HOSTED_WEBAPP_ORIGIN: &str = "https://awman.prettysmart.dev";
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ListenerTransport {
     #[default]
     Tls,
-    LoopbackHttp,
 }
 impl fmt::Display for ListenerTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Tls => "tls",
-            Self::LoopbackHttp => "loopback_http",
         })
-    }
-}
-
-/// An exact ASCII HTTP origin. Explicit default ports remain significant.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct BrowserOrigin(String);
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "invalid origin {0:?}; exact origin like https://host or http://localhost:3000; no wildcard, null, path or userinfo"
-)]
-pub struct BrowserOriginError(String);
-impl BrowserOrigin {
-    pub fn parse(input: &str) -> Result<Self, BrowserOriginError> {
-        let invalid = || BrowserOriginError(input.into());
-        let (scheme, authority) = input.split_once("://").ok_or_else(invalid)?;
-        if !matches!(scheme, "http" | "https")
-            || !input.is_ascii()
-            || authority.contains(['/', '?', '#', '@', '\\'])
-        {
-            return Err(invalid());
-        }
-        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-            let (host, suffix) = rest.split_once(']').ok_or_else(invalid)?;
-            let ip = host.parse::<std::net::Ipv6Addr>().map_err(|_| invalid())?;
-            (
-                format!("[{ip}]"),
-                if suffix.is_empty() {
-                    None
-                } else {
-                    Some(suffix.strip_prefix(':').ok_or_else(invalid)?)
-                },
-            )
-        } else {
-            let (host, port) = authority
-                .split_once(':')
-                .map_or((authority, None), |(h, p)| (h, Some(p)));
-            if !valid_dns_name(host) {
-                return Err(invalid());
-            }
-            if host.rsplit('.').next().is_some_and(|last| {
-                last.bytes().all(|b| b.is_ascii_digit()) || last.starts_with("0x")
-            }) && host.parse::<std::net::Ipv4Addr>().is_err()
-            {
-                return Err(invalid());
-            }
-            (host.to_ascii_lowercase(), port)
-        };
-        let port = port
-            .map(|p| {
-                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(invalid());
-                }
-                p.parse::<u16>().map_err(|_| invalid()).and_then(|p| {
-                    if p == 0 {
-                        Err(invalid())
-                    } else {
-                        Ok(p)
-                    }
-                })
-            })
-            .transpose()?;
-        Ok(Self(format!(
-            "{scheme}://{host}{}",
-            port.map(|p| format!(":{p}")).unwrap_or_default()
-        )))
-    }
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-impl fmt::Display for BrowserOrigin {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl TryFrom<String> for BrowserOrigin {
-    type Error = BrowserOriginError;
-    fn try_from(v: String) -> Result<Self, Self::Error> {
-        Self::parse(&v)
-    }
-}
-impl From<BrowserOrigin> for String {
-    fn from(v: BrowserOrigin) -> Self {
-        v.0
     }
 }
 
@@ -269,36 +179,13 @@ use crate::data::daemon_state::FeatureName;
 use std::collections::BTreeMap;
 
 pub fn builtin_listener(name: &str) -> Option<ListenerSettings> {
-    let (listen, transport, features, origins) = match name {
-        DEFAULT_LISTENER => (
-            "127.0.0.1:9876",
-            ListenerTransport::Tls,
-            vec![FeatureName::Worker],
-            vec![],
-        ),
-        LOOPBACK_LISTENER => (
-            "127.0.0.1:9877",
-            ListenerTransport::LoopbackHttp,
-            vec![FeatureName::Engine],
-            [
-                HOSTED_WEBAPP_ORIGIN,
-                "http://127.0.0.1:3000",
-                "http://localhost:3000",
-            ]
-            .into_iter()
-            .map(|origin| BrowserOrigin::parse(origin).unwrap())
-            .collect(),
-        ),
-        _ => return None,
-    };
-    Some(ListenerSettings {
+    (name == DEFAULT_LISTENER).then(|| ListenerSettings {
         name: name.into(),
         enabled: false,
-        listen: ListenAddr::parse(listen).unwrap(),
-        transport,
-        features,
+        listen: ListenAddr::parse("127.0.0.1:9876").unwrap(),
+        transport: ListenerTransport::Tls,
+        features: vec![FeatureName::Worker],
         tls_sans: vec![],
-        allowed_origins: origins,
         builtin: true,
     })
 }
@@ -310,12 +197,11 @@ pub fn builtin_leaf(name: &str, leaf: &str) -> Option<serde_json::Value> {
         "transport" => serde_json::json!(l.transport),
         "features" => serde_json::json!(l.features),
         "tlsSans" => serde_json::json!(l.tls_sans),
-        "allowedOrigins" => serde_json::json!(l.allowed_origins),
         _ => return None,
     })
 }
 pub fn resolve_listeners(config: &DaemonNetworkConfig) -> BTreeMap<ListenerName, ListenerSettings> {
-    let mut all: BTreeMap<_, _> = [DEFAULT_LISTENER, LOOPBACK_LISTENER]
+    let mut all: BTreeMap<_, _> = [DEFAULT_LISTENER]
         .into_iter()
         .map(|n| (n.into(), builtin_listener(n).unwrap()))
         .collect();
@@ -328,7 +214,6 @@ pub fn resolve_listeners(config: &DaemonNetworkConfig) -> BTreeMap<ListenerName,
             transport: ListenerTransport::Tls,
             features: vec![],
             tls_sans: vec![],
-            allowed_origins: vec![],
             builtin: false,
         });
         if let Some(v) = config.enabled {
@@ -346,9 +231,6 @@ pub fn resolve_listeners(config: &DaemonNetworkConfig) -> BTreeMap<ListenerName,
         if let Some(v) = &config.tls_sans {
             l.tls_sans = v.clone();
         }
-        if let Some(v) = &config.allowed_origins {
-            l.allowed_origins = v.clone();
-        }
         all.insert(name.clone(), l);
     }
     all
@@ -357,12 +239,10 @@ pub fn resolve_listeners(config: &DaemonNetworkConfig) -> BTreeMap<ListenerName,
 pub enum ListenerValidationError {
     #[error("listener_listen_required: listener {name} needs a listen address")]
     ListenRequired { name: String },
-    #[error("listener {name}: loopback_http requires literal 127.0.0.1 or [::1], got {listen}")]
-    LoopbackHttpRequiresLoopbackLiteral { name: String, listen: ListenAddr },
+    #[error("the web app has been removed; listener name {name} is reserved")]
+    RetiredName { name: String },
     #[error("listener {name}: engine requires a loopback IP, got {listen}")]
     EngineRequiresLoopback { name: String, listen: ListenAddr },
-    #[error("listener {name}: tlsSans requires tls transport")]
-    TlsSansRequireTls { name: String },
     #[error("listeners {a} and {b} have overlapping binds on port {port}")]
     OverlappingBind { a: String, b: String, port: u16 },
     #[error("invalid or duplicate listener name {name}")]
@@ -370,6 +250,9 @@ pub enum ListenerValidationError {
 }
 pub fn validate_network_config(config: &DaemonNetworkConfig) -> Result<(), String> {
     for (name, l) in config.listeners.as_ref().into_iter().flatten() {
+        if name == super::retired::RETIRED_LISTENER {
+            return Err(ListenerValidationError::RetiredName { name: name.clone() }.to_string());
+        }
         if builtin_listener(name).is_none() && l.listen.is_none() {
             return Err(ListenerValidationError::ListenRequired { name: name.clone() }.to_string());
         }
@@ -407,25 +290,11 @@ pub fn validate_listeners(
         if !l.enabled {
             continue;
         }
-        if l.transport == ListenerTransport::LoopbackHttp
-            && !matches!(l.listen.ip(), Some(IpAddr::V4(v)) if v == std::net::Ipv4Addr::LOCALHOST)
-            && l.listen.ip() != Some(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST))
-        {
-            errors.push(
-                ListenerValidationError::LoopbackHttpRequiresLoopbackLiteral {
-                    name: name.clone(),
-                    listen: l.listen.clone(),
-                },
-            );
-        }
         if l.features.contains(&FeatureName::Engine) && !l.listen.is_loopback() {
             errors.push(ListenerValidationError::EngineRequiresLoopback {
                 name: name.clone(),
                 listen: l.listen.clone(),
             });
-        }
-        if l.transport != ListenerTransport::Tls && !l.tls_sans.is_empty() {
-            errors.push(ListenerValidationError::TlsSansRequireTls { name: name.clone() });
         }
         for (other_name, other) in all.range(..name.clone()).filter(|(_, o)| o.enabled) {
             if binds_overlap(&l.listen, &other.listen) {

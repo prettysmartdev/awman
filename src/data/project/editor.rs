@@ -2,7 +2,7 @@
 //! preview, issues and the batch-save result (WI 0118, F11).
 //!
 //! Types only. Layer 2 (`command::project::editor` and
-//! `command::project::actions`) produces and consumes them; the TUI, browser,
+//! `command::project::actions`) produces and consumes them; the TUI,
 //! CLI and HTTP API carry them unchanged. Contract (see
 //! `aspec/architecture/security.md`, "Project editor batch save"):
 //!
@@ -40,7 +40,7 @@ pub enum ProjectManagementAction {
 pub enum ProjectActionUnavailable {
     /// Not a named project (Default, or the `+ New Project` row).
     NotANamedProject,
-    /// Reserved for the local owner; the caller is a browser or an API key.
+    /// Reserved for the local owner; the caller is an API key.
     OwnerOnly,
     /// The caller is a read-only observer.
     Observer,
@@ -68,7 +68,7 @@ pub struct ProjectActionState {
     /// Short label for a key hint or button (for example `Edit`).
     pub label: String,
     /// Contextual help: what the action does, or why and where it is
-    /// available instead (for example owner-shell guidance for a browser).
+    /// available instead (for example owner-shell guidance for an API key).
     pub hint: String,
 }
 impl ProjectActionState {

@@ -4,15 +4,11 @@ use super::*;
 pub(super) const LINK: CommandSpec = CommandSpec {
     name: "link",
     aliases: &[],
-    help:
-        "Link this machine to a work server, or approve a browser link requested on this machine.",
-    long_help: Some(
-        "Use awman link https://server.example or awman link web-XXXX-XXXX. \
-         Browser approval requires an interactive terminal.",
-    ),
+    help: "Link this machine to a work server.",
+    long_help: Some("Use awman link https://server.example."),
     arguments: &[ArgumentSpec {
         name: "target",
-        help: "A work server URL, or a browser code shown by the web app (web-XXXX-XXXX).",
+        help: "A work server URL.",
         kind: ArgumentKind::String,
         optional: false,
     }],

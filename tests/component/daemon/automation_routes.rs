@@ -276,10 +276,8 @@ async fn restart_publishes_committed_automation_once_and_never_requeues_input() 
     )
     .unwrap();
     let store = AutomationStore::open(db.clone()).unwrap();
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../web/test/lib/fixtures/terminal-frames.json"
-    ))
-    .unwrap();
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../fixtures/terminal-frames.json")).unwrap();
     let mut snapshot: AutomationSnapshot =
         serde_json::from_value(fixture["automation_examples"]["snapshot"].clone()).unwrap();
     snapshot.execution_id = ExecutionId::new();

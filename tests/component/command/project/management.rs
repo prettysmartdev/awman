@@ -21,14 +21,14 @@ pub(super) async fn project(
     leaf: &str,
     args: &[&str],
 ) -> Result<ProjectManageView, CommandError> {
-    run_as(w, leaf, args, None).await
+    run_as(w, leaf, args, false).await
 }
 
 pub(super) async fn run_as(
     w: &World,
     leaf: &str,
     args: &[&str],
-    roots: Option<Vec<std::path::PathBuf>>,
+    api_key: bool,
 ) -> Result<ProjectManageView, CommandError> {
     let session = shared(w.default_session(&w.api));
     let engines = Engines::for_env(w.env.clone()).unwrap();
@@ -39,7 +39,7 @@ pub(super) async fn run_as(
         ApiDispatchFrontend::for_frontend(&command, &args, bus.sender(), FrontendKind::Cli)
             .deferring_done();
     let outcome = Dispatch::new(frontend, session, engines)
-        .with_project_roots(roots)
+        .with_project_api_key(api_key)
         .run_command(&["project", leaf])
         .await?;
     match outcome {
@@ -356,7 +356,6 @@ async fn management_commands_are_refused_without_local_owner_authority() {
         "command::project::management::management_commands_are_refused_without_local_owner_authority",
     );
     w.create("Shop", SetupSource::PrimaryRepo);
-    let roots = Some(vec![w.api.clone(), w.web.clone()]);
     for (leaf, args) in [
         ("list", vec![]),
         ("show", vec!["Shop"]),
@@ -364,7 +363,7 @@ async fn management_commands_are_refused_without_local_owner_authority() {
         ("delete", vec!["Shop", "--yes"]),
         ("edit", vec!["Shop", "--name", "X"]),
     ] {
-        let err = run_as(&w, leaf, &args, roots.clone()).await.unwrap_err();
+        let err = run_as(&w, leaf, &args, true).await.unwrap_err();
         assert_eq!(code(&err), "project_binding_unauthorized", "{leaf}");
     }
     assert!(w.store().find_by_name("Shop").is_ok());

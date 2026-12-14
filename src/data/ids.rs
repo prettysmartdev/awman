@@ -104,7 +104,6 @@ macro_rules! typed_id {
     };
 }
 
-typed_id!(LaunchContextId, "lc", "launch context");
 typed_id!(WorkerSessionId, "ses", "worker session");
 typed_id!(CommandId, "cmd", "command");
 typed_id!(TaskId, "task", "squad task");
@@ -117,8 +116,6 @@ typed_id!(TabId, "tab", "engine tab");
 typed_id!(TerminalId, "term", "terminal");
 typed_id!(LeaseId, "lease", "work lease");
 typed_id!(KeyId, "key", "API key");
-typed_id!(BrowserLinkId, "blk", "browser link");
-typed_id!(BrowserGrantId, "brw", "browser grant");
 // One per actual provider process (WI 0070). A credential restart or a native
 // resume is a new execution under the same command.
 typed_id!(ExecutionId, "exe", "execution");
@@ -138,13 +135,8 @@ pub const ID_PREFIXES: &[(&str, &str)] = &[
     ("term", "terminal"),
     ("lease", "work lease"),
     ("key", "API key"),
-    ("blk", "browser link"),
-    ("brw", "browser grant"),
     ("exe", "execution"),
     ("turn", "turn"),
-    // Upgrade tickets are opaque `awt_<43 base64url>` secrets, not typed ids;
-    // the prefix is reserved so no resource id can collide with it.
-    ("awt", "browser upgrade ticket"),
 ];
 
 #[cfg(test)]

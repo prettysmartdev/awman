@@ -4,6 +4,7 @@
 
 Title: webapp v0 acceptance follow-ups
 Issue: issuelink
+Status: Obsolete; superseded by WI 0156, which removed the web app.
 
 Depends on: 0159 (webapp v0) and 0160 (webapp UX overhaul) merged, and a real Cloudflare deployment of the web app at https://awman.prettysmart.dev for the deployed-origin gates. This item collects the work that 0159's final acceptance audit deferred honestly: items that need the deployed origin, Docker-backed agents or a new harness, plus small refinements found during the audit. It changes no product behavior unless a deferred gate exposes a defect.
 
@@ -70,7 +71,7 @@ rely on the documented aggregate-only usage counts.
 
 ### 7. Matrix refinements and deployment checklist
 - Verify and add the two matrix rows the 0159 audit left out: `squad.attach_interrupt` (Ctrl+C in an attached squad terminal cancels the attach command rather than sending SIGINT to the agent) and `squad.copy_selection` (Ctrl+Y in the squad list). Implement or correct the browser behavior if it differs, then regenerate `action-matrix.md` with `node web/acceptance/render-matrix.mjs`.
-- Confirm on the live Cloudflare account: Pseudo IPv4 off, no zone or account logging or Logpush, no `wrangler tail` on production, "Always Use HTTPS" on, secrets supplied as secret bindings, and the owner export reachable only over HTTPS. Record the check date in the work item; keep the user-facing privacy statement in `docs/20-webapp.md` unchanged unless a check fails.
+- Confirm on the live Cloudflare account: Pseudo IPv4 off, no zone or account logging or Logpush, no `wrangler tail` on production, "Always Use HTTPS" on, secrets supplied as secret bindings, and the owner export reachable only over HTTPS. Record the check date in the work item; the user-facing guide was removed by WI 0156.
 
 ## Edge Case Considerations:
 - Trace comparison must tolerate legitimate differences (ids, timestamps, frontend kind in `Hello`, the web 60 s reconnect grace versus the TUI's 2 s) without hiding real divergence; list every normalisation explicitly in the runner.
@@ -93,6 +94,6 @@ rely on the documented aggregate-only usage counts.
 
 After implementation is complete, update user-facing documentation in `docs/` to reflect the current state of the tool:
 
-- Update `docs/20-webapp.md` only where a deployed-origin check changes supported browsers, the install or offline guidance, or the troubleshooting steps; list the verified browser engines plainly.
+- The web app guide mentioned here was removed by WI 0156.
 - Update `docs/16-daemon.md` and `docs/04-security-and-isolation.md` only if the cancellation-latency work changes observable revocation behavior.
 - Keep trace formats, harness design, baseline numbers and deployment checklists in this work item, `web/acceptance/` or code comments, never in published user docs.

@@ -13,7 +13,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 ENTRYPOINT []
 CMD ["/bin/bash"]
 
-# Freeze Debian packages (including transitive and Playwright dependencies) to
+# Freeze Debian packages (including transitive dependencies) to
 # one signed repository snapshot. Refresh this date and the base digest together.
 # HTTP bootstraps ca-certificates; apt still verifies Debian's signed metadata.
 ARG DEBIAN_SNAPSHOT=20261201T000000Z
@@ -76,32 +76,6 @@ RUN rm -rf /var/lib/apt/lists/* \
         xz-utils \
         zstd \
     && sed -i 's|http://snapshot.debian.org|https://snapshot.debian.org|g' /etc/apt/sources.list.d/debian.sources \
-    && rm -rf /var/lib/apt/lists/*
-
-# The web gate runs in setup/teardown shells too, where per-user tool installs
-# and shell profiles are not retained. Keep Node and npm on the image's PATH.
-# Use the same Node major as CI; verify the official archive for each host.
-ENV NODE_VERSION=22.24.0
-RUN case "$(dpkg --print-architecture)" in \
-        amd64) node_arch=x64; node_sha=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2 ;; \
-        arm64) node_arch=arm64; node_sha=2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152 ;; \
-        *) echo 'Unsupported Node.js architecture' >&2; exit 1 ;; \
-    esac \
-    && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz" -o /tmp/node.tar.xz \
-    && echo "${node_sha}  /tmp/node.tar.xz" | sha256sum -c - \
-    && tar -xJf /tmp/node.tar.xz --strip-components=1 --no-same-owner -C /usr/local \
-    && rm /tmp/node.tar.xz \
-    && npm install --global --ignore-scripts --no-audit --no-fund npm@11.17.0 \
-    && node --version \
-    && npm --version
-
-# Match web/e2e/package.json. Browser binaries and their system libraries must
-# survive a fresh agent HOME, just like the compiler and Node installation.
-ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
-RUN npm install --global --ignore-scripts --no-audit --no-fund playwright@1.65.2 \
-    && playwright install --with-deps chromium firefox \
-    && chmod -R a+rX /opt/ms-playwright \
-    && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/*
 
 # ── GitHub CLI (must run as root — installs a Debian package) ────────────────
@@ -199,7 +173,7 @@ ENV HOME=/home/awman
 # Fail the image build if the final non-root user's non-login shell cannot
 # execute its tools.
 RUN for tool in make cc c++ pkg-config clang cmake musl-gcc git ssh shasum ps \
-        jq rg curl tar xz unzip zstd node npm playwright rustup rustc cargo \
+        jq rg curl tar xz unzip zstd rustup rustc cargo \
         cargo-nextest cargo-deny shellcheck actionlint gh; do \
         command -v "$tool" || { echo "Missing tool: $tool" >&2; exit 1; }; \
     done \
@@ -214,13 +188,8 @@ RUN for tool in make cc c++ pkg-config clang cmake musl-gcc git ssh shasum ps \
     && shellcheck --version \
     && actionlint --version \
     && gh --version \
-    && node --version \
-    && npm --version \
-    && playwright --version \
-    && test -w "$INSTALL_PATH" \
-    && test -r /opt/ms-playwright
+    && test -w "$INSTALL_PATH"
 
-# Mount the complete Cargo workspace here. Install the checkout's locked npm
-# dependencies as documented in localdev.md before running make test-web.
+# Mount the complete Cargo workspace here.
 # cargo build emits target/<profile>/awman. No worker image is needed.
 WORKDIR /workspace

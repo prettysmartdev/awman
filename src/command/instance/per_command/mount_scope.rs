@@ -1,4 +1,4 @@
-//! `MountScopeFrontend` impl for the instance host (TUI, web and relayed CLI).
+//! `MountScopeFrontend` impl for the instance host (TUI and relayed CLI).
 
 use std::path::Path;
 

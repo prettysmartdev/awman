@@ -50,12 +50,7 @@ impl Api {
         rules(&docker);
         Self::boot(sandbox, extra).await
     }
-    /// A new daemon process on the same private state after `shutdown`
-    /// (the fake runtime from the first start stays installed).
-    pub async fn restart(sandbox: &TestSandbox) -> Self {
-        Self::boot(sandbox, json!({})).await
-    }
-    /// [`Self::restart`] with the same extra configuration as the first start.
+    /// Restart on the same private state with the first start's configuration.
     pub async fn restart_with_config(sandbox: &TestSandbox, extra: Value) -> Self {
         Self::boot(sandbox, extra).await
     }
@@ -66,7 +61,7 @@ impl Api {
         let path = awman::data::config::file::global_config_path(&env).unwrap();
         let mut doc = json!({"runtime":{"kind":"docker"},"agents":{"auth":{"refresh":{"enabled":false}}},
             "daemon":{"features":{"engine":{"enabled":true},"squad":{"envPersistence":"none"}},
-            "network":{"listeners":{"component":{"enabled":true,"listen":addr.to_string(),"transport":"loopback_http","features":["engine"],"allowedOrigins":["https://awman.prettysmart.dev"]}}}}});
+            "network":{"listeners":{"component":{"enabled":true,"listen":addr.to_string(),"transport":"tls","features":["engine"]}}}}});
         merge(&mut doc, extra);
         let config = ConfigFile::from_value(doc, FileKind::Global).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -159,9 +154,8 @@ impl Api {
     }
 }
 
-/// One more production router for a listener name on a fresh address.
+/// A production router served on an address owned by the fixture.
 pub(crate) struct Served {
-    pub addr: String,
     pub base: String,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
@@ -171,50 +165,6 @@ impl Served {
     pub async fn stop(self) {
         self.stop.cancel();
         self.task.await.unwrap();
-    }
-}
-
-impl Api {
-    /// Serve listener `name` on a newly bound loopback address as well.
-    pub async fn serve_listener_on_new_address(&self, sandbox: &TestSandbox, name: &str) -> Served {
-        let listener = sandbox.ports().tcp_listener();
-        let addr = listener.local_addr().unwrap();
-        let router = build_router_for_listener(
-            self.api.clone(),
-            ListenerPolicy::Network { name: name.into() },
-        );
-        listener.set_nonblocking(true).unwrap();
-        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-        let stop = CancellationToken::new();
-        let stopped = stop.clone();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(stopped.cancelled_owned())
-                .await
-                .unwrap();
-        });
-        Served {
-            addr: addr.to_string(),
-            base: format!("http://{addr}"),
-            stop,
-            task,
-        }
-    }
-
-    /// Write listener `name`'s address `addr` to the global config and
-    /// reload, as `awman config set` followed by a reload would.
-    pub async fn set_listener_address(
-        &self,
-        sandbox: &TestSandbox,
-        name: &str,
-        addr: &str,
-    ) -> awman::command::daemon_api::core::ReloadResponse {
-        let env = support::env_snapshot(sandbox);
-        let path = awman::data::config::file::global_config_path(&env).unwrap();
-        let mut doc: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        doc["daemon"]["network"]["listeners"][name]["listen"] = json!(addr);
-        std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
-        self.api.runtime.reload_config().await.unwrap()
     }
 }
 
@@ -252,7 +202,6 @@ impl Api {
                 .unwrap();
         });
         Served {
-            addr: addr.to_string(),
             base: format!("http://{addr}"),
             stop,
             task,

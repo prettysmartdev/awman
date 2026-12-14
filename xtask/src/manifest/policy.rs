@@ -63,7 +63,6 @@ pub const REQUIRED_SUITES: &[&str] = &[
     "lint-deny",
     "lint-notice",
     "doctests",
-    "web",
 ];
 pub const REQUIRED_SCENARIOS: &[&str] = &[
     "artifact.linux-offline-session",

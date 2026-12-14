@@ -136,25 +136,17 @@ impl CommandRequestContext {
     }
 }
 
-/// Authentication identity; browser grants and API keys are separate authorities.
+/// Authentication identity for the local owner or an API key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Principal {
     Owner,
-    ApiKey {
-        id: String,
-    },
-    Browser {
-        grant_id: String,
-        origin: String,
-        listener: String,
-    },
+    ApiKey { id: String },
 }
 impl Principal {
     pub fn audit_id(&self) -> &str {
         match self {
             Self::Owner => "owner",
             Self::ApiKey { id } => id,
-            Self::Browser { grant_id, .. } => grant_id,
         }
     }
 }
@@ -166,7 +158,6 @@ pub enum RequestOrigin {
     LocalProcess,
     OwnerSocket,
     Network,
-    Browser,
     WorkServer,
     Relay,
     #[default]

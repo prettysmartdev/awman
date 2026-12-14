@@ -15,7 +15,6 @@ pub const FRONTEND_SUBPROTOCOL: &str = "awman.frontend.v1";
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Payload target per `SnapshotChunk` so the envelope stays under MAX_FRAME_BYTES.
 pub const SNAPSHOT_CHUNK_BYTES: usize = 768 * 1024;
-pub const WEB_PRIMARY_RECONNECT_GRACE: Duration = Duration::from_secs(60);
 pub const PRIMARY_RECONNECT_GRACE: Duration = Duration::from_secs(2);
 pub const RECONNECT_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
 pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(1);
@@ -26,7 +25,6 @@ pub type Seq = u64; // first frame of each direction is seq 1
 pub enum FrontendKindWire {
     Tui,
     Cli,
-    Web,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,8 +62,6 @@ pub struct Hello {
     pub argv: Vec<String>,
     #[serde(default)]
     pub env: HelloEnv,
-    #[serde(default)]
-    pub launch_context: Option<crate::data::ids::LaunchContextId>,
     pub term_size: TermSize,
     #[serde(default)]
     pub stdin_is_tty: bool,
@@ -96,8 +92,8 @@ pub struct OpenTabOptions {
     pub label: Option<String>,
     pub annotations: Annotations,
     pub startup: StartupSpawn,
-    /// A picked lease may open its prepared workspace outside the web
-    /// launch-context roots. The engine verifies the lease and exact path.
+    /// Legacy: only the removed web client sent this to open a picked
+    /// lease's workspace. Accepted for wire compatibility and ignored.
     #[serde(default)]
     pub lease_id: Option<String>,
     /// Open the tab in a named project (WI 0045). Absent = Default.
@@ -353,7 +349,18 @@ pub enum ProtocolError {
     SnapshotChunkMismatch { chunk: u32, of: u32 },
     #[error("snapshot larger than {0} bytes")]
     SnapshotTooLarge(usize),
+    /// A hello that uses a removed part of the contract. The message is a
+    /// fixed, user-facing explanation and never echoes frame content.
+    #[error("{0}")]
+    Retired(&'static str),
 }
+
+/// Refusal for a hello with `kind: "web"`: the web frontend was removed.
+pub const RETIRED_WEB_KIND: &str =
+    "the web frontend kind is no longer supported; the web app was removed";
+/// Refusal for a hello that names a launch context. `"launch_context": null`,
+/// which older TUI and CLI clients still send, is accepted and ignored.
+pub const RETIRED_LAUNCH_CONTEXT: &str = "launch contexts were removed with the web app";
 
 /// Per-connection, per-direction sequencing and size enforcement. Pure.
 impl HelloEnv {
@@ -527,6 +534,16 @@ impl Codec {
                         offered: offered.into(),
                     });
                 }
+            }
+            // WI 0156: the web client was the only sender of these fields.
+            // Refuse them clearly, before admission; tolerate the legacy
+            // `"launch_context": null` that older thin clients serialize.
+            if object.get("kind").and_then(|k| k.as_str()) == Some("web") {
+                return Err(ProtocolError::Retired(RETIRED_WEB_KIND));
+            }
+            match object.remove("launch_context") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(_) => return Err(ProtocolError::Retired(RETIRED_LAUNCH_CONTEXT)),
             }
         }
         let frame = serde_json::from_value(value).map_err(|e| {
@@ -868,8 +885,7 @@ impl ProjectRequest {
         }
     }
     /// Whether only the local owner may send this request at all. An API
-    /// key is refused before Layer 2 runs; a browser is refused by Layer 2
-    /// where the contract reserves the action for the owner.
+    /// key is refused before Layer 2 runs.
     pub fn refused_for_api_keys(&self) -> bool {
         matches!(
             self,
@@ -965,5 +981,70 @@ impl EngineFrame {
             Self::Delta(delta) => delta.tab_id(),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod retired_hello_tests {
+    use super::*;
+
+    fn hello_text(extra: serde_json::Value) -> String {
+        let mut hello = serde_json::json!({
+            "seq": 1, "type": "hello", "protocol": FRONTEND_SUBPROTOCOL, "build": "old",
+            "kind": "tui", "role": "primary", "annotations": {},
+            "term_size": {"cols": 80, "rows": 24}, "view": null, "resume": null
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            hello[key] = value.clone();
+        }
+        hello.to_string()
+    }
+
+    /// WI 0156 D5: only the removed web client sent these fields. They are
+    /// refused with a fixed reason, before admission, instead of an opaque
+    /// decode failure.
+    #[test]
+    fn a_web_kind_or_a_launch_context_is_refused_with_a_clear_reason() {
+        for (extra, reason) in [
+            (serde_json::json!({"kind": "web"}), RETIRED_WEB_KIND),
+            (
+                serde_json::json!({"launch_context": "lc_0190f0c2c0de7000a000000000000000"}),
+                RETIRED_LAUNCH_CONTEXT,
+            ),
+            (
+                serde_json::json!({"kind": "web", "launch_context": null}),
+                RETIRED_WEB_KIND,
+            ),
+        ] {
+            let error = Codec::new()
+                .decode::<FrontendFrame>(&hello_text(extra))
+                .unwrap_err();
+            assert!(
+                matches!(error, ProtocolError::Retired(r) if r == reason),
+                "{error}"
+            );
+            assert!(error.to_string().contains("web app"), "{error}");
+        }
+    }
+
+    /// Older TUI and CLI thin clients serialize `"launch_context": null`; the
+    /// subprotocol stays `awman.frontend.v1` and still admits them.
+    #[test]
+    fn a_legacy_thin_client_hello_still_decodes() {
+        for extra in [
+            serde_json::json!({"launch_context": null}),
+            serde_json::json!({}),
+            serde_json::json!({"kind": "cli", "launch_context": null}),
+        ] {
+            let (seq, frame) = Codec::new()
+                .decode::<FrontendFrame>(&hello_text(extra))
+                .unwrap();
+            assert_eq!(seq, 1);
+            assert!(matches!(frame, FrontendFrame::Hello(_)));
+        }
+        // Any other unknown hello field is still refused.
+        assert!(Codec::new()
+            .decode::<FrontendFrame>(&hello_text(serde_json::json!({"capabilities": []})))
+            .is_err());
     }
 }

@@ -87,7 +87,6 @@ async fn credential_ingress_requires_transport_provenance_without_forwarding_hea
         Some(RequestOrigin::Unknown),
         Some(RequestOrigin::Relay),
         Some(RequestOrigin::WorkServer),
-        Some(RequestOrigin::Browser),
         Some(RequestOrigin::Network),
     ] {
         let ingress = server

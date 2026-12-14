@@ -15,8 +15,6 @@ pub const DOWNLOAD: &str =
     "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2";
 pub const RUST: &str =
     "dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)";
-pub const NODE: &str = "actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0";
-
 /// `runs-on` value: a scalar for one label, a flow sequence for several.
 pub fn runs_on(labels: &[String]) -> String {
     if labels.len() == 1 {

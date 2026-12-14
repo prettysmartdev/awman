@@ -1112,7 +1112,7 @@ Task and run records remain in the shared database under
 
 ### When a listener does not serve squad
 
-If the squad view reports that squad is not available through the listener you are connected to (for example the web app's loopback listener), awman looks at the current status of that listener and, when it can, shows the exact change to make while keeping the features the listener already serves, so squad is added to the list rather than replacing it. If awman cannot read that listener's current features (the status is unavailable or out of date), it does not guess a replacement: it tells you to inspect `awman status` and `awman config show`, then edit `daemon.network.listeners.<name>.features` yourself so that it lists every feature you want, including `squad`. Changing a listener's features ends its browser grants (see [Web App](20-webapp.md)).
+If the squad view reports that squad is not available through the listener you are connected to, awman looks at the current status of that listener and, when it can, shows the exact change to make while keeping the features the listener already serves, so squad is added to the list rather than replacing it. If awman cannot read that listener's current features (the status is unavailable or out of date), it does not guess a replacement: it tells you to inspect `awman status` and `awman config show`, then edit `daemon.network.listeners.<name>.features` yourself so that it lists every feature you want, including `squad`.
 
 ## Authenticating network clients
 

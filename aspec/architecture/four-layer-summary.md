@@ -54,7 +54,7 @@ type (Tenet 1, D1).
 snapshot/lease storage, frozen configuration data and the shared prompt-data encoder. Engine/runtime
 translation consumes a validated per-container view, including phase containers; it never imports
 command-layer phase types. Layer 2 authorizes all project/context actions and seals admitted snapshots.
-TUI/web share the completed daemon contract; neither chooses execution roots from UI selection.
+The TUI uses the completed daemon contract and never chooses execution roots from UI selection.
 - Session, SessionState, SessionManager
 - Config (global, project, repo, task, env vars, flags, effective)
 - Projects (`src/data/project/`): `ProjectId`, the `project` metadata section of
@@ -200,9 +200,9 @@ TUI/web share the completed daemon contract; neither chooses execution roots fro
   bootstrap lives in
   `SquadDaemonEngine` (L1) via L2's `SquadDaemonHandles`
 - `render_helpers.rs`: shared frontend presentation helpers
-- Projects: the TUI project strip and wizard and the web project strip are
+- Projects: the TUI project strip and wizard are
   presentations of the Layer 2 projection and typed project operations. They hold
-  no authoritative project data and do not share a keymap.
+  no authoritative project data.
 - **No business logic. Implement frontend traits. Call Dispatch.**
 
 ---

@@ -113,10 +113,8 @@ fn history_live_clear_and_reconnect_status_follow_the_stream_without_parsing_rep
 
 #[test]
 fn automation_state_publishes_native_status_and_best_effort_keeps_accepted_osc_status() {
-    let fixture: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../web/test/lib/fixtures/terminal-frames.json"
-    ))
-    .unwrap();
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../fixtures/terminal-frames.json")).unwrap();
     let mut snapshot: AutomationSnapshot =
         serde_json::from_value(fixture["automation_examples"]["snapshot"].clone()).unwrap();
     let now = Instant::now();

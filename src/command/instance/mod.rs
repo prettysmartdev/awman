@@ -332,9 +332,9 @@ pub struct EngineInstance {
     executor: Option<Arc<crate::engine::daemon::executor::SharedExecutor>>,
     /// Project grouping state, opened on first use (WI 0045).
     projects: Mutex<Option<projects::InstanceProjects>>,
-    /// Launch-context roots of a web primary: project bindings must lie
-    /// inside them. `None` = the local owner (CLI/TUI).
-    project_roots: Mutex<Option<Vec<PathBuf>>>,
+    /// The primary is an API-key engine frontend: it has no project
+    /// authority over host directories. `false` = the local owner (CLI/TUI).
+    project_api_key: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for EngineInstance {
@@ -394,7 +394,7 @@ impl EngineInstance {
             active_hint: Mutex::new(None),
             annotations: Mutex::new(Annotations::default()),
             projects: Mutex::new(None),
-            project_roots: Mutex::new(None),
+            project_api_key: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -815,7 +815,7 @@ impl EngineInstance {
         let session_for_state = Arc::clone(&session);
         let mut dispatch = Dispatch::new(frontend, session, self.engines.clone())
             .with_cancellation(command_cancel.clone())
-            .with_project_roots(self.project_launch_roots());
+            .with_project_api_key(self.project_api_key_caller());
         if let Some((source, run)) = picked {
             dispatch = dispatch.with_picked_lease(source, run);
         }
@@ -1056,8 +1056,6 @@ impl EngineInstance {
     }
 }
 
-pub mod launch_contexts;
-
 // ─── Projects (WI 0045) ─────────────────────────────────────────────────────
 
 /// Open a tab inside a named project. The directory comes from the chosen
@@ -1071,15 +1069,23 @@ pub struct OpenProjectTabRequest {
 }
 
 impl EngineInstance {
-    /// A web primary's launch-context roots; `None` = local owner.
-    pub fn set_project_launch_roots(&self, roots: Option<Vec<PathBuf>>) {
-        *self.project_roots.lock().unwrap_or_else(|p| p.into_inner()) = roots;
+    /// Mark the primary as an API-key frontend (`false` = local owner).
+    pub fn set_project_api_key_caller(&self, api_key: bool) {
+        self.project_api_key
+            .store(api_key, std::sync::atomic::Ordering::SeqCst);
     }
-    pub fn project_launch_roots(&self) -> Option<Vec<PathBuf>> {
-        self.project_roots
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+    pub fn project_api_key_caller(&self) -> bool {
+        self.project_api_key
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// How this instance's project bindings are authorized.
+    fn project_authorizer(&self) -> crate::command::project::session::BindingAuthorizer<'static> {
+        use crate::command::project::session::BindingAuthorizer;
+        if self.project_api_key_caller() {
+            BindingAuthorizer::ApiKeyFrontend
+        } else {
+            BindingAuthorizer::LocalOwner
+        }
     }
 
     /// Run `f` on the instance's project state, opening it on first use.
@@ -1116,13 +1122,7 @@ impl EngineInstance {
         attention: &dyn Fn(&TabId) -> u32,
     ) -> crate::data::instance_snapshot::ProjectsProjection {
         let tabs = self.tab_entries();
-        let roots = self.project_launch_roots();
-        let authorizer = match &roots {
-            None => crate::command::project::session::BindingAuthorizer::LocalOwner,
-            Some(roots) => {
-                crate::command::project::session::BindingAuthorizer::LaunchContext { roots }
-            }
-        };
+        let authorizer = self.project_authorizer();
         self.with_projects(|p| p.projection(&tabs, attention, &authorizer))
             .unwrap_or_else(|_| {
                 crate::data::instance_snapshot::ProjectsProjection::default_only(
@@ -1151,7 +1151,6 @@ impl EngineInstance {
         observer: bool,
     ) -> crate::data::frontend_protocol::ProjectResult {
         use crate::command::project::ops::{ProjectOpError, ProjectOperations};
-        use crate::command::project::session::BindingAuthorizer;
         use crate::data::frontend_protocol::{
             ProjectNextStep, ProjectRequest, ProjectResponse, ProjectResult,
         };
@@ -1166,15 +1165,8 @@ impl EngineInstance {
                 return ProjectResult::error(ProjectErrorCode::ProjectUnavailable, e.to_string())
             }
         };
-        let roots = self.project_launch_roots();
-        let authorizer = match &roots {
-            None => BindingAuthorizer::LocalOwner,
-            Some(roots) => BindingAuthorizer::LaunchContext { roots },
-        };
-        let view_authorizer = match &roots {
-            None => BindingAuthorizer::LocalOwner,
-            Some(roots) => BindingAuthorizer::LaunchContext { roots },
-        };
+        let authorizer = self.project_authorizer();
+        let view_authorizer = self.project_authorizer();
         let reconciler = crate::command::project::lease_reconcile::LeaseReconciler::new(
             &env,
             self.engines.runtime.clone(),
@@ -1334,14 +1326,10 @@ impl EngineInstance {
         request: OpenProjectTabRequest,
         start_startup: bool,
     ) -> Result<OpenedTab, CommandError> {
-        use crate::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
+        use crate::command::project::session::ProjectSessionBinder;
         let env = (self.env)();
         let store = crate::data::project::ProjectStore::from_env(&env)?;
-        let roots = self.project_launch_roots();
-        let authorizer = match &roots {
-            None => BindingAuthorizer::LocalOwner,
-            Some(roots) => BindingAuthorizer::LaunchContext { roots },
-        };
+        let authorizer = self.project_authorizer();
         let binder = ProjectSessionBinder::new(&store, &self.engines.git_engine).with_env(&env);
         let (membership, pin) = binder.membership_for_tab(
             request.project_id,

@@ -64,9 +64,7 @@ pub fn files(root: &Path) -> Result<Vec<PathBuf>> {
         let ty = item.file_type()?;
         // Never follow directory symlinks, especially private fixture repositories.
         if ty.is_dir() {
-            if !["target", ".git", "node_modules"]
-                .contains(&item.file_name().to_string_lossy().as_ref())
-            {
+            if !["target", ".git"].contains(&item.file_name().to_string_lossy().as_ref()) {
                 found.extend(files(&path)?);
             }
         } else if ty.is_file() && path.extension().is_some_and(|x| x == "rs") {

@@ -40,8 +40,8 @@ Every item below depends on the completed 0139–0143 daemon gate. Additional de
 | 15 | [0156 — Rex action pack](migrated/0156-rex-action-pack.md) | Palette actions over the finalized daemon API. |
 | 16 | [0157 — OpenCode and Cursor builtins](migrated/0157-opencode-v2-support.md) | OpenCode 1.x/2.x and Cursor; retire builtin Gemini. |
 | 17 | [0158 — Builtin runtime setup and errors](migrated/0158-builtin-ready-setup-and-errors.md) | Image-source setup and clear `ready`/Docker errors. |
-| 18 | [0159 — Webapp v0](0159-webapp-v0.md) | Same-machine browser frontend; named daemon listeners keep engine on loopback and worker access separate. |
-| 19 | [0160 — Webapp UX and liquid glass](0160-webapp-ux-and-liquid-glass.md) | Cohesive responsive navigation and ethereal glass design, TUI feature parity, agent PTY resizing, and refresh without repeated browser linking. |
-| 20 | [0161 — Webapp v0 acceptance follow-ups](migrated/0161-webapp-v0-acceptance-followups.md) | Engine-trace parity harness, deployed-origin browser checks, live PTY, offline/update e2e, web baselines and the items 0159's final audit deferred. |
+| 18 | [0159 — Webapp v0](completed/0159-webapp-v0.md) | Superseded by [WI 0156 (remove the web app)](0156-remove-webapp.md); retained as a historical record. |
+| 19 | [0160 — Webapp UX and liquid glass](completed/0160-webapp-ux-and-liquid-glass.md) | Superseded by [WI 0156 (remove the web app)](0156-remove-webapp.md); retained as a historical record. |
+| 20 | [0161 — Webapp v0 acceptance follow-ups](migrated/0161-webapp-v0-acceptance-followups.md) | Obsolete after [WI 0156](0156-remove-webapp.md) removed the web app. |
 
 Other open work items [0120](migrated/0120-upstream-embedded-kernel-support.md), [0124](migrated/0124-builtin-linux-and-docker-gates.md) and [0129](0129-codebase-simplicity-and-rust-quality-review.md) retain their numbers and link to the new daemon items where relevant.

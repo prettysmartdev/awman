@@ -151,7 +151,7 @@ impl InstanceProjects {
     }
 
     /// Open (or create) the state of an explicit owner whose lease the
-    /// caller holds or does not need (tests, a reconnecting web primary).
+    /// caller holds or does not need (tests, a reconnecting primary).
     pub fn open(
         owner: InstanceOwnerKey,
         state_store: InstanceProjectStateStore,

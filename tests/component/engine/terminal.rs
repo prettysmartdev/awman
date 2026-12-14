@@ -53,10 +53,8 @@ async fn pending_output_is_flushed_before_terminal_exit() {
 }
 
 fn automation_snapshot() -> awman::data::automation_records::AutomationSnapshot {
-    let fx: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../web/test/lib/fixtures/terminal-frames.json"
-    ))
-    .unwrap();
+    let fx: serde_json::Value =
+        serde_json::from_str(include_str!("../../fixtures/terminal-frames.json")).unwrap();
     serde_json::from_value(fx["automation_examples"]["snapshot"].clone()).unwrap()
 }
 fn automation_registration(

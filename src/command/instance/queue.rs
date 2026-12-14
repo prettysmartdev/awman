@@ -4,17 +4,6 @@ use crate::command::worker::queue_source::{QueueSource, SharedQueueSource};
 use crate::data::{session::Session, worker::queue::*};
 
 impl EngineInstance {
-    /// A lease already claimed by this instance may provide a prepared
-    /// workspace outside a browser launch context. This reads only the
-    /// instance's existing worker; it never starts one for a path check.
-    pub fn prepared_lease_run(&self, lease_id: &str) -> Option<PickRun> {
-        self.queue
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|source| source.prepared_run(lease_id))
-    }
-
     pub fn queue_source(&self, session: &Session) -> Result<Option<SharedQueueSource>, String> {
         if !session.effective_config().tui_worker_enabled() {
             return Ok(None);

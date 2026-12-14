@@ -1,5 +1,5 @@
-//! `WorktreeLifecycleFrontend` impl for the instance host (TUI, web and
-//! relayed CLI). Every question is a Layer 2 prompt (`command::prompts`)
+//! `WorktreeLifecycleFrontend` impl for the instance host (TUI and relayed
+//! CLI). Every question is a Layer 2 prompt (`command::prompts`)
 //! drawn by `pick_from_keyed_prompt`; a relayed headless CLI answers from its
 //! profile instead.
 

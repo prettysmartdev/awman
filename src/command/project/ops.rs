@@ -1,4 +1,4 @@
-//! Typed project operations shared by the CLI, TUI, web and HTTP API
+//! Typed project operations shared by the CLI, TUI and HTTP API
 //! (WI 0045 §11.1). Validation reports every problem at once, creation is
 //! all-or-nothing, and every mutation is revision-checked and re-authorizes
 //! the complete resulting binding set before it is approved.
@@ -461,10 +461,9 @@ impl<'a> ProjectOperations<'a> {
         }
         match &self.authorizer {
             BindingAuthorizer::LocalOwner => ActionCaller::LocalOwner,
-            BindingAuthorizer::LaunchContext { .. } => ActionCaller::Browser,
-            BindingAuthorizer::ApiPolicy { .. } | BindingAuthorizer::Pinned { .. } => {
-                ActionCaller::ApiKey
-            }
+            BindingAuthorizer::ApiKeyFrontend
+            | BindingAuthorizer::ApiPolicy { .. }
+            | BindingAuthorizer::Pinned { .. } => ActionCaller::ApiKey,
         }
     }
     /// Reconcile crashed uses of `id` before a mutation takes its lease.
@@ -474,7 +473,7 @@ impl<'a> ProjectOperations<'a> {
         id: ProjectId,
     ) -> crate::data::project::reconcile::ReconcileReport {
         // An observer mutates nothing, lease markers included. Recovery is an
-        // owner-local lifecycle action: a browser or API-key caller never
+        // owner-local lifecycle action: an API-key caller never
         // triggers marker removal or runtime inspection (the markers keep
         // blocking and the owner shell recovers them).
         if self.observer || !self.authorizer.is_local_owner() {

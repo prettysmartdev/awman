@@ -3,7 +3,7 @@
 ## Project Overview
 
 awman runs coding agents in isolated containers and microVMs, with CLI, TUI,
-API, web, and worker interfaces. These instructions apply throughout this
+API, and worker interfaces. These instructions apply throughout this
 repository; a nested `AGENTS.md` takes precedence within its directory.
 
 ## Source of Truth

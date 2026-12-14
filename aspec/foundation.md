@@ -4,7 +4,7 @@ Name: awman
 Type: CLI
 Purpose: A containerized code agent manager.
 
-awman is organized as a **four-layer architecture** to ensure clean separation between data persistence, business logic, command dispatch, and presentation frontends (CLI, TUI, API). See `aspec/architecture/design.md` for details.
+awman is organized as a **four-layer architecture** to ensure clean separation between data persistence, business logic, command dispatch, and presentation frontends (CLI, TUI, API). Its daemon serves local owner clients and authenticated API-key clients. See `aspec/architecture/design.md` for details.
 
 # Technical Foundation
 

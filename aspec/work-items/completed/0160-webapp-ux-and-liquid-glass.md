@@ -1,7 +1,8 @@
 # Work Item: Task
 
-Title: Webapp UX overhaul and ethereal glass design
+Title: Webapp UX overhaul and ethereal glass design (Superseded by WI 0156)
 Issue: none
+Status: Superseded by WI 0156; retained as a historical record.
 
 Depends on: 0159 (webapp v0). Complete this item before 0161's engine parity and deployed-origin gates.
 
@@ -647,4 +648,4 @@ Detailed implementation ownership and test cases are in the workflow handoff
 
 ## Documentation
 
-- Update `docs/20-webapp.md` for the new navigation and refresh behavior, including when relinking is still required. Keep visual implementation details and security analysis in this item and code, not the user guide.
+- The user guide referenced here was removed by WI 0156. Keep this work item as the historical record of the proposed navigation and refresh behavior.

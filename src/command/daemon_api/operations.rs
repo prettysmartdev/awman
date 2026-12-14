@@ -55,12 +55,6 @@ pub enum Operation {
     EngineDialogsList,
     EngineDialogsAnswer,
     EngineUiRequests,
-    EngineCatalogue,
-    EnginePrompts,
-    EngineLaunchContextsList,
-    EngineLaunchContextsCreate,
-    EngineLaunchContextsRefresh,
-    EngineLaunchContextsDelete,
     // WI 0045 projects.
     EngineProjectsList,
     EngineProjectsValidate,
@@ -136,17 +130,6 @@ pub enum Operation {
     SquadEnvGet,
     SquadEnvPut,
     SquadEnvClear,
-    // WI 0159: browser pairing and grants.
-    BrowserLinksCreate,
-    BrowserLinksPoll,
-    BrowserLinksLookup,
-    BrowserLinksDecide,
-    BrowsersList,
-    BrowsersDelete,
-    BrowserTicketsCreate,
-    // WI 0160: reload-safe reauthorization (anonymous but Origin/Host gated).
-    BrowserReauthChallenge,
-    BrowserReauthComplete,
 }
 impl Operation {
     pub fn owner(self) -> Feature {
@@ -171,12 +154,6 @@ impl Operation {
             | Self::EngineDialogsList
             | Self::EngineDialogsAnswer
             | Self::EngineUiRequests
-            | Self::EngineCatalogue
-            | Self::EnginePrompts
-            | Self::EngineLaunchContextsList
-            | Self::EngineLaunchContextsCreate
-            | Self::EngineLaunchContextsRefresh
-            | Self::EngineLaunchContextsDelete
             | Self::EngineProjectsList
             | Self::EngineProjectsValidate
             | Self::EngineProjectsCreate
@@ -248,14 +225,6 @@ impl Operation {
             Self::SquadEnvGet => Feature::Squad,
             Self::SquadEnvPut => Feature::Squad,
             Self::SquadEnvClear => Feature::Squad,
-            Self::BrowserLinksCreate
-            | Self::BrowserLinksPoll
-            | Self::BrowserLinksLookup
-            | Self::BrowserLinksDecide
-            | Self::BrowserTicketsCreate
-            | Self::BrowserReauthChallenge
-            | Self::BrowserReauthComplete => Feature::Engine,
-            Self::BrowsersList | Self::BrowsersDelete => Feature::Core,
         }
     }
     pub fn name(self) -> &'static str {
@@ -279,13 +248,7 @@ impl Operation {
             Self::EngineTabsPatch => "engine.tabs.patch",
             Self::EngineDialogsList => "engine.dialogs.list",
             Self::EngineDialogsAnswer => "engine.dialogs.answer",
-            Self::EngineCatalogue => "engine.catalogue",
-            Self::EnginePrompts => "engine.prompts",
             Self::EngineUiRequests => "engine.ui.requests",
-            Self::EngineLaunchContextsList => "engine.launch_contexts.list",
-            Self::EngineLaunchContextsCreate => "engine.launch_contexts.create",
-            Self::EngineLaunchContextsRefresh => "engine.launch_contexts.refresh",
-            Self::EngineLaunchContextsDelete => "engine.launch_contexts.delete",
             Self::EngineProjectsList => "engine.projects.list",
             Self::EngineProjectsValidate => "engine.projects.validate",
             Self::EngineProjectsCreate => "engine.projects.create",
@@ -357,15 +320,6 @@ impl Operation {
             Self::SquadEnvGet => "squad.env.get",
             Self::SquadEnvPut => "squad.env.put",
             Self::SquadEnvClear => "squad.env.clear",
-            Self::BrowserLinksCreate => "browser.links.create",
-            Self::BrowserLinksPoll => "browser.links.poll",
-            Self::BrowserLinksLookup => "browser.links.lookup",
-            Self::BrowserLinksDecide => "browser.links.decide",
-            Self::BrowsersList => "browsers.list",
-            Self::BrowsersDelete => "browsers.delete",
-            Self::BrowserTicketsCreate => "browser.tickets.create",
-            Self::BrowserReauthChallenge => "browser.reauth.challenge",
-            Self::BrowserReauthComplete => "browser.reauth.complete",
         }
     }
     pub fn creates(self) -> bool {
@@ -401,10 +355,7 @@ impl Operation {
     pub fn local_only(self) -> bool {
         matches!(
             self,
-            Self::EngineLaunchContextsCreate
-                | Self::EngineLaunchContextsRefresh
-                | Self::EngineLaunchContextsDelete
-                | Self::EngineProjectsApprove
+            Self::EngineProjectsApprove
                 | Self::EngineProjectsDelete
                 | Self::EngineProjectsApprovalReview
                 | Self::CoreConfigGet
@@ -416,10 +367,6 @@ impl Operation {
                 | Self::CoreKeysDelete
                 | Self::CoreGrantsList
                 | Self::CoreGrantsDelete
-                | Self::BrowserLinksLookup
-                | Self::BrowserLinksDecide
-                | Self::BrowsersList
-                | Self::BrowsersDelete
         ) || self.pull()
             || self.owner_local_automation()
     }
@@ -451,36 +398,13 @@ impl Operation {
                 | Self::WorkerLeasesCheckout
         )
     }
-    /// Served only to browser requests on a browser listener: the pairing
-    /// routes and upgrade tickets. Never reachable with an API key or on
-    /// the owner socket.
-    pub fn browser_only(self) -> bool {
-        matches!(
-            self,
-            Self::BrowserLinksCreate
-                | Self::BrowserLinksPoll
-                | Self::BrowserTicketsCreate
-                | Self::BrowserReauthChallenge
-                | Self::BrowserReauthComplete
-        )
-    }
-    /// Squad env routes carry secrets; owner and API keys only (D11).
-    pub fn is_squad_env(self) -> bool {
-        matches!(
-            self,
-            Self::SquadEnvGet | Self::SquadEnvPut | Self::SquadEnvClear
-        )
-    }
     pub fn unauthenticated(self) -> bool {
         self == Self::CoreHealth
     }
 }
 
 impl Operation {
-    /// Listener-local authority; feature lifecycle admission is evaluated by
-    /// the runtime as well. API keys never reach browser-only routes; browser
-    /// grants reach only engine routes plus read-only status/terminal routes,
-    /// squad (minus env secrets) where served, and never worker (WI 0159).
+    /// Listener-local authority; the runtime also evaluates feature lifecycle.
     pub fn allowed_for(
         self,
         principal: &crate::data::daemon_state::Principal,
@@ -491,33 +415,10 @@ impl Operation {
             crate::data::daemon_state::Principal::ApiKey { .. } => {
                 settings.enabled
                     && !self.local_only()
-                    && !self.browser_only()
                     && self
                         .owner()
                         .feature_name()
                         .is_none_or(|f| settings.features.contains(&f))
-            }
-            crate::data::daemon_state::Principal::Browser { .. } => {
-                use crate::data::daemon_state::FeatureName;
-                settings.enabled
-                    && settings.transport
-                        == crate::data::config::network::ListenerTransport::LoopbackHttp
-                    && settings.features.contains(&FeatureName::Engine)
-                    && !self.local_only()
-                    && match self.owner() {
-                        Feature::Engine => true,
-                        Feature::Core => matches!(
-                            self,
-                            Self::CoreStatus
-                                | Self::CoreTerminalsList
-                                | Self::CoreTerminalsGet
-                                | Self::CoreHealth
-                        ),
-                        Feature::Squad => {
-                            settings.features.contains(&FeatureName::Squad) && !self.is_squad_env()
-                        }
-                        Feature::Worker => false,
-                    }
             }
         }
     }

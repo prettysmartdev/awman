@@ -2719,7 +2719,7 @@ mod automation_completion_tests {
             let mut received = bus.subscribe_ordered();
             let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/web/test/lib/fixtures/terminal-frames.json"
+                "/tests/fixtures/terminal-frames.json"
             )))
             .unwrap();
             let mut snapshot: AutomationSnapshot =

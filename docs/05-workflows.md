@@ -1126,7 +1126,7 @@ choose what happens with `--on-existing-worktree`:
 | `recreate` | Delete the worktree, delete its branch **and every commit on that branch**, then start fresh from `HEAD`. |
 | `fail` | Stop with an error naming the worktree path and branch. Nothing is changed. |
 
-The question is the same in the TUI, the web and the CLI: `r` resumes and `n`
+The question is the same in the TUI and the CLI: `r` resumes and `n`
 recreates; Esc (or an empty answer in the CLI) resumes, and Ctrl-C in the CLI
 stops the command (exit 130).
 
@@ -1188,7 +1188,7 @@ that is already dirty, even with `--on-dirty-merge-target fail`. Changes made
 during the run are subject to the final dirty-target policy. Start with a clean
 server checkout if you need to avoid the initial automatic commit.
 
-Every merge-back question has the same keys in the TUI, the web and the CLI,
+Every merge-back question has the same keys in the TUI and the CLI,
 and Esc (or an empty answer in the CLI) gives the answer that changes the
 least:
 
@@ -1929,7 +1929,7 @@ When an action is unavailable, the reason is shown alongside it rather than just
 
 In a final group, dismissing the review board leaves every agent running. Use Ctrl-S to switch among their containers, then Ctrl-W to reopen the board and finish. If you prompt an agent and it reports `working` again, Finish becomes unavailable and the board does not open automatically until every remaining agent returns to `done` or `idle`. Earlier groups keep their usual per-step controls.
 
-**Retrying a failed step mid-group.** If a step in the group fails while its peers are still running, opening the control board (Ctrl-W) adds a red `[r] Retry failed step '<name>'` line below the arrow options (the web shows a **Retry failed step** button). Press **r** to relaunch that step immediately, alongside the peers that are still running. If more than one step has failed, the board offers the earliest failure first. Any failure you don't retry this way still gets its usual recovery board after the whole group finishes.
+**Retrying a failed step mid-group.** If a step in the group fails while its peers are still running, opening the control board (Ctrl-W) adds a red `[r] Retry failed step '<name>'` line below the arrow options. Press **r** to relaunch that step immediately, alongside the peers that are still running. If more than one step has failed, the board offers the earliest failure first. Any failure you don't retry this way still gets its usual recovery board after the whole group finishes.
 
 ---
 

@@ -26,7 +26,7 @@ A **project** is a named set of repositories (or plain working directories) that
 
 Each repository keeps its own Git history. A project does not merge repositories, and awman never mounts their common parent directory.
 
-You create and use named projects in the [TUI](02-using-the-tui.md#projects) (**Ctrl-P**) or the [web app](20-webapp.md#projects) (**+**). Then:
+You create and use named projects in the [TUI](02-using-the-tui.md#projects) (**Ctrl-P**). Then:
 
 - [Agent sessions in a project](03-agent-sessions.md#agent-sessions-in-a-project) — what is mounted, which agents work, and what is not yet supported.
 - [Project configuration](07-configuration.md#projects) — precedence, the setup source, and editing setup with an agent.

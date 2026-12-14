@@ -2,8 +2,7 @@
 //!
 //! `project setup` prepares a project-owned setup folder: the base and agent
 //! images built from it and, on request, the Dockerfile refresh agent. It
-//! runs in a session that belongs to a project (a project tab in the TUI or
-//! webapp).
+//! runs in a session that belongs to a project (a project tab in the TUI).
 
 use super::*;
 

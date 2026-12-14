@@ -4,7 +4,7 @@
 //! `Dispatch::run_command` calls [`ProjectSelector::apply`] on the session
 //! before it pins the project, for every command. Commands without the flag,
 //! and invocations that do not pass it, are unchanged. Resolution rules:
-//! local owner only (a browser, API key or relay is refused); the current
+//! local owner only (an API key or relay is refused); the current
 //! membership is honoured (a session that already belongs to another
 //! project is never moved); an unknown, ambiguous, unapproved or otherwise
 //! unavailable selector is an error and never falls back to Default. The
@@ -82,8 +82,8 @@ impl ProjectSelector<'_> {
         }
         // A local-owner CLI option: the person runs awman in a shell on this
         // machine with the owner's project authority. A TUI tab is moved into
-        // a project by opening a project tab, never by a flag; a browser, API
-        // key or relay never gets it.
+        // a project by opening a project tab, never by a flag; an API key or
+        // relay never gets it.
         let local_frontend = matches!(self.frontend, FrontendKind::Cli);
         if !local_frontend || !self.local_owner {
             return Err(refuse(
