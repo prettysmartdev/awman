@@ -276,7 +276,8 @@ async fn pi_seed_creation_and_discovery_only_edits_obey_definition_approval() {
         let NewOutcome::Agent(outcome) = finish(task).await.unwrap() else {
             panic!("new agent returned another artifact");
         };
-        assert_eq!(outcome.files_written, [path.display().to_string()]);
+        let written: Vec<_> = outcome.files_written.iter().map(Path::new).collect();
+        assert_eq!(written, [path.as_path()]);
         let name = AgentName::new("pi").unwrap();
         let load = || AgentRegistry::load_untrusted(w.session.env(), &name, Some(&w.root)).unwrap();
         let original = load();

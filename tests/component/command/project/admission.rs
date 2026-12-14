@@ -575,13 +575,20 @@ async fn a_discovered_repository_skill_folder_never_refuses_a_queued_job() {
         .unwrap()
         .unwrap();
     admitted.recheck_launch(&api.engines, &codex).unwrap();
+    // The recording runtime exercises delivery without real platform mounts.
+    // Compare the owned output in the same canonical spelling as the mount
+    // resolver (including Windows' verbatim path prefix).
+    let output = api
+        .paths
+        .command_output_dir(&command.session_id, &command.id);
+    std::fs::create_dir_all(&output).unwrap();
+    let output = output.canonicalize().unwrap();
     let built = awman::command::project::admission::queue::build(
         admitted,
         &command,
         api.engines.clone(),
         Default::default(),
-        api.paths
-            .command_output_dir(&command.session_id, &command.id),
+        output,
         awman::command::dispatch::catalogue::FrontendKind::Daemon {
             feature: awman::data::daemon_state::FeatureName::Worker,
             listener: awman::data::daemon_state::CommandListener::Local,

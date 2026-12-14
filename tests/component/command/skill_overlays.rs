@@ -513,6 +513,18 @@ async fn prompt_with(
     (result, output)
 }
 
+fn reported_warning_count(output: &str, text: &str) -> usize {
+    use awman::data::execution_event::{EventPayload, ExecutionEvent};
+    output
+        .lines()
+        .map(|line| serde_json::from_str::<ExecutionEvent>(line).unwrap())
+        .filter(|event| {
+            matches!(&event.payload, EventPayload::StatusMessage { phase, message }
+                if phase == "warn" && message == text)
+        })
+        .count()
+}
+
 /// WI 0160, Default session: two libraries delivering one skill name launch
 /// with a deterministic winner (the lower library slug, whatever the overlay
 /// order) and a warning naming both, the winner and the fix. An explicit
@@ -608,7 +620,7 @@ async fn two_libraries_sharing_a_skill_name_warn_with_a_deterministic_winner() {
         }
         // Reported once, through the frontend, with names and paths only.
         assert_eq!(
-            output.matches(&warning.text()).count(),
+            reported_warning_count(&output, &warning.text()),
             1,
             "{context}\n{output}"
         );
@@ -632,8 +644,12 @@ async fn a_default_session_skill_also_found_in_the_repository_warns_and_launches
     std::fs::create_dir_all(folder.join("alpha")).unwrap();
     std::fs::write(folder.join("alpha/SKILL.md"), "SENTINEL-BODY-0160").unwrap();
     let home_skill = s.home().join(".codex/skills/alpha");
-    std::fs::create_dir_all(&home_skill).unwrap();
-    std::fs::write(home_skill.join("SKILL.md"), "NATIVE-SKILL-SENTINEL").unwrap();
+    // Native settings copying is Unix-only. Exercise repository collisions
+    // everywhere, and prove the unsupported-copy refusal below on Windows.
+    if cfg!(unix) {
+        std::fs::create_dir_all(&home_skill).unwrap();
+        std::fs::write(home_skill.join("SKILL.md"), "NATIVE-SKILL-SENTINEL").unwrap();
+    }
     // Parent folders are outside the mounted repository. Even a same-named
     // skill there must neither warn nor be mounted into this session.
     let outside = f
@@ -702,13 +718,13 @@ async fn a_default_session_skill_also_found_in_the_repository_warns_and_launches
             "{text}"
         );
         assert!(text.contains(&folder.display().to_string()), "{text}");
-        assert_eq!(output.matches(&text).count(), 1, "{output}");
+        assert_eq!(reported_warning_count(&output, &text), 1, "{output}");
         assert!(!output.contains("SENTINEL-BODY-0160"));
         assert!(!output.contains("OUTSIDE-REPO-SENTINEL"));
         assert!(!output.contains("NATIVE-SKILL-SENTINEL"));
         assert_eq!(
             launches[0].skill_warnings.len(),
-            2,
+            if cfg!(unix) { 2 } else { 1 },
             "{:#?}",
             launches[0].skill_warnings
         );
@@ -718,6 +734,9 @@ async fn a_default_session_skill_also_found_in_the_repository_warns_and_launches
             "{text}"
         );
         assert_eq!(warning.subject.path, chosen);
+        if !cfg!(unix) {
+            continue;
+        }
         let replaced = launches[0]
             .skill_warnings
             .iter()
@@ -741,7 +760,7 @@ async fn a_default_session_skill_also_found_in_the_repository_warns_and_launches
             text.contains("wins for this session. To resolve:"),
             "{text}"
         );
-        assert_eq!(output.matches(&text).count(), 1, "{output}");
+        assert_eq!(reported_warning_count(&output, &text), 1, "{output}");
     }
     // Repository folders alone, or names unrelated to the requested skill,
     // do not generate Default-session collision warnings.
@@ -759,6 +778,25 @@ async fn a_default_session_skill_also_found_in_the_repository_warns_and_launches
             launches[0].skill_warnings
         );
         assert!(!output.contains("skill collision:"), "{output}");
+    }
+    if !cfg!(unix) {
+        std::fs::create_dir_all(&home_skill).unwrap();
+        std::fs::write(home_skill.join("SKILL.md"), "NATIVE-SKILL-SENTINEL").unwrap();
+        for reference in ["skill(kpsh)", "skill(kpsh/alpha)"] {
+            let (result, _) = prompt_with(&f, "codex", &[reference]).await;
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    CommandError::Engine(EngineError::HostSettings { agent, relative, source })
+                        if agent == "codex" && relative == ".codex"
+                            && matches!(source.as_ref(), EngineError::Config(message)
+                                if message == "secure session config copying is unavailable on this platform")
+                ),
+                "{error:?}"
+            );
+            assert!(f.take_launches().is_empty());
+        }
     }
     assert_eq!(
         std::fs::read_to_string(home_skill.join("SKILL.md")).unwrap(),

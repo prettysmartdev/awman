@@ -228,8 +228,8 @@ fn global_library_all_and_named_delivery_share_one_namespace_without_git_metadat
         },
     )
     .unwrap();
-    let library_guide = root.join("skills/guide");
-    let other_guide = other.join("skills/guide");
+    let library_guide = root.join("skills").join("guide");
+    let other_guide = other.join("skills").join("guide");
     let only_collision = |resolved: &awman::data::fs::skill_dirs::ResolvedSkills| -> SkillWarning {
         let collisions: Vec<_> = resolved
             .warnings
