@@ -1077,6 +1077,10 @@ async fn host_paths_decide_queued_admission_and_a_changed_selection_is_refused()
         .get_command(job["id"].as_str().unwrap())
         .unwrap()
         .unwrap();
+    // Keep the changed-definition check independent of live host delivery.
+    // Windows conservatively treats any existing settings directory as input,
+    // even when the newly selected file is absent.
+    std::fs::remove_dir_all(s.home().join(".pi/agent")).unwrap();
     approve("['models.json']");
     let error = dequeue(&seed, &api.engines, &policy, &command)
         .err()
