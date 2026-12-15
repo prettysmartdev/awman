@@ -398,7 +398,7 @@ pub fn plan(
     }
     if credentials
         .expires_at()
-        .is_some_and(|at| at <= chrono::Utc::now())
+        .is_some_and(|at| at <= awman_time::Utc::now())
     {
         return Err("initial lease repository credentials already expired".into());
     }

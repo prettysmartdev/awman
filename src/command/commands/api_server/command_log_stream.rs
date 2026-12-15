@@ -139,7 +139,7 @@ impl CommandLogStream {
                     // This informational event is outside the persisted cursor
                     // namespace. An id-less frame leaves Last-Event-ID untouched.
                     let waiting = ExecutionEvent {
-                        timestamp: chrono::Utc::now(),
+                        timestamp: awman_time::Utc::now(),
                         attempt: 0,
                         sequence: 0,
                         source: None,
@@ -403,7 +403,7 @@ impl CommandLogCursor {
     async fn finish(&mut self, tx: &CommandLogSender) {
         // Early failures and queued cancellations can have no events.log.
         let done = self.done.take().unwrap_or_else(|| ExecutionEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: awman_time::Utc::now(),
             attempt: self.attempt,
             sequence: self.next_sequence,
             source: None,
@@ -513,7 +513,7 @@ async fn finish_terminal_log(
                         vec![crate::command::commands::api_server::queue_worker::terminal_payload(row), EventPayload::Done]
                     };
                     for payload in payloads {
-                        let event = ExecutionEvent { timestamp: chrono::Utc::now(), attempt: row.attempt, sequence: 0, source: None, payload };
+                        let event = ExecutionEvent { timestamp: awman_time::Utc::now(), attempt: row.attempt, sequence: 0, source: None, payload };
                         if tx.send(CommandLogUpdate::transient(event)).await.is_err() { return; }
                     }
                 }
@@ -641,7 +641,7 @@ mod health_tests {
         db.insert_session(
             sid.as_str(),
             s.work().to_str().unwrap(),
-            &chrono::Utc::now().to_rfc3339(),
+            &awman_time::Utc::now().to_rfc3339(),
         )
         .unwrap();
         db.insert_running_lease_command(cid.as_str(), sid.as_str(), "chat", "[]", false)

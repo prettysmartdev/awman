@@ -48,8 +48,22 @@ impl OwnerResolver for Events {
 struct Daemon {
     ops: Arc<TerminalOperations>,
     clients: AtomicUsize,
+    panics: AtomicUsize,
     frames: Mutex<Vec<(TerminalId, TerminalClientFrame)>>,
     streams: Mutex<CancellationToken>,
+}
+
+// Axum owns upgraded sockets outside the listener task. Account for every
+// viewer even during unwinding, and surface any unexpected socket-task panic
+// in Fixture::finish rather than losing it in a detached task.
+struct ViewerGuard(Arc<Daemon>);
+impl Drop for ViewerGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.panics.fetch_add(1, Ordering::SeqCst);
+        }
+        self.0.clients.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 async fn terminal(
@@ -74,34 +88,49 @@ async fn terminal(
     let stop = daemon.streams.lock().unwrap().clone();
     ws.protocols([TERMINAL_SUBPROTOCOL]).on_upgrade(move |mut socket| async move {
         daemon.clients.fetch_add(1, Ordering::SeqCst);
-        loop {
+        let _viewer = ViewerGuard(daemon.clone());
+        'session: loop {
+            // Match the production socket: shutdown, queued server frames
+            // (including Exit), then client messages. An in-flight resize
+            // can still lose its grant at exit; that is a policy response.
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
+                frame = session.next_frame() => {
+                    let Some(frame) = frame else { break; };
+                    if socket.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.is_err() { break; }
+                }
                 incoming = socket.recv() => {
-                    let Some(Ok(Message::Text(text))) = incoming else { break; };
+                    let Some(Ok(message)) = incoming else { break; };
+                    let text = match message {
+                        Message::Text(text) => text,
+                        Message::Close(_) => break,
+                        Message::Ping(_) | Message::Pong(_) => continue,
+                        Message::Binary(_) => panic!("terminal client sent a binary frame"),
+                    };
                     let frame: TerminalClientFrame = serde_json::from_str(&text).unwrap();
                     daemon.frames.lock().unwrap().push((id.clone(), frame.clone()));
                     match session.handle_client_frame(frame) {
                         Ok(response) => {
                             for frame in response.frames {
-                                if socket.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.is_err() { break; }
+                                if socket.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.is_err() { break 'session; }
                             }
                             if response.detached { break; }
                         }
-                        Err(_) => panic!("the client sent a frame refused by terminal policy"),
+                        Err(refusal) => {
+                            // The real API sends an error frame and keeps the
+                            // viewer alive. Never turn a normal control/exit
+                            // race into a panic or bypass terminal policy.
+                            let error = crate::frontend::api::terminals::refusal_error(&refusal);
+                            let frame = TerminalFrame::Error { code: error.code, error: error.message };
+                            if socket.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.is_err() { break; }
+                        }
                     }
-                }
-                frame = session.next_frame() => {
-                    let Some(frame) = frame else { break; };
-                    let exited = matches!(frame, TerminalFrame::Exit { .. });
-                    if socket.send(Message::Text(serde_json::to_string(&frame).unwrap().into())).await.is_err() || exited { break; }
                 }
             }
         }
-        session.detach(crate::data::terminal::DetachReason::User);
+        session.detach(crate::data::terminal::DetachReason::Hangup);
         let _ = socket.close().await;
-        daemon.clients.fetch_sub(1, Ordering::SeqCst);
     })
 }
 
@@ -269,10 +298,10 @@ impl Fixture {
         let task: Task = serde_json::from_value(serde_json::json!({
             "id": TaskId::new(), "name": "selected-task", "description": "fixture",
             "repo_scope": sandbox.work(), "mount_scope": "directory", "overlays": [],
-            "interval_secs": 60, "status": "active", "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now()
+            "interval_secs": 60, "status": "active", "created_at": awman_time::Utc::now(), "updated_at": awman_time::Utc::now()
         })).unwrap();
         let run: Run = serde_json::from_value(serde_json::json!({
-            "id": RunId::new(), "task_id": task.id, "status": "running", "started_at": chrono::Utc::now()
+            "id": RunId::new(), "task_id": task.id, "status": "running", "started_at": awman_time::Utc::now()
         })).unwrap();
         let dir = sandbox.sock_dir().join("f");
         crate::data::fs::private_files::create_private_dir(&dir).unwrap();
@@ -289,6 +318,7 @@ impl Fixture {
         let daemon = Arc::new(Daemon {
             ops,
             clients: AtomicUsize::new(0),
+            panics: AtomicUsize::new(0),
             frames: Mutex::new(vec![]),
             streams: Mutex::new(CancellationToken::new()),
         });
@@ -350,10 +380,138 @@ impl Fixture {
             Duration::from_secs(5),
             || (self.daemon.clients.load(Ordering::SeqCst) == 0).then_some(()),
         );
+        assert_eq!(
+            self.daemon.panics.load(Ordering::SeqCst),
+            0,
+            "terminal socket task panicked"
+        );
         std::fs::remove_file(&self.gateway.endpoint).unwrap();
         std::fs::remove_dir(self.gateway.endpoint.parent().unwrap()).unwrap();
         self.sandbox.finish();
     }
+}
+
+/// A stale writer can race a new viewer or a terminal exit. Policy refusal is
+/// a protocol response, and must not strand the fixture's owned viewers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_terminal_frames_still_allow_detach_and_client_close() {
+    let f = Fixture::new("frontend::tui::contracts::squad_follow::daemon_journey::refused_terminal_frames_still_allow_detach_and_client_close").await;
+    let (leader, mut input) = f.gateway.register(None);
+    let mut holder = f
+        .daemon
+        .ops
+        .open(leader.id(), ViewerIdentity::local())
+        .unwrap();
+    holder
+        .handle_client_frame(TerminalClientFrame::TakeControl)
+        .unwrap();
+    let mut stream =
+        TerminalStream::connect_local(&f.gateway.endpoint, leader.id(), &Default::default())
+            .await
+            .unwrap();
+    for (frame, expected) in [
+        (TerminalClientFrame::TakeControl, "control_held"),
+        (
+            TerminalClientFrame::Input {
+                bytes: b"forbidden".to_vec(),
+            },
+            "input_not_allowed",
+        ),
+        (
+            TerminalClientFrame::Resize { cols: 12, rows: 3 },
+            "input_not_allowed",
+        ),
+    ] {
+        stream.send(frame).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match stream.next().await.unwrap() {
+                    Some(TerminalFrame::Snapshot { .. }) => continue,
+                    frame => break frame,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(reply, Some(TerminalFrame::Error { code, .. }) if code == expected));
+    }
+    assert!(input.try_recv().is_err());
+    assert!(holder.holds_grant());
+    stream
+        .send(TerminalClientFrame::Detached {
+            reason: crate::data::terminal::DetachReason::User,
+        })
+        .await
+        .unwrap();
+    let _ = stream.close().await;
+    drop(holder);
+    awman_test_support::wait_for("refused viewer detached", Duration::from_secs(5), || {
+        (f.daemon.clients.load(Ordering::SeqCst) == 0).then_some(())
+    });
+    // A plain WebSocket close must release its grant too, without requiring an
+    // application Detached frame from the client.
+    let mut stream =
+        TerminalStream::connect_local(&f.gateway.endpoint, leader.id(), &Default::default())
+            .await
+            .unwrap();
+    stream.send(TerminalClientFrame::TakeControl).await.unwrap();
+    awman_test_support::wait_for("new viewer holds control", Duration::from_secs(5), || {
+        f.daemon.ops.control_holder(leader.id())
+    });
+    stream.close().await.unwrap();
+    awman_test_support::wait_for(
+        "closed viewer released control",
+        Duration::from_secs(5),
+        || {
+            (f.daemon.clients.load(Ordering::SeqCst) == 0
+                && f.daemon.ops.control_holder(leader.id()).is_none())
+            .then_some(())
+        },
+    );
+    // Revoke the holder at producer exit before it can consume the Exit
+    // frame: input and resize already in flight must be refused immediately.
+    let mut holder = f
+        .daemon
+        .ops
+        .open(leader.id(), ViewerIdentity::local())
+        .unwrap();
+    holder
+        .handle_client_frame(TerminalClientFrame::TakeControl)
+        .unwrap();
+    leader.exit(7);
+    for frame in [
+        TerminalClientFrame::Input {
+            bytes: b"after exit".to_vec(),
+        },
+        TerminalClientFrame::Resize { cols: 20, rows: 4 },
+    ] {
+        assert!(matches!(
+            holder.handle_client_frame(frame),
+            Err(crate::command::terminals::TerminalRefusal::InputNotAllowed)
+        ));
+    }
+    assert!(input.try_recv().is_err());
+    assert!(!holder.holds_grant());
+    drop(holder);
+    let mut stream =
+        TerminalStream::connect_local(&f.gateway.endpoint, leader.id(), &Default::default())
+            .await
+            .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert!(matches!(
+            stream.next().await.unwrap(),
+            Some(TerminalFrame::Snapshot { .. })
+        ));
+        assert!(matches!(
+            stream.next().await.unwrap(),
+            Some(TerminalFrame::Exit { code: 7 })
+        ));
+        assert!(stream.next().await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
+    let _ = stream.close().await;
+    f.finish().await;
 }
 
 fn wait(app: &mut App, label: &str, predicate: impl Fn(&App) -> bool) {

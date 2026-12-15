@@ -59,7 +59,8 @@ impl Reservation {
             },
             "invalid reserved runtime endpoint"
         );
-        chrono::DateTime::parse_from_rfc3339(&r.deadline).context("invalid runtime deadline")?;
+        awman_time::DateTime::parse_from_rfc3339(&r.deadline)
+            .context("invalid runtime deadline")?;
         Ok(r)
     }
     pub fn write(&self, out: &Path) -> Result<()> {

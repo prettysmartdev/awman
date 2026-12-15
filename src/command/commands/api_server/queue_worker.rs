@@ -402,7 +402,7 @@ impl QueuedCommandResult {
             status: self.status,
             exit_code: self.exit_code,
             result_json: self.result_json.clone(),
-            finished_at: chrono::Utc::now().to_rfc3339(),
+            finished_at: awman_time::Utc::now().to_rfc3339(),
         }
     }
 
@@ -696,7 +696,7 @@ pub(crate) fn recover_automation_executions(
             status,
             exit_code,
             result_json: serde_json::to_string(&result).expect("typed command result"),
-            finished_at: chrono::Utc::now().to_rfc3339(),
+            finished_at: awman_time::Utc::now().to_rfc3339(),
         };
         if store.finalize_running_command(id.as_str(), &completion)? {
             finalize_unowned_command(store, paths, id.as_str())?;
@@ -1996,7 +1996,7 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
 
         // Write final metadata.
         {
-            let finished_at = chrono::Utc::now().to_rfc3339();
+            let finished_at = awman_time::Utc::now().to_rfc3339();
             let metadata = serde_json::json!({
                 "command_id": command_id,
                 "session_id": session_id,
@@ -2504,7 +2504,7 @@ mod command_secrets_tests {
             .insert_session(
                 sid.as_str(),
                 sandbox.work().to_str().unwrap(),
-                &chrono::Utc::now().to_rfc3339(),
+                &awman_time::Utc::now().to_rfc3339(),
             )
             .unwrap();
         store
@@ -2584,7 +2584,7 @@ mod command_secrets_tests {
             .insert_session(
                 sid.as_str(),
                 sandbox.work().to_str().unwrap(),
-                &chrono::Utc::now().to_rfc3339(),
+                &awman_time::Utc::now().to_rfc3339(),
             )
             .unwrap();
         paths
@@ -2703,7 +2703,7 @@ mod automation_completion_tests {
             db.insert_session(
                 sid.as_str(),
                 s.work().to_str().unwrap(),
-                &chrono::Utc::now().to_rfc3339(),
+                &awman_time::Utc::now().to_rfc3339(),
             )
             .unwrap();
             db.insert_running_lease_command(cid.as_str(), sid.as_str(), "chat", "[]", false)

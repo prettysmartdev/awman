@@ -55,7 +55,7 @@ pub fn storage(error: AdmissionStoreError) -> CommandError {
     }
 }
 fn now() -> u64 {
-    chrono::Utc::now().timestamp().max(0) as u64
+    awman_time::Utc::now().timestamp().max(0) as u64
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdmissionCaller {

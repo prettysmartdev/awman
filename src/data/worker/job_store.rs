@@ -113,7 +113,7 @@ impl JobStore {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
             tx.execute("INSERT INTO target_project_jobs (command_id, run_id, admission_hash) VALUES (?1, ?2, ?3)", params![command_id, run.to_string(), hash.as_str()])?;
-            tx.execute("INSERT INTO worker_jobs (command_id, origin_kind, origin, spec, created_at) VALUES (?1, 'push', ?2, ?3, ?4)", params![command_id, origin_json, spec_json, chrono::Utc::now().to_rfc3339()])?;
+            tx.execute("INSERT INTO worker_jobs (command_id, origin_kind, origin, spec, created_at) VALUES (?1, 'push', ?2, ?3, ?4)", params![command_id, origin_json, spec_json, awman_time::Utc::now().to_rfc3339()])?;
             tx.commit()?;
             Ok(())
         })

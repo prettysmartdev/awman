@@ -49,7 +49,7 @@ impl Span {
         s
     }
     fn edge(&mut self, edge: &str, outcome: Option<&str>) {
-        self.events.push(json!({"phase":"native","event":self.event,"edge":edge,"span_id":"0","binding":{},"predecessors":[],"outcome":outcome,"data":{"stage":self.stage,"test_id":self.test_id,"instance":self.clock},"stamp":{"at":chrono::Utc::now(),"monotonic_ns":self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64,"clock_id":self.clock,"source":"host-reported","measurement":"measured","precision_ms":1}}));
+        self.events.push(json!({"phase":"native","event":self.event,"edge":edge,"span_id":"0","binding":{},"predecessors":[],"outcome":outcome,"data":{"stage":self.stage,"test_id":self.test_id,"instance":self.clock},"stamp":{"at":awman_time::Utc::now(),"monotonic_ns":self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64,"clock_id":self.clock,"source":"host-reported","measurement":"measured","precision_ms":1}}));
         self.persist(false);
     }
     fn persist(&mut self, complete: bool) {

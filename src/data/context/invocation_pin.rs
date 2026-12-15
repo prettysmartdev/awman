@@ -11,7 +11,7 @@ pub struct InvocationPin {
     #[serde(default)]
     pub previous: BTreeSet<uuid::Uuid>,
     #[serde(with = "crate::data::wire::timestamp")]
-    pub pinned_at: chrono::DateTime<chrono::Utc>,
+    pub pinned_at: awman_time::DateTime<awman_time::Utc>,
 }
 pub struct CommandInvocationPins {
     paths: ApiPaths,
@@ -56,7 +56,7 @@ impl CommandInvocationPins {
                 attempt,
                 invocation_id,
                 previous,
-                pinned_at: chrono::Utc::now(),
+                pinned_at: awman_time::Utc::now(),
             },
             || Ok(()),
         )

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::data::ids::RunId;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::command::commands::squad::commands::captured_mount_scope;

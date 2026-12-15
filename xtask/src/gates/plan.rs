@@ -1,6 +1,6 @@
 use crate::manifest::{self, Cell, Manifest};
 use anyhow::{ensure, Context, Result};
-use chrono::NaiveDate;
+use awman_time::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -255,6 +255,7 @@ pub fn create(m: &Manifest, gate: &str, request: Request, today: NaiveDate) -> R
                         "docker-sbx",
                         "hypervisor",
                         "offline",
+                        "public-network",
                     ]
                     .contains(&c.as_str())
                 })

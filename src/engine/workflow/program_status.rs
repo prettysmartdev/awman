@@ -758,7 +758,7 @@ impl WorkflowEngine {
             }
             // The wait never resolved: record the kill without its real code.
             Ok(Err(_)) | Err(_) => {
-                let now = chrono::Utc::now();
+                let now = awman_time::Utc::now();
                 Ok(AgentExitInfo {
                     exit_code: KILLED_EXIT_CODE,
                     signal: None,

@@ -41,7 +41,7 @@ pub struct ServerStatus {
     #[serde(default)]
     pub server_labels: BTreeMap<String, String>,
     #[serde(default, with = "crate::data::wire::opt_timestamp")]
-    pub last_claim_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_claim_at: Option<awman_time::DateTime<awman_time::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

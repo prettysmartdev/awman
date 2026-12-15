@@ -329,7 +329,7 @@ impl CommandLogWriter {
                 .flatten()
             {
                 let event = ExecutionEvent {
-                    timestamp: chrono::Utc::now(),
+                    timestamp: awman_time::Utc::now(),
                     attempt: command.attempt,
                     sequence,
                     source: None,

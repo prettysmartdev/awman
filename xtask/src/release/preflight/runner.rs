@@ -1105,7 +1105,7 @@ mod tests {
             how: How::Inspected,
             deadline_seconds: 1,
             cleanup_deadline_seconds: 1,
-            started: chrono::Utc::now(),
+            started: awman_time::Utc::now(),
             elapsed_ms: 0,
             outcome: CheckOutcome::Passed,
             code: None,

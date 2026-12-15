@@ -234,7 +234,7 @@ pub(crate) async fn acquire(
                     pool_bytes: Set(to_i64(pool_bytes, "writeback pool")?),
                     boot_id: Set(recovery_boot_id),
                     backing_devices: Set(recovery_backing_devices),
-                    created_at: Set(chrono::Utc::now().naive_utc()),
+                    created_at: Set(awman_time::Utc::now().naive_utc()),
                 })
                 .exec(&transaction)
                 .await?;

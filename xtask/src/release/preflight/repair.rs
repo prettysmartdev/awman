@@ -13,7 +13,7 @@ use crate::release::{
     util::{private_dir, read_json, sha256, write_json},
     world::{BuilderFacts, ExerciseOps, ExerciseOutcome, ExerciseReq, StorageState},
 };
-use chrono::{DateTime, Duration, Utc};
+use awman_time::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
 

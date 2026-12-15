@@ -203,5 +203,5 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
     }
 }
 fn manifest_check(m: &crate::manifest::Manifest) -> anyhow::Result<()> {
-    crate::manifest::validate::validate(m, chrono::Utc::now().date_naive())
+    crate::manifest::validate::validate(m, awman_time::Utc::now().date_naive())
 }

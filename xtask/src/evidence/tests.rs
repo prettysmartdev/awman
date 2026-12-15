@@ -1,5 +1,5 @@
 use super::{schema::*, *};
-use chrono::{TimeZone, Utc};
+use awman_time::{TimeZone, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 fn result(id: &str) -> ResultRecord {
     ResultRecord {
@@ -243,9 +243,9 @@ fn context() -> (
                 artifact_service_digest: "4".repeat(64),
                 url: "https://example.test/run".into(),
             },
-            started_at: now - chrono::Duration::seconds(2),
-            finished_at: now - chrono::Duration::seconds(1),
-            expires_at: now + chrono::Duration::days(1),
+            started_at: now - awman_time::Duration::seconds(2),
+            finished_at: now - awman_time::Duration::seconds(1),
+            expires_at: now + awman_time::Duration::days(1),
             command_exit: 0,
             phases: ["setup", "run", "sweep", "upload"]
                 .iter()

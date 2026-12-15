@@ -16,7 +16,7 @@
 
 use super::schema::*;
 use super::validate::{Interval, ValidatedSample};
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -311,7 +311,7 @@ pub(crate) fn build(s: &ValidatedSample) -> (Graph, Vec<Diagnostic>) {
         let prev = lane
             .iter()
             .copied()
-            .filter(|p| g.nodes[*p].end <= n.start + chrono::Duration::milliseconds(tol as i64))
+            .filter(|p| g.nodes[*p].end <= n.start + awman_time::Duration::milliseconds(tol as i64))
             .max_by_key(|p| (g.nodes[*p].end, std::cmp::Reverse(*p)));
         match prev {
             Some(p) => n.preds.push(p),
@@ -324,7 +324,7 @@ pub(crate) fn build(s: &ValidatedSample) -> (Graph, Vec<Diagnostic>) {
     let lane_pred = |g: &Graph, at: DateTime<Utc>| {
         lane.iter()
             .copied()
-            .filter(|p| g.nodes[*p].end <= at + chrono::Duration::milliseconds(tol as i64))
+            .filter(|p| g.nodes[*p].end <= at + awman_time::Duration::milliseconds(tol as i64))
             .max_by_key(|p| g.nodes[*p].end)
     };
     let find_lane = |g: &Graph, event: &str, f: &dyn Fn(&Binding) -> bool| -> Option<usize> {
@@ -507,7 +507,7 @@ pub(crate) fn build(s: &ValidatedSample) -> (Graph, Vec<Diagnostic>) {
             .filter(|c| {
                 g.nodes[*c].host_slot == slot && slot.as_ref().is_some_and(|(_, l)| l != "?")
             })
-            .filter(|c| g.nodes[*c].end <= n.start + chrono::Duration::milliseconds(tol as i64))
+            .filter(|c| g.nodes[*c].end <= n.start + awman_time::Duration::milliseconds(tol as i64))
             .max_by_key(|c| g.nodes[*c].end);
         n.preds.extend(occupant);
         for dep in s
@@ -1090,7 +1090,7 @@ mod tests {
                 && e.input.edge == Edge::Begin
             {
                 let st = e.input.stamp.as_mut().unwrap();
-                st.at = Some(st.at.unwrap() - chrono::Duration::seconds(50));
+                st.at = Some(st.at.unwrap() - awman_time::Duration::seconds(50));
             }
         }
         let (s, _) = path(&tr);
@@ -1107,7 +1107,7 @@ mod tests {
                 e.input.lane = Some("2".into());
                 if e.input.edge == Edge::Begin {
                     let st = e.input.stamp.as_mut().unwrap();
-                    st.at = Some(st.at.unwrap() - chrono::Duration::seconds(30));
+                    st.at = Some(st.at.unwrap() - awman_time::Duration::seconds(30));
                 }
             }
         }

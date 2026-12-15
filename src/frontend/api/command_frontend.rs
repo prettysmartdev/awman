@@ -2122,8 +2122,8 @@ mod phase_capture_tests {
             Ok(AgentExitInfo {
                 exit_code: 37,
                 signal: None,
-                started_at: chrono::Utc::now(),
-                ended_at: chrono::Utc::now(),
+                started_at: awman_time::Utc::now(),
+                ended_at: awman_time::Utc::now(),
             })
         }
         fn cancel(&self) -> Result<(), EngineError> {
@@ -2154,7 +2154,7 @@ mod phase_capture_tests {
                     id: "phase".into(),
                     name: "phase".into(),
                     image_tag: "fixture".into(),
-                    started_at: chrono::Utc::now(),
+                    started_at: awman_time::Utc::now(),
                 },
                 Box::new(Exited),
                 Arc::new(tx),
