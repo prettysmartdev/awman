@@ -109,6 +109,8 @@ pub struct AgentTrustReview {
     /// Escape-hatch Dockerfile path and its line count.
     pub dockerfile: Option<(PathBuf, usize)>,
     pub host_dir: Option<String>,
+    /// The approved selection relative to `host_dir`; omitted copies it all.
+    pub host_paths: Option<Vec<String>>,
     /// Set when `host_dir` is (inside) another first-party agent's settings dir.
     pub host_dir_warning: Option<String>,
     /// `auth.env` names; values are never read.
@@ -154,6 +156,19 @@ impl AgentTrustReview {
             .map(|(agent, dir)| {
                 format!("this is {agent}'s settings directory (~/{dir}); {agent}'s settings and credentials would be mounted read-write")
             });
+        let host_paths = host_dir.as_ref().and_then(|dir| {
+            def.host_settings.as_ref().map(|spec| {
+                spec.paths
+                    .iter()
+                    .filter_map(|path| {
+                        Path::new(path)
+                            .strip_prefix(dir)
+                            .ok()
+                            .map(|path| path.to_string_lossy().into_owned())
+                    })
+                    .collect()
+            })
+        });
         Self {
             name: def.name.clone(),
             display_name: def.display_name.clone(),
@@ -168,6 +183,7 @@ impl AgentTrustReview {
             install_steps,
             dockerfile,
             host_dir,
+            host_paths,
             host_dir_warning,
             auth_env: def.auth_env.clone(),
             run_env_keys: def.static_env.iter().map(|(k, _)| k.clone()).collect(),
@@ -218,6 +234,13 @@ impl AgentTrustReview {
                     "settings:  ~/{} mounted read-write\n",
                     escape_controls(dir)
                 ));
+                if let Some(paths) = &self.host_paths {
+                    if paths.is_empty() {
+                        out.push_str("    copies nothing\n");
+                    } else {
+                        out.push_str(&format!("    copies only: {}\n", list_or_none(paths)));
+                    }
+                }
                 if let Some(warning) = &self.host_dir_warning {
                     out.push_str(&format!("    ⚠ {warning}\n"));
                 }
@@ -437,4 +460,47 @@ fn list_or_none(items: &[String]) -> String {
 /// the terminal raw. Line breaks are escaped too: one field is one line.
 fn escape_controls(s: &str) -> String {
     escape_for_display(s).replace('\n', "\\n")
+}
+
+#[cfg(test)]
+mod host_paths_tests {
+    use super::*;
+
+    #[test]
+    fn approval_review_shows_the_exact_relative_selection() {
+        let sandbox = awman_test_support::TestSandbox::new();
+        let env = crate::data::config::env::EnvSnapshot::with_overrides([
+            ("HOME", sandbox.home().to_string_lossy().into_owned()),
+            (
+                "AWMAN_HOME",
+                sandbox.awman_home().to_string_lossy().into_owned(),
+            ),
+        ]);
+        let mut def = first_party("codex").unwrap();
+        def.settings_mount = SettingsMount::Direct(".pi/agent".into());
+        def.host_settings = None;
+        assert_eq!(
+            AgentTrustReview::from_definition(&env, &def).host_paths,
+            None
+        );
+        for paths in [vec![], vec!["settings.json", "extensions/nested"]] {
+            def.host_settings = Some(crate::engine::agent::host_settings::HostSettingsSpec {
+                paths: paths
+                    .iter()
+                    .map(|path| format!(".pi/agent/{path}"))
+                    .collect(),
+                ..Default::default()
+            });
+            let review = AgentTrustReview::from_definition(&env, &def);
+            assert_eq!(
+                review.host_paths,
+                Some(paths.iter().map(|s| s.to_string()).collect())
+            );
+            assert!(review.render().contains(if paths.is_empty() {
+                "copies nothing"
+            } else {
+                "copies only: settings.json, extensions/nested"
+            }));
+        }
+    }
 }

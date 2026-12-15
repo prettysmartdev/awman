@@ -489,6 +489,20 @@ impl<'a> WorkflowAdmission<'a> {
             self.config.max_concurrent_steps(),
         )?;
         self.check_agents(&mut agents, definitions, sink)?;
+        for (agent, launched) in agents.iter().zip(launched) {
+            let step_overlays = match launched.source {
+                AgentSource::Step(step) => step.overlays.as_deref(),
+                AgentSource::Remediation(_) => None,
+            };
+            // Match the step factory's full overlay collection, including
+            // workflow and step additions before any preparation begins.
+            let collected = self.session.effective_config().collected_overlays(
+                self.overlays.clone(),
+                workflow.overlays.as_deref(),
+                step_overlays,
+            )?;
+            self.check_skill_delivery(agent, &collected)?;
+        }
         self.check_project(&agents)?;
         Ok(agents)
     }
@@ -515,6 +529,12 @@ impl<'a> WorkflowAdmission<'a> {
         self.check_agents(&mut [leader.clone()], definitions, sink)
             .map_err(|error| origin.attribute(error))?;
         self.check_agents(&mut offered.to_vec(), definitions, sink)?;
+        let collected = self.collected_overlays()?;
+        self.check_skill_delivery(leader, collected)
+            .map_err(|error| origin.attribute(error))?;
+        for agent in offered {
+            self.check_skill_delivery(agent, collected)?;
+        }
         if self.session.project_membership().is_none() {
             return Ok(());
         }
@@ -617,6 +637,30 @@ impl<'a> WorkflowAdmission<'a> {
             review
                 .review(workflow, self.session.env())
                 .map_err(|reason| CommandError::LeaseWorkflowRefused { reason })?;
+        }
+        Ok(())
+    }
+
+    fn check_skill_delivery(
+        &self,
+        agent: &WorkflowAgent,
+        collected: &CollectedOverlays,
+    ) -> Result<(), CommandError> {
+        if let Some(definition) = self.admitted_definitions().get(&agent.agent) {
+            crate::command::project::skills::preflight_delivery(
+                self.session,
+                &agent.agent,
+                &definition,
+                collected.include_all_skills,
+                &collected.named_skills,
+            )?;
+            if agent.settings_profile.is_none() {
+                self.engines.overlay_engine.preflight_custom_host_settings(
+                    self.session.env(),
+                    &definition,
+                    self.session.project_membership().is_some(),
+                )?;
+            }
         }
         Ok(())
     }

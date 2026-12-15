@@ -676,3 +676,55 @@ fn a_digest_only_approval_is_legacy_and_a_mismatched_baseline_is_refused() {
     std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     assert!(approvals.approved_baseline(id).is_err());
 }
+
+/// The view names the effective recipe for every image source: a custom
+/// agent's companion Dockerfile (global or under `.awman/agents/`) is an
+/// approved source, never what the view describes.
+#[test]
+fn launch_view_names_the_effective_recipe_not_a_companion_source() {
+    let s = sandbox("data::project::launch_view_names_the_effective_recipe_not_a_companion_source");
+    let setup = s.awman_home().join("projects/payments");
+    let plan = super::workspace::test_plan(&s.work(), Some(&setup), Some("maki"));
+    let view = ProjectLaunchView::new(
+        plan.clone(),
+        "maki",
+        std::path::Path::new("/workspace/repos/api"),
+        crate::data::workspace::WorkspaceAccess::ReadWrite,
+    )
+    .unwrap();
+    assert_eq!(
+        view.agent_dockerfile_guest_path().as_deref(),
+        Some(std::path::Path::new(
+            "/awman/project/.awman/Dockerfile.maki"
+        ))
+    );
+    assert_eq!(
+        plan.setup_mount()
+            .and_then(|m| m.agent_dockerfile_guest_path.as_deref()),
+        Some(std::path::Path::new(
+            "/awman/project/.awman/Dockerfile.maki"
+        ))
+    );
+    // A secondary cwd and read-only access keep the same recipe.
+    let secondary = ProjectLaunchView::new(
+        plan,
+        "maki",
+        std::path::Path::new("/workspace/repos/web"),
+        crate::data::workspace::WorkspaceAccess::ReadOnly,
+    )
+    .unwrap();
+    assert_eq!(
+        secondary.agent_dockerfile_guest_path(),
+        view.agent_dockerfile_guest_path()
+    );
+    // Primary-repository setup has no setup mount and so no recipe record.
+    let primary = super::workspace::test_plan(&s.work().join("primary"), None, Some("maki"));
+    let view = ProjectLaunchView::new(
+        primary,
+        "maki",
+        std::path::Path::new("/workspace/repos/api"),
+        crate::data::workspace::WorkspaceAccess::ReadWrite,
+    )
+    .unwrap();
+    assert_eq!(view.agent_dockerfile_guest_path(), None);
+}

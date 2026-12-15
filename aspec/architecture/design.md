@@ -93,6 +93,45 @@ versions. Existing files are not deleted or renamed by path resolution.
   clones retain their task/library namespaces. These lifetimes are distinct
   from reusable repository-keyed worktrees.
 
+### Agent image references
+
+`data::image_tags` owns every image reference awman derives, and one function,
+`agent_image_component(agent)`, owns the part of a reference that names the
+agent. Build, inspection, freshness, launch, workflow and squad pools, `ready`
+and lease provisioning all obtain agent references from this module (directly
+or through `Session::agent_image_tag`); no other code formats, parses or
+sanitizes an agent name into a reference.
+
+- **Exact form.** A name that is already a valid OCI repository-name component
+  (`[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*`), has no `.` and is at most 64
+  characters is used unchanged. Every built-in name and every ordinary custom
+  name (`pi`, `opencode-v2`, `my_agent`, `a--b`) is exact, so its references
+  are the ones earlier versions produced.
+- **Hashed form.** Any other name (a trailing separator such as `pi-` or `pi_`,
+  a mixed separator run such as `a-_b`, three or more underscores, uppercase or
+  other characters, a `.`, or more than 64 characters) is
+  `<stem>.<hash>`: `<hash>` is the first 12 hex digits of the SHA-256 of the
+  original name's UTF-8 bytes, and `<stem>` is the sanitized name cut to 51
+  characters with trailing separators removed (`agent` when nothing is left).
+  The component is never longer than 64 characters. A custom agent name cannot
+  contain `.`, so a hashed component can never equal an exact one, and two
+  names that sanitize to the same stem differ in their hash.
+- **References.** `awman-<repository stem>-<component>:latest` for a
+  repository setup root, `awman-project-<dir name>-<id prefix>-<component>:latest`
+  for project-owned setup, and `awman-<repo key>-<inputs hash>-<component>:latest`
+  for a lease. The lease form uses the same component (it no longer truncates
+  at 32 characters), so a leased image and a local image name an agent the
+  same way.
+- **Stale images.** A hashed component contains a `.`, which no earlier version
+  put in an agent component, so a name that needed hashing never reuses an
+  image built under an earlier, ambiguous reference. An exact name keeps its
+  reference; an image left there by a different agent under an earlier version
+  carries another `dev.awman.inputs` label (a custom recipe names its
+  definition) and is rebuilt by the normal freshness check before it is used.
+  awman does not delete or rename images under earlier references; they are
+  removed with the runtime's own image command, and `awman ready --build`
+  rebuilds under the current reference.
+
 ### Layer 1: Engine (`src/engine/`)
 - Container-class runtime backends (Docker, Apple containers, builtin microVM)
 - Workflow execution engine
@@ -1235,9 +1274,23 @@ resource.
   `Dockerfile.dev` and `.awman/Dockerfile.<agent>` are relative to it and its ignore rules apply.
   Repository code reaches containers only through runtime mounts. The build context is never the
   awman home, the projects directory or a common parent of repositories. Project-owned images have
-  their own identity (`awman-project-<dir name>-<id prefix>[-<agent>]`), distinct from repository
+  their own identity (`awman-project-<dir name>-<id prefix>[-<agent component>]`, see
+  [Agent image references](#agent-image-references)), distinct from repository
   images and from other projects. awman writes no setup file, link or placeholder into a bound
   repository.
+- **Approved source and effective recipe.** For a custom agent these are two things. The
+  *approved source* is the definition and, when it sets `image.dockerfile`, the companion
+  Dockerfile beside it: wherever the definition lives (the global definition directory or the
+  setup root's `.awman/agents/`), read no-follow, covered by the approval hash and revalidated
+  when the recipe is rendered. The *effective recipe* is the file the image is built from:
+  always `<setup root>/.awman/Dockerfile.<agent>`, whether awman generated it from install
+  steps, derived it from the approved companion, or the user maintains it by hand. With
+  project-owned setup its guest path is `/awman/project/.awman/Dockerfile.<agent>`, and that is
+  the only agent recipe path a launch plan, launch view or prompt ever carries. A companion's
+  location never has to be inside the setup root, is never a mount source, and never decides
+  whether a launch is admitted: an approved global agent works with either setup source. The
+  global definition directory is never mounted and its host path is never rendered into a
+  prompt.
 - Changing the primary or adding a repository never changes a saved `project` choice or its build
   context. `primaryRepo` follows the primary selected for each new invocation.
 - Project-owned setup is created and refreshed with the shared `init` flow (bootstrap image from
@@ -1302,6 +1355,13 @@ Lowest to highest:
   actual setup paths and whether they are writable. It is composed with, never instead of, the
   existing global, repo, workflow and custom sections. A named-project launch whose agent cannot
   receive it, or cannot reach every required directory, fails preflight.
+- The section's values are bounded JSON string literals (escaped, with control and
+  formatting characters refused). Each bound admits every value its own validation accepts,
+  so a project that could be created can always be described: the project name is bounded at
+  256 UTF-8 bytes (64 characters of up to four bytes, the creation limit), identifiers and
+  slugs at 128 bytes, guest paths at 512 bytes. In project-owned mode `agentDockerfile` is the
+  effective recipe's guest path, `/awman/project/.awman/Dockerfile.<agent>`, for built-in and
+  custom agents alike; it never names a companion source.
 - **Custom-agent eligibility.** `workspace.projects` (default `true`, also
   when `[workspace]` is omitted) is the only named-project opt-out for a custom
   agent. `false` refuses every named-project launch before preparation
@@ -1804,11 +1864,31 @@ transport and execution without waiting for a wedged peer.
 `AgentDefinition.host_settings` describes positive HOME-relative configuration
 selection for each first-party adapter. `engine::agent::host_settings` applies it
 before the shared secure session seed reader opens entries; both overlays and
-private session-storage seeds use it. Custom definitions select their declared
-settings root in full. All container-class runtimes receive private copies, with
+private session-storage seeds use it. A custom definition selects its declared
+settings root in full unless it sets `settings.host_paths`, an approved list of
+files and subtrees relative to `settings.host_dir`. The list becomes the
+definition's `HostSettingsSpec.paths` (each entry joined to `host_dir`), so it
+goes through the same selection function as a first-party adapter: an entry
+selects that file or that whole subtree, the directories leading to it are
+entered, and every other entry of the settings root is skipped before it is
+inspected, opened or counted. An empty list selects nothing and gives the
+agent empty private storage. An ancestor entered only to reach a listed path
+must be a directory; a regular file there is refused before reading its bytes.
+Custom-agent admission validates the selected tree with the secure copy reader
+in read-only mode before image preparation. Launch staging repeats validation
+to reject input changes. Explicit settings profiles retain their separate
+selection contract. Staging, the session-storage seed and queued
+admission's "would this launch deliver host settings" question all call this
+one function, so they cannot disagree. Entry and byte limits and every file
+check apply to what is selected, and an unsafe selected entry still refuses
+the launch. All container-class runtimes receive private copies, with
 no write-back or live-directory fallback. Project skill replacement excludes
 native host skill paths at selection time; a host skill that a delivered skill
-replaces is named in a skill warning (below). Profile run trees remain governed by
+replaces is named in a skill warning (below). That exclusion applies only to a
+skills directory strictly inside the settings root. When `settings.skills_dir`
+is the settings root itself or contains it, the root is settings, not a skill
+directory: nothing is excluded as a native skill and the selected settings are
+copied (`settings.host_paths` is how such a definition narrows what it brings). Profile run trees remain governed by
 the profile settings/history contract and are not re-snapshotted as host settings.
 Mount guards transfer staged settings ownership to the launch.
 
@@ -1878,6 +1958,32 @@ skills"); this is where they live in the code.
 - `skill_delivery_unsupported` remains only for capability refusals: skills
   named explicitly for an agent with no native skills directory, and an
   invalid native skills path.
+- **Mounts follow what is delivered.** A named project stages its carrier
+  only when the resolved set has files. No skills means no carrier and no
+  skill mount, whether or not a setup skill folder exists, so an empty
+  delivery can never collide with the settings mount.
+- **Settings and skills destinations.** The settings directory stays one
+  writable private mount and delivered skills stay read-only. A skills
+  destination strictly inside the settings directory nests through the typed
+  mount pair; a disjoint one is an ordinary mount. A named project's carrier
+  whose destination is the settings directory itself, or contains it, cannot
+  be delivered without hiding the writable settings: with skills to deliver
+  that launch is refused with `skill_destination_conflict`, naming both paths
+  and suggesting a separate or nested destination.
+- **Early validation.** `OverlayEngine::check_skill_delivery` is the pure
+  form of both refusals (no staging, no mounts). Stage 1 admission of chat
+  and prompt launches and workflow admission call it with the launch's
+  actual skill request, after the definition is resolved and before a
+  worktree, image, credential or container exists. The option builder's
+  mount validation stays as the final check.
+  Default-session bulk requests use that route's hand-authored global skill
+  discovery before preparation too: a nonempty request needs a destination,
+  while an empty request remains allowed.
+- **Carrier ownership.** A carrier that was staged but whose launch is then
+  refused is released before the error is returned: the overlay build drops
+  the carriers it staged when it fails, and the option builder takes
+  ownership of them as soon as overlays resolve. After any refusal the
+  overlay engine holds no pending carrier.
 
 Provider layouts were reviewed against the [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference),
 [OpenCode configuration](https://opencode.ai/docs/config/),

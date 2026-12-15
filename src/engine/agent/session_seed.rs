@@ -40,15 +40,35 @@ const SKIPPED_NAMES: &[&str] = &["node_modules", ".git"];
 #[cfg(unix)]
 const PROFILE_FILE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
+/// An ancestor opened only to reach a selection must be a directory, not
+/// an additional file whose contents may be copied.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Selection {
+    Skip,
+    Directory,
+    Include,
+}
+
+impl From<bool> for Selection {
+    fn from(include: bool) -> Self {
+        if include {
+            Self::Include
+        } else {
+            Self::Skip
+        }
+    }
+}
+
 /// Copy the selected entries of `<home>/<relative>` into `dest` (which must
-/// already exist). Returns whether the host directory existed: a missing one
+/// already exist). With `None`, validate through the same reader without
+/// writing a copy. Returns whether the host directory existed: a missing one
 /// (or no HOME) leaves `dest` empty.
 pub(crate) fn seed_selected(
     home: Option<&TrustedBase>,
     data_home: Option<&Path>,
     relative: &str,
-    dest: &Path,
-    include: &dyn Fn(&Path) -> bool,
+    dest: Option<&Path>,
+    include: &dyn Fn(&Path) -> Selection,
 ) -> Result<bool, EngineError> {
     seed_selected_capped(
         home,
@@ -65,10 +85,10 @@ fn seed_selected_capped(
     home: Option<&TrustedBase>,
     data_home: Option<&Path>,
     relative: &str,
-    dest: &Path,
+    dest: Option<&Path>,
     max_entries: usize,
     max_bytes: u64,
-    include: &dyn Fn(&Path) -> bool,
+    include: &dyn Fn(&Path) -> Selection,
 ) -> Result<bool, EngineError> {
     #[cfg(unix)]
     {
@@ -229,24 +249,27 @@ struct Budget {
 impl Budget {
     /// Count one entry, refusing once a cap is exceeded. A partial copy could
     /// drop a restrictive rule.
-    fn take_entry(&mut self) -> Result<(), EngineError> {
+    fn take_entry(&mut self, path: &Path) -> Result<(), EngineError> {
         self.entries += 1;
         if self.entries > self.max_entries {
             return Err(EngineError::Config(format!(
                 "{} has more than {} entries; awman copies it into the session and refuses a \
-                 partial copy. Remove unneeded files from it and retry",
-                self.root, self.max_entries
+                 partial copy. Remove unneeded files from it and retry (at {})",
+                self.root,
+                self.max_entries,
+                path.display()
             )));
         }
         Ok(())
     }
 
-    fn over_bytes(&self) -> EngineError {
+    fn over_bytes(&self, path: &Path) -> EngineError {
         EngineError::Config(format!(
             "{} is larger than {} MiB; awman copies it into the session and refuses a \
-             partial copy. Remove unneeded files from it and retry",
+             partial copy. Remove unneeded files from it and retry (at {})",
             self.root,
-            self.max_bytes / (1024 * 1024)
+            self.max_bytes / (1024 * 1024),
+            path.display()
         ))
     }
 
@@ -314,10 +337,10 @@ fn copy_tree(
     copy_selected_dir(
         &dir,
         source,
-        dest,
+        Some(dest),
         &mut budget,
         Path::new(""),
-        include,
+        &|path| include(path).into(),
         transform,
     )
 }
@@ -348,10 +371,10 @@ pub fn copy_run_tree(
 fn copy_selected_dir(
     dir: &std::os::fd::OwnedFd,
     source: &Path,
-    dest: &Path,
+    dest: Option<&Path>,
     budget: &mut Budget,
     relative: &Path,
-    include: &dyn Fn(&Path) -> bool,
+    include: &dyn Fn(&Path) -> Selection,
     transform: &FileTransform<'_>,
 ) -> Result<(), EngineError> {
     use nix::fcntl::{openat, AtFlags, OFlag};
@@ -369,29 +392,38 @@ fn copy_selected_dir(
             continue;
         }
         let rel = relative.join(name);
-        if !include(&rel) {
+        let selection = include(&rel);
+        if selection == Selection::Skip {
             continue;
         }
         let from = source.join(name);
-        let to = dest.join(name);
+        let to = dest.map(|dest| dest.join(name));
         let stat = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)
             .map_err(|e| EngineError::io(&from, e.into()))?;
         let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
         if kind == SFlag::S_IFREG {
-            budget.take_entry()?;
+            if selection == Selection::Directory {
+                return Err(EngineError::Config(format!(
+                    "{} must be a directory to reach the selected settings path; remove the file or correct settings.host_paths and retry",
+                    from.display()
+                )));
+            }
+            budget.take_entry(&from)?;
             let limit = budget.file_limit();
             let file = match safe_tree::read_stable_at(dir, name, &budget.trust, limit) {
                 Ok(file) => file,
                 Err(StableReadError::TooLarge(size))
                     if budget.bytes.saturating_add(size) > budget.max_bytes =>
                 {
-                    return Err(budget.over_bytes())
+                    return Err(budget.over_bytes(&from))
                 }
                 Err(e) => return Err(refused(&from, e)),
             };
             budget.bytes = budget.bytes.saturating_add(file.bytes.len() as u64);
-            let bytes = transform(&rel, file.bytes)?;
-            copy_private_file(&mut bytes.as_slice(), &to, file.mode & 0o111 != 0)?;
+            if let Some(to) = &to {
+                let bytes = transform(&rel, file.bytes)?;
+                copy_private_file(&mut bytes.as_slice(), to, file.mode & 0o111 != 0)?;
+            }
             continue;
         }
         if kind != SFlag::S_IFDIR {
@@ -412,9 +444,19 @@ fn copy_selected_dir(
             Err(e) => return Err(EngineError::io(&from, e.into())),
         };
         check_dir(&input, &stat, &from, &budget.trust)?;
-        budget.take_entry()?;
-        create_private_dir(&to)?;
-        copy_selected_dir(&input, &from, &to, budget, &rel, include, transform)?;
+        budget.take_entry(&from)?;
+        if let Some(to) = &to {
+            create_private_dir(to)?;
+        }
+        copy_selected_dir(
+            &input,
+            &from,
+            to.as_deref(),
+            budget,
+            &rel,
+            include,
+            transform,
+        )?;
     }
     Ok(())
 }
@@ -502,8 +544,8 @@ mod tests {
             Some(&TrustedBase::resolve(home)),
             None,
             relative,
-            dest,
-            &|_| true,
+            Some(dest),
+            &|_| Selection::Include,
         )
     }
 
@@ -519,10 +561,10 @@ mod tests {
             Some(&TrustedBase::resolve(home)),
             None,
             relative,
-            dest,
+            Some(dest),
             max_entries,
             max_bytes,
-            &|_| true,
+            &|_| Selection::Include,
         )
     }
 
@@ -728,7 +770,12 @@ mod tests {
         let home = tempdir();
         let dest = tempdir();
         assert!(!seed(home.path(), ".config/opencode", dest.path()).unwrap());
-        assert!(!seed_selected(None, None, ".config/opencode", dest.path(), &|_| true).unwrap());
+        assert!(
+            !seed_selected(None, None, ".config/opencode", Some(dest.path()), &|_| {
+                Selection::Include
+            })
+            .unwrap()
+        );
         assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
     }
 
@@ -834,10 +881,10 @@ mod tests {
             Some(&TrustedBase::resolve(home.path())),
             Some(&cfg),
             ".config/opencode",
-            dest.path(),
+            Some(dest.path()),
             100,
             1000,
-            &|_| true,
+            &|_| Selection::Include,
         )
         .is_err());
     }
@@ -869,10 +916,10 @@ mod tests {
         assert!(copy_selected_dir(
             &pinned,
             &cfg,
-            dest.path(),
+            Some(dest.path()),
             &mut budget,
             Path::new(""),
-            &|_| true,
+            &|_| Selection::Include,
             &|_, b| Ok(b),
         )
         .is_err());

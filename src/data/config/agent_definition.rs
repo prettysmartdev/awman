@@ -237,6 +237,10 @@ pub struct PingTable {
 pub struct SettingsTable {
     #[serde(default)]
     pub host_dir: Option<String>,
+    /// Files and subtrees relative to `host_dir`. Omitted selects the whole
+    /// directory; an empty list selects nothing.
+    #[serde(default)]
+    pub host_paths: Option<Vec<String>>,
     #[serde(default)]
     pub skills_dir: Option<String>,
     /// Repository-relative directories scanned by the agent CLI for skills.
@@ -639,6 +643,39 @@ impl AgentDefinitionFile {
                 }
                 if is_deny_listed_host_dir(host_dir) {
                     problems.push(format!("settings.host_dir: '{host_dir}' is on or under the host directory deny-list"));
+                }
+            }
+            if let Some(paths) = &settings.host_paths {
+                if settings.host_dir.is_none() {
+                    problems.push("settings.host_paths: requires settings.host_dir".into());
+                }
+                check_array_len("settings.host_paths", paths.len(), &mut problems);
+                for (index, entry) in paths.iter().enumerate() {
+                    let field = format!("settings.host_paths[{index}]");
+                    check_token(&field, entry, &mut problems);
+                    if !normal_relative(entry) {
+                        problems.push(format!("{field}: must be a non-empty, normalised relative path (no '.', '..' or leading '/')"));
+                    }
+                    if settings
+                        .host_dir
+                        .as_ref()
+                        .is_some_and(|dir| is_deny_listed_host_dir(&format!("{dir}/{entry}")))
+                    {
+                        problems.push(format!(
+                            "{field}: '{entry}' is on or under the host directory deny-list"
+                        ));
+                    }
+                    for (earlier, previous) in paths[..index].iter().enumerate() {
+                        if entry == previous {
+                            problems.push(format!(
+                                "{field}: duplicates settings.host_paths[{earlier}]"
+                            ));
+                        } else if Path::new(entry).starts_with(previous)
+                            || Path::new(previous).starts_with(entry)
+                        {
+                            problems.push(format!("{field}: overlaps settings.host_paths[{earlier}]; list the folder once"));
+                        }
+                    }
                 }
             }
             if let Some(skills_dir) = &settings.skills_dir {
@@ -1338,6 +1375,89 @@ mod repo_skill_discovery_tests {
         assert_eq!(
             definition.settings.unwrap().repo_skill_discovery,
             Some(vec![".pi/skills".into(), ".agents/skills".into()])
+        );
+    }
+}
+
+#[cfg(test)]
+mod host_paths_tests {
+    use super::*;
+
+    fn definition(dir: Option<&str>, paths: Vec<String>) -> AgentDefinitionFile {
+        let mut file: AgentDefinitionFile = toml::from_str("schema = 1\ndisplay_name = 'Pi'\n[run]\ncommand = ['pi']\n[image]\ninstall = ['true']\n[settings]\nhost_paths = []\n").unwrap();
+        let settings = file.settings.as_mut().unwrap();
+        settings.host_dir = dir.map(str::to_owned);
+        settings.host_paths = Some(paths);
+        file
+    }
+
+    #[test]
+    fn selection_paths_are_literal_bounded_and_non_overlapping() {
+        for paths in [
+            vec![],
+            vec![
+                "settings.json".into(),
+                "extensions/nested/config.json".into(),
+            ],
+            vec!["config".into(), "config-old".into(), "Config".into()],
+            vec!["x".repeat(1024)],
+            (0..64).map(|i| format!("config/{i}")).collect(),
+        ] {
+            assert!(definition(Some(".pi/agent"), paths).validate().is_empty());
+        }
+        assert!(definition(None, vec![])
+            .validate()
+            .contains(&"settings.host_paths: requires settings.host_dir".into()));
+        for path in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/../b",
+            "/absolute",
+            "C:/absolute",
+            "C:drive",
+            "a\\b",
+            "a//b",
+            "a/",
+            "./a",
+        ] {
+            assert!(definition(Some(".pi/agent"), vec![path.into()]).validate().iter().any(|p| p == "settings.host_paths[0]: must be a non-empty, normalised relative path (no '.', '..' or leading '/')"), "{path}");
+        }
+        for path in ["\u{1b}".into(), "\u{202e}".into(), "x".repeat(1025)] {
+            assert!(definition(Some(".pi/agent"), vec![path])
+                .validate()
+                .iter()
+                .any(|p| p.starts_with("settings.host_paths[0]: argv token")));
+        }
+        assert!(definition(Some(".config"), vec!["gh/config".into()])
+            .validate()
+            .iter()
+            .any(|p| p.contains(
+                "settings.host_paths[0]: 'gh/config' is on or under the host directory deny-list"
+            )));
+        for (paths, expected) in [
+            (vec!["a", "a"], "duplicates settings.host_paths[0]"),
+            (
+                vec!["a", "a/b"],
+                "overlaps settings.host_paths[0]; list the folder once",
+            ),
+            (
+                vec!["a/b", "a"],
+                "overlaps settings.host_paths[0]; list the folder once",
+            ),
+        ] {
+            assert!(definition(
+                Some(".pi/agent"),
+                paths.into_iter().map(str::to_owned).collect()
+            )
+            .validate()
+            .contains(&format!("settings.host_paths[1]: {expected}")));
+        }
+        assert!(
+            definition(Some(".pi/agent"), (0..65).map(|i| format!("{i}")).collect())
+                .validate()
+                .contains(&"settings.host_paths: array exceeds 64 entries".into())
         );
     }
 }

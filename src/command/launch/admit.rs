@@ -284,6 +284,33 @@ pub(crate) async fn admit(
         None => admitted.plan = admitted.resolve_plan(engines, invoker, Vec::new()).await?,
     }
 
+    let (session, agent, definition, collected) = (
+        invoker.clone(),
+        admitted.agent.clone(),
+        admitted.definition.clone(),
+        admitted.collected.clone(),
+    );
+    let overlay_engine = engines.overlay_engine.clone();
+    let uses_profile = intent.flags.profile.name.is_some();
+    super::off_executor(move || {
+        crate::command::project::skills::preflight_delivery(
+            &session,
+            &agent,
+            &definition,
+            collected.include_all_skills,
+            &collected.named_skills,
+        )?;
+        if !uses_profile {
+            overlay_engine.preflight_custom_host_settings(
+                session.env(),
+                &definition,
+                session.project_membership().is_some(),
+            )?;
+        }
+        Ok(())
+    })
+    .await?;
+
     // The settings profile's refusals that need nothing on disk.
     settings_profile::admit(
         invoker,

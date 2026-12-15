@@ -980,3 +980,112 @@ async fn squad_custom_leader_uses_the_target_admitted_project_view() {
     assert!(prompt.contains("/workspace/repos/web"));
     assert!(!launches[0].argv.iter().any(|v| v == "--add-dir"));
 }
+
+/// `settings.host_paths` and queued jobs (WI 0161): with `[]` the definition
+/// delivers no host settings, so a queued job is admitted although the host
+/// directory holds settings; selecting a host file is refused at issue as
+/// any live host configuration is; a job admitted with one selection and
+/// dequeued after the selection changed is refused, never launched.
+#[tokio::test]
+async fn host_paths_decide_queued_admission_and_a_changed_selection_is_refused() {
+    use awman::data::session::AgentName;
+    use awman::engine::agent::registry::AgentRegistry;
+    let s = crate::support::sandbox("command::project::admission::host_paths_decide_queued_admission_and_a_changed_selection_is_refused");
+    let (api, seed, policy, runtime) = fixture(&s);
+    std::fs::create_dir_all(s.home().join(".pi/agent")).unwrap();
+    std::fs::write(s.home().join(".pi/agent/settings.json"), "{}\n").unwrap();
+    let root = seed.project().unwrap().setup_root.path();
+    let path = root.join(".awman/agents/pi.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let body = |paths: &str| {
+        format!("schema = 1\ndisplay_name = \"Pi\"\n[run]\ncommand = ['pi']\nnon_interactive = '--print'\n[settings]\nhost_dir = '.pi/agent'\nhost_paths = {paths}\n[image]\ninstall = ['true']\n")
+    };
+    let pi = AgentName::new("pi").unwrap();
+    let approve = |paths: &str| {
+        std::fs::write(&path, body(paths)).unwrap();
+        let untrusted = AgentRegistry::load_untrusted(seed.env(), &pi, Some(root)).unwrap();
+        AgentRegistry::record_approval(seed.env(), untrusted.definition(), Some(root)).unwrap();
+    };
+    let req = || serde_json::from_value(serde_json::json!({"agents":["pi"]})).unwrap();
+    let project = seed.project().unwrap().project_id;
+
+    // A selected host file is live host configuration: refused at issue.
+    approve("['settings.json']");
+    let error = service().issue(&api, project, req()).await.unwrap_err();
+    assert_eq!(error.code(), "project_admission_unsupported", "{error}");
+
+    // Nothing selected: admitted and queued. Windows named-project execution
+    // remains unsupported; supported hosts launch with the admitted view.
+    approve("[]");
+    let issued = service().issue(&api, project, req()).await.unwrap();
+    let job = service()
+        .enqueue(&api, project, enqueue(issued.admission_token))
+        .await
+        .unwrap();
+    let command = api
+        .store
+        .get_command(job["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    let admitted = dequeue(&seed, &api.engines, &policy, &command)
+        .unwrap()
+        .unwrap();
+    let built = awman::command::project::admission::queue::build(
+        admitted,
+        &command,
+        api.engines.clone(),
+        Default::default(),
+        api.paths
+            .command_output_dir(&command.session_id, &command.id),
+        awman::command::dispatch::catalogue::FrontendKind::Daemon {
+            feature: awman::data::daemon_state::FeatureName::Worker,
+            listener: awman::data::daemon_state::CommandListener::Local,
+        },
+    )
+    .unwrap();
+    let error = built
+        .run_with_frontend(super::chat_exec::frontend("exec prompt"))
+        .await
+        .unwrap_err();
+    #[cfg(windows)]
+    {
+        assert_eq!(error.code(), "project_remote_mismatch", "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("unsealed project mount delivery is unsupported at /awman/output"),
+            "{error}"
+        );
+    }
+    #[cfg(not(windows))]
+    assert!(
+        error.to_string().contains("captured project launch"),
+        "{error}"
+    );
+    let expected_launches = usize::from(!cfg!(windows));
+    assert_eq!(runtime.launches.lock().unwrap().len(), expected_launches);
+
+    // Queued with `[]`, then the selection changes (and is approved): the
+    // frozen definition differs, so the job is refused before any launch.
+    let issued = service().issue(&api, project, req()).await.unwrap();
+    let job = service()
+        .enqueue(&api, project, enqueue(issued.admission_token))
+        .await
+        .unwrap();
+    let command = api
+        .store
+        .get_command(job["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    // Keep the changed-definition check independent of live host delivery.
+    // Windows conservatively treats any existing settings directory as input,
+    // even when the newly selected file is absent.
+    std::fs::remove_dir_all(s.home().join(".pi/agent")).unwrap();
+    approve("['models.json']");
+    let error = dequeue(&seed, &api.engines, &policy, &command)
+        .err()
+        .expect("a changed selection is refused");
+    assert_eq!(error.code(), "project_remote_mismatch", "{error}");
+    assert!(error.to_string().contains("definition differs"), "{error}");
+    assert_eq!(runtime.launches.lock().unwrap().len(), expected_launches);
+}

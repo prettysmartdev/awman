@@ -24,6 +24,21 @@ use crate::engine::overlay::prerequisite_grants::GrantTarget;
 // `engine::overlay::{ContextScope, DirectorySpec}` paths still compile.
 pub use crate::data::config::overlays::{ContextScope, DirectorySpec};
 
+/// Carriers remain pending only after a successful overlay build. Any later
+/// refusal drops the exact carriers this build staged, including their bytes.
+struct PendingSkillCarriers<'a> {
+    engine: &'a OverlayEngine,
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for PendingSkillCarriers<'_> {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            drop(self.engine.take_skill_mount_guard(path));
+        }
+    }
+}
+
 /// A resolved context-directory overlay (host path already ensured-to-exist).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextOverlay {
@@ -662,6 +677,10 @@ impl OverlayEngine {
         let mut skill_warnings = Vec::new();
         let mut skill_sources = Vec::new();
         let mut selected_skills = None;
+        let mut pending_skills = PendingSkillCarriers {
+            engine: self,
+            paths: Vec::new(),
+        };
         if let Some(agent) = &request.agent {
             let delivery = if session.project_membership().is_some() {
                 let pin = session.project().ok_or_else(|| {
@@ -700,6 +719,9 @@ impl OverlayEngine {
                     &request.container_home,
                 )?
             };
+            pending_skills
+                .paths
+                .extend(delivery.overlays.iter().map(|spec| spec.host_path.clone()));
             skill_warnings.extend(delivery.warnings);
             skill_sources = delivery.sources;
             if profile.is_none() {
@@ -781,6 +803,7 @@ impl OverlayEngine {
                 ))
             })
             .collect::<Result<_, EngineError>>()?;
+        pending_skills.paths.clear();
         Ok(ResolvedOverlays {
             overlays: out,
             credentials: staged_credentials,
@@ -943,7 +966,7 @@ pub mod prerequisite_grants;
 mod project_contexts;
 use project_contexts::ProjectContextHome;
 mod skills;
-pub use skills::{SkillDelivery, SkillStatus};
+pub use skills::{SkillDelivery, SkillDeliveryCheck, SkillStatus};
 
 pub(crate) use claude::*;
 pub(crate) use credential_file::*;

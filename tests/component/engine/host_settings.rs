@@ -506,3 +506,159 @@ fn delivery_query_matches_the_project_selection_and_stages_nothing() {
         .unwrap());
     assert_eq!(entries(), before, "the query staged files");
 }
+
+#[test]
+fn custom_selection_precedes_traversal_and_selected_unsafe_entries_still_refuse() {
+    use awman::data::{
+        config::agent_definition::load_agent_definition, fs::agent_dirs::DefinitionScope,
+    };
+    use awman::engine::{
+        agent::custom::convert,
+        overlay::{OverlayEngine, OverlayRequest},
+    };
+    use std::{os::unix::fs::PermissionsExt, sync::Arc};
+    let world = World::new("engine::host_settings::custom_selection_precedes_traversal_and_selected_unsafe_entries_still_refuse");
+    let source = world.s.home().join(".pi/agent");
+    fs::create_dir_all(source.join("history")).unwrap();
+    fs::write(source.join("settings.json"), "SEEDED-SETTINGS").unwrap();
+    fs::File::create(source.join("oversized"))
+        .unwrap()
+        .set_len(33 * 1024 * 1024)
+        .unwrap();
+    for index in 0..5001 {
+        fs::write(source.join(format!("history/{index}")), "").unwrap();
+    }
+    std::os::unix::fs::symlink(world.s.work(), source.join("link")).unwrap();
+    fs::write(source.join("original"), "hardlinked").unwrap();
+    fs::hard_link(source.join("original"), source.join("hardlink")).unwrap();
+    plant_socket(&world.s, &source.join("socket"));
+    let session = Session::open_at_git_root(
+        world.api.clone(),
+        world.api.clone(),
+        SessionOpenOptions {
+            env: Some(world.env.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let engine = OverlayEngine::new(&session).unwrap();
+    let agent = AgentName::new("pi").unwrap();
+    let path = world.s.work().join("pi.toml");
+    let definition = |paths: Option<&str>| {
+        let selection = paths.map_or(String::new(), |paths| format!("host_paths = {paths}\n"));
+        fs::write(&path, format!("schema = 1\ndisplay_name = 'Pi'\n[run]\ncommand = ['pi']\n[image]\ninstall = ['true']\n[settings]\nhost_dir = '.pi/agent'\nskills_dir = '.pi/agent/skills'\n{selection}")).unwrap();
+        convert(
+            &load_agent_definition(&path).unwrap(),
+            "pi",
+            DefinitionScope::Global,
+        )
+    };
+    let build = |definition| {
+        engine.build_scoped_profile_overlays(
+            &session,
+            &OverlayRequest {
+                agent: Some(agent.clone()),
+                definition: Some(Arc::new(definition)),
+                ..Default::default()
+            },
+            None,
+            &[],
+            None,
+        )
+    };
+    let selected = definition(Some("['settings.json']"));
+    engine
+        .preflight_custom_host_settings(&world.env, &selected, true)
+        .unwrap();
+    // An invocation can relocate awman's data home independently of the
+    // overlay engine snapshot. Admission must protect that actual location.
+    let relocated = awman::data::config::env::EnvSnapshot::with_overrides([
+        ("HOME", world.s.home().to_string_lossy().into_owned()),
+        (
+            "AWMAN_HOME",
+            source.join("private-awman").to_string_lossy().into_owned(),
+        ),
+    ]);
+    let error = engine
+        .preflight_custom_host_settings(&relocated, &selected, true)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("overlaps a protected directory"),
+        "{error}"
+    );
+    assert_eq!(engine.pending_skill_carriers(), 0);
+    assert!(engine
+        .delivers_project_host_settings(&agent, &selected)
+        .unwrap());
+    let result = build(selected).unwrap();
+    let mount = result
+        .overlays
+        .iter()
+        .find(|mount| mount.container_path.ends_with(".pi/agent"))
+        .unwrap();
+    let staged = mount.host_path.clone();
+    assert_eq!(
+        fs::read_to_string(staged.join("settings.json")).unwrap(),
+        "SEEDED-SETTINGS"
+    );
+    assert_eq!(fs::read_dir(&staged).unwrap().count(), 1);
+    assert_eq!(
+        fs::metadata(staged.join("settings.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    fs::write(staged.join("replacement"), "GUEST-EDIT").unwrap();
+    fs::rename(staged.join("replacement"), staged.join("settings.json")).unwrap();
+    assert_eq!(
+        fs::read_to_string(source.join("settings.json")).unwrap(),
+        "SEEDED-SETTINGS"
+    );
+    drop(result);
+    assert!(!staged.exists());
+    // Staging enforces ancestor types too, independently of command admission.
+    let error = build(definition(Some("['settings.json/child']"))).unwrap_err();
+    assert!(error.to_string().contains("must be a directory"), "{error}");
+    for entry in ["oversized", "history", "link", "hardlink", "socket"] {
+        let error = build(definition(Some(&format!("['{entry}']"))))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(entry), "{entry}: {error}");
+        assert!(
+            error.contains("retry") || error.contains("regular file"),
+            "{error}"
+        );
+        assert_eq!(engine.pending_skill_carriers(), 0);
+        assert_eq!(
+            fs::read_dir(world.s.tmp())
+                .unwrap()
+                .filter(|entry| entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("awman-agent-settings-"))
+                .count(),
+            0
+        );
+    }
+    let error = build(definition(None)).unwrap_err().to_string();
+    assert!(error.contains("settings.host_paths"), "{error}");
+    let empty = definition(Some("[]"));
+    assert!(!engine
+        .delivers_project_host_settings(&agent, &empty)
+        .unwrap());
+    let result = build(empty).unwrap();
+    let mount = result
+        .overlays
+        .iter()
+        .find(|mount| mount.container_path.ends_with(".pi/agent"))
+        .unwrap();
+    assert_eq!(fs::read_dir(&mount.host_path).unwrap().count(), 0);
+}

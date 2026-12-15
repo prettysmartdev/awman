@@ -835,6 +835,17 @@ Valid agents: `claude`, `codex`, `opencode`, `opencode-v2`, `cursor`, `cline`, `
 
 Agent versions are selected by your agent Dockerfiles, not an awman version allowlist. Upgrade or pin a build in `.awman/Dockerfile.<agent>` and rebuild with `awman ready --build`. Only the OpenCode major is checked for adapter compatibility.
 
+Custom agent definitions may select which host settings awman copies with
+`[settings].host_paths`. The field requires `settings.host_dir`; it accepts at
+most 64 literal, normalized relative paths, each at most 1024 bytes. Paths
+cannot be empty, absolute or drive-prefixed, contain `.` or `..` components, backslashes,
+control or bidirectional-formatting characters, or overlap or duplicate
+another entry. Selected paths are checked against the host settings deny-list
+and the normal file, size and entry limits still apply. Omit the field to copy
+the whole settings directory, or use `host_paths = []` to copy nothing. See
+[Custom agent settings](15-custom-agents.md#settings) for examples and the
+complete validation rules.
+
 `opencode` selects OpenCode 1.x and `opencode-v2` selects OpenCode 2.x; they are independent agents (see [OpenCode 1.x and 2.x](03-agent-sessions.md#opencode-1x-and-2x)). `cursor` needs `CURSOR_API_KEY` delivered through `env()` (see [Cursor authentication](03-agent-sessions.md#cursor-authentication)).
 
 `gemini` is no longer a built-in agent. If `agents.default` is `"gemini"` and no custom agent named `gemini` exists, awman refuses to run and names the two ways forward: the built-in `antigravity` agent, or a [custom Gemini agent](15-custom-agents.md#example-gemini-cli). It does not change your setting for you. See [Gemini is no longer built in](03-agent-sessions.md#gemini-is-no-longer-built-in) for the scope of Google's consumer-account deprecation.

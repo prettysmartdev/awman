@@ -1250,6 +1250,8 @@ impl CommandError {
                         EngineError::AgentModeConflict { .. }
                             | EngineError::AgentModeUnsupported { .. }
                             | EngineError::AgentProjectsDisabled { .. }
+                            | EngineError::SkillDeliveryUnsupported { .. }
+                            | EngineError::SkillDestinationConflict { .. }
                     ) =>
             {
                 PREFLIGHT

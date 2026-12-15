@@ -17,6 +17,68 @@ pub struct SkillDelivery {
     pub sources: Vec<SkillSide>,
 }
 
+/// What a launch asks skill delivery to carry. No I/O or staging is needed
+/// to validate a resolved delivery against a definition.
+pub struct SkillDeliveryCheck<'a> {
+    pub names: &'a [String],
+    pub project: bool,
+    pub delivers_files: bool,
+    pub bulk_requested: bool,
+}
+
+impl OverlayEngine {
+    /// Default bulk delivery uses hand-authored globals only. Reuse its
+    /// source discovery here so an empty request still needs no destination.
+    pub fn preflight_default_skill_delivery(
+        env: &crate::data::config::env::EnvSnapshot,
+        definition: &AgentDefinition,
+        agent: &AgentName,
+        include_all: bool,
+    ) -> Result<(), EngineError> {
+        if include_all && definition.skills_mount.is_none() {
+            let dirs = crate::data::fs::skill_dirs::SkillDirs::from_env(env, None)?;
+            let global = dirs.global_dir();
+            if !skill_children(&global, &global, None)?.is_empty() {
+                return Err(EngineError::SkillDeliveryUnsupported {
+                    agent: agent.to_string(),
+                    requested: Vec::new(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_skill_delivery(
+        definition: &AgentDefinition,
+        agent: &AgentName,
+        check: &SkillDeliveryCheck<'_>,
+    ) -> Result<(), EngineError> {
+        let Some(skills) = definition.skills_mount.as_deref() else {
+            return if !check.names.is_empty() || check.project && check.bulk_requested {
+                Err(EngineError::SkillDeliveryUnsupported {
+                    agent: agent.to_string(),
+                    requested: check.names.to_vec(),
+                })
+            } else {
+                Ok(())
+            };
+        };
+        if check.project && check.delivers_files {
+            for settings in agent_settings::settings_relatives(definition) {
+                if Path::new(settings).starts_with(skills) {
+                    return Err(EngineError::SkillDestinationConflict {
+                        agent: agent.to_string(),
+                        skills_dir: skills.to_owned(),
+                        settings_dir: settings.to_owned(),
+                        contains: skills != settings,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn validate_native_skill_path(path: &str) -> Result<(), EngineError> {
     if path.is_empty()
         || !Path::new(path)
@@ -160,6 +222,23 @@ impl OverlayEngine {
         if !include_all && names.is_empty() {
             return Ok(delivery);
         }
+        if let Some(definition) = definition {
+            Self::check_skill_delivery(
+                definition,
+                agent,
+                &SkillDeliveryCheck {
+                    names,
+                    project: false,
+                    delivers_files: false,
+                    bulk_requested: false,
+                },
+            )?;
+        } else if !names.is_empty() {
+            return Err(EngineError::SkillDeliveryUnsupported {
+                agent: agent.to_string(),
+                requested: names.to_vec(),
+            });
+        }
         let dirs = crate::data::fs::skill_dirs::SkillDirs::from_env(env, None)
             .map_err(EngineError::Data)?;
         let global = dirs.global_dir();
@@ -180,7 +259,12 @@ impl OverlayEngine {
             );
             return Ok(delivery);
         }
-        let native = definition.and_then(|def| def.skills_mount.as_deref()).ok_or_else(|| EngineError::Config(format!("skill_delivery_unsupported: agent '{agent}' has no native skills directory; remove the skill() overlay, or set settings.skills_dir in its definition")))?;
+        let native = definition
+            .and_then(|def| def.skills_mount.as_deref())
+            .ok_or_else(|| EngineError::SkillDeliveryUnsupported {
+                agent: agent.to_string(),
+                requested: names.to_vec(),
+            })?;
         validate_native_skill_path(native)?;
         // Exact requests beat bulk; global plain skills then beat libraries;
         // two libraries are ordered by slug. One canonical source reached
@@ -250,9 +334,38 @@ impl OverlayEngine {
         names: &[String],
         container_home_override: &Option<String>,
     ) -> Result<SkillDelivery, EngineError> {
+        if let Some(definition) = definition {
+            Self::check_skill_delivery(
+                definition,
+                agent,
+                &SkillDeliveryCheck {
+                    names,
+                    project: true,
+                    delivers_files: false,
+                    bulk_requested: false,
+                },
+            )?;
+        }
         let resolved = dirs
             .resolve(include_all, names)
             .map_err(EngineError::Data)?;
+        let bulk_requested = include_all
+            && resolved
+                .origins
+                .values()
+                .any(|side| side.source != SkillSourceKind::SelectedSetup);
+        if let Some(definition) = definition {
+            Self::check_skill_delivery(
+                definition,
+                agent,
+                &SkillDeliveryCheck {
+                    names,
+                    project: true,
+                    delivers_files: !resolved.files.is_empty(),
+                    bulk_requested,
+                },
+            )?;
+        }
         let mut delivery = SkillDelivery {
             warnings: resolved.warnings,
             sources: resolved.origins.into_values().collect(),
@@ -262,16 +375,12 @@ impl OverlayEngine {
             // A named skill always resolves (or failed above). `skill(*)`
             // is refused only when it actually requested something to
             // deliver; with no global skills it has nothing to deliver.
-            let requested = !names.is_empty()
-                || (include_all
-                    && delivery
-                        .sources
-                        .iter()
-                        .any(|side| side.source != SkillSourceKind::SelectedSetup));
+            let requested = !names.is_empty() || bulk_requested;
             if requested {
-                return Err(EngineError::Config(format!(
-                    "skill_delivery_unsupported: {agent} has no native skill directory"
-                )));
+                return Err(EngineError::SkillDeliveryUnsupported {
+                    agent: agent.to_string(),
+                    requested: names.to_vec(),
+                });
             }
             if !resolved.files.is_empty() {
                 delivery.warnings.push(SkillWarning::notice(
@@ -288,16 +397,23 @@ impl OverlayEngine {
             delivery.sources.clear();
             return Ok(delivery);
         };
-        if resolved.files.is_empty() && dirs.repo_dir().is_none() {
+        if resolved.files.is_empty() {
             return Ok(delivery);
         }
         validate_native_skill_path(rel)?;
         let container_home = container_home_override
             .clone()
             .unwrap_or_else(|| crate::engine::container::DEFAULT_CONTAINER_HOME.into());
-        let tmp = tempfile::Builder::new()
-            .prefix("awman-skills-")
-            .tempdir()
+        let staging_root = self.snapshot().temp_dir();
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("awman-skills-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let tmp = builder
+            .tempdir_in(&*staging_root)
             .map_err(|e| EngineError::Config(format!("skill staging failed: {e}")))?;
         for (path, bytes) in resolved.files {
             let target = tmp.path().join(path);
@@ -695,6 +811,240 @@ pub(super) fn host_skill_warnings(
         }
     }
     warnings
+}
+
+#[cfg(test)]
+mod delivery_check_tests {
+    use super::*;
+
+    #[test]
+    fn destination_geometry_depends_on_real_delivery_and_session_kind() {
+        let mut def = crate::engine::agent::first_party::first_party("codex").unwrap();
+        def.settings_mount = SettingsMount::Direct(".pi/agent".into());
+        def.extra_settings_mounts.clear();
+        let agent = AgentName::new("pi").unwrap();
+        for skills in [
+            ".pi/agent",
+            ".pi",
+            ".pi/agent/skills",
+            ".other",
+            ".pi/agent-extra",
+        ] {
+            def.skills_mount = Some(skills.into());
+            for project in [false, true] {
+                for delivers_files in [false, true] {
+                    let check = SkillDeliveryCheck {
+                        names: &[],
+                        project,
+                        delivers_files,
+                        bulk_requested: false,
+                    };
+                    let result = OverlayEngine::check_skill_delivery(&def, &agent, &check);
+                    let conflict =
+                        project && delivers_files && [".pi/agent", ".pi"].contains(&skills);
+                    assert_eq!(
+                        result.is_err(),
+                        conflict,
+                        "{skills}, project={project}, delivers={delivers_files}"
+                    );
+                    if let Err(error) = result {
+                        let relation = if skills == ".pi" { "contains" } else { "is" };
+                        assert_eq!(error.to_string(), format!("skill_destination_conflict: agent 'pi' delivers skills to ~/{skills} (settings.skills_dir), which {relation} its settings directory ~/.pi/agent (settings.host_dir); read-only skills would hide the writable settings. Set settings.skills_dir to a separate directory, or to one nested inside the settings directory (for example \".pi/agent/skills\")."));
+                        assert_eq!(
+                            (error.code(), error.stage(), error.exit_code()),
+                            ("skill_destination_conflict", "preflight", 2)
+                        );
+                    }
+                }
+            }
+        }
+        def.settings_mount = SettingsMount::None;
+        def.extra_settings_mounts.clear();
+        def.skills_mount = Some(".pi".into());
+        assert!(OverlayEngine::check_skill_delivery(
+            &def,
+            &agent,
+            &SkillDeliveryCheck {
+                names: &[],
+                project: true,
+                delivers_files: true,
+                bulk_requested: false
+            }
+        )
+        .is_ok());
+        def.settings_mount = SettingsMount::Direct(".other".into());
+        def.extra_settings_mounts.push(".pi/agent".into());
+        assert!(matches!(
+            OverlayEngine::check_skill_delivery(
+                &def,
+                &agent,
+                &SkillDeliveryCheck {
+                    names: &[],
+                    project: true,
+                    delivers_files: true,
+                    bulk_requested: false
+                }
+            ),
+            Err(EngineError::SkillDestinationConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn explicit_names_and_non_setup_bulk_need_a_destination() {
+        let mut def = crate::engine::agent::first_party::first_party("codex").unwrap();
+        def.skills_mount = None;
+        let agent = AgentName::new("pi").unwrap();
+        for project in [false, true] {
+            for names in [vec!["guide".into()], vec!["guide".into(), "lib/x".into()]] {
+                let error = OverlayEngine::check_skill_delivery(
+                    &def,
+                    &agent,
+                    &SkillDeliveryCheck {
+                        names: &names,
+                        project,
+                        delivers_files: false,
+                        bulk_requested: false,
+                    },
+                )
+                .unwrap_err();
+                let requested = names
+                    .iter()
+                    .map(|name| format!("skill({name})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                assert_eq!(error.to_string(), format!("skill_delivery_unsupported: agent 'pi' cannot receive {requested}: its definition sets no settings.skills_dir. Remove the overlay, or set settings.skills_dir in the agent definition."));
+                assert_eq!(
+                    (error.code(), error.stage(), error.exit_code()),
+                    ("skill_delivery_unsupported", "preflight", 2)
+                );
+            }
+            for bulk_requested in [false, true] {
+                let check = SkillDeliveryCheck {
+                    names: &[],
+                    project,
+                    delivers_files: true,
+                    bulk_requested,
+                };
+                let result = OverlayEngine::check_skill_delivery(&def, &agent, &check);
+                assert_eq!(result.is_err(), project && bulk_requested);
+                if let Err(error) = result {
+                    assert!(error.to_string().contains("cannot receive skill(*)"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_rejected_build_releases_its_pending_carrier() {
+        let sandbox = awman_test_support::TestSandbox::new();
+        let engine = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(sandbox.home()));
+        let dir = awman_test_support::sandbox::private_tempdir("carrier-", &sandbox.tmp());
+        let path = dir.path().to_path_buf();
+        std::fs::write(path.join("SKILL.md"), "guide").unwrap();
+        engine.skill_carriers.lock().unwrap().insert(
+            path.clone(),
+            crate::engine::container::options::MountGuard::new_dir(dir),
+        );
+        let reject = || -> Result<(), EngineError> {
+            let _pending = PendingSkillCarriers {
+                engine: &engine,
+                paths: vec![path.clone()],
+            };
+            Err(EngineError::Config("late refusal".into()))
+        };
+        assert!(reject().is_err());
+        assert_eq!(engine.pending_skill_carriers(), 0);
+        assert!(!path.exists());
+    }
+}
+
+#[cfg(test)]
+mod carrier_staging_tests {
+    use super::*;
+
+    #[test]
+    fn empty_setup_stages_nothing_and_late_failure_releases_a_real_carrier() {
+        let sandbox = awman_test_support::TestSandbox::for_test(awman_test_support::TestCase::component(
+            "engine::overlay::skills::carrier_staging_tests::empty_setup_stages_nothing_and_late_failure_releases_a_real_carrier",
+        ));
+        let env = crate::data::config::env::EnvSnapshot::with_overrides([
+            ("HOME", sandbox.home().to_string_lossy().into_owned()),
+            (
+                "AWMAN_HOME",
+                sandbox.awman_home().to_string_lossy().into_owned(),
+            ),
+            ("TMPDIR", sandbox.tmp().to_string_lossy().into_owned()),
+        ]);
+        let root = sandbox.work();
+        let skill_dir = root.join(".agents/skills");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        let dirs = crate::data::fs::skill_dirs::SkillDirs::from_setup_root(
+            &env,
+            &crate::data::project::SetupRoot::Repo {
+                root: root.to_path_buf(),
+            },
+        )
+        .unwrap();
+        let engine = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(sandbox.home()))
+            .with_env(env);
+        let mut def = crate::engine::agent::first_party::first_party("codex").unwrap();
+        def.settings_mount = SettingsMount::Direct(".pi/agent".into());
+        def.skills_mount = Some(".pi/agent".into());
+        let agent = AgentName::new("pi").unwrap();
+        let empty = engine
+            .resolved_skill_overlays(&dirs, Some(&def), &agent, false, &[], &None)
+            .unwrap();
+        assert!(empty.overlays.is_empty());
+        assert_eq!(engine.pending_skill_carriers(), 0);
+        std::fs::create_dir_all(skill_dir.join("guide")).unwrap();
+        std::fs::write(skill_dir.join("guide/SKILL.md"), "guide").unwrap();
+        assert!(matches!(
+            engine.resolved_skill_overlays(&dirs, Some(&def), &agent, false, &[], &None),
+            Err(EngineError::SkillDestinationConflict { .. })
+        ));
+        assert_eq!(engine.pending_skill_carriers(), 0);
+        def.skills_mount = Some(".pi/agent/skills".into());
+        let delivery = engine
+            .resolved_skill_overlays(&dirs, Some(&def), &agent, false, &[], &None)
+            .unwrap();
+        let carrier = delivery.overlays[0].host_path.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&carrier).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        assert_eq!(engine.pending_skill_carriers(), 1);
+        let fail = || -> Result<(), EngineError> {
+            let _pending = PendingSkillCarriers {
+                engine: &engine,
+                paths: vec![carrier.clone()],
+            };
+            let mut mounts = HashMap::new();
+            mounts.insert(
+                "collision".into(),
+                OverlaySpec {
+                    host_path: root.to_path_buf(),
+                    container_path: delivery.overlays[0].container_path.clone(),
+                    permission: OverlayPermission::ReadWrite,
+                },
+            );
+            engine.prepare_nested_skill_mount(
+                &mounts,
+                &Default::default(),
+                &delivery.overlays[0],
+            )?;
+            Ok(())
+        };
+        assert!(fail()
+            .unwrap_err()
+            .to_string()
+            .contains("skill delivery collides with another mount"));
+        assert_eq!(engine.pending_skill_carriers(), 0);
+        assert!(!carrier.exists());
+    }
 }
 
 #[cfg(test)]

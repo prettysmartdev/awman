@@ -686,6 +686,33 @@ A named-project session takes its skills from **one** setup source:
 
 Selected setup skills are delivered automatically. Global and library skills are added only when you ask with [`skill()` overlays](08-overlays.md#skillname). Choosing a different primary repository for a tab also changes where its setup skills come from. awman never selects a sibling repository's skills, even when the primary has none.
 
+Skill delivery problems that awman can identify from the request and agent
+definition are refused before image preparation. A custom agent without
+`settings.skills_dir` cannot receive an explicit `skill(...)` request; awman
+reports an error like this:
+
+```
+skill_delivery_unsupported: agent 'pi' cannot receive skill(guide): its definition sets no settings.skills_dir. Remove the overlay, or set settings.skills_dir in the agent definition.
+```
+
+The requested names are listed in request order. In a named project,
+`skill(*)` also gets this refusal when it resolves skills that must be
+delivered and the agent has no skills directory.
+
+In a named project, skills are read-only while settings are writable. If the
+delivered skills directory is equal to or above the settings directory, its
+mount would hide the writable settings and awman refuses before preparing an
+image. For example, the refusal for a skills directory at `~/.pi` and settings
+at `~/.pi/agent` says:
+
+```
+skill_destination_conflict: agent 'pi' delivers skills to ~/.pi (settings.skills_dir), which contains its settings directory ~/.pi/agent (settings.host_dir); read-only skills would hide the writable settings. Set settings.skills_dir to a separate directory, or to one nested inside the settings directory (for example ".pi/agent/skills").
+```
+
+Put skills in a separate directory or nest `skills_dir` under `host_dir`, such
+as `.pi/agent/skills`. With no skills to deliver, awman makes no skills mount
+and this destination check does not apply.
+
 #### Which repository folder is used
 
 With primary-repository setup, awman checks these folders, in order, and uses the first one that exists:

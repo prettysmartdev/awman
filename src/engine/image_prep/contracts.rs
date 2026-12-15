@@ -1450,3 +1450,59 @@ async fn a_build_that_fails_before_staging_warns_without_reading_the_recipe() {
     );
     s.finish();
 }
+
+/// An exactly-named agent keeps its reference across versions, so an image
+/// another recipe left there must be rebuilt before it is launched.
+#[tokio::test]
+async fn an_image_of_another_recipe_at_an_agent_reference_is_rebuilt() {
+    use crate::data::image_inputs::agent_inputs_hash;
+    use crate::engine::agent::image_freshness::{
+        refresh_stale_images, test_runtime::BuildRuntime, SessionImageInputs,
+    };
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::image_prep::contracts::an_image_of_another_recipe_at_an_agent_reference_is_rebuilt",
+    ));
+    let root = s.work();
+    std::fs::create_dir_all(root.join(".awman")).unwrap();
+    std::fs::write(root.join("Dockerfile.dev"), "FROM scratch\n").unwrap();
+    let project_tag = crate::data::image_tags::project_image_tag(&root);
+    let tag = crate::data::image_tags::agent_image_tag(&root, "pi");
+    let recipe = format!("FROM {project_tag}\nRUN echo pi\n");
+    std::fs::write(root.join(".awman/Dockerfile.pi"), &recipe).unwrap();
+    let env = crate::data::config::env::EnvSnapshot::from_full_env(
+        s.env()
+            .iter()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect(),
+    );
+    let inputs = SessionImageInputs::at(&root, &root.join("Dockerfile.dev"), &env).unwrap();
+    let runtime = Arc::new(BuildRuntime::default());
+    let project_inputs = project_inputs_from_disk(&root, &root.join("Dockerfile.dev"))
+        .unwrap()
+        .unwrap();
+    let base = runtime.install(&project_tag, Some(project_inputs.as_str()));
+    let other = agent_inputs_hash(b"FROM scratch\nRUN echo other\n", &base);
+    runtime.install(&tag, Some(other.as_str()));
+
+    let refresh = refresh_stale_images(
+        runtime.clone(),
+        &inputs,
+        &["pi".into()],
+        &mut Sink::default(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(refresh.rebuilt, std::slice::from_ref(&tag));
+    assert_eq!(runtime.built(), std::slice::from_ref(&tag));
+    assert_eq!(
+        runtime.label(&tag),
+        Some(agent_inputs_hash(recipe.as_bytes(), &base).as_str().into())
+    );
+    s.finish();
+}

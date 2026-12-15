@@ -44,8 +44,14 @@ impl OverlayEngine {
             // The snapshot's temporary directory is a trusted base: already
             // canonical, so anchored no-follow access to the copy succeeds.
             let parent = self.snapshot().temp_dir();
-            let tmp = tempfile::Builder::new()
-                .prefix("awman-agent-settings-")
+            let mut builder = tempfile::Builder::new();
+            builder.prefix("awman-agent-settings-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let tmp = builder
                 .tempdir_in(&parent)
                 .map_err(|e| EngineError::io(parent.as_path(), e))?;
             let existed = crate::engine::agent::host_settings::seed(
@@ -53,7 +59,7 @@ impl OverlayEngine {
                 Some(home),
                 Some(data_home),
                 relative,
-                tmp.path(),
+                Some(tmp.path()),
                 delivery.project,
             )?;
             Ok((tmp, existed))
@@ -95,6 +101,35 @@ impl OverlayEngine {
             out.push(staged(relative, tmp));
         }
         Ok((out, staged_credentials))
+    }
+
+    /// Validate custom host settings before preparation with the same secure
+    /// reader and budgets as staging, without creating a copy. Staging still
+    /// rechecks the source because it can change after admission.
+    pub fn preflight_custom_host_settings(
+        &self,
+        env: &crate::data::config::env::EnvSnapshot,
+        definition: &AgentDefinition,
+        project: bool,
+    ) -> Result<(), EngineError> {
+        if !matches!(
+            definition.origin,
+            crate::engine::agent::definition::AgentOrigin::Custom { .. }
+        ) {
+            return Ok(());
+        }
+        let data_home = crate::data::fs::data_paths::data_home(env)?;
+        for relative in settings_relatives(definition) {
+            crate::engine::agent::host_settings::seed(
+                definition,
+                Some(self.auth_resolver.home()),
+                Some(&*data_home),
+                relative,
+                None,
+                project,
+            )?;
+        }
+        Ok(())
     }
 
     /// Whether a named-project launch of `definition` would deliver any host
@@ -185,6 +220,17 @@ impl SettingsSource<'_> {
 
 /// The settings directories `definition` delivers, in mount order: the one
 /// reading of [`SettingsMount`] staging and inspection share.
+pub(crate) fn settings_relatives(definition: &AgentDefinition) -> Vec<&str> {
+    settings_sources(definition)
+        .into_iter()
+        .map(|source| match source {
+            SettingsSource::Claude => ".claude",
+            SettingsSource::Antigravity => ".gemini",
+            SettingsSource::Direct { relative, .. } => relative,
+        })
+        .collect()
+}
+
 fn settings_sources(definition: &AgentDefinition) -> Vec<SettingsSource<'_>> {
     match &definition.settings_mount {
         SettingsMount::None => Vec::new(),
