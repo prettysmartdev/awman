@@ -1075,6 +1075,22 @@ mod linear_sync {
                 other => panic!("{other:?}"),
             }
         }
+        async fn provider_warning(&mut self) -> String {
+            // Stable-read refusals and provider failures share the event stream.
+            // Keep read warnings observable while waiting for this boundary.
+            tokio::time::timeout(LIMIT, async {
+                loop {
+                    let warning = self.warning().await;
+                    if warning.starts_with("Skipping draft read:") {
+                        self.sandbox.note("transient draft read", &warning);
+                        continue;
+                    }
+                    break warning;
+                }
+            })
+            .await
+            .expect("provider response after a stable draft read")
+        }
         async fn finish(self) {
             assert!(self.running.is_none(), "settle sync before closing tracker");
             drop(self.api);
@@ -1183,18 +1199,7 @@ mod linear_sync {
         f.edit("First version");
         // A poll can meet the fixture's in-place edit. Its recoverable read
         // warning is not the provider response this boundary waits for.
-        let warning = tokio::time::timeout(LIMIT, async {
-            loop {
-                let warning = f.warning().await;
-                if warning.starts_with("Skipping draft read:") {
-                    f.sandbox.note("transient draft read", &warning);
-                    continue;
-                }
-                break warning;
-            }
-        })
-        .await
-        .expect("provider response after a stable draft read");
+        let warning = f.provider_warning().await;
         assert!(warning.contains("rate limit"), "{warning}");
         let limited_at = tokio::time::Instant::now();
         f.edit("Newest version");
@@ -1235,8 +1240,18 @@ mod linear_sync {
         let mut f = LinearDraft::start("command::draft_sync::linear_sync::a_temporary_linear_failure_retries_and_finalizes_successfully").await;
         f.api
             .script("AwmanIssueUpdate", Reply::Json(503, json!({})));
+        // A safe-read warning may precede the provider response while an
+        // editor saves the draft. Queue one deterministically: the provider
+        // retry contract must still observe its own upload-failure warning.
+        std::fs::remove_file(&f.path).unwrap();
+        std::fs::create_dir(&f.path).unwrap();
+        awman_test_support::wait_for_async("draft read warning queued", LIMIT, || async {
+            (!f.events.is_empty()).then_some(())
+        })
+        .await;
+        std::fs::remove_dir(&f.path).unwrap();
         f.edit("Retry me");
-        assert!(f.warning().await.contains("Draft upload failed"));
+        assert!(f.provider_warning().await.contains("Draft upload failed"));
         f.wait_updates(2).await;
         let outcome = f
             .running
