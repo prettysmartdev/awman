@@ -211,9 +211,9 @@ fn session_credential_clone_fetch_ls_remote_and_push_leave_no_secret_in_argv_env
 }
 
 /// While a session clone is in flight (the server holds the request that
-/// follows authentication), no process of this user carries the token in its
-/// command line or environment. Linux reads `/proc`, the same data `ps`
-/// shows.
+/// follows authentication), no process in this test's tree carries the token
+/// in its command line or environment. Linux reads `/proc`, the same data
+/// `ps` shows; unrelated runner services may have protected environments.
 #[cfg(target_os = "linux")]
 #[test]
 fn running_git_and_helper_processes_carry_no_secret_in_argv_or_environment() {
@@ -304,6 +304,14 @@ fn running_git_and_helper_processes_carry_no_secret_in_argv_or_environment() {
         if owner != uid {
             continue;
         }
+        let process_id = pid.file_name().unwrap().to_str().unwrap().parse().unwrap();
+        if !process_belongs_to_test(process_id, std::process::id(), |process_id| {
+            std::fs::read(format!("/proc/{process_id}/stat"))
+        })
+        .unwrap_or_else(|error| panic!("inspect ancestry of {}: {error}", pid.display()))
+        {
+            continue;
+        }
         let Some(exposure) = process_exposure(|name| std::fs::read(pid.join(name)))
             .unwrap_or_else(|error| panic!("inspect {}: {error}", pid.display()))
         else {
@@ -351,6 +359,68 @@ impl ProcessExposure {
 fn process_gone(error: &std::io::Error) -> bool {
     // ESRCH also means the task disappeared during a /proc read.
     error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(3)
+}
+
+/// Establish ownership before reading protected environment data. In
+/// particular, sharing the runner UID does not make a service our child.
+#[cfg(target_os = "linux")]
+fn process_belongs_to_test(
+    mut pid: u32,
+    test_pid: u32,
+    mut stat: impl FnMut(u32) -> std::io::Result<Vec<u8>>,
+) -> std::io::Result<bool> {
+    let mut seen = std::collections::BTreeSet::new();
+    while pid != 0 {
+        if pid == test_pid {
+            return Ok(true);
+        }
+        if !seen.insert(pid) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "cyclic process ancestry",
+            ));
+        }
+        let bytes = match stat(pid) {
+            Ok(bytes) => bytes,
+            Err(error) if process_gone(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        pid = String::from_utf8_lossy(&bytes)
+            .rsplit_once(") ")
+            .and_then(|(_, fields)| fields.split_whitespace().nth(1))
+            .and_then(|parent| parent.parse().ok())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "missing process parent")
+            })?;
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_sampling_scopes_protected_reads_to_owned_processes() {
+    let parent = |pid| {
+        let parent = match pid {
+            20 => 10, // Test -> Git -> remote helper.
+            30 => 20,
+            970 => 1, // Same-UID runner service, with a protected environment.
+            1 => 0,
+            _ => return Err(std::io::ErrorKind::PermissionDenied.into()),
+        };
+        Ok(format!("{pid} (process (name)) S {parent} 0").into_bytes())
+    };
+    for pid in [10, 20, 30] {
+        assert!(process_belongs_to_test(pid, 10, parent).unwrap());
+    }
+    assert!(!process_belongs_to_test(970, 10, parent).unwrap());
+    assert!(process_belongs_to_test(99, 10, parent).is_err());
+    assert!(process_belongs_to_test(30, 10, |_| Ok(b"malformed".to_vec())).is_err());
+    assert!(process_belongs_to_test(30, 10, |_| Ok(b"30 (cycle) S 30".to_vec())).is_err());
+    assert!(
+        !process_belongs_to_test(30, 10, |_| { Err(std::io::ErrorKind::NotFound.into()) }).unwrap()
+    );
+    // Ownership does not permit ignoring unreadable environment data.
+    assert!(process_exposure(|_| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
 }
 
 /// `/proc` files are separate reads. A helper may exit after cmdline and
