@@ -498,7 +498,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "awman"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -566,7 +566,7 @@ dependencies = [
 
 [[package]]
 name = "awman-cli"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "awman-host-shims"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "awman",
  "awman-test-support",
@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "awman-wsp"
-version = "0.15.1"
+version = "0.15.2"
 dependencies = [
  "awman-test-support",
  "awman-wsp",

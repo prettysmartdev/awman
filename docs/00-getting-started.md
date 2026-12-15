@@ -55,6 +55,16 @@ awman
 
 In the TUI command box, type `chat` and press **Enter**. Talk to the agent in the terminal window. **Ctrl-M** cycles the window through maximized, minimized, and hidden without stopping the session. To start directly from your shell, run `awman chat`.
 
+To try a custom agent, start with the [Pi example](15-custom-agents.md#awman-new-agent) after setting up your first agent. Your configured agent writes the definition. Review the settings, credentials and host check before approving it.
+
+```sh
+awman new agent pi --from pi
+awman ready --agent pi
+awman chat --agent pi
+```
+
+If you see a [skill collision warning](03-agent-sessions.md#skill-collisions-and-warnings), the session can continue. Check the warning to see which copy awman delivers and whether the agent might find another copy in your repository.
+
 ## Give awman a task
 
 Once your agent is ready, you can give it a work item and let it plan and run a workflow in a separate Git worktree:
@@ -74,7 +84,7 @@ Everything above runs in the **Default** project, which needs no setup: the repo
 2. Follow the wizard: name the project, add each repository, pick the primary one, and choose where the project's setup comes from.
 3. In the first tab, which opens automatically, run `ready --refresh` if you chose project-owned setup and want an agent to adapt its Dockerfile to all the repositories. Then type `chat`.
 
-Every repository in the project is mounted in the agent's container, under `/workspace/repos/<slug>`. Named projects work from the TUI on Docker, Apple Containers and builtin runtimes, and not all agents support them. Check [which agents work in a project](03-agent-sessions.md#which-agents-work-in-a-project) before you start. See [Projects in the TUI](02-using-the-tui.md#projects) for the full walkthrough.
+Every repository in the project is mounted in the agent's container, under `/workspace/repos/<slug>`. You can return to the same project from your shell with `awman chat --project <name>`. Named projects work on Docker, Apple Containers and builtin runtimes, and agent support varies. Check [which agents work in a project](03-agent-sessions.md#which-agents-work-in-a-project) before you start. See [Projects in the TUI](02-using-the-tui.md#projects) for the full walkthrough.
 
 You can also run `exec workflow --dynamic --work-item <ref>` in a project tab. The workflow can coordinate changes across the project's repositories; explicit `repo:<slug>:<ref>` work-item references resolve duplicate numbers. See [Workflows in a project](05-workflows.md#workflows-in-a-project). **Ctrl-T** opens another tab directly in the selected named project.
 

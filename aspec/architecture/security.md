@@ -853,7 +853,7 @@ proof, at startup and before a project mutation or deletion:
   and how to resolve it by naming the exact setting: rename or remove a skill, change the
   `skill(...)` overlay, set `skills.setupDir`, or declare or adjust the custom agent's
   `settings.repo_skill_discovery`. Each collision is reported once per launch, before the agent
-  starts, through the user message sink, so it reaches the TUI, CLI standard error and API/web
+  starts, through the user message sink, so it reaches the TUI, CLI standard error and API
   events alike. A warning carries names and paths only: never file contents, environment values
   or credentials.
 - Queued (target-admitted) jobs have no frozen skill delivery: a selected skills directory refuses

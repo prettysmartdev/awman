@@ -892,7 +892,7 @@ skills"). This section fixes the names users see.
 - **Warnings, never refusals.** A skill collision never fails a command and never changes its
   exit code. Each one is a single `Warning`-level user message, shown before the agent starts:
   in the TUI status log, on standard error in command mode, and as a warning message event over
-  the API and in the browser. Machine-readable output on standard output is unchanged. The text
+  the API. Machine-readable output on standard output is unchanged. The text
   has one fixed shape, so it can be recognised and searched for:
 
   ```

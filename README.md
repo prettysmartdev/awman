@@ -47,7 +47,7 @@ Use `awman` in whichever way fits the task: the [CLI](docs/14-command-reference.
 
 A [project](docs/01-concepts.md#projects) groups the repositories a task needs, such as an API and its client. Press **Ctrl-P** in the TUI to create one, choose its repositories and setup, then run an agent or workflow in a project tab. Each repository is mounted separately; awman never grants their shared parent directory. Workflow steps can choose their working repository and limit which repositories they can access.
 
-Named projects support Docker, Apple Containers and the builtin runtime on macOS and Linux. See [agent support](docs/03-agent-sessions.md#which-agents-work-in-a-project) before choosing an agent. Ordinary shell sessions continue to use the Default project.
+Named projects support Docker, Apple Containers and the builtin runtime on macOS and Linux. See [agent support](docs/03-agent-sessions.md#which-agents-work-in-a-project) before choosing an agent. From your shell, use `awman chat --project <name>` to open a named project or `awman chat` to use Default.
 
 ## Get started
 
@@ -87,6 +87,7 @@ awman exec workflow --dynamic --work-item ./path/to/spec.md
 | [Define the steps yourself](docs/05-workflows.md) | `awman exec workflow path/to/workflow.toml --work-item github:84 --worktree` |
 | [Run a one-off prompt](docs/03-agent-sessions.md) | `awman exec prompt "Review this change for bugs"` |
 | [Work directly with an agent](docs/03-agent-sessions.md) | `awman chat` |
+| [Create a custom agent from the Pi example](docs/15-custom-agents.md#awman-new-agent) | `awman new agent pi --from pi` |
 | [Turn a GitHub issue into a work item](docs/10-github-integration.md) | `awman new spec --work-item github:84` |
 | [Run a Linear issue](docs/10-github-integration.md#linear-work-items) | `awman exec workflow --dynamic --work-item linear:ENG-123` |
 | [Manage named projects](docs/07-configuration.md#managing-projects) | `awman project list` / `awman project show <name>` |

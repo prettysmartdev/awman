@@ -22,9 +22,9 @@ pub const TIPS: &[&str] = &[
     "Click and drag to select output, then press Ctrl+Y to copy it.",
     "Press the Up arrow in the command box to focus the execution window.",
     "In the execution window, press `b` / `e` to jump to the beginning / end of output.",
-    "In the execution window, press `l` to expand or collapse awman's status log.",
+    "In the execution window, press `l` to check the status log for skill warnings.",
     "Press Tab in the command box to cycle through command and flag suggestions.",
-    "Press `q` in an empty command box to quit, or Ctrl+C to open the quit dialog.",
+    "Press `q` in an empty command box on an idle tab to open the quit dialog.",
     // ── Workflows and squad ──────────────────────────────────────────────────
     "Press Ctrl+W during a workflow to open the workflow control board.",
     "Press Esc to cancel the on-screen agent's yolo countdown and leave it running.",

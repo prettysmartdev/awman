@@ -739,6 +739,8 @@ awman config set skills.setupDir .agents/skills --project Payments
 
 If several of these folders exist, awman uses the first and warns about the others. A folder that is a symlink (or is reached through one) is never followed: awman warns and tries the next. If nothing matches but the repository has skills in another well-known folder (for example only `.claude/skills` when you launch `codex`), awman warns you so the skills are not dropped silently. If there is no skill folder at all, the session simply has no setup skills.
 
+**Queued project jobs.** If the selected setup skill folder exists, awman refuses to queue the job. If it appears while the job is waiting, awman refuses to start it. A folder the agent can discover elsewhere in a repository only triggers a warning.
+
 #### Repository folders stay visible
 
 When delivering skills for a launch, awman leaves repository skill folders visible and unchanged. Each repository is mounted as it is, so an agent may discover skills there by itself, including in sibling repositories and in folders between a repository root and the working directory. awman cannot control which copy an agent prefers. It [warns you](#skill-collisions-and-warnings) about the folders it finds and starts the agent. Authoring commands such as `new skill` still create files in the selected setup folder.
@@ -950,7 +952,7 @@ Editing a custom agent definition does not approve or run it. After a change, aw
 
 awman delivers one skill per name. Your agent may also discover skills in repository folders that awman did not choose. **A skill collision never stops a launch and never changes a command's exit code.** awman warns you and carries on. This applies to Default and project sessions, workflows, squad tasks and worker jobs.
 
-Warnings appear before the agent starts: in the TUI status log, on standard error from the command line, and as warning messages over the API and in the web app. Each one is reported once per launch, so a workflow or squad can repeat it for each agent it starts. A warning names the skills or folders, their sources and full paths, which one wins, and what to change. It never includes file contents.
+Warnings appear before the agent starts: in the TUI status log, on standard error from the command line, and as warning messages over the API. Each one is reported once per launch, so a workflow or squad can repeat it for each agent it starts. A warning names the skills or folders, their sources and full paths, which one wins, and what to change. It never includes file contents.
 
 ```
 skill collision: skill 'review' (overlay skill(review), /home/you/.awman/skills/review) and skill 'review' (agent settings for pi, /home/you/.pi/agent/skills/review): the overlay skill(review) wins for this session. To resolve: rename or remove one of the two skills, or change the skill(review) overlay.
