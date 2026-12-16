@@ -14,6 +14,7 @@ use crate::data::agent_policy::ResolvedAgentPolicy;
 use crate::data::launch_metadata::LaunchFacts;
 use crate::data::message::{UserMessage, UserMessageSink};
 use crate::data::session::{AgentName, Session};
+use crate::data::skill_warning::SkillReport;
 use crate::data::workspace::WorkspaceAccess;
 use crate::engine::agent::{AgentEngine, AgentRunOptions, ResolvedAgent};
 use crate::engine::agent_runtime::{AgentInstance, ResolvedAgentOptions};
@@ -206,9 +207,10 @@ fn resolve_and_build<E: From<EngineError>>(
     };
     check(engines, &resolved)?;
     if let ResolvedAgentOptions::Container(options) = &resolved {
-        let warnings: std::collections::BTreeSet<_> = options.skill_warnings.iter().collect();
-        for warning in warnings {
-            reports.write_message(warning.to_user_message());
+        // Advisory only: at most one aggregated collision report per launch,
+        // never a refusal or a prompt.
+        for message in SkillReport::partition(&options.skill_warnings).messages() {
+            reports.write_message(message);
         }
     }
     for note in LaunchPolicy::launch_notices(&agent, &run_opts) {

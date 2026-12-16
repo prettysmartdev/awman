@@ -281,8 +281,8 @@ impl SkillDirs {
 
 mod discovery;
 pub use discovery::{
-    host_skill_exists, repository_inventory, select_setup_source, DiscoveredFolder, SetupSelection,
-    SetupSelectionInput,
+    host_skill_present, repository_inventory, select_setup_source, DiscoveredFolder,
+    SetupSelection, SetupSelectionInput,
 };
 
 mod resolved;

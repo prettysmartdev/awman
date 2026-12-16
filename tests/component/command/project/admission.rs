@@ -536,11 +536,10 @@ async fn a_skill_added_after_admission_never_reaches_a_queued_agent() {
 /// WI 0160: a skill folder the agent merely discovers in a bound repository
 /// is not awman's delivery, so it never refuses a queued job: issue,
 /// enqueue, dequeue and the launch recheck proceed, even when the folder
-/// appears after admission, and the launch reports it. The selected
+/// appears after admission; with nothing delivered it is no collision. The selected
 /// (frozen) source keeps its admission rule (see the test above).
 #[tokio::test]
 async fn a_discovered_repository_skill_folder_never_refuses_a_queued_job() {
-    use awman::data::skill_warning::{SkillOutcome, SkillWarningKind};
     let s = crate::support::sandbox(
         "command::project::admission::a_discovered_repository_skill_folder_never_refuses_a_queued_job",
     );
@@ -605,19 +604,16 @@ async fn a_discovered_repository_skill_folder_never_refuses_a_queued_job() {
     );
     let launches = runtime.launches.lock().unwrap();
     assert_eq!(launches.len(), 1);
+    // A queued job delivers no skills, so a discovered folder shares no
+    // delivered name: it is visible, never a collision and never a refusal.
+    assert!(
+        launches[0].skill_warnings.is_empty(),
+        "{:#?}",
+        launches[0].skill_warnings
+    );
     for binding in &pin.bindings {
         for folder in [".agents/skills", ".codex/skills"] {
-            let path = binding.host_root.join(folder);
-            let warning = launches[0]
-                .skill_warnings
-                .iter()
-                .find(|w| {
-                    w.kind == SkillWarningKind::RepositoryDiscovery
-                        && w.other.as_ref().is_some_and(|o| o.path == path)
-                })
-                .unwrap_or_else(|| panic!("{}: {:#?}", path.display(), launches[0].skill_warnings));
-            assert_eq!(warning.outcome, SkillOutcome::AgentDecides);
-            assert!(!warning.text().contains("SENTINEL-BODY-0160"));
+            assert!(binding.host_root.join(folder).is_dir());
         }
     }
 }

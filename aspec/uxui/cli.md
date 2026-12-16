@@ -124,6 +124,27 @@ sessions remain supported, with explicit inputs replacing questions.
 Skill-library pulls remain import operations and do not launch an authoring
 agent.
 
+`awman new skill --project` is a boolean current-scope assertion with no argument,
+distinct from other commands' `--project <name|id>` selector. It neither selects nor
+infers a project and is not a project-selector route. It conflicts with `--global`,
+`--pull`, `--pull-all` and `--subdir` through normal argument validation. Without a
+current named project it errors before authoring side effects, explaining that a current
+named project with project-owned settings is required and suggesting opening one or
+omitting the flag. With primary-repository-owned settings it names the setup source,
+explains the requirement, and suggests omitting the flag to author in the selected
+primary repository or using a project with project-owned settings; it never switches mode.
+With project-owned settings it runs the existing authoring agent and writes
+`$projectdir/.awman/skills/<name>/SKILL.md` via the admitted writable guest path.
+For example: `awman new skill --project --title "Review changes" --prompt "Describe the project's review conventions"`.
+Validate scope before questions, image preparation, seed creation or agent start; retain
+project pinning and authorization and revalidate membership and setup under leases before
+writing. Stale scope is an error, never a fallback. Reuse the existing safe destination,
+seed, authoring, existing-name refusal, cancellation and rollback contracts, preserving
+modified user or agent content on failure. The agent runs in the supported container or
+microVM boundary. Unflagged creation, `edit skill`, title/prompt and interactive/headless
+behavior, and existing frontend and API availability remain unchanged. Subsequent ordinary
+launches deliver authored skills and helpers read-only at native depth.
+
 For creation, `--title` and `--prompt` supply the title/name and summary;
 `new agent` takes its name positionally. Headless creation requires these
 inputs, except that a spec seeded with `--work-item` can use the source title
@@ -889,23 +910,23 @@ skills"). This section fixes the names users see.
   hides a folder. Editing it invalidates existing approval under the normal definition trust
   rules, like any other edit.
   A definition without it is checked against awman's known folder names, for warnings only.
-- **Warnings, never refusals.** A skill collision never fails a command and never changes its
-  exit code. Each one is a single `Warning`-level user message, shown before the agent starts:
-  in the TUI status log, on standard error in command mode, and as a warning message event over
-  the API. Machine-readable output on standard output is unchanged. The text
-  has one fixed shape, so it can be recognised and searched for:
-
-  ```
-  skill collision: <what> (<source>, <full path>) and <what> (<source>, <full path>): <which one wins | the agent's own precedence decides>. To resolve: <the exact setting or action>.
-  ```
-
-  `<source>` is one of `selected setup`, `global skill`, `library <name>`, `overlay skill(<ref>)`,
-  `agent settings for <agent>`, or `repository discovery in <repository>`. The resolution names what to
-  change: rename or remove a skill, change the `skill(...)` overlay, set `skills.setupDir`, or
-  declare or adjust `settings.repo_skill_discovery` in the custom agent definition. A warning
-  that has only one side (a folder that is not a real directory, a configured folder that does
-  not exist, a skill folder no candidate matches, setup skills an agent cannot receive) uses
-  the same prefix and the same `To resolve:` ending. Warnings contain names and paths only.
+- **Warnings, never refusals.** A collision requires distinct sources sharing an effective
+  directory-based skill name, not merely another folder or an empty selected source. A collision
+  never blocks or delays launch, asks for approval, changes admission, or changes success or
+  exit status, on Default sessions, named projects, workflows, squads or queued jobs. For each
+  named-project agent launch all observed collisions are aggregated into exactly one `Warning`
+  UserMessage with the stable `skill collision:` prefix, before agent start. It names all observed
+  skills, sources, paths and repositories, the awman winner or the agent's own precedence for
+  repository discovery, and applicable remedies once per group. It never suggests
+  `skills.setupDir` for project-owned settings. The shared sink delivers the same report to TUI,
+  CLI stderr and API events; stdout/JSON is unchanged. Missing configured paths, unsafe paths,
+  incomplete inventories and missing capabilities have separate diagnostics without that prefix.
+  Incomplete inventory is non-blocking and cannot prove absence of collisions. Reports omit skill
+  bodies, secrets and unsanitized control characters.
+- Project setup, readiness and ordinary launch do not create `.awman/skills`. Authored
+  `<name>/SKILL.md` content activates delivery; missing, empty or skill-less selected paths
+  produce no automatic carrier or mount. Existing directories remain untouched. Explicit global
+  and library overlays resolve independently. Repository folders remain visible without masks.
 - `new skill` and `edit skill` in a named project with primary-repository setup use the folder
   the setup-source order selects for the authoring agent. When none exists yet, `new skill`
   creates the first candidate: `skills.setupDir` when set, else the agent's first

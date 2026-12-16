@@ -243,7 +243,6 @@ impl OverlayEngine {
             .map_err(EngineError::Data)?;
         let global = dirs.global_dir();
         let mut skills = Vec::new();
-        let libraries = dirs.list_libraries();
         if include_all {
             // The managed `.library` (a dot entry) is never part of `*`.
             skills.extend(skill_children(&global, &global, None)?);
@@ -253,10 +252,6 @@ impl OverlayEngine {
         }
         if skills.is_empty() {
             // `skill(*)` with no hand-authored skills has nothing to deliver.
-            tracing::warn!(
-                path = %global.display(),
-                "no global skills; skill(*) mounts nothing"
-            );
             return Ok(delivery);
         }
         let native = definition
@@ -294,24 +289,16 @@ impl OverlayEngine {
                 delivered.insert(skill.name.clone(), skill);
             }
         }
-        for library in libraries {
-            // A plain skill shadows a whole library only when the library
-            // was requested by name; `*` never includes libraries.
-            if names.contains(&library) && global.join(&library).exists() {
-                if let Some(winner) = delivered.get(&library) {
-                    delivery.warnings.push(delivered_collision(
-                        winner.side(names),
-                        SkillSide::folder(
-                            dirs.library_dir(&library).as_path(),
-                            SkillSourceKind::Library {
-                                library: library.clone(),
-                            },
-                        ),
-                    ));
+        for (name, skill) in delivered {
+            // Default bulk never requests libraries. Only a named plain
+            // skill can shadow a populated library of the same name.
+            if skill.library.is_none() && names.contains(&name) {
+                if let Some(other) = dirs.shadowed_library(&name) {
+                    delivery
+                        .warnings
+                        .push(delivered_collision(skill.side(names), other));
                 }
             }
-        }
-        for (name, skill) in delivered {
             delivery.sources.push(skill.side(names));
             delivery.overlays.push(OverlaySpec {
                 host_path: skill.source,
@@ -765,13 +752,15 @@ mod lease_skill_tests {
 }
 
 /// Host skills are inspected by path only; no skill bodies enter a notice.
+/// Only an actual same-named skill (`<native>/<name>/SKILL.md`) collides; an
+/// empty or helper-only child directory with that name is not a skill.
 pub(super) fn host_skill_warnings(
     env: &crate::data::config::env::EnvSnapshot,
     definition: &AgentDefinition,
     agent: &AgentName,
     sources: &[SkillSide],
 ) -> Vec<SkillWarning> {
-    use crate::data::fs::skill_dirs::host_skill_exists;
+    use crate::data::fs::skill_dirs::host_skill_present;
     let Some(home) = env.home_dir() else {
         return Vec::new();
     };
@@ -785,19 +774,21 @@ pub(super) fn host_skill_warnings(
         for name in &source.skills {
             for native in &paths {
                 let relative = Path::new(native).join(name);
-                if host_skill_exists(&home, &relative) {
-                    warnings.push(SkillWarning {
-                        kind: SkillWarningKind::AgentSettingsReplaced,
-                        subject: source.clone(),
-                        other: Some(SkillSide {
+                if !source.is_source_at(&home.join(&relative))
+                    && host_skill_present(&home, &relative)
+                {
+                    warnings.push(SkillWarning::collision(
+                        SkillWarningKind::AgentSettingsReplaced,
+                        source.clone(),
+                        SkillSide {
                             skills: vec![name.clone()],
                             path: home.join(relative),
                             source: SkillSourceKind::AgentSettings {
                                 agent: agent.to_string(),
                             },
-                        }),
-                        outcome: SkillOutcome::SubjectWins,
-                        resolution: match &source.source {
+                        },
+                        SkillOutcome::SubjectWins,
+                        match &source.source {
                             SkillSourceKind::Overlay { reference } => {
                                 SkillResolution::ChangeSkillOverlay {
                                     reference: reference.clone(),
@@ -805,7 +796,7 @@ pub(super) fn host_skill_warnings(
                             }
                             _ => SkillResolution::RenameOrRemoveSkill,
                         },
-                    });
+                    ));
                 }
             }
         }
@@ -1055,6 +1046,50 @@ mod default_delivery_tests {
     fn skill(dir: &Path, body: &str) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("SKILL.md"), body).unwrap();
+    }
+
+    #[test]
+    fn a_native_path_pointing_at_the_global_store_is_one_source() {
+        let sandbox = awman_test_support::TestSandbox::new();
+        let env = crate::data::config::env::EnvSnapshot::with_overrides([
+            ("HOME", sandbox.home().to_string_lossy().into_owned()),
+            (
+                "AWMAN_HOME",
+                sandbox.home().join(".awman").to_string_lossy().into_owned(),
+            ),
+        ]);
+        let dirs = crate::data::fs::skill_dirs::SkillDirs::from_env(&env, None).unwrap();
+        skill(&dirs.global_dir().join("tools"), "global");
+        let library = dirs.library_dir("tools");
+        write_library_meta(
+            &library,
+            &SkillLibraryMeta {
+                source: "fixture".into(),
+                owner: "fixture".into(),
+                repo: "tools".into(),
+                subdir: "skills".into(),
+                sparse: true,
+            },
+        )
+        .unwrap();
+        std::fs::create_dir_all(library.join("skills/helper")).unwrap();
+        let agent = AgentName::new("custom").unwrap();
+        let engine = OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(sandbox.home()));
+        let mut definition = crate::engine::agent::first_party::first_party("codex").unwrap();
+        definition.skills_mount = Some(".awman/skills".into());
+        let delivery = engine
+            .skill_overlays_for_with_env(
+                &env,
+                Some(&definition),
+                &agent,
+                false,
+                &["tools".into()],
+                &None,
+            )
+            .unwrap();
+        assert_eq!(delivery.sources.len(), 1);
+        assert!(delivery.warnings.is_empty());
+        assert!(host_skill_warnings(&env, &definition, &agent, &delivery.sources).is_empty());
     }
 
     /// `skill(*)` delivers hand-authored skills only, and with none it has

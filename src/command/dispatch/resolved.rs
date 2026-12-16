@@ -361,7 +361,7 @@ fn read_flag<F: CommandFrontend>(
     flag: &FlagSpec,
 ) -> Result<ResolvedValue, CommandError> {
     Ok(match flag.kind {
-        FlagKind::Bool => ResolvedValue::Bool(
+        FlagKind::Bool | FlagKind::PresenceBool => ResolvedValue::Bool(
             frontend
                 .flag_bool(command_path, flag.long)?
                 .unwrap_or(false),

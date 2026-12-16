@@ -836,6 +836,7 @@ Available via: CLI, TUI
 | `--yolo` | bool | false | — | — | CLI, TUI, API | Launch the authoring agent in its most permissive mode. |
 | `-n, --headless` | bool | false | — | — | CLI, TUI, API | Run the authoring agent headless (print mode). |
 | `--global` | bool | false | — | — | CLI, TUI, API | Write to ~/.awman/skills/<name>/ instead of the current repo. |
+| `--project` | bool | false | — | `--global`, `--pull`, `--pull-all`, `--subdir` | CLI, TUI, API | Author in the current named project's project-owned settings. |
 | `--pull` | string (optional) | — | — | `--pull-all`, `--global` | CLI, TUI, API | Pull (or refresh) a published skills library from GitHub, e.g. github.com/obra/superpowers. |
 | `--pull-all` | bool | false | — | `--pull`, `--subdir`, `--global` | CLI, TUI, API | Refresh every previously-pulled skills library. |
 | `--subdir` | string (optional) | — | — | `--pull-all` | CLI, TUI, API | Subdirectory inside the pulled repo containing skills (default: skills). |

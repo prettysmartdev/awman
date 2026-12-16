@@ -25,8 +25,10 @@ pub enum FrontendVisibility {
 /// The kind of value a flag accepts.
 #[derive(Debug, Clone, Copy)]
 pub enum FlagKind {
-    /// `--foo` (presence-only).
+    /// `--foo`; legacy raw callers also accept inline boolean values.
     Bool,
+    /// `--foo` only, refusing inline values on every projection.
+    PresenceBool,
     /// `--foo NAME` required string.
     String,
     /// `--foo NAME` optional string.
@@ -769,7 +771,7 @@ impl CommandCatalogue {
                     break;
                 };
                 idx += 1;
-                if !inline && !matches!(global.kind, FlagKind::Bool) {
+                if !inline && !matches!(global.kind, FlagKind::Bool | FlagKind::PresenceBool) {
                     idx += 1;
                 }
                 continue;

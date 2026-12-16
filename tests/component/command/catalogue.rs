@@ -673,6 +673,85 @@ fn authoring_has_no_interview_switch_and_keeps_headless_json_and_yolo() {
 }
 
 #[test]
+fn new_skill_project_is_a_boolean_scope_on_cli_and_tui() {
+    use awman::command::dispatch::catalogue::FlagKind;
+    use awman::command::project::selector::PROJECT_SELECTOR_ROUTES;
+    let catalogue = CommandCatalogue::get();
+    let path = ["new", "skill"];
+    assert!(!PROJECT_SELECTOR_ROUTES.contains(&path.as_slice()));
+    let spec = catalogue.lookup(&path).unwrap();
+    assert!(matches!(
+        spec.find_flag("project").unwrap().kind,
+        FlagKind::PresenceBool
+    ));
+    assert_eq!(spec.api_availability, ApiAvailability::Disabled);
+    assert!(catalogue
+        .tui_hint_for(&path)
+        .unwrap()
+        .flags
+        .contains(&"--project".into()));
+    assert!(catalogue
+        .tui_completions("new skill --proj")
+        .iter()
+        .any(|c| c.completion == "--project"));
+    let invalid = [
+        vec!["--project", "Shop"],
+        vec!["--project=true"],
+        vec!["--project=false"],
+        vec!["--project", "--global"],
+        vec!["--project", "--pull", "github.com/obra/superpowers"],
+        vec!["--project", "--pull-all"],
+        vec!["--project", "--subdir", "skills"],
+    ];
+    for frontend in [FrontendKind::Cli, FrontendKind::Tui] {
+        let parsed = catalogue
+            .parse_raw_args_with_profile(
+                &path,
+                &args(&[
+                    "--project",
+                    "--title",
+                    "Review changes",
+                    "--prompt",
+                    "Review conventions",
+                ]),
+                frontend,
+            )
+            .unwrap();
+        assert_eq!(parsed.flag_bool("project"), Some(true));
+        assert_eq!(
+            parsed.flag_string("title").as_deref(),
+            Some("Review changes")
+        );
+        for tokens in &invalid {
+            assert!(
+                catalogue
+                    .parse_raw_args_with_profile(&path, &args(tokens), frontend)
+                    .is_err(),
+                "{frontend:?}: {tokens:?}"
+            );
+        }
+    }
+    let matches = catalogue
+        .build_clap_command()
+        .try_get_matches_from(["awman", "new", "skill", "--project"])
+        .unwrap();
+    assert!(matches
+        .subcommand_matches("new")
+        .unwrap()
+        .subcommand_matches("skill")
+        .unwrap()
+        .get_flag("project"));
+    for tokens in invalid {
+        let mut argv = vec!["awman", "new", "skill"];
+        argv.extend(tokens);
+        assert!(catalogue
+            .build_clap_command()
+            .try_get_matches_from(argv)
+            .is_err());
+    }
+}
+
+#[test]
 fn work_item_short_alias_parses_on_every_supporting_command() {
     let catalogue = CommandCatalogue::get();
     let mut supported = Vec::new();

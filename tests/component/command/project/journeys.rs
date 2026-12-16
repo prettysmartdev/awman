@@ -232,6 +232,100 @@ pub(crate) fn shared(session: Session) -> Arc<tokio::sync::RwLock<Session>> {
     Arc::new(tokio::sync::RwLock::new(session))
 }
 
+#[tokio::test]
+async fn project_skill_authoring_then_delivery_and_removal() {
+    let world =
+        World::new("command::project::journeys::project_skill_authoring_then_delivery_and_removal");
+    let project = world.create("Skill owner", SetupSource::Project);
+    let other = world.create("Other project", SetupSource::Project);
+    let session = shared(world.tab(project.metadata.id, None, None));
+    let skill = project.dir.join(".awman/skills/release-skill");
+    let other_skills = other.dir.join(".awman/skills");
+    let global = world.s.awman_home().join("skills");
+    assert!(!skill.exists());
+    assert!(!other_skills.exists());
+    assert!(!global.exists());
+
+    world.docker.on(&["run"]).hold_until_released();
+    let docker = world.docker.clone();
+    let authored = skill.clone();
+    let agent = std::thread::spawn(move || {
+        let call = docker.wait_until_held(std::time::Duration::from_secs(30));
+        let launch = Launch::parse(&call.argv).unwrap();
+        assert!(!launch.mounts.get("/awman/project").unwrap().1);
+        std::fs::write(authored.join("SKILL.md"), "authored skill\n").unwrap();
+        std::fs::write(authored.join("helper.txt"), "authored helper\n").unwrap();
+        docker.release();
+    });
+    let result = world
+        .run(
+            &session,
+            "new skill",
+            &[
+                "--project",
+                "--headless",
+                "--title",
+                "release-skill",
+                "--prompt",
+                "release steps",
+            ],
+        )
+        .await;
+    agent.join().unwrap();
+    result.succeeded();
+
+    std::fs::remove_file(world.docker.dir().join("release")).unwrap();
+    let previous_calls = world.docker.calls().len();
+    world.docker.on(&["run"]).hold_until_released();
+    let docker = world.docker.clone();
+    let agent = std::thread::spawn(move || {
+        let call = awman_test_support::wait::wait_for(
+            "second fake docker launch",
+            std::time::Duration::from_secs(30),
+            || {
+                docker
+                    .calls()
+                    .into_iter()
+                    .skip(previous_calls)
+                    .find(|call| call.held)
+            },
+        );
+        let launch = Launch::parse(&call.argv).unwrap();
+        let captured =
+            launch
+                .mounts
+                .get("/home/awman/.claude/skills")
+                .map(|(carrier, read_only)| {
+                    (
+                        *read_only,
+                        std::fs::read_to_string(carrier.join("release-skill/SKILL.md")),
+                        std::fs::read_to_string(carrier.join("release-skill/helper.txt")),
+                    )
+                });
+        docker.release();
+        let (read_only, body, helper) = captured.expect("native skills mount");
+        assert!(read_only);
+        assert_eq!(body.unwrap(), "authored skill\n");
+        assert_eq!(helper.unwrap(), "authored helper\n");
+    });
+    let result = world.run(&session, "chat", &["--headless"]).await;
+    agent.join().unwrap();
+    result.succeeded();
+    assert!(!result.output.contains("skill collision:"));
+
+    std::fs::remove_dir_all(&skill).unwrap();
+    world.docker.on(&["run"]);
+    let result = world.run(&session, "chat", &["--headless"]).await;
+    result.succeeded();
+    assert!(!result
+        .only()
+        .mounts
+        .contains_key("/home/awman/.claude/skills"));
+    assert!(!result.output.contains("skill collision:"));
+    assert!(!other_skills.exists());
+    assert!(!global.exists());
+}
+
 pub(crate) struct Ran {
     pub result: Result<i32, CommandError>,
     pub output: String,
