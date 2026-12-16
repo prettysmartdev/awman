@@ -330,3 +330,109 @@ fn colliding_names_and_ids_resolve_in_favour_of_the_approved_record() {
         Err(ProjectStoreError::DuplicateId(_))
     ));
 }
+
+// Approval baselines cross the persisted project and private authority stores.
+#[test]
+fn approval_records_the_canonical_metadata_bytes_with_the_digest() {
+    let s = sandbox("data::project::approval_baseline_recorded");
+    let e = env(&s);
+    let store = ProjectStore::from_env(&e).unwrap();
+    let created = store.create(draft(&s, "Shop")).unwrap();
+    let approved = authorize(&store, &created);
+    let approvals = ProjectApprovalStore::from_env(&e).unwrap();
+    let baseline = approvals
+        .approved_baseline(approved.metadata.id)
+        .unwrap()
+        .expect("an approved project has a baseline");
+    match &baseline {
+        ApprovedBaseline::Recorded { metadata, digest } => {
+            assert_eq!(**metadata, approved.metadata);
+            assert_eq!(digest, &approved.metadata.digest());
+            assert_eq!(
+                crate::data::fs::hash::sha256_hex(metadata.canonical_bytes()),
+                *digest
+            );
+        }
+        other => panic!("expected a recorded baseline, got {other:?}"),
+    }
+    assert_eq!(
+        approvals
+            .approved_digest(approved.metadata.id)
+            .unwrap()
+            .as_deref(),
+        Some(baseline.digest())
+    );
+    assert_eq!(approvals.approved_baseline(ProjectId::new()).unwrap(), None);
+}
+
+#[test]
+fn a_digest_only_approval_is_legacy_and_preserves_project_readiness() {
+    let s = sandbox("data::project::approval_baseline_legacy");
+    let e = env(&s);
+    let store = ProjectStore::from_env(&e).unwrap();
+    let created = store.create(draft(&s, "Shop")).unwrap();
+    let approved = authorize(&store, &created);
+    let id = approved.metadata.id;
+    let approvals = ProjectApprovalStore::from_env(&e).unwrap();
+    let path = crate::data::fs::data_paths::data_home(&e)
+        .unwrap()
+        .join("project-approvals.json");
+    let read =
+        || -> serde_json::Value { serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap() };
+
+    // A record written before the baseline contract has no `baseline` field.
+    let mut legacy = read();
+    legacy["records"][id.to_string()]
+        .as_object_mut()
+        .unwrap()
+        .remove("baseline")
+        .expect("new approvals carry a baseline");
+    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(
+        approvals.approved_baseline(id).unwrap(),
+        Some(ApprovedBaseline::LegacyDigestOnly {
+            digest: approved.metadata.digest()
+        })
+    );
+    // The legacy digest still approves the unchanged project.
+    assert_eq!(store.find(id).unwrap().status, ProjectStatus::Ready);
+}
+
+#[test]
+fn a_mismatched_approval_baseline_is_refused_without_rewriting_the_store() {
+    let s = sandbox("data::project::approval_baseline_mismatched");
+    let e = env(&s);
+    let store = ProjectStore::from_env(&e).unwrap();
+    let created = store.create(draft(&s, "Shop")).unwrap();
+    let approved = authorize(&store, &created);
+    let id = approved.metadata.id;
+    let approvals = ProjectApprovalStore::from_env(&e).unwrap();
+    let path = crate::data::fs::data_paths::data_home(&e)
+        .unwrap()
+        .join("project-approvals.json");
+    let mut legacy: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    legacy["records"][id.to_string()]
+        .as_object_mut()
+        .unwrap()
+        .remove("baseline")
+        .expect("new approvals carry a baseline");
+    std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+    assert_eq!(
+        approvals.approved_baseline(id).unwrap(),
+        Some(ApprovedBaseline::LegacyDigestOnly {
+            digest: approved.metadata.digest()
+        })
+    );
+
+    // A legacy record gaining tampered baseline bytes must still fail closed.
+    legacy["records"][id.to_string()]["baseline"] = json!("{\"name\":\"other\"}");
+    let tampered = serde_json::to_vec(&legacy).unwrap();
+    std::fs::write(&path, &tampered).unwrap();
+    assert!(approvals.approved_baseline(id).is_err());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        tampered,
+        "a refused baseline read must not rewrite the authority store"
+    );
+}
