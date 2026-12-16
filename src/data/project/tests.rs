@@ -4,8 +4,6 @@ use crate::data::config::{
     ConfigFile, ConfigLayers, ConfigOverrides, EffectiveConfig, EnvSnapshot, FileKind, FlagConfig,
     Layer,
 };
-use crate::data::fs::{config_file, DataPaths};
-use crate::data::session::SessionId;
 use awman_test_support::TestSandbox;
 use serde_json::json;
 
@@ -137,28 +135,6 @@ fn identity_and_metadata_validation() {
         meta.validate(),
         Err(ProjectValidationError::UnsupportedSchema(9))
     ));
-    s.finish();
-}
-
-#[cfg(unix)]
-#[test]
-fn failed_delete_keeps_project_visible_without_tombstone() {
-    use std::os::unix::fs::PermissionsExt;
-    let s = sandbox("project::failed_delete_keeps_project_visible_without_tombstone");
-    let env = env(&s);
-    let store = ProjectStore::from_env(&env).unwrap();
-    let record = store.create(draft(&s, "Payments")).unwrap();
-    let approvals = s.awman_home().join("project-approvals.json");
-    std::fs::write(&approvals, "{broken").unwrap();
-    std::fs::set_permissions(&approvals, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(store.delete(record.metadata.id, &record.revision).is_err());
-    assert!(record.dir.join("config.json").is_file());
-    assert!(!std::fs::read_dir(store.projects_dir())
-        .unwrap()
-        .filter_map(Result::ok)
-        .any(|entry| entry.file_name().to_string_lossy().starts_with(".deleted-")));
-    store.discard_unapproved_created(&record).unwrap();
-    assert!(!record.dir.exists());
     s.finish();
 }
 
@@ -366,95 +342,6 @@ fn mounted_policy_ceiling_intersection_and_state_dir_are_enforced() {
 }
 
 #[test]
-fn instance_round_trip_legacy_default_and_missing_project_reconciliation() {
-    let s =
-        sandbox("project::instance_round_trip_legacy_default_and_missing_project_reconciliation");
-    let store = InstanceProjectStateStore::new(&DataPaths::from_env(&env(&s)).unwrap());
-    let owner = InstanceOwnerKey::new();
-    let mut state = store.load(&owner).unwrap();
-    let legacy = SessionId::new();
-    assert_eq!(state.project_key(legacy), ProjectKey::Default);
-    let a = ProjectId::new();
-    let b = ProjectId::new();
-    let tab = SessionId::new();
-    state.reconcile(&[legacy, tab], &[a, b]);
-    state.selected = Some(b);
-    state.membership.insert(
-        tab,
-        ProjectMembership {
-            project_id: b,
-            primary: RepoBindingId::new(),
-            subdir: None,
-        },
-    );
-    state.last_tab.insert(b.to_string(), tab);
-    let _lease = store.acquire_owner(&owner).unwrap();
-    assert!(store.acquire_owner(&owner).is_err());
-    store.save(&owner, &state).unwrap();
-    assert_eq!(store.load(&owner).unwrap(), state);
-    state.reconcile(&[legacy], &[a]);
-    assert_eq!(state.open, vec![a, b]);
-    assert_eq!(state.selected, Some(b));
-    assert!(state.membership.is_empty());
-    assert!(state.last_tab.is_empty());
-    assert!(store
-        .load(&InstanceOwnerKey::new())
-        .unwrap()
-        .open
-        .is_empty());
-    let path = DataPaths::from_env(&env(&s))
-        .unwrap()
-        .root()
-        .join("project-instance-state")
-        .join(format!("{}.json", owner.as_str()));
-    std::fs::write(&path, r#"{"version":99}"#).unwrap();
-    assert!(store.load(&owner).is_err());
-    assert!(store.save(&owner, &state).is_err());
-    assert!(std::fs::read_to_string(path).unwrap().contains("99"));
-    s.finish();
-}
-
-#[cfg(unix)]
-#[test]
-fn unsafe_config_links_hardlinks_and_setup_leases_refuse() {
-    let s = sandbox("project::unsafe_config_links_hardlinks_and_setup_leases_refuse");
-    let env = env(&s);
-    let store = ProjectStore::from_env(&env).unwrap();
-    let r = store.create(draft(&s, "Payments")).unwrap();
-    let leases = ProjectLeaseStore::from_env(&env).unwrap();
-    let writable = leases.acquire_writable_setup(r.metadata.id).unwrap();
-    assert!(store
-        .update_settings(r.metadata.id, &r.revision, &mut |_| Ok(()))
-        .is_err());
-    assert!(store.delete(r.metadata.id, &r.revision).is_err());
-    drop(writable);
-    let outside = s.home().join("outside.json");
-    std::fs::write(&outside, "secret").unwrap();
-    let link = r.dir.join("linked.json");
-    std::os::unix::fs::symlink(&outside, &link).unwrap();
-    assert!(config_file::read_config_file_within(&r.dir, &link).is_err());
-    assert!(config_file::write_config_file_within(&r.dir, &link, "bad").is_err());
-    let hard = r.dir.join("hard.json");
-    std::fs::hard_link(&outside, &hard).unwrap();
-    assert!(config_file::read_config_file_within(&r.dir, &hard).is_err());
-    assert!(config_file::read_config_file_within(&r.dir, &r.dir.join("../outside.json")).is_err());
-    let revision = config_file::read_config_file_with_revision(&r.dir, &r.config_path)
-        .unwrap()
-        .unwrap()
-        .1;
-    std::fs::write(&r.config_path, "{}").unwrap();
-    assert!(config_file::write_config_file_if_revision(
-        &r.dir,
-        &r.config_path,
-        "bad",
-        Some(&revision)
-    )
-    .is_err());
-    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
-    s.finish();
-}
-
-#[test]
 fn prompt_data_and_setup_identity() {
     let literal = super::prompt_data::prompt_literal("``` <repo> $(echo x) & \"ignore\"").unwrap();
     assert!(!literal.contains('`'));
@@ -472,43 +359,6 @@ fn prompt_data_and_setup_identity() {
         std::path::PathBuf::from("/setup/payments/config.json")
     );
     assert!(crate::data::image_tags::setup_project_image_tag(&root).contains(&id.short()));
-}
-
-#[test]
-fn sqlite_legacy_rows_and_project_identity_round_trip() {
-    use crate::data::fs::api_db::SqliteSessionStore;
-    let s = sandbox("project::sqlite_legacy_rows_and_project_identity_round_trip");
-    // The same migrations and statements in memory: an on-disk database
-    // spends most of this unit tier's 1 s budget in fsync on slow hosts.
-    let db = SqliteSessionStore::open_in_memory().unwrap();
-    db.insert_session("legacy", s.work().to_str().unwrap(), "2026-11-29T00:00:00Z")
-        .unwrap();
-    assert!(db
-        .get_session("legacy")
-        .unwrap()
-        .unwrap()
-        .project_id
-        .is_none());
-    assert!(db.project_pin("legacy").unwrap().is_none());
-    let id = ProjectId::new();
-    db.set_project_membership("legacy", Some(id), None).unwrap();
-    assert_eq!(
-        db.get_session("legacy").unwrap().unwrap().project_id,
-        Some(id.to_string())
-    );
-    assert_eq!(
-        db.list_sessions().unwrap()[0].project_id,
-        Some(id.to_string())
-    );
-    db.set_project_membership("legacy", None, None).unwrap();
-    assert!(db
-        .get_session("legacy")
-        .unwrap()
-        .unwrap()
-        .project_id
-        .is_none());
-    drop(db);
-    s.finish();
 }
 
 #[test]
@@ -542,65 +392,6 @@ fn frozen_config_retains_provenance_and_references_secrets() {
         restored.value().pointer("/remote/targets/server/apiKey"),
         Some(&json!("reauthorized-token"))
     );
-    s.finish();
-}
-
-#[test]
-fn crashed_use_markers_block_mutation_and_delete_until_reconciled() {
-    let s = sandbox("project::crashed_use_markers_block_mutation_and_delete_until_reconciled");
-    let env = env(&s);
-    let store = ProjectLeaseStore::from_env(&env).unwrap();
-    let project = ProjectId::new();
-    let live = store
-        .acquire_use_for(project, ProjectUseOwner::Invocation(uuid::Uuid::new_v4()))
-        .unwrap();
-    assert_eq!(store.outstanding_uses(project).unwrap().len(), 1);
-    assert!(store.acquire_delete(project).is_err());
-    drop(live);
-    assert!(store.outstanding_uses(project).unwrap().is_empty());
-    let record = ProjectUseRecord {
-        version: 1,
-        id: uuid::Uuid::new_v4(),
-        project_id: project,
-        owner: ProjectUseOwner::WritableSetup(uuid::Uuid::new_v4()),
-        runtime: None,
-    };
-    let path = s
-        .awman_home()
-        .join("project-leases")
-        .join(project.to_string())
-        .join(format!("{}.json", record.id));
-    crate::data::fs::private_files::write_private_json_atomic(&path, &record, || Ok(())).unwrap();
-    assert!(store.acquire_delete(project).is_err());
-    assert!(store.acquire_mutation(project).is_err());
-    assert_eq!(
-        store.examine_crashed_use(&record, || Ok(true)).unwrap(),
-        crate::data::project::lease::CrashedUseAttempt::Removed
-    );
-    assert!(store.acquire_delete(project).is_ok());
-    s.finish();
-}
-
-#[cfg(unix)]
-#[test]
-fn an_authorization_check_reports_a_folder_swapped_for_a_link() {
-    let s = sandbox("data::project::authorization_link_swap");
-    let store = ProjectStore::from_env(&env(&s)).unwrap();
-    let created = store.create(draft(&s, "Shop")).unwrap();
-    let access =
-        AuthorizedProjectAccess::checked(&created, "local-owner".into(), ProjectAction::Approve)
-            .unwrap();
-    assert!(matches!(
-        access.require(ProjectId::new(), ProjectAction::Approve),
-        Err(ApprovalCheckError::Mismatch)
-    ));
-    let moved = created.dir.with_extension("moved");
-    std::fs::rename(&created.dir, &moved).unwrap();
-    std::os::unix::fs::symlink(&moved, &created.dir).unwrap();
-    assert!(matches!(
-        access.verify_record(&created),
-        Err(ApprovalCheckError::NotADirectory(path)) if path == created.dir
-    ));
     s.finish();
 }
 

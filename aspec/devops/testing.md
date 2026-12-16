@@ -373,7 +373,7 @@ Project workflow regression registration:
 | Private resume inputs stay out of status mirrors, events and HTTP responses | `component-daemon`: `daemon::workflow_context::status_mirrors_events_and_http_omit_private_resume_inputs` |
 | Worktree ownership, per-binding teardown and repository summaries | `component-command`: `command::project::worktrees::`, `command::project::publication::` |
 | Remediation scope and engine state | `component-core-internals`; engine publication also uses `component-engine` |
-| Persisted approval baselines, legacy digest-only readiness and tampered authority records | `component-core-internals`: `data::project::store_contracts::` |
+| Persisted projects, session reconciliation, mutation leases and approval authority baselines | `component-core-internals`: `data::project::store_contracts::` |
 | Real subset mounts and absent Git metadata | `boundary-docker`; the shared project proof also runs in `boundary-apple` and `guest-exec` |
 
 All children are included by the existing recursive domain path globs and
