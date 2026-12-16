@@ -49,7 +49,10 @@ use awman::{
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 const CAPTURED: &str = "captured authoring launch";
@@ -65,6 +68,8 @@ struct Runtime {
     caps: Capabilities,
     watch: Mutex<Vec<PathBuf>>,
     launches: Mutex<Vec<Launch>>,
+    image_calls: AtomicUsize,
+    change_seed: Mutex<Option<PathBuf>>,
 }
 impl Runtime {
     fn new(project_mounts: bool) -> Arc<Self> {
@@ -79,6 +84,8 @@ impl Runtime {
             },
             watch: Default::default(),
             launches: Default::default(),
+            image_calls: AtomicUsize::new(0),
+            change_seed: Default::default(),
         })
     }
     fn watch(&self, path: PathBuf) {
@@ -140,12 +147,14 @@ impl AgentRuntimeEngine for Runtime {
         panic!("unexpected ready")
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
+        self.image_calls.fetch_add(1, Ordering::SeqCst);
         Ok(true)
     }
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
         Ok(Some("/home/awman".into()))
     }
     fn inspect_image(&self, _: &str) -> Result<Option<ImageMetadata>, EngineError> {
+        self.image_calls.fetch_add(1, Ordering::SeqCst);
         Ok(Some(ImageMetadata {
             id: format!("sha256:{}", "a".repeat(64)),
             manifest_digest: None,
@@ -172,6 +181,9 @@ impl AgentRuntimeEngine for Runtime {
             options: *options,
             existed,
         });
+        if let Some(path) = self.change_seed.lock().unwrap().as_ref() {
+            std::fs::write(path, "user changed this seed\n").unwrap();
+        }
         Err(EngineError::Other(CAPTURED.into()))
     }
     fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
@@ -321,6 +333,476 @@ fn input(title: &str) -> NewInput {
         title: Some(title.into()),
         summary: Some("Describe the release steps".into()),
     }
+}
+
+fn project_skill() -> NewSubcommand {
+    NewSubcommand::Skill(NewSkillFlags {
+        project: true,
+        input: input("release-skill"),
+        ..Default::default()
+    })
+}
+
+/// Change the source by a hand edit while an authoring question is open.
+struct ChangeSetupDuringQuestion(PathBuf);
+impl awman::data::message::UserMessageSink for ChangeSetupDuringQuestion {
+    fn write_message(&mut self, _: awman::data::message::UserMessage) {}
+    fn replay_queued(&mut self) {}
+}
+impl awman::command::commands::mount_scope::MountScopeFrontend for ChangeSetupDuringQuestion {
+    fn ask_mount_scope(
+        &mut self,
+        _: &Path,
+        _: &Path,
+    ) -> Result<awman::command::commands::mount_scope::MountScopeDecision, CommandError> {
+        panic!("named project scope is already admitted")
+    }
+}
+impl awman::command::commands::agent_setup::HasAgentFrontend for ChangeSetupDuringQuestion {
+    fn container_frontend(
+        &mut self,
+    ) -> Box<dyn awman::engine::agent_runtime::frontend::AgentFrontend> {
+        panic!("no agent preparation after the setup changes")
+    }
+    fn container_frontend_for_pty(
+        &mut self,
+    ) -> Box<dyn awman::engine::agent_runtime::frontend::AgentFrontend> {
+        panic!("no agent start after the setup changes")
+    }
+}
+impl awman::command::commands::agent_trust::AgentTrustFrontend for ChangeSetupDuringQuestion {}
+impl awman::command::commands::agent_setup::AgentLaunchFrontend for ChangeSetupDuringQuestion {
+    fn set_pty_active(&mut self, _: bool) {
+        panic!("no terminal after the setup changes")
+    }
+    fn automation_host(
+        &self,
+    ) -> Result<awman::command::automation::launch::AutomationHosting, CommandError> {
+        Ok(awman::command::automation::launch::AutomationHosting::Foreground)
+    }
+}
+impl awman::command::launch::LaunchReports for ChangeSetupDuringQuestion {}
+impl awman::command::work_item::spec_service::NewSpecFrontend for ChangeSetupDuringQuestion {}
+impl awman::command::commands::new::NewCommandFrontend for ChangeSetupDuringQuestion {
+    fn ask_skill_summary(&mut self) -> Result<String, CommandError> {
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&self.0).unwrap()).unwrap();
+        doc["project"]["setupSource"] = "primaryRepo".into();
+        std::fs::write(&self.0, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+        Ok("Project review conventions".into())
+    }
+}
+
+#[tokio::test]
+async fn explicit_project_skill_rechecks_setup_after_authoring_questions() {
+    use awman::data::project::ProjectStore;
+    let s = crate::support::sandbox("command::project::authoring::explicit_project_skill_rechecks_setup_after_authoring_questions");
+    let f = project(&s, true);
+    let root = setup_root(&f);
+    let record = ProjectStore::from_env(&f.env)
+        .unwrap()
+        .find(f.pin.project_id)
+        .unwrap();
+    let before = (tree(&primary(&f)), tree(&sibling(&f)));
+    let rt = Runtime::new(true);
+    let error = NewCommand::new(
+        NewSubcommand::Skill(NewSkillFlags {
+            project: true,
+            input: NewInput {
+                title: Some("release-skill".into()),
+                summary: None,
+            },
+            ..Default::default()
+        }),
+        Default::default(),
+        engines(&s, &f.session, rt.clone()),
+        f.session.clone(),
+    )
+    .run_with_frontend(Box::new(ChangeSetupDuringQuestion(record.config_path)))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CommandError::ProjectNeedsApproval { .. }
+                | CommandError::ProjectRevisionConflict { .. }
+        ),
+        "{error}"
+    );
+    assert_eq!(rt.count(), 0);
+    assert_eq!(rt.image_calls.load(Ordering::SeqCst), 0);
+    assert!(!root.join(".awman/skills").exists());
+    assert_eq!((tree(&primary(&f)), tree(&sibling(&f))), before);
+}
+
+#[tokio::test]
+async fn explicit_project_skill_dispatch_keeps_the_boolean_scope() {
+    use awman::command::dispatch::catalogue::FrontendKind;
+    use awman::command::dispatch::{BuiltCommand, Dispatch};
+    let s = crate::support::sandbox(
+        "command::project::authoring::explicit_project_skill_dispatch_keeps_the_boolean_scope",
+    );
+    let f = project(&s, true);
+    for kind in [FrontendKind::Cli, FrontendKind::Tui] {
+        let rt = Runtime::new(true);
+        let e = engines(&s, &f.session, rt.clone());
+        let bus = EventBus::new(64);
+        let front = ApiDispatchFrontend::for_frontend(
+            "new skill",
+            &[
+                "--project".into(),
+                "--title".into(),
+                "Review changes".into(),
+                "--prompt".into(),
+                "Review conventions".into(),
+            ],
+            bus.sender(),
+            kind,
+        );
+        let dispatch = Dispatch::new(
+            front,
+            Arc::new(tokio::sync::RwLock::new(f.session.clone())),
+            e,
+        );
+        let BuiltCommand::New(command) = dispatch.build_command(&["new", "skill"]).unwrap() else {
+            panic!("new command");
+        };
+        let NewSubcommand::Skill(flags) = command.subcommand() else {
+            panic!("skill command");
+        };
+        assert!(flags.project);
+        assert!(!flags.global);
+        assert_eq!(flags.input.title.as_deref(), Some("Review changes"));
+        assert_eq!(flags.input.summary.as_deref(), Some("Review conventions"));
+        assert_eq!(rt.count(), 0);
+        assert_eq!(rt.image_calls.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn explicit_project_skill_typed_conflicts_have_no_side_effects() {
+    let s = crate::support::sandbox(
+        "command::project::authoring::explicit_project_skill_typed_conflicts_have_no_side_effects",
+    );
+    let f = project(&s, true);
+    let before = tree(&setup_root(&f));
+    for conflicting in [
+        NewSkillFlags {
+            global: true,
+            ..Default::default()
+        },
+        NewSkillFlags {
+            pull: Some("github.com/obra/superpowers".into()),
+            ..Default::default()
+        },
+        NewSkillFlags {
+            pull_all: true,
+            ..Default::default()
+        },
+        NewSkillFlags {
+            subdir: Some("skills".into()),
+            ..Default::default()
+        },
+    ] {
+        let rt = Runtime::new(true);
+        let error = NewCommand::new(
+            NewSubcommand::Skill(NewSkillFlags {
+                project: true,
+                ..conflicting
+            }),
+            Default::default(),
+            engines(&s, &f.session, rt.clone()),
+            f.session.clone(),
+        )
+        .run_with_frontend(frontend("new"))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, CommandError::MutuallyExclusive { .. }),
+            "{error}"
+        );
+        assert_eq!(rt.count(), 0);
+        assert_eq!(rt.image_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tree(&setup_root(&f)), before);
+    }
+}
+
+#[tokio::test]
+async fn explicit_project_skill_rejects_other_scopes_before_questions_or_preparation() {
+    use awman::data::session::SessionOpenOptions;
+    let s = crate::support::sandbox("command::project::authoring::explicit_project_skill_rejects_other_scopes_before_questions_or_preparation");
+    let f = project(&s, false);
+    let default = Session::open_at_git_root(
+        primary(&f),
+        primary(&f),
+        SessionOpenOptions {
+            env: Some(f.env.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for session in [default, f.session.clone()] {
+        let before = (
+            tree(&setup_root(&f)),
+            tree(&primary(&f)),
+            tree(&sibling(&f)),
+            tree(&s.awman_home()),
+        );
+        let rt = Runtime::new(true);
+        let error = NewCommand::new(
+            NewSubcommand::Skill(NewSkillFlags {
+                project: true,
+                ..Default::default()
+            }),
+            Default::default(),
+            engines(&s, &session, rt.clone()),
+            session.clone(),
+        )
+        .run_with_frontend(frontend("new"))
+        .await
+        .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("project-owned settings"), "{text}");
+        assert!(
+            text.contains("omit --project") || text.contains("Omit --project"),
+            "{text}"
+        );
+        if session.project().is_some() {
+            assert!(text.contains(&primary(&f).display().to_string()), "{text}");
+            assert!(text.contains("primary repository"), "{text}");
+        } else {
+            assert!(text.contains("current named project"), "{text}");
+            assert!(text.contains("open such a project"), "{text}");
+        }
+        assert_eq!(rt.count(), 0);
+        assert_eq!(rt.image_calls.load(Ordering::SeqCst), 0);
+        assert!(!setup_root(&f).join(".awman/skills").exists());
+        assert_eq!(
+            (
+                tree(&setup_root(&f)),
+                tree(&primary(&f)),
+                tree(&sibling(&f)),
+                tree(&s.awman_home())
+            ),
+            before
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_project_skill_membership_without_a_pin_never_falls_back() {
+    use awman::data::session::SessionOpenOptions;
+    let s = crate::support::sandbox("command::project::authoring::explicit_project_skill_membership_without_a_pin_never_falls_back");
+    let f = project(&s, true);
+    let mut session = Session::open_at_git_root(
+        primary(&f),
+        primary(&f),
+        SessionOpenOptions {
+            env: Some(f.env.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    session.set_project_membership(f.pin.membership()).unwrap();
+    let before = (tree(&setup_root(&f)), tree(&primary(&f)));
+    let rt = Runtime::new(true);
+    let error = NewCommand::new(
+        project_skill(),
+        headless(),
+        engines(&s, &session, rt.clone()),
+        session,
+    )
+    .run_with_frontend(frontend("new"))
+    .await
+    .unwrap_err();
+    assert!(matches!(error, CommandError::ProjectPlanMissing), "{error}");
+    assert_eq!(rt.count(), 0);
+    assert_eq!(rt.image_calls.load(Ordering::SeqCst), 0);
+    assert_eq!((tree(&setup_root(&f)), tree(&primary(&f))), before);
+}
+
+#[cfg(not(windows))]
+#[tokio::test]
+async fn explicit_project_skill_lazily_authors_writable_setup_and_preserves_changed_content() {
+    for change_seed in [false, true] {
+        let s = crate::support::sandbox("command::project::authoring::explicit_project_skill_lazily_authors_writable_setup_and_preserves_changed_content");
+        let f = project(&s, true);
+        let root = setup_root(&f);
+        let skills = root.join(".awman/skills");
+        // Authoring must work without prior setup scaffolding.
+        if skills.exists() {
+            std::fs::remove_dir_all(&skills).unwrap();
+        }
+        let (host, guest) = owned_destination(&root, "skill");
+        let before = (
+            tree(&primary(&f)),
+            tree(&sibling(&f)),
+            tree(&s.awman_home().join("skills")),
+        );
+        let rt = Runtime::new(true);
+        rt.watch(host.clone());
+        if change_seed {
+            *rt.change_seed.lock().unwrap() = Some(host.clone());
+        }
+        let error = NewCommand::new(
+            project_skill(),
+            headless(),
+            engines(&s, &f.session, rt.clone()),
+            f.session.clone(),
+        )
+        .run_with_frontend(frontend("new"))
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains(CAPTURED), "{error}");
+        let launches = rt.launches.lock().unwrap();
+        assert_eq!(launches.len(), 1);
+        let launch = &launches[0];
+        assert_eq!(launch.existed, vec![(host.clone(), true)]);
+        assert!(launch_text(launch).contains(guest));
+        assert_project_mounts(launch);
+        if change_seed {
+            assert_eq!(
+                std::fs::read_to_string(&host).unwrap(),
+                "user changed this seed\n"
+            );
+        } else {
+            assert!(!host.exists());
+            assert!(!skills.exists(), "unused lazy directories are rolled back");
+        }
+        assert_eq!(
+            (
+                tree(&primary(&f)),
+                tree(&sibling(&f)),
+                tree(&s.awman_home().join("skills"))
+            ),
+            before
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_project_skill_refuses_existing_names_and_read_only_workspace() {
+    for read_only in [false, true] {
+        let s = crate::support::sandbox("command::project::authoring::explicit_project_skill_refuses_existing_names_and_read_only_workspace");
+        let f = project(&s, true);
+        let root = setup_root(&f);
+        let (host, _) = owned_destination(&root, "skill");
+        if !read_only {
+            write(&host, "existing user content\n");
+        }
+        let before = tree(&root);
+        let rt = Runtime::new(true);
+        let mut e = engines(&s, &f.session, rt.clone());
+        if read_only {
+            e.agent_engine = Arc::new(
+                AgentEngine::new(e.overlay_engine.clone(), rt.clone())
+                    .with_read_only_workspace(true),
+            );
+        }
+        let error = NewCommand::new(project_skill(), headless(), e, f.session.clone())
+            .run_with_frontend(frontend("new"))
+            .await
+            .unwrap_err();
+        if read_only {
+            assert!(
+                matches!(error, CommandError::AuthoringWorkspaceReadOnly { .. }),
+                "{error}"
+            );
+        } else {
+            assert!(matches!(error, CommandError::SeedExists { .. }), "{error}");
+        }
+        assert_eq!(rt.count(), 0);
+        assert_eq!(rt.image_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(tree(&root), before);
+    }
+}
+
+#[tokio::test]
+async fn explicit_project_skill_refuses_stale_pin_and_changed_setup_before_writing() {
+    use awman::data::project::{ProjectStore, SetupSource};
+    for change_setup in [false, true] {
+        let s = crate::support::sandbox("command::project::authoring::explicit_project_skill_refuses_stale_pin_and_changed_setup_before_writing");
+        let f = project(&s, true);
+        let store = ProjectStore::from_env(&f.env).unwrap();
+        if change_setup {
+            store
+                .update_metadata(f.pin.project_id, &f.pin.config_revision, &mut |m| {
+                    m.setup_source = SetupSource::PrimaryRepo;
+                    Ok(())
+                })
+                .unwrap();
+        } else {
+            store
+                .update_settings(f.pin.project_id, &f.pin.config_revision, &mut |doc| {
+                    doc["agents"]["stuckTimeout"] = "10m".into();
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let before = (
+            tree(&setup_root(&f)),
+            tree(&primary(&f)),
+            tree(&sibling(&f)),
+        );
+        let rt = Runtime::new(true);
+        let error = NewCommand::new(
+            project_skill(),
+            headless(),
+            engines(&s, &f.session, rt.clone()),
+            f.session.clone(),
+        )
+        .run_with_frontend(frontend("new"))
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CommandError::ProjectRevisionConflict { .. }
+                    | CommandError::ProjectNeedsApproval { .. }
+            ),
+            "{error}"
+        );
+        assert_eq!(rt.count(), 0);
+        assert_eq!(rt.image_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            (
+                tree(&setup_root(&f)),
+                tree(&primary(&f)),
+                tree(&sibling(&f))
+            ),
+            before
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_project_skill_cancellation_removes_an_unused_seed() {
+    let s = crate::support::sandbox(
+        "command::project::authoring::explicit_project_skill_cancellation_removes_an_unused_seed",
+    );
+    let f = project(&s, true);
+    let root = setup_root(&f);
+    let skills = root.join(".awman/skills");
+    if skills.exists() {
+        std::fs::remove_dir_all(&skills).unwrap();
+    }
+    let before = tree(&root);
+    let rt = Runtime::new(true);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    NewCommand::new(
+        project_skill(),
+        headless(),
+        engines(&s, &f.session, rt.clone()),
+        f.session.clone(),
+    )
+    .with_cancellation(cancel)
+    .run_with_frontend(frontend("new"))
+    .await
+    .unwrap_err();
+    assert_eq!(rt.count(), 0);
+    assert!(!skills.exists());
+    assert_eq!(tree(&root), before);
 }
 
 const KINDS: [&str; 4] = ["spec", "workflow", "skill", "agent"];

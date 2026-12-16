@@ -1,5 +1,5 @@
 //! No-follow setup selection and best-effort discovery inventory.
-use super::{repository_discovery_paths, REPOSITORY_SKILL_DISCOVERY_PATHS};
+use super::repository_discovery_paths;
 use crate::data::{project::SetupRoot, skill_warning::*};
 use std::path::{Path, PathBuf};
 
@@ -22,6 +22,7 @@ pub struct SetupSelectionInput<'a> {
 enum DirectoryState {
     Missing,
     Directory,
+    NotDirectory,
     Unreadable,
 }
 
@@ -66,14 +67,40 @@ fn directory_state(root: &Path, relative: &Path) -> DirectoryState {
     match result {
         Ok(()) => DirectoryState::Directory,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => DirectoryState::Missing,
+        Err(e) if not_directory(&e) => DirectoryState::NotDirectory,
         Err(_) => DirectoryState::Unreadable,
     }
 }
 
-/// Names only, never skill file contents. An exhausted budget is an unknown
-/// listing, rather than evidence that the directory is empty.
+fn not_directory(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotADirectory | std::io::ErrorKind::InvalidInput
+    )
+}
+
+/// Keep verified names even if a later entry fails or exceeds the budget.
+#[derive(Default)]
+struct Inventory {
+    names: Vec<String>,
+    incomplete: bool,
+}
+
+fn skill_names(root: &Path, relative: &Path, limit: usize) -> Inventory {
+    let mut inventory = Inventory::default();
+    if scan_names(root, relative, limit, &mut inventory).is_none() {
+        inventory.incomplete = true;
+    }
+    inventory.names.sort();
+    inventory
+}
+
 #[cfg(unix)]
-fn skill_names(root: &Path, relative: &Path) -> Option<Vec<String>> {
+fn scan_names(root: &Path, relative: &Path, limit: usize, inventory: &mut Inventory) -> Option<()> {
     use crate::data::fs::safe_tree::platform;
     use nix::{
         fcntl::AtFlags,
@@ -83,50 +110,89 @@ fn skill_names(root: &Path, relative: &Path) -> Option<Vec<String>> {
     let dir = open_directory(root, relative).ok()?;
     let listing = nix::dir::Dir::from_fd(nix::unistd::dup(&dir).ok()?).ok()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
-    let mut skills = Vec::new();
-    for (count, entry) in listing.into_iter().enumerate() {
-        if count > 4096 || std::time::Instant::now() > deadline {
-            return None;
-        }
+    let mut remaining = limit;
+    for entry in listing {
         let entry = entry.ok()?;
         let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
         if name == "." || name == ".." {
             continue;
         }
-        let Some(text) = name.to_str() else {
-            continue;
+        remaining = remaining.checked_sub(1)?;
+        if std::time::Instant::now() > deadline {
+            return None;
+        }
+        let child = match platform::open_dir_at(&dir, name) {
+            Ok(child) => child,
+            Err(error) => {
+                inventory.incomplete |= !not_directory(&error);
+                continue;
+            }
         };
-        let Ok(child) = platform::open_dir_at(&dir, name) else {
-            continue;
-        };
-        if fstatat(&child, "SKILL.md", AtFlags::AT_SYMLINK_NOFOLLOW).is_ok_and(|stat| {
-            SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG
-        }) {
-            skills.push(text.into());
+        match fstatat(&child, "SKILL.md", AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(stat)
+                if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG =>
+            {
+                if let Some(text) = name.to_str() {
+                    inventory.names.push(text.into());
+                } else {
+                    inventory.incomplete = true;
+                }
+            }
+            Err(error) if error != nix::errno::Errno::ENOENT => inventory.incomplete = true,
+            _ => {}
         }
     }
-    skills.sort();
-    Some(skills)
+    Some(())
 }
 
 #[cfg(not(unix))]
-fn skill_names(root: &Path, relative: &Path) -> Option<Vec<String>> {
-    let mut skills = Vec::new();
+fn scan_names(root: &Path, relative: &Path, limit: usize, inventory: &mut Inventory) -> Option<()> {
+    if directory_state(root, relative) != DirectoryState::Directory {
+        return None;
+    }
     for (count, entry) in std::fs::read_dir(root.join(relative)).ok()?.enumerate() {
-        if count >= 4096 {
+        if count >= limit {
             return None;
         }
         let entry = entry.ok()?;
         if !entry.file_type().ok()?.is_dir() {
             continue;
         }
-        let file = std::fs::symlink_metadata(entry.path().join("SKILL.md")).ok();
-        if file.is_some_and(|m| m.is_file() && !m.file_type().is_symlink()) {
-            skills.push(entry.file_name().to_str()?.into());
+        match std::fs::symlink_metadata(entry.path().join("SKILL.md")) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                inventory.names.push(entry.file_name().to_str()?.into());
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                inventory.incomplete = true
+            }
+            _ => {}
         }
     }
-    skills.sort();
-    Some(skills)
+    Some(())
+}
+
+impl super::SkillDirs {
+    /// A plain global can shadow a requested library. Verify that the
+    /// library contains skills without making the losing source required.
+    pub(crate) fn shadowed_library(&self, library: &str) -> Option<SkillSide> {
+        let root = self.library_dir(library);
+        let meta = super::read_library_meta(&root).ok()?;
+        let relative = Path::new(&meta.subdir);
+        if relative.as_os_str().is_empty()
+            || !relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+            || skill_names(&root, relative, 4096).names.is_empty()
+        {
+            return None;
+        }
+        Some(SkillSide::folder(
+            root,
+            SkillSourceKind::Library {
+                library: library.into(),
+            },
+        ))
+    }
 }
 
 pub fn select_setup_source(input: SetupSelectionInput<'_>) -> SetupSelection {
@@ -166,33 +232,24 @@ pub fn select_setup_source(input: SetupSelectionInput<'_>) -> SetupSelection {
         authoring: root.join(candidates[0]),
         ..Default::default()
     };
+    // The first real directory is selected even when it is empty or holds no
+    // `<name>/SKILL.md`: an empty candidate never falls through to a
+    // populated later one. Other existing candidates are not collisions; the
+    // agent's discovery inventory reports a real name overlap at launch.
     for candidate in &candidates {
         let path = root.join(candidate);
         let side = SkillSide::folder(&path, SkillSourceKind::SelectedSetup);
         match directory_state(root, Path::new(candidate)) {
-            DirectoryState::Directory => {
-                if let Some(selected) = &selection.selected {
-                    selection.warnings.push(SkillWarning {
-                        kind: SkillWarningKind::SetupCandidateNotSelected,
-                        subject: SkillSide::folder(selected, SkillSourceKind::SelectedSetup),
-                        other: Some(SkillSide::folder(
-                            &path,
-                            SkillSourceKind::RepositoryDiscovery {
-                                repository: input.repo_label.into(),
-                                declared: input.repo_skill_discovery.is_some_and(|paths| {
-                                    paths.iter().any(|entry| entry.as_str() == *candidate)
-                                }),
-                            },
-                        )),
-                        outcome: SkillOutcome::SubjectWins,
-                        resolution: SkillResolution::SetSetupDir,
-                    });
-                } else {
+            // Only a proven link or non-directory permits skipping an
+            // existing path. Let the required resolver and queued admission
+            // check uncertain paths instead of selecting a fallback.
+            DirectoryState::Directory | DirectoryState::Unreadable => {
+                if selection.selected.is_none() {
                     selection.authoring = path.clone();
                     selection.selected = Some(path);
                 }
             }
-            DirectoryState::Unreadable => selection.warnings.push(SkillWarning::notice(
+            DirectoryState::NotDirectory => selection.warnings.push(SkillWarning::notice(
                 SkillWarningKind::NotARealDirectory,
                 side,
                 SkillResolution::UseRealDirectory,
@@ -205,28 +262,6 @@ pub fn select_setup_source(input: SetupSelectionInput<'_>) -> SetupSelection {
                 ))
             }
             DirectoryState::Missing => {}
-        }
-    }
-    if selection.selected.is_none() {
-        for candidate in REPOSITORY_SKILL_DISCOVERY_PATHS {
-            if candidates.contains(candidate) {
-                continue;
-            }
-            if directory_state(root, Path::new(candidate)) == DirectoryState::Directory
-                && skill_names(root, Path::new(candidate)).is_none_or(|names| !names.is_empty())
-            {
-                selection.warnings.push(SkillWarning::notice(
-                    SkillWarningKind::UnselectedSkillFolder,
-                    SkillSide::folder(
-                        root.join(candidate),
-                        SkillSourceKind::RepositoryDiscovery {
-                            repository: input.repo_label.into(),
-                            declared: false,
-                        },
-                    ),
-                    SkillResolution::SetSetupDir,
-                ));
-            }
         }
     }
     selection
@@ -263,28 +298,46 @@ pub fn repository_inventory(
             if state == DirectoryState::Missing {
                 continue;
             }
-            let names = if state == DirectoryState::Directory {
-                skill_names(root, relative)
+            let inventory = if state == DirectoryState::Directory {
+                skill_names(root, relative, 4096)
             } else {
-                None
+                Inventory::default()
             };
-            let incomplete = names.is_none();
             folders.push(DiscoveredFolder {
                 path,
                 root: root.clone(),
-                skills: names.unwrap_or_default(),
+                skills: inventory.names,
                 declared: discovery.is_some(),
                 real: state == DirectoryState::Directory,
-                incomplete,
+                incomplete: inventory.incomplete,
             });
         }
     }
     folders
 }
 
-/// Existence check for host native skills, with the same no-follow walk.
-pub fn host_skill_exists(home: &Path, relative: &Path) -> bool {
-    directory_state(home, relative) == DirectoryState::Directory
+/// Whether `home/relative` is an actual skill: a real directory, reached
+/// without following links, holding a regular `SKILL.md`. An empty or
+/// helper-only child directory with the same name is not a skill.
+pub fn host_skill_present(home: &Path, relative: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use nix::{
+            fcntl::AtFlags,
+            sys::stat::{fstatat, SFlag},
+        };
+        open_directory(home, relative).is_ok_and(|dir| {
+            fstatat(&dir, "SKILL.md", AtFlags::AT_SYMLINK_NOFOLLOW).is_ok_and(|stat| {
+                SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT == SFlag::S_IFREG
+            })
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        directory_state(home, relative) == DirectoryState::Directory
+            && std::fs::symlink_metadata(home.join(relative).join("SKILL.md"))
+                .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+    }
 }
 
 #[cfg(test)]
@@ -305,7 +358,44 @@ mod tests {
     }
 
     #[test]
-    fn setup_order_uses_first_existing_and_reports_every_alternative() {
+    fn bounded_inventory_keeps_verified_names() {
+        let sandbox = awman_test_support::TestSandbox::new();
+        for name in ["first", "second"] {
+            let dir = sandbox.work().join("skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), "body").unwrap();
+        }
+        let partial = skill_names(&sandbox.work(), Path::new("skills"), 1);
+        assert!(partial.incomplete);
+        assert_eq!(partial.names.len(), 1);
+        let complete = skill_names(&sandbox.work(), Path::new("skills"), 2);
+        assert!(!complete.incomplete);
+        assert_eq!(complete.names, ["first", "second"]);
+        assert!(complete.names.contains(&partial.names[0]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_uncheckable_primary_candidate_does_not_select_a_fallback() {
+        let sandbox = awman_test_support::TestSandbox::new();
+        let root = SetupRoot::Repo {
+            root: sandbox.work(),
+        };
+        std::fs::create_dir_all(root.path().join(".agents/skills")).unwrap();
+        // ENAMETOOLONG is deterministic even for privileged test runners.
+        let uncheckable = "x".repeat(5000);
+        let selection = select(&root, Some(&uncheckable), None);
+        assert_eq!(selection.selected, Some(root.path().join(&uncheckable)));
+        let env = crate::data::config::env::EnvSnapshot::with_overrides([(
+            "AWMAN_HOME",
+            sandbox.awman_home().to_string_lossy().into_owned(),
+        )]);
+        let dirs = super::super::SkillDirs::from_setup_selection(&env, selection).unwrap();
+        assert!(dirs.resolve(false, &[]).is_err());
+    }
+
+    #[test]
+    fn setup_order_uses_first_existing_and_reports_no_folder_only_alternatives() {
         let sandbox = awman_test_support::TestSandbox::new();
         let root = SetupRoot::Repo {
             root: sandbox.work(),
@@ -318,15 +408,15 @@ mod tests {
         for dir in [".agents/skills", ".pi/skills", "custom/skills"] {
             std::fs::create_dir_all(root.path().join(dir)).unwrap();
         }
+        // Another existing candidate, even a populated one, is not a
+        // collision by folder presence alone.
+        std::fs::create_dir_all(root.path().join(".agents/skills/review")).unwrap();
+        std::fs::write(root.path().join(".agents/skills/review/SKILL.md"), "r").unwrap();
         let selected = select(&root, Some("custom/skills"), Some(&declared));
         assert_eq!(selected.selected, Some(root.path().join("custom/skills")));
-        assert_eq!(selected.warnings.len(), 2);
-        assert!(selected
-            .warnings
-            .iter()
-            .all(|w| w.kind == SkillWarningKind::SetupCandidateNotSelected
-                && w.resolution == SkillResolution::SetSetupDir
-                && w.outcome == SkillOutcome::SubjectWins));
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        // An empty first candidate stays selected; the populated later one
+        // is never switched to.
         assert_eq!(
             select(&root, None, Some(&declared)).selected,
             Some(root.path().join(".pi/skills"))
@@ -337,10 +427,12 @@ mod tests {
         );
         let missing = select(&root, Some("missing/skills"), Some(&declared));
         assert_eq!(missing.selected, Some(root.path().join(".pi/skills")));
+        assert_eq!(missing.warnings.len(), 1);
         assert!(missing
             .warnings
             .iter()
-            .any(|w| w.kind == SkillWarningKind::SetupDirMissing
+            .all(|w| w.kind == SkillWarningKind::SetupDirMissing
+                && !w.is_collision()
                 && w.subject.path == root.path().join("missing/skills")));
         // A value that escaped validation never leaves the repository root.
         let escaped: Vec<String> = vec!["/outside".into(), "../sibling".into()];
@@ -351,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn known_non_candidates_are_reported_without_becoming_sources() {
+    fn known_non_candidates_are_neither_sources_nor_warnings() {
         let sandbox = awman_test_support::TestSandbox::new();
         let root = SetupRoot::Repo {
             root: sandbox.work(),
@@ -361,21 +453,33 @@ mod tests {
         std::fs::write(skill.join("SKILL.md"), "body never included in warnings").unwrap();
         let selection = select(&root, None, None);
         assert!(selection.selected.is_none());
-        assert_eq!(selection.warnings.len(), 1);
-        assert_eq!(
-            selection.warnings[0].kind,
-            SkillWarningKind::UnselectedSkillFolder
-        );
-        assert_eq!(
-            selection.warnings[0].subject.path,
-            root.path().join(".claude/skills")
-        );
-        assert_eq!(
-            selection.warnings[0].resolution,
-            SkillResolution::SetSetupDir
-        );
-        assert!(selection.warnings[0].text().contains("set skills.setupDir"));
-        assert!(!selection.warnings[0].text().contains("body never"));
+        assert!(selection.warnings.is_empty(), "{:?}", selection.warnings);
+        assert_eq!(selection.authoring, root.path().join(".agents/skills"));
+    }
+
+    #[test]
+    fn host_skill_presence_requires_a_regular_skill_file() {
+        let sandbox = awman_test_support::TestSandbox::new();
+        let home = sandbox.home();
+        let native = Path::new(".pi/agent/skills");
+        std::fs::create_dir_all(home.join(native).join("empty")).unwrap();
+        std::fs::create_dir_all(home.join(native).join("helper")).unwrap();
+        std::fs::write(home.join(native).join("helper/notes.md"), "x").unwrap();
+        std::fs::create_dir_all(home.join(native).join("real")).unwrap();
+        std::fs::write(home.join(native).join("real/SKILL.md"), "x").unwrap();
+        assert!(!host_skill_present(&home, &native.join("missing")));
+        assert!(!host_skill_present(&home, &native.join("empty")));
+        assert!(!host_skill_present(&home, &native.join("helper")));
+        assert!(host_skill_present(&home, &native.join("real")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                home.join(native).join("real"),
+                home.join(native).join("linked"),
+            )
+            .unwrap();
+            assert!(!host_skill_present(&home, &native.join("linked")));
+        }
     }
 
     #[cfg(unix)]

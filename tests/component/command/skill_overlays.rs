@@ -718,7 +718,17 @@ async fn a_default_session_skill_also_found_in_the_repository_warns_and_launches
             "{text}"
         );
         assert!(text.contains(&folder.display().to_string()), "{text}");
-        assert_eq!(reported_warning_count(&output, &text), 1, "{output}");
+        // Every collision of this launch arrives in one report.
+        let report =
+            awman::data::skill_warning::SkillReport::partition(&launches[0].skill_warnings)
+                .messages();
+        assert_eq!(report.len(), 1, "{report:#?}");
+        assert_eq!(
+            reported_warning_count(&output, &report[0].text),
+            1,
+            "{output}"
+        );
+        assert_eq!(output.matches("skill collision:").count(), 1, "{output}");
         assert!(!output.contains("SENTINEL-BODY-0160"));
         assert!(!output.contains("OUTSIDE-REPO-SENTINEL"));
         assert!(!output.contains("NATIVE-SKILL-SENTINEL"));
@@ -760,7 +770,6 @@ async fn a_default_session_skill_also_found_in_the_repository_warns_and_launches
             text.contains("wins for this session. To resolve:"),
             "{text}"
         );
-        assert_eq!(reported_warning_count(&output, &text), 1, "{output}");
     }
     // Repository folders alone, or names unrelated to the requested skill,
     // do not generate Default-session collision warnings.

@@ -161,6 +161,17 @@ pub(super) const NEW_SKILL: CommandSpec = CommandSpec {
             optional: true,
         },
         FlagSpec {
+            long: "project",
+            short: None,
+            help: "Author in the current named project's project-owned settings.",
+            kind: FlagKind::PresenceBool,
+            default: FlagDefault::Bool(false),
+            frontends: FrontendVisibility::All,
+            conflicts_with: &["global", "pull", "pull-all", "subdir"],
+            implies: &[],
+            optional: true,
+        },
+        FlagSpec {
             long: "pull",
             short: None,
             help: "Pull (or refresh) a published skills library from GitHub, e.g. github.com/obra/superpowers.",

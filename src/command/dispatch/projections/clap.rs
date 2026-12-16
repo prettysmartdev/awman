@@ -88,7 +88,7 @@ fn build_clap_flag(spec: &FlagSpec) -> Arg {
         arg = arg.short(c);
     }
     match spec.kind {
-        FlagKind::Bool => {
+        FlagKind::Bool | FlagKind::PresenceBool => {
             arg = arg.action(ArgAction::SetTrue);
             if let FlagDefault::Bool(true) = spec.default {
                 arg = arg.default_value("true");

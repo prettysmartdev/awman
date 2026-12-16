@@ -229,7 +229,7 @@ separate skills destination. With skills to deliver in a named project, a
 skills directory can also be nested below the writable settings directory, as
 in this example. If no skills are delivered, awman makes no skill mount.
 
-`repo_skill_discovery` tells awman where the agent looks for skills in your repositories. awman uses it to [choose a project's setup skill folder](03-agent-sessions.md#which-repository-folder-is-used) and to make [skill warnings](03-agent-sessions.md#skill-collisions-and-warnings) precise. It never hides a folder. Without it, awman checks a list of well-known skill folders, for warnings only; for setup skills it falls back to `skills.setupDir` and `.agents/skills`. Changing the field invalidates any existing [approval](#security-and-approval); definitions that require approval must be reviewed again.
+`repo_skill_discovery` tells awman where the agent looks for skills in your repositories. awman uses it to [choose a project's setup skill folder](03-agent-sessions.md#which-repository-folder-is-used) and to find [skill name overlaps](03-agent-sessions.md#skill-collisions-and-warnings): a warning is given only when a skill awman delivers shares a name with one in these folders. It never hides a folder or refuses a launch. Without it, awman checks a list of well-known skill folders for overlaps only; for setup skills it falls back to `skills.setupDir` and `.agents/skills`. Changing the field invalidates any existing [approval](#security-and-approval); definitions that require approval must be reviewed again.
 
 `host_dir` is checked against a deny-list of sensitive directories — see [Security](#security-and-approval).
 
