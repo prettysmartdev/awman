@@ -303,7 +303,8 @@ async fn project_skill_authoring_then_delivery_and_removal() {
                     )
                 });
         docker.release();
-        let (read_only, body, helper) = captured.expect("native skills mount");
+        let (read_only, body, helper) =
+            captured.unwrap_or_else(|| panic!("native skills mount missing: {:?}", launch.mounts));
         assert!(read_only);
         assert_eq!(body.unwrap(), "authored skill\n");
         assert_eq!(helper.unwrap(), "authored helper\n");

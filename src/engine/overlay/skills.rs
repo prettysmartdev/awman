@@ -274,7 +274,8 @@ impl OverlayEngine {
         let container_home = container_home_override
             .clone()
             .unwrap_or_else(|| crate::engine::container::DEFAULT_CONTAINER_HOME.into());
-        let destination = Path::new(&container_home).join(native);
+        // These are Linux guest paths even when the host is Windows.
+        let destination = format!("{}/{native}", container_home.trim_end_matches('/'));
         let mut delivered: std::collections::BTreeMap<String, DefaultSkill> = Default::default();
         let mut seen = std::collections::BTreeSet::new();
         for skill in skills {
@@ -302,7 +303,7 @@ impl OverlayEngine {
             delivery.sources.push(skill.side(names));
             delivery.overlays.push(OverlaySpec {
                 host_path: skill.source,
-                container_path: destination.join(name),
+                container_path: format!("{destination}/{name}").into(),
                 permission: OverlayPermission::ReadOnly,
             });
         }
@@ -417,7 +418,8 @@ impl OverlayEngine {
             .insert(host_path.clone(), guard);
         delivery.overlays.push(OverlaySpec {
             host_path,
-            container_path: Path::new(&container_home).join(rel),
+            // Host Path::join would insert a backslash on Windows.
+            container_path: format!("{}/{rel}", container_home.trim_end_matches('/')).into(),
             permission: OverlayPermission::ReadOnly,
         });
         Ok(delivery)
@@ -1088,6 +1090,11 @@ mod default_delivery_tests {
             )
             .unwrap();
         assert_eq!(delivery.sources.len(), 1);
+        assert_eq!(delivery.overlays.len(), 1);
+        assert_eq!(
+            delivery.overlays[0].container_path.to_str(),
+            Some("/root/.awman/skills/tools")
+        );
         assert!(delivery.warnings.is_empty());
         assert!(host_skill_warnings(&env, &definition, &agent, &delivery.sources).is_empty());
     }
