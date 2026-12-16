@@ -98,7 +98,7 @@ wiremock = "0.6"
 # commit. Used only by dev-dependencies, `awman-test-support` and `xtask`.
 proptest = "=1.12.0"
 insta = "=1.49.0"
-roxmltree = "=0.21.2"
+roxmltree = "=0.21.3"
 syn = { version = "3", features = ["full", "visit"] }
 windows-sys = "0.101"
 # Safe signal handling for the release operator (xtask; design 16.6).
