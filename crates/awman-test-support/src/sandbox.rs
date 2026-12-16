@@ -861,7 +861,7 @@ fn check_private_dir(dir: &Path) {
 fn check_private_dir(_dir: &Path) {}
 
 /// The global git configuration of every child: fixed identity, no hooks,
-/// no credential helpers, no signing, no fsmonitor.
+/// no credential helpers, no signing, no fsmonitor or implicit maintenance.
 fn git_config(root: &Path) -> String {
     let hooks = root.join("no-hooks");
     format!(
@@ -870,6 +870,8 @@ fn git_config(root: &Path) -> String {
          [core]\n\thooksPath = {}\n\tfsmonitor = false\n\tautocrlf = false\n\
          [commit]\n\tgpgsign = false\n[tag]\n\tgpgsign = false\n\
          [credential]\n\thelper =\n\
+         [maintenance]\n\tauto = false\n\tautoDetach = false\n\
+         [gc]\n\tauto = 0\n\tautoDetach = false\n\
          [protocol \"ext\"]\n\tallow = never\n\
          [advice]\n\tdetachedHead = false\n",
         hooks.display().to_string().replace('\\', "/")

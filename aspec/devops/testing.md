@@ -170,7 +170,8 @@ A sandbox owns a private directory tree: `root() home() xdg_config() xdg_data()
 awman_home() tmp() bin() work() sock_dir()`. `env()` / `env_mut()` is the
 **complete** child environment: `HOME`, `XDG_*`, `AWMAN_HOME=$HOME/.awman`,
 `TMPDIR`, a `PATH` of `<sandbox>/bin` plus system directories,
-`AWMAN_TEST_ISOLATION=1`, a Git config with no hooks, helpers or signing,
+`AWMAN_TEST_ISOLATION=1`, a Git config with no hooks, helpers, signing,
+fsmonitor or automatic maintenance,
 `GIT_TERMINAL_PROMPT=0`, `TZ=UTC` and `LC_ALL=C.UTF-8`. Nothing is inherited from
 the developer's shell, so no real keychain, clipboard, daemon, home directory or
 Git setup is ever reachable.
@@ -256,6 +257,9 @@ runtime exceeds the tier deadline. Preserve the assertions and deadline.
   makes a Git repository with a fixed author and dates, so commit SHAs are
   identical on every run. The returned `Repo` has `git(&[..])`, `write`,
   `commit`, `head`, `create_branch`, `checkout`, `worktree`, `bare_remote`, `push`.
+  Implicit maintenance and background auto-GC are disabled in the sandbox's
+  Git config. A test that exercises maintenance must opt in and supervise it;
+  the process leak check still rejects live descendants after a command exits.
 - `ConfigTree::new().global(json).repo(json).write(&sandbox, Some(repo))`.
 - `WorkItemBuilder`, `WorkflowBuilder`, `OciImageBuilder` (layers → manifest,
   config, index; `write_layout`, `write_archive`) and `CredentialFiles` (fake

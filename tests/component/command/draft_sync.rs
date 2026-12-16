@@ -1325,8 +1325,19 @@ mod linear_sync {
                 json!({"errors":[{"extensions":{"code":"RATELIMITED"}}]}),
             ),
         );
+        // A live editor can queue a recoverable read warning before the
+        // provider's 429 response. The retry clock starts at that response,
+        // so this contract must wait for the provider warning specifically.
+        std::fs::remove_file(&f.path).unwrap();
+        std::fs::create_dir(&f.path).unwrap();
+        awman_test_support::wait_for_async("draft read warning queued", LIMIT, || async {
+            (!f.events.is_empty()).then_some(())
+        })
+        .await;
+        std::fs::remove_dir(&f.path).unwrap();
         f.edit("Rate limited live edit");
-        assert!(f.warning().await.contains("Draft upload failed"));
+        let warning = f.provider_warning().await;
+        assert!(warning.contains("Draft upload failed"), "{warning}");
         let stopped = f.running.take().unwrap().stop().await.unwrap();
         f.edit("Latest final version");
         let before = f.api.requests().len();
