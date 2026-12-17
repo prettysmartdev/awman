@@ -40,7 +40,8 @@ mod unix {
     }
 
     /// A skill folder in a sibling repository is visible to the agent and
-    /// reported, never masked; the working directory may even be inside it.
+    /// reported when it shares a delivered name, never masked; the working
+    /// directory may even be inside it.
     /// Only the plan's own mounts may sit beneath `/workspace/repos`, so a
     /// forged extra mount there is still refused.
     #[test]
@@ -75,6 +76,11 @@ mod unix {
         let source = w.web.join(".agents/skills");
         fs::create_dir_all(source.join("unselected")).unwrap();
         fs::write(source.join("unselected/SKILL.md"), "SENTINEL-BODY-0160").unwrap();
+        // A delivered project skill with the same name makes the folder a
+        // genuine collision; presence alone would not be reported.
+        let delivered = project.dir.join(".awman/skills/unselected");
+        fs::create_dir_all(&delivered).unwrap();
+        fs::write(delivered.join("SKILL.md"), "project skill").unwrap();
         let engines = Engines::for_env(w.env.clone()).unwrap();
         let agent = AgentName::new("codex").unwrap();
         let plan = resolve_launch_plan(
@@ -251,6 +257,13 @@ mod unix {
         symlink(&outside, &skills).unwrap();
         assert!(dirs.resolve(false, &[]).is_err(), "root link");
         fs::remove_file(&skills).unwrap();
+        fs::create_dir_all(&skills).unwrap();
+        symlink(&outside, skills.join(".library")).unwrap();
+        assert!(
+            dirs.resolve(false, &[]).is_err(),
+            "unsafe helper-only setup"
+        );
+        fs::remove_file(skills.join(".library")).unwrap();
         fs::create_dir_all(skills.join("guide")).unwrap();
         symlink(outside.join("SKILL.md"), skills.join("guide/SKILL.md")).unwrap();
         assert!(dirs.resolve(false, &[]).is_err(), "marker link");

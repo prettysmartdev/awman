@@ -718,7 +718,8 @@ environment and directory overlays, and configuration that cannot be frozen
 and rechecked. "Selected project skills" means the
 [setup folder](03-agent-sessions.md#which-repository-folder-is-used) chosen for
 the admitted agent. Skill folders the agent could only discover in a repository
-do not cause a refusal; they produce [warnings](03-agent-sessions.md#skill-collisions-and-warnings).
+do not cause a refusal. A queued job delivers no skills, so it reports no
+[skill collisions](03-agent-sessions.md#skill-collisions-and-warnings).
 Changes to project settings, bindings or the prepared image
 before execution invalidate the admission. Docker Sandboxes and unsupported
 runtime or binding changes are refused too. Ordinary worker command

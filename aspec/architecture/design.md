@@ -1255,6 +1255,8 @@ together: Dockerfiles, base and agent images, ordinary configuration, agent defi
 skills and generated workflow files. With `primaryRepo`, the skill folder inside the primary
 repository is chosen per launched agent by the setup-source order (`skills.setupDir`, then the
 agent's `repo_skill_discovery`, then `.agents/skills`; see "Skill sources and warnings").
+Project setup, readiness and ordinary launches do not create `.awman/skills`; explicit
+authoring creates it lazily. Existing directories and content are left intact.
 Work-item configuration is independent of this choice:
 defaults → global → primary repository → project → task → environment → `--set`, per leaf.
 This applies to directory, template, source and provider selection (including GitHub repository
@@ -2133,17 +2135,26 @@ skills"); this is where they live in the code.
   admission all call it, so they cannot disagree.
 - **Resolution** (`SkillDirs::resolve`) returns the delivered files and the
   collisions it settled, each with its winner. It never returns an error for
-  a collision.
+  a collision. A selected or planned path is not an active source without verified
+  `<name>/SKILL.md` content; use resolved names, origins and files for delivery.
+  Do not skip safety checks on selected content or switch from an empty existing
+  primary candidate to a populated fallback. Explicit overlays resolve independently.
 - **Inventory** of repository discovery is a read in the same module, over
   the mounted roots and the directories down to the working directory. It
   returns folders and skill names, never file contents, and never fails a
   launch.
-- **One warning type** (`data::skill_warning::SkillWarning`) carries both
-  sides, the outcome and the resolution as data; one function renders its
-  text. Engines return warnings beside the options they build; the Layer 2
-  launch path writes each one once to the `UserMessageSink`
-  (`MessageLevel::Warning`) before the agent starts. Engines never write to a
-  sink for this, and no frontend composes the text.
+- **Collision reporting.** A collision requires distinct sources with the same
+  effective directory-based skill name; repeated references to one source are
+  deduplicated. Engines retain structured records beside options. A central renderer
+  aggregates every observed collision for each named-project agent launch into exactly
+  one `skill collision:` `Warning` UserMessage through the shared launch sink before
+  agent start; no frontend composes it. Include all observed names, sources, repository
+  labels, winners or agent-controlled precedence, and applicable remedies. Separate
+  diagnostics for missing paths, unsafe paths, incomplete inventory and missing
+  capabilities do not use the collision prefix. Bounded incomplete inventory is advisory.
+  A collision never blocks, delays, asks approval, changes admission or changes success
+  or exit status on any route, including Default, named projects, workflows, squads and
+  queued jobs. Independent safety and capability errors retain their existing behavior.
 - `skill_delivery_unsupported` remains only for capability refusals: skills
   named explicitly for an agent with no native skills directory, and an
   invalid native skills path.

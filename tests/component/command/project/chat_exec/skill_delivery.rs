@@ -101,7 +101,8 @@ async fn an_undeclared_custom_agent_selects_the_only_agents_folder_without_a_fal
 }
 
 /// With further discoverable folders, the same adapter launches under both
-/// setup sources and every overlay variant, and names the competing paths.
+/// setup sources and every overlay variant, and names only the paths that
+/// share a delivered skill name.
 #[tokio::test]
 async fn a_custom_agent_without_discovery_declaration_launches_with_agents_skills_and_warns() {
     use crate::command::project::journeys::shared;
@@ -111,8 +112,11 @@ async fn a_custom_agent_without_discovery_declaration_launches_with_agents_skill
     // The reporter's layout: the primary repository's `.agents/skills`, and
     // further folders the agent discovers on its own.
     put(&w.api.join(".agents/skills"), "guide", SENTINEL);
+    // Disjoint names: visible to the agent, never a collision.
     put(&w.api.join(".claude/skills"), "other", SENTINEL);
     put(&w.web.join(".pi/skills"), "sibling", SENTINEL);
+    // The delivered name in a sibling repository: a genuine collision.
+    put(&w.web.join(".pi/skills"), "guide", SENTINEL);
     for source in [SetupSource::PrimaryRepo, SetupSource::Project] {
         let project = w.create(
             if source == SetupSource::Project {
@@ -164,14 +168,22 @@ async fn a_custom_agent_without_discovery_declaration_launches_with_agents_skill
             assert!(*read_only, "{context}");
             let output = &ran.output;
             assert!(output.contains("skill collision:"), "{context}\n{output}");
-            // The other folders the agent discovers are named with their
-            // repository, and the fix names the definition setting.
-            for folder in [w.api.join(".claude/skills"), w.web.join(".pi/skills")] {
-                assert!(
-                    output.contains(&folder.display().to_string()),
-                    "{context}: {}\n{output}",
-                    folder.display()
-                );
+            // The overlapping folder is named; the fix names the definition
+            // setting. A folder with only disjoint names is not reported.
+            let shared = w.web.join(".pi/skills");
+            assert!(
+                output.contains(&shared.display().to_string()),
+                "{context}: {}\n{output}",
+                shared.display()
+            );
+            let disjoint = w.api.join(".claude/skills");
+            assert!(
+                !output.contains(&disjoint.display().to_string()),
+                "{context}: {}\n{output}",
+                disjoint.display()
+            );
+            if source == SetupSource::Project {
+                assert!(!output.contains("skills.setupDir"), "{context}\n{output}");
             }
             assert!(
                 output.contains("settings.repo_skill_discovery in the pi agent definition"),
@@ -198,8 +210,8 @@ async fn a_custom_agent_without_discovery_declaration_launches_with_agents_skill
 /// The definition `awman new agent <name> --from pi` writes validates and
 /// approves as-is, declares Pi's folders, and its first declared folder
 /// (`.pi/skills`) is the primary repository's setup source. The other
-/// existing candidate is named in a warning with the setting that picks
-/// one, and the launch goes ahead.
+/// existing candidate, sharing no delivered name, is not a collision, and
+/// the launch goes ahead.
 #[tokio::test]
 async fn the_shipped_pi_example_validates_and_selects_its_first_declared_folder() {
     use crate::command::project::journeys::shared;
@@ -233,17 +245,9 @@ async fn the_shipped_pi_example_validates_and_selects_its_first_declared_folder(
     );
     let discovered = awman::command::project::skills::discover(&session, &def, false, &[]).unwrap();
     assert_eq!(discovered.names(), ["declared"]);
-    let warning = discovered
-        .warnings
-        .iter()
-        .find(|w| w.kind == SkillWarningKind::SetupCandidateNotSelected)
-        .unwrap_or_else(|| panic!("{:#?}", discovered.warnings));
-    assert_eq!(warning.subject.path, w.api.join(".pi/skills"));
-    assert_eq!(
-        warning.other.as_ref().unwrap().path,
-        w.api.join(".agents/skills")
-    );
-    assert_eq!(warning.resolution, SkillResolution::SetSetupDir);
+    // The other existing candidate holds a disjoint name: its presence is
+    // not a collision and is not reported.
+    assert!(discovered.warnings.is_empty(), "{:#?}", discovered.warnings);
     let ran = w
         .run(&shared(session), "chat", &["--agent", "pi", "--headless"])
         .await;
@@ -252,7 +256,7 @@ async fn the_shipped_pi_example_validates_and_selects_its_first_declared_folder(
         .launches
         .iter()
         .any(|l| l.argv.iter().any(|a| a == "pi")));
-    assert!(ran.output.contains("skills.setupDir"), "{}", ran.output);
+    assert!(!ran.output.contains("skill collision:"), "{}", ran.output);
     assert!(!ran.output.contains(SENTINEL));
 }
 
@@ -387,8 +391,8 @@ mod project_owned_setup_keeps_the_selected_source_across_checkouts_and_overlays 
 /// folder `.codex/skills` in the tab's primary repository, or the project's
 /// `.awman/skills`) is delivered whole; every `.agents/skills` on the way to
 /// the working directory, in every mounted checkout, stays visible and is
-/// reported exactly once; nothing is mounted inside a repository; and no
-/// source file is changed.
+/// reported exactly once for the name it shares with a delivered skill;
+/// nothing is mounted inside a repository; and no source file is changed.
 async fn check_source(
     source: SetupSource,
     worktree: bool,
@@ -448,16 +452,19 @@ async fn check_source(
                 "selected"
             };
             put(&checkout.join(".codex/skills"), "guide", body);
+            // This worktree-only name has no counterpart in setup. When
+            // delivered from the global store it really does collide.
+            put(&checkout.join(".codex/skills"), "extra", SENTINEL);
         }
         roots.push(checkout);
     }
+    // `unselected` shares no delivered name; `guide` does, so each such
+    // folder the agent discovers is a genuine collision.
     for root in &roots {
         for ancestor in ["", "src", "src/nested"] {
-            put(
-                &root.join(ancestor).join(".agents/skills"),
-                "unselected",
-                SENTINEL,
-            );
+            for name in ["unselected", "guide"] {
+                put(&root.join(ancestor).join(".agents/skills"), name, SENTINEL);
+            }
         }
     }
     for root in [&w.api, &w.web] {
@@ -588,14 +595,25 @@ async fn check_source(
                     && repo.original_root == setup_root(&w, primary)
                 {
                     let own = repo.host_path.join(".codex/skills");
-                    assert!(
-                        !launch
-                            .skill_warnings
-                            .iter()
-                            .any(|w| w.other.as_ref().is_some_and(|o| o.path == own)),
-                        "{context}: the selected folder warned about itself: {:#?}",
+                    let overlaps: Vec<_> = launch
+                        .skill_warnings
+                        .iter()
+                        .filter_map(|w| w.other.as_ref())
+                        .filter(|other| other.path == own)
+                        .collect();
+                    assert_eq!(
+                        overlaps.len(),
+                        usize::from(worktree && overlay.is_some()),
+                        "{context}: {:#?}",
                         launch.skill_warnings
                     );
+                    for other in overlaps {
+                        assert_eq!(
+                            other.skills,
+                            ["extra"],
+                            "{context}: setup guide must not warn about itself"
+                        );
+                    }
                 }
                 let nested = launch
                     .working_dir
@@ -608,20 +626,23 @@ async fn check_source(
                     vec![""]
                 } {
                     let folder = repo.host_path.join(ancestor).join(".agents/skills");
-                    let warning = launch
+                    let matching: Vec<_> = launch
                         .skill_warnings
                         .iter()
-                        .find(|w| {
-                            w.kind == SkillWarningKind::RepositoryDiscovery
-                                && w.other.as_ref().is_some_and(|o| o.path == folder)
-                        })
-                        .unwrap_or_else(|| {
-                            panic!(
-                                "{context}: {}: {:#?}",
-                                folder.display(),
-                                launch.skill_warnings
-                            )
-                        });
+                        .filter(|w| w.other.as_ref().is_some_and(|o| o.path == folder))
+                        .collect();
+                    assert_eq!(
+                        matching.len(),
+                        1,
+                        "{context}: {}: {:#?}",
+                        folder.display(),
+                        launch.skill_warnings
+                    );
+                    let warning = matching[0];
+                    assert_eq!(warning.kind, SkillWarningKind::RepositoryDiscovery);
+                    assert!(warning.is_collision(), "{context}");
+                    // Only the shared name, never the disjoint `unselected`.
+                    assert_eq!(warning.other.as_ref().unwrap().skills, ["guide"]);
                     assert_eq!(warning.outcome, SkillOutcome::AgentDecides, "{context}");
                     assert!(
                         matches!(
@@ -640,24 +661,32 @@ async fn check_source(
             }
             if source == SetupSource::PrimaryRepo {
                 // The primary's `.agents/skills` is also a setup candidate
-                // that lost to the declared `.codex/skills`.
-                let primary_root = setup_root(&w, primary);
+                // that lost to the declared `.codex/skills`; it is reported
+                // only because it shares the delivered name `guide`.
+                let folder = view
+                    .plan()
+                    .repos()
+                    .iter()
+                    .find(|r| r.original_root == setup_root(&w, primary))
+                    .unwrap()
+                    .host_path
+                    .join(".agents/skills");
                 let warning = launch
                     .skill_warnings
                     .iter()
-                    .find(|w| w.kind == SkillWarningKind::SetupCandidateNotSelected)
+                    .find(|w| w.other.as_ref().is_some_and(|o| o.path == folder))
                     .unwrap_or_else(|| panic!("{context}: {:#?}", launch.skill_warnings));
-                assert_eq!(
-                    warning.subject.path,
-                    primary_root.join(".codex/skills"),
-                    "{context}"
-                );
-                assert_eq!(
-                    warning.other.as_ref().unwrap().path,
-                    primary_root.join(".agents/skills"),
-                    "{context}"
-                );
                 assert_eq!(warning.resolution, SkillResolution::SetSetupDir);
+            } else {
+                // `skills.setupDir` selects nothing for project-owned setup.
+                assert!(
+                    launch
+                        .skill_warnings
+                        .iter()
+                        .all(|w| !w.text().contains("skills.setupDir")),
+                    "{context}: {:#?}",
+                    launch.skill_warnings
+                );
             }
             if overlay == Some("skill(*)") {
                 // The selected skill replaces the whole global one.
@@ -673,15 +702,22 @@ async fn check_source(
                     "{context}"
                 );
             }
-            // Each warning reaches the user once, before the agent starts,
-            // and none carries skill contents.
+            // All collisions reach the user in one report, once, before the
+            // agent starts, naming every folder and no skill contents.
+            let reports = collision_reports(&output);
+            assert_eq!(reports.len(), 1, "{context}\n{output}");
+            assert_eq!(
+                output.matches("skill collision:").count(),
+                1,
+                "{context}\n{output}"
+            );
             assert!(!launch.skill_warnings.is_empty(), "{context}");
             for warning in &launch.skill_warnings {
-                assert_eq!(
-                    output.matches(&warning.text()).count(),
-                    1,
-                    "{context}: {}\n{output}",
-                    warning.text()
+                let other = warning.other.as_ref().expect("only collisions here");
+                assert!(
+                    reports[0].contains(&other.path.display().to_string()),
+                    "{context}: {other:?}\n{}",
+                    reports[0]
                 );
             }
             assert!(!output.contains(SENTINEL), "{context}: contents leaked");
@@ -696,4 +732,112 @@ fn setup_root(w: &World, primary: Option<&str>) -> PathBuf {
         Some("web") => w.web.clone(),
         _ => w.api.clone(),
     }
+}
+
+/// The text of every warning event that starts the aggregated report.
+fn collision_reports(output: &str) -> Vec<String> {
+    use awman::data::execution_event::{EventPayload, ExecutionEvent};
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<ExecutionEvent>(line).ok())
+        .filter_map(|event| match event.payload {
+            EventPayload::StatusMessage { phase, message }
+                if phase == "warn" && message.starts_with("skill collision:") =>
+            {
+                Some(message)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// WI 0167: through `chat`, `exec prompt` and a workflow step, disjoint
+/// names report nothing, and any number of overlaps across the bound
+/// repositories arrive as exactly one message per agent launch. The agent is
+/// launched every time.
+async fn check_aggregation(command: &str, id: &'static str) {
+    use crate::command::project::journeys::shared;
+    let w = World::new(id);
+    w.docker.on(&["run"]).read_stdin();
+    let project = w.create("Aggregated", SetupSource::Project);
+    let setup = project.dir.join(".awman/skills");
+    put(&setup, "guide", SENTINEL);
+    put(&setup, "deploy", SENTINEL);
+    put(&w.api.join(".agents/skills"), "api-only", SENTINEL);
+    put(&w.web.join(".agents/skills"), "web-only", SENTINEL);
+    let workflow = w.s.work().join("one-step.toml");
+    std::fs::write(&workflow, "[[step]]\nname = \"only\"\nprompt = \"go\"\n").unwrap();
+    let args: Vec<&str> = match command {
+        "chat" => vec!["--agent", "codex", "--headless"],
+        "exec prompt" => vec!["--agent", "codex", "go"],
+        _ => vec!["--agent", "codex", workflow.to_str().unwrap()],
+    };
+    let overlaps: [&[(&Path, &str)]; 3] = [
+        &[],
+        &[(&w.web, "guide")],
+        &[(&w.api, "guide"), (&w.api, "deploy"), (&w.web, "deploy")],
+    ];
+    // A workflow requires current images before its first step.
+    if command == "exec workflow" {
+        let session = shared(w.tab(project.metadata.id, None, None));
+        let warmup = ["--agent", "codex", "--headless"];
+        w.run(&session, "chat", &warmup).await.succeeded();
+        w.settle_images();
+    }
+    for added in overlaps {
+        for (root, name) in added {
+            put(&root.join(".agents/skills"), name, SENTINEL);
+        }
+        let session = shared(w.tab(project.metadata.id, None, None));
+        let ran = w.run(&session, command, &args).await;
+        ran.succeeded();
+        assert!(
+            ran.launches
+                .iter()
+                .any(|l| l.argv.iter().any(|a| a == "codex")),
+            "{command} {added:?}: no agent launch\n{}",
+            ran.output
+        );
+        let reports = collision_reports(&ran.output);
+        assert_eq!(
+            reports.len(),
+            usize::from(!added.is_empty()),
+            "{command} {added:?}\n{}",
+            ran.output
+        );
+        assert_eq!(
+            ran.output.matches("skill collision:").count(),
+            reports.len(),
+            "{command} {added:?}\n{}",
+            ran.output
+        );
+        let Some(report) = reports.first() else {
+            continue;
+        };
+        for (root, name) in added {
+            assert!(report.contains(&format!("'{name}'")), "{report}");
+            let folder = root.join(".agents/skills");
+            assert!(report.contains(&folder.display().to_string()), "{report}");
+        }
+        assert!(report.contains("repository discovery in web"), "{report}");
+        assert!(report.contains("the agent's own precedence decides"));
+        assert!(!report.contains("-only"), "{report}");
+        assert!(!report.contains("skills.setupDir"), "{report}");
+        assert!(!ran.output.contains(SENTINEL), "contents leaked");
+    }
+}
+
+#[tokio::test]
+async fn chat_reports_all_collisions_across_repositories_once() {
+    check_aggregation("chat", "command::project::chat_exec::skill_delivery::chat_reports_all_collisions_across_repositories_once").await;
+}
+
+#[tokio::test]
+async fn exec_prompt_reports_all_collisions_across_repositories_once() {
+    check_aggregation("exec prompt", "command::project::chat_exec::skill_delivery::exec_prompt_reports_all_collisions_across_repositories_once").await;
+}
+
+#[tokio::test]
+async fn a_workflow_step_reports_all_collisions_across_repositories_once() {
+    check_aggregation("exec workflow", "command::project::chat_exec::skill_delivery::a_workflow_step_reports_all_collisions_across_repositories_once").await;
 }

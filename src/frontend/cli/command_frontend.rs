@@ -563,7 +563,7 @@ fn command_has_bool_flag(command_path: &[&str], flag: &str) -> bool {
     let cat = CommandCatalogue::get();
     cat.lookup(command_path)
         .and_then(|spec| spec.find_flag(flag))
-        .map(|f| matches!(f.kind, FlagKind::Bool))
+        .map(|f| matches!(f.kind, FlagKind::Bool | FlagKind::PresenceBool))
         .unwrap_or(false)
 }
 

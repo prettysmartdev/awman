@@ -464,6 +464,7 @@ async fn creation_and_edit_sessions_connect_agent_status_before_waiting() {
                         summary: Some("Status summary".into()),
                     },
                     global: false,
+                    project: false,
                     pull: None,
                     pull_all: false,
                     subdir: None,

@@ -996,7 +996,7 @@ impl<F: CommandFrontend> Dispatch<F> {
                 FlagKind::Bool if flag.long == "headless" => {
                     resolved.bool(flag.long).then_some(ParsedFlag::Bool(true))
                 }
-                FlagKind::Bool => self
+                FlagKind::Bool | FlagKind::PresenceBool => self
                     .frontend
                     .flag_bool(&refs, flag.long)?
                     .filter(|v| *v)

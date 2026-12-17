@@ -24,7 +24,7 @@ pub fn catalogue() -> Value {
                     FlagDefault::U16(value) => Some(value.to_string()),
                 };
                 let kind = match f.kind {
-                    FlagKind::Bool => "bool",
+                    FlagKind::Bool | FlagKind::PresenceBool => "bool",
                     FlagKind::VecString => "vec_string",
                     FlagKind::AgentArg => "vec_string",
                     FlagKind::Enum(_) => "enum",

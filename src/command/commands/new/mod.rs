@@ -247,6 +247,8 @@ pub struct NewWorkflowFlags {
 pub struct NewSkillFlags {
     pub input: NewInput,
     pub global: bool,
+    /// Assert project-owned authoring in the current named project; never a selector.
+    pub project: bool,
     pub pull: Option<String>,
     pub pull_all: bool,
     pub subdir: Option<String>,
@@ -442,6 +444,7 @@ impl NewCommand {
                 NewSubcommand::Skill(NewSkillFlags {
                     input: NewInput::from_context(ctx),
                     global: ctx.flags.bool("global"),
+                    project: ctx.flags.bool("project"),
                     pull,
                     pull_all,
                     subdir,

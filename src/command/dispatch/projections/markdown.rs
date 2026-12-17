@@ -139,7 +139,7 @@ fn flag_label(flag: &FlagSpec) -> String {
 
 fn flag_kind_label(kind: FlagKind) -> String {
     match kind {
-        FlagKind::Bool => "bool".to_string(),
+        FlagKind::Bool | FlagKind::PresenceBool => "bool".to_string(),
         FlagKind::String => "string".to_string(),
         FlagKind::OptionalString => "string (optional)".to_string(),
         FlagKind::Enum(values) => format!("enum: {}", values.join(", ")),

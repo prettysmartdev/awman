@@ -81,13 +81,13 @@ pub fn delivered_collision(winner: SkillSide, loser: SkillSide) -> SkillWarning 
         },
         _ => SkillResolution::RenameOrRemoveSkill,
     };
-    SkillWarning {
-        kind: SkillWarningKind::DeliveredNameCollision,
-        subject: winner,
-        other: Some(loser),
-        outcome: SkillOutcome::SubjectWins,
+    SkillWarning::collision(
+        SkillWarningKind::DeliveredNameCollision,
+        winner,
+        loser,
+        SkillOutcome::SubjectWins,
         resolution,
-    }
+    )
 }
 
 struct Candidate {
@@ -174,6 +174,9 @@ impl SkillDirs {
                     staging: self.pin_staging()?,
                 },
             )?;
+            // The reserved store is never delivered. In a guest-writable
+            // source its contents still have to pass the safe tree reader.
+            files.retain(|path, _| !path.starts_with(".library"));
             retain_skills(&mut files);
             add_candidates(&mut candidates, files, &root, None, true, names);
         }
@@ -217,17 +220,36 @@ impl SkillDirs {
             names,
         );
         let mut found: std::collections::BTreeSet<String> = candidates.keys().cloned().collect();
+        // Only hand-authored globals can shadow an entire library. Skills
+        // contributed by other libraries compete by their native names.
+        let plain: std::collections::BTreeSet<_> = candidates
+            .iter()
+            .filter(|(_, group)| {
+                group
+                    .iter()
+                    .any(|c| c.side.source != SkillSourceKind::SelectedSetup)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut shadowed = std::collections::BTreeSet::new();
         let mut libraries = if include_all {
             self.list_libraries()
         } else {
             Vec::new()
         };
         for name in names {
+            if plain.contains(name) {
+                // Do not charge advisory reads of a shadowed library
+                // against the delivery deadline.
+                shadowed.insert(name.clone());
+                continue;
+            }
             let lib = name.split('/').next().expect("validated reference");
-            if (name.contains('/')
-                || !found.contains(name)
-                || std::fs::symlink_metadata(self.library_dir(lib).as_path()).is_ok())
-                && !libraries.iter().any(|known| known == lib)
+            if !libraries.iter().any(|known| known == lib)
+                && (name.contains('/')
+                    || !found.contains(name)
+                    || crate::data::fs::skill_library::read_library_meta(&self.library_dir(lib))
+                        .is_ok())
             {
                 libraries.push(lib.into());
             }
@@ -250,22 +272,11 @@ impl SkillDirs {
                 .iter()
                 .filter_map(|n| n.strip_prefix(&prefix))
                 .collect();
-            let shadow = candidates
-                .get(&lib)
-                .and_then(|c| c.iter().min_by_key(|c| &c.rank));
             let whole_requested = include_all || names.contains(&lib);
-            if let Some(winner) = shadow.filter(|_| whole_requested) {
-                result.warnings.push(delivered_collision(
-                    winner.side.clone(),
-                    SkillSide::folder(
-                        root.as_path(),
-                        SkillSourceKind::Library {
-                            library: lib.clone(),
-                        },
-                    ),
-                ));
+            let whole = whole_requested && !plain.contains(&lib);
+            if whole_requested && !whole {
+                shadowed.insert(lib.clone());
             }
-            let whole = whole_requested && shadow.is_none();
             if !whole && children.is_empty() {
                 continue;
             }
@@ -344,6 +355,15 @@ impl SkillDirs {
                 }
             }
             let name = winner.side.skills[0].clone();
+            // Use the final winner, including exact child requests from
+            // later libraries. Advisory inspection cannot fail resolution.
+            if shadowed.contains(&name) {
+                if let Some(other) = self.shadowed_library(&name) {
+                    result
+                        .warnings
+                        .push(delivered_collision(winner.side.clone(), other));
+                }
+            }
             result.origins.insert(name, winner.side);
             result.files.extend(winner.files);
         }
@@ -460,7 +480,10 @@ fn read_tree(
             if entries > MAX_ENTRIES || std::time::Instant::now() > deadline {
                 return Err(bad(root, "tree budget exceeded"));
             }
-            if prefix.as_os_str().is_empty() && raw == b".library" {
+            if matches!(trust, TreeTrust::HostOwned)
+                && prefix.as_os_str().is_empty()
+                && raw == b".library"
+            {
                 continue;
             }
             let name = std::ffi::OsStr::from_bytes(raw);
@@ -500,7 +523,7 @@ fn read_tree(
 fn read_tree(
     root: &Path,
     missing_ok: bool,
-    _trust: &crate::data::fs::safe_tree::TreeTrust,
+    trust: &crate::data::fs::safe_tree::TreeTrust,
 ) -> Result<BTreeMap<PathBuf, Vec<u8>>, DataError> {
     // Default's portable reader retains its canonical-prefix checks. Named
     // projects remain capability-refused on Windows before skill delivery.
@@ -525,7 +548,10 @@ fn read_tree(
             if entries > MAX_ENTRIES || std::time::Instant::now() > deadline {
                 return Err(bad(root, "tree budget exceeded"));
             }
-            if prefix.as_os_str().is_empty() && entry.file_name() == ".library" {
+            if matches!(trust, TreeTrust::HostOwned)
+                && prefix.as_os_str().is_empty()
+                && entry.file_name() == ".library"
+            {
                 continue;
             }
             let path = entry.path();
@@ -619,6 +645,80 @@ mod tests {
 #[cfg(test)]
 mod precedence_tests {
     use super::*;
+
+    #[test]
+    fn a_library_child_named_like_another_library_cannot_hide_its_skills() {
+        let sandbox = awman_test_support::TestSandbox::new();
+        let env = crate::data::config::env::EnvSnapshot::with_overrides([(
+            "AWMAN_HOME",
+            sandbox.awman_home().to_string_lossy().into_owned(),
+        )]);
+        let dirs = SkillDirs::from_env(&env, None).unwrap();
+        for lib in ["alpha", "tools"] {
+            let root = dirs.library_dir(lib);
+            std::fs::create_dir_all(root.join("skills/tools")).unwrap();
+            std::fs::write(root.join("skills/tools/SKILL.md"), lib).unwrap();
+            std::fs::write(
+                root.join(".awman.json"),
+                r#"{"source":"fixture","owner":"fixture","repo":"lib"}"#,
+            )
+            .unwrap();
+        }
+        let extra = dirs.library_dir("tools").join("skills/extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::write(extra.join("SKILL.md"), "extra").unwrap();
+        for (bulk, names) in [
+            (true, vec![]),
+            (false, vec!["tools".into(), "alpha".into()]),
+        ] {
+            let resolved = dirs.resolve(bulk, &names).unwrap();
+            assert_eq!(resolved.files[Path::new("tools/SKILL.md")], b"alpha");
+            assert_eq!(resolved.files[Path::new("extra/SKILL.md")], b"extra");
+            assert_eq!(resolved.warnings.len(), 1);
+            assert_eq!(
+                resolved.warnings[0].other.as_ref().unwrap().skills,
+                ["tools"]
+            );
+        }
+        // An exact library child can beat a bulk plain global that
+        // shadows the whole tools library. Only one winner is reported.
+        let plain = dirs.global_dir().join("tools");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("SKILL.md"), "plain").unwrap();
+        let resolved = dirs.resolve(true, &["alpha/tools".into()]).unwrap();
+        assert_eq!(resolved.warnings.len(), 2);
+        assert!(resolved
+            .warnings
+            .iter()
+            .all(|warning| warning.subject == resolved.origins["tools"]));
+        assert_eq!(resolved.files[Path::new("tools/SKILL.md")], b"alpha");
+    }
+
+    #[test]
+    fn an_empty_or_unmanaged_library_folder_is_not_a_shadowed_library() {
+        let sandbox = awman_test_support::TestSandbox::new();
+        let env = crate::data::config::env::EnvSnapshot::with_overrides([(
+            "AWMAN_HOME",
+            sandbox.awman_home().to_string_lossy().into_owned(),
+        )]);
+        let dirs = SkillDirs::from_env(&env, None).unwrap();
+        let plain = dirs.global_dir().join("tools");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::write(plain.join("SKILL.md"), "global").unwrap();
+        let root = dirs.library_dir("tools");
+        std::fs::create_dir_all(root.join("skills/helper")).unwrap();
+        let resolve = || dirs.resolve(false, &["tools".into()]).unwrap();
+        assert!(resolve().warnings.is_empty());
+        std::fs::write(
+            root.join(".awman.json"),
+            r#"{"source":"fixture","owner":"fixture","repo":"tools"}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("skills/helper/notes"), "helper").unwrap();
+        assert!(resolve().warnings.is_empty());
+        std::fs::write(root.join("skills/helper/SKILL.md"), "body").unwrap();
+        assert_eq!(resolve().warnings.len(), 1);
+    }
 
     #[test]
     fn selected_then_exact_then_plain_then_library_slug_decides() {

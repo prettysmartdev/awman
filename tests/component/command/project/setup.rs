@@ -496,14 +496,12 @@ fn project_owned_creation_scaffolds_only_the_project_folder() {
         awman::data::templates::project_dockerfile_dev(),
         "the existing template seeds the project Dockerfile"
     );
-    for sub in [
-        ".awman",
-        ".awman/agents",
-        ".awman/workflows",
-        ".awman/skills",
-    ] {
+    for sub in [".awman", ".awman/agents", ".awman/workflows"] {
         assert!(dir.join(sub).is_dir(), "{sub}");
     }
+    // Skill authoring creates the project skills folder lazily; creation
+    // and setup never do.
+    assert!(!dir.join(".awman/skills").exists());
     // Nothing was added to either bound repository.
     for repo in [&w.api, &w.web] {
         let files = World::files(repo);
@@ -560,11 +558,20 @@ fn scaffolding_preserves_existing_files_and_rollback_removes_only_new_ones() {
     assert!(!dir.join(".awman/workflows").exists());
     assert!(!dir.join(".awman/skills").exists());
 
+    // An existing project skills folder and its content are left intact.
+    std::fs::create_dir_all(dir.join(".awman/skills/mine")).unwrap();
+    std::fs::write(dir.join(".awman/skills/mine/SKILL.md"), "kept\n").unwrap();
+    let report = scaffold_project_setup(&dir).unwrap();
+    assert!(!report.created.contains(&dir.join(".awman/skills")));
+    rollback_project_setup(&report);
+    assert!(dir.join(".awman/skills/mine/SKILL.md").is_file());
+
     // A fresh folder: everything is created, and rollback leaves it empty.
     let fresh = s.root().join("fresh-project");
     std::fs::create_dir_all(&fresh).unwrap();
     let report = scaffold_project_setup(&fresh).unwrap();
     assert!(report.created.contains(&fresh.join("Dockerfile.dev")));
+    assert!(!fresh.join(".awman/skills").exists());
     rollback_project_setup(&report);
     assert_eq!(std::fs::read_dir(&fresh).unwrap().count(), 0);
 }

@@ -243,13 +243,13 @@ A project makes **one** choice that covers its whole setup. There are no separat
 
 With **primary-repository setup**, setup follows each tab's primary repository. Prepare the images as usual with `awman ready` in that repository.
 
-With **project-owned setup**, creating the project adds `config.json`, a `Dockerfile.dev` from awman's template, and `.awman/agents/`, `.awman/workflows/` and `.awman/skills/` to the project folder. The TUI wizard can save a chosen `agents.default` in that config; leaving it blank uses the global default. Nothing is added to your repositories, and existing files are never overwritten. Agent Dockerfiles are added when first needed.
+With **project-owned setup**, creating the project adds `config.json`, a `Dockerfile.dev` from awman's template, and `.awman/agents/` and `.awman/workflows/` to the project folder. `.awman/skills/` is created when you first [author a project skill](03-agent-sessions.md#project-skills). The TUI wizard can save a chosen `agents.default` in that config; leaving it blank uses the global default. Nothing is added to your repositories, and existing files are never overwritten. Agent Dockerfiles are added when first needed.
 
 If a required setup file is missing or unreadable, awman says so and stops. Adding a repository or changing the primary does not change the setup source. Workflow arguments can also name files in the invoking directory; [prerequisite review resolves colliding names](05-workflows.md#selecting-workflow-inputs).
 
 #### Project skills
 
-A named project takes skills from its selected setup source: `<project>/.awman/skills/` with project-owned setup, or a folder of the primary repository with primary-repository setup. In the second case awman uses the first folder that exists of: `skills.setupDir`, the folders the launched agent scans for skills, then `.agents/skills`. See [which repository folder is used](03-agent-sessions.md#which-repository-folder-is-used).
+A named project takes skills from its selected setup source: `<project>/.awman/skills/` with project-owned setup, or a folder of the primary repository with primary-repository setup. In the second case awman uses the first folder that exists of: `skills.setupDir`, the folders the launched agent scans for skills, then `.agents/skills`. See [which repository folder is used](03-agent-sessions.md#which-repository-folder-is-used). Only folders holding a `SKILL.md` are delivered; a missing or empty source means no project skills.
 
 `skills.setupDir` names that folder yourself. It is relative to the primary repository root, and may go in the repository, project or global config file:
 
