@@ -680,7 +680,11 @@ Every agent launch is assembled from the same Layer 2 steps in
   no step launch blocks the executor. Its frontend side is `LaunchReports`
   (messages and reports, no terminal), so launchers without an agent window
   of their own (the squad daemon's log, setup audits) report the same way;
-  `LaunchReportFrontend` adds the agent terminal.
+  `LaunchReportFrontend` adds the agent terminal. The build step and custom-agent
+  preflight use the same host-settings recovery (see "Host settings
+  delivery"). A failed build returns a typed report after dropping staging.
+  Only option resolution and the build are run again.
+  Nothing earlier in the pipeline is repeated and no agent has started.
 - **Run and stop** (`agent_runtime::session::run` for stdio,
   `session::stop_cancelled_agent` for every cancellation): a cancelled agent
   is interrupted, stopped and removed off the executor, and a failed stop is
@@ -1318,6 +1322,9 @@ Lowest to highest:
 
 - Null/reset, whole-map replacement and additive overlay/guidance semantics are unchanged; the
   project file participates like any file layer and appears in provenance as `project`.
+  A named map is replaced as a whole by a higher file layer unless the catalogue registers it as
+  a per-entry map (`tui.integrations`, `agents.hostSettings.overrides`): those merge by entry
+  name and, inside an entry, setting by setting, each with its own provenance.
 - Only the primary repository contributes ordinary repo settings and artifacts; sibling repositories
   are never merged.
 - The project layer has repository-level trust. It cannot hold global-only keys and cannot widen any
@@ -1879,9 +1886,9 @@ in read-only mode before image preparation. Launch staging repeats validation
 to reject input changes. Explicit settings profiles retain their separate
 selection contract. Staging, the session-storage seed and queued
 admission's "would this launch deliver host settings" question all call this
-one function, so they cannot disagree. Entry and byte limits and every file
-check apply to what is selected, and an unsafe selected entry still refuses
-the launch. All container-class runtimes receive private copies, with
+one function, so they cannot disagree. The launch's copy policy (below) and
+every file check apply to what is selected, and an unsafe selected entry still
+refuses the launch. All container-class runtimes receive private copies, with
 no write-back or live-directory fallback. Project skill replacement excludes
 native host skill paths at selection time; a host skill that a delivered skill
 replaces is named in a skill warning (below). That exclusion applies only to a
@@ -1891,6 +1898,187 @@ directory: nothing is excluded as a native skill and the selected settings are
 copied (`settings.host_paths` is how such a definition narrows what it brings). Profile run trees remain governed by
 the profile settings/history contract and are not re-snapshotted as host settings.
 Mount guards transfer staged settings ownership to the launch.
+
+#### Copy policy: budgets and exclusions
+
+Every host-settings copy runs under one resolved, immutable policy
+(`data::config::host_settings::HostCopyPolicy`): a byte budget, an entry
+budget and a list of excluded paths, each with the source that supplied it.
+There is no other limit constant for this copy, and no agent, frontend or
+runtime has a policy of its own.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `agents.hostSettings.maxBytes` | size | `128MiB` (134,217,728 bytes) | Most file bytes one settings root may copy. |
+| `agents.hostSettings.maxEntries` | int | `5000` | Most entries (files plus directories) one settings root may copy. |
+| `agents.hostSettings.overrides.<agent>.maxBytes` | size | unset | Byte budget for that agent. |
+| `agents.hostSettings.overrides.<agent>.maxEntries` | int | unset | Entry budget for that agent. |
+| `agents.hostSettings.overrides.<agent>.exclude` | list | `[]` | HOME-relative paths of that agent's settings that are not copied. |
+
+- **One schema for every agent.** `<agent>` is the name the launch uses: a
+  built-in agent or a custom definition's name. Nothing dispatches on a
+  provider name, a directory name or a file size, and no exclusion is built
+  in. This map uses the custom agent stem grammar (1–64 characters), including
+  its full length; other catalogue map-name limits are unchanged. An entry
+  for a name that matches no installed agent is valid and unused.
+- **Scope and precedence.** The keys are accepted in the global, project and
+  repo files and as `--set`/environment overrides, and resolve through the
+  catalogue like every other key ("Configuration precedence"). They are not
+  accepted in a squad task file. `overrides` is a per-entry map: a higher
+  layer that sets one agent's `maxBytes` leaves that agent's other settings
+  and every other agent's entry as the lower layers set them.
+- **Budgets.** An agent's value is used where it is set, otherwise the common
+  value, otherwise the default. Each is finite: `maxBytes` is between 1 KiB
+  and 64 GiB and `maxEntries` between 1 and 1,000,000; there is no unlimited
+  value. A configured value is used exactly as written, including one below
+  the default. A copy of exactly the budget succeeds and one byte or one
+  entry more does not.
+- **Exclusion lists replace.** `exclude` is one value: the highest layer that
+  sets it supplies the whole list, `[]` clears the lists below it, and a layer
+  that does not set it inherits. Lists are never concatenated.
+- **Exclusion paths are literal.** Each entry is a normalized HOME-relative
+  path of a file or a directory (a directory excludes everything below it),
+  for example `.codex/plugins/cache`. Matching is by path component, never by
+  string prefix. An entry is refused when it is empty, absolute or
+  drive-qualified, contains `.`, `..`, an empty component, a backslash, a
+  control character, a comma or leading or trailing whitespace, is longer than
+  1024 bytes, repeats another entry or lies inside one; a list holds at most
+  64 entries. There are no patterns, no negation and no link resolution.
+  These are checked wherever the value is read (a file, `--set`, the
+  environment, a save).
+- **Exclusions belong to the launched agent's roots.** When a launch resolves
+  its policy, every entry must be at or below one of the settings roots that
+  agent's definition declares (its settings directories and session-storage
+  seeds); otherwise the launch is refused, naming the entry, the key and the
+  layer that set it. A valid path that does not exist is not an error and
+  excludes whatever appears there later.
+- **Exclusion is selection.** The effective selection is the definition's
+  approved positive selection, minus its mandatory exclusions, minus the
+  policy's exclusions. An excluded entry is never opened, inspected, counted
+  or traversed, an ancestor needed only to reach excluded content is not
+  entered, and a root whose every selected entry is excluded is not opened at
+  all. Exclusions can only narrow: they cannot add a path a custom
+  `settings.host_paths` list did not approve, cannot undo a mandatory
+  credential or deny-list exclusion, and do not affect generated credentials,
+  generated trust files or delivered project skills. Every entry that remains
+  selected is copied in full, with every file check, or the launch is refused.
+  awman never deletes host data and an exclusion never becomes a mount.
+- **Resolved once, used everywhere.** Layer 2 resolves the policy once per
+  launch from the session's effective configuration, the launched agent's
+  name and its roots, and hands the same value to custom-agent preflight,
+  overlay staging, session-storage seeds and the delivery query that queued
+  admission uses. The delivery query answers for the remaining selection: it
+  reports no host settings when exclusions remove them all, and still reports
+  delivery for generated material.
+- **Accounting scope.** Budgets apply to each settings root separately, as
+  one seed operation; they are not multiplied by selected paths and are not a
+  process-wide or per-launch total. A launch may therefore copy up to the
+  budget for each root it stages, and concurrent launches each make their own
+  copy. Recovery reports the sum of observations across roots as a lower bound
+  when any root is unmeasured or partial, and the aggregate file-byte upper
+  bound of the proposed per-root budget for disk planning. Generated files
+  and temporary overhead are additional; this is not a process-wide limit.
+  Profile import and export keep their own separate limits and are not
+  governed by these keys.
+
+#### Budget failure, inventory and streaming
+
+- **Typed failure.** Exceeding a budget is
+  `EngineError::HostSettingsBudget`, carrying
+  `data::host_settings_report::HostSettingsBudgetExceeded`: the agent, the
+  root, the exceeded dimension (bytes or entries), the limit and its source,
+  the bytes and entries observed before the copy stopped, whether those
+  observations are complete, and the entry at which the budget was crossed.
+  Its stable code is `host_settings_budget_exceeded`. Nothing above Layer 1
+  reads the message to learn any of this. The crossing entry is where
+  counting stopped, not necessarily what is large. Link, ownership,
+  special-file, deny-list and platform refusals keep their own errors and are
+  never reported as a budget failure.
+- **Inventory.** `OverlayEngine::host_settings_inventory` answers what the
+  selection holds at one directory level: one row per child with its logical
+  file bytes and entry count, plus the largest files observed. It uses the
+  same selection (exclusions included) and the same descriptor-relative
+  no-follow traversal as the copy, reads metadata only and never file
+  contents, counts each file once, and is bounded in entries, depth, rows and
+  time and can be cancelled. A bounded or cancelled inventory is marked
+  incomplete: its figures are lower bounds and it claims neither a total nor a
+  largest entry. A complete inventory is still an estimate of a later copy.
+  An inventory that cannot be produced never prevents an explicit budget.
+- **Streaming.** A file that is copied unchanged is streamed through
+  `safe_tree::copy_stable_at` with a fixed working buffer, so memory does not
+  grow with the file. It makes the same checks as the buffered reader
+  (regular file, identity, ownership, single link, size and times before and
+  after) with the same bounded retries for host-owned files. It writes only
+  into the private staging directory, removes the destination of a failed or
+  unstable attempt before retrying, and verifies the bytes written. Files
+  that must be parsed or transformed keep their own explicit buffer limits,
+  which a copy budget does not raise.
+- **Failure leaves nothing.** A budget failure, a refused entry, a write
+  failure (including a full disk), an overflow or a cancellation fails the
+  whole seed. The staging directory is owned by a guard and is removed; a
+  partial settings tree is never mounted.
+
+#### Recovery
+
+Recovery from a budget failure is one Layer 2 flow
+(`command::launch::host_settings_recovery`) used by every launcher, at the
+build step and at custom-agent preflight. A prompted launch's preflight
+decision is recorded for the invocation, so its build uses it without asking
+again. Workflow admission is not interactive: there, an interactive run
+defers a custom agent's budget failure to the step's build (the same flow,
+asked through the workflow's shared frontend; parallel steps ask one at a
+time), and a non-interactive run refuses at admission with the unattended
+failure. Queued project jobs need no separate policy fingerprint: their
+revalidation already refuses any change between the owner's current and the
+frozen effective configuration, which includes every `agents.hostSettings`
+key, and their launches run on the frozen configuration.
+
+- Layer 2 owns the offered choices, their words and availability, validation
+  of every answer, suggested limits, the exclusion proposal, the persistence
+  scope, the write and the retry. It asks through one `LaunchReports` method,
+  `ask_host_settings_recovery`, whose default answers `Unavailable`; only a
+  frontend with a person at it overrides it. A frontend renders the stage it
+  is handed and returns a typed answer.
+- The choices are: inspect sizes, change the byte and entry limits, propose
+  exclusions (from an inventory row or a typed path), retry with the pending
+  changes for this launch, save them and retry, retry unchanged after the
+  source was changed externally, and cancel. Dismissal cancels. Limits and
+  exclusions may be combined. Nothing is preselected, and no limit is raised
+  or path excluded without an explicit answer.
+- **This launch only.** Pending changes are applied as a launch-scoped
+  adjustment over the resolved policy. The adjustment is held by the command
+  invocation (`HostSettingsDecisions`), keyed by agent, and is used by that
+  invocation's later launches of the same agent; it is never written and
+  never reaches another invocation.
+- **Saved.** Saving writes only the per-agent keys
+  (`agents.hostSettings.overrides.<agent>.*`) to one explicit file: global,
+  the current repo, or the session's named project, where the scope exists
+  and the caller is authorised. Storage checks the file at save time and
+  may create a missing config file. The exclusion list written is the reviewed complete
+  list, starting from the effective one. The write is planned and previewed
+  in Layer 0, re-reads the file and refuses if it changed, replaces it
+  atomically and touches no other key. A scope at which a higher layer
+  already sets the key is shown as masked with the winning layer, and does not
+  change which file wins. The explicit retry uses the approved invocation
+  adjustment even when the saved value is masked on subsequent invocations. A failed write is reported as failed and
+  the user may still retry for this launch only.
+- **Retry.** A retry repeats option resolution and the build with the same
+  run options, task and frontend. It does not repeat admission, worktree,
+  image or credential preparation and cannot deliver a task twice. The source
+  is validated again on every attempt; a second budget failure is reported
+  again with its new figures and nothing escalates automatically.
+- **Unattended.** When no decision can be asked for (headless, JSON, API,
+  worker, squad, queued), the launch fails at once with
+  `CommandError::HostSettingsBudget`: the report, the remediation inputs and
+  exit class 2. A cancelled recovery is `Aborted` (130). `--yes`, yolo and
+  agent auto-approval are not answers to this question. Recovery authority uses
+  the resolved command mode, so a headless/JSON TUI is unattended too. The
+  instance command adapter uses that same mode for prerequisite reports and
+  unattended answer profiles; it cannot block on an earlier modal review.
+  An invocation cancelled before or during diagnostics ends with 130, not a
+  budget refusal. A remote or queued
+  caller cannot supply `agents.hostSettings.*` overrides or save owner
+  configuration; its launches use the owner's frozen effective configuration.
 
 Host trees are read by trust class, never by spelling:
 
@@ -1918,8 +2106,9 @@ Host trees are read by trust class, never by spelling:
   volume, or install the skill in the global skill library). A host-owned
   root never uses pinning.
 - **Host seeds follow the security contract.** Selected links, special files,
-  hard links, files owned by another user and over-budget entries refuse the
-  launch at once (see `security.md`). The refusal names the exact entry, the
+  hard links and files owned by another user refuse the launch at once (see
+  `security.md`); a selection over its copy budget fails with the typed budget
+  report above. The refusal names the exact entry, the
   reason, and how to fix it. Only a change of identity (device and inode) or
   of size, times or link count while a file is read is retried: a host-owned
   file (for example `~/.claude.json`, which host agents rewrite constantly) is

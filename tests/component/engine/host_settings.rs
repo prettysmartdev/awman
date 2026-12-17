@@ -1,11 +1,12 @@
 //! Host configuration selection through production launch options.
 use crate::command::project::journeys::World;
+use awman::data::config::host_settings::HostCopyPolicy;
 use awman::{
     command::dispatch::Engines,
     data::session::{AgentName, Session, SessionOpenOptions},
     engine::{agent::AgentRunOptions, container::options::ResolvedContainerOptions},
 };
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::atomic::AtomicBool};
 
 #[test]
 fn settings_launch_resolves_temporary_parent_aliases() {
@@ -498,11 +499,21 @@ fn delivery_query_matches_the_project_selection_and_stages_nothing() {
     };
     let before = entries();
     assert!(!engine
-        .delivers_project_host_settings(&agent, &definition)
+        .delivers_project_host_settings(
+            &agent,
+            &definition,
+            &HostCopyPolicy::builtin_default(agent.as_str()),
+            &AtomicBool::new(false)
+        )
         .unwrap());
     fs::write(codex.join("config.toml"), "model = 'test-model'\n").unwrap();
     assert!(engine
-        .delivers_project_host_settings(&agent, &definition)
+        .delivers_project_host_settings(
+            &agent,
+            &definition,
+            &HostCopyPolicy::builtin_default(agent.as_str()),
+            &AtomicBool::new(false)
+        )
         .unwrap());
     assert_eq!(entries(), before, "the query staged files");
 }
@@ -523,7 +534,7 @@ fn custom_selection_precedes_traversal_and_selected_unsafe_entries_still_refuse(
     fs::write(source.join("settings.json"), "SEEDED-SETTINGS").unwrap();
     fs::File::create(source.join("oversized"))
         .unwrap()
-        .set_len(33 * 1024 * 1024)
+        .set_len(129 * 1024 * 1024)
         .unwrap();
     for index in 0..5001 {
         fs::write(source.join(format!("history/{index}")), "").unwrap();
@@ -568,7 +579,13 @@ fn custom_selection_precedes_traversal_and_selected_unsafe_entries_still_refuse(
     };
     let selected = definition(Some("['settings.json']"));
     engine
-        .preflight_custom_host_settings(&world.env, &selected, true)
+        .preflight_custom_host_settings(
+            &world.env,
+            &selected,
+            true,
+            &HostCopyPolicy::builtin_default(agent.as_str()),
+            &AtomicBool::new(false),
+        )
         .unwrap();
     // An invocation can relocate awman's data home independently of the
     // overlay engine snapshot. Admission must protect that actual location.
@@ -580,7 +597,13 @@ fn custom_selection_precedes_traversal_and_selected_unsafe_entries_still_refuse(
         ),
     ]);
     let error = engine
-        .preflight_custom_host_settings(&relocated, &selected, true)
+        .preflight_custom_host_settings(
+            &relocated,
+            &selected,
+            true,
+            &HostCopyPolicy::builtin_default(agent.as_str()),
+            &AtomicBool::new(false),
+        )
         .unwrap_err();
     assert!(
         error.to_string().contains("overlaps a protected directory"),
@@ -588,7 +611,12 @@ fn custom_selection_precedes_traversal_and_selected_unsafe_entries_still_refuse(
     );
     assert_eq!(engine.pending_skill_carriers(), 0);
     assert!(engine
-        .delivers_project_host_settings(&agent, &selected)
+        .delivers_project_host_settings(
+            &agent,
+            &selected,
+            &HostCopyPolicy::builtin_default(agent.as_str()),
+            &AtomicBool::new(false)
+        )
         .unwrap());
     let result = build(selected).unwrap();
     let mount = result
@@ -626,14 +654,19 @@ fn custom_selection_precedes_traversal_and_selected_unsafe_entries_still_refuse(
     let error = build(definition(Some("['settings.json/child']"))).unwrap_err();
     assert!(error.to_string().contains("must be a directory"), "{error}");
     for entry in ["oversized", "history", "link", "hardlink", "socket"] {
-        let error = build(definition(Some(&format!("['{entry}']"))))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(entry), "{entry}: {error}");
-        assert!(
-            error.contains("retry") || error.contains("regular file"),
-            "{error}"
-        );
+        let error = build(definition(Some(&format!("['{entry}']")))).unwrap_err();
+        if let awman::engine::error::EngineError::HostSettingsBudget(report) = &error {
+            assert_eq!(report.agent, "pi");
+            assert_eq!(report.root, ".pi/agent");
+            assert!(report.crossing_path.contains(entry));
+        } else {
+            let error = error.to_string();
+            assert!(error.contains(entry), "{entry}: {error}");
+            assert!(
+                error.contains("retry") || error.contains("regular file"),
+                "{error}"
+            );
+        }
         assert_eq!(engine.pending_skill_carriers(), 0);
         assert_eq!(
             fs::read_dir(world.s.tmp())
@@ -648,11 +681,24 @@ fn custom_selection_precedes_traversal_and_selected_unsafe_entries_still_refuse(
             0
         );
     }
-    let error = build(definition(None)).unwrap_err().to_string();
-    assert!(error.contains("settings.host_paths"), "{error}");
+    let error = build(definition(None)).unwrap_err();
+    match error {
+        awman::engine::error::EngineError::HostSettingsBudget(report) => {
+            // The command layer adds the custom-agent narrowing hint. The
+            // engine preserves the budget variant regardless of walk order.
+            assert_eq!(report.agent, "pi");
+            assert_eq!(report.root, ".pi/agent");
+        }
+        error => assert!(error.to_string().contains("settings.host_paths"), "{error}"),
+    }
     let empty = definition(Some("[]"));
     assert!(!engine
-        .delivers_project_host_settings(&agent, &empty)
+        .delivers_project_host_settings(
+            &agent,
+            &empty,
+            &HostCopyPolicy::builtin_default(agent.as_str()),
+            &AtomicBool::new(false)
+        )
         .unwrap());
     let result = build(empty).unwrap();
     let mount = result
@@ -661,4 +707,623 @@ fn custom_selection_precedes_traversal_and_selected_unsafe_entries_still_refuse(
         .find(|mount| mount.container_path.ends_with(".pi/agent"))
         .unwrap();
     assert_eq!(fs::read_dir(&mount.host_path).unwrap().count(), 0);
+}
+
+fn policy_session(world: &World) -> Session {
+    Session::open_at_git_root(
+        world.api.clone(),
+        world.api.clone(),
+        SessionOpenOptions {
+            env: Some(world.env.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+fn policy_project_session(world: &World, project: awman::data::project::ProjectId) -> Session {
+    use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
+    let mut session = world.tab(project, None, None);
+    let (git, store) = (world.git(), world.store());
+    ProjectSessionBinder::new(&store, &git)
+        .with_env(&world.env)
+        .pin_for_invocation(&mut session, &BindingAuthorizer::LocalOwner)
+        .unwrap();
+    session
+}
+
+#[test]
+fn default_budget_copies_large_plugin_trees_and_skills_intact() {
+    let world = World::new(
+        "engine::host_settings::default_budget_copies_large_plugin_trees_and_skills_intact",
+    );
+    let session = policy_session(&world);
+    let engines = Engines::build(&session).unwrap();
+    let project = world.create("Settings", awman::data::project::SetupSource::PrimaryRepo);
+    let named = policy_project_session(&world, project.metadata.id);
+    let named_engine = awman::engine::overlay::OverlayEngine::new(&named).unwrap();
+    for name in ["claude", "codex"] {
+        let root = format!(".{name}");
+        let source = world.s.home().join(&root);
+        fs::create_dir_all(source.join("plugins/unfamiliar-content")).unwrap();
+        fs::create_dir_all(source.join("skills/retained")).unwrap();
+        let big = source.join("plugins/unfamiliar-content/data");
+        let data = vec![0x5a; 33 * 1024 * 1024];
+        fs::write(&big, &data).unwrap();
+        fs::write(
+            source.join("skills/retained/SKILL.md"),
+            "skill stays intact",
+        )
+        .unwrap();
+        let agent = AgentName::new(name).unwrap();
+        let options = engines
+            .agent_engine
+            .build_options(&session, &agent, &AgentRunOptions::default())
+            .unwrap();
+        let launch = ResolvedContainerOptions::resolve_in(options, session.env()).unwrap();
+        let mount = launch
+            .overlays
+            .iter()
+            .find(|m| m.container_path.ends_with(&root))
+            .unwrap();
+        assert_eq!(
+            fs::read(mount.host_path.join("plugins/unfamiliar-content/data")).unwrap(),
+            data
+        );
+        assert_eq!(
+            fs::read_to_string(mount.host_path.join("skills/retained/SKILL.md")).unwrap(),
+            "skill stays intact"
+        );
+        assert_eq!(fs::read(&big).unwrap(), data, "host input changed");
+        let staged = mount.host_path.clone();
+        drop(launch);
+        assert!(!staged.exists());
+        let staged = named_engine
+            .build_scoped_profile_overlays(
+                &named,
+                &awman::engine::overlay::OverlayRequest {
+                    agent: Some(agent),
+                    definition: Some(std::sync::Arc::new(
+                        awman::engine::agent::first_party::first_party(name).unwrap(),
+                    )),
+                    ..Default::default()
+                },
+                None,
+                &[],
+                None,
+            )
+            .unwrap();
+        let mount = staged
+            .overlays
+            .iter()
+            .find(|m| m.container_path.ends_with(&root))
+            .unwrap();
+        assert_eq!(
+            fs::read(mount.host_path.join("plugins/unfamiliar-content/data")).unwrap(),
+            data
+        );
+        assert!(
+            !mount.host_path.join("skills/retained").exists(),
+            "named project must replace native host skills"
+        );
+    }
+}
+
+#[test]
+fn storage_seed_uses_the_same_policy_for_limits_exclusions_and_cancellation() {
+    use awman::data::config::host_settings::{HostCopyAdjustment, HostExcludePath};
+    use awman::engine::error::EngineError;
+    use std::sync::Arc;
+    let world = World::new("engine::host_settings::storage_seed_uses_the_same_policy_for_limits_exclusions_and_cancellation");
+    let source = world.s.home().join(".config/opencode");
+    fs::create_dir_all(source.join("plugins/leave-out")).unwrap();
+    fs::write(source.join("opencode.json"), "{}").unwrap();
+    fs::write(source.join("plugins/leave-out/big"), vec![0x42; 4096]).unwrap();
+    let session = policy_session(&world);
+    let engines = Engines::build(&session).unwrap();
+    let agent = AgentName::new("opencode-v2").unwrap();
+    let definition = awman::engine::agent::first_party::first_party("opencode-v2").unwrap();
+    let original = HostCopyPolicy::with_limits(agent.as_str(), 1024, 10, vec![]);
+    let options = |policy| AgentRunOptions {
+        host_copy: Some(Arc::new(policy)),
+        ..Default::default()
+    };
+    let failure = engines
+        .agent_engine
+        .build_options(&session, &agent, &options(original.clone()))
+        .unwrap_err();
+    let EngineError::HostSettingsBudget(report) = failure else {
+        panic!("expected typed budget, got {failure}");
+    };
+    assert_eq!(report.root, ".config/opencode");
+    assert_eq!(report.limit, 1024);
+    assert!(!report.observations_complete);
+    assert_eq!(report.policy, original);
+    assert_eq!(report.agent, agent.as_str());
+    let adjusted = original
+        .adjusted(
+            &HostCopyAdjustment {
+                exclude: Some(vec![HostExcludePath::parse(
+                    ".config/opencode/plugins/leave-out",
+                )
+                .unwrap()]),
+                ..Default::default()
+            },
+            &definition.host_settings_roots(),
+        )
+        .unwrap();
+    // A selected unsafe child is skipped before inspection, alongside its oversized sibling.
+    std::os::unix::fs::symlink("/does-not-exist", source.join("plugins/leave-out/link")).unwrap();
+    let resolved = engines
+        .agent_engine
+        .build_options(&session, &agent, &options(adjusted))
+        .unwrap();
+    let launch = ResolvedContainerOptions::resolve_in(resolved, session.env()).unwrap();
+    let mount = launch
+        .overlays
+        .iter()
+        .find(|m| m.container_path.ends_with(".config/opencode"))
+        .unwrap();
+    assert_eq!(
+        fs::read(mount.host_path.join("opencode.json")).unwrap(),
+        b"{}"
+    );
+    assert!(
+        !mount.host_path.join("plugins").exists(),
+        "empty exclusion ancestors must be pruned"
+    );
+    assert_eq!(
+        fs::metadata(source.join("plugins/leave-out/big"))
+            .unwrap()
+            .len(),
+        4096
+    );
+    let staged = mount.host_path.clone();
+    drop(launch);
+    assert!(!staged.exists());
+    let cancelled = AgentRunOptions {
+        staging_cancel: Arc::new(AtomicBool::new(true)),
+        ..options(original.clone())
+    };
+    assert!(matches!(
+        engines
+            .agent_engine
+            .build_options(&session, &agent, &cancelled),
+        Err(EngineError::HostSettingsCopyCancelled)
+    ));
+    let raised = original
+        .adjusted(
+            &HostCopyAdjustment {
+                max_bytes: Some(8192),
+                ..Default::default()
+            },
+            &definition.host_settings_roots(),
+        )
+        .unwrap();
+    let error = engines
+        .agent_engine
+        .build_options(&session, &agent, &options(raised))
+        .unwrap_err();
+    assert_ne!(
+        error.code(),
+        "host_settings_budget_exceeded",
+        "retained link must still refuse"
+    );
+}
+
+#[test]
+fn future_custom_selection_inventory_and_admission_agree() {
+    use awman::data::{
+        config::{agent_definition::load_agent_definition, host_settings::HostExcludePath},
+        fs::agent_dirs::DefinitionScope,
+        host_settings_report::{InventoryBounds, InventoryStop},
+    };
+    use awman::engine::{
+        agent::custom::convert,
+        overlay::{OverlayEngine, OverlayRequest},
+    };
+    use std::sync::Arc;
+    let world =
+        World::new("engine::host_settings::future_custom_selection_inventory_and_admission_agree");
+    let path = world.s.work().join("future42.toml");
+    fs::write(&path, "schema=1\ndisplay_name='Future'\n[run]\ncommand=['future42']\n[image]\ninstall=['true']\n[settings]\nhost_dir='.future-layout'\nhost_paths=['rules/deny','bundle']\n").unwrap();
+    let definition = convert(
+        &load_agent_definition(&path).unwrap(),
+        "future42",
+        DefinitionScope::Global,
+    );
+    let agent = AgentName::new("future42").unwrap();
+    let source = world.s.home().join(".future-layout");
+    fs::create_dir_all(source.join("rules")).unwrap();
+    fs::create_dir_all(source.join("bundle/unsafe")).unwrap();
+    fs::write(source.join("rules/deny"), "deny").unwrap();
+    fs::write(source.join("bundle/keep"), "retained").unwrap();
+    fs::File::create(source.join("bundle/unsafe/oversized"))
+        .unwrap()
+        .set_len(1024 * 1024)
+        .unwrap();
+    std::os::unix::fs::symlink("/outside", source.join("rules/unapproved-link")).unwrap();
+    std::os::unix::fs::symlink("/outside", source.join("bundle/unsafe/link")).unwrap();
+    plant_socket(&world.s, &source.join("bundle/unsafe/socket"));
+    let session = policy_session(&world);
+    let engine = OverlayEngine::new(&session).unwrap();
+    let policy = HostCopyPolicy::with_limits(
+        agent.as_str(),
+        20,
+        8,
+        vec![HostExcludePath::parse(".future-layout/bundle/unsafe").unwrap()],
+    );
+    engine
+        .preflight_custom_host_settings(
+            &world.env,
+            &definition,
+            true,
+            &policy,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert!(matches!(
+        engine.preflight_custom_host_settings(
+            &world.env,
+            &definition,
+            true,
+            &policy,
+            &AtomicBool::new(true)
+        ),
+        Err(awman::engine::error::EngineError::HostSettingsCopyCancelled)
+    ));
+    assert!(engine
+        .delivers_project_host_settings(&agent, &definition, &policy, &AtomicBool::new(false))
+        .unwrap());
+    assert!(matches!(
+        engine.delivers_project_host_settings(&agent, &definition, &policy, &AtomicBool::new(true)),
+        Err(awman::engine::error::EngineError::HostSettingsCopyCancelled)
+    ));
+    let cancel = AtomicBool::new(false);
+    let inspect = |level: &Path, bounds, cancelled: &AtomicBool| {
+        engine.host_settings_inventory(awman::engine::overlay::HostSettingsInventory {
+            env: &world.env,
+            definition: &definition,
+            project: true,
+            policy: &policy,
+            level,
+            bounds,
+            cancelled,
+        })
+    };
+    let full = inspect(
+        Path::new(".future-layout"),
+        InventoryBounds::INTERACTIVE,
+        &cancel,
+    )
+    .unwrap();
+    assert!(full.complete);
+    assert_eq!(full.total_bytes, 12);
+    assert_eq!(full.total_entries, 4);
+    assert_eq!(
+        full.rows.iter().map(|row| row.bytes).sum::<u64>(),
+        full.total_bytes
+    );
+    assert!(full
+        .largest_files
+        .iter()
+        .all(|row| !row.path.contains("unsafe")));
+    let partial = inspect(
+        Path::new(".future-layout"),
+        InventoryBounds {
+            max_entries: 1,
+            ..InventoryBounds::INTERACTIVE
+        },
+        &cancel,
+    )
+    .unwrap();
+    assert!(!partial.complete);
+    assert_eq!(partial.stopped, Some(InventoryStop::Entries));
+    assert!(partial.total_bytes <= full.total_bytes);
+    for (bounds, cancelled, expected) in [
+        (
+            InventoryBounds {
+                max_depth: 1,
+                ..InventoryBounds::INTERACTIVE
+            },
+            false,
+            InventoryStop::Depth,
+        ),
+        (
+            InventoryBounds {
+                deadline: std::time::Duration::ZERO,
+                ..InventoryBounds::INTERACTIVE
+            },
+            false,
+            InventoryStop::Deadline,
+        ),
+        (InventoryBounds::INTERACTIVE, true, InventoryStop::Cancelled),
+    ] {
+        let partial = inspect(
+            Path::new(".future-layout"),
+            bounds,
+            &AtomicBool::new(cancelled),
+        )
+        .unwrap();
+        assert!(!partial.complete);
+        assert_eq!(partial.stopped, Some(expected));
+        assert!(partial.total_bytes <= full.total_bytes);
+    }
+    let drill = inspect(
+        Path::new(".future-layout/bundle"),
+        InventoryBounds::INTERACTIVE,
+        &cancel,
+    )
+    .unwrap();
+    assert!(drill.complete);
+    assert_eq!(drill.total_bytes, 8);
+    assert_eq!(drill.rows.len(), 1);
+    let build = |policy| {
+        engine.build_scoped_profile_overlays(
+            &session,
+            &OverlayRequest {
+                agent: Some(agent.clone()),
+                definition: Some(Arc::new(definition.clone())),
+                host_copy: Some(Arc::new(policy)),
+                ..Default::default()
+            },
+            None,
+            &[],
+            None,
+        )
+    };
+    let staged = build(policy.clone()).unwrap();
+    let mount = &staged.overlays[0];
+    assert_eq!(
+        fs::read(mount.host_path.join("rules/deny")).unwrap(),
+        b"deny"
+    );
+    assert_eq!(
+        fs::read(mount.host_path.join("bundle/keep")).unwrap(),
+        b"retained"
+    );
+    assert!(!mount.host_path.join("bundle/unsafe").exists());
+    assert!(!mount.host_path.join("rules/unapproved-link").exists());
+    let root = mount.host_path.clone();
+    drop(staged);
+    assert!(!root.exists());
+    // All positive selections excluded: no opening the unsafe ancestors and no delivery.
+    let empty = HostCopyPolicy::with_limits(
+        agent.as_str(),
+        1,
+        1,
+        vec![
+            HostExcludePath::parse(".future-layout/rules/deny").unwrap(),
+            HostExcludePath::parse(".future-layout/bundle").unwrap(),
+        ],
+    );
+    assert!(!engine
+        .delivers_project_host_settings(&agent, &definition, &empty, &AtomicBool::new(false))
+        .unwrap());
+    let staged = build(empty).unwrap();
+    assert_eq!(
+        fs::read_dir(&staged.overlays[0].host_path).unwrap().count(),
+        0
+    );
+    // Excluding the complete root succeeds even if it becomes a selected symlink.
+    fs::rename(&source, source.with_extension("original")).unwrap();
+    std::os::unix::fs::symlink("/outside", &source).unwrap();
+    let empty = HostCopyPolicy::with_limits(
+        agent.as_str(),
+        1,
+        1,
+        vec![HostExcludePath::parse(".future-layout").unwrap()],
+    );
+    engine
+        .preflight_custom_host_settings(
+            &world.env,
+            &definition,
+            true,
+            &empty,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert!(!engine
+        .delivers_project_host_settings(&agent, &definition, &empty, &AtomicBool::new(false))
+        .unwrap());
+    assert!(build(empty).is_ok());
+}
+
+#[test]
+fn multiple_roots_each_have_one_budget_and_entry_failures_are_typed() {
+    use awman::data::host_settings_report::BudgetDimension;
+    use awman::engine::{
+        agent::definition::SettingsMount,
+        error::EngineError,
+        overlay::{OverlayEngine, OverlayRequest},
+    };
+    use std::sync::Arc;
+    let world = World::new(
+        "engine::host_settings::multiple_roots_each_have_one_budget_and_entry_failures_are_typed",
+    );
+    let session = policy_session(&world);
+    let engine = OverlayEngine::new(&session).unwrap();
+    let agent = AgentName::new("future42").unwrap();
+    let mut definition = awman::engine::agent::first_party::first_party("codex").unwrap();
+    definition.name = agent.to_string();
+    definition.host_settings = None;
+    definition.skills_mount = None;
+    definition.settings_mount = SettingsMount::Direct(".future-a".into());
+    definition.extra_settings_mounts = vec![".future-b".into()];
+    definition.session_storage_dirs.clear();
+    for root in [".future-a", ".future-b"] {
+        fs::create_dir_all(world.s.home().join(root)).unwrap();
+        fs::write(world.s.home().join(root).join("one"), "12345678").unwrap();
+    }
+    assert_eq!(
+        definition.host_settings_roots(),
+        vec![".future-a", ".future-b"]
+    );
+    let build = |bytes, entries| {
+        engine.build_scoped_profile_overlays(
+            &session,
+            &OverlayRequest {
+                agent: Some(agent.clone()),
+                definition: Some(Arc::new(definition.clone())),
+                host_copy: Some(Arc::new(HostCopyPolicy::with_limits(
+                    agent.as_str(),
+                    bytes,
+                    entries,
+                    vec![],
+                ))),
+                ..Default::default()
+            },
+            None,
+            &[],
+            None,
+        )
+    };
+    let staged = build(8, 1).unwrap();
+    assert_eq!(staged.overlays.len(), 2);
+    for mount in &staged.overlays {
+        assert_eq!(fs::read(mount.host_path.join("one")).unwrap(), b"12345678");
+    }
+    drop(staged);
+    fs::write(world.s.home().join(".future-a/two"), "12345678").unwrap();
+    let EngineError::HostSettingsBudget(bytes) = build(8, 10).unwrap_err() else {
+        panic!("expected byte failure");
+    };
+    assert_eq!(bytes.dimension, BudgetDimension::Bytes);
+    assert_eq!(bytes.observed_bytes, 16);
+    assert_eq!(bytes.root, ".future-a");
+    let EngineError::HostSettingsBudget(entries) = build(100, 1).unwrap_err() else {
+        panic!("expected entry failure");
+    };
+    assert_eq!(entries.dimension, BudgetDimension::Entries);
+    assert_eq!(entries.observed_entries, 2);
+    fs::create_dir_all(world.s.home().join(".future-a/many")).unwrap();
+    for index in 0..12 {
+        fs::write(world.s.home().join(format!(".future-a/many/{index}")), "").unwrap();
+    }
+    let EngineError::HostSettingsBudget(entries) = build(100, 6).unwrap_err() else {
+        panic!("expected entry failure for the selected subtree");
+    };
+    assert_eq!(entries.dimension, BudgetDimension::Entries);
+    assert_eq!(entries.limit, 6);
+    assert_eq!(entries.observed_entries, 7);
+    assert_eq!(
+        fs::read(world.s.home().join(".future-a/one")).unwrap(),
+        b"12345678"
+    );
+}
+
+#[test]
+fn policy_save_scopes_use_atomic_config_updates_and_show_masking() {
+    use awman::data::config::{
+        effective::{EffectiveConfig, Layer},
+        fields::FileKind,
+        file::ConfigFile,
+        host_settings::{HostCopyAdjustment, HostCopySavePlan, HostCopySaveScope, HostExcludePath},
+        overrides::ConfigOverrides,
+    };
+    use awman::data::project::SetupSource;
+    let world = World::new(
+        "engine::host_settings::policy_save_scopes_use_atomic_config_updates_and_show_masking",
+    );
+    let record = world.create("Settings scopes", SetupSource::PrimaryRepo);
+    let named = policy_project_session(&world, record.metadata.id);
+    let adjustment = HostCopyAdjustment {
+        max_bytes: Some(256 * 1024 * 1024),
+        max_entries: Some(9000),
+        exclude: Some(vec![
+            HostExcludePath::parse(".codex/plugins/unfamiliar").unwrap()
+        ]),
+    };
+    let config = named.effective_config();
+    let mut layers = config.layers().clone();
+    layers.set = ConfigOverrides::parse_set_args(&[
+        "agents.hostSettings.overrides.codex.maxBytes=512MiB".into(),
+    ])
+    .unwrap();
+    let config =
+        EffectiveConfig::resolve(layers, config.flags().clone(), config.env().clone()).unwrap();
+    let scopes =
+        HostCopySavePlan::scopes(&config, Some(named.git_root()), "codex", &adjustment).unwrap();
+    assert_eq!(
+        scopes.iter().map(|scope| scope.scope).collect::<Vec<_>>(),
+        vec![
+            HostCopySaveScope::Repo,
+            HostCopySaveScope::Project,
+            HostCopySaveScope::Global
+        ]
+    );
+    for scope in scopes {
+        assert!(scope
+            .masked_by
+            .iter()
+            .any(|(key, layer)| key.ends_with("maxBytes") && *layer == Layer::Set));
+        let plan = HostCopySavePlan::prepare(
+            &config,
+            Some(named.git_root()),
+            "codex",
+            &adjustment,
+            scope.scope,
+        )
+        .unwrap();
+        plan.apply().unwrap();
+        let kind = match scope.scope {
+            HostCopySaveScope::Repo => FileKind::Repo,
+            HostCopySaveScope::Global => FileKind::Global,
+            HostCopySaveScope::Project => FileKind::Project,
+        };
+        let saved = ConfigFile::load(&scope.path, kind).unwrap();
+        let entry = &saved
+            .agents
+            .unwrap()
+            .host_settings
+            .unwrap()
+            .overrides
+            .unwrap()["codex"];
+        assert_eq!(entry.max_bytes.as_ref().unwrap().bytes(), 256 * 1024 * 1024);
+        assert_eq!(
+            entry.exclude.as_ref().unwrap(),
+            &[".codex/plugins/unfamiliar"]
+        );
+    }
+    let current = policy_project_session(&world, record.metadata.id);
+    let plan = HostCopySavePlan::prepare(
+        &current.effective_config(),
+        Some(current.git_root()),
+        "codex",
+        &adjustment,
+        HostCopySaveScope::Project,
+    )
+    .unwrap();
+    let store = world.store();
+    let before = world.record(record.metadata.id);
+    store
+        .update_settings(before.metadata.id, &before.revision, &mut |document| {
+            document["agents"]["default"] = serde_json::json!("claude");
+            Ok(())
+        })
+        .unwrap();
+    assert!(plan.apply().is_err());
+    assert_eq!(
+        world
+            .record(record.metadata.id)
+            .settings
+            .agents
+            .unwrap()
+            .default
+            .as_deref(),
+        Some("claude")
+    );
+    let owned = world.create("Owned settings", SetupSource::Project);
+    let owned = policy_project_session(&world, owned.metadata.id);
+    let scopes = HostCopySavePlan::scopes(
+        &owned.effective_config(),
+        Some(owned.git_root()),
+        "codex",
+        &adjustment,
+    )
+    .unwrap();
+    assert_eq!(
+        scopes.iter().map(|scope| scope.scope).collect::<Vec<_>>(),
+        vec![HostCopySaveScope::Project, HostCopySaveScope::Global]
+    );
 }

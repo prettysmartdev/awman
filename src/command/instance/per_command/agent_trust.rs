@@ -14,7 +14,7 @@ impl AgentTrustFrontend for InstanceCommandFrontend {
         review: &AgentTrustReview,
         prompt: &Prompt<TrustDecision>,
     ) -> Result<TrustDecision, CommandError> {
-        if self.is_headless_cli() {
+        if self.is_headless_invocation() {
             return Err(crate::command::commands::agent_trust::untrusted_error(
                 review,
             ));

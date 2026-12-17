@@ -266,6 +266,9 @@ impl WorkflowAgent {
 
 /// What every workflow of one invocation is admitted against.
 pub(crate) struct WorkflowAdmission<'a> {
+    host_settings: crate::command::launch::HostSettingsDecisions,
+    cancel: Option<&'a tokio_util::sync::CancellationToken>,
+    recovery: crate::command::launch::RecoveryContext,
     session: &'a Session,
     flags: &'a ExecWorkflowCommandFlags,
     engines: &'a Engines,
@@ -308,6 +311,12 @@ impl<'a> WorkflowAdmission<'a> {
             flags,
             engines,
             profiles,
+            host_settings: Default::default(),
+            cancel: None,
+            recovery: crate::command::launch::RecoveryContext::workflow(
+                session,
+                flags.non_interactive,
+            ),
             access: WorkflowAccess::new(session, flags, access),
             default_agent: config.agent(),
             overlays: parse_cli_overlays(session, &flags.overlay)?,
@@ -654,12 +663,62 @@ impl<'a> WorkflowAdmission<'a> {
                 collected.include_all_skills,
                 &collected.named_skills,
             )?;
-            if agent.settings_profile.is_none() {
-                self.engines.overlay_engine.preflight_custom_host_settings(
-                    self.session.env(),
-                    &definition,
-                    self.session.project_membership().is_some(),
-                )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_host_settings(
+        mut self,
+        decisions: &crate::command::launch::HostSettingsDecisions,
+        cancel: &'a tokio_util::sync::CancellationToken,
+        squad: bool,
+    ) -> Self {
+        self.host_settings = decisions.clone();
+        self.cancel = Some(cancel);
+        self.recovery = crate::command::launch::RecoveryContext::workflow(
+            self.session,
+            squad || self.flags.non_interactive,
+        );
+        self
+    }
+
+    /// Run once per distinct unprofiled agent, after trust and admission,
+    /// outside the frontend lock and the generated-workflow repair budget.
+    pub(crate) async fn check_host_settings(
+        &self,
+        agents: &[WorkflowAgent],
+    ) -> Result<(), CommandError> {
+        let admitted = self.admitted_definitions();
+        let mut checked = HashSet::new();
+        for agent in agents {
+            if agent.settings_profile.is_some() || !checked.insert(&agent.agent) {
+                continue;
+            }
+            let Some(resolved) = admitted.get(&agent.agent) else {
+                continue;
+            };
+            let definition = resolved.definition();
+            let policy = self.host_settings.policy_for(
+                self.engines,
+                self.session,
+                &agent.agent,
+                &definition,
+            )?;
+            let recovery = crate::command::launch::host_settings_recovery::HostSettingsRecovery {
+                engines: self.engines,
+                session: self.session,
+                agent: &agent.agent,
+                definition,
+                decisions: &self.host_settings,
+                context: self.recovery,
+                cancel: self.cancel,
+                after_retry: false,
+            };
+            if let Some(report) = recovery.preflight(policy).await? {
+                // Interactive workflows ask at the build, never during admission.
+                if !self.recovery.authority.may_ask {
+                    return Err(recovery.unattended(*report).await);
+                }
             }
         }
         Ok(())

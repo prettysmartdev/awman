@@ -754,8 +754,8 @@ proof, at startup and before a project mutation or deletion:
   credential files. Unknown host entries are not settings: exclude them before inspection
   or traversal, rather than maintaining runtime filename exclusions. Never mount live
   host settings as a fallback or silently replace unreadable policy with empty settings.
-  Selected symlinks, special files, hard links, entries another user owns and over-budget
-  files refuse the launch. Files a container can write (a repository's selected skills) are
+  Selected symlinks, special files, hard links, entries another user owns and a selection
+  over its copy budget refuse the launch. Files a container can write (a repository's selected skills) are
   pinned only in an awman-owned directory, never beside the source; where pinning needs one
   filesystem (macOS `linkat` into `<data home>/tmp`), a repository on another volume is
   refused with the fix rather than read unpinned.
@@ -775,12 +775,60 @@ proof, at startup and before a project mutation or deletion:
   without reading it. Custom-agent admission validates selected input before image
   preparation without staging it, and staging rechecks the mutable source.
   Selection is shared by staging, session-storage seeding and queued admission.
-  Everything selected keeps the entry
-  and byte limits and every file check; a selected link, special file, hard link, foreign-owned
+  Everything selected keeps the copy
+  budgets and every file check; a selected link, special file, hard link, foreign-owned
   entry or over-budget tree still refuses the launch, naming the entry and the remedy (remove
   it, or select a narrower path). awman never guesses a provider's layout, never truncates a
   selected tree, and unknown content inside a selected subtree must fail validation, not be
   guessed to be runtime state. Copies never write back to the host.
+- Host settings copy budgets and exclusions are explicit, finite configuration
+  (`agents.hostSettings.*`, `design.md` "Host settings delivery"), never a way around the copy
+  contract:
+  - **Budgets are ceilings, not approvals.** The byte budget defaults to 128 MiB and the entry
+    budget to 5,000, per settings root; both are always finite (at most 64 GiB and 1,000,000
+    entries) and there is no unlimited value. Raising one changes only how much may be copied.
+    Link, special-file, hard-link, ownership, credential, deny-list, protected-directory and
+    platform refusals are unchanged at any budget, and a budget failure is never used to report
+    or recover from one of them. Each attempt validates the source again; a budget approved
+    after an inventory authorizes nothing that a later check refuses.
+  - **Exclusions only narrow.** An exclusion is a literal, validated HOME-relative path at or
+    below one of the launched agent's declared settings roots. It is applied as selection,
+    before the entry is opened, inspected, counted or traversed, so an excluded link, socket or
+    oversized tree cannot affect the launch and is never read. It cannot select anything the
+    definition (or an approved `settings.host_paths` list) did not, cannot undo a mandatory
+    credential or deny-list exclusion, and does not suppress generated credential or trust
+    material, delivered project skills or launch-policy validation of the resulting settings.
+    An exclusion may remove plugins, credentials or restrictive rules (including `deny` rules)
+    from the copy: it is the user's explicit choice, every surface that proposes one says so,
+    and awman never proposes, preselects or applies one because of a name or a size.
+  - **Complete or refused.** Every entry that remains selected is copied in full or the launch
+    is refused. There is no truncation, no omission of oversized files, no automatic deletion
+    of host data and no live host mount, on any path including recovery. A failed, unstable,
+    cancelled or out-of-space copy leaves no partial settings tree: staging is private, owned
+    by a guard and removed, and bytes from a failed attempt never remain in an accepted copy.
+  - **Streaming keeps the stable-file contract.** A large file is copied with a fixed working
+    buffer and the same checks as the buffered reader: no-follow open relative to a held
+    directory, regular file, same device and inode, owned by the host user, singly linked,
+    and unchanged size and times after the transfer, with the same bounded rereads. The bytes
+    written are verified against the size checked.
+  - **Diagnostics read metadata only.** The size inventory uses the same selection and
+    no-follow traversal as the copy, never opens file contents, never visits an excluded entry,
+    is bounded in entries, depth, output and time, and reports lower bounds as such. Paths are
+    shown with control characters replaced. Reports and suggested commands never contain file
+    contents, credentials, environment values or prompt text.
+  - **Decisions need authority.** Only an explicit answer or explicit effective configuration
+    raises a budget or excludes a path. `--yes`, yolo, agent auto-approval and unattended
+    defaults do not; without a decision the launch fails with `host_settings_budget_exceeded`
+    (exit 2) and does not wait for input. Configuration is written only by the local owner,
+    only to the file they chose, and only the per-agent host-settings keys. A remote, pushed or
+    queued caller cannot supply `agents.hostSettings.*` overrides, cannot save configuration
+    through recovery, and cannot use an exclusion or a budget to gain host-settings delivery
+    that frozen-input admission refuses: admission and revalidation use the policy resolved
+    from the owner's frozen effective configuration. The host that performs the copy evaluates
+    the policy; an interactive choice never creates a second read of host files elsewhere.
+  - **Repository trust.** These keys have repository-level trust, like `agents.flags`: a repo
+    or project file may raise a budget or exclude a host path for launches in that repository.
+    Effective configuration output shows the value and the layer that set it.
 - Agent settings remain writable directory mounts so atomic config replacement
   works. A selected read-only skills directory may nest inside an owned private
   settings directory through a typed, exact mount-pair exception; arbitrary

@@ -1,3 +1,8 @@
+use crate::command::launch::{BufferedLaunchReports, LaunchReports};
+use crate::data::agent_policy::ResolvedAgentPolicy;
+use crate::data::host_settings_recovery::{HostSettingsRecoveryAnswer, HostSettingsRecoveryPrompt};
+use crate::data::launch_metadata::LaunchFacts;
+use crate::data::workspace::WorkspaceAccess;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::ExecWorkflowCommandFrontend;
@@ -30,6 +35,13 @@ impl SharedWorkflowFrontend {
         operation: impl FnOnce(&mut dyn ExecWorkflowCommandFrontend) -> T,
     ) -> T {
         operation(self.lock().unwrap().as_mut())
+    }
+
+    pub(crate) fn launch_reports(&self) -> WorkflowLaunchReports {
+        WorkflowLaunchReports {
+            shared: self.clone(),
+            buffer: BufferedLaunchReports::default(),
+        }
     }
 
     pub(crate) fn set_pty_active(&self, active: bool) {
@@ -173,4 +185,45 @@ impl UserMessageSink for PrelaunchReporter {
     }
 
     fn replay_queued(&mut self) {}
+}
+
+/// Workflow steps buffer reports while building. Flush them before each
+/// question, then ask through the same shared frontend as the leader.
+pub(crate) struct WorkflowLaunchReports {
+    shared: SharedWorkflowFrontend,
+    buffer: BufferedLaunchReports,
+}
+
+impl WorkflowLaunchReports {
+    pub(crate) fn replay(self) {
+        self.shared.with(|frontend| self.buffer.replay(frontend));
+    }
+}
+
+impl UserMessageSink for WorkflowLaunchReports {
+    fn write_message(&mut self, message: UserMessage) {
+        self.buffer.write_message(message);
+    }
+    fn replay_queued(&mut self) {}
+}
+
+impl LaunchReports for WorkflowLaunchReports {
+    fn report_workspace_access(&mut self, access: WorkspaceAccess, step: Option<&str>) {
+        self.buffer.report_workspace_access(access, step);
+    }
+    fn report_agent_policy(&mut self, policy: ResolvedAgentPolicy, step: Option<&str>) {
+        self.buffer.report_agent_policy(policy, step);
+    }
+    fn report_launch(&mut self, facts: LaunchFacts) {
+        self.buffer.report_launch(facts);
+    }
+    fn ask_host_settings_recovery(
+        &mut self,
+        prompt: &HostSettingsRecoveryPrompt,
+    ) -> Result<HostSettingsRecoveryAnswer, CommandError> {
+        self.shared.with(|frontend| {
+            std::mem::take(&mut self.buffer).replay(frontend);
+            frontend.ask_host_settings_recovery(prompt)
+        })
+    }
 }

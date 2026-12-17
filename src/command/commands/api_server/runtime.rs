@@ -999,6 +999,7 @@ pub fn run_setup_error_result(setup_error: Option<&serde_json::Value>) -> String
             code: auth_code.unwrap_or(failure_codes::SETUP_FAILED).into(),
             message: message.into(),
             step: None,
+            details: None,
         }),
         error: Some("setup_error".into()),
         error_status: Some(409),

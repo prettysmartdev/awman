@@ -156,6 +156,7 @@ mod refusal_body_tests {
             code: "invalid_flag_value".into(),
             exit_code: 2,
             message: "invalid --set".into(),
+            details: None,
         });
         let body: serde_json::Value = serde_json::from_str(&super::refusal_body(
             start.code(),

@@ -45,5 +45,15 @@
   {
     "kind": "mount_scope",
     "value": "mount_current_dir_only"
+  },
+  {
+    "kind": "host_settings_sizes",
+    "value": {
+      "ToggleExclude": 0
+    }
+  },
+  {
+    "kind": "host_settings_exclusions",
+    "value": "Add"
   }
 ]

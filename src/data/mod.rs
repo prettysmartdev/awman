@@ -115,3 +115,6 @@ pub mod automation_store;
 pub mod project;
 
 pub mod skill_warning;
+
+pub mod host_settings_recovery;
+pub mod host_settings_report;

@@ -772,6 +772,9 @@ Keep custom helper files within the supported customization directories, or
 provide them with an explicit directory overlay. Unsafe or oversized selected
 configuration fails the launch with the affected settings path; awman does not
 drop that configuration or fall back to mounting the live host directory.
+Each agent's settings directory is copied up to a limit of **128 MiB and
+5,000 files and folders** by default. A directory over the limit is never
+partly copied; see [When host settings are too large](#when-host-settings-are-too-large).
 Secure host-settings copying currently requires Unix. On Windows, an existing
 host settings directory is refused; missing settings start empty. Cursor's
 no-host-seed behavior is unchanged.
@@ -1233,9 +1236,55 @@ The token value is never shown in displayed container commands; the mounted `~/.
 
 `env()` overlays pass named host variables into the agent container. Automatically delivered host settings use private copies; changes inside the container are discarded when the execution ends. Account credentials in those copies remain secrets. Explicit directory overlays have their own mount permissions.
 
-awman never follows or copies links when it makes these copies. If a selected entry in an agent's host settings directory is a symbolic link, a special file or a hard link, or the directory has too many entries or is too large, the launch is refused before the container starts. The error names the entry and the fix: replace a link with a regular file (for example, copy the link target in its place) or remove it, or remove unneeded files from an oversized directory, then retry. A settings file that the host agent rewrites while awman copies it, such as `~/.claude.json`, is read again a few times before awman gives up and asks you to retry once that program is idle.
+awman never follows or copies links when it makes these copies. If a selected entry in an agent's host settings directory is a symbolic link, a special file or a hard link, the launch is refused before the container starts. The error names the entry and the fix: replace a link with a regular file (for example, copy the link target in its place) or remove it, then retry. A directory over the copy limits is handled separately; see [When host settings are too large](#when-host-settings-are-too-large). A settings file that the host agent rewrites while awman copies it, such as `~/.claude.json`, is read again a few times before awman gives up and asks you to retry once that program is idle.
 
 For Codex container launches, awman sets `CODEX_SQLITE_HOME` and a `sqlite_home` CLI override to the private directory, so a host `config.toml` setting cannot redirect the database outside that directory. The directory is removed after the container or microVM exits. File-backed `auth.json` is also copied separately for each execution; session changes do not update host credentials.
+
+### When host settings are too large
+
+awman copies an agent's selected host settings into every session and never copies part of them. Each settings directory (for example `~/.codex` or `~/.claude`) has a **byte limit, 128 MiB by default**, and an **entry limit, 5,000 files and folders by default**. The same limits, refusal and recovery apply to every built-in and [custom agent](15-custom-agents.md#host-settings-copy-limits-and-exclusions). Plugin caches and other large folders count when the agent's selection includes them, so a directory that grows over time can eventually cross a limit.
+
+A launch over a limit stops before any agent starts. The message names the agent, the settings directory, which limit was crossed, the key and layer that set it, and the commands that fix it. The path where counting stopped is context only; it is not necessarily the cause. In the TUI, in the interactive CLI and in a CLI relayed through the daemon, awman instead opens a recovery question and continues your command from the same point once you choose. Your task, flags and options are kept.
+
+| Key | Choice |
+|---|---|
+| `s` | Show what uses the space, one folder level at a time, largest first |
+| `l` | Change the byte and entry limits (a complete measurement adds 25% headroom before rounding, a partial measurement suggests doubling the exceeded limit, both capped at the allowed maximum) |
+| `x` | Choose paths to leave out of the copy |
+| `o` | Retry once with these changes, writing nothing (offered when there are changes) |
+| `v` | Save for this agent and retry (offered when there are changes and a file you may write) |
+| `r` | Retry without changes |
+| Esc | Cancel the launch (exit 130); nothing is written |
+
+Nothing is chosen for you: no path is preselected, and awman never raises a limit by itself. A second failure after a retry returns to the overview, says the retry was refused too, and shows the new figures with your changes kept.
+
+During a slow size check, Esc stops measuring and returns to the overview with the counts so far. Ctrl-C cancels the launch.
+
+An empty answer to a limit question keeps the current value, also after a mistyped one. A path to leave out can be typed as the views show it, such as `~/.codex/plugins/cache/`. On the save review, Enter saves and `n` or Esc goes back without writing.
+
+**One launch or saved.** `o` applies your changes to this launch, and to later steps of the same command, and writes nothing. `v` asks where to save: the global file, this repository, or the named project, each with its file path, and shows the exact keys before writing. Only that agent's `agents.hostSettings.overrides.<agent>` keys are written. A scope a higher layer overrides is offered as `overridden by <layer>`, and the retry uses your chosen values. The higher layer still wins on future commands. A project with project-owned setup has no repository choice. A saved value applies to every later launch in its scope, so choose the narrowest one that fits. See [Host settings limits](07-configuration.md#host-settings-limits) for keys and precedence.
+
+**Leaving paths out.** An excluded path is not copied into the session. Only paths you exclude are omitted, and nothing is deleted from your computer. Excluded paths may hold plugins, credentials or permission rules, and awman cannot tell which: leaving them out can remove plugins or sign-in from the session, or restrictions your host agent normally enforces there. An exclusion never removes awman's own launch-policy checks. Prefer excluding what you know is a regenerable cache.
+
+**Cost of raising a limit.** Selected settings are copied for each launch of that agent, for each settings directory, and removed when the session ends. Larger copies take longer to start and need temporary disk space for each running session. For agents with multiple settings roots, recovery shows their combined file-byte budget and the sum of observed sizes; observations remain lower bounds when other roots are unmeasured. Generated files and temporary overhead need additional space. Excluding a cache is usually cheaper than a bigger limit.
+
+```sh
+# One launch, built-in agent: raise the limit
+awman exec prompt "update the changelog" --agent codex \
+  --set agents.hostSettings.overrides.codex.maxBytes=256MiB
+
+# One launch: leave a cache out (this list replaces any saved list)
+awman chat --agent claude \
+  --set agents.hostSettings.overrides.claude.exclude=.claude/plugins/cache
+
+# Save the same choices
+awman config set agents.hostSettings.overrides.codex.maxBytes 256MiB
+awman config set agents.hostSettings.overrides.claude.exclude .claude/plugins/cache
+```
+
+Some users reported getting past this error by deleting a plugin cache directory on the host. That is a reported workaround, not a guaranteed safe repair: the directory may hold plugins your agent expects, and awman does not recommend deleting host files. Excluding the path leaves your host files untouched.
+
+In unattended runs (`--headless`, `--json`, the API, workers, squad runs and queued jobs) awman never asks: the launch fails with exit code 2 and the commands to fix it. See [Host settings copy limits in automation](09-api-and-remote-mode.md#host-settings-copy-limits-in-automation). `--yes`, yolo and auto-approval never raise a limit or exclude a path.
 
 ### Host settings injection
 

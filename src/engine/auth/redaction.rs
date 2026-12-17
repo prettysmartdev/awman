@@ -776,6 +776,7 @@ mod tests {
                     code: "error".into(),
                     message: secret.into(),
                     step: None,
+                    details: None,
                 }),
                 data: Some(json!({secret:secret})),
                 ..Default::default()

@@ -38,10 +38,12 @@ pub(crate) fn configure_claude_settings(tmp_root: &Path, yolo: bool) -> Result<(
     // Inject (or update) settings.json to suppress LSP banner and optionally
     // grant yolo bypass-permissions.
     let settings_path = tmp_root.join("settings.json");
-    let mut settings: serde_json::Value = if settings_path.exists() {
-        serde_json::from_slice(&std::fs::read(&settings_path)?).map_err(std::io::Error::other)?
-    } else {
-        serde_json::json!({})
+    // The anchored config reader keeps a separate 4 MiB parsing bound.
+    // Raising a streaming copy budget must not raise this allocation limit.
+    let mut settings: serde_json::Value = match crate::data::fs::config_file::read_config_file_within(tmp_root, &settings_path)
+        .map_err(|e| std::io::Error::other(format!("settings.json transformation requires a stable regular config of at most 4 MiB (independent of the copy budget): {e}")))? {
+        Some(text) => serde_json::from_str(&text).map_err(std::io::Error::other)?,
+        None => serde_json::json!({}),
     };
     if !settings.is_object() {
         return Err(std::io::Error::other(

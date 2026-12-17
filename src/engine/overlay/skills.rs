@@ -64,7 +64,8 @@ impl OverlayEngine {
             };
         };
         if check.project && check.delivers_files {
-            for settings in agent_settings::settings_relatives(definition) {
+            for source in definition.settings_sources() {
+                let settings = source.relative();
                 if Path::new(settings).starts_with(skills) {
                     return Err(EngineError::SkillDestinationConflict {
                         agent: agent.to_string(),

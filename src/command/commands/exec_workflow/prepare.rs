@@ -697,6 +697,7 @@ impl ExecWorkflowCommand {
             };
             let proxy = shared.clone();
             let factory = CommandLayerFactory {
+                host_settings: self.host_settings.clone(),
                 cancel: cancel.clone(),
                 settings_profile: settings_profile.cloned(),
                 profiles: Default::default(),

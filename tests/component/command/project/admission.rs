@@ -12,7 +12,7 @@ use awman::{
         session_manager::SessionManager,
     },
 };
-use std::sync::Arc;
+use std::sync::{atomic::AtomicBool, Arc};
 
 fn fixture(
     s: &awman_test_support::TestSandbox,
@@ -161,21 +161,46 @@ async fn target_enqueue_restart_dequeue_and_replay_checks_use_the_sealed_plan() 
         .unwrap();
     // Reopened session and journal model a restart before the first dequeue.
     let restored = target_seed(&api.engines, &policy, project, None, None).unwrap();
-    let admitted = dequeue(&restored, &api.engines, &policy, &cmd)
-        .unwrap()
-        .unwrap();
+    // Cancellation during revalidation must not consume the one-shot job.
+    let stopped = dequeue(
+        &restored,
+        &api.engines,
+        &policy,
+        &cmd,
+        &AtomicBool::new(true),
+    );
+    assert!(matches!(
+        stopped,
+        Err(awman::command::error::CommandError::Aborted)
+    ));
+    let admitted = dequeue(
+        &restored,
+        &api.engines,
+        &policy,
+        &cmd,
+        &AtomicBool::new(false),
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(admitted.snapshot.run_id(), response.run_id);
     admitted
         .recheck_launch(
             &api.engines,
             &awman::data::session::AgentName::new("codex").unwrap(),
+            &AtomicBool::new(false),
         )
         .unwrap();
     assert_eq!(
-        dequeue(&restored, &api.engines, &policy, &cmd)
-            .err()
-            .unwrap()
-            .code(),
+        dequeue(
+            &restored,
+            &api.engines,
+            &policy,
+            &cmd,
+            &AtomicBool::new(false)
+        )
+        .err()
+        .unwrap()
+        .code(),
         "project_admission_replayed"
     );
     let built = awman::command::project::admission::queue::build(
@@ -247,7 +272,7 @@ async fn revoke_forgery_expiry_and_changed_source_are_refused_before_start() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        dequeue(&seed, &api.engines, &policy, &cmd)
+        dequeue(&seed, &api.engines, &policy, &cmd, &AtomicBool::new(false))
             .err()
             .unwrap()
             .code(),
@@ -326,11 +351,11 @@ async fn changed_immutable_image_and_launch_revocation_never_start_an_agent() {
     image
         .changed
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(dequeue(&seed, &api.engines, &policy, &cmd).is_err());
+    assert!(dequeue(&seed, &api.engines, &policy, &cmd, &AtomicBool::new(false)).is_err());
     image
         .changed
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    let run = dequeue(&seed, &api.engines, &policy, &cmd)
+    let run = dequeue(&seed, &api.engines, &policy, &cmd, &AtomicBool::new(false))
         .unwrap()
         .unwrap();
     service()
@@ -345,7 +370,8 @@ async fn changed_immutable_image_and_launch_revocation_never_start_an_agent() {
     assert_eq!(
         run.recheck_launch(
             &api.engines,
-            &awman::data::session::AgentName::new("codex").unwrap()
+            &awman::data::session::AgentName::new("codex").unwrap(),
+            &AtomicBool::new(false)
         )
         .unwrap_err()
         .code(),
@@ -378,7 +404,7 @@ async fn persisted_expiry_and_current_root_revocation_fail_before_launch() {
     journal["records"][0]["record"]["issued_at"] = serde_json::json!(1);
     std::fs::write(&path, serde_json::to_vec(&journal).unwrap()).unwrap();
     assert_eq!(
-        dequeue(&seed, &api.engines, &policy, &cmd)
+        dequeue(&seed, &api.engines, &policy, &cmd, &AtomicBool::new(false))
             .err()
             .unwrap()
             .code(),
@@ -395,7 +421,7 @@ async fn persisted_expiry_and_current_root_revocation_fail_before_launch() {
         .get_command(job["id"].as_str().unwrap())
         .unwrap()
         .unwrap();
-    let run = dequeue(&seed, &api.engines, &policy, &cmd)
+    let run = dequeue(&seed, &api.engines, &policy, &cmd, &AtomicBool::new(false))
         .unwrap()
         .unwrap();
     let path = awman::data::config::file::global_config_path(seed.env()).unwrap();
@@ -406,7 +432,8 @@ async fn persisted_expiry_and_current_root_revocation_fail_before_launch() {
     assert!(run
         .recheck_launch(
             &api.engines,
-            &awman::data::session::AgentName::new("codex").unwrap()
+            &awman::data::session::AgentName::new("codex").unwrap(),
+            &AtomicBool::new(false)
         )
         .is_err());
     assert!(runtime.launches.lock().unwrap().is_empty());
@@ -434,7 +461,7 @@ async fn live_keychain_delivery_is_refused_at_issue() {
     .unwrap();
     assert_eq!(
         service()
-            .issue_prepared(&seed, &engines, &policy, request())
+            .issue_prepared(&seed, &engines, &policy, request(), &AtomicBool::new(false))
             .unwrap_err()
             .code(),
         "project_admission_unsupported"
@@ -493,11 +520,21 @@ async fn a_skill_added_after_admission_never_reaches_a_queued_agent() {
             );
         }
         // Added after dequeue, before the launch resolves its options.
-        let admitted = dequeue(&seed, &api.engines, &policy, &commands[0])
-            .unwrap()
-            .unwrap();
+        let admitted = dequeue(
+            &seed,
+            &api.engines,
+            &policy,
+            &commands[0],
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap();
         add_skill();
-        assert_refused(admitted.recheck_launch(&api.engines, &codex).unwrap_err());
+        assert_refused(
+            admitted
+                .recheck_launch(&api.engines, &codex, &AtomicBool::new(false))
+                .unwrap_err(),
+        );
         let built = awman::command::project::admission::queue::build(
             admitted,
             &commands[0],
@@ -519,9 +556,15 @@ async fn a_skill_added_after_admission_never_reaches_a_queued_agent() {
         );
         // Added while the job waited in the queue.
         assert_refused(
-            dequeue(&seed, &api.engines, &policy, &commands[1])
-                .err()
-                .unwrap(),
+            dequeue(
+                &seed,
+                &api.engines,
+                &policy,
+                &commands[1],
+                &AtomicBool::new(false),
+            )
+            .err()
+            .unwrap(),
         );
         // And a new admission is refused while the directory exists.
         assert_refused(service().issue(&api, project, request()).await.unwrap_err());
@@ -571,10 +614,18 @@ async fn a_discovered_repository_skill_folder_never_refuses_a_queued_job() {
     for binding in &pin.bindings {
         put(&binding.host_root.join(".codex/skills"), "late");
     }
-    let admitted = dequeue(&seed, &api.engines, &policy, &command)
-        .unwrap()
+    let admitted = dequeue(
+        &seed,
+        &api.engines,
+        &policy,
+        &command,
+        &AtomicBool::new(false),
+    )
+    .unwrap()
+    .unwrap();
+    admitted
+        .recheck_launch(&api.engines, &codex, &AtomicBool::new(false))
         .unwrap();
-    admitted.recheck_launch(&api.engines, &codex).unwrap();
     // The recording runtime exercises delivery without real platform mounts.
     // Compare the owned output in the same canonical spelling as the mount
     // resolver (including Windows' verbatim path prefix).
@@ -647,7 +698,7 @@ async fn unfrozen_environment_and_directory_delivery_is_refused_at_issue() {
         .unwrap();
         assert_eq!(
             service()
-                .issue_prepared(&seed, &engines, &policy, request())
+                .issue_prepared(&seed, &engines, &policy, request(), &AtomicBool::new(false))
                 .unwrap_err()
                 .code(),
             "project_admission_unsupported",
@@ -678,19 +729,22 @@ async fn a_live_only_narrowing_after_dequeue_refuses_the_launch() {
         .get_command(job["id"].as_str().unwrap())
         .unwrap()
         .unwrap();
-    let run = dequeue(&seed, &api.engines, &policy, &cmd)
+    let run = dequeue(&seed, &api.engines, &policy, &cmd, &AtomicBool::new(false))
         .unwrap()
         .unwrap();
     let codex = awman::data::session::AgentName::new("codex").unwrap();
     // The disk configuration still allows every root.
-    run.recheck_launch(&api.engines, &codex).unwrap();
+    run.recheck_launch(&api.engines, &codex, &AtomicBool::new(false))
+        .unwrap();
     let path = awman::data::config::file::global_config_path(seed.env()).unwrap();
     let mut narrowed: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     narrowed["daemon"]["features"]["worker"]["push"]["workDirs"]["allow"] = serde_json::json!([]);
     let mut live = api.engines.clone();
     live.global_config = Arc::new(ConfigFile::from_value(narrowed, FileKind::Global).unwrap());
-    assert!(run.recheck_launch(&live, &codex).is_err());
+    assert!(run
+        .recheck_launch(&live, &codex, &AtomicBool::new(false))
+        .is_err());
     assert!(runtime.launches.lock().unwrap().is_empty());
 }
 
@@ -710,9 +764,15 @@ async fn a_sealed_prompt_job_cannot_be_reinterpreted_as_a_queued_workflow() {
         .get_command(job["id"].as_str().unwrap())
         .unwrap()
         .unwrap();
-    let admitted = dequeue(&seed, &api.engines, &policy, &command)
-        .unwrap()
-        .unwrap();
+    let admitted = dequeue(
+        &seed,
+        &api.engines,
+        &policy,
+        &command,
+        &AtomicBool::new(false),
+    )
+    .unwrap()
+    .unwrap();
     command.subcommand = "exec workflow".into();
     let error = awman::command::project::admission::queue::build(
         admitted,
@@ -763,9 +823,15 @@ async fn custom_queue_launch_delivers_the_admitted_context_and_rejects_an_opt_ou
         .get_command(job["id"].as_str().unwrap())
         .unwrap()
         .unwrap();
-    let admitted = dequeue(&seed, &api.engines, &policy, &command)
-        .unwrap()
-        .unwrap();
+    let admitted = dequeue(
+        &seed,
+        &api.engines,
+        &policy,
+        &command,
+        &AtomicBool::new(false),
+    )
+    .unwrap()
+    .unwrap();
     let built = awman::command::project::admission::queue::build(
         admitted,
         &command,
@@ -807,9 +873,15 @@ async fn custom_queue_launch_delivers_the_admitted_context_and_rejects_an_opt_ou
         .unwrap()
         .unwrap();
     approve(&format!("{body}[workspace]\nprojects = false\n"));
-    let error = dequeue(&seed, &api.engines, &policy, &command)
-        .err()
-        .unwrap();
+    let error = dequeue(
+        &seed,
+        &api.engines,
+        &policy,
+        &command,
+        &AtomicBool::new(false),
+    )
+    .err()
+    .unwrap();
     assert_eq!(error.code(), "project_remote_mismatch", "{error}");
     assert!(error.to_string().contains("definition differs"), "{error}");
     assert_eq!(runtime.launches.lock().unwrap().len(), 1);
@@ -1027,9 +1099,15 @@ async fn host_paths_decide_queued_admission_and_a_changed_selection_is_refused()
         .get_command(job["id"].as_str().unwrap())
         .unwrap()
         .unwrap();
-    let admitted = dequeue(&seed, &api.engines, &policy, &command)
-        .unwrap()
-        .unwrap();
+    let admitted = dequeue(
+        &seed,
+        &api.engines,
+        &policy,
+        &command,
+        &AtomicBool::new(false),
+    )
+    .unwrap()
+    .unwrap();
     let built = awman::command::project::admission::queue::build(
         admitted,
         &command,
@@ -1082,9 +1160,15 @@ async fn host_paths_decide_queued_admission_and_a_changed_selection_is_refused()
     // even when the newly selected file is absent.
     std::fs::remove_dir_all(s.home().join(".pi/agent")).unwrap();
     approve("['models.json']");
-    let error = dequeue(&seed, &api.engines, &policy, &command)
-        .err()
-        .expect("a changed selection is refused");
+    let error = dequeue(
+        &seed,
+        &api.engines,
+        &policy,
+        &command,
+        &AtomicBool::new(false),
+    )
+    .err()
+    .expect("a changed selection is refused");
     assert_eq!(error.code(), "project_remote_mismatch", "{error}");
     assert!(error.to_string().contains("definition differs"), "{error}");
     assert_eq!(runtime.launches.lock().unwrap().len(), expected_launches);

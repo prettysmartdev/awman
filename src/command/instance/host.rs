@@ -45,7 +45,7 @@ use crate::data::config::daemon::EngineSettings;
 use crate::data::config::env::EnvSnapshot;
 use crate::data::config::ConfigOverrides;
 use crate::data::daemon_state::FeatureStatus;
-use crate::data::dialog::{DialogRequest, DialogResponse};
+use crate::data::dialog::DialogResponse;
 use crate::data::frontend_protocol::{
     chunk_snapshot, AnsweredBy, CommandResultWire, EngineFrame, ErrorWire, FrontendFrame,
     FrontendKindWire, FrontendRole, Hello, OpenTabOptions, ProtocolError, Seq, SubmitInput,
@@ -1142,6 +1142,7 @@ impl EngineInstanceHost {
                             code: error.code().into(),
                             exit_code: i32::from(error.exit_code()),
                             message: error.to_string(),
+                            details: error.details(),
                         },
                     ));
                 }
@@ -1881,14 +1882,7 @@ impl EngineInstanceHost {
                     let dialog_id = state
                         .pending
                         .iter()
-                        .find(|pending| {
-                            pending.tab_id == tab_id
-                                && matches!(
-                                    pending.request,
-                                    DialogRequest::WorkflowControlBoard(_)
-                                        | DialogRequest::WorkflowStepConfirm(_)
-                                )
-                        })
+                        .find(|pending| pending.tab_id == tab_id && pending.request.auto_closes())
                         .map(|pending| pending.dialog_id.clone());
                     if let Some(dialog_id) = dialog_id {
                         let _ = Self::answer_pending(
@@ -2318,6 +2312,10 @@ impl FrontendSession {
                     error: Some(ErrorWire {
                         code: error.code().to_string(),
                         message: error.to_string(),
+                        details: match &error {
+                            HostError::Command(error) => error.details(),
+                            _ => None,
+                        },
                     }),
                 },
             },
@@ -2400,6 +2398,7 @@ impl FrontendSession {
                     let detail = serde_json::to_string(&ErrorWire {
                         code: error.code().into(),
                         message: error.to_string(),
+                        details: None,
                     })
                     .unwrap();
                     self.reply_error(&host, None, error);
@@ -2513,6 +2512,7 @@ impl FrontendSession {
                         let detail = serde_json::to_string(&ErrorWire {
                             code: error.code().into(),
                             message: error.to_string(),
+                            details: None,
                         })
                         .unwrap();
                         self.reply_error(&host, None, error);

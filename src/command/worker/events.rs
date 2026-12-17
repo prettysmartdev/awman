@@ -153,6 +153,7 @@ impl ForegroundRecorder {
                     code: failure_codes::CANCELLED.into(),
                     message: "cancelled".into(),
                     step: None,
+                    details: None,
                 }),
             ),
             Outcome::CompletedTeardownFailed => (
@@ -162,6 +163,7 @@ impl ForegroundRecorder {
                     code: failure_codes::TEARDOWN_FAILED.into(),
                     message: "Teardown failed".into(),
                     step: None,
+                    details: None,
                 }),
             ),
             Outcome::Failed { last_step, .. } => (
@@ -171,6 +173,7 @@ impl ForegroundRecorder {
                     code: failure_codes::STEP_FAILED.into(),
                     message: format!("Step '{last_step}' failed"),
                     step: Some(last_step.clone()),
+                    details: None,
                 }),
             ),
         };

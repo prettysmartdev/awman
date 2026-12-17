@@ -51,6 +51,9 @@ pub struct ContextOverlay {
 /// Description of "overlays I want for this command, with these flags".
 #[derive(Debug, Default, Clone)]
 pub struct OverlayRequest {
+    /// The immutable policy shared with admission and session-storage seeding.
+    pub host_copy: Option<std::sync::Arc<crate::data::config::host_settings::HostCopyPolicy>>,
+    pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Inline directory specs (host:container[:perm]).
     pub directories: Vec<DirectorySpec>,
     /// Read-only credential mounts produced only by `ssh()` expressions.
@@ -645,6 +648,12 @@ impl OverlayEngine {
                 )?
             } else if let Some(definition) = definition.as_deref() {
                 let data_home = crate::data::fs::data_paths::data_home(session.env())?;
+                let policy = match &request.host_copy {
+                    Some(policy) => policy.clone(),
+                    None => {
+                        self.host_copy_policy(&session.effective_config(), agent, definition)?
+                    }
+                };
                 let (staged_settings, credentials) = self.agent_settings_overlays(
                     agent,
                     definition,
@@ -654,6 +663,8 @@ impl OverlayEngine {
                         yolo: request.yolo,
                         materialize_credentials: request.materialize_credentials,
                         project: session.project_membership().is_some(),
+                        policy: &policy,
+                        cancelled: &request.cancelled,
                     },
                 )?;
                 let overlays = staged_settings
@@ -960,6 +971,7 @@ fn insert_or_merge(map: &mut HashMap<String, OverlaySpec>, key: String, spec: Ov
 mod agent_settings;
 pub(crate) use agent_settings::apply_native_settings_patch;
 pub(crate) use agent_settings::overlaps_protected_root as seed_overlaps_protected_root;
+pub use agent_settings::HostSettingsInventory;
 mod claude;
 mod credential_file;
 pub mod prerequisite_grants;
