@@ -6,21 +6,36 @@
 //! scripted responder answers it as a person would. Unattended journeys run
 //! the API dispatch frontend, which can never ask. Nothing executes a
 //! provider on the host; the agent "runs" as a fake `docker run`.
+//!
+//! Copy-dependent journeys require Unix's secure traversal. Other platforms
+//! must refuse existing settings before budget recovery; authority checks
+//! apply on every platform.
 
 use super::project::journeys::{shared, World};
-use awman::command::dispatch::catalogue::{CommandCatalogue, FrontendKind};
-use awman::command::dispatch::{parsed_input, Dispatch, Engines};
+#[cfg(unix)]
+use awman::command::dispatch::catalogue::CommandCatalogue;
+use awman::command::dispatch::catalogue::FrontendKind;
+#[cfg(unix)]
+use awman::command::dispatch::parsed_input;
+use awman::command::dispatch::{Dispatch, Engines};
+#[cfg(unix)]
 use awman::command::error::CommandError;
+#[cfg(unix)]
 use awman::command::instance::{
     feeds::TabCommandFeeds,
     frontend::{DialogChannels, InstanceCommandFrontend},
 };
+#[cfg(unix)]
 use awman::data::dialog::{DialogRequest, DialogResponse};
+#[cfg(unix)]
 use awman::data::host_settings_recovery::ExclusionsAction;
+#[cfg(unix)]
 use awman::data::session::Session;
+#[cfg(unix)]
 use awman::engine::agent_runtime::frontend::AgentIo;
 use awman_test_support::fixtures::ConfigTree;
 use serde_json::{json, Value};
+#[cfg(unix)]
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
@@ -67,6 +82,7 @@ fn global_config(w: &World) -> Value {
 }
 
 /// What the scripted person answers, in order.
+#[cfg(unix)]
 enum Reply {
     Key(char),
     Text(&'static str),
@@ -77,6 +93,7 @@ enum Reply {
     After(Box<dyn FnOnce() + Send>, Box<Reply>),
 }
 
+#[cfg(unix)]
 impl Reply {
     fn response(self) -> DialogResponse {
         match self {
@@ -93,6 +110,7 @@ impl Reply {
     }
 }
 
+#[cfg(unix)]
 struct Interactive {
     result: Result<i32, CommandError>,
     /// Every dialog the command asked, in order.
@@ -104,6 +122,7 @@ struct Interactive {
 /// Run `command_line` (`chat --agent codex`) in `session` through the
 /// instance frontend of `kind`, answering each dialog with the next reply.
 /// A question beyond the script is interrupted (and fails the command).
+#[cfg(unix)]
 async fn interactive(
     w: &World,
     session: Session,
@@ -181,6 +200,7 @@ fn codex_launches(w: &World, mark: usize) -> usize {
 }
 
 /// The overview's title and the keyed answers it offered.
+#[cfg(unix)]
 fn overview(request: &DialogRequest) -> Option<(&str, &str, Vec<char>)> {
     match request {
         DialogRequest::Custom {
@@ -192,6 +212,7 @@ fn overview(request: &DialogRequest) -> Option<(&str, &str, Vec<char>)> {
     }
 }
 
+#[cfg(unix)]
 fn text_titles(asked: &[DialogRequest]) -> Vec<String> {
     asked
         .iter()
@@ -227,6 +248,42 @@ fn host_blob(w: &World) -> PathBuf {
     w.s.home().join(".codex/plugins/cache/blob")
 }
 
+#[cfg(not(unix))]
+#[tokio::test(flavor = "multi_thread")]
+async fn platform_refusal_is_not_a_budget_failure_and_a_larger_limit_cannot_bypass_it() {
+    let w = world(
+        "command::host_settings_recovery::platform_refusal_is_not_a_budget_failure_and_a_larger_limit_cannot_bypass_it",
+        json!({}),
+    );
+    let original_config = global_config(&w);
+    let original_blob = std::fs::read(host_blob(&w)).unwrap();
+    for extra in [
+        vec![],
+        vec!["--yolo"],
+        vec![
+            "--set",
+            "agents.hostSettings.overrides.codex.maxBytes=64KiB",
+        ],
+    ] {
+        let mut args = vec!["--agent", "codex"];
+        args.extend(extra);
+        args.push("PRIVATE_TASK_SENTINEL");
+        let session = shared(w.default_session(&w.api));
+        let ran = w.run(&session, "exec prompt", &args).await;
+        let error = ran.result.unwrap_err();
+        assert_eq!((error.code(), error.exit_code()), ("internal", 1));
+        assert!(error.to_string().contains(
+            "codex host settings (~/.codex): invalid configuration: secure session config copying is unavailable on this platform"
+        ));
+        assert!(error.details().is_none(), "no budget report or recovery");
+        assert!(ran.launches.is_empty(), "no task may start");
+        assert!(leftover_staging(&w).is_empty());
+        assert_eq!(global_config(&w), original_config);
+        assert_eq!(std::fs::read(host_blob(&w)).unwrap(), original_blob);
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn unattended_launches_refuse_with_a_structured_report_and_explicit_config_recovers() {
     let w = world(
@@ -330,6 +387,7 @@ async fn unattended_launches_refuse_with_a_structured_report_and_explicit_config
     assert_eq!(std::fs::metadata(host_blob(&w)).unwrap().len(), BLOB as u64);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_relayed_headless_cli_never_asks_and_carries_details_on_the_wire() {
     let w = world(
@@ -419,6 +477,7 @@ async fn a_remote_caller_cannot_supply_host_settings_overrides() {
     assert_eq!(codex_launches(&w, mark), 0);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn headless_tui_launches_refuse_without_any_recovery_dialog() {
     let w = world(
@@ -487,6 +546,7 @@ async fn headless_tui_launches_refuse_without_any_recovery_dialog() {
         .contains("PRIVATE_TASK_SENTINEL"));
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn cancellation_at_the_budget_recovery_boundary_wins_over_unattended_diagnostics() {
     use awman::{
@@ -590,6 +650,7 @@ async fn queued_callers_cannot_supply_host_settings_overrides() {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_larger_limit_retries_once_and_launches_the_agent_once() {
     let w = world(
@@ -670,6 +731,7 @@ async fn a_larger_limit_retries_once_and_launches_the_agent_once() {
     assert!(leftover_staging(&w).is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_exclusion_leaves_the_path_out_of_the_private_copy_only() {
     let w = world(
@@ -767,6 +829,7 @@ async fn an_exclusion_leaves_the_path_out_of_the_private_copy_only() {
 }
 
 /// Save at `key` and retry; returns the run and the file that was written.
+#[cfg(unix)]
 async fn save_and_retry(w: &World, session: Session, key: char) -> Interactive {
     interactive(
         w,
@@ -785,6 +848,7 @@ async fn save_and_retry(w: &World, session: Session, key: char) -> Interactive {
     .await
 }
 
+#[cfg(unix)]
 fn scope_question(asked: &[DialogRequest]) -> Vec<(char, String)> {
     asked
         .iter()
@@ -797,6 +861,7 @@ fn scope_question(asked: &[DialogRequest]) -> Vec<(char, String)> {
         .expect("scope question")
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn save_and_retry_writes_only_the_agent_override_at_the_chosen_scope() {
     let w = world(
@@ -900,6 +965,7 @@ async fn save_and_retry_writes_only_the_agent_override_at_the_chosen_scope() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn saving_in_a_named_project_offers_the_project_and_names_a_masking_layer() {
     use awman::data::project::SetupSource;
@@ -935,6 +1001,7 @@ async fn saving_in_a_named_project_offers_the_project_and_names_a_masking_layer(
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_save_says_nothing_was_saved_and_still_offers_the_one_launch_retry() {
     let w = world(
@@ -997,6 +1064,7 @@ async fn a_failed_save_says_nothing_was_saved_and_still_offers_the_one_launch_re
     }
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_ends_130_with_nothing_started_or_left_staged() {
     let w = world(
@@ -1034,6 +1102,7 @@ async fn cancelling_ends_130_with_nothing_started_or_left_staged() {
     assert_eq!(global_config(&w), before);
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_source_that_grows_past_the_new_limit_reports_again_without_escalating() {
     let w = world(
@@ -1081,6 +1150,7 @@ async fn a_source_that_grows_past_the_new_limit_reports_again_without_escalating
     assert!(leftover_staging(&w).is_empty());
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn size_inspection_lists_contributors_and_toggles_a_proposed_exclusion() {
     let w = world(
@@ -1137,6 +1207,7 @@ async fn size_inspection_lists_contributors_and_toggles_a_proposed_exclusion() {
     assert!(body.contains("The copy is estimated at"), "{body}");
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn restoring_an_inherited_exclusion_invalidates_the_remaining_size_estimate() {
     let w = world(
@@ -1184,6 +1255,7 @@ async fn restoring_an_inherited_exclusion_invalidates_the_remaining_size_estimat
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_custom_agents_preflight_decision_carries_into_the_build() {
     use awman::data::session::AgentName;
@@ -1281,6 +1353,7 @@ async fn a_custom_agents_preflight_decision_carries_into_the_build() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_workflow_reuses_one_launch_decision_for_the_same_agent() {
     use awman::data::dialog::WorkflowChoice;

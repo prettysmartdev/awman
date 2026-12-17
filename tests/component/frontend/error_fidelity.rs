@@ -140,6 +140,8 @@ async fn host_settings_structured_report_survives_http_and_relay_completion() {
 }
 
 /// Exercise the real executable and owner socket in addition to adapter/wire parity.
+/// Secure copying reaches budget recovery on Unix; unsupported platforms must
+/// preserve their earlier refusal, including when a larger budget is supplied.
 #[tokio::test(flavor = "multi_thread")]
 async fn host_settings_refusal_and_remedy_match_builtin_and_daemon() {
     use crate::{
@@ -187,7 +189,7 @@ async fn host_settings_refusal_and_remedy_match_builtin_and_daemon() {
             .run();
         assert_eq!(
             result.exit,
-            Exit::Code(2),
+            Exit::Code(if cfg!(unix) { 2 } else { 1 }),
             "{}{}",
             result.stdout_text(),
             result.stderr_text()
@@ -202,15 +204,27 @@ async fn host_settings_refusal_and_remedy_match_builtin_and_daemon() {
             .collect();
         assert_eq!(
             diagnostics.len(),
-            2,
+            if cfg!(unix) { 2 } else { 1 },
             "{}{}",
             result.stdout_text(),
             result.stderr_text()
         );
         let body = diagnostics.join("\n");
-        assert!(body.contains("4KiB copy limit (agents.hostSettings.maxBytes, global)"));
-        assert!(body.contains("Observed (partial; lower bounds): ~/.codex"));
-        assert!(body.contains("at least 5.9 KiB"));
+        if cfg!(unix) {
+            assert!(body.contains("4KiB copy limit (agents.hostSettings.maxBytes, global)"));
+            assert!(body.contains("Observed (partial; lower bounds): ~/.codex"));
+            assert!(body.contains("at least 5.9 KiB"));
+        } else {
+            assert!(
+                body.contains("secure session config copying is unavailable on this platform"),
+                "{body}"
+            );
+            assert!(!body.contains("host_settings_budget_exceeded"));
+            assert!(
+                !body.contains("--set"),
+                "no budget remedy for a platform refusal"
+            );
+        }
         assert!(!body.contains("private-task"));
         assert!(
             !w.docker.calls().iter().skip(before).any(|call| call
@@ -236,7 +250,23 @@ async fn host_settings_refusal_and_remedy_match_builtin_and_daemon() {
                 "private-task",
             ])
             .run();
-        fixed.assert_success();
+        if cfg!(unix) {
+            fixed.assert_success();
+        } else {
+            assert_eq!(fixed.exit, Exit::Code(1), "{}", fixed.stderr_text());
+            assert!(fixed
+                .stderr_text()
+                .contains("secure session config copying is unavailable on this platform"));
+            assert!(
+                !w.docker.calls().iter().skip(before).any(|call| call
+                    .argv
+                    .first()
+                    .is_some_and(|arg| arg == "run")
+                    && call.argv.iter().any(|arg| arg == "codex")
+                    && !call.argv.iter().any(|arg| arg == "--version")),
+                "a larger budget must not bypass the platform refusal"
+            );
+        }
         backend.shutdown().await;
         w.s.finish();
     }
