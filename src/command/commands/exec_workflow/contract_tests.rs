@@ -262,6 +262,7 @@ fn generated_prerequisites_preserve_declines_and_cannot_add_grants() {
         ],
         advisories: vec![],
         notes: vec![],
+        naming: None,
     };
     let unreviewed = WorkflowPrerequisite::PushAuthSsh {
         remote: "another".into(),
@@ -316,6 +317,7 @@ fn prerequisite_review_describes_the_whole_workflow_and_image_preparation() {
         }],
         advisories: vec![],
         notes: vec![],
+        naming: None,
     };
     let next = PrerequisiteReportNext::Questions {
         unresolved: crate::data::config::workflows::UnresolvedMode::Warn,
@@ -349,4 +351,195 @@ fn linear_resume_displays_the_identifier_without_changing_the_state_key() {
     assert!(!prompt.body.contains(&item.key));
     item.identifier = None;
     assert_eq!(item.display_label(), item.key);
+}
+
+// ─── WI 0172: the initial review's naming contract ───────────────────────────
+
+fn naming_review(editable: bool, error: bool) -> crate::data::naming_review::NamingReview {
+    use crate::data::naming_review::*;
+    let field = |value: &str| NamingField {
+        value: value.into(),
+        origin: NamingFieldOrigin::Generated,
+        editable,
+        note: None,
+        warning: None,
+        error: None,
+        suggestion: None,
+    };
+    let row = |id: &str, slug: &str, primary: bool| NamingReviewRow {
+        id: NamingRowId(id.into()),
+        repository: slug.into(),
+        is_primary: primary,
+        branch: field("awman/ENV-123-some-issue-name"),
+        worktree: field("awman-ENV-123-some-issue-name"),
+        parent: format!("/home/u/.awman/worktrees/{slug}-1a2b3c4d"),
+        destination: format!(
+            "/home/u/.awman/worktrees/{slug}-1a2b3c4d/awman-ENV-123-some-issue-name"
+        ),
+    };
+    let mut rows = vec![row("b-1", "bar", true), row("b-2", "baz", false)];
+    if error {
+        rows[1].branch.error = Some("branch 'x' already exists (in baz)".into());
+        rows[1].branch.suggestion = Some("awman/ENV-123-some-issue-name-2".into());
+    }
+    NamingReview {
+        rows,
+        editable,
+        has_errors: error,
+    }
+}
+
+fn empty_report() -> crate::data::workflow_prerequisites::WorkflowPrerequisiteReport {
+    use crate::data::workflow_prerequisites::*;
+    WorkflowPrerequisiteReport {
+        phase: PrerequisitePhase::Start,
+        origin: PrerequisiteOrigin::Static,
+        checks: vec![],
+        advisories: vec![],
+        notes: vec![],
+        naming: None,
+    }
+}
+
+/// Enter continues (accepting every name), `n` edits, Esc and `q` cancel —
+/// with zero checks too. `n` is never offered without editable names or
+/// when nothing is asked.
+#[test]
+fn prerequisite_review_offers_typed_continue_edit_names_and_cancel() {
+    use crate::command::commands::workflow_prerequisites::PrerequisiteReportNext;
+    use crate::data::naming_review::PrerequisiteReviewDecision as Decision;
+    let questions = PrerequisiteReportNext::Questions {
+        unresolved: crate::data::config::workflows::UnresolvedMode::Warn,
+    };
+    let mut report = empty_report();
+    report.naming = Some(naming_review(true, false));
+    let prompt = crate::command::prompts::prerequisite_report(&report, questions);
+    assert_eq!(prompt.keys(), vec!['\n', 'n', 'q']);
+    assert_eq!(prompt.answer_for_key('\n'), Some(Decision::Continue));
+    assert_eq!(prompt.answer_for_key('n'), Some(Decision::EditNames));
+    assert_eq!(prompt.answer_for_key('q'), Some(Decision::Cancel));
+    assert_eq!(prompt.default_on_dismiss, Some(Decision::Cancel));
+    assert_eq!(prompt.labels()[0], "Start the workflow");
+    assert!(prompt.body.contains("n to edit branch/worktree names"));
+    assert!(prompt.body.contains("every repository"));
+
+    report.naming = Some(naming_review(true, true));
+    let prompt = crate::command::prompts::prerequisite_report(&report, questions);
+    assert!(prompt.body.contains("needs attention"), "{}", prompt.body);
+
+    report.naming = Some(naming_review(false, false));
+    let prompt = crate::command::prompts::prerequisite_report(&report, questions);
+    assert_eq!(prompt.keys(), vec!['\n', 'q']);
+
+    report.naming = Some(naming_review(true, false));
+    for next in [
+        PrerequisiteReportNext::CheckOnly,
+        PrerequisiteReportNext::Decided,
+    ] {
+        let prompt = crate::command::prompts::prerequisite_report(&report, next);
+        assert_eq!(prompt.keys(), vec!['c'], "{next:?}");
+        assert_eq!(prompt.default_on_dismiss, Some(Decision::Continue));
+    }
+}
+
+/// Text sinks (headless logs, the local CLI) see every repository's names
+/// as their own block, never folded into the checks.
+#[test]
+fn report_text_lists_every_repository_and_its_problems() {
+    let mut report = empty_report();
+    report.naming = Some(naming_review(true, true));
+    let text = report.render_lines().join("\n");
+    assert!(text.contains("Branch and worktree names"));
+    assert!(text.contains("bar (primary)") && text.contains("baz"));
+    assert!(text.contains("error: branch 'x' already exists (in baz)"));
+    assert!(text.contains("available: awman/ENV-123-some-issue-name-2"));
+    assert!(text.contains("/home/u/.awman/worktrees/bar-1a2b3c4d/awman-ENV-123-some-issue-name"));
+}
+
+/// The relay carries the review and the editor unchanged: the report's
+/// names, the editor request and every action round-trip through the dialog
+/// wire; a report without names keeps its old wire shape.
+#[test]
+fn naming_review_and_editor_round_trip_through_the_dialog_wire() {
+    use crate::data::dialog::{DialogRequest, DialogResponse, ReviewBody, ReviewRequest};
+    use crate::data::naming_review::*;
+    let plain = serde_json::to_value(empty_report()).unwrap();
+    assert!(plain.get("naming").is_none());
+    let mut report = empty_report();
+    report.naming = Some(naming_review(true, true));
+    let review = DialogRequest::Review(
+        ReviewRequest::new("t".into(), String::new(), vec![], vec![], "Cancel".into())
+            .with_body(ReviewBody::Prerequisites(report)),
+    );
+    let wire = serde_json::to_string(&review).unwrap();
+    assert_eq!(
+        serde_json::from_str::<DialogRequest>(&wire).unwrap(),
+        review
+    );
+
+    let request = crate::command::prompts::naming_editor(
+        &naming_review(true, true),
+        NamingEditorCursor {
+            row: 9,
+            field: NamingFieldKind::Worktree,
+            scroll: 4,
+            inspecting: true,
+        },
+    );
+    assert_eq!(request.cursor.row, 1, "the cursor is clamped to the draft");
+    assert!(request.cursor.inspecting);
+    assert_eq!(request.done_label, "Done");
+    let dialog = DialogRequest::NamingEditor(request.clone());
+    let wire = serde_json::to_string(&dialog).unwrap();
+    assert_eq!(
+        serde_json::from_str::<DialogRequest>(&wire).unwrap(),
+        dialog
+    );
+    let commit = NamingEditorAction::Commit {
+        edit: NamingEdit {
+            row: NamingRowId("b-2".into()),
+            field: NamingFieldKind::Branch,
+            value: String::new(),
+        },
+        cursor: request.cursor.clone(),
+    };
+    for (action, accepted) in [
+        (commit.clone(), true),
+        (
+            NamingEditorAction::Done {
+                cursor: request.cursor.clone(),
+            },
+            true,
+        ),
+    ] {
+        let response = DialogResponse::NamingEditor(action);
+        let wire = serde_json::to_string(&response).unwrap();
+        assert_eq!(
+            serde_json::from_str::<DialogResponse>(&wire).unwrap(),
+            response
+        );
+        assert_eq!(dialog.accepts(&response), accepted);
+    }
+    assert!(dialog.accepts(&DialogResponse::Dismissed));
+    assert!(dialog.accepts(&DialogResponse::Interrupted));
+    assert!(!dialog.accepts(&DialogResponse::Char('\n')));
+    // Only an editable field of a row in this draft may be committed.
+    let unknown = NamingEditorAction::Commit {
+        edit: NamingEdit {
+            row: NamingRowId("nope".into()),
+            field: NamingFieldKind::Branch,
+            value: "x".into(),
+        },
+        cursor: request.cursor.clone(),
+    };
+    assert!(!dialog.accepts(&DialogResponse::NamingEditor(unknown)));
+    let read_only = DialogRequest::NamingEditor(crate::command::prompts::naming_editor(
+        &naming_review(false, false),
+        NamingEditorCursor::default(),
+    ));
+    assert!(!read_only.accepts(&DialogResponse::NamingEditor(commit)));
+    assert_eq!(
+        serde_json::to_value(PrerequisiteReviewDecision::EditNames).unwrap(),
+        "edit_names"
+    );
 }

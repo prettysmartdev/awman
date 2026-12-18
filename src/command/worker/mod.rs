@@ -741,13 +741,14 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
         item: Option<&str>,
         name: &str,
     ) -> Result<Option<LeaseRecord>, WorkerError> {
-        self.claim_next_for(item, name, false).await
+        self.claim_next_for(item, name, false, false).await
     }
     async fn claim_next_for(
         self: &Arc<Self>,
         item: Option<&str>,
         name: &str,
         foreground: bool,
+        defer_images: bool,
     ) -> Result<Option<LeaseRecord>, WorkerError> {
         let stop = self.claim_stop.lock().unwrap().clone();
         if !self.accepting.load(Ordering::SeqCst) || stop.is_cancelled() {
@@ -996,6 +997,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
                 &self.shared.engines,
                 session,
                 tui_host::ManualClaim {
+                    defer_images,
                     server: name,
                     lease,
                     plan,
@@ -1418,6 +1420,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullHandle for PullHandleAdapter<F>
         &self,
         item: &str,
         server: Option<&str>,
+        defer_images: bool,
     ) -> Result<tui_host::ForegroundPick, WorkerError> {
         let settings = self.0.settings();
         let name = match server {
@@ -1429,7 +1432,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullHandle for PullHandleAdapter<F>
         };
         let record = self
             .0
-            .claim_next_for(Some(item), name, true)
+            .claim_next_for(Some(item), name, true, defer_images)
             .await?
             .ok_or_else(|| WorkerError::ItemNotFound(item.into()))?;
         let runs = self.0.foreground.lock().await;
@@ -1469,7 +1472,9 @@ impl<F: ApiCommandFrontendFactory + 'static> PullHandle for PullHandleAdapter<F>
         &self,
         id: &crate::data::ids::LeaseId,
         workdir: std::path::PathBuf,
-    ) -> Result<tui_host::ForegroundPick, WorkerError> {
+        choice: crate::data::worker::queue::CheckoutChoice,
+        names: Option<crate::data::worker::queue::ReviewedCheckout>,
+    ) -> Result<Option<tui_host::ForegroundPick>, WorkerError> {
         let invoker = crate::data::session::Session::open_at_git_root(
             workdir.clone(),
             workdir,
@@ -1482,10 +1487,17 @@ impl<F: ApiCommandFrontendFactory + 'static> PullHandle for PullHandleAdapter<F>
         let (run, _) = runs
             .get_mut(id.as_str())
             .ok_or(WorkerError::LeaseNotFound)?;
-        run.rehome(&invoker, &self.0.shared.engines)
+        if choice == crate::data::worker::queue::CheckoutChoice::FreshClone {
+            run.prepare_clone(&self.0.shared.engines)
+                .await
+                .map_err(WorkerError::Invalid)?;
+            return Ok(Some(run.handoff()));
+        }
+        let created = run
+            .rehome(&invoker, &self.0.shared.engines, names)
             .await
             .map_err(WorkerError::Invalid)?;
-        Ok(run.handoff())
+        Ok(created.then(|| run.handoff()))
     }
     async fn foreground_result(
         &self,

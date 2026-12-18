@@ -628,6 +628,37 @@ behavior, see [GitHub and Linear Work Items](10-github-integration.md).
 
 ---
 
+## Branch and worktree names
+
+When awman creates a branch and a worktree for you, it names them after the work. The names are readable: a work item's identifier and title (`awman/ENG-123-some-issue-name`), otherwise the workflow file's name, otherwise a plain word such as `work-item`, `workflow` or `session`. They never contain a UUID, run ID, hash or the project's name. Three ordinary settings control the shape. They are valid in the global file, a named project's file and a repository file, with the [usual precedence](#precedence-and-merge-rules), and there are no dedicated flags.
+
+| Key | Default | Values |
+|---|---|---|
+| `worktree.naming.prefix` | `awman` | Text. Empty means no prefix and no prefix separator. |
+| `worktree.naming.prefixSeparator` | `/` | `/`, `.`, `-` or `_` |
+| `worktree.naming.partSeparator` | `-` | `-`, `_` or `.`. Joins the title words and the numeric suffix (`-2`, `-3`) that is added when a name is taken. |
+
+For a work item `ENG-123` titled "Some issue name", the same settings give:
+
+| Prefix | Prefix separator | Part separator | Branch name |
+|---|---|---|---|
+| `connor` | `.` | `-` | `connor.ENG-123-some-issue-name` |
+| `connor` | `/` | `_` | `connor/ENG-123_some_issue_name` |
+
+```sh
+awman config set worktree.naming.prefix connor
+awman config set worktree.naming.prefixSeparator . --global
+awman config set worktree.naming.partSeparator _ --repo
+```
+
+- **Enter the prefix and its separator separately.** Set the prefix to `connor` and the separator to `/`, not a prefix of `connor/`. A prefix that ends in `/`, `.`, `-` or `_`, or that cannot form a valid Git branch (for example one with a space), is refused before anything is created. The message names the key and the layer, such as the global file or a project, that supplied the value. awman never repairs it and never falls back to `awman`.
+- **Empty is a value; unset is not.** `awman config set worktree.naming.prefix ""` means "no prefix" and wins over a global `connor`. `awman config unset worktree.naming.prefix` removes the value from that layer, so the next layer down (or the default `awman`) applies again. The prefix separator is ignored when the prefix is empty.
+- **Precedence and provenance** work as for every other key: `--set`, then the environment (`AWMAN_WORKTREE_NAMING_PREFIX`, `AWMAN_WORKTREE_NAMING_PREFIX_SEPARATOR`, `AWMAN_WORKTREE_NAMING_PART_SEPARATOR`), then repo, project and global files. Each of the three keys is resolved on its own, so a repository can set only the prefix and inherit the separators. `awman config get worktree.naming.prefix` shows every layer and which one supplied the effective value. In a named project the [setup source](#precedence-in-a-named-project) decides which repository file counts: the primary repository's file, or none with project-owned setup. Other bound repositories' files are never consulted, so every repository in a project is suggested the same name.
+- **The worktree folder.** A `/` in the branch is never a nested folder. With `connor` and `/`, the branch `connor/ENG-123-fix` is checked out in a folder named `connor-ENG-123-fix` (with a `_` part separator, `connor_ENG-123_fix`). Only that final folder follows the naming settings: its parent under `~/.awman/worktrees/` keeps its internal repository name and hash.
+- **Changes apply to new names.** Changing a setting never renames existing branches or worktrees, and a run that already has a branch and worktree keeps them. See [Resuming](05-workflows.md#resuming).
+
+Before awman creates anything in an interactive run, you see the names it plans and can edit them; see [Branch and worktree names in workflows](05-workflows.md#branch-and-worktree-names).
+
 ## Managing config from the terminal
 
 ```sh
@@ -1368,6 +1399,9 @@ the obsolete entries are dropped the next time awman writes the global config.
 | `workflows.dynamic.defaultLeader` | string | `null` | task | no | yes | `AWMAN_WORKFLOWS_DYNAMIC_DEFAULT_LEADER` | Default dynamic-workflow leader as agent::model. |
 | `workflows.dynamic.agentsToModels.*` | list<string> | `[]` | task | no | yes | `AWMAN_WORKFLOWS_DYNAMIC_AGENTS_TO_MODELS_<NAME>` | Models a dynamic-workflow leader may schedule for the named agent. |
 | `workflows.dynamic.guidance` (additive) | list<string> | `[]` | task | no | yes | `AWMAN_WORKFLOWS_DYNAMIC_GUIDANCE` | Instructions the dynamic-workflow leader follows; layers add (at most 50). |
+| `worktree.naming.prefix` | string | `"awman"` | repo | no | no | `AWMAN_WORKTREE_NAMING_PREFIX` | Prefix of generated branch and worktree names; empty for none. Enter it without the separator (connor, not connor/). |
+| `worktree.naming.prefixSeparator` | enum `/\|.\|-\|_` | `"/"` | repo | no | no | `AWMAN_WORKTREE_NAMING_PREFIX_SEPARATOR` | Separator between prefix and name: /, ., -, or _. |
+| `worktree.naming.partSeparator` | enum `-\|_\|.` | `"-"` | repo | no | no | `AWMAN_WORKTREE_NAMING_PART_SEPARATOR` | Separator between name parts and before a numeric collision suffix: -, _, or .. |
 | `worktree.onDirtyMergeTarget` | enum `ask\|commit\|stash\|fail` | `"ask"` | repo | no | no | `AWMAN_WORKTREE_ON_DIRTY_MERGE_TARGET` | What to do when the merge target has uncommitted changes. |
 | `worktree.mergeFix.onFailure` | enum `ask\|agent\|keep` | `"ask"` | repo | no | no | `AWMAN_WORKTREE_MERGE_FIX_ON_FAILURE` | What to do when merging a worktree branch fails. |
 | `worktree.mergeFix.promptTemplate` | string | `null` | repo | no | no | `AWMAN_WORKTREE_MERGE_FIX_PROMPT_TEMPLATE` | Prompt template, relative to the repo root, for the merge-fix agent. |

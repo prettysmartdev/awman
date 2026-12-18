@@ -723,8 +723,15 @@ impl crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFront
         &mut self,
         report: &crate::data::workflow_prerequisites::WorkflowPrerequisiteReport,
         next: crate::command::commands::workflow_prerequisites::PrerequisiteReportNext,
-    ) -> Result<(), CommandError> {
+    ) -> Result<crate::data::naming_review::PrerequisiteReviewDecision, CommandError> {
         self.inner.show_workflow_prerequisites(report, next)
+    }
+
+    fn edit_checkout_names(
+        &mut self,
+        request: &crate::data::naming_review::NamingEditorRequest,
+    ) -> Result<crate::data::naming_review::NamingEditorAction, CommandError> {
+        self.inner.edit_checkout_names(request)
     }
 
     fn report_workflow_prerequisites_recheck(

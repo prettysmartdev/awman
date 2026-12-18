@@ -21,6 +21,7 @@ pub(crate) struct CapturedGitSource {
     /// `remote.<name>.url` in a writable checkout cannot choose where a
     /// granted credential is sent: publication requires the same URL.
     remotes: BTreeMap<String, String>,
+    allocated_branch: Option<String>,
 }
 
 /// Pin every Git metadata layout and remote URL before the first agent
@@ -43,7 +44,18 @@ pub(crate) fn capture_sources(
                     remotes.insert(name, url);
                 }
             }
-            Ok((r.binding, CapturedGitSource { source, remotes }))
+            Ok((
+                r.binding,
+                CapturedGitSource {
+                    source,
+                    remotes,
+                    allocated_branch: plan
+                        .checkouts()
+                        .iter()
+                        .find(|c| c.binding == r.binding)
+                        .map(|c| c.branch.clone()),
+                },
+            ))
         })
         .collect()
 }
@@ -191,6 +203,13 @@ pub(crate) fn build(
         .git_engine
         .try_current_branch(&repo.host_path)?
         .ok_or_else(|| denial(PublicationDenial::DirtyCheckout))?;
+    if source
+        .allocated_branch
+        .as_ref()
+        .is_some_and(|expected| expected != &branch)
+    {
+        return Err(denial(PublicationDenial::OperationNotGranted));
+    }
     engines
         .git_engine
         .validate_branch_name(&repo.host_path, &branch)?;

@@ -45,6 +45,7 @@ pub struct ResolvedProjectWorkspace {
     /// invocation paths. Empty for the invocation plan. Never persisted: they
     /// stay authorized and identity-checked, and no mount may re-enter them.
     omitted: Vec<MountedRepo>,
+    checkouts: Vec<RepoCheckout>,
 }
 
 /// The image revision each image reference resolved to when an invocation
@@ -195,6 +196,7 @@ impl ResolvedProjectWorkspace {
             sources: Vec::new(),
             image_pins: ImagePins::default(),
             omitted: Vec::new(),
+            checkouts: Vec::new(),
         };
         plan.validate_layout(input.other_guest_paths)?;
         plan.capture_sources()?;
@@ -577,6 +579,10 @@ impl ResolvedProjectWorkspace {
     pub fn binding_set_digest(&self) -> &str {
         &self.digest
     }
+    pub fn checkouts(&self) -> &[RepoCheckout] {
+        &self.checkouts
+    }
+
     /// Caller verifies Git ownership before supplying substituted checkouts.
     pub fn rerooted(&self, checkouts: &[RepoCheckout]) -> Result<Self, ProjectWorkspaceError> {
         self.verify_sources()?;
@@ -606,6 +612,12 @@ impl ResolvedProjectWorkspace {
             if !r.git_dirs.contains(&c.git_common_dir) {
                 return Err(invalid("unapproved Git common directory"));
             }
+        }
+        next.checkouts = checkouts.to_vec();
+        // Creation belongs to an allocation attempt, not the stable checkout
+        // identity used to resume the run. Guards retain the original receipts.
+        for checkout in &mut next.checkouts {
+            checkout.created_by_run = false;
         }
         next.validate_layout(&[])?;
         next.capture_sources()?;
@@ -708,26 +720,7 @@ impl ResolvedProjectWorkspace {
                     .expect("validated setup path")
                     .to_path_buf()
             }),
-            checkouts: self
-                .repos
-                .iter()
-                .filter(|r| {
-                    r.host_path != r.original_root
-                        || self
-                            .pin
-                            .binding(r.binding)
-                            .is_some_and(|b| b.authority != r.authority)
-                })
-                .map(|r| RepoCheckout {
-                    binding: r.binding,
-                    original_root: r.original_root.clone(),
-                    run_checkout: r.host_path.clone(),
-                    branch: String::new(),
-                    base: None,
-                    git_common_dir: r.git_dirs[0].clone(),
-                    created_by_run: false,
-                })
-                .collect(),
+            checkouts: self.checkouts.clone(),
             sources: self.sources.clone(),
             agent: self
                 .setup
@@ -753,6 +746,12 @@ impl ResolvedProjectWorkspace {
             agent: p.agent.as_deref(),
             other_guest_paths: &[],
         })?;
+        if p.checkouts
+            .iter()
+            .any(|c| c.run_checkout != c.original_root && c.branch.is_empty())
+        {
+            return Err(invalid("saved checkout has no recorded branch; use --branch or --worktree to open work from earlier versions"));
+        }
         if !p.checkouts.is_empty() {
             plan = plan.rerooted(&p.checkouts)?;
         }

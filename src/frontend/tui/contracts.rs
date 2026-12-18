@@ -1259,6 +1259,7 @@ fn a_dismissed_commit_message_commits_nothing() {
 }
 
 mod launch_frames;
+mod naming_editor;
 mod squad_follow;
 mod yolo_countdown;
 

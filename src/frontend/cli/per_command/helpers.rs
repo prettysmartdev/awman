@@ -18,6 +18,8 @@
 
 use std::time::Duration;
 
+pub(crate) mod line_edit;
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use tokio_util::sync::CancellationToken;
 
@@ -148,6 +150,7 @@ fn reads_keys() -> bool {
 
 /// One step of a key loop.
 enum Next {
+    Resize,
     Key(KeyEvent),
     /// Nothing was pressed within the timeout.
     Idle,
@@ -166,8 +169,10 @@ fn next_key(
     if token.is_cancelled() {
         return Ok(Next::Interrupted);
     }
-    let Some(Event::Key(key)) = keys.next_event(timeout)? else {
-        return Ok(Next::Idle);
+    let key = match keys.next_event(timeout)? {
+        Some(Event::Key(key)) => key,
+        Some(Event::Resize(..)) => return Ok(Next::Resize),
+        _ => return Ok(Next::Idle),
     };
     if key.kind == KeyEventKind::Release {
         return Ok(Next::Idle);
@@ -193,17 +198,24 @@ const KEY_POLL: Duration = Duration::from_millis(25);
 pub(crate) fn read_keys<T>(
     mut on_key: impl FnMut(KeyEvent) -> Option<T>,
 ) -> std::io::Result<Option<T>> {
+    read_keys_with_resize(|key| key.and_then(&mut on_key))
+}
+
+/// A resize delivers None so a full-screen picker can repaint immediately.
+pub(crate) fn read_keys_with_resize<T>(
+    mut on_event: impl FnMut(Option<KeyEvent>) -> Option<T>,
+) -> std::io::Result<Option<T>> {
     let token = input_interrupt().unwrap_or_default();
     let mut keys = open_keys()?;
     loop {
-        match next_key(keys.as_mut(), &token, KEY_POLL)? {
+        let event = match next_key(keys.as_mut(), &token, KEY_POLL)? {
             Next::Interrupted => return Ok(None),
-            Next::Idle => {}
-            Next::Key(key) => {
-                if let Some(answer) = on_key(key) {
-                    return Ok(Some(answer));
-                }
-            }
+            Next::Idle => continue,
+            Next::Resize => None,
+            Next::Key(key) => Some(key),
+        };
+        if let Some(answer) = on_event(event) {
+            return Ok(Some(answer));
         }
     }
 }
@@ -235,12 +247,24 @@ fn echo(text: &str) {
 
 /// The raw-mode line editor: Enter submits, Esc dismisses, Ctrl-D is end of
 /// input, Backspace erases.
-fn edit_line() -> Input {
-    let mut buf = String::new();
+fn edit_line_with(value: &str) -> Input {
+    let mut edit = line_edit::LineEdit::new(value);
+    let draw = |edit: &line_edit::LineEdit| {
+        let width = crossterm::terminal::size()
+            .map_or(80, |(w, _)| usize::from(w))
+            .saturating_sub(1);
+        let (shown, column) = edit.viewport(width);
+        let shown = crate::frontend::render_helpers::terminal_safe_line(&shown);
+        echo(&format!("\r\x1b[2K{shown}\r"));
+        if column > 0 {
+            echo(&format!("\x1b[{column}C"));
+        }
+    };
+    draw(&edit);
     let read = read_keys(|key| match key.code {
         KeyCode::Enter => {
             echo("\r\n");
-            Some(Input::Line(std::mem::take(&mut buf)))
+            Some(Input::Line(edit.text.clone()))
         }
         KeyCode::Esc => {
             echo("\r\n");
@@ -250,18 +274,11 @@ fn edit_line() -> Input {
             echo("\r\n");
             Some(Input::Eof)
         }
-        KeyCode::Backspace => {
-            if buf.pop().is_some() {
-                echo("\x08 \x08");
-            }
+        _ => {
+            edit.handle(key);
+            draw(&edit);
             None
         }
-        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            buf.push(ch);
-            echo(ch.encode_utf8(&mut [0; 4]));
-            None
-        }
-        _ => None,
     });
     match read {
         Ok(Some(input)) => input,
@@ -280,7 +297,7 @@ fn next_line() -> Input {
         return Input::Interrupted;
     }
     if reads_keys() {
-        return edit_line();
+        return edit_line_with("");
     }
     let mut buf = String::new();
     let input = match std::io::stdin().read_line(&mut buf) {
@@ -302,6 +319,39 @@ fn next_line() -> Input {
 pub fn read_line(prompt: &str) -> Result<Option<String>, CommandError> {
     eprintln!("awman: {prompt}");
     Ok(next_line().answer()?.map(|line| line.trim().to_string()))
+}
+
+/// Local and relayed text prompts share real prefilled editing and the
+/// TextPrompt empty/default contract. Naming commits use LineEdit directly
+/// so even an empty name reaches Layer 2 verbatim for validation.
+pub(crate) fn read_text_prompt(
+    title: &str,
+    body: &str,
+    default: Option<&str>,
+) -> Result<Option<String>, CommandError> {
+    use crate::frontend::render_helpers::{terminal_safe_line, terminal_safe_text};
+    eprintln!("awman: {}", terminal_safe_line(title));
+    if !body.is_empty() {
+        eprintln!("{}", terminal_safe_text(body));
+    }
+    eprintln!("(Enter saves · Esc dismisses · Ctrl-C cancels)");
+    let answer = if reads_keys() {
+        edit_line_with(default.unwrap_or_default()).answer()?
+    } else {
+        next_line().answer()?
+    };
+    let prompt = crate::data::prompt::TextPrompt::new(title, body, default.map(str::to_owned));
+    Ok(answer.and_then(|text| prompt.resolve(&text)))
+}
+
+/// Test scripts supply the same key capability as a terminal.
+pub(crate) fn terminal_input_available() -> bool {
+    #[cfg(test)]
+    if script::active() {
+        return true;
+    }
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
 }
 
 /// Ask a yes/no question that has no default at all, re-asking until the
@@ -467,36 +517,51 @@ pub(crate) fn dismissal_answers(keys: &[(char, String)], dismiss_label: &str) ->
 }
 
 /// A keyed question answered by a single key press, without Enter: a
-/// choice's key (Enter for a `'\n'` choice), or Esc / Ctrl-D for the
-/// dismissal answer (`Aborted` when there is none). Ctrl-C is `Aborted`.
+/// choice's key (Enter for a `'\n'` choice), or Esc for the dismissal
+/// answer. Ctrl-C and end-of-input abort.
 pub(crate) fn press_key<D: Clone + PartialEq>(prompt: &Prompt<D>) -> Result<D, CommandError> {
-    for choice in &prompt.choices {
-        match choice.key {
-            '\n' => eprintln!("  [Enter] {}", choice.label),
-            key => eprintln!("  [{key}] {}", choice.label),
-        }
-    }
-    eprintln!("  [Esc] {}", crate::command::prompts::dismiss_label(prompt));
-    let read = read_keys(|key| match key.code {
-        KeyCode::Esc => Some(None),
-        _ if is_ctrl(&key, 'd') => Some(None),
-        KeyCode::Enter => prompt.answer_for_key('\n').map(Some),
-        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            prompt.answer_for_key(ch).map(Some)
-        }
-        _ => None,
-    })
-    .map_err(|_| CommandError::InteractiveInputUnavailable {
-        prompt: prompt.title.clone(),
-    })?;
-    match read {
-        None => Err(CommandError::Aborted),
-        Some(Some(answer)) => Ok(answer),
-        Some(None) => prompt
+    let keys = prompt
+        .choices
+        .iter()
+        .map(|choice| (choice.key, choice.label.clone()))
+        .collect::<Vec<_>>();
+    match press_key_choice(&keys, &crate::command::prompts::dismiss_label(prompt))? {
+        KeyAnswer::Key(key) => prompt.answer_for_key(key).ok_or(CommandError::Aborted),
+        KeyAnswer::Dismissed => prompt
             .default_on_dismiss
             .clone()
             .ok_or(CommandError::Aborted),
+        KeyAnswer::Eof => Err(CommandError::Aborted),
     }
+}
+
+/// Immediate keyed input for local and relayed reviews. Esc dismisses;
+/// end-of-input and interruption abort regardless of dismissal defaults.
+pub(crate) fn press_key_choice(
+    keys: &[(char, String)],
+    dismiss_label: &str,
+) -> Result<KeyAnswer, CommandError> {
+    for (key, label) in keys {
+        match key {
+            '\n' => eprintln!("  [Enter] {label}"),
+            key => eprintln!("  [{key}] {label}"),
+        }
+    }
+    eprintln!("  [Esc] {dismiss_label}");
+    let read = read_keys(|key| match key.code {
+        KeyCode::Esc => Some(Ok(KeyAnswer::Dismissed)),
+        _ if is_ctrl(&key, 'd') => Some(Err(CommandError::Aborted)),
+        KeyCode::Enter if keys.iter().any(|(key, _)| *key == '\n') => {
+            Some(Ok(KeyAnswer::Key('\n')))
+        }
+        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => keys
+            .iter()
+            .any(|(key, _)| *key == ch)
+            .then_some(Ok(KeyAnswer::Key(ch))),
+        _ => None,
+    })
+    .map_err(|_| CommandError::Aborted)?;
+    read.ok_or(CommandError::Aborted)?
 }
 
 /// The key pressed since the last call, if any, without waiting: for a
@@ -514,7 +579,7 @@ pub(crate) fn pending_key() -> Result<Option<char>, CommandError> {
                 modifiers,
                 ..
             })) if !modifiers.contains(KeyModifiers::CONTROL) => return Ok(Some(ch)),
-            Ok(Next::Key(_)) => {}
+            Ok(Next::Key(_) | Next::Resize) => {}
             Ok(Next::Idle) | Err(_) => return Ok(None),
         }
     }
@@ -571,7 +636,7 @@ pub(crate) mod script {
             const { RefCell::new(None) };
     }
 
-    pub(super) fn active() -> bool {
+    pub(crate) fn active() -> bool {
         SCRIPT.with(|script| script.borrow().is_some())
     }
 

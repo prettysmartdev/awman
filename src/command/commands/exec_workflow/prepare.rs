@@ -2309,8 +2309,12 @@ fn report_cancelled_checkouts(
         }
         kept += 1;
         let git = &engines.git_engine;
-        let branch = git
-            .current_branch(&repo.host_path)
+        let branch = plan
+            .checkouts()
+            .iter()
+            .find(|checkout| checkout.binding == repo.binding)
+            .map(|checkout| checkout.branch.clone())
+            .or_else(|| git.current_branch(&repo.host_path))
             .unwrap_or_else(|| "detached HEAD".into());
         let state = match git.is_clean(&repo.host_path) {
             Ok(true) => "no uncommitted changes",

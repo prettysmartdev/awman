@@ -137,7 +137,7 @@ mod contracts {
             &mut self,
             report: &WorkflowPrerequisiteReport,
             next: PrerequisiteReportNext,
-        ) -> Result<(), CommandError> {
+        ) -> Result<crate::data::naming_review::PrerequisiteReviewDecision, CommandError> {
             self.reports += 1;
             self.observed.push(report.clone());
             if matches!(next, PrerequisiteReportNext::Questions { .. }) {
@@ -147,7 +147,7 @@ mod contracts {
                     return Err(CommandError::Aborted);
                 }
             }
-            Ok(())
+            Ok(crate::data::naming_review::PrerequisiteReviewDecision::Continue)
         }
     }
 

@@ -64,8 +64,13 @@ require a work item; if none is supplied, the command fails before launch.
 
 When a workflow uses an isolated worktree, its branch is named after the issue
 number and title, for example `awman/84-fix-login-timeout`, and its worktree
-directory is `84-fix-login-timeout`. The title becomes a lowercase slug of up
-to 40 characters. Existing worktrees with older names can still be resumed.
+folder is `awman-84-fix-login-timeout`. The title becomes lowercase words, cut
+at a word boundary. The prefix and separators follow your
+[naming settings](07-configuration.md#branch-and-worktree-names), and an
+interactive run shows the names for you to accept or edit before anything is
+created; see [Branch and worktree names](05-workflows.md#branch-and-worktree-names).
+Branches and worktrees created under earlier naming are not found or resumed
+automatically.
 
 ## Linear work items
 
@@ -274,17 +279,27 @@ or set `GITHUB_TOKEN`.
 
 ### Fork and deleted-branch pull requests
 
-- **Same repository.** The worktree uses the PR's head branch, so pushes from
-  the session update the PR.
-- **From a fork, or head branch deleted.** The worktree uses a local branch
-  named `pr/<N>`, created from GitHub's pull ref. It does not track the fork's
+- **Same repository.** The worktree uses the PR's head branch exactly as it is
+  named on GitHub, so pushes from the session update the PR. The name is
+  shown for review but is not editable, and awman adds no prefix to it.
+- **From a fork, or head branch deleted.** awman suggests a local branch built
+  from the number and title, for example `awman/pr-482-fix-login-timeout` (your
+  [naming prefix](07-configuration.md#branch-and-worktree-names) applies), in
+  the folder `awman-pr-482-fix-login-timeout`, created from GitHub's pull ref.
+  You can edit both names in the review before the pull ref is fetched, and a
+  name that is already taken gets a numeric suffix. It does not track the fork's
   branch, so pushing to `origin` will not update the pull request. awman warns
   about this; to push to the fork, add the fork as a remote and push there
   yourself.
 - **Closed or merged.** awman warns and continues with the PR's code.
 
-Worktrees for pull requests are kept in a `pr-<N>` directory; reopen one with
-`--worktree pr-<N>`.
+Pull request worktrees are kept after the session. A same-repository pull request
+is checked out in a folder named after its head branch, with `/` replaced by your part separator (`-` by default)
+(`feature/login` becomes `feature-login`); awman prints the path and branch when
+it starts and again when the session ends. Reopen one with `--worktree <folder>`
+using that name or the full path, or with `--branch <head-branch>`. Pull request
+worktrees created by earlier versions (`pr-<N>`) are not found automatically;
+open them with `--worktree pr-<N>` or by path.
 
 ---
 

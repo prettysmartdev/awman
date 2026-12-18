@@ -195,6 +195,12 @@ fn report_lines(
     });
     let mut lines = Vec::new();
     let mut shown = 0;
+    // The names this run will create come first and are never folded into
+    // the collapsed satisfied checks: Enter accepts them.
+    if let Some(naming) = &report.naming {
+        lines.extend(super::naming::overview_lines(naming, width));
+        shown += 1;
+    }
     for check in checks
         .iter()
         .filter(|c| c.status != PrerequisiteStatus::Satisfied)
@@ -281,7 +287,13 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
     // A title too long for the border is shortened there and given in full
     // at the top of the body.
     let mut body: Vec<Line<'static>> = Vec::new();
-    let border_title = if title_w > width {
+    let border_title = if title_w > width
+        && matches!(&state.body,ReviewBody::Prerequisites(report) if report.naming.is_some())
+    {
+        // The report already includes the status breakdown. Give the
+        // first lines to the repository overview on a short terminal.
+        "Prerequisites".into()
+    } else if title_w > width {
         for row in wrap_words(&state.title, text_w, "", "") {
             body.push(Line::from(Span::styled(
                 row,
@@ -392,9 +404,38 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
     // end of the body. The status row is there when the body scrolls, and
     // always for a gated review.
     let max_inner = area.height.saturating_sub(2 + FRAME_ROWS);
-    // When full labels would consume the screen, keep them in the scrollable
-    // body and pin a compact key legend. The refusal always gets reading space.
-    if keys.len() > usize::from(max_inner / 2) && !state.keys.is_empty() {
+    let naming = state
+        .keys
+        .iter()
+        .any(|(key, _)| *key == crate::command::prompts::EDIT_NAMES_KEY)
+        && (matches!(&state.body, ReviewBody::Prerequisites(report) if report.naming.is_some())
+            || state.title == super::naming::HEADING);
+    if naming && keys.len() + 5 > max_inner as usize {
+        // Keep at least one body row even at 30 × 11. Preserve the actual
+        // action (start, configure, retry) from the command's Enter label.
+        let action = state
+            .keys
+            .iter()
+            .find(|(key, _)| *key == '\n')
+            .and_then(|(_, label)| label.split_whitespace().next())
+            .unwrap_or("OK");
+        let edit = if text_w >= action.width() + 23 {
+            "Edit names"
+        } else {
+            "Edit"
+        };
+        let enter = if text_w >= action.width() + 17 {
+            action
+        } else {
+            "Go"
+        };
+        keys = vec![
+            Line::from(format!("[Enter] {enter} [n] {edit}")),
+            Line::from("[Esc] Cancel  ↑/↓ Scroll"),
+        ];
+    } else if keys.len() > usize::from(max_inner / 2) && !state.keys.is_empty() {
+        // When full labels would consume the screen, keep them in the scrollable
+        // body and pin a compact key legend. The refusal always gets reading space.
         body.push(Line::default());
         body.extend(keys.iter().cloned());
         let legend = state

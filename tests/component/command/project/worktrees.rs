@@ -6,7 +6,7 @@
 use super::launch_plan::{fixture, Runtime};
 use awman::{
     command::{
-        commands::worktree_lifecycle::{ProjectWorktreePlan, ProjectWorktreeSet, WorktreeName},
+        commands::worktree_lifecycle::{ProjectWorktreePlan, ProjectWorktreeSet},
         error::CommandError,
         project::launch_plan::{resolve_launch_plan, reverify_launch_plan, LaunchPlanRequest},
     },
@@ -32,21 +32,24 @@ impl UserMessageSink for Sink {
 }
 impl GitFrontend for Sink {}
 
-fn name() -> WorktreeName {
-    WorktreeName::Workflow("demo".into())
+fn name() -> awman::command::commands::checkout_naming::CheckoutNameInputs {
+    awman::command::commands::checkout_naming::CheckoutNameInputs::workflow(
+        None,
+        Path::new("demo"),
+        Default::default(),
+    )
 }
 
 /// Create the primary's worktree the way the existing prompting lifecycle
 /// does, then hand it to the set, which prepares every secondary.
 fn prepare_all(
     set: &mut ProjectWorktreeSet,
-    git: &GitEngine,
-    root: &Path,
+    _git: &GitEngine,
+    _root: &Path,
     sink: &mut Sink,
 ) -> Result<Vec<RepoCheckout>, CommandError> {
-    let primary = set.primary_lifecycle().expect("writable run isolates");
-    git.create_worktree_logged(root, primary.worktree_path(), primary.branch(), sink)
-        .unwrap();
+    let mut primary = set.primary_lifecycle().expect("writable run isolates");
+    primary.allocate(sink).unwrap();
     set.after_primary(primary.worktree_path().to_path_buf(), true, sink)
 }
 
@@ -163,8 +166,23 @@ fn two_writable_bindings_get_isolated_worktrees_at_stable_slug_paths() {
     assert_eq!(step.1.as_deref(), Some(Path::new("/workspace/repos/web")));
     assert_eq!(setup.plan().repos(), plan.repos());
     let recovered = ResolvedProjectWorkspace::from_persisted(&plan.to_persisted()).unwrap();
+    let mut expected = checkouts.clone();
+    for checkout in &mut expected {
+        checkout.created_by_run = false;
+    }
+    assert_eq!(recovered.checkouts(), expected);
     assert_eq!(recovered.repos(), plan.repos());
     assert_eq!(recovered.primary_cwd(), plan.primary_cwd());
+    // Historical snapshots omitted branch ownership. Refuse them with an
+    // explicit recovery route rather than reconstructing or adopting names.
+    let mut old: serde_json::Value = serde_json::from_str(&plan.to_persisted()).unwrap();
+    old["checkouts"][0]["branch"] = serde_json::json!("");
+    let error = ResolvedProjectWorkspace::from_persisted(&old.to_string()).unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("--branch") && message.contains("--worktree"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -177,7 +195,7 @@ fn second_repository_failure_removes_only_new_unused_worktrees() {
     // Inject a failure for the second repository: something already occupies
     // its worktree path, which this attempt did not create and must not touch.
     let web_root = f.pin.bindings[1].host_root.clone();
-    let occupied = git.worktree_path_named(&web_root, "demo").unwrap();
+    let occupied = git.worktree_path_by_name(&web_root, "awman-demo").unwrap();
     std::fs::create_dir_all(&occupied).unwrap();
     std::fs::write(occupied.join("keep.txt"), "not ours\n").unwrap();
 
@@ -193,20 +211,13 @@ fn second_repository_failure_removes_only_new_unused_worktrees() {
     let primary = set.primary_lifecycle().unwrap();
     let mut sink = Sink::default();
     let root = f.pin.primary_binding().host_root.clone();
-    let error = prepare_all(&mut set, &git, &root, &mut sink).unwrap_err();
-    assert!(
-        matches!(error, CommandError::WorktreeExists { ref path, .. } if *path == occupied),
-        "{error:?}"
-    );
-    // The primary worktree this attempt created was clean and unused: removed,
-    // with its branch. The pre-existing secondary content is untouched.
-    assert!(!primary.worktree_path().exists());
-    assert!(git.list_worktrees(&root).unwrap().len() == 1);
+    let checkouts = prepare_all(&mut set, &git, &root, &mut sink).unwrap();
+    assert!(checkouts.iter().all(|c| c.branch == "awman/demo-2"));
+    assert!(primary.worktree_path().exists());
     assert_eq!(
         std::fs::read_to_string(occupied.join("keep.txt")).unwrap(),
         "not ours\n"
     );
-    assert!(set.checkouts().is_empty());
 }
 
 #[test]
@@ -354,18 +365,17 @@ fn rollback_never_deletes_a_branch_that_existed_before_the_run() {
     // The secondary's worktree path is occupied, so preparation fails after
     // the primary worktree was created on the pre-existing branch.
     let occupied = git
-        .worktree_path_named(&f.pin.bindings[1].host_root, "demo")
+        .worktree_path_by_name(&f.pin.bindings[1].host_root, "awman-demo")
         .unwrap();
     std::fs::create_dir_all(&occupied).unwrap();
     std::fs::write(occupied.join("keep.txt"), "not ours\n").unwrap();
 
     let mut set = plan();
     let primary = set.primary_lifecycle().unwrap();
-    prepare_all(&mut set, &git, &root, &mut sink).unwrap_err();
-
-    // The clean worktree this attempt created is gone, but the branch it
-    // reused, and its commit, survive.
-    assert!(!primary.worktree_path().exists());
+    let checkouts = prepare_all(&mut set, &git, &root, &mut sink).unwrap();
+    assert!(checkouts.iter().all(|c| c.branch == "awman/demo-2"));
+    assert!(primary.worktree_path().exists());
+    assert!(!primary.worktree_path().join("valuable.txt").exists());
     assert!(git.branch_exists(&root, &branch));
     let check = s.work().join("check-branch");
     git.create_worktree_logged(&root, &check, &branch, &mut sink)
@@ -409,9 +419,9 @@ fn a_failed_worktree_add_removes_the_branch_it_created() {
 /// Behaviour review F05: two projects that share repositories and run an
 /// identically named workflow never address the same worktree or branch.
 #[test]
-fn workflow_worktrees_are_namespaced_by_project() {
+fn workflow_worktree_names_ignore_project_labels() {
     let s = crate::support::sandbox(
-        "command::project::worktrees::workflow_worktrees_are_namespaced_by_project",
+        "command::project::worktrees::workflow_worktree_names_ignore_project_labels",
     );
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
@@ -422,7 +432,7 @@ fn workflow_worktrees_are_namespaced_by_project() {
             Arc::clone(&git),
             pin,
             uuid::Uuid::new_v4(),
-            &name().in_project(&pin.dir_name),
+            &name(),
             WorkspaceAccess::ReadWrite,
         )
         .and_then(ProjectWorktreePlan::lease)
@@ -431,13 +441,9 @@ fn workflow_worktrees_are_namespaced_by_project() {
         .unwrap()
     };
     let (a, b) = (plan(&f.pin), plan(&other));
-    assert_ne!(a.worktree_path(), b.worktree_path());
-    assert_ne!(a.branch(), b.branch());
-    assert!(
-        a.branch().contains(f.pin.dir_name.as_str()),
-        "{}",
-        a.branch()
-    );
+    assert_eq!(a.worktree_path(), b.worktree_path());
+    assert_eq!(a.branch(), "awman/demo");
+    assert_eq!(a.branch(), b.branch());
     // A project's name stays stable for the same workflow (resume).
     assert_eq!(plan(&f.pin).worktree_path(), a.worktree_path());
 }
@@ -589,7 +595,9 @@ fn an_unverifiable_new_secondary_is_kept_with_concurrent_changes() {
     let f = fixture(&s, false, false);
     let plain = GitEngine::with_env(f.env.clone());
     let web_root = f.pin.bindings[1].host_root.clone();
-    let web_tree = plain.worktree_path_named(&web_root, "demo").unwrap();
+    let web_tree = plain
+        .worktree_path_by_name(&web_root, "awman-demo")
+        .unwrap();
     let real = s
         .command("sh")
         .args(["-c", "command -v git"])
@@ -841,6 +849,80 @@ async fn aborting_a_secondary_status_review_creates_no_worktrees() {
         assert_eq!(
             std::fs::read_to_string(root.join("untracked.txt")).unwrap(),
             "untouched\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn secondary_collision_after_planning_advances_the_whole_production_allocation() {
+    use awman::command::commands::api_server::event_bus::EventBus;
+    use awman::command::commands::worktree_lifecycle::ExistingWorktreeChoice;
+    use awman::frontend::api::command_frontend::ApiDispatchFrontend;
+    let s = crate::support::sandbox("command::project::worktrees::secondary_collision_after_planning_advances_the_whole_production_allocation");
+    let f = fixture(&s, false, false);
+    let git = Arc::new(GitEngine::with_env(f.env.clone()));
+    let mut set = ProjectWorktreePlan::new(
+        git.clone(),
+        &f.pin,
+        uuid::Uuid::new_v4(),
+        &name(),
+        WorkspaceAccess::ReadWrite,
+    )
+    .unwrap()
+    .lease()
+    .unwrap();
+    git.create_branch_from_logged(
+        &f.pin.bindings[1].host_root,
+        "awman/demo",
+        "HEAD",
+        &mut Sink::default(),
+    )
+    .unwrap();
+    let bus = EventBus::new(128);
+    let mut frontend = ApiDispatchFrontend::new("exec workflow", &[], bus.sender());
+    let (_, guard) = set
+        .prepare(&mut frontend, ExistingWorktreeChoice::Ask, false)
+        .unwrap()
+        .unwrap();
+    guard.transfer();
+    assert!(set
+        .checkouts()
+        .iter()
+        .all(|checkout| checkout.branch == "awman/demo-2"));
+    assert_eq!(set.primary_lifecycle().unwrap().branch(), "awman/demo-2");
+    assert!(!git
+        .try_branch_exists(&f.pin.primary_binding().host_root, "awman/demo")
+        .unwrap());
+    let another = ProjectWorktreePlan::new(
+        git.clone(),
+        &f.pin,
+        uuid::Uuid::new_v4(),
+        &name(),
+        WorkspaceAccess::ReadWrite,
+    )
+    .unwrap()
+    .lease();
+    assert!(
+        matches!(another, Err(ref error) if error.code() == "workflow_run_in_progress"),
+        "a suffix must not change the owner's lease"
+    );
+    let owner = set
+        .primary_lifecycle()
+        .unwrap()
+        .naming_plan()
+        .inputs
+        .owner
+        .clone();
+    let store =
+        awman::data::checkout_allocation::CheckoutAllocationStore::from_env(&f.env).unwrap();
+    for checkout in set.checkouts() {
+        assert_eq!(
+            store
+                .load(&checkout.original_root, &owner)
+                .unwrap()
+                .unwrap()
+                .branch,
+            checkout.branch
         );
     }
 }

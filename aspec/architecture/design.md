@@ -58,40 +58,138 @@ Users select agent binary versions through agent Dockerfiles and installation te
 
 ### Repository checkout naming
 
-`data::checkout_paths` owns generated Git branch names, checkout directory
-names, repository keys and checkout path construction. Commands choose the
-kind of checkout; engines perform Git operations and verify ownership. Neither
-layer constructs naming prefixes or derives clone directory names itself.
-Domain layout types (API, squad, worker and skill-library paths) delegate their
-checkout locations to this module. There are no legacy naming generators,
-compatibility exports, historical path searches or automatic migrations.
-awman is beta software and does not guarantee naming/path compatibility across
-versions. Existing files are not deleted or renamed by path resolution.
+`data::checkout_paths` owns generated Git branch names, worktree folder names,
+repository keys and checkout path construction. It exposes **one** generation
+entry point, `generate_checkout_name(&NamingRequest)`, which returns a validated
+branch candidate and a portable worktree folder name (the *leaf*) together.
+Commands choose the purpose and supply already-resolved metadata and the pinned
+naming policy; engines validate against Git and the filesystem and allocate
+exclusively. No other layer assembles a prefix, separator, suffix or slug for a
+branch or worktree, and Layer 0 never imports command types. Domain layout types
+(API, squad, worker and skill-library paths) delegate their checkout locations
+to this module. awman is beta software and does not guarantee naming or path
+compatibility across versions.
 
-- Local work items retain `awman/work-item-NNNN` and `NNNN/`; workflows retain
-  `awman/workflow-<name>` and `wf-<name>/` under the hashed repository key.
-- GitHub issues use `<number>-<title-slug>` and `awman/<number>-<title-slug>`.
-  Other remote items use their provider slug and stable key. GitHub issues
-  never use that other-provider format as an alternative name.
-- Generated workflow components preserve ordinary names. Unsafe characters,
-  Git-invalid dot sequences, reserved device names and oversized components
-  are encoded with an eight-hex SHA-256 suffix; branch and directory use the
-  same component. Creation, resume and recreation all resolve the same
-  canonical branch and path. Unhashed repository directories, previous GitHub
-  issue names and unencoded workflow spellings are not searched or resumed.
-- Session branch/PR names and paths follow the CLI selector contract. Explicit
-  branches, paths and workflow `into` values are validated by their existing
-  entry points, never slugified as though they were generated names.
+**Readable names.** A generated name is `<prefix><prefix separator><body>`; an
+empty prefix means neither prefix nor prefix separator. The body is built only
+from human metadata, joined by the part separator:
+
+| Purpose | Body, in order of preference |
+|---|---|
+| Work item (Linear, GitHub, local, HTTP, worker item) | public identifier + lowercase title words; title words alone; identifier alone; `work-item` |
+| Workflow without a work item | workflow file stem; `workflow` |
+| Synthesized pull-request branch (fork or deleted head) | `pr`, the number, then title words when known |
+| Auxiliary project session checkout | the selected branch or pull request as a label; `session` |
+| Worker run moved into the user's repository | as a work item; else the task or workflow label; `work-item` |
+
+- The public identifier is what a person calls the item: `ENG-123` for Linear,
+  the issue number for GitHub, the four-digit number for a local work item, and
+  a provider's human identifier when it has one. Its case and inner punctuation
+  are preserved; the part separator joins it to the title words and separates
+  those words. With the defaults, `ENV-123` "Some issue name" is
+  `awman/ENV-123-some-issue-name`.
+- Opaque provider IDs, URL tokens, UUIDs, run IDs, stable work-item keys and
+  hashes are never name components and never a fallback. The workflow name,
+  provider name and project identity (label, directory name, ID) are never added
+  to a name that a work item already identifies. A project's bound repositories
+  all receive the same body, and renaming the project changes nothing.
+- Title words are lowercase ASCII letters and digits; everything else separates
+  words. Title material is truncated at a word boundary before the identifier is
+  touched, and room is reserved for a collision suffix. Empty or all-punctuation
+  metadata falls through to the next row entry. No model call or extra provider
+  request is made to invent a name.
+- The worktree leaf has the same components and policy, encoded as one portable
+  directory component: a `/` in the branch becomes the part separator, never a
+  nested directory. The leaf is joined beneath the existing repository-key
+  parent `~/.awman/worktrees/<dirname>-<hash8>/`. The readable-name rule applies
+  to the leaf only; the parent keeps its internal hash and is never renamed,
+  slugified or hidden to satisfy it.
+- Generated branches pass the production Git branch validator; generated leaves
+  are bounded, never begin with `.` or `-`, never end with `.` or `.lock`, and
+  are never a reserved device name.
+
+**Policy.** `worktree.naming.prefix` (default `awman`),
+`worktree.naming.prefixSeparator` (default `/`; one of `/`, `.`, `-`, `_`) and
+`worktree.naming.partSeparator` (default `-`; one of `-`, `_`, `.`) are ordinary
+scalar settings, resolved leaf by leaf through
+[Configuration precedence](#configuration-precedence). Prefix `connor` with
+`.` and `-` gives `connor.ENG-123-some-issue-name`; with `/` and `_` it gives
+`connor/ENG-123_some_issue_name`. The prefix and its separator are separate
+values: a prefix that already ends in a separator is refused with the key and
+the supplying layer, never repaired. An explicit empty prefix differs from an
+unset one, which inherits. The policy is validated before any allocation or
+launch and is pinned for the invocation: every bound repository uses it, and a
+later configuration change does not affect an admitted run. There are no
+templates, substitutions or provider-specific formats.
+
+**What is generated and what is preserved.** The policy applies to every branch
+awman generates: workflow and work-item branches, synthesized pull-request
+branches, auxiliary project branches and rehomed worker branches. Explicitly
+requested branches, same-repository pull-request head branches, a workflow's
+`checkout_create_branch` value, explicit `into` paths and existing worktree
+paths keep their spelling and are validated by their existing entry points; the
+worktree leaf for an explicit branch is still generated. Commands that create no
+branch today do not start creating one.
+
+**Collisions and allocation.** Equal readable names are never evidence of equal
+ownership. One Layer 1 operation checks a candidate against local branch refs
+(including directory/file conflicts such as `a` against `a/b`), worktree
+registrations and the destination path, treating names that differ only in case
+as the same name on every platform. A failed query is an error, never
+"available". A taken name yields the next free numeric ordinal, starting at 2,
+appended to the original semantic base with the part separator (`-2`, `-3`, …).
+For several repositories the suggestion uses one ordinal free in all of them.
+Probing reserves nothing: creation is exclusive (it never attaches to, resets or
+overwrites an existing branch or directory) and is serialized per repository
+across awman processes. A collision is never permission to reuse.
+
+- *Interactive runs* show the conflict as a warning with the free suffixed name
+  already in the field, and let the user edit it (see
+  [Workflow prerequisite lifecycle](#workflow-prerequisite-lifecycle)). A name
+  the user accepted is never silently replaced: a conflict found at creation
+  returns to the same review with the draft intact.
+- *Unattended runs* (headless CLI, API, queue, squad, worker) take the base or
+  the next free ordinal without asking, report the chosen branch and path, and
+  retry only proven collision races within a fixed bound. Exhaustion and every
+  other Git or I/O error fail with the name and the reason.
+
+**Identity and records.** Names are not identity. Stable source IDs, work-item
+keys, run IDs, project and binding IDs stay in private state: workflow state
+keys, the repository-key parent, lease directories and private refs such as
+`refs/awman/pull-heads/…`. Each allocation is recorded privately under
+`<data home>/worktree-allocations/` (owner identity, repository, actual branch,
+actual path, how each value was chosen and the policy it was generated with).
+Retry, resume, recreation, publication, merge-back and cleanup read the recorded
+branch and path; they never recompute a name from current metadata or
+configuration and never infer ownership from a prefix. A title edit, Linear team
+move, project rename or configuration change therefore cannot redirect an
+admitted run. A different owner with the same readable inputs collides and gets
+its own name.
+
+**No legacy compatibility.** There are no legacy naming generators, compatibility
+exports, historical path searches, state migrations or automatic adoption of
+names produced by earlier versions (`awman/work-item-NNNN`, `NNNN/`,
+`awman/workflow-<name>`, `wf-<name>/`, `br-<branch>`, `pr-<N>`, `pr/<N>`,
+hash-suffixed components, provider-slug-and-key names, project-prefixed names
+and run-ID names). Existing branches and worktrees are neither renamed nor
+deleted; they are reachable only through the explicit session selectors
+(`--branch`, `--worktree`) with their normal ownership validation. Saved
+workflow state that the current lifecycle cannot place fails clearly and points
+to those selectors.
+
+**Other checkout locations.**
+
 - Remote sessions and workflow clone steps derive their default directory from
   the same URL/SCP/local-path leaf policy, stripping `.git` and encoding unsafe
   names. Workflow clones pass that directory explicitly to Git, including when
   transport credentials change the URL used for cloning.
   The obsolete per-session `repo/` and `worktree/` checkout slots are removed;
   API session initialization does not create placeholder checkout directories.
-- Lease clones retain `<workRoot>/leases/<lease_id>/`; rehomed lease worktrees
-  retain `wf-<run_id>/` and `awman/<run_id>`. Squad workspaces and skill-library
-  clones retain their task/library namespaces. These lifetimes are distinct
-  from reusable repository-keyed worktrees.
+- Lease clones retain `<workRoot>/leases/<lease_id>/`: a private lease lifetime,
+  not a user-facing worktree. Squad workspaces and skill-library clones retain
+  their task/library namespaces. These lifetimes are distinct from reusable
+  repository-keyed worktrees and are outside the naming policy. A lease's work
+  rehomed into the user's repository is a generated checkout and follows it.
 
 ### Agent image references
 
@@ -1098,6 +1196,74 @@ narrowing accepts that prepared fallback without retrying the failed build.
 `--check-prerequisites` uses the same plan and probes without granting
 credentials, building/importing images or creating a worktree.
 
+**Checkout naming review.** Naming is part of this one initial review, not a
+separate wizard or a later stage. The order is fixed:
+
+1. *Read-only planning.* Resolve the work item and the pinned naming policy,
+   generate the name of every checkout the run will create, look up this
+   owner's recorded allocations and probe availability. Nothing is written,
+   locked, built, committed or created; draft names live in memory.
+2. *Review and edit.* Whenever an interactive run will create a branch or
+   worktree, the initial review is shown, including when every check is
+   satisfied, the check list is empty, nothing collides, or an automatic mode
+   would otherwise skip the questions. It lists the branch and worktree name of
+   **every** repository of the run (the one repository of a Default session;
+   the primary and every secondary of a named project, whether or not a step
+   mounts it), outside any collapsed group of satisfied checks. Explicit,
+   pull-request-head and reused values are labelled as such and a value that
+   does not apply is explained, never invented. Enter keeps its meaning
+   (satisfy the unmet prerequisites, or start when there are none) and accepts
+   every displayed name. `n to edit branch/worktree names` is offered beside it
+   from the first display, before any prerequisite is satisfied.
+3. *Remediation.* The existing prerequisite questions and image preparation,
+   unchanged, only after the complete draft validated.
+4. *Allocation.* The run lease, then exclusive creation with the accepted
+   per-repository values, which are recorded as allocated and never recomposed
+   from a shared name.
+
+`n` opens one editor inside the same flow: every repository with its branch and
+worktree fields, the read-only repository-key parent and full destination, and
+its warnings. It is arrow-navigable and scrollable; any field can be selected
+and its prefilled text edited, in any order and any number. Enter commits the
+field to the draft, Esc cancels that field edit, and Done/Back (or Esc outside a
+field) returns to the refreshed review without satisfying or creating anything.
+Reopening restores the draft and the cursor. Cancelling the review aborts
+without side effects; Ctrl-C cancels the command. There is no per-name
+confirmation and no chain of per-repository dialogs.
+
+- A branch edit re-derives that repository's worktree suggestion until the
+  worktree field is itself edited; afterwards both are kept. It never changes
+  another repository's values.
+- Edited values are explicit choices: validated, never slugified, re-prefixed or
+  suffixed behind the user's back. The worktree field edits the leaf only; it
+  stays one component under the unchanged, authorized parent.
+- Explicit branch arguments and same-repository pull-request heads are shown
+  read-only; generated worktree leaves and synthesized branches stay editable.
+- A known conflict appears in the review and the editor as a warning naming the
+  conflicting branch or path and its repository, with the free suffixed
+  alternative already in the field. An invalid edit or a later conflict names
+  the field and repository, keeps the whole draft and offers an updated
+  alternative. A conflict discovered during allocation returns to this review
+  with completed prerequisite work kept. Other Git and I/O errors remain
+  distinct failures.
+
+Layer 2 owns the overview data, the warning and error wording, the validation
+loop and the typed decision (`continue`, `edit_names`, `cancel`); a boolean
+answer is not sufficient. Layer 0 owns the serializable review, editor request
+and editor action, which are carried unchanged through daemon relays. Frontends
+(TUI, local CLI, relayed CLI) render and edit that shared draft with the same
+browse/select/edit/return experience; they never generate a name, derive a
+suggestion or check a collision.
+
+Every other interactive path that creates a generated checkout (a session's
+generated branch, pull-request or auxiliary project worktree, and moving a
+worker run into the user's repository) presents the same review and editor
+before its first side effect. Attaching to an existing worktree or resuming a
+recorded allocation creates no new name and asks nothing new.
+`--check-prerequisites` reports the planned names read-only and offers no
+editor. Unattended routes never show the review: they allocate automatically
+as described in [Repository checkout naming](#repository-checkout-naming).
+
 Generation can only narrow the prepared scope. It projects the original report,
 drops unused grants and validates image membership without rerunning startup
 probes or asking again. An unreviewed agent is rejected; an unapproved credential
@@ -1329,6 +1495,12 @@ Lowest to highest:
   name and, inside an entry, setting by setting, each with its own provenance.
 - Only the primary repository contributes ordinary repo settings and artifacts; sibling repositories
   are never merged.
+- The checkout naming settings (`worktree.naming.prefix`, `prefixSeparator`, `partSeparator`) are
+  ordinary settings and follow the first three rows, each leaf independently: a layer may override
+  only a separator and inherit the prefix. With project-owned setup the project file therefore
+  supplies them and the primary repository's values are not read. The one resulting policy is pinned
+  and used for every bound repository. A project setting may configure the prefix; the project's own
+  label, directory name or ID is never a name component.
 - The project layer has repository-level trust. It cannot hold global-only keys and cannot widen any
   narrowing-only policy. The narrowing-only policies of **every** mounted repository (and of the
   project layer) are applied in both setup modes; a combination that cannot be satisfied fails
@@ -1521,13 +1693,18 @@ plain-directory binding before anything is created. Per-step `repos` selections 
 this: a binding no step mounts still gets its worktree, so the run's checkout map and resume
 identity do not depend on the workflow's steps.
 
-- **Naming.** Every binding uses the same run name: the work-item or workflow name of
-  [Repository checkout naming](#repository-checkout-naming), prefixed with the project's directory
-  name, under that binding's own repository key. A numbered local item from a non-effective source
-  uses its stable key in the name instead of the bare number.
+- **Naming.** Every binding is suggested the same readable name of
+  [Repository checkout naming](#repository-checkout-naming), generated with the invocation's pinned
+  policy, under that binding's own repository key. The project's label, directory name and ID are
+  not part of it, in either setup mode; separate repository-key parents and allocation records
+  isolate projects that share a repository. The suggestion uses one collision ordinal that is free
+  in every participating binding. The user may accept the set or change any binding's branch or
+  worktree independently in the initial review; the accepted value of each binding is what is
+  allocated and recorded.
 - **Run lease.** Planning (`ProjectWorktreePlan`) has no side effects; the run lease, which
   refuses a second invocation of the same run (`workflow_run_in_progress`), is taken after
-  admission and before anything is created, resumed, adopted or discarded.
+  admission, the naming review and prerequisite remediation, and before anything is created,
+  resumed, adopted or discarded.
 - **Order and base.** The plan is made for all bindings before any is created. The primary is
   prepared first (with its existing questions), then the secondaries in binding order, each from
   its own repository's `HEAD`. The base commit of every checkout is recorded.
@@ -1537,11 +1714,19 @@ identity do not depend on the workflow's steps.
   or abort. Headless frontends apply their existing dirty-source policy per repository.
   Cancellation stops before any worktree is allocated. Resumed worktrees retain their contents;
   committing source changes does not copy them into an existing worktree.
-- **Collisions.** A fresh run stops when a secondary's worktree path already exists (another run
-  may own it). A branch that existed before the run is used but never deleted by rollback
-  or finalization.
-- **Reuse and resume.** Secondaries are reused only together with a reused primary; a resumed run
-  gets exactly the checkouts it had, re-verified against their recorded identity.
+- **Collisions.** A branch or worktree path that this run's owner has no allocation record for
+  belongs to someone else, in the primary or any secondary. It is never used, attached to, reset
+  or deleted: an interactive run shows the conflict and a free suffixed suggestion in the naming
+  review, and an unattended run takes the next ordinal that is free in every binding. A conflict
+  found during creation removes only the unchanged resources this attempt created, reports what
+  it kept, and then returns to the review (interactive) or retries within the fixed bound
+  (unattended).
+- **Reuse and resume.** A run resumes through its recorded allocations, not through a name match:
+  each binding's recorded branch and path, re-verified against their recorded identity.
+  Secondaries are reused only together with a reused primary. A recorded branch whose worktree
+  was removed is checked out again at its recorded path; it is never deleted by rollback or
+  finalization unless this attempt created it. Title, identifier, project-label and configuration
+  changes do not move a recorded allocation.
 - **Recreation.** The explicit recreate policy or Recreate answer applies to the entire
   run's existing checkout set. Under the run lease, verify every checkout's repository
   ownership and expected run branch before deleting any checkout or branch. A foreign,
@@ -1559,8 +1744,10 @@ identity do not depend on the workflow's steps.
   secondary named by an explicit publication entry is always retained.
 - **One map.** Static steps, the dynamic leader and its generated steps, retries, `on_failure`
   agents, setup/teardown containers and cancellation cleanup all use the one pinned checkout map
-  of the invocation. Concurrent runs of one workflow have distinct invocation IDs and never share
-  a writable checkout: a second fresh run is refused at the collision check.
+  of the invocation, including each binding's recorded branch. Concurrent runs of one workflow
+  have distinct invocation IDs and never share a writable checkout: a second invocation of the
+  same owner is refused by the run lease, and a different owner with the same readable inputs is
+  allocated its own suffixed names.
 
 #### Per-step repository mounts (`repos`)
 

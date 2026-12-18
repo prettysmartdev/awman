@@ -1295,7 +1295,6 @@ async fn check_prerequisites_reports_the_selected_source_without_allocating_a_wo
 
 #[tokio::test]
 async fn effective_source_files_sharing_a_number_get_distinct_keys_and_worktree_names() {
-    use awman::command::commands::worktree_lifecycle::WorktreeLifecycle;
     for owned in [false, true] {
         let s = support::sandbox("command::project::setup::work_items::discovery::effective_source_files_sharing_a_number_get_distinct_keys_and_worktree_names");
         let mut f = fixture(&s, owned, false);
@@ -1325,7 +1324,14 @@ async fn effective_source_files_sharing_a_number_get_distinct_keys_and_worktree_
         }
         let names: Vec<_> = found
             .iter()
-            .map(|c| WorktreeLifecycle::name_for(Some(&c.item), Path::new("wf.toml")))
+            .map(|c| {
+                awman::command::commands::checkout_naming::CheckoutNameInputs::workflow(
+                    Some(&c.item),
+                    Path::new("wf.toml"),
+                    Default::default(),
+                )
+                .owner
+            })
             .collect();
         assert_ne!(names[0], names[1]);
         for c in &found {
@@ -1678,7 +1684,17 @@ async fn ambiguous_item_is_resolved_after_summary_before_credential_questions() 
                 let choice = next();
                 assert!(choice.title.contains("Choose the work item"), "{choice:?}");
                 responses.send(DialogResponse::Char('2')).unwrap();
-                let identity = next();
+                let mut identity = next();
+                // A run that creates worktrees (a dynamic run implies them)
+                // shows the review again once the item fixes the names, still
+                // before any credential question (WI 0172).
+                if let ReviewBody::Prerequisites(report) = &identity.body {
+                    let naming = report.naming.as_ref().expect("names after the choice");
+                    assert_eq!(naming.rows.len(), 2, "{naming:?}");
+                    assert!(identity.keys.iter().any(|(k, _)| *k == 'n'));
+                    responses.send(DialogResponse::Char('\n')).unwrap();
+                    identity = next();
+                }
                 assert!(
                     identity.title.to_ascii_lowercase().contains("identity"),
                     "{identity:?}"

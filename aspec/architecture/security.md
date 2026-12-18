@@ -645,6 +645,57 @@ proof, at startup and before a project mutation or deletion:
 - A caller-supplied count, a stale label on its own, an elapsed time or a frontend's view of open
   tabs never authorizes removal. Normal recovery needs no manual file deletion.
 
+### Generated and edited checkout names
+
+Readable, configurable and user-editable names (see `aspec/architecture/design.md`,
+"Repository checkout naming") change what a branch or worktree is called, never what awman is
+authorized to mount, publish or delete.
+
+- **A name is not authority.** Ownership, resume, publication, merge-back and deletion are decided
+  from recorded allocations, run leases and the existing ownership checks (registered linked
+  worktree of the authorized repository, recorded branch, creation commit). No code path treats a
+  prefix such as `awman/`, a matching readable name or a matching folder name as proof that awman
+  or this run owns a branch or directory. The naming configuration can therefore never widen
+  deletion, recreation or publication authority.
+- **Leaf containment.** A generated or edited worktree name is exactly one normal path component
+  joined to the repository-key parent `~/.awman/worktrees/<dirname>-<hash8>/` of an authorized
+  repository. Separators, `.`/`..`, absolute paths, drive or UNC prefixes, control characters,
+  leading `-` or `.`, trailing `.` or space, `.lock` endings and reserved device names are refused.
+  The configured prefix separator `/` is encoded, never turned into directory nesting. Before
+  creation the engine resolves the parent, refuses a symlinked or reparse-point leaf, and verifies
+  that the destination is a direct child of that parent. Editing a name cannot change the parent,
+  the mount scope or the set of authorized roots.
+- **Refs.** Generated and edited branches must pass the production branch validator (literal branch
+  name, no option-like or checkout-shorthand spelling, unchanged by `git check-ref-format
+  --branch`) before any Git command receives them. They are always passed as arguments after the
+  options they belong to, never interpolated into a shell command.
+- **Explicit values are validated, not rewritten.** A user-edited name, an explicit branch, a
+  pull-request head name and a configured prefix are either accepted as written or refused with the
+  field, repository or configuration key and layer. awman does not silently repair, slugify,
+  re-prefix or replace them, so what the user reviewed is what is created and later published.
+- **Collisions never grant reuse.** A candidate that matches an existing ref (including
+  directory/file conflicts and names differing only in case), a registered worktree or an existing
+  path is unavailable. Allocation never attaches to, resets, force-updates or deletes the existing
+  branch and never writes into the existing directory; creation is exclusive and serialized per
+  repository. A failed availability query fails the operation instead of being read as "free".
+- **No ambient discovery.** awman does not search for, adopt, migrate or resume branches or
+  worktrees by historical or alternative spellings. Work from earlier versions is opened only by
+  the explicit `--branch` and `--worktree` selectors, which keep their repository-ownership
+  verification.
+- **Review before side effects.** The naming review and editor run on read-only planning data.
+  Opening, using or leaving them writes no configuration, credential, image, repository or lease
+  state and starts no container; the host-agent rule and its single `HostAgentPinger` exception are
+  unaffected. A dismissed dialog or a dropped relay is a cancellation, never an acceptance.
+- **Private records.** Allocation records live in `<data home>/worktree-allocations/` (directories
+  0700, files 0600, written atomically, one lock per repository key). They hold repository paths,
+  branch names and internal owner identities, never credentials or work-item content, and are not
+  mounted into any container. Internal IDs remain in these records, state keys, lease directories,
+  the repository-key parent and private refs (`refs/awman/pull-heads/…`); they do not appear in a
+  generated branch name or worktree leaf.
+- **Metadata is untrusted input.** Titles and identifiers come from issue providers and work
+  servers. Only ASCII letters and digits of a title, and an identifier that passes the
+  human-identifier rule, can reach a name; everything is length-bounded before validation.
+
 ### Prelaunch worktree cleanup and project skills (WI 0118)
 
 - Session-worktree preparation records every worktree a launch attempt creates. Until the run or

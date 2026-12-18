@@ -263,7 +263,12 @@ fn the_commit_message_commits_only_what_was_submitted() {
         "an empty message keeps the suggestion"
     );
     assert_eq!(
-        ask(line("y").into_iter().chain(line("fix it")).collect()).unwrap(),
+        ask(line("y")
+            .into_iter()
+            .chain([ctrl('u')])
+            .chain(line("fix it"))
+            .collect())
+        .unwrap(),
         Some("fix it".to_string())
     );
     assert_eq!(ask(line("n")).unwrap(), None);
@@ -295,3 +300,5 @@ fn queue_checkout_can_be_aborted() {
         "the headless profile's answer"
     );
 }
+
+mod naming;

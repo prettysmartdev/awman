@@ -100,6 +100,8 @@ pub(super) fn handle_dialog_submit(app: &mut App) {
             config_show_submit(app);
         }
 
+        Some(Dialog::NamingEditor(_)) if is_command => naming_editor_submit(app),
+
         Some(Dialog::WorkflowStepConfirm(_)) if is_command => {
             app.send_dialog_response(DialogResponse::Workflow(WorkflowChoice::LaunchNext));
             app.active_dialog = None;
@@ -383,6 +385,20 @@ pub(super) enum CursorDir {
 
 pub(super) fn handle_dialog_cursor(app: &mut App, dir: CursorDir) {
     match &mut app.active_dialog {
+        Some(Dialog::NamingEditor(state)) if !state.awaiting => match state.editor.as_mut() {
+            Some(editor) => match dir {
+                CursorDir::Left => editor.move_left(),
+                CursorDir::Right => editor.move_right(),
+                CursorDir::Home => editor.move_home(),
+                CursorDir::End => editor.move_end(),
+            },
+            // Browsing: Home/End jump to the first/last field.
+            None => match dir {
+                CursorDir::Home => state.move_selection(i32::MIN),
+                CursorDir::End => state.move_selection(i32::MAX),
+                CursorDir::Left | CursorDir::Right => {}
+            },
+        },
         Some(Dialog::TextInput { editor, .. }) | Some(Dialog::MultilineInput { editor, .. }) => {
             match dir {
                 CursorDir::Left => editor.move_left(),
@@ -412,6 +428,11 @@ pub(super) fn handle_dialog_cursor(app: &mut App, dir: CursorDir) {
 
 pub(super) fn handle_dialog_backspace(app: &mut App) {
     match &mut app.active_dialog {
+        Some(Dialog::NamingEditor(state)) if !state.awaiting => {
+            if let Some(editor) = state.editor.as_mut() {
+                editor.backspace();
+            }
+        }
         Some(Dialog::SecretInput { buffer, .. }) => buffer.backspace(),
         Some(Dialog::TextInput { editor, .. }) | Some(Dialog::MultilineInput { editor, .. }) => {
             editor.backspace();
@@ -425,6 +446,11 @@ pub(super) fn handle_dialog_backspace(app: &mut App) {
 
 pub(super) fn handle_dialog_delete(app: &mut App) {
     match &mut app.active_dialog {
+        Some(Dialog::NamingEditor(state)) if !state.awaiting => {
+            if let Some(editor) = state.editor.as_mut() {
+                editor.delete();
+            }
+        }
         Some(Dialog::TextInput { editor, .. }) | Some(Dialog::MultilineInput { editor, .. }) => {
             editor.delete();
         }
@@ -441,6 +467,25 @@ pub(super) fn handle_dialog_scroll(app: &mut App, direction: i32) {
     let step = direction.unsigned_abs() as usize;
     match &mut app.active_dialog {
         Some(Dialog::MultilineInput { editor, .. }) => editor.move_vertical(direction),
+        // The selection moves (the renderer scrolls to keep it on screen);
+        // it is frozen while a field is being edited.
+        Some(Dialog::NamingEditor(state)) => {
+            if state.editor.is_none() && !state.awaiting {
+                if step > 1 {
+                    // Inspect wrapped paths and diagnostics without changing fields.
+                    state.inspecting = true;
+                    let rows = state.page_rows.get();
+                    let current = state.scroll.get();
+                    state.scroll.set(if direction < 0 {
+                        current.saturating_sub(rows)
+                    } else {
+                        current.saturating_add(rows)
+                    });
+                } else {
+                    state.move_selection(direction);
+                }
+            }
+        }
         Some(Dialog::Review(state)) | Some(Dialog::Keyed(state)) => {
             if direction < 0 {
                 state.scroll = state.scroll.saturating_sub(step);
@@ -679,6 +724,7 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
             }
         }
 
+        Some(Dialog::NamingEditor(_)) => naming_editor_char(app, c),
         Some(Dialog::ConfigShow(state)) if state.editing => {
             if let Some(Dialog::ConfigShow(state)) = &mut app.active_dialog {
                 state.editor.insert_char(c);
@@ -767,5 +813,86 @@ fn apply_squad_confirm(
 ) {
     if decision == Some(SquadConfirmDecision::Dispatch) {
         key_handler::squad_dispatch(app, action, name);
+    }
+}
+
+// ─── Branch/worktree name editor (WI 0172) ──────────────────────────────────
+//
+// Browsing: ↑/↓ (j/k, PgUp/PgDn, Home/End) move the selection over every
+// repository's two fields; Enter edits the selected field when it is
+// editable; `d` or Esc returns to the review (`Done`). Editing: the keys edit
+// the prefilled text, Enter commits it verbatim and Esc discards it locally.
+// The frontend never judges a value: Layer 2 validates the commit and
+// re-issues the editor.
+
+/// Enter in the name editor: start editing, or commit the edited field.
+fn naming_editor_submit(app: &mut App) {
+    let Some(Dialog::NamingEditor(state)) = &mut app.active_dialog else {
+        return;
+    };
+    if state.awaiting {
+        return;
+    }
+    if state.editor.is_none() {
+        state.begin_edit();
+        return;
+    }
+    if let Some(action) = state.commit() {
+        state.editor = None;
+        state.awaiting = true;
+        app.send_dialog_response(DialogResponse::NamingEditor(action));
+        // The modal stays drawn until Layer 2's next round replaces it; it
+        // no longer answers anything, so Esc only closes it locally.
+        app.command_dialog_active = false;
+    }
+}
+
+/// `Done` at the current cursor: back to the (refreshed) review.
+pub(super) fn naming_editor_done(app: &mut App) {
+    let Some(Dialog::NamingEditor(state)) = &app.active_dialog else {
+        return;
+    };
+    let action = crate::data::naming_review::NamingEditorAction::Done {
+        cursor: state.cursor(),
+    };
+    if app.command_dialog_active {
+        app.send_dialog_response(DialogResponse::NamingEditor(action));
+    }
+    app.active_dialog = None;
+    app.command_dialog_active = false;
+}
+
+/// Esc in the name editor: discard the field edit in progress, or (while
+/// browsing) return to the review. `false` when the editor is waiting for
+/// Layer 2 and the ordinary local dismissal applies.
+pub(super) fn naming_editor_escape(app: &mut App) -> bool {
+    let Some(Dialog::NamingEditor(state)) = &mut app.active_dialog else {
+        return false;
+    };
+    if state.awaiting {
+        return false;
+    }
+    if state.editor.take().is_none() {
+        naming_editor_done(app);
+    }
+    true
+}
+
+fn naming_editor_char(app: &mut App, c: char) {
+    let Some(Dialog::NamingEditor(state)) = &mut app.active_dialog else {
+        return;
+    };
+    if state.awaiting {
+        return;
+    }
+    if let Some(editor) = state.editor.as_mut() {
+        editor.insert_char(c);
+        return;
+    }
+    match c {
+        'j' => state.move_selection(1),
+        'k' => state.move_selection(-1),
+        'd' => naming_editor_done(app),
+        _ => {}
     }
 }

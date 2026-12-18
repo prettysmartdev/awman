@@ -387,6 +387,11 @@ impl PrerequisitePreflight {
     }
 
     fn phase_tools(&self) -> PhaseToolsStatus {
+        if self.defer_tools {
+            return PhaseToolsStatus::Unknown {
+                reason: "tool checks run after name acceptance".into(),
+            };
+        }
         let Some(image) = &self.options.phase_image else {
             return PhaseToolsStatus::Unknown {
                 reason: "phase image has not been resolved".into(),

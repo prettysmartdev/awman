@@ -47,6 +47,15 @@ pub(in crate::frontend::tui) fn handle(app: &mut App, action: Action) {
         Action::PreviousTab => app.switch_to_prev_tab(),
         Action::NextTab => app.switch_to_next_tab(),
         Action::CloseTabOrQuit => {
+            // A naming commit already answered its dialog, but validation can
+            // still be running. Interrupt the command without queuing another
+            // response for that completed request.
+            if matches!(&app.active_dialog, Some(Dialog::NamingEditor(state)) if state.awaiting) {
+                app.active_tab().shared.command_cancel.cancel();
+                app.active_dialog = None;
+                app.command_dialog_active = false;
+                return;
+            }
             // Ctrl-C at a command's question interrupts the command: it is
             // never an answer, so no dialog takes its dismissal default here
             // (`ask_dialog` maps `Interrupted` to `Aborted`). Esc stays the

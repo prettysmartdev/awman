@@ -214,6 +214,11 @@ fn clean_one(
     match result {
         Ok(result) => {
             if result == WorktreeCleanupResult::Removed {
+                if let Err(e) = forget_removed_checkout(git, worktree) {
+                    return failed(format!(
+                        "checkout removed, but its allocation record could not be removed: {e}"
+                    ));
+                }
                 // Best effort: a stale record only ever keeps a worktree, and
                 // creation forgets it again.
                 if let Err(e) = adoptions.forget(&worktree.path) {
@@ -224,6 +229,50 @@ fn clean_one(
         }
         Err(e) => failed(format!("cannot prove that it is unused: {e}")),
     }
+}
+
+/// Forget the allocation record of a checkout this guard removed. The proof
+/// that the directory (and, for a branch the record created, the branch) is
+/// gone is made while holding the
+/// repository's allocation lock, so a concurrent allocation that re-creates
+/// the same names cannot have its new record removed.
+fn forget_removed_checkout(
+    git: &GitEngine,
+    worktree: &PrelaunchWorktree,
+) -> Result<(), crate::command::error::CommandError> {
+    use crate::data::checkout_allocation::CheckoutAllocationStore;
+    let store = CheckoutAllocationStore::from_env(git.env())?;
+    // Records and locks are keyed by the canonical repository root.
+    let Ok(repo_root) = worktree.repo_root.canonicalize() else {
+        return Ok(());
+    };
+    let lock = store.lock(&repo_root)?;
+    // A failed query keeps the record: a stale record only ever keeps work.
+    if worktree.path.try_exists().unwrap_or(true) {
+        return Ok(());
+    }
+    // The removed leaf can no longer be canonicalized, so resolve its parent
+    // and retain the same host spelling used by allocation records.
+    let path = match (worktree.path.parent(), worktree.path.file_name()) {
+        (Some(parent), Some(name)) => parent
+            .canonicalize()
+            .map(|parent| parent.join(name))
+            .unwrap_or_else(|_| worktree.path.clone()),
+        _ => worktree.path.clone(),
+    };
+    let path = crate::data::mount_authority::session_spelling(&path, &worktree.path);
+    match git.try_branch_exists(&worktree.repo_root, &worktree.branch) {
+        Ok(false) => store.remove_completed_checkout(&lock, &repo_root, &path, &worktree.branch)?,
+        // The kept branch existed before this attempt (an explicit or
+        // reattached branch): the removed checkout was the allocation's only
+        // resource. Forgetting it lets a corrected retry allocate again
+        // instead of reporting this attempt's record as another invocation.
+        Ok(true) if !worktree.branch_created => {
+            store.remove_released_checkout(&lock, &repo_root, &path, &worktree.branch)?
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn remove_if_unused(

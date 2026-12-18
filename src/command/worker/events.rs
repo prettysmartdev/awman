@@ -4,6 +4,17 @@ use crate::data::execution_event::EventPayload;
 use crate::data::fs::api_command_log::CommandStateWriter;
 use crate::data::workflow_state::WorkflowState;
 
+pub(super) struct WorkerMessageSink(pub EventBusSender);
+impl crate::data::message::UserMessageSink for WorkerMessageSink {
+    fn write_message(&mut self, message: crate::data::message::UserMessage) {
+        self.0.emit(EventPayload::StatusMessage {
+            phase: "worktree".into(),
+            message: message.text,
+        });
+    }
+    fn replay_queued(&mut self) {}
+}
+
 pub fn persist_workflow_snapshot(
     writer: &CommandStateWriter,
     events: &EventBusSender,

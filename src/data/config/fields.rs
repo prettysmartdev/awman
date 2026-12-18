@@ -737,6 +737,18 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     },
     // worktree
     row(
+        "worktree.naming.prefix", ValueKind::String, "\"awman\"", Repo, false,
+        "Prefix of generated branch and worktree names; empty for none. Enter it without the separator (connor, not connor/).",
+    ),
+    row(
+        "worktree.naming.prefixSeparator", ValueKind::Enum(&["/", ".", "-", "_"]), "\"/\"", Repo, false,
+        "Separator between prefix and name: /, ., -, or _.",
+    ),
+    row(
+        "worktree.naming.partSeparator", ValueKind::Enum(&["-", "_", "."]), "\"-\"", Repo, false,
+        "Separator between name parts and before a numeric collision suffix: -, _, or ..",
+    ),
+    row(
         "worktree.onDirtyMergeTarget",
         ValueKind::Enum(&["ask", "commit", "stash", "fail"]),
         "\"ask\"",
@@ -1864,6 +1876,20 @@ pub fn validate_value(key: &ConfigKey, value: &Value) -> Result<(), KeyError> {
         ValueKind::String => {
             if !value.is_string() {
                 return Err(invalid(format!("expected a string, got {shown}")));
+            }
+            if key.path == "worktree.naming.prefix" {
+                use crate::data::checkout_paths::{NamingPolicy, PartSeparator, PrefixSeparator};
+                let prefix = value.as_str().unwrap();
+                let checks = [
+                    PrefixSeparator::Slash,
+                    PrefixSeparator::Dot,
+                    PrefixSeparator::Dash,
+                    PrefixSeparator::Underscore,
+                ]
+                .map(|separator| NamingPolicy::new(prefix, separator, PartSeparator::Dash));
+                if checks.iter().all(Result::is_err) {
+                    return Err(invalid(checks[0].as_ref().unwrap_err().to_string()));
+                }
             }
             if key.path == "skills.setupDir" {
                 let path = value.as_str().unwrap();

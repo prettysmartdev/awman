@@ -74,6 +74,12 @@ pub enum DialogRequest {
     /// has been read in full, and for every question whose body can outgrow
     /// the terminal (workflow prerequisites, `config migrate`).
     Review(ReviewRequest),
+    /// The unified branch/worktree name editor (WI 0172): every
+    /// repository's branch and worktree leaf in one arrow-navigable,
+    /// scrollable list. Answered `NamingEditor(action)`, `Dismissed`
+    /// (= Done at the request's cursor) or `Interrupted` (Ctrl-C cancels the
+    /// command). Esc while editing a field is handled by the frontend.
+    NamingEditor(crate::data::naming_review::NamingEditorRequest),
     /// Host-settings budget recovery (WI 0165): one directory level of the
     /// selected settings, with Layer 2's row actions. Answered
     /// `HostSettingsSizes`; `Dismissed` means done.
@@ -112,6 +118,8 @@ pub enum DialogResponse {
     Workflow(WorkflowChoice),
     /// The answer to a `MountScope` question: one of its prompt's values.
     MountScope(MountScopeDecision),
+    /// The answer to a `NamingEditor` request.
+    NamingEditor(crate::data::naming_review::NamingEditorAction),
     /// The answer to a `HostSettingsSizes` view: one of its typed actions.
     HostSettingsSizes(crate::data::host_settings_recovery::SizesAction),
     /// The answer to a `HostSettingsExclusions` view.
@@ -349,6 +357,7 @@ impl DialogRequest {
             Self::ConfigShow { .. } => "config_show",
             Self::Custom { .. } => "custom",
             Self::Review(_) => "review",
+            Self::NamingEditor(_) => "naming_editor",
             Self::HostSettingsSizes(_) => "host_settings_sizes",
             Self::HostSettingsExclusions(_) => "host_settings_exclusions",
         }
@@ -403,6 +412,10 @@ impl DialogRequest {
             Self::MountScope(state) => {
                 matches!(response, R::MountScope(d) if state.prompt.choices.iter().any(|c| c.value == *d))
                     || matches!(response, R::Cancel | R::Dismissed)
+            }
+            Self::NamingEditor(editor) => {
+                matches!(response, R::NamingEditor(action) if editor.accepts(action))
+                    || matches!(response, R::Dismissed)
             }
             Self::HostSettingsSizes(view) => {
                 use crate::data::host_settings_recovery::SizesAction as A;
@@ -493,6 +506,7 @@ impl DialogResponse {
             Self::ConfigEdit(_) => "config_edit",
             Self::Workflow(_) => "workflow",
             Self::MountScope(_) => "mount_scope",
+            Self::NamingEditor(_) => "naming_editor",
             Self::HostSettingsSizes(_) => "host_settings_sizes",
             Self::HostSettingsExclusions(_) => "host_settings_exclusions",
         }
@@ -521,6 +535,7 @@ mod fixture_tests {
         "config_show",
         "custom",
         "review",
+        "naming_editor",
         "host_settings_sizes",
         "host_settings_exclusions",
     ];
@@ -539,6 +554,7 @@ mod fixture_tests {
         "config_edit",
         "workflow",
         "mount_scope",
+        "naming_editor",
         "host_settings_sizes",
         "host_settings_exclusions",
     ];
@@ -560,6 +576,7 @@ mod fixture_tests {
             | DialogRequest::ConfigShow { .. }
             | DialogRequest::Custom { .. }
             | DialogRequest::Review(_)
+            | DialogRequest::NamingEditor(_)
             | DialogRequest::HostSettingsSizes(_)
             | DialogRequest::HostSettingsExclusions(_) => {}
         }
@@ -576,6 +593,7 @@ mod fixture_tests {
             | DialogResponse::ConfigEdit(_)
             | DialogResponse::Workflow(_)
             | DialogResponse::MountScope(_)
+            | DialogResponse::NamingEditor(_)
             | DialogResponse::HostSettingsSizes(_)
             | DialogResponse::HostSettingsExclusions(_) => {}
         }
