@@ -114,6 +114,8 @@ The `--worktree` flag on `exec workflow` runs agent sessions in an isolated Git 
 awman exec workflow path/to/workflow.toml --worktree
 ```
 
+> **Currently refused.** A worktree run mounts a writable Git checkout, and every runtime refuses writable Git checkouts at present (see [Git in agent containers](#git-in-agent-containers)). `--worktree`, `--branch` and `--pr` launches stop before any agent starts until a runtime is qualified for the protected layout. The rest of this section describes how worktree runs behave once that is the case.
+
 ### Why use it
 
 - The agent can make sweeping changes without your working branch becoming unstable mid-implementation
@@ -125,7 +127,7 @@ awman exec workflow path/to/workflow.toml --worktree
 
 1. awman creates a branch from your current `HEAD`: `awman/work-item-NNNN` for a local work item, `awman/<number>-<title>` for a GitHub issue, or `awman/workflow-<name>` for a named workflow
 2. A worktree is checked out under `~/.awman/worktrees/<repo-name>-<hash>/` (`<NNNN>/`, `<number>-<title>/`, or `wf-<name>/`; `<hash>` is 8 hex characters derived from the repository's full path, so two checkouts with the same folder name never share a worktree)
-3. The agent container mounts the worktree instead of your repo root
+3. The agent container mounts the worktree instead of your repo root, with the repository's shared Git directory laid out so that [worktree linkage is protected](#git-in-agent-containers)
 4. When the run ends, you choose what to do with the branch
 
 Workflow names that contain unsafe characters or are too long are shortened
@@ -152,7 +154,7 @@ A `checkout_create_branch` setup step is skipped with a warning in a worktree ru
 
 `chat` and `exec prompt` can also run in a worktree with `--branch`, `--pr` or `--worktree <name|path>` (see [Agent Sessions](03-agent-sessions.md#--branch---pr-and---worktree)). The agent's changes land in a linked worktree of your repository under `~/.awman/worktrees/`, not in your checkout. Unlike a workflow worktree, awman keeps it afterwards: there is no merge or discard prompt, and you remove it yourself with `git worktree remove`.
 
-- **What is mounted.** The container gets the worktree plus the repository's main `.git` directory, because a linked worktree stores its history there. Nothing else from your checkout is mounted, and never a parent directory. A checkout that isn't a real linked worktree of this repository (for example a path you point `--worktree` at that belongs to another repository) is refused.
+- **What is mounted.** The container gets the worktree plus the repository's main `.git` directory in the [protected layout](#git-in-agent-containers) (shared objects and refs writable, worktree registrations and linkage read-only), because a linked worktree stores its history there. Nothing else from your checkout is mounted, and never a parent directory. A checkout that isn't a real linked worktree of this repository (for example a path you point `--worktree` at that belongs to another repository) is refused.
 - **Your checkout's configuration applies.** Repo config, trust decisions for custom agents, network policy narrowing and overlays all come from the checkout you ran the command in, in full. The config inside the worktree is never read, so a branch or pull request cannot change how its own session is launched.
 - **Local only.** These flags are accepted on the CLI and in the TUI. The HTTP API, including remote and worker routes, rejects them, so a remote caller cannot choose a host directory to mount.
 - **Remote access from the host.** To check and fetch a branch or pull request, awman runs `git ls-remote` and `git fetch` on the host against your repository. Because an agent can write your repository's `.git/config`, awman refuses to contact the remote when that repository-level (local or worktree) config sets a program or credential source for transport: `core.sshCommand`, `core.gitProxy`, `core.askPass`, a `credential.helper`, `remote.<name>.vcs`, `uploadpack`, `receivepack` or `proxy`, or an `http` proxy, TLS certificate/key/CA, `sslVerify`, cookie file or resolve override. The error names the key; remove it, or move it to your global Git config, which awman trusts. SSH runs in batch mode so it can never prompt, and each network call is limited to five minutes.
@@ -184,7 +186,7 @@ awman exec workflow path/to/workflow.toml --worktree --overlay "ssh()"          
 
 ## Overlay mounts
 
-Overlays extend the base isolation model: they are the *only* supported way to give a container anything beyond the project mount. There are five kinds — `dir()`, `env()`, `skill()`, `ssh()`, and `context()` — and they can come from global config, per-repo config, `AWMAN_OVERLAYS`, `--overlay` flags, or an individual workflow step. [Overlays](08-overlays.md) is the full reference for the syntax, the five sources, and the merge and conflict rules; this section covers only what they mean for security.
+Overlays extend the base isolation model: they are the *only* supported way to give a container anything beyond the project mount. There are six kinds — `dir()`, `env()`, `skill()`, `ssh()`, `context()`, and `docker()` — and they can come from global config, per-repo config, `AWMAN_OVERLAYS`, `--overlay` flags, or an individual workflow step. `docker()` is different from the rest: only your own command or global configuration can grant it (see [Docker socket access](#docker-socket-access)). [Overlays](08-overlays.md) is the full reference for the syntax, the five sources, and the merge and conflict rules; this section covers only what they mean for security.
 
 **What an overlay can and cannot reach.** With overlays in play, the agent can access your Git repo **plus exactly the listed overlay directories, variables, and skills** — nothing more. There is no wildcard that exposes the host filesystem, and no overlay type that grants a shell on the host.
 
@@ -198,19 +200,68 @@ Overlays extend the base isolation model: they are the *only* supported way to g
 overlay host path '/data/reference' does not exist (resolved to '/data/reference')
 ```
 
-**Everything is printed.** Like `ssh()` and `--allow-docker`, every overlay mount appears in the runtime command awman prints before it executes, so you can always see exactly what a container was given. Values of `env()` overlays are masked as `***`.
+**Sources awman refuses.** A `dir()` overlay is inspected before any container starts and the launch stops with `launch cannot mount '<path>': <reason>` when the source:
+
+- is, contains, or is a parent of a container runtime control socket (the Docker, Podman or containerd sockets, `DOCKER_HOST`, your runtime directory), or holds any other socket, FIFO or device file. A `dir()` overlay never provides Docker access, with or without a `docker()` grant;
+- holds more than 50,000 entries, which is too many to inspect. Mount a narrower directory;
+- is writable (`:rw`) and contains a file with more than one hard link, because awman cannot tell which other names that file has.
+
+A writable overlay of a Git checkout or of anything inside a Git directory is refused as well (`Git workspace <path> requires a protected Git mount plan`), and so is any overlay, writable or not, that reaches the Git metadata of the checkout the session works in. The inspection happens once, at launch: a socket that appears in a mounted directory afterwards is not detected, so do not mount directories that hold live runtime state. A writable overlay of a folder that merely contains other repositories is not refused; the agent can change those repositories, including their Git metadata.
+
+**Everything is printed.** Like `ssh()` and `docker()`, every overlay mount appears in the runtime command awman prints before it executes, so you can always see exactly what a container was given. Values of `env()` overlays are masked as `***`.
 
 Two overlay types have host-access implications significant enough to document on their own: [SSH key access](#ssh-key-access) below, and [context overlays](08-overlays.md#context-overlays-in-depth), which mount a writable directory shared across sessions.
 
 ---
 
+## Git in agent containers
+
+All production runtimes currently refuse writable Git checkouts. Use a read-only checkout for inspection. A non-Git working directory can still hold an independent repository created by the agent.
+
+The candidate writable layout shares objects and refs, including branches used by other worktrees. It cannot provide history isolation. The host Docker grant allows an agent to request new host mounts and remains incompatible with read-only workspaces.
+
+### Runtimes and refusals
+
+Read-only checkouts and non-Git working directories follow the existing runtime restrictions. See [Runtimes](11-runtimes.md#git-protection-by-runtime). On a Windows host, Default-project workflow agents run without Git metadata (so Git commands there fail) and named-project linked checkouts are refused.
+
+Launches stop before any agent starts, with a message naming the cause:
+
+| Message | What to do |
+|---|---|
+| ``runtime `<runtime>` cannot protect Git worktree metadata for <path>; select a read-only workspace or a non-Git directory`` | Change the workspace access or directory |
+| `unsupported Git layout for <path>: <reason>` | The repository layout is not one awman can protect; the reason says why |
+| `overlay <host path> exposes protected Git metadata of <repository>` | A `dir()` overlay points at a repository's Git directory; remove or move it |
+| `<container or run> was created without the current Git metadata protection; stop and recreate it (the checkout at <path> is kept)` | See below |
+
+**Older containers.** A container, `--worktree` run or saved workflow run that was created before this protection existed is never reused or resumed, because it still has the old read-write mounts. Stop and remove the container (or start the run fresh) and launch again; awman does not migrate or repair anything, and your checkout is kept as it was.
+
+---
+
 ## Docker socket access
 
-The `--allow-docker` flag mounts the host Docker daemon socket into the agent container. This lets the agent build and run Docker containers itself.
+The `docker()` overlay mounts the host Docker daemon socket into the agent container, so the agent can build and run Docker containers itself. It replaces the removed `--allow-docker` flag.
+
+### Host Docker access: `docker()`
+
+```sh
+awman exec workflow path/to/workflow.toml --overlay 'docker()'
+awman chat -o 'docker()'
+awman ready --refresh --overlay 'docker()'
+```
+
+Quote it: parentheses are shell syntax. `docker()` takes no arguments; `docker(/path)` is refused with `invalid overlay spec 'docker(…)': docker() takes no arguments`. To grant it for every run, add `"docker()"` to `overlays` in `~/.awman/config.json` (see [Overlays](08-overlays.md#docker)).
+
+**Migrating from `--allow-docker`.** The flag is gone on every command and in API requests. Using it stops the command before anything is launched, with:
+
+```
+--allow-docker has been removed. Pass --overlay 'docker()' instead (or add "docker()" to `overlays` in ~/.awman/config.json). See docs/08-overlays.md.
+```
+
+Replace `--allow-docker` with `--overlay 'docker()'` in scripts, aliases and CI.
 
 ### When to use it
 
-Use `--allow-docker` when the task requires the agent to:
+Use it when the task requires the agent to:
 
 - Build Docker images (e.g. testing your app's Dockerfile)
 - Run Docker containers (e.g. starting a local database for testing)
@@ -225,21 +276,27 @@ The socket mount appears in the printed `docker run` command:
 | Linux / macOS | `-v /var/run/docker.sock:/var/run/docker.sock`, plus `--group-add <gid>` of the host's `docker` group when it exists |
 | Windows | `--mount type=npipe,source=\\.\pipe\docker_engine,target=\\.\pipe\docker_engine` |
 
-Under Docker Sandboxes the flag is ignored: each sandbox already has its own private Docker daemon.
+Before each agent that has the grant starts, awman prints this warning to stderr (the status log in the TUI, a warning event over the API, prefixed with the step name when a workflow step starts its agent). It is printed once per agent however many sources asked for `docker()`, and `--json` or headless mode do not hide it. When a workflow sends its next step to an agent container that is already running, the warning is printed again before that step's prompt, without the step prefix:
+
+```
+awman warning: docker() gives the agent access to the host Docker daemon. It can start containers with additional host mounts and modify files outside this workspace, including other worktrees' Git metadata. Worktree mount protection does not cover this access.
+```
+
+### Who can grant it
+
+The grant takes effect only from the command you type or from your own global configuration: `--overlay 'docker()'` / `-o 'docker()'`, `--set overlays=…`, the `AWMAN_OVERLAYS` environment variable, or `overlays` in `~/.awman/config.json`. A grant applies to every agent in that command.
+
+A `docker()` entry in a repository's `.awman/config.json`, a project or task config, a workflow file, a generated workflow or a squad task is only a **request**. Without a grant from you the run continues without Docker access and warns:
+
+```
+docker() in <source> does not grant host Docker access; pass --overlay 'docker()' or set it in ~/.awman/config.json
+```
 
 ### Security note
 
-Mounting the Docker socket gives the agent root-equivalent access to your host — it can start containers, delete images, and interact with any running container. Only use `--allow-docker` for tasks that genuinely require it and when you trust the agent and work item. awman will never mount the socket without this explicit flag.
+Mounting the Docker socket gives the agent root-equivalent access to your host: it can start containers with any host mount, delete images, and interact with any running container. That reaches outside the workspace, including other worktrees' Git metadata, so the [Git linkage protection](#git-in-agent-containers) does not apply to an agent holding it. Only grant `docker()` for tasks that genuinely require it and when you trust the agent and work item. awman never mounts the socket without an explicit grant.
 
-**Not available under the builtin runtime.** The builtin runtime rejects `--allow-docker` (`Docker socket bridge is not supported on the builtin runtime`): a Unix socket is never mounted into the VM and there is no bridge to a host daemon. Agents that must build or run containers need the Docker runtime. As defense in depth, every mount the builtin runtime creates (including overlays) is checked before the VM starts: only regular files and directories can be shared into a guest, so a socket, FIFO, or device node can never be bridged that way even by mistake.
-
-### Examples
-
-```sh
-awman exec workflow path/to/workflow.toml --allow-docker  # workflow that needs to build a Docker image
-awman chat --allow-docker                               # freeform session with Docker access
-awman ready --refresh --allow-docker                    # Dockerfile audit with Docker access
-```
+**Refusals.** `docker()` is refused with a read-only workspace (`--read-only-workspace`, or `--plan` in a named project) (`docker() gives the agent the host Docker daemon, which can write to the workspace`), and on runtimes with no Docker bridge, whichever source declared it. Apple Containers, Docker Sandboxes and the builtin runtime have none; the builtin message names `docker() (Docker socket bridge)` as unsupported on the builtin runtime. Agents that must build or run containers need the Docker runtime, in a writable folder that is not a Git checkout (writable Git checkouts are refused on every runtime at present, and a read-only workspace refuses `docker()`). As defense in depth, every mount the builtin runtime creates (including overlays) is checked before the VM starts: only regular files and directories can be shared into a guest, so a socket, FIFO, or device node can never be bridged by mistake.
 
 ---
 

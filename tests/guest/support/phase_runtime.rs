@@ -57,6 +57,7 @@ fn launch(
     } else {
         runtime.build_phase_step_in(
             &PhaseStepContainerSpec {
+                private_git: None,
                 builtin_launch: Some(launch),
                 image: tag,
                 workdir: work,

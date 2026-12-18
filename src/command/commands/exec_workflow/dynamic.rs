@@ -216,7 +216,7 @@ pub(crate) struct DynamicExecution {
     mount_path: PathBuf,
     worktree_path: Option<PathBuf>,
     lifecycle: Option<WorktreeLifecycle>,
-    worktree_git_mount: Option<crate::engine::container::options::OverlaySpec>,
+    worktree_git_mount: Option<crate::data::git_layout::ProtectedGitMounts>,
     skip_state_resume_prompt: bool,
     /// Granted before the leader started (assume-all); narrowed to the
     /// generated workflow in `execute_generated_workflow`.
@@ -363,7 +363,7 @@ pub(crate) struct LeaderLaunch<'a> {
     /// The run's fixed commit identity, as every step gets it.
     grant_env: Vec<(String, String)>,
     project_plan: Option<&'a Arc<crate::data::project::ResolvedProjectWorkspace>>,
-    worktree_git_mount: Option<&'a crate::engine::container::options::OverlaySpec>,
+    worktree_git_mount: Option<&'a crate::data::git_layout::ProtectedGitMounts>,
     launched: &'a LaunchMarker,
 }
 
@@ -1384,15 +1384,7 @@ impl ExecWorkflowCommand {
         // A Default run's linked worktree needs its repository's Git
         // directory, as every step gets. The leader only designs the
         // workflow, so it may read history but never commit.
-        if let Some(mut mount) =
-            worktree_git_mount.and_then(crate::command::commands::worktree_overlay::agent_git_mount)
-        {
-            crate::command::commands::workspace_access::restrict_to_access(
-                &mut mount,
-                crate::data::workspace::WorkspaceAccess::ReadOnly,
-            );
-            command_mounts.push(mount);
-        }
+        let _ = worktree_git_mount; // The engine derives the read-only plan.
         let system_prompt = match self
             .output_dir
             .as_ref()
@@ -1415,6 +1407,10 @@ impl ExecWorkflowCommand {
         };
 
         let collected = admission.collected_overlays()?.clone();
+        crate::command::commands::launch_policy::report_docker_requests(
+            &collected.docker,
+            &mut **shared.lock().unwrap(),
+        );
         // The leader sees the same configured directories and skills as the
         // steps it designs. SSH directories are left out: it only writes
         // `workflow.toml` and never needs push credentials.

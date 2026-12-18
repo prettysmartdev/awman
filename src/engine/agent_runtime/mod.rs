@@ -151,6 +151,16 @@ pub trait AgentRuntimeEngine: Send + Sync {
     /// to decide how to map cross-paradigm options before calling build().
     fn capabilities(&self) -> &Capabilities;
 
+    /// Whether this runtime enforces the protected Git view (WI 0148): nested
+    /// read-only directory and file mounts over a writable parent that the
+    /// guest cannot undo. See `Capabilities` and
+    /// `aspec/architecture/security.md`. Admission refuses a launch that
+    /// needs it on a runtime answering `false`, the default (Docker
+    /// Sandboxes, unqualified backends, test doubles that do not opt in).
+    fn protected_git_view(&self) -> bool {
+        false
+    }
+
     /// Probe whether the underlying tooling is reachable. Times out on its own.
     fn is_available(&self) -> bool;
 

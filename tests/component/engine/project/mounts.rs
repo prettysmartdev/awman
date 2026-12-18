@@ -99,6 +99,7 @@ fn docker_and_apple_background_translate_every_project_mount_and_cwd() {
             ContainerRuntime::apple_in(crate::support::env_snapshot(&s))
         };
         let request = BackgroundLaunchRequest {
+            private_git: None,
             labels: &[],
             secret_env: &[],
             name: Some("awman-project-fixture"),
@@ -175,6 +176,7 @@ fn final_union_rejects_hidden_mounts_writable_aliases_and_changed_cwd() {
     assert!(ResolvedContainerOptions::resolve_in(opts, &env).is_err());
     let env_vars = HashMap::new();
     let spec = PhaseStepContainerSpec {
+        private_git: None,
         image: "fixture",
         workdir: Path::new("/workspace"),
         overlays: &[],
@@ -225,7 +227,7 @@ fn teardown_publication_grants_reach_phase_containers_as_literals() {
         .set("AWMAN_TEST_APPLE_CONTAINER", "1");
     let token = "test-secret-teardown-grant";
     s.redact(token);
-    let v = view(&s, false);
+    let v = view(&s, true);
     let primary = v.plan().primary().host_path.clone();
     let source = GitEngine::with_env(crate::support::env_snapshot(&s))
         .capture_workflow_git_source(&primary)
@@ -279,6 +281,12 @@ fn teardown_publication_grants_reach_phase_containers_as_literals() {
         let literal_env: HashMap<String, String> = grant.env_literals.iter().cloned().collect();
         assert_eq!(literal_env["GIT_CONFIG_GLOBAL"], "/dev/null", "{kind:?}");
         let git_dir = literal_env["GIT_DIR"].clone();
+        let private_host = grant
+            .transport
+            .as_ref()
+            .unwrap()
+            .metadata_dir()
+            .to_path_buf();
         let secret_name = grant.secret_env[0].0.clone();
         let project = ProjectPhaseSpec {
             view: &v,
@@ -297,6 +305,7 @@ fn teardown_publication_grants_reach_phase_containers_as_literals() {
             ("STEP".to_string(), "kept".to_string()),
         ]);
         let resolved = PhaseStepContainerSpec {
+            private_git: grant.transport.as_ref(),
             image: "fixture",
             workdir: v.cwd(),
             overlays: &grant.overlays,
@@ -308,6 +317,28 @@ fn teardown_publication_grants_reach_phase_containers_as_literals() {
         }
         .project_options(&project)
         .unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+        // Merely spelling the helper's directory (or its guest path) is not
+        // authority. Only the exact owned bind can cross the final boundary.
+        let mut untyped = resolved.clone();
+        untyped.private_git.clear();
+        assert!(untyped.validate_project_workspace(&v).is_err());
+        let mut alias = resolved.clone();
+        alias.overlays.push(OverlaySpec {
+            host_path: private_host.clone(),
+            container_path: PathBuf::from("/forged-publication"),
+            permission: OverlayPermission::ReadWrite,
+        });
+        assert!(alias.validate_project_workspace(&v).is_err());
+        let mut duplicate = resolved.clone();
+        duplicate.overlays.push(
+            duplicate
+                .overlays
+                .iter()
+                .find(|mount| mount.host_path == private_host)
+                .unwrap()
+                .clone(),
+        );
+        assert!(duplicate.validate_project_workspace(&v).is_err());
         let literal = |key: &str| -> Vec<&str> {
             resolved
                 .env_literal
@@ -331,6 +362,7 @@ fn teardown_publication_grants_reach_phase_containers_as_literals() {
                 ContainerRuntime::apple_in(crate::support::env_snapshot(&s))
             };
             let request = BackgroundLaunchRequest {
+                private_git: grant.transport.as_ref(),
                 labels: &[],
                 secret_env: &grant.secret_env,
                 name: Some("awman-grant-fixture"),
@@ -341,6 +373,15 @@ fn teardown_publication_grants_reach_phase_containers_as_literals() {
                 overlays: &grant.overlays,
                 builtin_launch: None,
             };
+            // A writable Git checkout is refused on both runtimes. Exercise the
+            // literal transport on the admitted read-only project and a plain directory.
+            assert!(matches!(
+                runtime.launch_background(&BackgroundLaunchRequest {
+                    workdir: &primary,
+                    ..request
+                }),
+                Err(awman::engine::error::EngineError::ProtectedGitViewUnsupported { .. })
+            ));
             // The named-project background container (the failing path) and
             // the single-repository one.
             runtime
@@ -350,7 +391,7 @@ fn teardown_publication_grants_reach_phase_containers_as_literals() {
                 .unwrap();
             runtime
                 .launch_background(&BackgroundLaunchRequest {
-                    workdir: &primary,
+                    workdir: &s.work(),
                     ..request
                 })
                 .unwrap()
@@ -403,5 +444,52 @@ fn teardown_publication_grants_reach_phase_containers_as_literals() {
                 .to_string();
             assert!(refused.contains("refused"), "{refused}");
         }
+        // A helper cannot re-authorize a replacement at its old pathname.
+        let saved = private_host.with_extension("held");
+        std::fs::rename(&private_host, &saved).unwrap();
+        std::fs::create_dir(&private_host).unwrap();
+        assert!(resolved.validate_project_workspace(&v).is_err());
+        assert!(grant.transport.as_ref().unwrap().container_mount().is_err());
+        std::fs::remove_dir(&private_host).unwrap();
+        std::os::unix::fs::symlink(&saved, &private_host).unwrap();
+        assert!(resolved.validate_project_workspace(&v).is_err());
+        std::fs::remove_file(&private_host).unwrap();
+        std::fs::rename(&saved, &private_host).unwrap();
+        resolved.validate_project_workspace(&v).unwrap();
     }
+}
+
+#[test]
+fn private_publication_mount_retains_its_owner_until_options_are_dropped() {
+    let s = crate::support::sandbox(
+        "engine::project::mounts::private_publication_mount_retains_its_owner_until_options_are_dropped",
+    );
+    let repo = RepoBuilder::new(&s, "publication-owner")
+        .file("README", "fixture")
+        .init();
+    let git = awman::engine::git::GitEngine::with_env(crate::support::env_snapshot(&s));
+    let source = git.capture_workflow_git_source(repo.path()).unwrap();
+    let owner = Arc::new(
+        git.isolate_workflow_transport(&source, "https://example.invalid/o/r")
+            .unwrap(),
+    );
+    let path = owner.metadata_dir().to_path_buf();
+    let owned = owner.container_mount().unwrap();
+    let mut options = ResolvedContainerOptions::resolve([
+        ContainerOption::Overlay(OverlaySpec {
+            host_path: path.clone(),
+            container_path: awman::engine::git::remote_push::CONTAINER_WORKFLOW_GIT_DIR.into(),
+            permission: OverlayPermission::ReadWrite,
+        }),
+        ContainerOption::PrivateGit(owned),
+    ])
+    .unwrap();
+    drop(owner);
+    assert!(path.is_dir());
+    // The builtin execution retains mount guards after consuming the bag.
+    let execution_guards = std::mem::take(&mut options.prompt_files);
+    drop(options);
+    assert!(path.is_dir());
+    drop(execution_guards);
+    assert!(!path.exists());
 }

@@ -7,7 +7,6 @@ use crate::data::session::{AgentHandle, Session};
 use crate::engine::agent_runtime::background::ExecOutput;
 use crate::engine::agent_runtime::execution::{AgentDetail, AgentInstance, AgentStats};
 use crate::engine::agent_runtime::{Capabilities, ImageImportRequest, ImportedImage};
-use crate::engine::container::background::BackgroundLaunchRequest;
 use crate::engine::container::options::ResolvedContainerOptions;
 use crate::engine::container::runtime::ContainerImageInfo;
 use crate::engine::error::EngineError;
@@ -86,6 +85,11 @@ impl ContainerBackend for DeferredBackend {
     fn capabilities(&self) -> &'static Capabilities {
         &CAPABILITIES
     }
+    /// The deferred backend is always builtin, which does not (yet) enforce
+    /// the protected Git view.
+    fn protected_git_view(&self) -> bool {
+        false
+    }
     fn reattach_after_owner_exit(&self) -> bool {
         false
     }
@@ -147,8 +151,9 @@ impl ContainerBackend for DeferredBackend {
     fn start_project_background(
         &self,
         options: ResolvedContainerOptions,
+        request: &crate::engine::container::background::BackgroundLaunchRequest<'_>,
     ) -> Result<String, EngineError> {
-        self.get()?.start_project_background(options)
+        self.get()?.start_project_background(options, request)
     }
     fn remove_agent(&self, id: &str) -> Result<(), EngineError> {
         self.get()?.remove_agent(id)
@@ -210,12 +215,7 @@ impl ContainerBackend for DeferredBackend {
     fn remove_image(&self, id: &str) -> Result<(), EngineError> {
         self.get()?.remove_image(id)
     }
-    fn start_background(
-        &self,
-        request: &BackgroundLaunchRequest<'_>,
-    ) -> Result<String, EngineError> {
-        self.get()?.start_background(request)
-    }
+
     fn exec_in_background(
         &self,
         id: &str,

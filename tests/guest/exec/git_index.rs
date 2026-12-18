@@ -40,6 +40,15 @@ const STEP: Duration = Duration::from_secs(60);
 /// Index opens per guest while the host keeps republishing the index: long
 /// enough for several host publications to overlap them on a fast guest.
 const SPIN: u32 = 3000;
+/// Where the raw runtime mounts put the shared checkout. These tests prove
+/// the builtin runtime's virtio-fs index coherence over ordinary read-write
+/// bind mounts (the public runtime contract), not awman's Git layout: since
+/// WI 0148 the final create boundary refuses a Git checkout bound at an
+/// agent workspace path (`/workspace`) without a protected Git plan, and
+/// builtin refuses writable protected plans until it is qualified
+/// (`exec::protected_git`). The coherence property is unchanged by the
+/// guest path.
+const CHECKOUT: &str = "/checkout";
 
 /// The host side of one shared checkout.
 struct Checkout<'a> {
@@ -274,7 +283,7 @@ fn porcelain(stdout: &str) -> Vec<String> {
 }
 
 /// Start the driver's `git-index` scenario: every guest gets `mounts` plus
-/// its command channel, and runs in `/workspace`.
+/// its command channel, and runs in [`CHECKOUT`].
 fn launch(s: &TestSandbox, mounts: &[(&Path, &str)], guests: &[&str]) -> (OwnedChild, PathBuf) {
     let archive = support::fixture(s);
     support::watch(s);
@@ -288,7 +297,7 @@ fn launch(s: &TestSandbox, mounts: &[(&Path, &str)], guests: &[&str]) -> (OwnedC
     }
     for id in guests {
         std::fs::create_dir_all(probe.join(id)).unwrap();
-        plan.push_str(&format!("vm\t{id}\t/workspace\n"));
+        plan.push_str(&format!("vm\t{id}\t{CHECKOUT}\n"));
     }
     std::fs::write(s.work().join("git-index.plan"), plan).unwrap();
     let driver = s
@@ -540,14 +549,8 @@ fn host_index_replacement_never_empties_the_guest_index_in_a_main_checkout() {
     );
     let repo = repository(&s, "checkout");
     let checkout = Checkout::new(&s, repo.path());
-    let (driver, probe) = launch(&s, &[(repo.path(), "/workspace")], &["main"]);
-    prove(
-        &checkout,
-        driver,
-        &probe,
-        &["main"],
-        "/workspace/.git/index",
-    );
+    let (driver, probe) = launch(&s, &[(repo.path(), CHECKOUT)], &["main"]);
+    prove(&checkout, driver, &probe, &["main"], "/checkout/.git/index");
 }
 
 /// A session in a linked worktree: its own index lives in the main
@@ -590,7 +593,7 @@ fn host_index_replacement_never_empties_the_guest_index_in_a_linked_worktree() {
     let (driver, probe) = launch(
         &s,
         &[
-            (worktree.as_path(), "/workspace"),
+            (worktree.as_path(), CHECKOUT),
             (main_git_on_host.as_path(), main_git_in_guest.as_str()),
         ],
         &["linked"],
@@ -616,12 +619,12 @@ fn two_guests_sharing_one_checkout_keep_one_coherent_index() {
     );
     let repo = repository(&s, "shared");
     let checkout = Checkout::new(&s, repo.path());
-    let (driver, probe) = launch(&s, &[(repo.path(), "/workspace")], &["first", "second"]);
+    let (driver, probe) = launch(&s, &[(repo.path(), CHECKOUT)], &["first", "second"]);
     prove(
         &checkout,
         driver,
         &probe,
         &["first", "second"],
-        "/workspace/.git/index",
+        "/checkout/.git/index",
     );
 }

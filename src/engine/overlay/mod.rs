@@ -430,11 +430,14 @@ impl OverlayEngine {
                     let path = isolated.metadata_dir().to_path_buf();
                     out.overlays.push(OverlaySpec {
                         host_path: path.clone(),
-                        container_path: path.clone(),
+                        container_path: crate::engine::git::remote_push::CONTAINER_WORKFLOW_GIT_DIR
+                            .into(),
                         permission: OverlayPermission::ReadWrite,
                     });
-                    out.env_literals
-                        .push(("GIT_DIR".into(), path.display().to_string()));
+                    out.env_literals.push((
+                        "GIT_DIR".into(),
+                        crate::engine::git::remote_push::CONTAINER_WORKFLOW_GIT_DIR.into(),
+                    ));
                     out.env_literals
                         .push(("GIT_WORK_TREE".into(), repo.display().to_string()));
                     out.transport = Some(std::sync::Arc::new(isolated));
@@ -871,11 +874,17 @@ impl OverlayEngine {
         } else {
             spec.container.clone()
         };
-        Ok(OverlaySpec {
+        let overlay = OverlaySpec {
             host_path: host_canon,
             container_path: PathBuf::from(container_path),
             permission: spec.permission,
-        })
+        };
+        crate::engine::container::options::reject_runtime_control_mounts(
+            std::slice::from_ref(&overlay),
+            Some(&self.snapshot()),
+            &[],
+        )?;
+        Ok(overlay)
     }
 }
 

@@ -1089,10 +1089,9 @@ The main `exec workflow` flags (see the [Command Reference](14-command-reference
 | `--agent-flag=<ARG>` | Extra argument for the default agent's command, replacing its `agents.flags` entry. Repeatable |
 | `-n, --headless` | Run each step's agent in print mode, and answer every prompt with its headless default |
 | `--plan` / `--auto` / `--yolo` | [Permission mode](03-agent-sessions.md#permission-modes) for every step; `--plan` selects each agent's native plan mode only (see [Planning, read-only and profile settings](#planning-read-only-and-profile-settings)). `--auto` and `--yolo` imply `--worktree`; `--yolo` also auto-advances stuck steps |
-| `--allow-docker` | Mount the Docker socket into each step's container |
 | `--read-only-workspace` | Mount the workspace read-only for every agent step (not with `--dynamic`) |
 | `--settings-profile <NAME>` | Retain private settings and history for each provider's steps; steps may override with `settings_profile` |
-| `--overlay <SPEC>` | Apply overlay(s) to every step; see [Overlays](08-overlays.md). Repeatable |
+| `--overlay <SPEC>` | Apply overlay(s) to every step; see [Overlays](08-overlays.md). Repeatable. `--overlay 'docker()'` mounts the host Docker socket into each step's container (the removed `--allow-docker` flag); it warns before each step and is refused for read-only workspaces |
 | `--worktree` | Run all steps in an isolated Git worktree — see [Worktrees](#worktrees) |
 | `--on-existing-worktree <POLICY>` | `ask`, `resume`, `recreate` or `fail` when the run's worktree already exists |
 | `--on-dirty-merge-target <POLICY>` | `ask`, `commit`, `stash` or `fail` for uncommitted changes in the merge target |
@@ -1142,7 +1141,7 @@ committed on it. If Git cannot delete the branch (for example, it is checked out
 in another worktree), the run stops with Git's error and the branch is left
 intact, together with the original checkout and its uncommitted files. Recreate also refuses a target that has been switched to a different branch.
 
-Every agent step in a `--worktree` run also gets the repository's shared Git directory mounted, because a linked worktree keeps its history there, so Git works inside the step. A step with a read-only workspace (`read_only_workspace = true` or `--read-only-workspace`) gets that Git directory read-only too. A runtime that cannot mount it, Docker Sandboxes, refuses `--worktree` outside a named project before the worktree is created or any step runs.
+All runtimes refuse writable Git checkouts. Where the runtime supports read-only workspaces, agents can inspect the selected checkout and its Git history. See [Git in agent containers](04-security-and-isolation.md#git-in-agent-containers). A run saved by an older awman is not resumed into a container created before this protection: stop and remove the old container and run again (the worktree and its branch are kept).
 
 Host-side Git operations disable repository hooks, fsmonitor, signing, automatic maintenance and configured external content drivers (filters, diff and merge drivers). Git commands run by agents inside their containers retain their usual repository configuration.
 

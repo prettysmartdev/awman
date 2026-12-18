@@ -143,6 +143,11 @@ pub fn reverify_launch_plan(
 ) -> Result<(), CommandError> {
     capable(runtime)?;
     plan.verify_sources().map_err(invalid)?;
+    crate::engine::container::options::protected_git::require_view_support(
+        &plan.git_plans(),
+        runtime.protected_git_view(),
+        runtime.display_name(),
+    )?;
     for repo in plan.repos() {
         if repo.host_path != repo.original_root || !repo.git_dirs.is_empty() {
             let common = git.validate_worktree_owner(&repo.original_root, &repo.host_path)?;

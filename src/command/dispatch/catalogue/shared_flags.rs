@@ -171,7 +171,7 @@ pub(super) const REMOTE_EXEC_PROMPT_FLAGS: [FlagSpec; REMOTE_EXEC_PROMPT_TOTAL] 
 
 /// Shared agent-run flags for `chat` and `exec prompt` (without workflow-only
 /// flags). Mode flags `yolo` / `auto` / `plan` are mutually exclusive.
-pub(super) const AGENT_RUN_FLAGS_NO_WORKTREE: [FlagSpec; 9] = [
+pub(super) const AGENT_RUN_FLAGS_NO_WORKTREE: [FlagSpec; 8] = [
     FlagSpec {
         long: "headless",
         short: Some('n'),
@@ -191,17 +191,6 @@ pub(super) const AGENT_RUN_FLAGS_NO_WORKTREE: [FlagSpec; 9] = [
         default: FlagDefault::Bool(false),
         frontends: FrontendVisibility::All,
         conflicts_with: &["yolo", "auto"],
-        implies: &[],
-        optional: true,
-    },
-    FlagSpec {
-        long: "allow-docker",
-        short: None,
-        help: "Mount the host Docker daemon socket into the agent container.",
-        kind: FlagKind::Bool,
-        default: FlagDefault::Bool(false),
-        frontends: FrontendVisibility::All,
-        conflicts_with: &[],
         implies: &[],
         optional: true,
     },
@@ -352,7 +341,7 @@ pub(super) const READ_ONLY_WORKSPACE_FLAG: [FlagSpec; 1] = [FlagSpec {
     kind: FlagKind::Bool,
     default: FlagDefault::Bool(false),
     frontends: FrontendVisibility::All,
-    conflicts_with: &["allow-docker"],
+    conflicts_with: &[],
     implies: &[],
     optional: true,
 }];
@@ -501,8 +490,7 @@ pub(super) const EXEC_PROMPT_FLAGS: [FlagSpec;
 /// `--work-item`, which `exec workflow` lists before everything else.
 pub(super) const EXEC_WORKFLOW_LEADING_FLAGS: [FlagSpec; 1] = WORK_ITEM_FLAG;
 
-/// `--worktree`, which `exec workflow` lists between `--allow-docker` and
-/// `--yolo` — the position the flag has always had in `--help`.
+/// `--worktree`, which `exec workflow` lists before `--yolo` — the position the flag has always had in `--help`.
 pub(super) const EXEC_WORKFLOW_WORKTREE_FLAG: [FlagSpec; 1] = [FlagSpec {
     long: "worktree",
     short: None,
@@ -664,7 +652,7 @@ pub(super) const CHECK_PREREQUISITES_FLAG: [FlagSpec; 1] = [FlagSpec {
 /// base run, so the base set is spliced rather than concatenated. The order is
 /// exactly what the literal had, because it is the order `--help` and the
 /// generated command reference print.
-pub(super) const EXEC_WORKFLOW_FLAGS: [FlagSpec; 26] = concat_flags(&[
+pub(super) const EXEC_WORKFLOW_FLAGS: [FlagSpec; 25] = concat_flags(&[
     &EXEC_WORKFLOW_LEADING_FLAGS,
     AGENT_RUN_BEFORE_WORKTREE,
     &INTERACTIVE_FLAG,
@@ -736,11 +724,11 @@ pub(super) const EXEC_WORKFLOW_BASE: [FlagSpec; AGENT_RUN_FLAGS_NO_WORKTREE.len(
     override_flags(&AGENT_RUN_FLAGS_NO_WORKTREE, &EXEC_WORKFLOW_BASE_OVERRIDES);
 
 /// The base agent-run flags that precede `--worktree` in `exec workflow`:
-/// `--headless`, `--plan`, `--allow-docker`.
-const AGENT_RUN_BEFORE_WORKTREE: &[FlagSpec] = EXEC_WORKFLOW_BASE.split_at(3).0;
+/// `--headless`, `--plan`.
+const AGENT_RUN_BEFORE_WORKTREE: &[FlagSpec] = EXEC_WORKFLOW_BASE.split_at(2).0;
 /// The rest of them: `--yolo`, `--auto`, `--agent`, `--model`, `--overlay`,
 /// `--agent-flag`.
-const AGENT_RUN_AFTER_WORKTREE: &[FlagSpec] = EXEC_WORKFLOW_BASE.split_at(3).1;
+const AGENT_RUN_AFTER_WORKTREE: &[FlagSpec] = EXEC_WORKFLOW_BASE.split_at(2).1;
 
 /// Concatenate flag arrays in order.
 ///
@@ -817,7 +805,7 @@ mod read_only_workspace_flag_tests {
             let flag = spec.find_flag(FLAG).unwrap_or_else(|| panic!("{path:?}"));
             assert!(matches!(flag.kind, FlagKind::Bool));
             assert_eq!(flag.frontends, FrontendVisibility::All);
-            assert_eq!(flag.conflicts_with, &["allow-docker"]);
+            assert!(flag.conflicts_with.is_empty());
         }
         assert!(catalogue
             .lookup(&["exec", "prompt"])
@@ -833,7 +821,7 @@ mod read_only_workspace_flag_tests {
         let chat = catalogue.lookup(&["chat"]).unwrap();
         let flag = chat.find_flag(FLAG).expect("chat --read-only-workspace");
         assert!(matches!(flag.kind, FlagKind::Bool));
-        assert_eq!(flag.conflicts_with, &["allow-docker"]);
+        assert!(flag.conflicts_with.is_empty());
         assert!(flag.implies.is_empty());
     }
 
@@ -850,19 +838,7 @@ mod read_only_workspace_flag_tests {
             let err = catalogue
                 .parse_raw_args(path, &args(&["--read-only-workspace", "--allow-docker"]))
                 .unwrap_err();
-            // The raw-args projection reports a declared conflict as an
-            // invalid value of the declaring flag.
-            assert!(
-                matches!(
-                    &err,
-                    crate::command::error::CommandError::InvalidFlagValue { flag, .. }
-                        if flag == FLAG
-                ) || matches!(
-                    err,
-                    crate::command::error::CommandError::MutuallyExclusive { .. }
-                ),
-                "{path:?}: {err:?}"
-            );
+            assert!(err.to_string().contains("--allow-docker has been removed"));
         }
     }
 

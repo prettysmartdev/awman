@@ -152,17 +152,6 @@ pub(super) const READY: CommandSpec = CommandSpec {
             optional: true,
         },
         FlagSpec {
-            long: "allow-docker",
-            short: None,
-            help: "Mount the host Docker daemon socket into the agent container.",
-            kind: FlagKind::Bool,
-            default: FlagDefault::Bool(false),
-            frontends: FrontendVisibility::All,
-            conflicts_with: &[],
-            implies: &[],
-            optional: true,
-        },
-        FlagSpec {
             long: "json",
             short: None,
             help: "Suppress human output and print structured JSON. Implies --headless.",
@@ -199,6 +188,7 @@ pub(super) const READY: CommandSpec = CommandSpec {
             implies: &[],
             optional: true,
         },
+        AGENT_RUN_FLAGS_NO_WORKTREE[6],
         PROJECT_SELECTOR_FLAG_SPEC[0],
     ],
     // Worker push clients can run ready and receive typed results/events.

@@ -87,6 +87,9 @@ impl AgentRuntimeEngine for Runtime {
     fn capabilities(&self) -> &Capabilities {
         &CAPS
     }
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn is_available(&self) -> bool {
         true
     }

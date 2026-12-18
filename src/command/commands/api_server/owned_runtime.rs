@@ -296,6 +296,9 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
         self.inner.inspect(handle)
     }
 
+    fn protected_git_view(&self) -> bool {
+        self.inner.protected_git_view()
+    }
     fn reattach_after_owner_exit(&self) -> bool {
         self.inner.reattach_after_owner_exit()
     }

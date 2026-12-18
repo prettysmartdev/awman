@@ -1608,6 +1608,7 @@ fn squad_workflow_flags(
         // flags and over the global `squad.workflows.prerequisites` block by
         // the one Layer 0 merge.
         squad_task_prerequisites: prerequisites,
+        overlay_source: crate::data::config::overlays::OverlaySource::SquadTask,
         workflow: Some(workflow_path.to_path_buf()),
         work_item: None,
         non_interactive: interaction.is_headless(),

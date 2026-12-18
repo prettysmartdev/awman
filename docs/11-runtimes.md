@@ -53,7 +53,7 @@ Docker is the default runtime on all platforms.
 
 **`awman ready` for Docker** builds the project image from `Dockerfile.dev` and the per-agent images from the `.awman/Dockerfile.<agent>` files. Images are rebuilt when you run `awman ready --build` or when another normal ready rule schedules a build; `--no-cache` disables build cache for builds that run.
 
-See [Security & Isolation](04-security-and-isolation.md) for overlay mounts, the Docker socket flag, and worktree isolation.
+See [Security & Isolation](04-security-and-isolation.md) for overlay mounts, the `docker()` overlay, and worktree isolation.
 
 ---
 
@@ -67,12 +67,27 @@ Apple Containers is a macOS-native runtime that runs each agent in a lightweight
 
 **Limitations:**
 - macOS only — not available on Linux or Windows. Configuring it on those platforms is an error, not a silent fallback.
-- `--allow-docker` (host Docker socket mount) is not supported under this runtime.
+- `docker()` (host Docker socket mount) is not supported under this runtime. A writable Git checkout is refused; see [Git protection by runtime](#git-protection-by-runtime).
 - Agent attach is available only while the awman process that launched the agent is still running. Once that process exits, the agent terminal cannot be reattached.
 
 **`awman ready` for Apple Containers** builds the same per-agent images used by Docker, using `container build` instead of `docker build`. Images are rebuilt when you run `awman ready --build` or when another normal ready rule schedules a build; `--no-cache` disables build cache for builds that run.
 
 ---
+
+## Git protection by runtime
+
+Agents work directly in your live checkout, and awman lays out the container's mounts so an agent cannot delete or rewrite the links between your worktrees (see [Git in agent containers](04-security-and-isolation.md#git-in-agent-containers) for what is and is not protected). Whether a runtime can build that layout:
+
+| Runtime | Writable Git checkout | Read-only workspace or non-Git folder |
+|---|---|---|
+| Docker | Refused before any container starts | Works |
+| Apple Containers | Refused before any container starts | Works |
+| Builtin microVM | Refused before any VM starts | Works |
+| Docker Sandboxes (`sbx`) | Refused before any sandbox starts | Works where the runtime already supports it |
+
+Use a read-only checkout or a non-Git working directory. Writable checkout support requires a layout that protects foreign metadata through host maintenance and passes the runtime boundary tests.
+
+A container created before this protection existed is not reused: stop and remove it, then launch again. Your checkout is kept.
 
 ## Keeping images fresh (Docker and Apple Containers)
 
@@ -503,7 +518,7 @@ For a newer catalog, use the newer awman. Otherwise quit any awman still using t
 | Image creation | `ready` builds from Dockerfiles | `ready` imports from a configured source; with `runtime.builtin.builder.enabled` it can first build in a local Docker or Apple Containers store |
 | Fractional CPU | Supported | Rejected (`cannot honour …`): whole vCPUs only |
 | Resource limit enforcement | Container-level limits | Whole vCPUs and a requested RAM allocation per VM. Guest-visible memory depends on the platform boot layout and excludes kernel reservations. Guest allocation exhaustion uses the guest's OOM killer; budget host memory for VM overhead and concurrent sessions too. |
-| `--allow-docker` | Mounts the host Docker socket (Docker only) | **Rejected.** No socket is ever mounted and there is no host daemon bridge |
+| `--overlay 'docker()'` | Mounts the host Docker socket (Docker only) | **Rejected.** No socket is ever mounted and there is no host daemon bridge |
 | Reattach after the launching awman exits | Docker: yes. Apple: no | No |
 | Host `localhost` / MCP services | Per the container network | Inside the VM, `127.0.0.1` is the VM itself; a host loopback service is reachable only if its port is listed in `runtime.builtin.network.hostPorts` (see [Network](#network)) |
 | Egress control | None built in (Docker); per-container network (Apple) | `runtime.builtin.network.mode`: `public` (default), `allowlist`, or `none`. HTTPS checks visible SNI plus its exact DNS/IP binding; encrypted HTTP authority and ECH inner names are not inspected. Hostname rules deny UDP/QUIC |
@@ -541,7 +556,7 @@ For a newer catalog, use the newer awman. Otherwise quit any awman still using t
 | `image archive <path> rejected: …` | The archive failed validation; the reason names the problem. |
 | `not enough disk space at <path> …` | Free space on the state directory's filesystem. |
 | `the builtin runtime cannot honour <request>: …` | Fractional CPU, out-of-range memory, or an unsupported agent option. |
-| `Docker socket bridge is not supported on the builtin runtime` | You passed `--allow-docker`. Drop the flag; it is not available under `builtin`. |
+| `Docker socket bridge is not supported on the builtin runtime` | You granted `docker()`. Remove the overlay; it is not available under `builtin`. |
 | `cannot share <path> into the guest at <path>: only regular files and directories can be mounted; sockets such as the Docker socket are not bridged` | An overlay or mount points at a Unix socket, FIFO, or device node. Only regular files and directories can be shared into the VM. |
 | `builtin exec output lagged; reconnect or restart the agent` | Your attached connection fell too far behind the live output and was closed rather than risk showing a false clean exit. Reconnect, or restart the agent if it isn't responding. |
 | `cannot attach to <name>: its launching awman process has exited; …` or `cannot attach to <name>: no live attach endpoint (...); the launching awman must remain alive, and reattachment after its exit is unsupported` | The awman process that started this session has exited. Start a new session; reattaching to one whose launcher is gone is not supported. |
@@ -707,7 +722,7 @@ authentication.
 - A mode, tool rule, model or agent flag that an agent's route cannot deliver
   is refused before any `sbx` call rather than ignored (see the agent matrix).
 - `--read-only-workspace`, ACP launch mode, a prompt that starts with `-`,
-  directory overlays and command mounts are refused. `--allow-docker` is
+  directory overlays, command mounts and a writable Git checkout are refused. `docker()` is
   refused on `opencode`, `cline` and `antigravity`.
 - `cursor` and `opencode-v2` are refused (no per-execution isolation).
 - Named [projects](#projects-and-runtimes) are refused.

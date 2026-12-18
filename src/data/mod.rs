@@ -22,6 +22,7 @@ pub mod dynamic_workflow_assets;
 pub mod error;
 pub mod execution_event;
 pub mod fs;
+pub mod git_layout;
 pub mod ids;
 pub mod image_build_lock;
 pub mod image_build_state;

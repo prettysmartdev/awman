@@ -211,6 +211,7 @@ fn docker_and_apple_deliver_git_cache_credentials_only_on_private_stdin() {
         };
         let container = runtime
             .launch_background(&BackgroundLaunchRequest {
+                private_git: None,
                 labels: &[],
                 secret_env: &[],
                 name: Some("private-cache-fixture"),
@@ -234,8 +235,9 @@ fn docker_and_apple_deliver_git_cache_credentials_only_on_private_stdin() {
             .unwrap();
         assert_eq!(
             &launch.argv[launch.argv.len() - 4..],
-            ["--entrypoint", "sleep", "fixture:local", "infinity"]
+            ["fixture:local", "sh", "-c", "sleep infinity"]
         );
+        assert!(launch.argv.iter().any(|arg| arg == "-d"));
         let exec = calls
             .iter()
             .find(|call| call.argv.first().is_some_and(|a| a == "exec"))
@@ -272,6 +274,16 @@ async fn native_docker_attach_recovers_env_redaction_before_output_and_failure_t
     let docker = s.install_fake(crate::support::fake_cli_exe(), "docker");
     awman_test_support::fakes::docker_cli_baseline(&docker);
     s.env_mut().set("AWMAN_TEST_DOCKER", "1");
+    docker.on(&["inspect", "--format", "{{json .}}"]).stdout(
+        &serde_json::json!({
+            "Mounts": [],
+            "Config": {"Labels": {
+                awman::data::git_layout::GIT_PROTECTION_LABEL:
+                    awman::data::git_layout::git_protection_identity(&[])
+            }}
+        })
+        .to_string(),
+    );
     const KEY: &str = "synthetic-native-attach-canary";
     docker
         .on(&[

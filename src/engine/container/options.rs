@@ -5,6 +5,7 @@
 
 mod project_skills;
 pub use project_skills::SettingsSkillMount;
+pub mod protected_git;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -137,6 +138,7 @@ pub type PromptFileGuard = MountGuard;
 struct PromptFile {
     file: Option<tempfile::NamedTempFile>,
     dir: Option<tempfile::TempDir>,
+    private_git: Option<crate::engine::git::remote_push::PrivateGitMount>,
     preserve: std::sync::atomic::AtomicBool,
 }
 
@@ -151,6 +153,9 @@ impl Drop for PromptFile {
             if let Some(dir) = self.dir.take() {
                 std::mem::forget(dir);
             }
+            if let Some(owner) = &self.private_git {
+                owner.preserve_for_unconfirmed_guest();
+            }
         }
     }
 }
@@ -160,6 +165,7 @@ impl MountGuard {
         Self(Arc::new(PromptFile {
             file: Some(file),
             dir: None,
+            private_git: None,
             preserve: std::sync::atomic::AtomicBool::new(false),
         }))
     }
@@ -168,6 +174,7 @@ impl MountGuard {
         Self(Arc::new(PromptFile {
             file: None,
             dir: Some(dir),
+            private_git: None,
             preserve: std::sync::atomic::AtomicBool::new(false),
         }))
     }
@@ -178,7 +185,17 @@ impl MountGuard {
             .as_ref()
             .map(|f| f.path())
             .or_else(|| self.0.dir.as_ref().map(|d| d.path()))
+            .or_else(|| self.0.private_git.as_ref().map(|owned| owned.host_path()))
             .expect("prompt guard has a file or directory")
+    }
+
+    fn retain_private_git(owned: crate::engine::git::remote_push::PrivateGitMount) -> Self {
+        Self(Arc::new(PromptFile {
+            file: None,
+            dir: None,
+            private_git: Some(owned),
+            preserve: std::sync::atomic::AtomicBool::new(false),
+        }))
     }
 
     pub(super) fn preserve_for_unconfirmed_guest(&self) {
@@ -206,6 +223,23 @@ pub enum ContainerOption {
     /// Retain an execution-private source whose overlay was emitted separately.
     RetainMountGuard(MountGuard),
     SettingsSkillMount(SettingsSkillMount),
+    /// The protected Git view of the workspace checkout (WI 0148). Its
+    /// mounts join the overlays; the plan is checked against the final
+    /// union by every backend create and labels the container.
+    ProtectedGit(crate::data::git_layout::ProtectedGitMounts),
+    /// Exact mount authority for a publication helper's private metadata.
+    PrivateGit(crate::engine::git::remote_push::PrivateGitMount),
+    /// The launch deliberately has no Git view (non-Git workspace, or a
+    /// checkout whose metadata is not mounted). Labels the container so a
+    /// reuse comparison can tell it from one built before WI 0148.
+    NoGitView,
+    /// Denial-only boundary for metadata deliberately omitted from the guest.
+    GitAliasBoundary {
+        checkout: PathBuf,
+        roots: Vec<PathBuf>,
+    },
+    /// Source identities captured by a host-authored phase before runtime create.
+    MountSourceGuard(crate::data::mount_authority::MountSourceGuard),
     SkillWarnings(Vec<crate::data::skill_warning::SkillWarning>),
     Image(ImageRef),
     Entrypoint(Entrypoint),
@@ -547,6 +581,13 @@ pub struct ResolvedContainerOptions {
     pub project_workspace: Option<crate::data::project::ProjectLaunchView>,
     pub skill_warnings: Vec<crate::data::skill_warning::SkillWarning>,
     pub settings_skill_mounts: Vec<SettingsSkillMount>,
+    /// Protected Git plans of a non-project launch (named projects carry
+    /// theirs in `project_workspace`).
+    pub protected_git: Vec<crate::data::git_layout::ProtectedGitMounts>,
+    pub private_git: Vec<crate::engine::git::remote_push::PrivateGitMount>,
+    /// From `ContainerOption::NoGitView`.
+    pub no_git_view: bool,
+    pub git_alias_boundaries: Vec<(PathBuf, Vec<PathBuf>)>,
     pub mount_guard: Option<crate::data::mount_authority::MountSourceGuard>,
     pub output_redaction: crate::engine::auth::redaction::RedactionSet,
     pub host_env: Option<crate::data::config::env::EnvSnapshot>,
@@ -650,7 +691,7 @@ pub struct ResolvedContainerOptions {
 /// and every mounted directory except the workspace and its Git
 /// directories is inspected, without following links, for sockets and other
 /// special files ([`reject_special_files`]).
-fn reject_runtime_control_mounts(
+pub(crate) fn reject_runtime_control_mounts(
     overlays: &[OverlaySpec],
     env: Option<&crate::data::config::env::EnvSnapshot>,
     skip_inspection: &[PathBuf],
@@ -726,7 +767,7 @@ fn reject_special_files(
 ) -> Result<(), crate::engine::error::EngineError> {
     let refuse = |source: &Path, why: String| {
         crate::engine::error::EngineError::Config(format!(
-            "read-only workspace cannot mount '{}': {why}",
+            "launch cannot mount '{}': {why}",
             source.display()
         ))
     };
@@ -739,7 +780,26 @@ fn reject_special_files(
         let Ok(meta) = std::fs::metadata(&source) else {
             continue;
         };
+        let check_link = |path: &Path, _meta: &std::fs::Metadata| {
+            if overlay.permission == OverlayPermission::ReadWrite {
+                #[cfg(unix)]
+                let single_link = std::os::unix::fs::MetadataExt::nlink(_meta) == 1;
+                #[cfg(windows)]
+                let single_link = crate::data::fs::private_files::single_link_regular_file(path)
+                    .map_err(|e| refuse(path, e.to_string()))?;
+                #[cfg(not(any(unix, windows)))]
+                let single_link = false;
+                if !single_link {
+                    return Err(refuse(
+                        path,
+                        "cannot verify a single name for a writable file".into(),
+                    ));
+                }
+            }
+            Ok(())
+        };
         if meta.is_file() {
+            check_link(&source, &meta)?;
             continue;
         }
         if !meta.is_dir() {
@@ -782,6 +842,10 @@ fn reject_special_files(
                 })?;
                 if kind.is_dir() {
                     stack.push(entry.path());
+                } else if kind.is_file() && overlay.permission == OverlayPermission::ReadWrite {
+                    let path = entry.path();
+                    let meta = entry.metadata().map_err(|e| refuse(&path, e.to_string()))?;
+                    check_link(&path, &meta)?;
                 } else if !kind.is_file() && !kind.is_symlink() {
                     return Err(refuse(
                         &overlay.host_path,
@@ -824,7 +888,7 @@ fn reject_runtime_control_mounts_at(
                 .any(|s| s.starts_with(&source) || s.starts_with(&overlay.host_path))
         {
             return Err(crate::engine::error::EngineError::Config(format!(
-                "read-only workspace cannot mount '{}': it exposes a container \
+                "launch cannot mount '{}': it exposes a container \
                  runtime control socket or special file",
                 overlay.host_path.display()
             )));
@@ -854,11 +918,17 @@ impl ResolvedContainerOptions {
                 ));
             }
         }
+        // The protected Git view is checked for every create, read-only or
+        // not, before anything else about the union (WI 0148).
+        self.validate_protected_git()?;
         if let Some(view) = &self.project_workspace {
             return self.validate_project_workspace(view);
         }
         if !self.read_only_workspace {
-            return Ok(());
+            return reject_runtime_control_mounts_at(
+                &self.final_mounts(),
+                &runtime_endpoints(self.host_env.as_ref()),
+            );
         }
         if self.allow_docker {
             return Err(EngineError::Config(
@@ -943,6 +1013,151 @@ impl ResolvedContainerOptions {
         Ok(())
     }
 
+    /// Every mount the backend will create: overlays, agent settings and
+    /// system-prompt files.
+    pub(crate) fn final_mounts(&self) -> Vec<OverlaySpec> {
+        let mut mounts = self.overlays.clone();
+        if let Some(settings) = &self.agent_settings {
+            mounts.extend(settings.overlays.clone());
+        }
+        if let Some((host, guest, _)) = &self.system_prompt_file {
+            mounts.push(OverlaySpec {
+                host_path: host.clone(),
+                container_path: guest.clone(),
+                permission: OverlayPermission::ReadOnly,
+            });
+        }
+        if let Some((_, host, guest)) = &self.system_prompt_env_file {
+            mounts.push(OverlaySpec {
+                host_path: host.clone(),
+                container_path: guest.clone(),
+                permission: OverlayPermission::ReadOnly,
+            });
+        }
+        mounts
+    }
+
+    /// Every protected Git plan of this launch: the non-project plan(s) and
+    /// each mounted repository's plan of a named project.
+    pub fn git_plans(&self) -> Vec<&crate::data::git_layout::ProtectedGitMounts> {
+        self.protected_git
+            .iter()
+            .chain(
+                self.project_workspace
+                    .iter()
+                    .flat_map(|view| view.plan().git_plans()),
+            )
+            .collect()
+    }
+
+    /// The protection identity this launch labels its container with.
+    pub fn git_protection_identity(&self) -> String {
+        crate::data::git_layout::git_protection_identity(
+            &self.git_plans().into_iter().cloned().collect::<Vec<_>>(),
+        )
+    }
+
+    /// Final protected-Git check of the mount union (WI 0148): plan mounts
+    /// exact and present, overlaps only through a plan's own chains, and no
+    /// other mount aliasing protected metadata. A non-project launch may not
+    /// mix its own plans with a project view's.
+    pub(crate) fn validate_protected_git(&self) -> Result<(), crate::engine::error::EngineError> {
+        if self.project_workspace.is_some() && !self.protected_git.is_empty() {
+            return Err(crate::engine::error::EngineError::Config(
+                "a named-project launch takes its Git views from the project plan".into(),
+            ));
+        }
+        let mut boundaries = self.git_alias_boundaries.clone();
+        if self.no_git_view {
+            for mount in self.final_mounts() {
+                let guest = mount.container_path.as_path();
+                if guest == Path::new("/workspace")
+                    || (self.working_dir.as_deref() == Some(guest) && mount.host_path == guest)
+                {
+                    boundaries.push((
+                        mount.host_path.clone(),
+                        crate::data::mount_authority::MountAuthority::local_invocation(
+                            &mount.host_path,
+                        )
+                        .unmounted_git_roots(),
+                    ));
+                }
+            }
+        }
+        protected_git::validate_unmounted_aliases(&boundaries, &self.final_mounts())?;
+        let plans = self.git_plans();
+        for owned in &self.private_git {
+            owned.verify()?;
+            if self
+                .final_mounts()
+                .iter()
+                .filter(|mount| **mount == owned.overlay())
+                .count()
+                != 1
+            {
+                return Err(crate::engine::error::EngineError::Config(
+                    "private publication metadata requires its exact owned mount".into(),
+                ));
+            }
+        }
+        protected_git::validate_union(&plans, &self.final_mounts(), &self.tmpfs)?;
+        // A legacy caller cannot omit the typed plan while binding a Git
+        // workspace. This is the final create boundary, independent of the
+        // command or frontend that assembled the options.
+        for mount in self.final_mounts() {
+            let guest = mount.container_path.as_path();
+            let workspace = guest == Path::new("/workspace")
+                || guest.parent() == Some(Path::new("/workspace/repos"))
+                || (self.working_dir.as_deref() == Some(guest) && mount.host_path == guest);
+            let host =
+                std::fs::canonicalize(&mount.host_path).unwrap_or_else(|_| mount.host_path.clone());
+            let member = crate::data::git_layout::MountRef {
+                host: &mount.host_path,
+                guest,
+                permission: mount.permission,
+            };
+            if (workspace || mount.permission == OverlayPermission::ReadWrite)
+                && (host
+                    .ancestors()
+                    .any(crate::data::mount_authority::is_git_dir)
+                    || host.join(".git").is_dir()
+                    || (host.join(".git").is_file() && !(workspace && self.no_git_view)))
+                && !plans
+                    .iter()
+                    .any(|p| p.is_workspace_mount(member) || p.is_plan_mount(member))
+                && !self
+                    .private_git
+                    .iter()
+                    .any(|owned| owned.overlay() == mount)
+            {
+                return Err(crate::engine::error::EngineError::Config(format!(
+                    "Git workspace {} requires a protected Git mount plan; stop and recreate the container (the checkout is kept)", mount.host_path.display()
+                )));
+            }
+        }
+        for plan in &plans {
+            if plan.access().is_read_only() != self.read_only_workspace
+                && self.project_workspace.is_none()
+            {
+                return Err(crate::engine::error::EngineError::Config(
+                    "the protected Git view's access differs from the workspace access".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a launch whose plans need nested protection on a backend that
+    /// cannot enforce it (`supported` is the backend's
+    /// `protected_git_view`). Each backend calls this at create.
+    pub fn require_protected_git_view(
+        &self,
+        supported: bool,
+        runtime: &str,
+    ) -> Result<(), crate::engine::error::EngineError> {
+        protected_git::require_view_support(&self.git_plans(), supported, runtime)
+    }
+
     /// Validate the complete backend mount union, including prompt/settings mounts.
     pub fn validate_project_workspace(
         &self,
@@ -951,6 +1166,7 @@ impl ResolvedContainerOptions {
         use crate::engine::error::EngineError;
         let bad = |s: &str| EngineError::Config(s.into());
         view.verify_sources().map_err(|e| bad(&e.to_string()))?;
+        self.validate_protected_git()?;
         if let Some(env) = &self.host_env {
             validate_project_sources(view.plan(), env)?;
         }
@@ -982,6 +1198,7 @@ impl ResolvedContainerOptions {
             });
         }
         let expected = project_mounts(view.plan());
+        let git_plans = view.plan().git_plans();
         for required in &expected {
             let actual: Vec<_> = mounts
                 .iter()
@@ -1009,8 +1226,10 @@ impl ResolvedContainerOptions {
                 ));
             }
             for b in mounts.iter().skip(i + 1) {
+                let git_pair = protected_git::admitted_pair(&git_plans, a, b);
                 if (a.container_path.starts_with(&b.container_path)
                     || b.container_path.starts_with(&a.container_path))
+                    && !git_pair
                     && !self
                         .settings_skill_mounts
                         .iter()
@@ -1022,7 +1241,10 @@ impl ResolvedContainerOptions {
                     std::fs::canonicalize(&a.host_path).unwrap_or_else(|_| a.host_path.clone());
                 let bh =
                     std::fs::canonicalize(&b.host_path).unwrap_or_else(|_| b.host_path.clone());
-                if a.permission != b.permission && (ah.starts_with(&bh) || bh.starts_with(&ah)) {
+                if a.permission != b.permission
+                    && !git_pair
+                    && (ah.starts_with(&bh) || bh.starts_with(&ah))
+                {
                     return Err(bad(
                         "writable host alias exposes a read-only project source",
                     ));
@@ -1090,6 +1312,28 @@ impl ResolvedContainerOptions {
         };
         for opt in options {
             r.ingest(opt)?;
+        }
+        if !r.protected_git.is_empty() || r.no_git_view {
+            if !r.protected_git.is_empty() && r.no_git_view {
+                return Err(ResolveError::Conflict(
+                    "a launch cannot both mount and omit its Git view".into(),
+                ));
+            }
+            r.labels.push((
+                crate::data::git_layout::GIT_PROTECTION_LABEL.into(),
+                crate::data::git_layout::git_protection_identity(&r.protected_git),
+            ));
+        }
+        let order = r
+            .git_plans()
+            .iter()
+            .map(|p| p.workspace_guest().display().to_string())
+            .collect::<Vec<_>>();
+        if !order.is_empty() {
+            r.labels.push((
+                "awman.git-protection-order".into(),
+                serde_json::to_string(&order).expect("Git plan order serializes"),
+            ));
         }
         // Part A: drop agent_credentials that duplicate a service already covered
         // by a harness-declared env var.  Applies to ALL container runtimes.
@@ -1166,6 +1410,28 @@ impl ResolvedContainerOptions {
             ContainerOption::RetainMountGuard(guard) => self.prompt_files.push(guard),
             ContainerOption::SkillWarnings(warnings) => self.skill_warnings.extend(warnings),
             ContainerOption::SettingsSkillMount(pair) => self.settings_skill_mounts.push(pair),
+            ContainerOption::ProtectedGit(plan) => {
+                self.overlays.extend(protected_git::plan_overlays(&plan));
+                self.protected_git.push(plan);
+            }
+            ContainerOption::PrivateGit(owned) => {
+                // Builtin transfers execution-owned mounts through these
+                // guards; keep the helper alive after the option bag is gone.
+                self.prompt_files
+                    .push(MountGuard::retain_private_git(owned.clone()));
+                self.private_git.push(owned);
+            }
+            ContainerOption::NoGitView => self.no_git_view = true,
+            ContainerOption::GitAliasBoundary { checkout, roots } => {
+                self.git_alias_boundaries.push((checkout, roots))
+            }
+            ContainerOption::MountSourceGuard(guard) => {
+                if self.mount_guard.replace(guard).is_some() {
+                    return Err(ResolveError::Conflict(
+                        "duplicate mount source guard".into(),
+                    ));
+                }
+            }
             ContainerOption::Image(v) => self.image = Some(v),
             ContainerOption::Entrypoint(v) => self.entrypoint = Some(v),
             ContainerOption::Overlay(v) => self.overlays.push(v),
@@ -1439,11 +1705,9 @@ pub fn project_mounts(plan: &crate::data::project::ResolvedProjectWorkspace) -> 
                 container_path: r.guest_path.clone(),
                 permission: permission(r.access),
             })
-            .chain(r.git_dirs.iter().map(move |g| OverlaySpec {
-                host_path: g.clone(),
-                container_path: g.clone(),
-                permission: permission(r.access),
-            }))
+            // The repository's protected Git view, never its raw Git
+            // directories (WI 0148).
+            .chain(r.git.iter().flat_map(protected_git::plan_overlays))
         })
         .chain(plan.setup_mount().map(|s| OverlaySpec {
             host_path: s.host_path.clone(),
@@ -1462,6 +1726,10 @@ pub fn project_workspace_options(
         .collect();
     options.push(ContainerOption::WorkingDir(view.cwd().into()));
     options.push(ContainerOption::ProjectWorkspace(view.clone()));
+    options.push(ContainerOption::Label {
+        key: crate::data::git_layout::GIT_PROTECTION_LABEL.into(),
+        value: plan.git_protection_identity(),
+    });
     if plan.access().is_read_only() {
         options.push(ContainerOption::ReadOnlyWorkspace(true));
         options.push(ContainerOption::Tmpfs("/tmp".into()));

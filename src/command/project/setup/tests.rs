@@ -166,6 +166,9 @@ struct Runtime {
     failure: Mutex<Option<SessionFailure>>,
 }
 impl AgentRuntimeEngine for Runtime {
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn remove_agent_checked(
         &self,
         handle: &crate::data::session::AgentHandle,

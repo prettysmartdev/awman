@@ -27,7 +27,6 @@ use crate::{
         container::{
             agent_argv::AgentArgv,
             backend::{ContainerBackend, ProbeRequest},
-            background::BackgroundLaunchRequest,
             options::{OverlayPermission, OverlaySpec, ResolvedContainerOptions},
             runtime::{BuiltinRuntimeSettings, ContainerImageInfo},
         },
@@ -270,9 +269,13 @@ impl BuiltinBackend {
         options: ResolvedContainerOptions,
     ) -> Result<LaunchPlan, EngineError> {
         options.validate_read_only_workspace()?;
+        options.require_protected_git_view(
+            ContainerBackend::protected_git_view(self),
+            ContainerBackend::name(self),
+        )?;
         let output_tail = super::super::process::output_tail_for(&options)?;
         if options.allow_docker {
-            return Err(unsupported("Docker socket bridge"));
+            return Err(unsupported("docker() (Docker socket bridge)"));
         }
         // Refuse before touching the image store: a launch without its
         // session's settings, or for a session whose state directory is not
@@ -567,6 +570,13 @@ impl ContainerBackend for BuiltinBackend {
     }
     fn capabilities(&self) -> &'static Capabilities {
         &CAPABILITIES
+    }
+    /// Not yet qualified (WI 0148): the guest runs as root in its own VM
+    /// kernel, so a nested read-only volume it can unmount would reveal the
+    /// writable parent share. Refuse writable Git checkouts until
+    /// `guest-exec` evidence shows the guest cannot undo nested volumes.
+    fn protected_git_view(&self) -> bool {
+        false
     }
     fn reattach_after_owner_exit(&self) -> bool {
         false
@@ -1014,91 +1024,16 @@ impl ContainerBackend for BuiltinBackend {
         }
         Ok(())
     }
-    fn start_background(
-        &self,
-        request: &BackgroundLaunchRequest<'_>,
-    ) -> Result<String, EngineError> {
-        self.is_available()?;
-        let launch = self.launch_settings(request.builtin_launch)?;
-        let BackgroundLaunchRequest {
-            secret_env,
-            image,
-            workdir,
-            env,
-            literal_env,
-            overlays,
-            ..
-        } = *request;
-        let name = request
-            .name
-            .map(str::to_owned)
-            .unwrap_or_else(crate::engine::container::naming::generate_container_name);
-        let id = naming::sandbox_name_for(&name);
-        let mut mounted = mounts(overlays)?;
-        let guest = workdir
-            .to_str()
-            .ok_or_else(|| EngineError::Config("guest working directory must be UTF-8".into()))?;
-        if !mounted.iter().any(|m| m.guest == guest) {
-            mounted.insert(
-                0,
-                MountSpec {
-                    host: workdir.into(),
-                    guest: guest.into(),
-                    read_only: false,
-                },
-            );
-        }
-        let _image_lease = self.paths.image_lease(image, false)?;
-        let config = self.driver.image_config(image)?.ok_or_else(|| {
-            EngineError::BuiltinImageNotImported {
-                image: image.to_string(),
-            }
-        })?;
-        self.driver.create(SandboxSpec {
-            name: id.clone(),
-            image: image.into(),
-            labels: naming::labels(
-                &name,
-                &format!("{}/{}", self.owner, uuid::Uuid::new_v4()),
-                naming::LaunchLabels {
-                    vcpus: launch.vcpus,
-                    memory_mib: launch.memory_mib,
-                    network_mode: launch.network.mode.as_str(),
-                },
-                request.labels,
-            )?,
-            mounts: mounted,
-            tmpfs: Vec::new(),
-            mount_owner: image_owner(config.user.as_deref(), &config.accounts)?,
-            vcpus: launch.vcpus,
-            memory_mib: launch.memory_mib,
-            root_disk_mib: launch.root_disk_mib,
-            mount_quota_mib: launch.mount_quota_mib,
-            network: network::compile(&launch.network),
-        })?;
-        self.background_env
-            .lock()
-            .map_err(|_| EngineError::Other("builtin background state poisoned".into()))?
-            .insert(
-                id.clone(),
-                BackgroundState {
-                    env: env.clone(),
-                    literal_env: literal_env.clone(),
-                    secret_env: secret_env.to_vec(),
-                    user: config.user,
-                },
-            );
-        Ok(id)
-    }
+
     fn start_project_background(
         &self,
         options: ResolvedContainerOptions,
+        request: &crate::engine::container::background::BackgroundLaunchRequest<'_>,
     ) -> Result<String, EngineError> {
-        let view = options
-            .project_workspace
-            .as_ref()
-            .ok_or(EngineError::ProjectPlanMissing)?;
-        options.validate_project_workspace(view)?;
+        if let Some(view) = &options.project_workspace {
+            options.validate_project_workspace(view)?;
+        }
+        options.validate_read_only_workspace()?;
         let plan = self.plan(options)?;
         let id = plan.spec.name.clone();
         if let Some(view) = &plan.project_workspace {
@@ -1118,13 +1053,13 @@ impl ContainerBackend for BuiltinBackend {
             .insert(
                 id.clone(),
                 BackgroundState {
-                    env: HashMap::new(),
-                    literal_env: HashMap::new(),
-                    secret_env: plan
-                        .command
-                        .env
-                        .into_iter()
-                        .map(|(k, v)| (k, crate::data::secret::SecretString::new(v)))
+                    env: plan.command.env.into_iter().collect(),
+                    literal_env: request.literal_env.clone(),
+                    secret_env: request
+                        .secret_env
+                        .iter()
+                        .filter(|(key, _)| !request.literal_env.contains_key(key))
+                        .cloned()
                         .collect(),
                     user: plan.command.user,
                 },

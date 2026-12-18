@@ -54,6 +54,9 @@ const PARENT_IDENTITY: &str = "Parent Checkout Identity";
 /// A runtime the prerequisite checkpoints must never launch on.
 struct InertRuntime;
 impl AgentRuntimeEngine for InertRuntime {
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn probe_agent_cli_version(
         &self,
         _: &str,

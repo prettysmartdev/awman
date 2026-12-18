@@ -647,8 +647,11 @@ Every agent launch is assembled from the same Layer 2 steps in
 
 - **Mount access** (`workspace_access::admit_workspace_access`): the access
   the launch really gets (the requested access, read-only when the engine
-  already is) and its refusals (a runtime that cannot mount read-only,
-  `--allow-docker` with a read-only workspace). Every launch runs it before
+  already is) and its refusals (a runtime that cannot mount read-only, an
+  effective `docker()` grant with a read-only workspace). The effective
+  grant is collected from every overlay source before this step, so a grant
+  from configuration is refused exactly like one from the command line.
+  Every launch runs it before
   its trust question, and it is the only place a launch's access is
   decided; the policy step reports its result.
 - **Policy** (`LaunchPolicy::resolve_agent_policy`): the native start mode,
@@ -703,8 +706,8 @@ pipeline as one module. A caller describes *what* it wants as a
    that does not depend on the agent comes before the trust question: the
    mount-access step, what the runtime can host
    (`workspace_access::require_runtime_hosts`: a named project's workspace
-   and a linked worktree's Git directory, the same rule `exec workflow`
-   admission uses), overlays and context scopes, and the mount-scope
+   and the protected Git view of every selected checkout, the same rule
+   `exec workflow` admission uses), overlays and context scopes, and the mount-scope
    question (`MountScope::resolve` returns the decision, not just a path).
    After trust review it resolves the agent's definition once (its ACP
    support decides the transport), the policy, a named project's launch
@@ -761,7 +764,7 @@ resolved at launch and judged there by the same validator.
 launch asks for is decided by one pure function,
 `AgentDefinition::validate_capabilities`, over the launch's capabilities
 (paradigm, runtime, launch mode, non-interactive, model, plan, yolo, auto,
-`--allow-docker`, workspace access). `resolve_agent_policy` ends with it, so
+the effective `docker()` grant, workspace access). `resolve_agent_policy` ends with it, so
 every admission (chat, `exec prompt`, workflow steps and remediations, dynamic
 leaders and their pool, squads, audits, authoring) refuses before any
 worktree, lease, profile, image, credential, setup command or container
@@ -986,8 +989,8 @@ mount genuinely differs:
   for the command, which stops and removes its audit agent; a relayed run
   forwards the interrupt to the daemon). Layer 2 never reads process
   signals (see "Interrupts" under Layer 3). Ready
-  carries the launcher, its project scope and the audit's `--allow-docker` /
-  `--headless` as `ReadyEngineOptions::refresh: Option<RefreshAudit>`, so a
+  carries the launcher, its project scope and the audit's effective `docker()`
+  grant / `--headless` as `ReadyEngineOptions::refresh: Option<RefreshAudit>`, so a
   run that cannot audit (session setup, plain `ready`) has none of them; init,
   which may always audit, sets its project scope once the audit is accepted
   and its plan admitted. A project audit is admitted by one helper
@@ -1037,11 +1040,82 @@ leader, attributed, then the offered agents, which are not) and its image
 preparation. A refusal of the run itself, or of an offered agent, is never
 attributed to the leader.
 
-A Default worktree run mounts the repository's common Git directory into
-every step (restricted by the step's access) and read-only into the dynamic
-leader. It is mounted at its host-absolute path, so only a Unix host does
-this: a Windows host's path has no spelling in a Linux guest, and its agents
-run without it.
+A Default worktree run gives every step the protected Git view of the
+repository's common Git directory (restricted by the step's access), and
+the dynamic leader the read-only form of it. The linked-checkout view is
+mounted at its host-absolute path, so only a Unix host does this: a Windows
+host's path has no spelling in a Linux guest, and its agents run without it.
+
+#### Protected Git view (WI 0148)
+
+Every launch that mounts a Git checkout, whether the main checkout or a
+linked worktree, Default or named project, agent step, leader, audit,
+authoring session or phase container, takes its Git metadata mounts from one
+typed plan. The security contract (what is protected, what is restricted and
+what is not guaranteed) is in `aspec/architecture/security.md`, "Worktree Git
+metadata protection". The layering is:
+
+- **Layer 0 (`data::git_layout`).** `ProtectedGitLayout` is the immutable
+  description of one authorized checkout: its kind (main or linked), checkout
+  root, common Git directory, own administrative directory, registry and ref
+  storage format. `ProtectedGitMounts` is the ordered, versioned list of
+  mounts derived from a layout, a guest workspace path and the admitted
+  access; each mount has a typed role. It classifies any host path as shared
+  store, own operational state, structural linkage, registry, foreign
+  administration or common configuration, decides whether two mounts are one
+  of its own exact nested pairs, and yields the plan's identity digest
+  (`PROTECTED_GIT_PLAN_VERSION` is part of it). `MountedRepo` carries the
+  plan for its repository; `ResolvedProjectWorkspace::validate_layout`
+  admits overlaps only between mounts of one repository's own plan.
+- **Layer 1.** `GitEngine::protected_layout` derives the layout on the host,
+  reusing `validate_worktree_owner` for a linked checkout; it reads no
+  guest-written pointer to choose a source and refuses an unsupported
+  layout. `engine::container::options` converts the plan to mounts, carries
+  it in `ResolvedContainerOptions`, admits its exact nested pairs in the
+  final mount-union validation (the same shape as the settings/skills
+  exception), and refuses any other mount that aliases protected metadata.
+  That validation runs on every backend create, read-only or not. A runtime
+  reports `AgentRuntimeEngine::protected_git_view`; it is a statement about nested
+  read-only directory and file mounts, never inferred from
+  `arbitrary_host_mounts` or `read_only_workspace`. Each backend emits the
+  plan's mounts parent-first and labels the container with the plan
+  identity.
+- **Layer 2.** `command::commands::worktree_overlay` admits a typed plan for a verified
+  Default worktree. The shared agent option builder derives its final plan
+  at the admitted access and guest path for session worktrees, workflow
+  steps, leaders, audits and authoring sessions alike. Phase containers and
+  cancelled-cleanup recovery derive it at their own guest workspace path;
+  recovery never trusts a persisted mount tuple.
+  `project::launch_plan` attaches each binding's plan. Admission
+  (`require_runtime_hosts`) refuses a runtime without the capability before
+  any worktree, image or container exists. Reuse of a running container
+  compares the plan identity and refuses a mismatch with stop/recreate
+  guidance.
+- **Layer 3.** Frontends render the shared refusals and warnings; none holds
+  protection logic.
+
+The plan never changes host permissions, never repairs or reconstructs
+metadata, and adds no check between steps or at teardown. Its single host
+write is creating an absent, empty `worktrees` directory for a writable
+main-checkout launch, which is the mount point of the registry protection.
+Host Git transport hardening (`engine/git/remote_push.rs`) and HEAD/index
+publication (`data/fs/git_metadata.rs`) are unchanged.
+
+#### `docker()` grant
+
+Host Docker access is the typed overlay `TypedOverlay::Docker`, parsed with
+no arguments by `data::config::overlays`. Collection keeps the source of
+each declaration; `CollectedOverlays` exposes the effective grant (declared
+by a granting source: the invocation's `--overlay`, `--set`,
+`AWMAN_OVERLAYS` or global configuration) and the requests that did not
+grant (repository or project configuration, workflow files, generated
+workflows, squad tasks). Command code computes the effective grant once,
+before mount-access admission, and passes it as the existing
+`AgentRunOptions::allow_docker` value to policy, capability validation and
+the Docker backend's bridge; nothing else sets that value. `command::launch`
+build emits the expanded-rights warning for every execution built with the
+grant, and the running-container reuse path emits it again for each reused
+execution. Ungranted requests produce a warning naming their source.
 
 Agent settings, credentials and skills are mounted under the image's
 effective `HOME`, decided from the image alone, never guessed from a

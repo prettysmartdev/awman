@@ -352,8 +352,9 @@ impl<'a> WorkflowAdmission<'a> {
         if let Some(collected) = self.collected.get() {
             return Ok(collected);
         }
-        let collected = self.session.effective_config().collected_overlays(
+        let collected = self.session.effective_config().collected_overlays_from(
             self.overlays.clone(),
+            self.flags.overlay_source,
             None,
             None,
         )?;
@@ -473,6 +474,23 @@ impl<'a> WorkflowAdmission<'a> {
         sink: &mut dyn UserMessageSink,
     ) -> Result<Vec<WorkflowAgent>, CommandError> {
         self.check_runtime(Some(workflow))?;
+        for entry in workflow
+            .setup
+            .iter()
+            .map(|e| e.overlays.as_deref())
+            .chain(workflow.teardown.iter().map(|e| e.overlays.as_deref()))
+        {
+            let collected = self.session.effective_config().collected_overlays_from(
+                self.overlays.clone(),
+                self.flags.overlay_source,
+                workflow.overlays.as_deref(),
+                entry,
+            )?;
+            crate::command::commands::launch_policy::report_docker_requests(
+                &collected.docker,
+                sink,
+            );
+        }
         if workflow.uses_settings_profiles(self.profiles.command_profile())
             && self.profiles == ProfileScope::Unowned
         {
@@ -496,11 +514,16 @@ impl<'a> WorkflowAdmission<'a> {
             };
             // Match the step factory's full overlay collection, including
             // workflow and step additions before any preparation begins.
-            let collected = self.session.effective_config().collected_overlays(
+            let collected = self.session.effective_config().collected_overlays_from(
                 self.overlays.clone(),
+                self.flags.overlay_source,
                 workflow.overlays.as_deref(),
                 step_overlays,
             )?;
+            crate::command::commands::launch_policy::report_docker_requests(
+                &collected.docker,
+                sink,
+            );
             self.check_skill_delivery(agent, &collected)?;
         }
         self.check_project(&agents)?;
@@ -530,6 +553,7 @@ impl<'a> WorkflowAdmission<'a> {
             .map_err(|error| origin.attribute(error))?;
         self.check_agents(&mut offered.to_vec(), definitions, sink)?;
         let collected = self.collected_overlays()?;
+        crate::command::commands::launch_policy::report_docker_requests(&collected.docker, sink);
         self.check_skill_delivery(leader, collected)
             .map_err(|error| origin.attribute(error))?;
         for agent in offered {
@@ -607,9 +631,35 @@ impl<'a> WorkflowAdmission<'a> {
             });
         }
         let runtime = self.engines.runtime.as_ref();
+        if let Some(workflow) = workflow {
+            crate::command::commands::workspace_access::check_workflow_access(
+                workflow,
+                self.access.command(),
+            )?;
+            if workflow
+                .steps
+                .iter()
+                .any(|step| self.access.step(step).is_read_only())
+            {
+                admit_workspace_access(
+                    WorkspaceAccess::ReadOnly,
+                    self.flags.allow_docker,
+                    &self.engines.agent_engine,
+                )?;
+            }
+        }
         crate::command::commands::workspace_access::require_runtime_hosts(
             self.session,
             self.flags.worktree,
+            if workflow.is_some_and(|w| {
+                w.setup.is_empty()
+                    && w.teardown.is_empty()
+                    && w.steps.iter().all(|s| self.access.step(s).is_read_only())
+            }) {
+                WorkspaceAccess::ReadOnly
+            } else {
+                self.access.command()
+            },
             runtime,
         )?;
         let Some(workflow) = workflow else {

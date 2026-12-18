@@ -410,7 +410,10 @@ impl Launch {
         self.mounts
             .iter()
             .filter(|(guest, _)| {
-                guest.starts_with("/workspace") || guest.as_str() == "/awman/project"
+                matches!(
+                    guest.as_str(),
+                    "/workspace/repos/api" | "/workspace/repos/web" | "/awman/project"
+                )
             })
             .map(|(g, m)| (g.clone(), m.clone()))
             .collect()

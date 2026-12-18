@@ -64,4 +64,6 @@ pub fn env_snapshot(sandbox: &TestSandbox) -> EnvSnapshot {
 }
 
 pub mod project_mounts;
+pub mod protected_git;
+pub mod protected_git_probe;
 pub mod read_only;

@@ -48,17 +48,6 @@ const EDIT_FLAGS: &[FlagSpec] = &[
         optional: true,
     },
     FlagSpec {
-        long: "allow-docker",
-        short: None,
-        help: "Allow the agent to use Docker when running.",
-        kind: FlagKind::Bool,
-        default: FlagDefault::Bool(false),
-        frontends: FrontendVisibility::All,
-        conflicts_with: &[],
-        implies: &[],
-        optional: true,
-    },
-    FlagSpec {
         long: "yolo",
         short: None,
         help: "Automatically approve agent actions.",
@@ -137,7 +126,6 @@ const EDIT_ARTIFACT_FLAGS: &[FlagSpec] = &[
     EDIT_FLAGS[7],
     EDIT_FLAGS[8],
     EDIT_FLAGS[9],
-    EDIT_FLAGS[10],
     FlagSpec {
         long: "global",
         short: None,
@@ -249,7 +237,6 @@ mod tests {
                 "headless",
                 "prompt",
                 "json",
-                "allow-docker",
                 "agent",
                 "model",
                 "overlay",
@@ -301,10 +288,13 @@ mod tests {
             .parse_raw_args(&path, &args(&["42", "--interview"]))
             .is_err());
         let parsed = catalogue
-            .parse_raw_args(&path, &args(&["42", "-n", "--amend", "--allow-docker"]))
+            .parse_raw_args(
+                &path,
+                &args(&["42", "-n", "--amend", "--overlay", "docker()"]),
+            )
             .unwrap();
         assert_eq!(parsed.flag_bool("headless"), Some(true));
-        assert_eq!(parsed.flag_bool("allow-docker"), Some(true));
+        assert!(parsed.flag_bool("allow-docker").is_none());
         // `--json` implies `--headless`; implication is applied when flags resolve.
         let json = spec.flags.iter().find(|f| f.long == "json").unwrap();
         assert_eq!(json.implies, &["headless"]);

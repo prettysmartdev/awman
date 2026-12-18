@@ -238,6 +238,9 @@ mod authority {
     }
 
     impl AgentRuntimeEngine for Recorder {
+        fn protected_git_view(&self) -> bool {
+            self.capabilities().arbitrary_host_mounts
+        }
         fn probe_agent_cli_version(
             &self,
             _: &str,
@@ -821,10 +824,11 @@ mod authority {
                 std::fs::rename(&replacement, &root).unwrap();
             }));
         }
-        refused_with(
-            launch(&w, managed(&w, &id).await, vec![]).await,
-            |e| matches!(e, EngineError::MountOutsideAuthority { reason, .. } if reason.contains("replaced")),
-        );
+        refused_with(launch(&w, managed(&w, &id).await, vec![]).await, |e| {
+            matches!(e, EngineError::MountOutsideAuthority { path, reason, .. }
+                if reason.contains("replaced")
+                    || (path == &root.join(".git") && reason.contains("cannot resolve")))
+        });
         assert!(w.launches().is_empty(), "{:?}", w.launches());
         std::fs::rename(&root, &replacement).unwrap();
         std::fs::rename(&moved, &root).unwrap();

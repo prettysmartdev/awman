@@ -30,6 +30,8 @@ pub struct BackgroundExecRequest<'a> {
 /// An idle setup/teardown container with per-session builtin settings.
 #[derive(Clone, Copy)]
 pub struct BackgroundLaunchRequest<'a> {
+    /// Ownership of the phase's private publication metadata, if present.
+    pub private_git: Option<&'a Arc<crate::engine::git::remote_push::RemotePushGit>>,
     /// Caller-owned labels applied atomically at creation, including fixture ownership.
     pub labels: &'a [(String, String)],
     pub secret_env: &'a [(String, crate::engine::auth::credential::SecretString)],
@@ -73,6 +75,7 @@ impl std::fmt::Debug for BackgroundLaunchRequest<'_> {
 /// via `kill()` when the phase is complete. Implements `Drop` as a safety net
 /// for best-effort cleanup.
 pub struct BackgroundContainer {
+    private_git: Vec<crate::engine::git::remote_push::PrivateGitMount>,
     container_id: String,
     backend: Arc<dyn ContainerBackend>,
     working_dir: String,
@@ -84,8 +87,10 @@ impl BackgroundContainer {
         container_id: String,
         backend: Arc<dyn ContainerBackend>,
         working_dir: String,
+        private_git: Vec<crate::engine::git::remote_push::PrivateGitMount>,
     ) -> Self {
         Self {
+            private_git,
             container_id,
             backend,
             working_dir,
@@ -115,7 +120,13 @@ impl BackgroundContainer {
             return Ok(());
         }
         self.killed = true;
-        self.backend.stop_and_remove(&self.container_id)
+        let result = self.backend.stop_and_remove(&self.container_id);
+        if result.is_err() {
+            for owned in &self.private_git {
+                owned.preserve_for_unconfirmed_guest();
+            }
+        }
+        result
     }
 
     pub fn container_id(&self) -> &str {
@@ -196,175 +207,6 @@ impl AgentExec for BackgroundContainer {
 // operations. Both backends' explicit `ContainerBackend` implementations
 // delegate here with their own `ContainerCli`.
 
-pub(super) fn default_start_background(
-    cli: ContainerCli,
-    request: &BackgroundLaunchRequest<'_>,
-) -> Result<String, EngineError> {
-    let BackgroundLaunchRequest {
-        name,
-        image,
-        workdir,
-        env,
-        literal_env,
-        overlays,
-        secret_env,
-        labels,
-        ..
-    } = *request;
-    let name = name
-        .map(str::to_owned)
-        .unwrap_or_else(crate::engine::container::naming::generate_container_name);
-    // awman's literals win: a name they cover is neither passed by name nor
-    // set on the CLI child.
-    let env: HashMap<String, String> = env
-        .iter()
-        .filter(|(key, _)| !literal_env.contains_key(*key))
-        .map(|(key, value)| (key.clone(), value.clone()))
-        .collect();
-    let secret_env: Vec<_> = secret_env
-        .iter()
-        .filter(|(key, _)| !literal_env.contains_key(key))
-        .collect();
-    let mut args = build_start_background_argv(&name, image, workdir, &env, literal_env, overlays);
-    for (key, value) in labels {
-        if key == "awman" {
-            return Err(EngineError::Config(
-                "reserved background label: awman".into(),
-            ));
-        }
-        args.splice(2..2, ["--label".into(), format!("{key}={value}")]);
-    }
-    // Insert names before the image; values exist only in the CLI child env.
-    for (key, _) in &secret_env {
-        args.splice(args.len() - 2..args.len() - 2, ["-e".into(), key.clone()]);
-    }
-
-    let mut command = cli.command();
-    command.args(&args);
-    for (k, v) in &env {
-        command.env(k, v);
-    }
-    for (key, value) in &secret_env {
-        command.env(key, value.expose());
-    }
-    let output = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                EngineError::ContainerRuntimeUnavailable {
-                    binary: cli.bin.into(),
-                }
-            } else {
-                EngineError::Container(format!("spawn {} run -d: {e}", cli.bin))
-            }
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if stderr.contains("No such image")
-            || stderr.contains("not found")
-            || stderr.contains("pull access denied")
-            || stderr.contains("manifest unknown")
-        {
-            return Err(EngineError::ContainerImageNotFound {
-                image: image.to_string(),
-            });
-        }
-        return Err(EngineError::Container(format!(
-            "failed to start background container: {}",
-            stderr.trim()
-        )));
-    }
-
-    let container_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if container_id.is_empty() {
-        Ok(name)
-    } else {
-        Ok(container_id)
-    }
-}
-
-/// The `run -d` argv for a background container, without the leading CLI
-/// binary. Split out from [`default_start_background`] so the "no value in
-/// argv" rule is unit-testable without a container runtime.
-pub(super) fn build_start_background_argv(
-    name: &str,
-    image: &str,
-    workdir: &Path,
-    env: &HashMap<String, String>,
-    literal_env: &HashMap<String, String>,
-    overlays: &[OverlaySpec],
-) -> Vec<String> {
-    let workdir_str = workdir.display().to_string();
-
-    let mut args: Vec<String> = vec![
-        "run".into(),
-        "-d".into(),
-        "--name".into(),
-        name.to_string(),
-        "--label".into(),
-        "awman=true".into(),
-        "-w".into(),
-        workdir_str.clone(),
-    ];
-
-    // Mount the working directory as read-write.
-    args.push("-v".into());
-    args.push(format!("{ws}:{ws}", ws = workdir_str));
-
-    // Apply overlay mounts.
-    for overlay in overlays {
-        args.push("-v".into());
-        let suffix = match overlay.permission {
-            crate::engine::container::options::OverlayPermission::ReadOnly => ":ro",
-            crate::engine::container::options::OverlayPermission::ReadWrite => "",
-        };
-        args.push(format!(
-            "{}:{}{}",
-            overlay.host_path.display(),
-            overlay.container_path.display(),
-            suffix,
-        ));
-    }
-
-    // Env vars set at start time — inherited by all subsequent exec calls.
-    //
-    // Name-only (`-e NAME`), never `-e NAME=VALUE`: this map is resolved
-    // through `host_var`, so inside the squad daemon it carries the values a
-    // client pushed for a task's `env()` overlays. argv is world-readable via
-    // `/proc/<pid>/cmdline` and `ps`, so a value that may be a secret must
-    // never be written into it. The value is set on the spawned CLI child's own
-    // environment instead, and both the docker CLI and the Apple `container`
-    // CLI resolve a name-only `-e` from their own process env — the same rule
-    // `build_run_argv` applies to `env_passthrough` and agent credentials.
-    let mut env_names: Vec<&String> = env.keys().collect();
-    env_names.sort();
-    for k in env_names {
-        args.push("-e".into());
-        args.push(k.clone());
-    }
-    // awman's own non-secret grant settings are container literals. They are
-    // never set on the CLI child's environment: `GIT_CONFIG_*` there would
-    // configure the host runtime client's own Git and helpers.
-    let mut literals: Vec<(&String, &String)> = literal_env.iter().collect();
-    literals.sort();
-    for (key, value) in literals {
-        args.push("-e".into());
-        args.push(format!("{key}={value}"));
-    }
-
-    // Override image entrypoints (for example alpine/git's `git`): the
-    // background container must stay alive to accept subsequent exec calls.
-    args.extend(["--entrypoint".into(), "sleep".into()]);
-    args.push(image.to_string());
-    args.push("infinity".into());
-
-    args
-}
-
 pub(super) fn default_exec_in_background(
     cli: ContainerCli,
     container_id: &str,
@@ -375,13 +217,13 @@ pub(super) fn default_exec_in_background(
     let mut args = vec!["exec".to_string()];
     args.extend(["-w".to_string(), working_dir.to_string()]);
 
-    // Unlike `build_start_background_argv`, this keeps the `KEY=VALUE` form.
+    // Unlike `the phase option builder`, this keeps the `KEY=VALUE` form.
     // The only values that reach here are step-declared workflow env
     // (`setup_step_to_shell`), which are literals from the repo's own workflow
     // file, never a host-supplied `env()` value. If a caller ever needs to pass
     // a host value through here, it must switch to the name-only form and set
     // the value on the spawned CLI child's environment the way
-    // `default_start_background` does — argv is world-readable.
+    // `the resolved background launch` does — argv is world-readable.
     if let Some(env_map) = env {
         for (k, v) in env_map {
             args.push("-e".to_string());
@@ -429,13 +271,13 @@ pub(super) fn default_exec_in_background_streaming(
     }
     args.extend(["-w".to_string(), working_dir.to_string()]);
 
-    // Unlike `build_start_background_argv`, this keeps the `KEY=VALUE` form.
+    // Unlike `the phase option builder`, this keeps the `KEY=VALUE` form.
     // The only values that reach here are step-declared workflow env
     // (`setup_step_to_shell`), which are literals from the repo's own workflow
     // file, never a host-supplied `env()` value. If a caller ever needs to pass
     // a host value through here, it must switch to the name-only form and set
     // the value on the spawned CLI child's environment the way
-    // `default_start_background` does — argv is world-readable.
+    // `the resolved background launch` does — argv is world-readable.
     if let Some(env_map) = env {
         for (k, v) in env_map {
             args.push("-e".to_string());
@@ -550,11 +392,10 @@ pub(super) fn default_start_project_background(
     options: super::options::ResolvedContainerOptions,
 ) -> Result<String, EngineError> {
     use super::options::ContainerName;
-    let view = options
-        .project_workspace
-        .as_ref()
-        .ok_or(EngineError::ProjectPlanMissing)?;
-    options.validate_project_workspace(view)?;
+    if let Some(view) = &options.project_workspace {
+        options.validate_project_workspace(view)?;
+    }
+    options.validate_read_only_workspace()?;
     let name = options
         .name
         .clone()

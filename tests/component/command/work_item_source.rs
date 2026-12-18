@@ -1234,6 +1234,9 @@ mod linear_execution {
         inputs: Mutex<Vec<(std::path::PathBuf, String)>>,
     }
     impl AgentRuntimeEngine for Runtime {
+        fn protected_git_view(&self) -> bool {
+            true
+        }
         fn probe_agent_cli_version(
             &self,
             _: &str,
@@ -1461,6 +1464,7 @@ mod linear_execution {
                 ..Default::default()
             }),
             squad_task_prerequisites: None,
+            overlay_source: awman::data::config::overlays::OverlaySource::Cli,
         }
     }
     fn prompt_flags(reference: &str) -> ExecPromptCommandFlags {

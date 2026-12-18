@@ -322,7 +322,8 @@ fn supported_delivery(
     let overlays = seed
         .effective_config()
         .collected_overlays(Vec::new(), None, None)?;
-    if !overlays.directories.is_empty()
+    if overlays.docker.effective()
+        || !overlays.directories.is_empty()
         || !overlays.env_passthrough.is_empty()
         || overlays.include_all_skills
         || !overlays.named_skills.is_empty()

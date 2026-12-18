@@ -6,6 +6,7 @@
 //! mounts, no CPU enforcement (recorded but unused), kit/template selection
 //! instead of image refs.
 
+use crate::engine::error::EngineError;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -139,6 +140,29 @@ pub struct ResolvedSandboxOptions {
 }
 
 impl ResolvedSandboxOptions {
+    /// Sandboxes cannot enforce the nested protected view. Validate the
+    /// workspace itself at build and immediately before starting/reusing it.
+    pub fn validate_git_view(&self) -> Result<(), EngineError> {
+        if self.workspace_dir.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let env = self
+            .host_env
+            .clone()
+            .unwrap_or_else(crate::engine::host_cli::process_env);
+        let git = crate::engine::git::GitEngine::with_env(env);
+        if git
+            .protected_layout(&self.workspace_dir, &self.workspace_dir)?
+            .is_some()
+        {
+            return Err(EngineError::ProtectedGitViewUnsupported {
+                runtime: "docker-sbx-experimental".into(),
+                path: self.workspace_dir.clone(),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_tool_restrictions(
         &self,
     ) -> Result<(), crate::engine::error::EngineError> {

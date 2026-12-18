@@ -21,6 +21,17 @@ impl Command for ExecWorkflowCommand {
         mut self,
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
+        let collected = self.session.effective_config().collected_overlays_from(
+            LaunchPolicy::parse_overlay_flags(&self.flags.overlay)?,
+            self.flags.overlay_source,
+            None,
+            None,
+        )?;
+        self.flags.allow_docker = collected.docker.effective();
+        crate::command::commands::launch_policy::report_docker_requests(
+            &collected.docker,
+            frontend.as_mut(),
+        );
         if self.output_dir.is_some() && !self.engines.runtime.capabilities().arbitrary_host_mounts {
             frontend.write_message(UserMessage { level: MessageLevel::Warning, text: "Persistent command outputs are unavailable on this runtime; /awman/output is not mounted.".into() });
         }
@@ -392,7 +403,7 @@ pub(crate) struct RunWorktrees {
     pub(crate) path: Option<PathBuf>,
     /// A Default run's linked worktree points at its repository's common Git
     /// directory, which every container mounts.
-    pub(crate) git_mount: Option<crate::engine::container::options::OverlaySpec>,
+    pub(crate) git_mount: Option<crate::data::git_layout::ProtectedGitMounts>,
     /// A named project's run over its prepared checkouts.
     pub(crate) project: Option<ProjectRun>,
 }

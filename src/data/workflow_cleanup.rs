@@ -18,6 +18,8 @@ pub struct WorkflowCleanup {
     pub state_root: Option<PathBuf>,
     pub image: String,
     pub cli_overlays: Vec<TypedOverlay>,
+    /// Legacy input retained for decoding only. Never mounted as stored;
+    /// phase recovery re-derives the protected view from the session.
     pub worktree_git_mount: Option<(PathBuf, PathBuf, OverlayPermission)>,
     /// Named projects (WI 0045): the invocation's persisted workspace plan
     /// (`ResolvedProjectWorkspace::to_persisted`). Recovery decodes it, which

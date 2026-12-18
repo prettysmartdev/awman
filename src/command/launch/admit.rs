@@ -142,13 +142,20 @@ pub(crate) async fn admit(
     // Mount access (WI 0070/0152): `--read-only-workspace`, and `--plan` in
     // a named project, made read-only by a read-only lease engine. Decided
     // once, here; the policy step reports it.
+    let collected = invoker.effective_config().collected_overlays(
+        LaunchPolicy::parse_overlay_flags(&intent.flags.overlay)?,
+        None,
+        None,
+    )?;
+    let docker_grant = collected.docker.effective();
+    crate::command::commands::launch_policy::report_docker_requests(&collected.docker, frontend);
     let access = workspace_access::admit_workspace_access(
         crate::command::project::agent_launch::access_for(
             invoker,
             intent.flags.plan,
             intent.flags.workspace_access,
         ),
-        intent.flags.allow_docker,
+        docker_grant,
         &engines.agent_engine,
     )?;
     crate::command::automation::launch::validate_request(
@@ -160,14 +167,10 @@ pub(crate) async fn admit(
     workspace_access::require_runtime_hosts(
         invoker,
         intent.flags.session_worktree.is_some(),
+        access,
         runtime,
     )?;
     let policy_for = LaunchPolicy::for_session(invoker);
-    let collected = invoker.effective_config().collected_overlays(
-        LaunchPolicy::parse_overlay_flags(&intent.flags.overlay)?,
-        None,
-        None,
-    )?;
     policy_for.require_context_scopes(&collected.context_overlays)?;
     // Mount scope: a Default session started below its Git root asks which
     // to mount, and the answer is what the launch mounts.
@@ -217,7 +220,7 @@ pub(crate) async fn admit(
             launch,
             non_interactive: intent.flags.non_interactive,
             model_requested: intent.flags.model.is_some(),
-            allow_docker: intent.flags.allow_docker,
+            allow_docker: docker_grant,
         },
         &definition,
         &engines.agent_engine,

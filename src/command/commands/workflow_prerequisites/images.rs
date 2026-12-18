@@ -57,6 +57,7 @@ mod contracts {
             on_existing_worktree: None,
             prerequisites: Default::default(),
             squad_task_prerequisites: None,
+            overlay_source: crate::data::config::overlays::OverlaySource::Cli,
         };
         let plan = if origin == PrerequisiteOrigin::AssumedAll {
             WorkflowPreflightPlan::dynamic(agents.to_vec(), None, session, &flags)?
@@ -959,6 +960,7 @@ mod contracts {
             on_existing_worktree: None,
             prerequisites: Default::default(),
             squad_task_prerequisites: None,
+            overlay_source: crate::data::config::overlays::OverlaySource::Cli,
         };
         let workflow = Workflow::load(&path).unwrap();
         let mut caller = Frontend::default();

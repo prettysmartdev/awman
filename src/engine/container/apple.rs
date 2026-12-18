@@ -332,7 +332,14 @@ impl ContainerBackend for AppleBackend {
         &self,
         mut options: ResolvedContainerOptions,
     ) -> Result<Box<dyn AgentInstance>, EngineError> {
+        if options.allow_docker {
+            return Err(EngineError::UnsupportedOnRuntime {
+                runtime: self.display_name(),
+                operation: "docker()",
+            });
+        }
         options.validate_read_only_workspace()?;
+        options.require_protected_git_view(self.protected_git_view(), self.name())?;
         // Apple's --tmpfs accepts a destination, rather than Docker's
         // destination:options syntax. See apple/container docs/volumes.md.
         options.tmpfs_bare_paths = true;
@@ -529,6 +536,16 @@ impl ContainerBackend for AppleBackend {
         &CONTAINER_CAPABILITIES
     }
 
+    /// Not yet qualified (WI 0148): whether a file mount shares its parent
+    /// directory with the guest, whether guest root can unmount or remount
+    /// nested mounts in the VM, and host-side read-only enforcement are
+    /// unproven, so writable Git checkouts are refused rather than mounted
+    /// with weaker protection. Flip only with passing `boundary-apple`
+    /// evidence.
+    fn protected_git_view(&self) -> bool {
+        false
+    }
+
     fn reattach_after_owner_exit(&self) -> bool {
         false
     }
@@ -620,17 +637,17 @@ impl ContainerBackend for AppleBackend {
 
     /// Docker and Apple Containers have no builtin launch settings; the
     /// request's `builtin_launch` is ignored.
-    fn start_background(
-        &self,
-        request: &background::BackgroundLaunchRequest<'_>,
-    ) -> Result<String, EngineError> {
-        background::default_start_background(self.cli(), request)
-    }
-
     fn start_project_background(
         &self,
         mut options: ResolvedContainerOptions,
+        _request: &crate::engine::container::background::BackgroundLaunchRequest<'_>,
     ) -> Result<String, EngineError> {
+        if options.allow_docker {
+            return Err(EngineError::UnsupportedOnRuntime {
+                runtime: self.display_name(),
+                operation: "docker()",
+            });
+        }
         options.tmpfs_bare_paths = true;
         if options.host_env.is_none() {
             options.host_env = self.env.clone();

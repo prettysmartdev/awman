@@ -380,7 +380,7 @@ awman exec prompt "Implement caching for the API layer" --yolo --headless
 
 A prompt, `--work-item`, or both is required. With both, your text comes first, followed by the resolved work item content ([GitHub and Linear work items](10-github-integration.md)). A reference that cannot be resolved is a hard error.
 
-`exec prompt` accepts the same agent flags as `chat` (`--headless`/`-n`, `--plan`, `--auto`, `--yolo`, `--agent`, `--model`, `--overlay`, `--agent-flag`, `--allow-docker`); see [Agent Sessions](03-agent-sessions.md#flags-common-to-chat-and-other-agent-launching-commands) and the [Command Reference](14-command-reference.md#awman-exec-prompt).
+`exec prompt` accepts the same agent flags as `chat` (`--headless`/`-n`, `--plan`, `--auto`, `--yolo`, `--agent`, `--model`, `--overlay`, `--agent-flag`); host Docker access is `--overlay 'docker()'`, and API requests carrying the removed `--allow-docker` flag get the same migration message as the CLI; see [Agent Sessions](03-agent-sessions.md#flags-common-to-chat-and-other-agent-launching-commands) and the [Command Reference](14-command-reference.md#awman-exec-prompt).
 
 ---
 

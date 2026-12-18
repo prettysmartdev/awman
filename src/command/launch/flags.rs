@@ -45,7 +45,10 @@ impl SessionLaunchFlags {
         Ok(Self {
             non_interactive: ctx.flags.bool("headless"),
             plan: ctx.flags.bool("plan"),
-            allow_docker: ctx.flags.bool("allow-docker"),
+            allow_docker: crate::command::commands::launch_policy::effective_docker_grant(
+                &ctx.session,
+                ctx.flags.strs("overlay"),
+            )?,
             yolo: ModeRequest::from_flags(ctx, "yolo"),
             auto: ModeRequest::from_flags(ctx, "auto"),
             agent: ctx.flags.string("agent"),

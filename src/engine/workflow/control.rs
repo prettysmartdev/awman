@@ -436,7 +436,7 @@ impl WorkflowEngine {
                 // disjoint from `agent_factory` (the helper would borrow all of
                 // `self`).
                 if let Some(exec) = self.active_steps.first().and_then(|s| s.execution.as_ref()) {
-                    let _ = self.agent_factory.inject_prompt(exec, &prompt);
+                    let _ = self.agent_factory.inject_prompt(exec, &prompt)?;
                 }
                 if let Some(exit_result) = already_finished {
                     return Ok(MidStepOutcome::StepCompleted(

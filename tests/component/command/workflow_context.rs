@@ -43,6 +43,9 @@ struct Runtime {
     container: Arc<awman::engine::container::ContainerRuntime>,
 }
 impl AgentRuntimeEngine for Runtime {
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn probe_agent_cli_version(
         &self,
         _: &str,
@@ -242,6 +245,7 @@ fn workflow_flags(reference: &str, dynamic: bool) -> ExecWorkflowCommandFlags {
             ..Default::default()
         }),
         squad_task_prerequisites: None,
+        overlay_source: awman::data::config::overlays::OverlaySource::Cli,
     }
 }
 

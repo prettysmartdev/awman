@@ -802,8 +802,8 @@ impl AgentDefinition {
                     return Err(self.sbx_option_refusal(option));
                 }
             }
-            if req.allow_docker && route.is_owned_workload() {
-                return Err(self.sbx_option_refusal("--allow-docker"));
+            if req.allow_docker {
+                return Err(self.sbx_option_refusal("docker()"));
             }
         }
         let (yolo, auto, plan) = (req.yolo, req.auto, req.plan);
@@ -2378,6 +2378,27 @@ mod sbx_tests {
     };
     use super::*;
     use crate::engine::container::options::ModelFlagForm;
+
+    #[test]
+    fn every_sbx_workload_refuses_the_docker_grant() {
+        for name in SBX_AGENTS {
+            let definition = first_party(name).unwrap();
+            let error = definition
+                .validate_run(
+                    &AgentRunOptions {
+                        allow_docker: true,
+                        ..Default::default()
+                    },
+                    RunParadigm::Sandbox,
+                )
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("docker()")
+                    || error.to_string().contains("select a container runtime"),
+                "{name}: {error}"
+            );
+        }
+    }
 
     #[test]
     fn published_workload_tails_preserve_entrypoints_and_deliver_headless_prompts() {

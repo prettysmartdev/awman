@@ -503,20 +503,32 @@ mod workspace_access_tests {
     #[test]
     fn linked_worktree_git_sidecars_are_read_only_and_external_writes_stay_writable() {
         let sandbox = TestSandbox::for_test(TestCase::component("engine::worker::lease_workspace::workspace_access_tests::linked_worktree_git_sidecars_are_read_only_and_external_writes_stay_writable"));
-        let common = sandbox.root().join("main/.git");
+        let repo = awman_test_support::fixtures::RepoBuilder::new(&sandbox, "main")
+            .file("README.md", "fixture\n")
+            .init();
+        let env = crate::data::config::env::EnvSnapshot::from_full_env(
+            sandbox
+                .env()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect(),
+        );
+        let git = crate::engine::git::GitEngine::with_env(env);
+        let worktree = sandbox.work().join("review");
+        git.create_worktree(repo.path(), &worktree, "review")
+            .unwrap();
+        let common = repo.path().join(".git");
         let admin = common.join("worktrees/review");
-        std::fs::create_dir_all(&admin).unwrap();
-        std::fs::write(
-            sandbox.work().join(".git"),
-            format!("gitdir: {}\n", admin.display()),
-        )
-        .unwrap();
-        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
         let mut options: Vec<_> = [
-            (sandbox.work(), "/workspace"),
+            (worktree.clone(), "/workspace"),
             (admin, "/awman/git-admin"),
             (common, "/awman/git-common"),
-            (sandbox.root().join("main"), "/awman/git-parent"),
+            (repo.path().to_path_buf(), "/awman/git-parent"),
             (sandbox.home(), "/awman/output"),
             (sandbox.tmp(), "/awman/context/repo"),
         ]
@@ -529,7 +541,7 @@ mod workspace_access_tests {
             })
         })
         .collect();
-        validate_workspace_mounts(&mut options, &sandbox.work(), true, None, None, &[]).unwrap();
+        validate_workspace_mounts(&mut options, &worktree, true, None, None, &[]).unwrap();
         let permissions: Vec<_> = options
             .iter()
             .map(|o| match o {
@@ -548,12 +560,41 @@ mod workspace_access_tests {
                 OverlayPermission::ReadWrite
             ]
         );
-        let mut resolved =
-            crate::engine::container::options::ResolvedContainerOptions::resolve(options).unwrap();
-        resolved.read_only_workspace = true;
-        resolved.tmpfs = vec!["/tmp".into()];
-        resolved.validate_read_only_workspace().unwrap();
-        resolved.overlays[1].permission = OverlayPermission::ReadWrite;
-        assert!(resolved.validate_read_only_workspace().is_err());
+        let plan = git
+            .protected_git_mounts(
+                repo.path(),
+                &worktree,
+                Path::new("/workspace"),
+                crate::data::workspace::WorkspaceAccess::ReadOnly,
+            )
+            .unwrap();
+        // Default linked checkouts on Windows expose no Git view. Each
+        // platform asserts its contract without an early-return skip.
+        #[cfg(not(unix))]
+        assert!(plan.is_none());
+        #[cfg(unix)]
+        {
+            let plan = plan.expect("a Unix linked checkout needs a Git view");
+            // Permission clamping does not authorize legacy aliases of Git
+            // metadata. Even read-only aliases must yield to the typed view.
+            let mut aliased = options.clone();
+            aliased.push(ContainerOption::ProtectedGit(plan.clone()));
+            let mut aliased =
+                crate::engine::container::options::ResolvedContainerOptions::resolve(aliased)
+                    .unwrap();
+            aliased.read_only_workspace = true;
+            aliased.tmpfs = vec!["/tmp".into()];
+            assert!(aliased.validate_read_only_workspace().is_err());
+            options.drain(1..4);
+            options.push(ContainerOption::ProtectedGit(plan));
+            let mut resolved =
+                crate::engine::container::options::ResolvedContainerOptions::resolve(options)
+                    .unwrap();
+            resolved.read_only_workspace = true;
+            resolved.tmpfs = vec!["/tmp".into()];
+            resolved.validate_read_only_workspace().unwrap();
+            resolved.overlays.last_mut().unwrap().permission = OverlayPermission::ReadWrite;
+            assert!(resolved.validate_read_only_workspace().is_err());
+        }
     }
 }

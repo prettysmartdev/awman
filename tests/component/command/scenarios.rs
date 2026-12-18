@@ -245,12 +245,13 @@ pub async fn read_only_workspace_refusals_are_typed_and_precede_launch(
         "exec",
         "prompt",
         "--read-only-workspace",
-        "--allow-docker",
+        "--overlay",
+        "docker()",
         "look",
     ]);
     assert_ne!(docker.0, Exit::Code(0), "{}", docker.1);
     assert!(
-        docker.1.contains("read-only-workspace") && docker.1.contains("allow-docker"),
+        docker.1.contains("read-only-workspace") && docker.1.contains("docker()"),
         "{}",
         docker.1
     );

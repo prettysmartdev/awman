@@ -19,7 +19,6 @@ use crate::engine::agent_runtime::execution::{
     default_detail, AgentDetail, AgentInstance, AgentStats,
 };
 use crate::engine::agent_runtime::{Capabilities, ImageImportRequest, ImportedImage};
-use crate::engine::container::background::BackgroundLaunchRequest;
 use crate::engine::container::options::ResolvedContainerOptions;
 use crate::engine::container::runtime::ContainerImageInfo;
 use crate::engine::error::EngineError;
@@ -65,6 +64,16 @@ pub(super) trait ContainerBackend: Send + Sync {
     /// What this backend can do. Docker and Apple share
     /// `runtime::CONTAINER_CAPABILITIES`; the builtin backend has its own.
     fn capabilities(&self) -> &'static Capabilities;
+
+    /// Whether this backend enforces the protected Git view (WI 0148):
+    /// nested read-only directory and file binds over a writable parent that
+    /// the guest cannot unmount, remount or bypass through an alias. A
+    /// statement about this backend's mount implementation, never inferred
+    /// from `arbitrary_host_mounts` or read-only support. `false` (the
+    /// default) refuses any launch whose plan needs nested protection.
+    fn protected_git_view(&self) -> bool {
+        false
+    }
 
     /// Execute a no-mount image probe; importing or building is never part of this call.
     fn run_probe(&self, request: &ProbeRequest<'_>) -> Result<String, EngineError>;
@@ -204,19 +213,11 @@ pub(super) trait ContainerBackend: Send + Sync {
 
     // ─── Background lifecycle (setup/teardown) ──────────────────────────────
 
-    /// Start an idle agent for setup/teardown `exec` calls; returns its id.
-    /// The builtin backend sizes and confines it with
-    /// `request.builtin_launch` and refuses when it is absent; other backends
-    /// ignore it.
-    fn start_background(
-        &self,
-        request: &BackgroundLaunchRequest<'_>,
-    ) -> Result<String, EngineError>;
-
     /// All project sources and cwd are explicit; never add an identity-path workspace mount.
     fn start_project_background(
         &self,
         options: ResolvedContainerOptions,
+        request: &crate::engine::container::background::BackgroundLaunchRequest<'_>,
     ) -> Result<String, EngineError>;
 
     fn exec_in_background(

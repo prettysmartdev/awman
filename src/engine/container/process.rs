@@ -550,6 +550,14 @@ pub(super) fn spawn_pty_bridged(
     };
 
     let backend = ContainerExecution {
+        mount_guard: instance.options.mount_guard.clone(),
+        git_plans: instance.options.git_plans().into_iter().cloned().collect(),
+        git_identity: instance
+            .options
+            .labels
+            .iter()
+            .find(|(key, _)| key == crate::data::git_layout::GIT_PROTECTION_LABEL)
+            .map(|(_, value)| value.clone()),
         cli,
         child: None,
         pty_child: Some(child),
@@ -613,6 +621,14 @@ pub(super) fn spawn_piped(
     drop(bridge.stdin_injector);
 
     let backend = ContainerExecution {
+        mount_guard: instance.options.mount_guard.clone(),
+        git_plans: instance.options.git_plans().into_iter().cloned().collect(),
+        git_identity: instance
+            .options
+            .labels
+            .iter()
+            .find(|(key, _)| key == crate::data::git_layout::GIT_PROTECTION_LABEL)
+            .map(|(_, value)| value.clone()),
         cli,
         child: Some(child),
         pty_child: None,
@@ -685,6 +701,14 @@ pub(super) fn spawn_piped_interactive(
     // `try_inject_stdin` and prevents the writer task from ever seeing EOF, so
     // the container's stdin pipe stays open for the whole JSON-RPC session.
     let backend = ContainerExecution {
+        mount_guard: instance.options.mount_guard.clone(),
+        git_plans: instance.options.git_plans().into_iter().cloned().collect(),
+        git_identity: instance
+            .options
+            .labels
+            .iter()
+            .find(|(key, _)| key == crate::data::git_layout::GIT_PROTECTION_LABEL)
+            .map(|(_, value)| value.clone()),
         cli,
         child: Some(child),
         pty_child: None,
@@ -731,6 +755,9 @@ pub(super) fn stop_and_remove(cli: &ContainerCli, name: &str) {
 /// The running container. One type for every CLI-shaped backend; the only
 /// per-backend state is `cli`.
 pub(super) struct ContainerExecution {
+    mount_guard: Option<crate::data::mount_authority::MountSourceGuard>,
+    git_plans: Vec<crate::data::git_layout::ProtectedGitMounts>,
+    git_identity: Option<String>,
     /// Which CLI owns this container — the binary `cancel` shells out to and
     /// the name that appears in this backend's error messages.
     cli: ContainerCli,
@@ -846,6 +873,37 @@ impl ExecutionBackend for ContainerExecution {
         })
     }
 
+    fn prepare_workflow_reuse(&self) -> Result<bool, EngineError> {
+        if self.stdin_injector.is_none() {
+            return Ok(false);
+        }
+        let mismatch = || EngineError::GitProtectionMismatch {
+            subject: self.container_name.clone(),
+            checkout: self
+                .git_plans
+                .first()
+                .map(|p| p.layout().checkout_root().to_path_buf())
+                .unwrap_or_default(),
+        };
+        if self.git_identity.as_deref()
+            != Some(crate::data::git_layout::git_protection_identity(&self.git_plans).as_str())
+        {
+            return Err(mismatch());
+        }
+        if let Some(guard) = &self.mount_guard {
+            guard.verify().map_err(|_| mismatch())?;
+            if self.git_plans.is_empty()
+                && std::fs::symlink_metadata(guard.authority.root().join(".git")).is_ok()
+            {
+                return Err(mismatch());
+            }
+        }
+        for plan in &self.git_plans {
+            plan.verify_reuse().map_err(|_| mismatch())?;
+        }
+        Ok(true)
+    }
+
     fn try_inject_stdin(&self, bytes: &[u8]) -> Result<bool, EngineError> {
         if let Some(tx) = &self.stdin_injector {
             tx.send(bytes.to_vec())
@@ -877,6 +935,7 @@ impl ExecutionBackend for ContainerExecution {
 }
 
 pub(super) fn verify_mount_sources(options: &ResolvedContainerOptions) -> Result<(), EngineError> {
+    options.validate_read_only_workspace()?;
     if let Some(view) = &options.project_workspace {
         options.validate_project_workspace(view)?;
     }

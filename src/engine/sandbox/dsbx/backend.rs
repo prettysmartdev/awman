@@ -492,6 +492,8 @@ fn run_with_kit_loader(
     );
     let io = frontend.take_io();
     let context = LaunchContext {
+        workspace: options.workspace_dir.clone(),
+        mount_guard: options.mount_guard.clone(),
         env: snapshot,
         name,
         session_env,
@@ -540,6 +542,7 @@ fn verify_workspace(options: &ResolvedSandboxOptions) -> Result<(), EngineError>
     let guard = options.mount_guard.as_ref().ok_or_else(|| {
         EngineError::Sandbox("SBX requires an engine-admitted workspace mount authority".into())
     })?;
+    options.validate_git_view()?;
     let checked = || {
         guard.authority.check_workspace(&options.workspace_dir)?;
         if !guard
@@ -672,6 +675,8 @@ fn verify_sandbox_version(
 }
 
 struct LaunchContext {
+    workspace: std::path::PathBuf,
+    mount_guard: Option<crate::data::mount_authority::MountSourceGuard>,
     env: crate::data::config::env::EnvSnapshot,
     name: String,
     /// Non-secret session variables set on the `sbx run` child; only their
@@ -707,6 +712,8 @@ fn spawn_pty_bridged(
 ) -> Result<AgentExecution, EngineError> {
     use portable_pty::{native_pty_system, PtySize};
     let LaunchContext {
+        workspace,
+        mount_guard,
         env: snapshot,
         name,
         session_env,
@@ -748,6 +755,8 @@ fn spawn_pty_bridged(
     )?;
 
     let backend = DSbxExecution {
+        workspace,
+        mount_guard,
         env: snapshot,
         child: None,
         pty_child: Some(child),
@@ -800,6 +809,8 @@ fn spawn_piped(
 ) -> Result<AgentExecution, EngineError> {
     use std::process::Stdio;
     let LaunchContext {
+        workspace,
+        mount_guard,
         env: snapshot,
         name,
         session_env,
@@ -831,6 +842,8 @@ fn spawn_piped(
     drop(bridge.stdin_injector);
 
     let backend = DSbxExecution {
+        workspace,
+        mount_guard,
         env: snapshot,
         child: Some(child),
         pty_child: None,
@@ -856,6 +869,8 @@ fn spawn_piped(
 const FAILURE_TAIL_LINES: usize = 30;
 
 struct DSbxExecution {
+    workspace: std::path::PathBuf,
+    mount_guard: Option<crate::data::mount_authority::MountSourceGuard>,
     env: crate::data::config::env::EnvSnapshot,
     child: Option<std::process::Child>,
     pty_child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -970,6 +985,27 @@ impl ExecutionBackend for DSbxExecution {
             started_at: self.started_at,
             ended_at: Utc::now(),
         })
+    }
+
+    fn prepare_workflow_reuse(&self) -> Result<bool, EngineError> {
+        if self.stdin_injector.is_none() {
+            return Ok(false);
+        }
+        let mismatch = || EngineError::GitProtectionMismatch {
+            subject: self.sandbox_name.clone(),
+            checkout: self.workspace.clone(),
+        };
+        // A Git checkout could only run here without the current admission.
+        // Never continue it. Non-Git sandboxes keep their existing reuse path.
+        if std::fs::symlink_metadata(self.workspace.join(".git")).is_ok() {
+            return Err(mismatch());
+        }
+        self.mount_guard
+            .as_ref()
+            .ok_or_else(mismatch)?
+            .verify()
+            .map_err(|_| mismatch())?;
+        Ok(true)
     }
 
     fn try_inject_stdin(&self, bytes: &[u8]) -> Result<bool, EngineError> {
