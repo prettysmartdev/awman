@@ -365,6 +365,11 @@ fn build_resolved<E: From<EngineError>>(
             reports.write_message(message);
         }
     }
+    if run_opts.allow_docker {
+        reports.write_message(crate::command::commands::launch_policy::docker_warning(
+            step,
+        ));
+    }
     for note in LaunchPolicy::launch_notices(&agent, &run_opts) {
         reports.write_message(match step {
             Some(step) => UserMessage {

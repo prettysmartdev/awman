@@ -79,8 +79,8 @@ command and no alias for the retired spec-amendment subcommand.
 
 - **Flags.** Every leaf has `--amend`, `--prompt`, `--headless`
   (`-n`), `--json` (implies headless), and the shared agent launch flags
-  (`--agent`, `--model`, `--overlay`, `--agent-flag`, `--auto`, `--yolo`,
-  `--allow-docker`). `workflow`, `skill` and `agent` also take `--global`.
+  (`--agent`, `--model`, `--overlay`, `--agent-flag`, `--auto`, `--yolo`).
+  Host Docker access is `--overlay 'docker()'`. `workflow`, `skill` and `agent` also take `--global`.
   `--plan` is not offered.
 - **Usage rules.** A headless edit requires `--prompt` unless `--amend` is
   set. An empty `--prompt` is treated as absent.
@@ -457,6 +457,77 @@ created (the selected primary worktree included) and names every worktree it kep
 or could not remove. Default-project sessions are unchanged.
 Agent, trust, config and overlays resolve from the invoking checkout, not the
 worktree.
+
+## Git in agent containers
+
+The selected checkout is mounted directly; there is one Git state. What an
+agent stages or commits is immediately what host Git sees, and no publication
+step exists. The links between the selected checkout, the main checkout and
+sibling worktrees receive best-effort protection from the mount layout
+(`aspec/architecture/security.md`, "Worktree Git metadata protection"). User
+interfaces state the consequences in these terms and never promise more:
+
+- `git worktree list` in a container shows the live registry, including
+  worktrees added on the host later. Paths are host paths; those not mounted
+  are reported by Git as prunable.
+- `git worktree add`, `remove`, `move`, `prune`, `repair`, `lock` and
+  `unlock` against the host repository fail in a container with a read-only
+  filesystem error. Creating linked worktrees of the host repository from
+  inside a container is not supported. awman does not intercept or rewrite the
+  command; the error is Git's.
+- Explicit `git gc` fails in a container. In a linked worktree session,
+  commands that write repository configuration, delete or rename refs, or
+  pack refs also fail; committing, branching, merging, rebasing, fetching and
+  pushing work. Run the restricted commands on the host.
+- Help, documentation and messages say that shared objects and refs remain
+  writable (history is not isolated), that agents sharing a writable checkout
+  can interfere with each other, and that `docker()` is outside the
+  protection.
+- **Refusals** happen before any agent starts and name the cause and the way
+  out:
+  - a runtime that cannot build the protected view:
+    `` runtime `<runtime>` cannot protect Git worktree metadata for <path>; select a read-only workspace or a non-Git directory ``;
+  - an unsupported Git layout: `unsupported Git layout for <path>: <reason>`;
+  - an overlay that exposes protected metadata under another path:
+    `overlay <host path> exposes protected Git metadata of <repository>`;
+  - a container or saved run created before the current protection:
+    `<container or run> was created without the current Git metadata protection; stop and recreate it (the checkout at <path> is kept)`.
+- No command reports, checks or repairs worktree health, and no flag turns
+  the protection off.
+
+### Host Docker access: `docker()`
+
+- The interface is the overlay `docker()`: `--overlay 'docker()'` or
+  `-o 'docker()'` (quote it; parentheses are shell syntax). It takes no
+  arguments: `docker(/path)` and any other argument are refused with
+  `invalid overlay spec 'docker(…)': docker() takes no arguments`.
+- It is accepted wherever `--overlay` is, and in the `overlays` setting.
+  It grants access only from the invocation (`--overlay`, `--set overlays=…`,
+  `AWMAN_OVERLAYS`) or the user's global configuration. In repository or
+  project configuration, a workflow file, a generated workflow or a squad
+  task it is a request only: without a grant the run continues without host
+  Docker access and warns
+  `` docker() in <source> does not grant host Docker access; pass --overlay 'docker()' or set it in ~/.awman/config.json ``.
+  A granted invocation applies to every agent of that command, as the retired
+  flag did.
+- It is refused with a read-only workspace
+  (`docker() gives the agent the host Docker daemon, which can write to the workspace`)
+  and on a runtime without the Docker socket bridge, whichever source
+  declared the grant. Because the grant can come from configuration, this is
+  validated on the effective grant rather than declared as a flag conflict.
+- Before each agent execution that has the grant, awman prints one warning
+  (CLI: stderr with the usual `awman warning:` prefix; TUI: status log; API:
+  a warning status event; workflow steps: prefixed with the step):
+  `docker() gives the agent access to the host Docker daemon. It can start containers with additional host mounts and modify files outside this workspace, including other worktrees' Git metadata. Worktree mount protection does not cover this access.`
+  It is never written to stdout, is not suppressed by `--json` or
+  non-interactive mode, and appears once per execution however many sources
+  declared the overlay.
+- **`--allow-docker` is removed**, like `--mount-ssh` before it. It is
+  recognized before parsing, on every command and frontend that had it, and
+  answered with
+  `` --allow-docker has been removed. Pass `--overlay 'docker()'` instead (or add "docker()" to `overlays` in ~/.awman/config.json). See `docs/08-overlays.md`. ``
+  It is a usage error; nothing is launched and no grant is inferred. API and
+  remote requests carrying the flag receive the same message.
 
 ## Credential prerequisite decisions
 

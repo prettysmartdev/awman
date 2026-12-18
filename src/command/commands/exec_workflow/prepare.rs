@@ -264,7 +264,7 @@ pub(crate) struct PreparedRun {
     pub(crate) mount_path: PathBuf,
     pub(crate) worktree_path: Option<PathBuf>,
     pub(crate) worktree_lifecycle: Option<WorktreeLifecycle>,
-    pub(crate) worktree_git_mount: Option<crate::engine::container::options::OverlaySpec>,
+    pub(crate) worktree_git_mount: Option<crate::data::git_layout::ProtectedGitMounts>,
     pub(crate) git_root_for_scope: PathBuf,
     pub(crate) cwd: PathBuf,
     /// The pre-worktree session. `execute_prepared` re-roots it at the worktree
@@ -389,6 +389,18 @@ impl ExecWorkflowCommand {
         // Every workflow reaching here was admitted (`WorkflowAdmission::check`:
         // static, resumed and generated alike, a lease's workflow policy
         // included) under this access.
+        if let Some(plan) = &prepared.worktree_git_mount {
+            let checkout = prepared.mount_path.canonicalize().map_err(|e| {
+                CommandError::Other(format!("cannot resolve workflow checkout: {e}"))
+            })?;
+            if plan.layout().checkout_root() != checkout {
+                return Err(crate::engine::error::EngineError::UnsupportedGitLayout {
+                    path: checkout,
+                    reason: "the admitted Git plan names a different workflow checkout".into(),
+                }
+                .into());
+            }
+        }
         let workspace_access = prepared.access.command();
         let uses_profiles = prepared.workflow.uses_settings_profiles(settings_profile);
         if let Some(dir) = output_dir {
@@ -411,7 +423,7 @@ impl ExecWorkflowCommand {
             mount_path,
             worktree_path,
             worktree_lifecycle,
-            worktree_git_mount,
+            worktree_git_mount: _,
             git_root_for_scope,
             cwd,
             original_session,
@@ -471,13 +483,6 @@ impl ExecWorkflowCommand {
             .as_ref()
             .map(crate::command::project::worktree_guard::PrelaunchWorktreeGuard::launch_marker)
             .unwrap_or_default();
-        // The project plan mounts every repository's Git metadata itself; the
-        // single-repo identity Git mount would duplicate the primary's.
-        let worktree_git_mount = if project_plan.is_some() {
-            None
-        } else {
-            worktree_git_mount
-        };
         // Each entry's `repo`/`repos` scope, for its container and its view.
         let setup_scopes = super::phase_container::PhaseRepoScope::setup(&workflow);
         let teardown_scopes = super::phase_container::PhaseRepoScope::teardown(&workflow);
@@ -663,8 +668,9 @@ impl ExecWorkflowCommand {
         let workflow_overlays_for_factory = workflow.overlays.clone();
         let active_workflow_context_permission = session
             .effective_config()
-            .collected_overlays(
+            .collected_overlays_from(
                 cli_typed.clone(),
+                flags.overlay_source,
                 workflow_overlays_for_factory.as_deref(),
                 None,
             )
@@ -721,9 +727,6 @@ impl ExecWorkflowCommand {
                 project_plan: project_plan.clone(),
                 project_contexts,
                 launched: launched.clone(),
-                worktree_git_mount: worktree_git_mount
-                    .as_ref()
-                    .and_then(crate::command::commands::worktree_overlay::agent_git_mount),
                 ping_excluded_roots: {
                     let mut roots = crate::command::launch::credentials::ping_excluded_roots(
                         &session,
@@ -857,9 +860,7 @@ impl ExecWorkflowCommand {
                         engines.runtime.capabilities().image_acquisition,
                     ),
                     cli_overlays: phase_cli_typed.clone(),
-                    worktree_git_mount: worktree_git_mount
-                        .as_ref()
-                        .map(|m| (m.host_path.clone(), m.container_path.clone(), m.permission)),
+                    worktree_git_mount: None,
                     project_plan: project_plan.as_ref().map(|plan| plan.to_persisted()),
                 },
             )?;
@@ -895,7 +896,7 @@ impl ExecWorkflowCommand {
                     &phase_cli_typed,
                     &phase_command_mounts,
                     &setup_entry_overlays,
-                    worktree_git_mount.as_ref(),
+                    flags.overlay_source,
                     &base_image,
                 );
                 // Grant overlays go after the user's and the step's own, and only
@@ -1133,7 +1134,7 @@ impl ExecWorkflowCommand {
                         &phase_cli_typed,
                         &phase_command_mounts,
                         &teardown_entry_overlays,
-                        worktree_git_mount.as_ref(),
+                        flags.overlay_source,
                         &base_image,
                     );
                     // `_teardown_grants` keeps the grant scratch files (the
@@ -2006,6 +2007,7 @@ pub(crate) fn collect_single_entry_overlays(
     engines: &Engines,
     session: &Session,
     cli_typed: &[TypedOverlay],
+    caller_source: crate::data::config::overlays::OverlaySource,
     command_mounts: &[crate::engine::overlay::DirectorySpec],
     entry_overlays: Option<&[String]>,
     image_tag: Option<&str>,
@@ -2016,10 +2018,12 @@ pub(crate) fn collect_single_entry_overlays(
     ),
     CommandError,
 > {
-    let collected =
-        session
-            .effective_config()
-            .collected_overlays(cli_typed.to_vec(), None, entry_overlays)?;
+    let collected = session.effective_config().collected_overlays_from(
+        cli_typed.to_vec(),
+        caller_source,
+        None,
+        entry_overlays,
+    )?;
 
     // Prefer the running image's baked-in $HOME (the actual runtime
     // authority) over what the local Dockerfile.dev says — the two can
@@ -2058,10 +2062,8 @@ pub(crate) fn collect_single_entry_overlays(
 /// teardown phase.
 ///
 /// Each entry is resolved independently via [`collect_single_entry_overlays`]
-/// (per-step overlay isolation, WI-0082). When `worktree_git_mount` is
-/// `Some`, the backing `.git` directory overlay is appended to every
-/// successful entry so git operations work inside worktree-mounted
-/// containers.
+/// (per-step overlay isolation, WI-0082). Git protection is derived by the
+/// phase runtime from its authorized workspace at the actual guest path.
 ///
 /// Returns one `Result` per entry. The caller decides error policy:
 /// - **Setup** aborts the entire phase on the first `Err`.
@@ -2081,23 +2083,21 @@ pub(crate) fn resolve_phase_overlays(
     cli_typed: &[TypedOverlay],
     command_mounts: &[crate::engine::overlay::DirectorySpec],
     entries: &[Option<Vec<String>>],
-    worktree_git_mount: Option<&crate::engine::container::options::OverlaySpec>,
+    caller_source: crate::data::config::overlays::OverlaySource,
     image_tag: &str,
 ) -> Vec<PhaseOverlayResult> {
     entries
         .iter()
         .map(|entry| {
-            let (mut overlays, env) = collect_single_entry_overlays(
+            let (overlays, env) = collect_single_entry_overlays(
                 engines,
                 session,
                 cli_typed,
+                caller_source,
                 command_mounts,
                 entry.as_deref(),
                 Some(image_tag),
             )?;
-            if let Some(wt) = worktree_git_mount {
-                overlays.push(wt.clone());
-            }
             Ok((overlays, env))
         })
         .collect()
@@ -2237,23 +2237,14 @@ pub(crate) async fn finish_cancelled_cleanup(
     .await?;
     engine.cancel_run().await?;
     if !engine.state().teardown_completed && !steps.is_empty() {
-        let mount = cleanup
-            .worktree_git_mount
-            .filter(|_| project_plan.is_none())
-            .map(|(host_path, container_path, permission)| {
-                crate::engine::container::options::OverlaySpec {
-                    host_path,
-                    container_path,
-                    permission,
-                }
-            });
+        // Saved tuples never authorize mounts; the phase boundary re-derives protection.
         let resolved = resolve_phase_overlays(
             engines,
             &session,
             &cleanup.cli_overlays,
             &recovery_command_mounts,
             &entries,
-            mount.as_ref(),
+            crate::data::config::overlays::OverlaySource::Unknown,
             &cleanup.image,
         );
         let runtime = engines.require_container_runtime()?;
@@ -2444,6 +2435,7 @@ mod command_secrets_tests {
             "/workflow/value".to_string(),
         )]);
         let spec = PhaseStepContainerSpec {
+            private_git: None,
             builtin_launch: None,
             image: "fixture",
             workdir: std::path::Path::new("/work"),

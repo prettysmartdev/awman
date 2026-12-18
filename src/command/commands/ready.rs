@@ -274,7 +274,9 @@ impl ReadyCommand {
                 return Err(CommandError::InvalidFlagValue {
                     command: vec!["ready".into()],
                     flag: "refresh".into(),
-                    reason: "in a project, --refresh does not support --no-cache, --allow-docker or --json".into(),
+                    reason:
+                        "in a project, --refresh does not support --no-cache, docker() or --json"
+                            .into(),
                 });
             }
             let setup = crate::command::project::setup::ProjectSetupCommand::new(
@@ -343,12 +345,29 @@ impl ReadyCommand {
     /// declares `implies: ["headless"]`, so the implication is already
     /// applied in `flags` and is not re-derived here.
     pub fn from_input(ctx: &BuildContext) -> Result<Self, CommandError> {
+        let ready_overlays =
+            crate::command::commands::launch_policy::LaunchPolicy::parse_overlay_flags(
+                ctx.flags.strs("overlay"),
+            )?;
+        if ready_overlays
+            .iter()
+            .any(|overlay| !matches!(overlay, crate::data::config::overlays::TypedOverlay::Docker))
+        {
+            return Err(CommandError::InvalidFlagValue {
+                command: vec!["ready".into()],
+                flag: "overlay".into(),
+                reason: "ready accepts only docker() as an overlay".into(),
+            });
+        }
         let flags = ReadyCommandFlags {
             refresh: ctx.flags.bool("refresh"),
             build: ctx.flags.bool("build"),
             no_cache: ctx.flags.bool("no-cache"),
             non_interactive: ctx.flags.bool("headless"),
-            allow_docker: ctx.flags.bool("allow-docker"),
+            allow_docker: crate::command::commands::launch_policy::effective_docker_grant(
+                &ctx.session,
+                ctx.flags.strs("overlay"),
+            )?,
             json: ctx.flags.bool("json"),
             prepare_only: ctx.flags.bool("prepare-only"),
             agent: ctx.flags.string("agent"),
@@ -482,6 +501,13 @@ impl Command for ReadyCommand {
             } else {
                 (None, Vec::new())
             };
+        let collected = session
+            .effective_config()
+            .collected_overlays(Vec::new(), None, None)?;
+        crate::command::commands::launch_policy::report_docker_requests(
+            &collected.docker,
+            frontend.as_mut(),
+        );
         let options = ReadyEngineOptions {
             agent: agent.clone(),
             refresh: self.flags.refresh.then(|| RefreshAudit {

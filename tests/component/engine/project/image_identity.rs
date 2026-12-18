@@ -188,6 +188,9 @@ struct Builder {
 }
 
 impl AgentRuntimeEngine for Builder {
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn probe_agent_cli_version(
         &self,
         _: &str,

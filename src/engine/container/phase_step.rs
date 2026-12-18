@@ -8,7 +8,7 @@
 //!
 //! Both shapes carry the same workspace mount, overlays and environment rules,
 //! so they are defined side by side in this layer (see
-//! `build_start_background_argv` for the headless one).
+//! `ContainerRuntime::start_background` for the headless one).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,12 +21,13 @@ use crate::engine::container::options::{
 /// Everything a foreground setup/teardown step container needs.
 #[derive(Clone)]
 pub struct PhaseStepContainerSpec<'a> {
+    /// Ownership of a publication helper's private Git mount, if present.
+    pub private_git: Option<&'a std::sync::Arc<crate::engine::git::remote_push::RemotePushGit>>,
     /// Session-scoped settings, also required by interactive builtin steps.
     pub builtin_launch: Option<&'a crate::data::config::builtin_launch::BuiltinLaunchSettings>,
     /// The project's base image.
     pub image: &'a str,
-    /// The workspace, mounted read-write at its own path and used as the
-    /// working directory.
+    /// The host workspace, mounted read-write as the working directory.
     pub workdir: &'a Path,
     /// The step's resolved overlays.
     pub overlays: &'a [OverlaySpec],
@@ -57,6 +58,15 @@ impl std::fmt::Debug for PhaseStepContainerSpec<'_> {
 }
 
 impl PhaseStepContainerSpec<'_> {
+    pub(super) fn guest_workdir(&self) -> &Path {
+        // A Linux guest cannot use a Windows drive path as a mount target.
+        if cfg!(windows) && self.workdir.is_absolute() {
+            Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH)
+        } else {
+            self.workdir
+        }
+    }
+
     /// The container options for this step.
     ///
     /// - The entrypoint is `sh -c <command>`, so the command is the only thing
@@ -74,8 +84,72 @@ impl PhaseStepContainerSpec<'_> {
     ///   and an `env` or step `env` entry of the same name is dropped: a
     ///   workflow file cannot replace the settings that isolate a step's Git
     ///   transport.
+    ///
+    /// Derive the Git view from this authorized workspace immediately before
+    /// launch. The Git plan and workspace must use the same guest path.
+    pub fn protected_options(
+        &self,
+        env: &crate::data::config::env::EnvSnapshot,
+    ) -> Result<Vec<ContainerOption>, crate::engine::error::EngineError> {
+        let mut options = self.options();
+        self.add_private_git(&mut options)?;
+        let git = crate::engine::git::GitEngine::with_env(env.clone());
+        match git.protected_git_mounts(
+            self.workdir,
+            self.workdir,
+            self.guest_workdir(),
+            crate::data::workspace::WorkspaceAccess::ReadWrite,
+        )? {
+            Some(plan) => options.push(ContainerOption::ProtectedGit(plan)),
+            None => {
+                options.push(ContainerOption::NoGitView);
+                options.push(ContainerOption::GitAliasBoundary {
+                    checkout: self.workdir.into(),
+                    roots: crate::data::mount_authority::MountAuthority::local_invocation(
+                        self.workdir,
+                    )
+                    .unmounted_git_roots(),
+                });
+            }
+        }
+        let mut sources = vec![self.workdir.to_path_buf()];
+        for option in &options {
+            if let ContainerOption::ProtectedGit(plan) = option {
+                sources.extend(plan.mounts().iter().map(|m| m.host().to_path_buf()));
+            }
+        }
+        let authority =
+            crate::data::mount_authority::MountAuthority::local_invocation(self.workdir);
+        let sources = sources
+            .into_iter()
+            .map(|path| {
+                let identity = crate::data::mount_authority::SourceIdentity::of(&path)
+                    .map_err(|e| crate::engine::error::EngineError::Config(e.to_string()))?;
+                Ok((path, identity))
+            })
+            .collect::<Result<Vec<_>, crate::engine::error::EngineError>>()?;
+        options.push(ContainerOption::MountSourceGuard(
+            crate::data::mount_authority::MountSourceGuard {
+                authority,
+                additional: Vec::new(),
+                sources,
+            },
+        ));
+        Ok(options)
+    }
+
+    fn add_private_git(
+        &self,
+        options: &mut Vec<ContainerOption>,
+    ) -> Result<(), crate::engine::error::EngineError> {
+        if let Some(owner) = self.private_git {
+            options.push(ContainerOption::PrivateGit(owner.container_mount()?));
+        }
+        Ok(())
+    }
+
     pub(crate) fn options(&self) -> Vec<ContainerOption> {
-        let workdir: PathBuf = self.workdir.to_path_buf();
+        let workdir: PathBuf = self.guest_workdir().to_path_buf();
         let mut options = vec![
             ContainerOption::Image(ImageRef::new(self.image)),
             ContainerOption::Interactive(true),
@@ -83,7 +157,7 @@ impl PhaseStepContainerSpec<'_> {
             ContainerOption::FullTranscript,
             ContainerOption::WorkingDir(workdir.clone()),
             ContainerOption::Overlay(OverlaySpec {
-                host_path: workdir.clone(),
+                host_path: self.workdir.to_path_buf(),
                 container_path: workdir,
                 permission: OverlayPermission::ReadWrite,
             }),
@@ -155,6 +229,7 @@ impl PhaseStepContainerSpec<'_> {
             ));
         }
         let mut options = self.options();
+        self.add_private_git(&mut options)?;
         options.retain(|o| {
             !matches!(
                 o,

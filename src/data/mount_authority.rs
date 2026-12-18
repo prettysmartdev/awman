@@ -141,11 +141,15 @@ impl MountAuthority {
     /// The authority of a CLI/TUI session: the root its own open resolved.
     /// Kept as given when it does not exist (in-memory fixtures).
     pub fn local_invocation(root: &Path) -> Self {
-        Self::new(
-            canonical_or_self(root),
-            Vec::new(),
-            MountAuthoritySource::LocalInvocation,
-        )
+        let root = canonical_or_self(root);
+        // Freeze the invoking linked checkout's common directory before any
+        // agent can edit its pointer. Layer 1 must still verify ownership
+        // in both directions before constructing a protected mount plan.
+        let git_dirs = repository_git_dir(&root, true)
+            .filter(|common| root.join(".git").is_file() && !common.starts_with(&root))
+            .into_iter()
+            .collect();
+        Self::new(root, git_dirs, MountAuthoritySource::LocalInvocation)
     }
 
     /// Grant only a real direct child of the configured projects directory.
@@ -259,6 +263,40 @@ impl MountAuthority {
     /// the `lexical` spelling it was opened with ([`session_spelling`]).
     pub fn session_root(&self, lexical: &Path) -> PathBuf {
         session_spelling(&self.root, lexical)
+    }
+
+    /// Admit a typed protected view without widening this session's source
+    /// authority. Internal overlaps are decided only by the plan's exact
+    /// role pairs, never by a generic Git-directory exception.
+    pub fn check_protected_git(
+        &self,
+        plan: &crate::data::git_layout::ProtectedGitMounts,
+    ) -> Result<(), MountAuthorityError> {
+        self.check_workspace(plan.layout().checkout_root())?;
+        for mount in plan.mounts() {
+            self.check_git_mount(mount.host(), mount.guest())?;
+        }
+        Ok(())
+    }
+
+    /// Git metadata that an omitted Git view must still keep inaccessible
+    /// through another overlay. Pointer contents only add denials here;
+    /// they never authorize a mount source.
+    pub fn unmounted_git_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.git_dirs.clone();
+        let pointer = self.root.join(".git");
+        if std::fs::symlink_metadata(&pointer).is_ok_and(|m| m.is_file() && m.len() <= 4096) {
+            if let Ok(text) = std::fs::read_to_string(&pointer) {
+                if let Some(target) = text.trim_end().strip_prefix("gitdir: ") {
+                    if let Ok(target) = self.root.join(target).canonicalize() {
+                        if target.is_dir() && !roots.contains(&target) {
+                            roots.push(target);
+                        }
+                    }
+                }
+            }
+        }
+        roots
     }
 
     pub fn git_dirs(&self) -> &[PathBuf] {
@@ -604,7 +642,7 @@ fn enclosing_git_dir(path: &Path) -> Option<PathBuf> {
 }
 
 /// Carries the engine's authorized mount identities to the backend's create boundary.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MountSourceGuard {
     pub additional: Vec<MountAuthority>,
     pub authority: MountAuthority,

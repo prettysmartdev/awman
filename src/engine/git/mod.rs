@@ -19,6 +19,7 @@ pub mod credential_socket;
 pub mod frontend;
 mod host_command;
 pub mod lease_transport;
+mod protected_layout;
 pub mod pull_request;
 pub mod push_publish;
 pub mod push_retry;
@@ -31,6 +32,7 @@ pub use checkout_allocation::{
     ALLOCATION_RACE_RETRIES,
 };
 pub use frontend::{GitCommand, GitFrontend};
+pub use protected_layout::plan_layout;
 pub use session_worktree::{FetchLocalOutcome, WorktreeChanges, WorktreeEntry, WorktreeUpdate};
 
 fn path_from_git_bytes(bytes: &[u8]) -> PathBuf {

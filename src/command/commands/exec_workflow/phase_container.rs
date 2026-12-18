@@ -121,6 +121,7 @@ impl PhaseProject<'_> {
 }
 
 pub(crate) struct PhaseContainerWorkspace {
+    pub private_git: Option<Arc<crate::engine::git::remote_push::RemotePushGit>>,
     pub workdir: PathBuf,
     pub host_env: crate::data::config::env::EnvSnapshot,
     pub env: HashMap<String, String>,
@@ -175,6 +176,7 @@ impl PhaseContainerFactory<'_> {
                         step,
                         self.image,
                         PhaseContainerWorkspace {
+                            private_git: self.transport.cloned(),
                             workdir: workdir.to_path_buf(),
                             host_env: self.session.env().clone(),
                             env: env.env.clone(),
@@ -197,6 +199,7 @@ impl PhaseContainerFactory<'_> {
                     .name_prefix
                     .map(|prefix| format!("{prefix}phase-{}", uuid::Uuid::new_v4().simple()));
                 let request = crate::engine::container::background::BackgroundLaunchRequest {
+                    private_git: self.transport,
                     labels: &[],
                     secret_env: &secret_env,
                     name: name.as_deref(),
@@ -396,6 +399,7 @@ impl InteractivePhaseContainer {
         step_env: Option<&HashMap<String, String>>,
     ) -> Result<ExecOutput, EngineError> {
         let spec = PhaseStepContainerSpec {
+            private_git: self.workspace.private_git.as_ref(),
             builtin_launch: self.workspace.builtin_launch.as_ref(),
             image: &self.image,
             workdir: &self.workspace.workdir,

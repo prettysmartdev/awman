@@ -179,6 +179,7 @@ impl AgentRuntimeEngine for SandboxRuntime {
                     opts.host_env = Some(self.env.clone());
                 }
                 opts.validate_tool_restrictions()?;
+                opts.validate_git_view()?;
                 Ok(Box::new(SandboxAgentInstance { options: *opts }))
             }
             other => Err(EngineError::OptionVariantMismatch {

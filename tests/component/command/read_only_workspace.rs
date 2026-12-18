@@ -52,9 +52,12 @@ use std::{
 /// What one launch asked of the runtime.
 #[derive(Debug, Clone)]
 struct Launch {
+    git: Vec<awman::data::git_layout::ProtectedGitMounts>,
+    git_identity: String,
     overlays: Vec<(String, OverlayPermission)>,
     tmpfs: Vec<PathBuf>,
     read_only_workspace: bool,
+    allow_docker: bool,
     /// Seeded prompt, inline system prompt and the content of every system
     /// prompt file, concatenated: whatever text the agent is told.
     prompt_text: String,
@@ -97,6 +100,9 @@ fn capabilities(arbitrary_host_mounts: bool) -> Capabilities {
 }
 
 impl AgentRuntimeEngine for Runtime {
+    fn protected_git_view(&self) -> bool {
+        self.caps.arbitrary_host_mounts
+    }
     fn probe_agent_cli_version(
         &self,
         _: &str,
@@ -195,6 +201,8 @@ impl AgentRuntimeEngine for Runtime {
                 prompt_text.push_str(&std::fs::read_to_string(host).unwrap_or_default());
             }
             self.launches.lock().unwrap().push(Launch {
+                git: options.git_plans().into_iter().cloned().collect(),
+                git_identity: options.git_protection_identity(),
                 overlays: options
                     .overlays
                     .iter()
@@ -202,6 +210,7 @@ impl AgentRuntimeEngine for Runtime {
                     .collect(),
                 tmpfs: options.tmpfs.clone(),
                 read_only_workspace: options.read_only_workspace,
+                allow_docker: options.allow_docker,
                 prompt_text,
                 tmpdir: options
                     .env_literal
@@ -324,7 +333,10 @@ fn prompt_flags(allow_docker: bool) -> ExecPromptCommandFlags {
             agent: Some("claude".into()),
             model: None,
             launch_mode: None,
-            overlay: vec![],
+            overlay: allow_docker
+                .then(|| "docker()".into())
+                .into_iter()
+                .collect(),
             agent_flags: None,
             session_worktree: None,
             automation: None,
@@ -349,7 +361,10 @@ fn workflow_flags(allow_docker: bool, dynamic: bool) -> ExecWorkflowCommandFlags
         agent: Some("claude".into()),
         model: None,
         launch_mode: None,
-        overlay: vec![],
+        overlay: allow_docker
+            .then(|| "docker()".into())
+            .into_iter()
+            .collect(),
         agent_flags: None,
         max_concurrent: None,
         dynamic,
@@ -359,6 +374,7 @@ fn workflow_flags(allow_docker: bool, dynamic: bool) -> ExecWorkflowCommandFlags
         on_existing_worktree: None,
         prerequisites: Box::new(PrerequisiteFlags::default()),
         squad_task_prerequisites: None,
+        overlay_source: awman::data::config::overlays::OverlaySource::Cli,
     }
 }
 
@@ -493,9 +509,13 @@ async fn exec_prompt_is_refused_before_any_effect_on_a_runtime_that_cannot_mount
     assert_eq!(err.code(), "read_only_workspace_unsupported");
     assert_eq!(f.builds(), 0, "a refused run launched: {events}");
     assert!(!output.exists(), "preflight must precede the output dir");
-    // The same runtime still runs an ordinary (writable) prompt.
-    let (_, _) = run_prompt(&f, WorkspaceAccess::ReadWrite, false, None).await;
-    assert_eq!(f.builds(), 1);
+    // Writable Git checkouts also require the protected-view capability.
+    let (result, _) = run_prompt(&f, WorkspaceAccess::ReadWrite, false, None).await;
+    assert!(result
+        .unwrap_err()
+        .to_string()
+        .contains("cannot protect Git"));
+    assert_eq!(f.builds(), 0);
     s.finish();
 }
 
@@ -504,7 +524,7 @@ async fn exec_prompt_refuses_allow_docker_and_never_launches_read_write() {
     let s = support::sandbox("command::read_only_workspace::exec_prompt_refuses_allow_docker_and_never_launches_read_write");
     let f = fixture(&s, "prompt-docker", ONE_STEP, true);
     let (result, _) = run_prompt(&f, WorkspaceAccess::ReadOnly, true, None).await;
-    let err = result.expect_err("--allow-docker defeats the read-only mount");
+    let err = result.expect_err("docker() defeats the read-only mount");
     assert!(
         matches!(&err, CommandError::InvalidFlagValue { flag, .. } if flag == READ_ONLY_WORKSPACE_FLAG),
         "{err:?}"
@@ -613,7 +633,7 @@ async fn exec_workflow_refuses_incompatible_combinations_before_launch() {
     assert!(err.to_string().contains("--dynamic"), "{err}");
     assert_eq!(f.builds(), 0);
 
-    // --read-only-workspace with --allow-docker.
+    // --read-only-workspace with docker().
     let f = fixture(&s, "wf-docker", ONE_STEP, true);
     let (result, _) = run_workflow(&f, WorkspaceAccess::ReadOnly, true, false).await;
     assert!(matches!(
@@ -626,7 +646,7 @@ async fn exec_workflow_refuses_incompatible_combinations_before_launch() {
 
 /// The CLI (clap) and the API / TUI command box (raw-args projection) read the
 /// same catalogue: the option is accepted on both exec leaves and their remote
-/// forms, and refused in combination with `--allow-docker` by both.
+/// forms, and refused in combination with `docker()` by both.
 #[test]
 fn catalogue_projection_accepts_the_option_on_every_exec_path_and_refuses_allow_docker() {
     let catalogue = CommandCatalogue::get();
@@ -647,21 +667,24 @@ fn catalogue_projection_accepts_the_option_on_every_exec_path_and_refuses_allow_
         );
         assert!(
             catalogue
-                .parse_raw_args(path, &tokens(&["--read-only-workspace", "--allow-docker"]))
-                .is_err(),
+                .parse_raw_args(
+                    path,
+                    &tokens(&["--read-only-workspace", "--overlay", "docker()"])
+                )
+                .is_ok(),
             "{path:?} accepted both flags"
         );
     }
-    // WI 0070: offered on chat too, with the same --allow-docker refusal.
+    // WI 0070: offered on chat too, with the same docker() refusal.
     assert!(catalogue
         .parse_raw_args(&["chat"], &tokens(&["--read-only-workspace"]))
         .is_ok());
     assert!(catalogue
         .parse_raw_args(
             &["chat"],
-            &tokens(&["--read-only-workspace", "--allow-docker"])
+            &tokens(&["--read-only-workspace", "--overlay", "docker()"])
         )
-        .is_err());
+        .is_ok());
 }
 
 fn chat_flags(allow_docker: bool) -> SessionLaunchFlags {
@@ -674,7 +697,10 @@ fn chat_flags(allow_docker: bool) -> SessionLaunchFlags {
         agent: Some("claude".into()),
         model: None,
         launch_mode: None,
-        overlay: vec![],
+        overlay: allow_docker
+            .then(|| "docker()".into())
+            .into_iter()
+            .collect(),
         agent_flags: None,
         session_worktree: None,
         automation: None,
@@ -774,3 +800,9 @@ fn chat_declares_read_only_workspace_and_no_implication_with_plan() {
         )
         .unwrap();
 }
+
+#[path = "protected_git.rs"]
+mod protected_git;
+
+#[path = "protected_git_lifecycle.rs"]
+mod protected_git_lifecycle;

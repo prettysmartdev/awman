@@ -15,9 +15,75 @@ use crate::engine::error::EngineError;
 
 type Result<T> = std::result::Result<T, EngineError>;
 
+/// Guest destination kept outside the workspace and the scratch `/tmp` tmpfs.
+pub const CONTAINER_WORKFLOW_GIT_DIR: &str = "/awman/git-transport";
+
+/// Authority for exactly the private metadata owned by a publication helper.
+/// A directory overlay cannot construct this authority. Retaining the helper
+/// keeps its temporary directory alive through execution.
+#[derive(Clone)]
+pub struct PrivateGitMount {
+    owner: std::sync::Arc<RemotePushGit>,
+    identity: Option<crate::data::mount_authority::SourceIdentity>,
+}
+
+impl std::fmt::Debug for PrivateGitMount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("PrivateGitMount")
+            .field(&self.owner.metadata_dir())
+            .finish()
+    }
+}
+
+impl PartialEq for PrivateGitMount {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.owner, &other.owner) && self.identity == other.identity
+    }
+}
+
+impl PrivateGitMount {
+    pub(crate) fn host_path(&self) -> &Path {
+        self.owner.metadata_dir()
+    }
+
+    pub(crate) fn preserve_for_unconfirmed_guest(&self) {
+        self.owner
+            .preserve_private
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn overlay(&self) -> crate::engine::container::OverlaySpec {
+        let path = self.owner.metadata_dir().to_path_buf();
+        crate::engine::container::OverlaySpec {
+            host_path: path.clone(),
+            container_path: CONTAINER_WORKFLOW_GIT_DIR.into(),
+            permission: crate::engine::container::OverlayPermission::ReadWrite,
+        }
+    }
+
+    pub(crate) fn verify(&self) -> Result<()> {
+        let path = self.owner.metadata_dir();
+        let metadata = fs::symlink_metadata(path).map_err(io)?;
+        let identity = crate::data::mount_authority::SourceIdentity::of(path)
+            .map_err(|error| EngineError::Git(error.to_string()))?;
+        if !metadata.is_dir()
+            || metadata.file_type().is_symlink()
+            || self.identity.is_none()
+            || identity != self.identity
+        {
+            return Err(EngineError::Git(
+                "private publication metadata changed before launch".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub struct RemotePushGit {
     env: crate::data::config::env::EnvSnapshot,
     private: tempfile::TempDir,
+    private_identity: Option<crate::data::mount_authority::SourceIdentity>,
+    preserve_private: std::sync::atomic::AtomicBool,
     repo: PathBuf,
     original: Option<(PathBuf, PathBuf)>,
     transport: HostGitTransport,
@@ -26,6 +92,17 @@ pub struct RemotePushGit {
     /// What the destination `HEAD` and `index` held when the private copy
     /// was taken; publication refuses to replace anything newer.
     baseline: std::sync::Mutex<MetadataBaseline>,
+}
+
+impl Drop for RemotePushGit {
+    fn drop(&mut self) {
+        if self
+            .preserve_private
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.private.disable_cleanup(true);
+        }
+    }
 }
 
 /// Destination identities recorded at private-snapshot time.
@@ -244,7 +321,10 @@ impl GitEngine {
             .map_err(|error| io_at(parent, error))?;
         let git = RemotePushGit {
             env: self.env().clone(),
+            private_identity: crate::data::mount_authority::SourceIdentity::of(private.path())
+                .map_err(|error| EngineError::Git(error.to_string()))?,
             private,
+            preserve_private: std::sync::atomic::AtomicBool::new(false),
             repo: repo.to_path_buf(),
             original: None,
             transport,
@@ -355,6 +435,16 @@ impl GitEngine {
 }
 
 impl RemotePushGit {
+    /// Bind this helper's owned metadata at its fixed guest destination.
+    pub fn container_mount(self: &std::sync::Arc<Self>) -> Result<PrivateGitMount> {
+        let mount = PrivateGitMount {
+            owner: self.clone(),
+            identity: self.private_identity,
+        };
+        mount.verify()?;
+        Ok(mount)
+    }
+
     /// Use the lease transport for this push-back's `ls-remote` and push.
     pub fn with_lease_transport(
         mut self,

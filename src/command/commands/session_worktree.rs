@@ -40,30 +40,6 @@ pub(crate) struct SessionWorktree {
     pub created: Option<CreatedWorktree>,
 }
 
-impl SessionWorktree {
-    /// Revalidate immediately before building launch options. Ownership checks
-    /// invoke host git, so this bridge also stays off the async runtime.
-    pub(crate) async fn git_directory_overlay(
-        &self,
-        git: Arc<GitEngine>,
-    ) -> Result<Option<crate::engine::overlay::DirectorySpec>, CommandError> {
-        let root = self.invoker_root.clone();
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            super::worktree_overlay::worktree_git_overlay(&git, &root, &path).map(|overlay| {
-                overlay.map(|overlay| crate::engine::overlay::DirectorySpec {
-                    host: overlay.host_path.display().to_string(),
-                    container: overlay.container_path.display().to_string(),
-                    permission: overlay.permission,
-                })
-            })
-        })
-        .await
-        .map_err(|e| CommandError::Other(format!("worktree mount validation failed: {e}")))?
-        .map_err(CommandError::from)
-    }
-}
-
 struct BlockingMessageSink(tokio::sync::mpsc::UnboundedSender<UserMessage>);
 
 impl UserMessageSink for BlockingMessageSink {

@@ -96,6 +96,7 @@ pub struct ContextOverlaySpec {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TypedOverlay {
     Directory(DirectorySpec),
+    Docker,
     /// The narrowly typed, read-only `ssh()` credential grant.
     Ssh(DirectorySpec),
     Skill(SkillSpec),
@@ -107,12 +108,72 @@ pub enum TypedOverlay {
 #[derive(Debug, Clone, Default)]
 pub struct CollectedOverlays {
     pub directories: Vec<DirectorySpec>,
+    pub docker: DockerOverlay,
     pub ssh_directories: Vec<DirectorySpec>,
     pub include_all_skills: bool,
     pub named_skills: Vec<String>,
     pub env_passthrough: Vec<String>,
     pub context_overlays: Vec<ContextOverlaySpec>,
 }
+
+/// The origin of a Docker declaration. Untrusted sources are requests only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlaySource {
+    Cli,
+    SetFlag,
+    Environment,
+    GlobalConfig,
+    RepoConfig,
+    ProjectConfig,
+    TaskConfig,
+    WorkflowFile,
+    WorkflowEntry,
+    SquadTask,
+    Lease,
+    Unknown,
+}
+impl OverlaySource {
+    pub fn may_grant_host_control(self) -> bool {
+        matches!(
+            self,
+            Self::Cli | Self::SetFlag | Self::Environment | Self::GlobalConfig
+        )
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cli => "command line",
+            Self::SetFlag => "--set",
+            Self::Environment => "AWMAN_OVERLAYS",
+            Self::GlobalConfig => "global config",
+            Self::RepoConfig => "repository config",
+            Self::ProjectConfig => "project config",
+            Self::TaskConfig => "task config",
+            Self::WorkflowFile => "workflow file",
+            Self::WorkflowEntry => "workflow entry",
+            Self::SquadTask => "squad task",
+            Self::Lease => "lease",
+            Self::Unknown => "configuration",
+        }
+    }
+}
+#[derive(Debug, Clone, Default)]
+pub struct DockerOverlay {
+    pub granted_by: Option<OverlaySource>,
+    pub requested_by: Vec<OverlaySource>,
+}
+impl DockerOverlay {
+    pub fn effective(&self) -> bool {
+        self.granted_by.is_some()
+    }
+    fn record(&mut self, source: OverlaySource) {
+        if source.may_grant_host_control() {
+            self.granted_by.get_or_insert(source);
+        } else if !self.requested_by.contains(&source) {
+            self.requested_by.push(source);
+        }
+    }
+}
+pub const DOCKER_OVERLAY_WARNING: &str = "docker() gives the agent access to the host Docker daemon. It can start containers with additional host mounts and modify files outside this workspace, including other worktrees' Git metadata. Worktree mount protection does not cover this access.";
 
 /// Parse a user-supplied overlay spec string in the form
 /// `host:container` or `host:container:perm` (where perm is `ro` or `rw`).
@@ -231,9 +292,16 @@ fn parse_single_typed_overlay(
             "malformed overlay expression (parentheses out of order): '{expr}'"
         ));
     }
+    if !expr[close + 1..].trim().is_empty() {
+        return Err(format!("malformed overlay expression: '{expr}'"));
+    }
     let tag = expr[..open].trim();
     let args = expr[open + 1..close].trim();
     match tag {
+        "docker" => {
+            if !args.is_empty() { return Err("docker() takes no arguments".into()); }
+            Ok(TypedOverlay::Docker)
+        }
         "dir" => parse_dir_overlay_args(args, expr).map(TypedOverlay::Directory),
         "skill" => {
             if args.is_empty() {
@@ -346,7 +414,7 @@ fn parse_single_typed_overlay(
             Ok(TypedOverlay::Context(ContextOverlaySpec { scope, permission, key }))
         }
         _ => Err(format!(
-            "unknown overlay type '{tag}' in '{expr}'; supported types: dir, skill, ssh, env, context"
+            "unknown overlay type '{tag}' in '{expr}'; supported types: dir, skill, ssh, docker, env, context"
         )),
     }
 }
@@ -460,7 +528,25 @@ impl EffectiveConfig {
         workflow_overlays: Option<&[String]>,
         step_overlays: Option<&[String]>,
     ) -> Result<CollectedOverlays, DataError> {
+        self.collected_overlays_from(
+            cli_typed_overlays,
+            OverlaySource::Cli,
+            workflow_overlays,
+            step_overlays,
+        )
+    }
+
+    /// Collect a programmatic caller's overlays without promoting stored
+    /// task or lease declarations to command-line host-control grants.
+    pub fn collected_overlays_from(
+        &self,
+        cli_typed_overlays: Vec<TypedOverlay>,
+        caller_source: OverlaySource,
+        workflow_overlays: Option<&[String]>,
+        step_overlays: Option<&[String]>,
+    ) -> Result<CollectedOverlays, DataError> {
         let ec = self;
+        let mut docker = DockerOverlay::default();
         let mut dirs = Vec::new();
         let mut ssh_directories = Vec::new();
         let mut include_all_skills = false;
@@ -468,7 +554,8 @@ impl EffectiveConfig {
         let mut env_passthrough: Vec<String> = Vec::new();
         let mut context_overlays: Vec<ContextOverlaySpec> = Vec::new();
 
-        let mut process_typed = |typed: TypedOverlay| match typed {
+        let mut process_typed = |typed: TypedOverlay, source: OverlaySource| match typed {
+            TypedOverlay::Docker => docker.record(source),
             TypedOverlay::Directory(spec) => dirs.push(spec),
             TypedOverlay::Ssh(spec) => {
                 if !ssh_directories.contains(&spec) {
@@ -503,13 +590,54 @@ impl EffectiveConfig {
                 }
             })?;
             for typed in parsed {
-                process_typed(typed);
+                if !matches!(typed, TypedOverlay::Docker) {
+                    process_typed(typed, OverlaySource::Unknown);
+                    continue;
+                }
+                let layers = ec.layers();
+                let has = |file: &crate::data::config::ConfigFile| {
+                    file.overlays.as_ref().is_some_and(|v| v.contains(s))
+                };
+                let override_has = |pairs: &crate::data::config::overrides::ConfigOverrides| {
+                    pairs.iter().any(|(path, value)| {
+                        path == "overlays"
+                            && value
+                                .as_array()
+                                .is_some_and(|v| v.iter().any(|x| x.as_str() == Some(s)))
+                    })
+                };
+                let mut found = false;
+                for (present, source) in [
+                    (has(&layers.global), OverlaySource::GlobalConfig),
+                    (
+                        has(&layers.repo) || layers.mounted_repos.iter().any(|p| has(&p.file)),
+                        OverlaySource::RepoConfig,
+                    ),
+                    (
+                        layers.project.as_ref().is_some_and(|p| has(&p.file)),
+                        OverlaySource::ProjectConfig,
+                    ),
+                    (
+                        layers.task.as_ref().is_some_and(has),
+                        OverlaySource::TaskConfig,
+                    ),
+                    (override_has(&layers.env), OverlaySource::Environment),
+                    (override_has(&layers.set), OverlaySource::SetFlag),
+                ] {
+                    if present {
+                        process_typed(typed.clone(), source);
+                        found = true;
+                    }
+                }
+                if !found {
+                    process_typed(typed, OverlaySource::Unknown);
+                }
             }
         }
 
         // 4. CLI flag overlays (highest priority).
         for typed in cli_typed_overlays {
-            process_typed(typed);
+            process_typed(typed, caller_source);
         }
 
         // 5. Workflow-level overlays (between CLI and step).
@@ -522,7 +650,7 @@ impl EffectiveConfig {
                     }
                 })?;
                 for typed in parsed {
-                    process_typed(typed);
+                    process_typed(typed, OverlaySource::WorkflowFile);
                 }
             }
         }
@@ -537,13 +665,14 @@ impl EffectiveConfig {
                     }
                 })?;
                 for typed in parsed {
-                    process_typed(typed);
+                    process_typed(typed, OverlaySource::WorkflowEntry);
                 }
             }
         }
 
         Ok(CollectedOverlays {
             directories: dirs,
+            docker,
             ssh_directories,
             include_all_skills,
             named_skills,
@@ -701,5 +830,92 @@ mod windows_drive_tests {
             assert!(spec.container.starts_with('/'), "{raw}");
         }
         assert!(parse_overlay_list(r"dir(C:\work:/x:bad)").is_err());
+    }
+}
+
+#[cfg(test)]
+mod docker_overlay_tests {
+    use super::*;
+
+    #[test]
+    fn docker_is_a_zero_argument_typed_grant() {
+        assert_eq!(
+            parse_overlay_list("docker()").unwrap(),
+            vec![TypedOverlay::Docker]
+        );
+        for value in [
+            "docker(/var/run/docker.sock)",
+            "docker(ro)",
+            "docker(,)",
+            "docker()suffix",
+        ] {
+            assert!(parse_overlay_list(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn collection_distinguishes_global_repo_and_workflow_sources() {
+        let mut layers = crate::data::config::ConfigLayers::default();
+        layers.repo.overlays = Some(vec!["docker()".into()]);
+        let config = EffectiveConfig::resolve(
+            layers.clone(),
+            Default::default(),
+            crate::data::config::EnvSnapshot::empty(),
+        )
+        .unwrap();
+        let wf = vec!["docker()".into()];
+        let untrusted = config
+            .collected_overlays(vec![], Some(&wf), Some(&wf))
+            .unwrap();
+        assert!(!untrusted.docker.effective());
+        assert!(untrusted
+            .docker
+            .requested_by
+            .contains(&OverlaySource::RepoConfig));
+        assert!(untrusted
+            .docker
+            .requested_by
+            .contains(&OverlaySource::WorkflowFile));
+        let explicit = config
+            .collected_overlays(
+                parse_overlay_list("docker(),docker()").unwrap(),
+                Some(&wf),
+                None,
+            )
+            .unwrap();
+        assert_eq!(explicit.docker.granted_by, Some(OverlaySource::Cli));
+        layers.global.overlays = Some(vec!["docker()".into()]);
+        let config = EffectiveConfig::resolve(
+            layers,
+            Default::default(),
+            crate::data::config::EnvSnapshot::empty(),
+        )
+        .unwrap();
+        let collected = config.collected_overlays(vec![], None, None).unwrap();
+        assert_eq!(
+            collected.docker.granted_by,
+            Some(OverlaySource::GlobalConfig)
+        );
+        assert!(collected
+            .docker
+            .requested_by
+            .contains(&OverlaySource::RepoConfig));
+    }
+
+    #[test]
+    fn docker_grants_are_deduplicated_and_requests_do_not_grant() {
+        let mut grant = DockerOverlay::default();
+        grant.record(OverlaySource::RepoConfig);
+        grant.record(OverlaySource::RepoConfig);
+        grant.record(OverlaySource::WorkflowEntry);
+        assert!(!grant.effective());
+        assert_eq!(
+            grant.requested_by,
+            vec![OverlaySource::RepoConfig, OverlaySource::WorkflowEntry]
+        );
+        grant.record(OverlaySource::Cli);
+        grant.record(OverlaySource::GlobalConfig);
+        assert!(grant.effective());
+        assert_eq!(grant.granted_by, Some(OverlaySource::Cli));
     }
 }

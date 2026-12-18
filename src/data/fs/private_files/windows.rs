@@ -451,3 +451,15 @@ pub(super) fn open_or_miss(path: &Path) -> io::Result<Option<File>> {
     }
     Ok(Some(file))
 }
+
+/// Check the writable overlay file itself, without following a reparse point.
+pub(crate) fn single_link_regular_file(path: &Path) -> Result<bool, DataError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| io_err(path, e))?;
+    let meta = file.metadata().map_err(|e| io_err(path, e))?;
+    let identity = (native()?.file_identity)(&file).map_err(|e| io_err(path, e))?;
+    Ok(meta.is_file() && meta.file_attributes() & ATTRIBUTE_REPARSE_POINT == 0 && identity.2 == 1)
+}

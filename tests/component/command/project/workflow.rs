@@ -196,7 +196,14 @@ fn dynamic_leader_generated_steps_and_retries_get_prompts_matching_their_mounts(
             .cloned()
             .collect::<Vec<_>>()
     };
-    assert_eq!(planned(&step).len(), 3);
+    assert_eq!(
+        planned(&step).len(),
+        3 + step
+            .git_plans()
+            .iter()
+            .map(|plan| plan.mounts().len())
+            .sum::<usize>()
+    );
     assert_eq!(planned(&step), planned(&retry));
     assert_eq!(
         step.system_prompt_inline.as_ref().map(|(_, p)| p),

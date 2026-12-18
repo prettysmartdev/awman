@@ -65,7 +65,16 @@ fn assert_no_repository_masks(launch: &ResolvedContainerOptions, context: &str) 
     for mount in &launch.overlays {
         if mount.container_path.starts_with("/workspace/repos") {
             assert!(
-                roots.contains(&mount.container_path),
+                roots.contains(&mount.container_path)
+                    || launch
+                        .git_plans()
+                        .iter()
+                        .any(|plan| plan
+                            .mounts()
+                            .iter()
+                            .any(|protected| protected.host() == mount.host_path
+                                && protected.guest() == mount.container_path
+                                && protected.permission() == mount.permission)),
                 "{context}: extra mount inside a repository: {mount:?}"
             );
         }

@@ -113,7 +113,7 @@ pub const TIPS: &[&str] = &[
     "The experimental `builtin` runtime runs microVMs on Apple Silicon and Linux x86_64 with KVM.",
     "Set `runtime.builtin.network.mode` to `public`, `allowlist` or `none` for builtin microVMs.",
     "awman mounts only your confirmed workspace; overlays can grant other paths explicitly.",
-    "`--allow-docker` mounts the host Docker socket into the agent; use it only when needed.",
+    "`--overlay 'docker()'` grants access to the host Docker daemon; use it only when needed.",
     // ── Squad ────────────────────────────────────────────────────────────────
     "Use `awman squad` to see the scheduled tasks your squad works on.",
     "`awman squad add --interview` walks you through creating a task for your squad.",

@@ -2058,7 +2058,7 @@ mod linear_edit {
             .run_with_frontend(front)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("--allow-docker"), "{error}");
+        assert!(error.to_string().contains("docker()"), "{error}");
         assert!(log.draft_path().is_none(), "no draft before admission");
         assert_updates(&r, &[]);
         assert!(r.w.drafts().is_empty());

@@ -329,9 +329,9 @@ awman exec prompt --agent-flag=--config --agent-flag=key=value "fix the build"
 
 `--agent-flag` replaces the [`agents.flags`](07-configuration.md#pass-extra-flags-to-an-agent) config entry for the agent the command launches; it does not add to it. In `exec workflow` it applies to the workflow's default agent (the workflow's `agent` field, else `--agent`, else config); steps that name a different agent keep that agent's configured `agents.flags`. With `--dynamic`, it also reaches the leader when the leader's agent is the selected one (`--agent`, else config).
 
-### `--allow-docker`
+### Host Docker access: `--overlay 'docker()'`
 
-Mount the host Docker socket into the container, giving the agent the ability to build and run Docker containers. See [Security & Isolation](04-security-and-isolation.md#docker-socket-access) for details on when to use this.
+`--overlay 'docker()'` (quote it) mounts the host Docker socket into the container, giving the agent the ability to build and run Docker containers. It replaces the removed `--allow-docker` flag, which now stops with a message pointing here. Granting it prints a warning: the agent can then modify files outside its workspace, including other worktrees' Git metadata. See [Security & Isolation](04-security-and-isolation.md#docker-socket-access) for details on when to use this.
 
 ### `--read-only-workspace`
 
@@ -361,7 +361,7 @@ The `--read-only-workspace` option is allowed for both `exec prompt` and
 runtime supports it by looking for `read_only_workspace` in the `capabilities`
 array returned by `GET /v1/status`; the capability is absent when the runtime
 cannot enforce a read-only workspace.
-It conflicts with `--allow-docker`, since access to the host Docker daemon
+It cannot be combined with `docker()` (from any source), since access to the host Docker daemon
 could bypass the workspace mount. Overlays exposing a runtime control socket
 or its protected parent directories are also refused, including paths reached
 through symlinks. See [API & Remote Mode](09-api-and-remote-mode.md#get-v1status)
@@ -817,7 +817,7 @@ A launch that cannot work stops before the agent starts: `agent <name> cannot ac
 
 ### Planning, read-only runs and worktrees
 
-- **`--plan` is also read-only in a project.** Every repository, the project folder and the project and repository contexts are mounted read-only. This differs from the Default project, and means `--plan` cannot be combined with `--allow-docker`.
+- **`--plan` is also read-only in a project.** Every repository, the project folder and the project and repository contexts are mounted read-only. This differs from the Default project, and means `--plan` cannot be combined with `docker()`.
 - **`--read-only-workspace`** applies the same read-only mounts.
 - **`--branch`, `--pr` and `--worktree`** select the branch or worktree for the **primary** repository. Every other repository gets a new session worktree on its own branch, mounted at its usual `/workspace/repos/<slug>` path. awman keeps them all after the session. Every repository must be a Git repository: a plain directory stops the command with `writable plain-directory binding <slug> cannot be isolated`.
 
@@ -915,7 +915,7 @@ Interactive agents clarify the request with you as needed. Choose the starting b
 - **A brief.** Give `--prompt "..."` describing the change.
 - **`--amend`.** The agent reviews the artifact against the available evidence and corrects what has drifted. For a spec that is the code that was written; for a workflow, the commands and files it references; for a skill, the behavior it describes; for an agent definition, the settings it declares. It keeps what it can verify, records what was intended, and reports what it cannot determine instead of guessing. `--amend --headless` can run without `--prompt`; any other headless edit needs one.
 
-The agent launch flags (`--agent`, `--model`, `--overlay`, `--agent-flag`, `--auto`, `--yolo`, `--allow-docker`) work as they do for `chat`. `--json` prints the outcome as JSON and implies `--headless`.
+The agent launch flags (`--agent`, `--model`, `--overlay`, `--agent-flag`, `--auto`, `--yolo`) work as they do for `chat`. `--json` prints the outcome as JSON and implies `--headless`.
 
 Headless authoring and editing use piped output. Interactive sessions use the
 agent terminal; both wait for final output before returning to awman.

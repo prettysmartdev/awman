@@ -63,10 +63,10 @@ Available via: CLI, TUI, API
 | `--build` | bool | false | — | — | CLI, TUI, API | Force rebuild the dev container image from Dockerfile.dev. |
 | `--no-cache` | bool | false | — | — | CLI, TUI, API | Skip the build cache when a build is scheduled, and on the builtin runtime also force a fresh image import. |
 | `-n, --headless` | bool | false | — | — | CLI, TUI, API | Run the agent headless (print mode) instead of interactive mode. |
-| `--allow-docker` | bool | false | — | — | CLI, TUI, API | Mount the host Docker daemon socket into the agent container. |
 | `--json` | bool | false | `--headless` | — | CLI, TUI, API | Suppress human output and print structured JSON. Implies --headless. |
 | `--agent` | string (optional) | — | — | — | CLI, TUI, API | Agent to check and build (overrides .awman/config.json). Reviews and approves a custom agent definition that needs approval. |
 | `--prepare-only` | bool | false | — | `--refresh` | CLI, TUI, API | Prepare images only: skip the host agent check, credential refresh and agent audit. Authentication is reported as not checked. |
+| `-o, --overlay` | string (repeatable) | [] | — | — | CLI, TUI, API | Mount a directory or context(repo@<key>[:ro\|rw]) into the agent container. Repeatable. |
 | `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a session opened in that project would. Local owner only; an unknown or unapproved project is an error. |
 
 ---
@@ -81,7 +81,6 @@ Available via: CLI, TUI, API (local owner only; requires --automation, --setting
 |---|---|---|---|---|---|---|
 | `-n, --headless` | bool | false | — | — | CLI, TUI, API | Run the agent headless (print mode). |
 | `--plan` | bool | false | — | `--yolo`, `--auto` | CLI, TUI, API | Start the agent in its native plan (or read-only) mode. Does not change workspace mounts. |
-| `--allow-docker` | bool | false | — | — | CLI, TUI, API | Mount the host Docker daemon socket into the agent container. |
 | `--yolo` | bool | false | — | `--plan` | CLI, TUI, API | Enable fully autonomous mode. |
 | `--auto` | bool | false | — | `--plan` | CLI, TUI, API | Enable auto permission mode. |
 | `--agent` | string (optional) | — | — | — | CLI, TUI, API | Agent to use (overrides .awman/config.json). |
@@ -91,7 +90,7 @@ Available via: CLI, TUI, API (local owner only; requires --automation, --setting
 | `--branch` | string (optional) | — | — | `--pr`, `--worktree` | CLI, TUI | Run in a worktree for this branch. |
 | `--pr` | string (optional) | — | — | `--branch`, `--worktree` | CLI, TUI | Run in a worktree for this GitHub pull request. |
 | `--worktree` | string (optional) | — | — | `--branch`, `--pr` | CLI, TUI | Reuse an existing named or path-based Git worktree. |
-| `--read-only-workspace` | bool | false | — | `--allow-docker` | CLI, TUI, API | Mount the workspace read-only; the agent can write only to /awman/output, mounted contexts and /tmp. |
+| `--read-only-workspace` | bool | false | — | — | CLI, TUI, API | Mount the workspace read-only; the agent can write only to /awman/output, mounted contexts and /tmp. |
 | `--settings-profile` | string (optional) | — | — | — | CLI, TUI, API | Use a named private settings/history profile for the agent in this repository ([a-z0-9][a-z0-9_-]{0,62}; a name, not a path). |
 | `--agent-session` | string (optional) | — | — | — | CLI, TUI, API | Resume this exact agent-owned conversation id from the selected settings profile (requires --settings-profile; not an awman session id). |
 | `--automation` | enum, optional (`=value` only; bare = `auto`): auto, require_full | — | — | — | CLI, TUI, API | Own the agent's turn lifecycle and report status assurance: --automation (auto) or --automation=require_full (requires --settings-profile). |
@@ -328,7 +327,6 @@ Available via: CLI, TUI, API
 |---|---|---|---|---|---|---|
 | `-n, --headless` | bool | false | — | — | CLI, TUI, API | Run the agent headless (print mode). |
 | `--plan` | bool | false | — | `--yolo`, `--auto` | CLI, TUI, API | Start the agent in its native plan (or read-only) mode. Does not change workspace mounts. |
-| `--allow-docker` | bool | false | — | — | CLI, TUI, API | Mount the host Docker daemon socket into the agent container. |
 | `--yolo` | bool | false | — | `--plan` | CLI, TUI, API | Enable fully autonomous mode. |
 | `--auto` | bool | false | — | `--plan` | CLI, TUI, API | Enable auto permission mode. |
 | `--agent` | string (optional) | — | — | — | CLI, TUI, API | Agent to use (overrides .awman/config.json). |
@@ -340,7 +338,7 @@ Available via: CLI, TUI, API
 | `--branch` | string (optional) | — | — | `--pr`, `--worktree` | CLI, TUI | Run in a worktree for this branch. |
 | `--pr` | string (optional) | — | — | `--branch`, `--worktree` | CLI, TUI | Run in a worktree for this GitHub pull request. |
 | `--worktree` | string (optional) | — | — | `--branch`, `--pr` | CLI, TUI | Reuse an existing named or path-based Git worktree. |
-| `--read-only-workspace` | bool | false | — | `--allow-docker` | CLI, TUI, API | Mount the workspace read-only; the agent can write only to /awman/output, mounted contexts and /tmp. |
+| `--read-only-workspace` | bool | false | — | — | CLI, TUI, API | Mount the workspace read-only; the agent can write only to /awman/output, mounted contexts and /tmp. |
 | `--settings-profile` | string (optional) | — | — | — | CLI, TUI, API | Use a named private settings/history profile for the agent in this repository ([a-z0-9][a-z0-9_-]{0,62}; a name, not a path). |
 | `--agent-session` | string (optional) | — | — | — | CLI, TUI, API | Resume this exact agent-owned conversation id from the selected settings profile (requires --settings-profile; not an awman session id). |
 | `--automation` | enum, optional (`=value` only; bare = `auto`): auto, require_full | — | — | — | CLI, TUI, API | Own the agent's turn lifecycle and report status assurance: --automation (auto) or --automation=require_full (requires --settings-profile). |
@@ -364,7 +362,6 @@ Available via: CLI, TUI, API
 | `-w, --work-item` | string (optional) | — | — | — | CLI, TUI, API | Work item to use. A bare value (42, 0042, WI-42, ENG-123, PROJ-123) is looked up in the configured workItems.source. Explicit forms ignore that setting: local:<N>, a path to a local .md file, github:<N> or #<N> (issue on origin), owner/repo#<N>, a GitHub issue URL, linear:<TEAM>-<N>, linear:<issue-uuid>, https://linear.app/<workspace>/issue/<TEAM>-<N>, http:<provider>:<id>, or a URL under a configured workItems.providers baseUrl. In a named-project workflow, unscoped values +     search all project sources; use repo:<slug>:<reference> or project:<reference> to select one source. |
 | `-n, --headless` | bool | false | — | — | CLI, TUI, API | Run the agent headless (print mode). |
 | `--plan` | bool | false | — | `--yolo`, `--auto` | CLI, TUI, API | Start the agent in its native plan (or read-only) mode. Does not change workspace mounts. |
-| `--allow-docker` | bool | false | — | — | CLI, TUI, API | Mount the host Docker daemon socket into the agent container. |
 | `--interactive` | bool | false | — | `--headless` | CLI, TUI, API | Run the agent interactively in a terminal (PTY). Overrides a daemon worker's headless default where the worker allows it. |
 | `--worktree` | bool | false | — | — | CLI, TUI, API | Run in an isolated Git worktree under ~/.awman/worktrees/. |
 | `--yolo` | bool | false | `--worktree` | `--plan` | CLI, TUI, API | Enable fully autonomous mode. Implies --worktree. |
@@ -384,7 +381,7 @@ Available via: CLI, TUI, API
 | `--prerequisite-unresolved` | enum: warn, fail | — | — | — | CLI, TUI, API | What an unsatisfied workflow prerequisite does: warn and continue, or fail before any container starts. |
 | `--check-prerequisites` | bool | false | — | — | CLI, TUI, API | Run only the workflow prerequisite checks, print the report and exit 0 when all checks are satisfied or 1 when any check is missing, needs consent or is unknown. |
 | `--json` | bool | false | `--headless` | — | CLI, TUI, API | Print the workflow outcome and prerequisite report as JSON. |
-| `--read-only-workspace` | bool | false | — | `--allow-docker` | CLI, TUI, API | Mount the workspace read-only; the agent can write only to /awman/output, mounted contexts and /tmp. |
+| `--read-only-workspace` | bool | false | — | — | CLI, TUI, API | Mount the workspace read-only; the agent can write only to /awman/output, mounted contexts and /tmp. |
 | `--settings-profile` | string (optional) | — | — | — | CLI, TUI, API | Use a named private settings/history profile for the agent in this repository ([a-z0-9][a-z0-9_-]{0,62}; a name, not a path). |
 | `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a session opened in that project would. Local owner only; an unknown or unapproved project is an error. |
 
@@ -732,7 +729,6 @@ Runs without a working agent runtime — reachable even when the configured runt
 | `-w, --work-item` | string (optional) | — | — | — | CLI, TUI, API | Work item to use. A bare value (42, 0042, WI-42, ENG-123, PROJ-123) is looked up in the configured workItems.source. Explicit forms ignore that setting: local:<N>, a path to a local .md file, github:<N> or #<N> (issue on origin), owner/repo#<N>, a GitHub issue URL, linear:<TEAM>-<N>, linear:<issue-uuid>, https://linear.app/<workspace>/issue/<TEAM>-<N>, http:<provider>:<id>, or a URL under a configured workItems.providers baseUrl. In a named-project workflow, unscoped values +     search all project sources; use repo:<slug>:<reference> or project:<reference> to select one source. |
 | `-n, --headless` | bool | false | — | — | CLI, TUI, API | Run the agent headless (print mode). |
 | `--plan` | bool | false | — | `--yolo`, `--auto` | CLI, TUI, API | Start the agent in its native plan (or read-only) mode. Does not change workspace mounts. |
-| `--allow-docker` | bool | false | — | — | CLI, TUI, API | Mount the host Docker daemon socket into the agent container. |
 | `--interactive` | bool | false | — | `--headless` | CLI, TUI, API | Run the agent interactively in a terminal (PTY). Overrides a daemon worker's headless default where the worker allows it. |
 | `--yolo` | bool | false | — | `--plan` | CLI, TUI, API | Enable fully autonomous mode. Implies --worktree. |
 | `--auto` | bool | false | — | `--plan` | CLI, TUI, API | Enable auto permission mode. Implies --worktree. |
@@ -750,7 +746,7 @@ Runs without a working agent runtime — reachable even when the configured runt
 | `--prerequisite-token` | string (optional) | — | — | — | CLI, TUI, API | GitHub token for create_pull_request, an HTTPS push_branch and poll_ci: env:NAME, acquire (the configured token command), or deny. Never granted by --yes. |
 | `--prerequisite-unresolved` | enum: warn, fail | — | — | — | CLI, TUI, API | What an unsatisfied workflow prerequisite does: warn and continue, or fail before any container starts. |
 | `--check-prerequisites` | bool | false | — | — | CLI, TUI, API | Run only the workflow prerequisite checks, print the report and exit 0 when all checks are satisfied or 1 when any check is missing, needs consent or is unknown. |
-| `--read-only-workspace` | bool | false | — | `--allow-docker` | CLI, TUI, API | Mount the workspace read-only; the agent can write only to /awman/output, mounted contexts and /tmp. |
+| `--read-only-workspace` | bool | false | — | — | CLI, TUI, API | Mount the workspace read-only; the agent can write only to /awman/output, mounted contexts and /tmp. |
 
 #### `awman remote exec prompt`
 
@@ -770,7 +766,6 @@ Runs without a working agent runtime — reachable even when the configured runt
 | `-f, --follow` | bool | false | — | — | CLI, TUI, API | Stream logs via SSE until the command completes. |
 | `-n, --headless` | bool | false | — | — | CLI, TUI, API | Run the agent headless (print mode). |
 | `--plan` | bool | false | — | `--yolo`, `--auto` | CLI, TUI, API | Start the agent in its native plan (or read-only) mode. Does not change workspace mounts. |
-| `--allow-docker` | bool | false | — | — | CLI, TUI, API | Mount the host Docker daemon socket into the agent container. |
 | `--yolo` | bool | false | — | `--plan` | CLI, TUI, API | Enable fully autonomous mode. |
 | `--auto` | bool | false | — | `--plan` | CLI, TUI, API | Enable auto permission mode. |
 | `--agent` | string (optional) | — | — | — | CLI, TUI, API | Agent to use (overrides .awman/config.json). |
@@ -779,7 +774,7 @@ Runs without a working agent runtime — reachable even when the configured runt
 | `--agent-flag` | string (repeatable) | [] | — | — | CLI, TUI, API | Repeatable extra argument for the agent command, replacing its agents.flags entry (pass as --agent-flag=--verbose). |
 | `-w, --work-item` | string (optional) | — | — | — | CLI, TUI, API | Work item to use. A bare value (42, 0042, WI-42, ENG-123, PROJ-123) is looked up in the configured workItems.source. Explicit forms ignore that setting: local:<N>, a path to a local .md file, github:<N> or #<N> (issue on origin), owner/repo#<N>, a GitHub issue URL, linear:<TEAM>-<N>, linear:<issue-uuid>, https://linear.app/<workspace>/issue/<TEAM>-<N>, http:<provider>:<id>, or a URL under a configured workItems.providers baseUrl. In a named-project workflow, unscoped values +     search all project sources; use repo:<slug>:<reference> or project:<reference> to select one source. |
 | `--interactive` | bool | false | — | `--headless` | CLI, TUI, API | Run the agent interactively in a terminal (PTY). Overrides a daemon worker's headless default where the worker allows it. |
-| `--read-only-workspace` | bool | false | — | `--allow-docker` | CLI, TUI, API | Mount the workspace read-only; the agent can write only to /awman/output, mounted contexts and /tmp. |
+| `--read-only-workspace` | bool | false | — | — | CLI, TUI, API | Mount the workspace read-only; the agent can write only to /awman/output, mounted contexts and /tmp. |
 | `--prerequisite-identity` | string (optional) | — | — | — | CLI, TUI, API | Git identity for commit_changes and every agent container: host (your global git identity), "Name <email>", or deny. Never granted by --yes. |
 
 ---
@@ -884,7 +879,6 @@ Available via: CLI, TUI
 | `-n, --headless` | bool | false | — | — | CLI, TUI, API | Run the edit agent without interactive input. |
 | `--prompt` | string (optional) | — | — | — | CLI, TUI, API | Describe the changes to make. |
 | `--json` | bool | false | `--headless` | — | CLI, TUI, API | Print the edit outcome as JSON and run headless. |
-| `--allow-docker` | bool | false | — | — | CLI, TUI, API | Allow the agent to use Docker when running. |
 | `--yolo` | bool | false | — | — | CLI, TUI, API | Automatically approve agent actions. |
 | `--auto` | bool | false | — | — | CLI, TUI, API | Run the agent in automatic mode. |
 | `--agent` | string (optional) | — | — | — | CLI, TUI, API | Select the agent to run. |
@@ -908,7 +902,6 @@ Available via: CLI, TUI
 | `-n, --headless` | bool | false | — | — | CLI, TUI, API | Run the edit agent without interactive input. |
 | `--prompt` | string (optional) | — | — | — | CLI, TUI, API | Describe the changes to make. |
 | `--json` | bool | false | `--headless` | — | CLI, TUI, API | Print the edit outcome as JSON and run headless. |
-| `--allow-docker` | bool | false | — | — | CLI, TUI, API | Allow the agent to use Docker when running. |
 | `--yolo` | bool | false | — | — | CLI, TUI, API | Automatically approve agent actions. |
 | `--auto` | bool | false | — | — | CLI, TUI, API | Run the agent in automatic mode. |
 | `--agent` | string (optional) | — | — | — | CLI, TUI, API | Select the agent to run. |
@@ -933,7 +926,6 @@ Available via: CLI, TUI
 | `-n, --headless` | bool | false | — | — | CLI, TUI, API | Run the edit agent without interactive input. |
 | `--prompt` | string (optional) | — | — | — | CLI, TUI, API | Describe the changes to make. |
 | `--json` | bool | false | `--headless` | — | CLI, TUI, API | Print the edit outcome as JSON and run headless. |
-| `--allow-docker` | bool | false | — | — | CLI, TUI, API | Allow the agent to use Docker when running. |
 | `--yolo` | bool | false | — | — | CLI, TUI, API | Automatically approve agent actions. |
 | `--auto` | bool | false | — | — | CLI, TUI, API | Run the agent in automatic mode. |
 | `--agent` | string (optional) | — | — | — | CLI, TUI, API | Select the agent to run. |
@@ -958,7 +950,6 @@ Available via: CLI, TUI
 | `-n, --headless` | bool | false | — | — | CLI, TUI, API | Run the edit agent without interactive input. |
 | `--prompt` | string (optional) | — | — | — | CLI, TUI, API | Describe the changes to make. |
 | `--json` | bool | false | `--headless` | — | CLI, TUI, API | Print the edit outcome as JSON and run headless. |
-| `--allow-docker` | bool | false | — | — | CLI, TUI, API | Allow the agent to use Docker when running. |
 | `--yolo` | bool | false | — | — | CLI, TUI, API | Automatically approve agent actions. |
 | `--auto` | bool | false | — | — | CLI, TUI, API | Run the agent in automatic mode. |
 | `--agent` | string (optional) | — | — | — | CLI, TUI, API | Select the agent to run. |

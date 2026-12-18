@@ -87,6 +87,9 @@ impl AgentRuntimeEngine for Runtime {
     fn capabilities(&self) -> &Capabilities {
         &CAPS
     }
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn is_available(&self) -> bool {
         true
     }
@@ -211,6 +214,8 @@ impl ExecutionBackend for Wait {
 
 #[tokio::test]
 async fn chat_and_exec_wait_failures_and_known_exits_project_through_dispatch() {
+    #[cfg(windows)]
+    crate::engine::git::transport::install_windows_spawn(awman_host_shims::spawn_git);
     let s = TestSandbox::for_test(TestCase::component("frontend::cli::wait_failure_tests::chat_and_exec_wait_failures_and_known_exits_project_through_dispatch"));
     ConfigTree::new().global(json!({"runtime":{"kind":"docker"},"agents":{"stuckTimeout":"40s","auth":{"mode":"none","refresh":{"enabled":false}}}})).write(&s, None);
     let repo = RepoBuilder::new(&s, "wait-failures")

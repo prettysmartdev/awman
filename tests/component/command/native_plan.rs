@@ -105,6 +105,9 @@ fn capabilities(container: bool) -> Capabilities {
 }
 
 impl AgentRuntimeEngine for Runtime {
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn probe_agent_cli_version(
         &self,
         _: &str,

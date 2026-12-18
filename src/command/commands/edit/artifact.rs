@@ -136,6 +136,10 @@ pub(crate) async fn run(
     let mut collected = session
         .effective_config()
         .collected_overlays(cli_overlays, None, None)?;
+    crate::command::commands::launch_policy::report_docker_requests(
+        &collected.docker,
+        &mut *frontend,
+    );
     let overlay_guest_paths =
         crate::command::commands::launch_policy::overlay_guest_paths(&collected);
 

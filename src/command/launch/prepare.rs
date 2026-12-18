@@ -230,7 +230,7 @@ pub(crate) async fn prepare(
         command_secrets: engines.command_secrets(),
         yolo_authorized: intent.flags.yolo.explicit,
         plan: intent.flags.plan.then_some(PlanMode::Enabled),
-        allow_docker: intent.flags.allow_docker,
+        allow_docker: admitted.collected.docker.effective(),
         structured_output: intent.output_dir.is_some() || tail.has_profile(),
         command_mounts,
         system_prompt,
@@ -272,15 +272,6 @@ pub(crate) async fn prepare(
             &mut run_opts.directory_overlays,
             invoker.working_dir(),
         )?;
-        // The worktree's Git directory is part of the workspace: a read-only
-        // launch must not commit or rewrite refs there.
-        if let Some(mut overlay) = worktree
-            .git_directory_overlay(engines.git_engine.clone())
-            .await?
-        {
-            workspace_access::restrict_to_access(&mut overlay, access);
-            run_opts.command_mounts.push(overlay);
-        }
     }
 
     // Interactive automation mounts its execution-private lifecycle channel.

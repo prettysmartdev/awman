@@ -245,3 +245,64 @@ fn a_custom_agent_without_project_declarations_reads_both_repositories_and_its_c
     drop(image);
     s.finish();
 }
+
+/// Exercise both writable and read-only views on the real Apple runtime.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "not-applicable: Apple Containers exist only on macOS"
+)]
+fn writable_and_read_only_git_views_preserve_worktree_registration() {
+    use awman_test_support::capability::GuestFixtures;
+    let mut s =
+        support::sandbox("apple::writable_and_read_only_git_views_preserve_worktree_registration");
+    let apple = s.require::<AppleContainers>();
+    s.grant(&apple);
+    let fixture = s.require::<GuestFixtures>();
+    let runtime = ContainerRuntime::apple_in(support::env_snapshot(&s));
+    let image = OwnedFixture::load(&s, &fixture.paths["guest-oci-base"]);
+    let proof = support::protected_git::Proof {
+        sandbox: &s,
+        runtime: std::sync::Arc::new(runtime),
+        env: support::env_snapshot(&s),
+        image: &image.tag,
+        git_in_image: false,
+        builtin: false,
+    };
+    support::protected_git::prove_main_session(&proof);
+    support::protected_git::prove_linked_session(&proof);
+    support::protected_git::prove_legacy_refusal(&proof);
+    support::protected_git::prove_read_only_views(&proof);
+    drop(image);
+    s.finish();
+}
+
+/// WI 0148: host lock-and-rename replacement of a branch ref and the index
+/// is seen by a running read-only Apple container without a failed open or
+/// stale contents.
+#[test]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "not-applicable: Apple Containers exist only on macOS"
+)]
+fn host_atomic_ref_and_index_replacement_is_seen_by_a_running_container() {
+    use awman_test_support::capability::GuestFixtures;
+    let mut s = support::sandbox(
+        "apple::host_atomic_ref_and_index_replacement_is_seen_by_a_running_container",
+    );
+    let apple = s.require::<AppleContainers>();
+    s.grant(&apple);
+    let fixture = s.require::<GuestFixtures>();
+    let runtime = ContainerRuntime::apple_in(support::env_snapshot(&s));
+    let image = OwnedFixture::load(&s, &fixture.paths["guest-oci-base"]);
+    support::protected_git::prove_host_replacement_coherence(&support::protected_git::Proof {
+        sandbox: &s,
+        runtime: std::sync::Arc::new(runtime),
+        env: support::env_snapshot(&s),
+        image: &image.tag,
+        git_in_image: false,
+        builtin: false,
+    });
+    drop(image);
+    s.finish();
+}

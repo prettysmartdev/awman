@@ -30,6 +30,8 @@ use crate::data::error::DataError;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+pub(crate) use windows::single_link_regular_file;
+#[cfg(windows)]
 pub use windows::{install_windows_native, WindowsNative};
 
 /// Read an agent-editable config through pinned Windows ancestors without

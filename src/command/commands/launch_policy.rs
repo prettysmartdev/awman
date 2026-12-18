@@ -37,6 +37,45 @@ use crate::engine::error::EngineError;
 use crate::engine::git::GitEngine;
 use crate::engine::overlay::ContextOverlay;
 
+/// Resolve the caller's Docker grant before workspace/runtime admission.
+pub fn effective_docker_grant(
+    session: &crate::data::session::Session,
+    overlay_flags: &[String],
+) -> Result<bool, CommandError> {
+    let overlays = LaunchPolicy::parse_overlay_flags(overlay_flags)?;
+    Ok(session
+        .effective_config()
+        .collected_overlays(overlays, None, None)?
+        .docker
+        .effective())
+}
+
+pub fn docker_warning(step: Option<&str>) -> UserMessage {
+    let text = crate::data::config::overlays::DOCKER_OVERLAY_WARNING;
+    UserMessage {
+        level: MessageLevel::Warning,
+        text: match step {
+            Some(step) => format!("workflow step '{step}': {text}"),
+            None => text.into(),
+        },
+    }
+}
+
+pub fn report_docker_requests(
+    docker: &crate::data::config::overlays::DockerOverlay,
+    sink: &mut dyn UserMessageSink,
+) {
+    if docker.effective() {
+        return;
+    }
+    for source in &docker.requested_by {
+        sink.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: format!("docker() in {} does not grant host Docker access; pass --overlay 'docker()' or set it in ~/.awman/config.json", source.label()),
+            });
+    }
+}
+
 /// The container destinations of a launch's directory overlays, which the
 /// project mount layout must leave free.
 pub fn overlay_guest_paths(
@@ -56,6 +95,7 @@ pub fn apply_collected_overlays(
     collected: crate::data::config::overlays::CollectedOverlays,
     run: &mut crate::engine::agent::AgentRunOptions,
 ) {
+    run.allow_docker = collected.docker.effective();
     run.directory_overlays = collected.directories;
     run.ssh_directories = collected.ssh_directories;
     run.include_all_skills = collected.include_all_skills;
@@ -832,7 +872,7 @@ pub struct AgentPolicyRequest<'r> {
     /// Route facts for the native plan probe.
     pub non_interactive: bool,
     pub model_requested: bool,
-    /// `--allow-docker`: judged against the runtime by the capability
+    /// `docker()`: judged against the runtime by the capability
     /// validator.
     pub allow_docker: bool,
 }
@@ -1369,3 +1409,22 @@ mod agent_policy_tests {
 }
 
 pub mod settings_profile;
+
+#[cfg(test)]
+mod docker_warning_tests {
+    #[test]
+    fn warning_is_a_warning_and_carries_the_required_text() {
+        let warning = super::docker_warning(Some("build"));
+        assert!(matches!(
+            warning.level,
+            crate::data::message::MessageLevel::Warning
+        ));
+        assert_eq!(
+            warning.text,
+            format!(
+                "workflow step 'build': {}",
+                crate::data::config::overlays::DOCKER_OVERLAY_WARNING
+            )
+        );
+    }
+}

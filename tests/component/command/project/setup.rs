@@ -79,6 +79,9 @@ impl Recorder {
 }
 
 impl AgentRuntimeEngine for Recorder {
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn probe_agent_cli_version(
         &self,
         _: &str,

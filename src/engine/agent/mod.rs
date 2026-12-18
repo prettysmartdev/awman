@@ -778,11 +778,17 @@ fn check_git_mounts<'a>(
 }
 
 fn container_overlays(options: &[ContainerOption]) -> impl Iterator<Item = (&Path, &Path)> + Clone {
-    options.iter().filter_map(|option| match option {
-        ContainerOption::Overlay(spec) => {
-            Some((spec.host_path.as_path(), spec.container_path.as_path()))
-        }
-        _ => None,
+    options.iter().flat_map(|option| {
+        let mounts: Vec<(&Path, &Path)> = match option {
+            ContainerOption::Overlay(spec) => vec![(&spec.host_path, &spec.container_path)],
+            ContainerOption::ProtectedGit(plan) => plan
+                .mounts()
+                .iter()
+                .map(|m| (m.host(), m.guest()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        mounts
     })
 }
 
@@ -1669,17 +1675,52 @@ impl AgentEngine {
             pins.verify(session, container_overlays(&options))?;
         }
         // Validate the complete union even for inspection-only option callers.
-        if run.workspace_plan.is_some() {
-            crate::engine::container::options::ResolvedContainerOptions::resolve_in(
-                options.clone(),
-                session.env(),
-            )?;
-        }
+        let resolved = crate::engine::container::options::ResolvedContainerOptions::resolve_in(
+            options.clone(),
+            session.env(),
+        )?;
+        resolved.validate_read_only_workspace()?;
         Ok(options)
     }
 
     /// The container option list, with the identity of every
     /// authority-checked source recorded in `pins` before its check.
+    /// The protected view of a Default workspace. All launchers, including
+    /// direct engine callers, derive it from the session's authorized root.
+    /// Named projects carry one such plan per mounted repository instead.
+    pub fn protected_workspace_options(
+        &self,
+        session: &Session,
+        guest: &Path,
+        access: crate::data::workspace::WorkspaceAccess,
+    ) -> Result<Vec<ContainerOption>, EngineError> {
+        check_workspace_authority(session, session.git_root())?;
+        let git = crate::engine::git::GitEngine::with_env(session.env().clone());
+        let plan =
+            git.protected_git_mounts(session.git_root(), session.git_root(), guest, access)?;
+        if let Some(plan) = plan {
+            let authority = launch_authority(session)?;
+            authority
+                .check_protected_git(&plan)
+                .map_err(|e| outside_authority(authority, plan.layout().checkout_root(), e))?;
+            check_git_mounts(session, plan.mounts().iter().map(|m| (m.host(), m.guest())))?;
+            crate::engine::container::options::protected_git::require_view_support(
+                &[&plan],
+                self.runtime.protected_git_view(),
+                self.runtime.display_name(),
+            )?;
+            Ok(vec![ContainerOption::ProtectedGit(plan)])
+        } else {
+            Ok(vec![
+                ContainerOption::NoGitView,
+                ContainerOption::GitAliasBoundary {
+                    checkout: session.git_root().into(),
+                    roots: launch_authority(session)?.unmounted_git_roots(),
+                },
+            ])
+        }
+    }
+
     fn build_container_options(
         &self,
         session: &Session,
@@ -1703,7 +1744,7 @@ impl AgentEngine {
             }
             if run.allow_docker {
                 return Err(EngineError::Config(
-                    "--allow-docker gives the agent the host Docker daemon, which can write to the workspace".into(),
+                    "docker() gives the agent the host Docker daemon, which can write to the workspace".into(),
                 ));
             }
         }
@@ -1753,6 +1794,17 @@ impl AgentEngine {
         // A `--yolo` launch carries the configured `yoloDisallowedTools`.
         let yolo_run = with_yolo_disallowed_tools(session, &def, run, RunParadigm::Container)?;
         let run: &AgentRunOptions = &yolo_run;
+        if run.allow_docker
+            && self
+                .runtime
+                .runtime_kind()
+                .is_some_and(|kind| kind != crate::data::config::runtime::RuntimeKind::Docker)
+        {
+            return Err(EngineError::UnsupportedOnRuntime {
+                runtime: self.runtime.display_name(),
+                operation: "docker()",
+            });
+        }
         if self.lease_workspace_scope.is_some() && run.allow_docker {
             return Err(EngineError::Config(
                 "leases cannot expose the host Docker socket".into(),
@@ -1897,6 +1949,13 @@ impl AgentEngine {
         } else {
             pins.pin(session, session.git_root())?;
             options.extend(self.workspace_mounts(session)?);
+            let git_options = self.protected_workspace_options(
+                session,
+                Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH),
+                crate::data::workspace::WorkspaceAccess::from_read_only(self.read_only_workspace),
+            )?;
+            pins.pin_git_mounts(session, container_overlays(&git_options))?;
+            options.extend(git_options);
         }
 
         // Overlays — agent settings + user-supplied dirs + skills.
@@ -2475,6 +2534,11 @@ impl AgentEngine {
                     options,
                     session.env(),
                 )?;
+            resolved.validate_read_only_workspace()?;
+            resolved.require_protected_git_view(
+                self.runtime.protected_git_view(),
+                self.runtime.display_name(),
+            )?;
             if let Some(view) = &resolved.project_workspace {
                 resolved.validate_project_workspace(view)?;
                 resolved.mount_guard = Some(view.plan().mount_guard());
@@ -2541,6 +2605,11 @@ impl AgentEngine {
         let yolo_run = with_yolo_disallowed_tools(session, &def, run, RunParadigm::Sandbox)?;
         let run: &AgentRunOptions = &yolo_run;
         def.validate_run(run, RunParadigm::Sandbox)?;
+        self.protected_workspace_options(
+            session,
+            session.git_root(),
+            crate::data::workspace::WorkspaceAccess::ReadWrite,
+        )?;
         check_workspace_authority(session, session.git_root())?;
 
         let mut options = vec![
@@ -2659,10 +2728,7 @@ impl AgentEngine {
         }
 
         if run.allow_docker {
-            if route.is_owned_workload() {
-                return Err(def.sbx_option_refusal("--allow-docker"));
-            }
-            tracing::debug!("--allow-docker is a no-op for a published SBX workload");
+            return Err(def.sbx_option_refusal("docker()"));
         }
         if !run.directory_overlays.is_empty()
             || !run.ssh_directories.is_empty()

@@ -365,7 +365,6 @@ fn exec_prompt_flags_are_the_base_set_plus_work_item() {
         [
             "headless",
             "plan",
-            "allow-docker",
             "yolo",
             "auto",
             "agent",
@@ -395,7 +394,6 @@ fn exec_prompt_flags_are_the_base_set_plus_work_item() {
             "follow",
             "headless",
             "plan",
-            "allow-docker",
             "yolo",
             "auto",
             "agent",
@@ -433,7 +431,6 @@ fn exec_workflow_flags_keep_their_documented_order() {
         "work-item",
         "headless",
         "plan",
-        "allow-docker",
         "interactive",
         "worktree",
         "yolo",

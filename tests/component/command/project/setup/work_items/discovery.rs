@@ -563,6 +563,7 @@ async fn noninteractive_static_and_dynamic_ambiguity_fail_before_any_allocation(
                 on_existing_worktree: None,
                 prerequisites: Box::default(),
                 squad_task_prerequisites: None,
+                overlay_source: awman::data::config::overlays::OverlaySource::Cli,
             };
             let bus = EventBus::new(64);
             let front = ApiDispatchFrontend::new("exec workflow", &[], bus.sender());
@@ -1267,6 +1268,7 @@ async fn check_prerequisites_reports_the_selected_source_without_allocating_a_wo
                 ..Default::default()
             }),
             squad_task_prerequisites: None,
+            overlay_source: awman::data::config::overlays::OverlaySource::Cli,
         };
         let bus = EventBus::new(128);
         let result = ExecWorkflowCommand::new(flags, engines, f.session.clone())
@@ -1288,7 +1290,8 @@ async fn check_prerequisites_reports_the_selected_source_without_allocating_a_wo
         assert!(rt.launches.lock().unwrap().is_empty());
         assert!(!s.awman_home().join("tmp/work-items").exists());
         for b in &f.pin.bindings {
-            assert!(!b.host_root.join(".git/worktrees").exists());
+            let registry = b.host_root.join(".git/worktrees");
+            assert!(!registry.exists() || std::fs::read_dir(registry).unwrap().next().is_none());
         }
     }
 }
@@ -1625,6 +1628,7 @@ async fn ambiguous_item_is_resolved_after_summary_before_credential_questions() 
                 on_existing_worktree: None,
                 prerequisites: Box::default(),
                 squad_task_prerequisites: None,
+                overlay_source: awman::data::config::overlays::OverlaySource::Cli,
             };
             let (requests, requests_rx) = std::sync::mpsc::channel();
             let (responses, responses_rx) = std::sync::mpsc::channel();
@@ -1709,7 +1713,10 @@ async fn ambiguous_item_is_resolved_after_summary_before_credential_questions() 
             assert!(rt.builds.lock().unwrap().is_empty());
             assert!(rt.launches.lock().unwrap().is_empty());
             for binding in &f.pin.bindings {
-                assert!(!binding.host_root.join(".git/worktrees").exists());
+                let registry = binding.host_root.join(".git/worktrees");
+                assert!(
+                    !registry.exists() || std::fs::read_dir(registry).unwrap().next().is_none()
+                );
             }
         }
     }

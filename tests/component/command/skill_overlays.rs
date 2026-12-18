@@ -68,6 +68,9 @@ struct Runtime {
 }
 
 impl AgentRuntimeEngine for Runtime {
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn probe_agent_cli_version(
         &self,
         _: &str,
@@ -394,6 +397,7 @@ async fn chat_and_workflow_steps_deliver_the_library_like_exec_prompt() {
         on_existing_worktree: None,
         prerequisites: Box::new(PrerequisiteFlags::default()),
         squad_task_prerequisites: None,
+        overlay_source: awman::data::config::overlays::OverlaySource::Cli,
     };
     let result = ExecWorkflowCommand::new(flags, f.engines.clone(), f.session.clone())
         .run_with_frontend(Box::new(frontend))

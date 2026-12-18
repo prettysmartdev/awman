@@ -92,7 +92,15 @@ async fn an_undeclared_custom_agent_selects_the_only_agents_folder_without_a_fal
         .filter(|guest| guest.starts_with("/workspace/repos/"))
     {
         assert!(
-            ["/workspace/repos/api", "/workspace/repos/web"].contains(&guest.as_str()),
+            [
+                "/workspace/repos/api",
+                "/workspace/repos/web",
+                "/workspace/repos/api/.git",
+                "/workspace/repos/api/.git/worktrees",
+                "/workspace/repos/web/.git",
+                "/workspace/repos/web/.git/worktrees"
+            ]
+            .contains(&guest.as_str()),
             "unexpected repository overlay: {guest}"
         );
     }
@@ -155,7 +163,15 @@ async fn a_custom_agent_without_discovery_declaration_launches_with_agents_skill
             for guest in launch.mounts.keys() {
                 if guest.starts_with("/workspace/repos/") {
                     assert!(
-                        ["/workspace/repos/api", "/workspace/repos/web"].contains(&guest.as_str()),
+                        [
+                            "/workspace/repos/api",
+                            "/workspace/repos/web",
+                            "/workspace/repos/api/.git",
+                            "/workspace/repos/api/.git/worktrees",
+                            "/workspace/repos/web/.git",
+                            "/workspace/repos/web/.git/worktrees"
+                        ]
+                        .contains(&guest.as_str()),
                         "{context}: mount inside a repository: {guest}"
                     );
                 }
@@ -584,7 +600,16 @@ async fn check_source(
             for mount in &launch.overlays {
                 if mount.container_path.starts_with("/workspace/repos") {
                     assert!(
-                        guests.contains(&mount.container_path),
+                        guests.contains(&mount.container_path)
+                            || launch
+                                .git_plans()
+                                .iter()
+                                .any(|plan| plan
+                                    .mounts()
+                                    .iter()
+                                    .any(|protected| protected.host() == mount.host_path
+                                        && protected.guest() == mount.container_path
+                                        && protected.permission() == mount.permission)),
                         "{context}: mount inside a repository: {mount:?}"
                     );
                 }

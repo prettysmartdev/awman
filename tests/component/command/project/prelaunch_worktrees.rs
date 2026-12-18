@@ -227,6 +227,9 @@ impl FailingRuntime {
 }
 
 impl AgentRuntimeEngine for FailingRuntime {
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn probe_agent_cli_version(
         &self,
         _: &str,
@@ -895,6 +898,7 @@ fn workflow_flags(workflow: &Path) -> ExecWorkflowCommandFlags {
         on_existing_worktree: None,
         prerequisites: Box::new(PrerequisiteFlags::default()),
         squad_task_prerequisites: None,
+        overlay_source: awman::data::config::overlays::OverlaySource::Cli,
     }
 }
 

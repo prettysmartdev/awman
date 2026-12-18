@@ -271,6 +271,36 @@ fn reason(code: i32) -> &'static str {
     }
 }
 
+/// A writable plan of the two Git repositories is refused by a runtime
+/// without the protected Git view, naming the runtimes that have it.
+fn assert_writable_project_refused(proof: &Proof<'_>, world: &World) {
+    let refused = resolve_launch_plan(
+        &world.session,
+        proof.runtime.as_ref(),
+        &world.git,
+        LaunchPlanRequest {
+            access: WorkspaceAccess::ReadWrite,
+            agent: None,
+            other_guest_paths: vec![],
+            checkouts: &[],
+        },
+    );
+    let message = match refused {
+        Err(error) => error.to_string(),
+        Ok(_) => panic!(
+            "{} resolved a writable Git project plan it cannot protect",
+            proof.runtime.display_name()
+        ),
+    };
+    assert!(
+        message.contains("read-only workspace"),
+        "the refusal does not explain read-only access: {message}"
+    );
+    for root in [proof.api, proof.web] {
+        assert!(!root.join("written").exists());
+    }
+}
+
 /// [`prove`] for callers already inside a Tokio runtime.
 pub async fn prove_async(proof: &Proof<'_>) {
     let mut world = world(proof);
@@ -297,6 +327,12 @@ pub async fn prove_async(proof: &Proof<'_>) {
         std::fs::read_to_string(world.setup.join(".awman/Dockerfile.codex")).unwrap(),
         "FROM scratch\n# original agent Dockerfile\n"
     );
+
+    // A runtime without nested mounts must reject writable checkouts.
+    if !proof.runtime.protected_git_view() {
+        assert_writable_project_refused(proof, &world);
+        return;
+    }
 
     // Normal run: writes land in both repositories and persist in the setup.
     let script = format!("{READ_CHECKS}{absent}{WRITE_CHECKS}");
@@ -566,6 +602,11 @@ pub async fn prove_custom_agent_async(proof: &Proof<'_>) {
     use awman::engine::overlay::OverlayEngine;
 
     let world = world(proof);
+    if !proof.runtime.protected_git_view() {
+        // WI 0148: no writable Git launch on a runtime without the view.
+        assert_writable_project_refused(proof, &world);
+        return;
+    }
     let agent = AgentName::new("synthetic").unwrap();
     let path = world.setup.join(".awman/agents/synthetic.toml");
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

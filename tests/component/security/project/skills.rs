@@ -9,8 +9,8 @@ mod unix {
     use std::{fs, os::unix::fs::symlink};
 
     /// Every mount beneath `/workspace/repos` is one of the plan's own
-    /// repository roots, and no mask carrier exists: awman never hides a
-    /// folder inside a repository (WI 0160).
+    /// repository roots or exact protected Git mounts, and no skill mask
+    /// carrier exists: awman never hides a skill folder in a repository.
     fn assert_no_repository_masks(
         launch: &awman::engine::container::options::ResolvedContainerOptions,
         context: &str,
@@ -25,7 +25,14 @@ mod unix {
         for mount in &launch.overlays {
             if mount.container_path.starts_with("/workspace/repos") {
                 assert!(
-                    roots.contains(&mount.container_path),
+                    roots.contains(&mount.container_path)
+                        || view.plan().git_plans().iter().any(|plan| {
+                            plan.is_plan_mount(awman::data::git_layout::MountRef {
+                                host: &mount.host_path,
+                                guest: &mount.container_path,
+                                permission: mount.permission,
+                            })
+                        }),
                     "{context}: extra mount inside a repository: {mount:?}"
                 );
             }

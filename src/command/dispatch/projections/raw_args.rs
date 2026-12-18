@@ -948,6 +948,9 @@ fn replaced_or_unknown_flag(
     inline: Option<String>,
     next: Option<&String>,
 ) -> CommandError {
+    if let Some(message) = CommandCatalogue::get().removed_flag_message(name) {
+        return CommandError::InvalidRequest(message);
+    }
     let Some(replaced) = CommandCatalogue::get().replaced_flag(name) else {
         return CommandError::unknown_flag(path, name);
     };

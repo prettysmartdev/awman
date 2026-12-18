@@ -137,6 +137,9 @@ fn review_workflow_overlays(
         ) {
             for overlay in parse_overlay_list(entry)? {
                 match overlay {
+                    TypedOverlay::Docker => {
+                        return Err("lease workflow docker() is not supported".into())
+                    }
                     TypedOverlay::Env(name) => review_env(secret_names, &name, server, host)?,
                     TypedOverlay::Skill(SkillSpec::Named(name)) => {
                         review_skill(&name, server, host)?

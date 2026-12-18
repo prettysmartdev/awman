@@ -480,6 +480,10 @@ pub(crate) trait ExecutionBackend: Send {
     /// than spawning a fresh agent. Returns `Ok(false)` when the backend
     /// cannot inject (e.g. inherit-stdio with no PTY bridge), in which case
     /// the engine falls back to a fresh launch.
+    fn prepare_workflow_reuse(&self) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
     fn try_inject_stdin(&self, _bytes: &[u8]) -> Result<bool, EngineError> {
         Ok(false)
     }
@@ -676,6 +680,15 @@ impl AgentExecution {
     /// Injection starts a new workflow step: discard its predecessor's reports
     /// and relearn support before delivering the next prompt. Ordinary input
     /// (including ACP traffic and query replies) uses the bridge's stdin sender.
+    /// Validate the container identity before a workflow warning or prompt
+    /// is delivered. Unsupported transports fall back without a warning.
+    pub fn prepare_workflow_reuse(&self) -> Result<bool, EngineError> {
+        match &self.inner {
+            ExecutionState::Running(backend) => backend.prepare_workflow_reuse(),
+            _ => Ok(false),
+        }
+    }
+
     pub fn try_inject_stdin(&self, bytes: &[u8]) -> Result<bool, EngineError> {
         match &self.inner {
             ExecutionState::Running(b) => {

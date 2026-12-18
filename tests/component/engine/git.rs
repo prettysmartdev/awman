@@ -2292,6 +2292,159 @@ fn a_failed_config_probe_is_never_reported_as_a_detached_head() {
     sandbox.finish();
 }
 
+#[test]
+fn protected_git_plans_share_real_state_and_keep_linkage_read_only() {
+    use awman::data::git_layout::{CheckoutKind, GitMountRole};
+    use awman::data::workspace::WorkspaceAccess;
+    use awman::engine::container::options::OverlayPermission;
+    let s = sandbox("engine::git::protected_git_plans_share_real_state_and_keep_linkage_read_only");
+    let repo = RepoBuilder::new(&s, "protected")
+        .file("README.md", "initial\n")
+        .init();
+    let git = engine(&s);
+    let metadata_root = repo.path().join(".git");
+    assert!(matches!(
+        git.protected_git_mounts(
+            &metadata_root,
+            &metadata_root,
+            Path::new("/workspace"),
+            WorkspaceAccess::ReadWrite
+        ),
+        Err(EngineError::UnsupportedGitLayout { .. })
+    ));
+    let main = git
+        .protected_git_mounts(
+            repo.path(),
+            repo.path(),
+            Path::new("/workspace"),
+            WorkspaceAccess::ReadWrite,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(main.layout().kind(), CheckoutKind::Main);
+    assert!(repo.path().join(".git/worktrees").is_dir());
+    assert!(main.mounts().iter().any(
+        |m| m.role() == GitMountRole::Registry && m.permission() == OverlayPermission::ReadOnly
+    ));
+    let linked = s.work().join("selected");
+    git.create_worktree(repo.path(), &linked, "selected")
+        .unwrap();
+    let plan = git
+        .protected_git_mounts(
+            repo.path(),
+            &linked,
+            Path::new("/workspace"),
+            WorkspaceAccess::ReadWrite,
+        )
+        .unwrap();
+    if !cfg!(unix) {
+        assert!(plan.is_none());
+        assert!(git
+            .protected_git_mounts(
+                repo.path(),
+                &linked,
+                Path::new("/workspace"),
+                WorkspaceAccess::ReadOnly,
+            )
+            .unwrap()
+            .is_none());
+        s.finish();
+        return;
+    }
+    let plan = plan.unwrap();
+    assert_eq!(plan.layout().kind(), CheckoutKind::Linked);
+    assert_eq!(
+        plan.layout().common_dir(),
+        repo.path().join(".git").canonicalize().unwrap()
+    );
+    assert!(plan
+        .mounts()
+        .iter()
+        .any(|m| m.role() == GitMountRole::OwnAdmin
+            && m.permission() == OverlayPermission::ReadWrite));
+    for role in [
+        GitMountRole::CheckoutPointer,
+        GitMountRole::OwnGitdirLink,
+        GitMountRole::OwnCommondirLink,
+        GitMountRole::CommonView,
+    ] {
+        assert!(plan
+            .mounts()
+            .iter()
+            .any(|m| m.role() == role && m.permission() == OverlayPermission::ReadOnly));
+    }
+    let ro = git
+        .protected_git_mounts(
+            repo.path(),
+            &linked,
+            Path::new("/workspace"),
+            WorkspaceAccess::ReadOnly,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(ro.mounts().len(), 1);
+    assert!(ro
+        .mounts()
+        .iter()
+        .all(|m| m.permission() == OverlayPermission::ReadOnly));
+    assert!(
+        git.protected_git_mounts(
+            repo.path(),
+            &linked,
+            Path::new("/different"),
+            WorkspaceAccess::ReadWrite
+        )
+        .unwrap()
+        .unwrap()
+        .identity()
+            != plan.identity()
+    );
+    s.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn protected_git_refuses_replaced_registry_and_pointer_without_repair() {
+    use awman::data::workspace::WorkspaceAccess;
+    let s =
+        sandbox("engine::git::protected_git_refuses_replaced_registry_and_pointer_without_repair");
+    let repo = RepoBuilder::new(&s, "protection-refusals")
+        .file("README.md", "initial\n")
+        .init();
+    let git = engine(&s);
+    let plan = git
+        .protected_git_mounts(
+            repo.path(),
+            repo.path(),
+            Path::new("/workspace"),
+            WorkspaceAccess::ReadWrite,
+        )
+        .unwrap()
+        .unwrap();
+    // Keep the old inode alive to avoid filesystem inode reuse in this proof.
+    let registry = repo.path().join(".git/worktrees");
+    std::fs::rename(&registry, repo.path().join(".git/old-registry")).unwrap();
+    std::fs::create_dir(&registry).unwrap();
+    assert!(plan
+        .verify_reuse()
+        .unwrap_err()
+        .to_string()
+        .contains("recreate"));
+    std::fs::remove_dir(&registry).unwrap();
+    std::os::unix::fs::symlink(s.work(), &registry).unwrap();
+    let error = git
+        .protected_git_mounts(
+            repo.path(),
+            repo.path(),
+            Path::new("/workspace"),
+            WorkspaceAccess::ReadWrite,
+        )
+        .unwrap_err();
+    assert!(matches!(error, EngineError::UnsupportedGitLayout { .. }));
+    assert!(registry.is_symlink(), "no repair");
+    s.finish();
+}
+
 // ─── checkout name allocation (WI 0172) ─────────────────────────────────────
 
 mod checkout_allocation {
