@@ -17,17 +17,15 @@ use crate::support;
 use crate::support::protected_git::{self, Proof};
 use crate::support::protected_git_probe as probe;
 use awman::data::workspace::WorkspaceAccess;
-use awman::engine::container::options::{OverlayPermission, OverlaySpec};
 use awman::engine::container::ContainerRuntime;
 use std::sync::Arc;
 
-/// A shell image with Git and no entrypoint, owned by `cleanup`.
-fn git_shell_image(engine: &Engine<'_>, cleanup: &Cleanup<'_, '_>) -> String {
-    let git_image = super::git_image(engine);
+/// A shell image with the fixture's tools and no entrypoint, owned by `cleanup`.
+fn shell_image(engine: &Engine<'_>, cleanup: &Cleanup<'_, '_>, base: &str) -> String {
     let image = engine.unique_tag("awman-boundary-protected-git");
     let (dockerfile, context) = engine.write_context(
         "protected-git-shell",
-        &format!("FROM {git_image}\nENTRYPOINT []\n"),
+        &format!("FROM {base}\nENTRYPOINT []\n"),
     );
     cleanup.build_image(&image, &dockerfile, &context);
     image
@@ -37,7 +35,7 @@ fn with_proof(id: &'static str, prove: fn(&Proof<'_>)) {
     let mut sandbox = support::sandbox(id);
     let engine = Engine::grant(&mut sandbox);
     let images = Cleanup::new(&engine);
-    let image = git_shell_image(&engine, &images);
+    let image = shell_image(&engine, &images, &super::git_image(&engine));
     prove(&Proof {
         sandbox: engine.sandbox,
         runtime: Arc::new(ContainerRuntime::docker_in(engine.snapshot())),
@@ -121,16 +119,18 @@ fn the_docker_grant_reaches_the_daemon_only_when_granted_and_never_read_only() {
     );
     let engine = Engine::grant(&mut sandbox);
     let images = Cleanup::new(&engine);
-    let image = git_shell_image(&engine, &images);
+    // Run the CLI with its own loader and libraries. The host's Docker
+    // executable may be dynamically linked against a different libc.
+    let image = shell_image(
+        &engine,
+        &images,
+        "docker:28.5.1-cli@sha256:9190b0613792e658a7783cf14b2d5ace5941bb68ede7276922ea36ee457d76ad",
+    );
     let volume = Volume {
         engine: &engine,
         name: engine.unique_name("awman-boundary-docker-grant"),
     };
     engine.run_ok(&["volume", "create", &volume.name]);
-    // The host CLI, offered read-only to the guest as a client.
-    let cli_dir = engine.sandbox.root().join("docker-cli");
-    std::fs::create_dir_all(&cli_dir).unwrap();
-    std::fs::copy(&engine.docker.cli, cli_dir.join("docker")).unwrap();
     let runtime: Arc<dyn awman::engine::agent_runtime::AgentRuntimeEngine> =
         Arc::new(ContainerRuntime::docker_in(engine.snapshot()));
     let workspace = engine.sandbox.work().join("docker-grant");
@@ -147,17 +147,12 @@ fn the_docker_grant_reaches_the_daemon_only_when_granted_and_never_read_only() {
         let mut options =
             probe::launch_options(&runtime, &session, &image, access, script, false).unwrap();
         options.allow_docker = grant;
-        options.overlays.push(OverlaySpec {
-            host_path: cli_dir.clone(),
-            container_path: "/awman-test-cli".into(),
-            permission: OverlayPermission::ReadOnly,
-        });
         probe::start(&runtime, options)
     };
 
     let granted = format!(
         "test -S /var/run/docker.sock || exit 61\n\
-         /awman-test-cli/docker -H unix:///var/run/docker.sock volume inspect '{}' >/dev/null\n",
+         docker -H unix:///var/run/docker.sock volume inspect '{}' >/dev/null\n",
         volume.name
     );
     let execution = launch(&granted, true, WorkspaceAccess::ReadWrite)
@@ -168,7 +163,7 @@ fn the_docker_grant_reaches_the_daemon_only_when_granted_and_never_read_only() {
     ));
     assert!(
         code != 126 && code != 127,
-        "BLOCKED[docker]: the host docker CLI cannot run in the test image ({code}): {tail}"
+        "BLOCKED[docker]: the Docker CLI cannot run in the test image ({code}): {tail}"
     );
     assert_eq!(
         code, 0,
