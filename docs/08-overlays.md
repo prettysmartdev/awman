@@ -8,7 +8,7 @@ Overlays give agent containers access to host resources — directories, environ
 
 An overlay "opens a door" from the container into the host, mounting a directory, injecting an environment variable, or making a skill available. Unlike most container configurations, overlays from all sources are **additive** — your global config, per-repo config, `AWMAN_OVERLAYS` environment variable, `--overlay` flags, and per-step overlays all combine into a single final resource list.
 
-Overlays are expressed using a unified syntax that works anywhere: `dir()`, `ssh()`, `env()`, `skill()`, and `context()` expressions. No matter where you configure them — config file, environment variable, CLI flag, or workflow TOML — the syntax is consistent.
+Overlays are expressed using a unified syntax that works anywhere: `dir()`, `ssh()`, `docker()`, `env()`, `skill()`, and `context()` expressions. No matter where you configure them — config file, environment variable, CLI flag, or workflow TOML — the syntax is consistent.
 
 Work-server leases have a narrower overlay policy: `exec.overlays` may request
 `env(NAME)` and named `skill(name)` only; all other overlay kinds are refused.
@@ -47,6 +47,31 @@ dir(/shared/fixtures:/workspace/fixtures:rw)
 If the host path does not exist when you launch the session, awman exits with an error before launching any container — this catches typos and missing prerequisites (such as `~/.ssh`) early instead of letting Docker silently auto-create an empty mount source.
 
 `dir()` never mounts awman's own state: the config home (global configuration and the projects folder), the data home (approval, trust and lease records) or a directory that contains one, such as your home directory. The shared knowledge stores under `<awman home>/context/global` and `context/repo` are the exception, and project context stores are reached only through [`context(project)`](#contextproject-and-repository-context-in-a-project). In a named project, `dir()` also refuses credential stores (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.password-store`, `~/.docker`, `~/.kube` and similar); use `ssh()` or `env()` instead. The same checks apply to setup and teardown containers.
+
+### `docker()`
+
+Gives the agent the host Docker daemon by mounting its socket (`/var/run/docker.sock`, or the named pipe on Windows) into the container, so the agent can build and run containers itself. It replaces the removed `--allow-docker` flag.
+
+```sh
+awman chat --overlay 'docker()'
+awman exec workflow ./release.toml -o 'docker()'
+```
+
+Quote the expression in a shell: parentheses are shell syntax. `docker()` takes no arguments; `docker(/path)` or any other argument is refused with `invalid overlay spec 'docker(…)': docker() takes no arguments`, and a `dir()` overlay that names a Docker socket is still refused.
+
+**Expanded rights.** An agent with the Docker daemon can start containers with any host mount and so modify files outside its workspace, including other worktrees' Git metadata. The [worktree linkage protection](04-security-and-isolation.md#git-in-agent-containers) does not cover it. Before each agent that has the grant starts, awman prints:
+
+```
+awman warning: docker() gives the agent access to the host Docker daemon. It can start containers with additional host mounts and modify files outside this workspace, including other worktrees' Git metadata. Worktree mount protection does not cover this access.
+```
+
+The warning goes to stderr (status log in the TUI, a warning event over the API, prefixed with the step in workflows), appears once per agent however many places declared it, and is not hidden by `--json` or headless mode.
+
+**Where it takes effect.** Only you grant it: `--overlay`/`-o` on the command, `--set overlays=…`, `AWMAN_OVERLAYS`, or `overlays` in your global `~/.awman/config.json`. A grant applies to every agent in that command. In a repository's or project's config, a workflow file, a dynamic workflow or a squad task, `docker()` is only a request, so a cloned repository cannot give itself the Docker daemon. Without your grant the run continues without it and warns `docker() in <source> does not grant host Docker access; pass --overlay 'docker()' or set it in ~/.awman/config.json`. Work-server leases and worker-run workflows never accept it.
+
+**Refusals.** It is refused with `--read-only-workspace` (or a named project's `--plan`) because the daemon can write to the workspace, and on runtimes with no Docker bridge: Apple Containers, Docker Sandboxes and the builtin runtime, whichever source declared it.
+
+**Migrating from `--allow-docker`.** The flag is removed everywhere, including API requests. Using it fails before anything launches with `--allow-docker has been removed. Pass --overlay 'docker()' instead (or add "docker()" to `overlays` in ~/.awman/config.json).` Replace it in scripts, aliases and CI with `--overlay 'docker()'`, or add `"docker()"` to your global `overlays` if you always want it.
 
 ### `ssh()`
 
@@ -155,7 +180,7 @@ skill(lint), skill(review)
 
 awman delivers one skill per name. If two of the skills you request share a name, for example a hand-authored `review` and `skill(team)` where the `team` library also has a `review`, the launch goes ahead: awman delivers one and warns you which was left out. A skill you named beats one that arrived through `skill(*)` or a whole library, a hand-authored skill beats a library skill, and between two libraries the one whose name sorts first wins. A skill you request also replaces a same-named skill in the agent's own skills folder for that session, with a warning. See [Skill collisions and warnings](03-agent-sessions.md#skill-collisions-and-warnings).
 
-**Which skills a named project delivers.** A project launch delivers the skills of one selected setup source automatically: `<project>/.awman/skills` for project-owned setup, or a folder of the primary repository for primary-repository setup (`skills.setupDir`, then the folders the agent scans, then `.agents/skills`). Global skills are added only by `skill(*)` or a named `skill()`. A selected setup skill replaces the whole same-named global or library skill, helpers included, with a warning. A secondary repository is never selected as a source, but your repositories are mounted unchanged, so an agent may still discover skill folders in any of them. See [Skills in a project](03-agent-sessions.md#skills-in-a-project).
+**Which skills a named project delivers.** A project launch delivers the skills of one selected setup source automatically: `<project>/.awman/skills` for project-owned setup, or a folder of the primary repository for primary-repository setup (`skills.setupDir`, then the folders the agent scans, then `.agents/skills`). Global skills are added only by `skill(*)` or a named `skill()`. Only folders holding a `SKILL.md` count: a missing or empty setup folder contributes no skills and adds no mount, and adding a skill there turns automatic delivery on at the next launch. Explicit `skill()` requests for global and library skills work the same whether or not the project has any setup skills. A selected setup skill replaces the whole same-named global or library skill, helpers included, with a warning. A secondary repository is never selected as a source, but your repositories are mounted unchanged, so an agent may still discover skill folders in any of them. See [Skills in a project](03-agent-sessions.md#skills-in-a-project).
 
 A skill directory that is a link to somewhere outside `~/.awman/skills/` (or, for a library skill, outside that library) is refused rather than followed.
 
@@ -874,7 +899,7 @@ invalid overlay spec 'AWMAN_OVERLAYS: skill()': skill() requires an argument; us
 
 ### Removed forms
 
-The old object form, `{ "overlays": { "skills": true, "directories": [...] } }`, is a config parse error. Use the array form, `"overlays": ["skill(*)", "dir(...)"]`. The `skills()` expression is also gone (use `skill(*)`), and the old `envPassthrough` field is rejected as an unknown config key (the error points at `env()` overlay entries); use `env()` overlay expressions instead.
+The `--allow-docker` flag was removed in favour of `--overlay 'docker()'` (see [`docker()`](#docker)); passing it is a usage error that prints the replacement. The old object form, `{ "overlays": { "skills": true, "directories": [...] } }`, is a config parse error. Use the array form, `"overlays": ["skill(*)", "dir(...)"]`. The `skills()` expression is also gone (use `skill(*)`), and the old `envPassthrough` field is rejected as an unknown config key (the error points at `env()` overlay entries); use `env()` overlay expressions instead.
 
 ---
 
@@ -922,6 +947,7 @@ overlays = ["skill(review)"]
 
 ## Security considerations
 
+- `docker()` is the one overlay that reaches beyond the container's files: it hands the agent the host Docker daemon, which can modify anything outside the workspace. It warns before every launch and is granted only by you (see [`docker()`](#docker)).
 - All overlay mounts are printed in the full Docker command before each session — you always see exactly what is mounted.
 - `:ro` (read-only) prevents the agent from modifying the overlaid directory. Skills are always read-only.
 - Only use `:rw` when the task genuinely requires write access to that directory.
@@ -942,7 +968,7 @@ The [builtin microVM runtime](11-runtimes.md#builtin-microvm-experimental) resol
 - Nested destinations are mounted parent-first, so a mount inside another mount works.
 - `env()` overlays are set in the environment of the agent process.
 - Agent settings (the sanitized Claude, Antigravity, and other staged directories) and system-prompt files or directories are delivered the same way, through these mounts; their guest location comes from the imported image's `HOME`. A missing or non-absolute `HOME` in the image is refused.
-- A Unix socket, FIFO, or device node can never be an overlay source — only regular files and directories can be mounted — and `--allow-docker` is rejected.
+- A Unix socket, FIFO, or device node can never be an overlay source — only regular files and directories can be mounted — and `docker()` is rejected.
 
 Mounts appear in the VM owned by the image's `USER`. If the image declares a named user (as the awman templates do), awman resolves it to a numeric id from the image's own `/etc/passwd` and `/etc/group`, and refuses to launch if it can't. See [Parity limits](11-runtimes.md#parity-limits-versus-docker-and-apple-containers) for what differs from Docker.
 

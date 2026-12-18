@@ -54,6 +54,9 @@ const PARENT_IDENTITY: &str = "Parent Checkout Identity";
 /// A runtime the prerequisite checkpoints must never launch on.
 struct InertRuntime;
 impl AgentRuntimeEngine for InertRuntime {
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn probe_agent_cli_version(
         &self,
         _: &str,
@@ -345,9 +348,9 @@ impl WorkflowPrerequisiteFrontend for Recorder {
         &mut self,
         report: &awman::data::workflow_prerequisites::WorkflowPrerequisiteReport,
         _: awman::command::commands::workflow_prerequisites::PrerequisiteReportNext,
-    ) -> Result<(), CommandError> {
+    ) -> Result<awman::data::naming_review::PrerequisiteReviewDecision, CommandError> {
         self.reports.push(report.clone());
-        Ok(())
+        Ok(awman::data::naming_review::PrerequisiteReviewDecision::Continue)
     }
     fn ask_prerequisite_identity(
         &mut self,
@@ -479,7 +482,7 @@ impl WorkflowPrerequisiteFrontend for SharedRecorder {
         &mut self,
         report: &awman::data::workflow_prerequisites::WorkflowPrerequisiteReport,
         next: awman::command::commands::workflow_prerequisites::PrerequisiteReportNext,
-    ) -> Result<(), CommandError> {
+    ) -> Result<awman::data::naming_review::PrerequisiteReviewDecision, CommandError> {
         self.0
             .lock()
             .unwrap()
@@ -1191,9 +1194,14 @@ async fn generated_directory_workflow_reaches_teardown_without_prerequisite_warn
         .enumerate()
     {
         std::fs::create_dir_all(root.join(".awman")).unwrap();
-        // The session uses the canonical workspace path. On Windows that has
-        // an extended-length prefix, so fake CLI rules must use it too.
         let root = std::fs::canonicalize(root).unwrap();
+        // Match Docker exec's guest working directory. Windows drive paths
+        // are used only on the source side of a Linux workspace mount.
+        let guest_workdir = if cfg!(windows) {
+            awman::data::workspace::WORKSPACE_GUEST_PATH.to_owned()
+        } else {
+            root.display().to_string()
+        };
         std::fs::write(root.join(".awman/Dockerfile.codex"), "FROM scratch\n").unwrap();
         let before_calls = docker.calls().len();
         let plan = TaskPrerequisitePlan::captured(root.clone(), MountScope::Directory);
@@ -1236,7 +1244,7 @@ abort_on_failure = false
             for step in generated.teardown.iter().skip(2) {
                 let (script, env) =
                     awman::engine::workflow::step_commands::teardown_step_to_shell(&step.step);
-                let mut args = vec!["exec".to_string(), "-w".into(), root.display().to_string()];
+                let mut args = vec!["exec".to_string(), "-w".into(), guest_workdir.clone()];
                 for (name, value) in env.unwrap_or_default() {
                     args.extend(["-e".into(), format!("{name}={value}")]);
                 }

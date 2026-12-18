@@ -115,6 +115,7 @@ impl PrerequisitePreflightOptions {
 pub struct PrerequisitePreflight {
     options: PrerequisitePreflightOptions,
     sources: PreflightSources,
+    defer_tools: bool,
 }
 
 impl PrerequisitePreflight {
@@ -141,7 +142,16 @@ impl PrerequisitePreflight {
         {
             options.policy.ssh.use_ = CredentialUse::Deny;
         }
-        Self { options, sources }
+        Self {
+            options,
+            sources,
+            defer_tools: false,
+        }
+    }
+
+    /// During naming review even a disposable probe container must wait.
+    pub fn defer_phase_tools(&mut self) {
+        self.defer_tools = true;
     }
 
     fn repo(&self) -> &Path {
@@ -171,6 +181,7 @@ impl PrerequisitePreflight {
             checks: vec![],
             advisories: self.options.prerequisites.advisories.clone(),
             notes: self.options.notes.clone(),
+            naming: None,
         };
         let redaction = RedactionSet::new();
         if let Some(grants) = &self.options.existing_grants {
@@ -469,6 +480,7 @@ impl PrerequisitePreflight {
                 .collect(),
             advisories: vec![],
             notes: vec![],
+            naming: report.naming.clone(),
         })
     }
 }

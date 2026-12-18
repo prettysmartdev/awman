@@ -5,7 +5,7 @@
 //! `exec.read_only` all end here. This module decides:
 //!
 //! - whether the run may start at all (the preflight: the runtime must
-//!   enforce a read-only mount, and `--allow-docker` is refused with it),
+//!   enforce a read-only mount, and `docker()` is refused with it),
 //! - which agent engine launches the agent (a read-only clone; never a
 //!   writable one when a lease already asked for read-only),
 //! - the one system-prompt section that tells the agent where it may write,
@@ -26,9 +26,9 @@ use crate::engine::agent_runtime::AgentRuntimeEngine;
 use crate::engine::container::options::OverlayPermission;
 use crate::engine::overlay::ContextOverlay;
 
-/// Why `--allow-docker` is refused with a read-only workspace.
+/// Why `docker()` is refused with a read-only workspace.
 pub const ALLOW_DOCKER_REASON: &str =
-    "--allow-docker gives the agent the host Docker daemon, which can write to the workspace";
+    "docker() gives the agent the host Docker daemon, which can write to the workspace";
 
 /// Why `exec workflow --read-only-workspace` is refused with `--dynamic`.
 pub const DYNAMIC_REASON: &str = "--dynamic generates its workflow at run time, so its steps cannot be checked before the run; mark individual steps read_only_workspace = true in a workflow file instead";
@@ -43,7 +43,7 @@ pub const SETUP_TEARDOWN_REFUSAL: &str = "--read-only-workspace cannot be used w
 /// `ReadWrite` always passes. `ReadOnly` fails with
 /// [`CommandError::ReadOnlyWorkspaceUnsupported`] on a runtime whose
 /// capabilities say it cannot mount the workspace read-only, and with
-/// [`CommandError::InvalidFlagValue`] when `--allow-docker` is also set.
+/// [`CommandError::InvalidFlagValue`] when `docker()` is also set.
 pub fn preflight_workspace_access(
     access: WorkspaceAccess,
     allow_docker: bool,
@@ -59,7 +59,7 @@ pub fn preflight_workspace_access(
 
 /// The one mount-access step: the access a launch really gets
 /// ([`effective_access`]: read-only when the engine already is), refused
-/// when the runtime or `--allow-docker` cannot honour it
+/// when the runtime or `docker()` cannot honour it
 /// ([`preflight_workspace_access`]). Every launch runs it before its trust
 /// question, and its result is the `AgentPolicyRequest::workspace_access`
 /// the policy step reports; nothing else decides a launch's access.
@@ -80,6 +80,7 @@ pub fn admit_workspace_access(
 pub fn require_runtime_hosts(
     session: &crate::data::session::Session,
     worktree: bool,
+    access: WorkspaceAccess,
     runtime: &dyn AgentRuntimeEngine,
 ) -> Result<(), CommandError> {
     let caps = runtime.capabilities();
@@ -93,6 +94,39 @@ pub fn require_runtime_hosts(
         return Err(CommandError::WorktreeGitMountUnsupported {
             runtime: runtime.display_name().into(),
         });
+    }
+    // Classify only the already-authorized roots here. No Git process,
+    // registry creation, source repair or additional mount grant occurs.
+    let check =
+        |authority: &crate::data::mount_authority::MountAuthority| -> Result<(), CommandError> {
+            if let Some(layout) = crate::data::git_layout::ProtectedGitLayout::inspect(
+                authority.root(),
+                authority.git_dirs(),
+            )
+            .map_err(crate::engine::error::EngineError::from)?
+            {
+                if !access.is_read_only() && !runtime.protected_git_view() {
+                    return Err(
+                        crate::engine::error::EngineError::ProtectedGitViewUnsupported {
+                            runtime: runtime.display_name().into(),
+                            path: layout.checkout_root().into(),
+                        }
+                        .into(),
+                    );
+                }
+            }
+            Ok(())
+        };
+    if let Some(pin) = session.project() {
+        for binding in &pin.bindings {
+            check(&binding.authority)?;
+        }
+    } else if let crate::data::session::SessionMountAuthority::Granted(authority) =
+        session.mount_authority()
+    {
+        if authority.root().exists() {
+            check(authority)?;
+        }
     }
     Ok(())
 }

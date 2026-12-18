@@ -122,11 +122,28 @@ pub fn render_startup_error(matches: ArgMatches, error: CommandError) -> ExitCod
 
 fn render_error_for_mode(error: &CommandError, json: bool) -> ExitCode {
     if json {
-        println!("{}", serde_json::json!({ "error": format_error(error) }));
+        println!(
+            "{}",
+            error_json(&format_error(error), error.code(), error.details().as_ref())
+        );
         ExitCode::from(error_exit_code(error))
     } else {
         render_error(error)
     }
+}
+
+/// Structured reports are additive; ordinary errors retain their existing envelope.
+pub(crate) fn error_json(
+    message: &str,
+    code: &str,
+    details: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({"error": message});
+    if let Some(details) = details {
+        body["code"] = code.into();
+        body["details"] = details.clone();
+    }
+    body
 }
 
 /// True for the TTY form of a bare command that has a TUI form, which main.rs
@@ -207,6 +224,11 @@ fn outcome_exit_code(outcome: &CommandOutcome) -> u8 {
 /// process exit code.
 fn render_error(err: &CommandError) -> ExitCode {
     eprintln!("{}", format_error(err));
+    if let Some(observed) =
+        crate::frontend::host_settings::observations(err.code(), err.details().as_ref())
+    {
+        eprintln!("{observed}");
+    }
     ExitCode::from(error_exit_code(err))
 }
 
@@ -225,3 +247,48 @@ pub(crate) fn error_exit_code(err: &CommandError) -> u8 {
 
 #[cfg(test)]
 mod wait_failure_tests;
+
+#[cfg(test)]
+mod host_settings_error_contracts {
+    #[test]
+    fn local_and_relay_structured_errors_share_the_additive_json_envelope() {
+        let details = serde_json::json!({"agent":"codex", "root":".codex", "observations_complete":false, "observed_bytes":6000, "observed_entries":3});
+        let error =
+            crate::command::error::CommandError::Relayed(crate::command::error::RelayedError {
+                code: "host_settings_budget_exceeded".into(),
+                exit_code: 2,
+                message: "copy refused".into(),
+                details: Some(details.clone()),
+            });
+        let local = super::error_json(
+            &super::format_error(&error),
+            error.code(),
+            error.details().as_ref(),
+        );
+        let wire = crate::command::instance::relay::command_result_wire(&Err(error));
+        let remote = wire.error.unwrap();
+        let relayed = super::error_json(
+            &super::format_error_text(&remote.code, &remote.message),
+            &remote.code,
+            remote.details.as_ref(),
+        );
+        assert_eq!(local, relayed);
+        assert_eq!(local["details"], details);
+        assert_eq!(local["code"], "host_settings_budget_exceeded");
+        let observed =
+            crate::frontend::host_settings::observations(&remote.code, remote.details.as_ref())
+                .unwrap();
+        assert!(observed.contains("partial; lower bounds"));
+        assert!(observed.contains("at least 5.9 KiB in 3 entries"));
+        let mut complete = details.clone();
+        complete["observations_complete"] = true.into();
+        let observed =
+            crate::frontend::host_settings::observations(&remote.code, Some(&complete)).unwrap();
+        assert!(observed.contains("Observed (complete)"));
+        assert!(!observed.contains("at least"));
+        assert_eq!(
+            super::error_json("other failure", "other", None),
+            serde_json::json!({"error":"other failure"})
+        );
+    }
+}

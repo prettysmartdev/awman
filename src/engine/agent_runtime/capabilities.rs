@@ -51,6 +51,11 @@ pub struct Capabilities {
     pub reports_resource_stats: bool,
 }
 
+// The protected Git view (WI 0148) is reported by
+// `AgentRuntimeEngine::protected_git_view`, not by a field here: it is a
+// property of each backend's mount implementation and is never inferred from
+// `arbitrary_host_mounts` or `read_only_workspace`.
+
 impl Capabilities {
     /// Complete project mounts, cwd and access are supported by container backends.
     pub fn project_workspace(&self) -> bool {

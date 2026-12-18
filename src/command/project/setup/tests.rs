@@ -166,6 +166,9 @@ struct Runtime {
     failure: Mutex<Option<SessionFailure>>,
 }
 impl AgentRuntimeEngine for Runtime {
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn remove_agent_checked(
         &self,
         handle: &crate::data::session::AgentHandle,
@@ -492,6 +495,8 @@ fn world_for_setup(
     setup_source: SetupSource,
 ) -> World {
     let s = crate::data::project::testing::sandbox(TestCase::component(name));
+    #[cfg(windows)]
+    crate::engine::git::transport::install_windows_spawn(awman_host_shims::spawn_git);
     ConfigTree::new()
         .global(serde_json::json!({"agents": {"auth": {"refresh": {"enabled": false}}}}))
         .write(&s, None);

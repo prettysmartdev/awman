@@ -109,12 +109,18 @@ impl Live {
                 "agents": {"auth": {"refresh": {"enabled": false}}}
             }))
             .write(&s, None);
-        let workspace = RepoBuilder::new(&s, "workspace")
-            .file("README.md", "awman sbx boundary workspace\n")
-            .init()
-            .path()
-            .canonicalize()
-            .unwrap();
+        // A plain directory: Docker Sandboxes cannot build the protected Git
+        // view (WI 0148) and refuses a writable Git checkout, which
+        // `a_writable_git_checkout_is_refused_before_any_sandbox_is_created`
+        // proves separately.
+        let workspace = s.work().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join("README.md"),
+            "awman sbx boundary workspace\n",
+        )
+        .unwrap();
+        let workspace = workspace.canonicalize().unwrap();
         let evidence = json!({
             "schema": 1,
             "test": test,
@@ -757,6 +763,12 @@ fn a_named_project_is_refused_before_any_sandbox_is_created() {
     let git = GitEngine::with_env(env.clone());
     let store = ProjectStore::from_env(&env).unwrap();
     let before = live.listed();
+    let first = RepoBuilder::new(live.s(), "first")
+        .file("README.md", "first repository\n")
+        .init()
+        .path()
+        .canonicalize()
+        .unwrap();
     let second = RepoBuilder::new(live.s(), "second")
         .file("README.md", "second repository\n")
         .init()
@@ -766,7 +778,7 @@ fn a_named_project_is_refused_before_any_sandbox_is_created() {
     let record = ProjectOperations::new(&store, &git, &env, BindingAuthorizer::LocalOwner)
         .create(&ProjectDraft {
             name: "Refused".into(),
-            repos: [live.workspace.clone(), second]
+            repos: [first.clone(), second]
                 .into_iter()
                 .map(|path| RepoDraft {
                     slug: None,
@@ -790,8 +802,8 @@ fn a_named_project_is_refused_before_any_sandbox_is_created() {
         )
         .unwrap();
     let mut session = Session::open_at_git_root(
-        live.workspace.clone(),
-        live.workspace.clone(),
+        first.clone(),
+        first.clone(),
         SessionOpenOptions {
             env: Some(env.clone()),
             ..Default::default()
@@ -820,6 +832,75 @@ fn a_named_project_is_refused_before_any_sandbox_is_created() {
         "{refused:?}"
     );
     assert_eq!(live.listed(), before, "a sandbox was created");
+    live.finish();
+}
+
+/// WI 0148 (D3): Docker Sandboxes cannot nest the protected Git view, so a
+/// writable main checkout and a writable linked worktree are refused by the
+/// engine's plan admission and again by the final sandbox option check,
+/// before any sandbox exists. The Git metadata is untouched.
+#[test]
+fn a_writable_git_checkout_is_refused_before_any_sandbox_is_created() {
+    use awman::data::workspace::WorkspaceAccess;
+    use awman::engine::agent::AgentEngine;
+    use awman::engine::error::EngineError;
+    use awman::engine::overlay::OverlayEngine;
+    use awman::engine::sandbox::options::ResolvedSandboxOptions;
+    use awman::engine::sandbox::SandboxRuntime;
+    use support::protected_git_probe as probe;
+    let live = Live::new("sbx::a_writable_git_checkout_is_refused_before_any_sandbox_is_created");
+    let env = support::env_snapshot(live.s());
+    let before = live.listed();
+    let repo = RepoBuilder::new(live.s(), "checkout")
+        .file("README.md", "checkout\n")
+        .init();
+    let linked = repo.worktree("checkout-linked", "linked-branch");
+    let mut snapshot = probe::Snapshot::default();
+    snapshot.add(&repo.path().join(".git"), true);
+    snapshot.add(&linked.join(".git"), false);
+    let runtime: std::sync::Arc<dyn awman::engine::agent_runtime::AgentRuntimeEngine> =
+        std::sync::Arc::new(
+            SandboxRuntime::dsbx_in(env.clone())
+                .unwrap_or_else(|e| panic!("the sandbox runtime was refused: {e}")),
+        );
+    let main = probe::main_session(&env, repo.path());
+    let linked_session = probe::linked_session(&main, &linked);
+    for (what, session) in [("main", &main), ("linked", &linked_session)] {
+        let engine = AgentEngine::new(
+            std::sync::Arc::new(OverlayEngine::new(session).unwrap()),
+            runtime.clone(),
+        );
+        let refused = engine.protected_workspace_options(
+            session,
+            std::path::Path::new(probe::WORKSPACE),
+            WorkspaceAccess::ReadWrite,
+        );
+        assert!(
+            matches!(
+                refused,
+                Err(EngineError::ProtectedGitViewUnsupported { .. })
+            ),
+            "{what}: {:?}",
+            refused.err()
+        );
+        let final_check = ResolvedSandboxOptions {
+            workspace_dir: session.git_root().to_path_buf(),
+            host_env: Some(env.clone()),
+            ..Default::default()
+        }
+        .validate_git_view();
+        assert!(
+            matches!(
+                final_check,
+                Err(EngineError::ProtectedGitViewUnsupported { .. })
+            ),
+            "{what}: {final_check:?}"
+        );
+    }
+    assert_eq!(live.listed(), before, "a sandbox was created");
+    let diff = snapshot.differences(&snapshot.again());
+    assert!(diff.is_empty(), "{diff:?}");
+    drop(repo);
     live.finish();
 }
 

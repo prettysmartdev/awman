@@ -183,6 +183,7 @@ fn phase_launch_contract_carries_grace_and_spooled_transcript() {
     let settings = crate::data::config::builtin_launch::BuiltinLaunchSettings::default();
     let env = Default::default();
     let spec = PhaseStepContainerSpec {
+        private_git: None,
         builtin_launch: Some(&settings),
         image: "fixture",
         workdir: &s.work(),
@@ -386,6 +387,7 @@ fn project_translation_preserves_all_mounts_cwd_and_read_only_access() {
     assert!(duplicate.check().is_err());
     let vars = std::collections::HashMap::new();
     let spec = PhaseStepContainerSpec {
+        private_git: None,
         image: "fixture",
         workdir: view.cwd(),
         overlays: &[],

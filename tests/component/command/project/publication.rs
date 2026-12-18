@@ -158,7 +158,7 @@ fn separate_push_and_pr_grants_for_one_binding_match_the_operation() {
 
 #[test]
 fn denied_publication_keeps_an_unchanged_checkout_available_for_retry() {
-    use awman::command::commands::worktree_lifecycle::{ProjectWorktreePlan, WorktreeName};
+    use awman::command::commands::worktree_lifecycle::ProjectWorktreePlan;
     use awman::data::{message::RecordingMessageSink, workspace::WorkspaceAccess};
     use std::sync::Arc;
     let s = crate::support::sandbox("command::project::publication::denied_publication_keeps_an_unchanged_checkout_available_for_retry");
@@ -168,20 +168,18 @@ fn denied_publication_keeps_an_unchanged_checkout_available_for_retry() {
         git.clone(),
         &f.pin,
         uuid::Uuid::new_v4(),
-        &WorktreeName::Workflow("publish-retry".into()),
+        &awman::command::commands::checkout_naming::CheckoutNameInputs::workflow(
+            None,
+            std::path::Path::new("publish-retry"),
+            Default::default(),
+        ),
         WorkspaceAccess::ReadWrite,
     )
     .and_then(ProjectWorktreePlan::lease)
     .unwrap();
-    let primary = set.primary_lifecycle().unwrap();
+    let mut primary = set.primary_lifecycle().unwrap();
     let mut sink = RecordingMessageSink::new();
-    git.create_worktree_logged(
-        &f.pin.primary_binding().host_root,
-        primary.worktree_path(),
-        primary.branch(),
-        &mut sink,
-    )
-    .unwrap();
+    primary.allocate(&mut sink).unwrap();
     let checkouts = set
         .after_primary(primary.worktree_path().to_path_buf(), true, &mut sink)
         .unwrap();

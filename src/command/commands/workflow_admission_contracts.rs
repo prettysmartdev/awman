@@ -86,6 +86,7 @@ fn flags(
         on_existing_worktree: None,
         prerequisites: Default::default(),
         squad_task_prerequisites: None,
+        overlay_source: crate::data::config::overlays::OverlaySource::Cli,
     }
 }
 

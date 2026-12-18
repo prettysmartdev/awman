@@ -16,74 +16,85 @@ pub(crate) fn render_text_input(
     area: Rect,
     frame: &mut Frame,
 ) {
-    // Layout: prompt (multi-line) + spacer + bordered input + spacer +
-    // hint row. Width grows with terminal but caps at 80.
-    //
-    // The height is the sum of exactly those rows: `prompt_lines`
-    // + 1 spacer + 3 (the bordered input) + 1 spacer + 1 hint = the
-    // inner height, plus 4 for the frame's borders and padding. It was
-    // one row short, so the `[Enter] submit / [Esc] cancel` hint fell
-    // outside the dialog and never rendered at all — the one modal in
-    // the task interview with no visible key bindings.
-    let prompt_lines = prompt.lines().count() as u16;
-    let dialog_h = prompt_lines + 10;
-    let dialog_w = (area.width.saturating_sub(8)).clamp(50, 80);
-    let dialog_area = dialogs::centered_fixed(dialog_w, dialog_h, area);
-    let inner = dialogs::render_dialog_frame(title, Color::Cyan, dialog_area, frame);
-    let prompt_area = Rect {
-        height: prompt_lines,
-        ..inner
-    };
+    use crate::frontend::render_helpers::{terminal_safe_line, terminal_safe_text};
+    let dialog_w = area.width.min(84);
+    let prompt = terminal_safe_text(prompt);
+    let prompt_lines =
+        super::review::prose_rows(&prompt, dialog_w.saturating_sub(4).max(1) as usize);
+    let dialog_h = (prompt_lines.len().min(u16::MAX as usize) as u16)
+        .saturating_add(9)
+        .min(area.height);
+    let inner = dialogs::render_dialog_frame(
+        &terminal_safe_line(title),
+        Color::Cyan,
+        dialogs::centered_fixed(dialog_w, dialog_h, area),
+        frame,
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let hint_h = u16::from(inner.height > 1);
+    let input_h = if inner.height >= 5 { 3 } else { 1 };
+    let prompt_h = inner.height.saturating_sub(hint_h + input_h);
     frame.render_widget(
-        Paragraph::new(prompt).style(Style::default().fg(Color::Gray)),
-        prompt_area,
+        Paragraph::new(prompt_lines.join("\n")).style(Style::default().fg(Color::Gray)),
+        Rect {
+            height: prompt_h,
+            ..inner
+        },
     );
     let input_area = Rect {
-        y: inner.y + prompt_lines + 1,
-        height: 3,
+        y: inner.y + prompt_h,
+        height: input_h,
         ..inner
     };
-    let input_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
-    let input_inner = input_block.inner(input_area);
-    frame.render_widget(input_block, input_area);
-    let display_text: String = editor
-        .text
-        .chars()
-        .take(input_inner.width as usize)
-        .collect();
+    let input_inner = if input_h == 3 {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Cyan));
+        let rect = block.inner(input_area);
+        frame.render_widget(block, input_area);
+        rect
+    } else {
+        input_area
+    };
+    // Keep the editing cursor visible when retained/rejected text exceeds the field width.
+    let before = terminal_safe_line(&editor.text[..editor.cursor]);
+    let mut offset = 0;
+    let mut cursor_w = unicode_width::UnicodeWidthStr::width(before.as_str());
+    for ch in before.chars() {
+        if cursor_w < input_inner.width as usize {
+            break;
+        }
+        cursor_w = cursor_w.saturating_sub(unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0));
+        offset += ch.len_utf8();
+    }
+    let safe = terminal_safe_line(&editor.text);
+    let visible = safe.get(offset..).unwrap_or_default();
     frame.render_widget(
-        Paragraph::new(display_text).style(Style::default().fg(Color::White)),
+        Paragraph::new(visible).style(Style::default().fg(Color::White)),
         input_inner,
     );
-    // Hint row below the input.
-    let hint_y = input_area.y + input_area.height + 1;
-    if hint_y < inner.y + inner.height {
-        let hint_area = Rect {
-            y: hint_y,
-            height: 1,
-            ..inner
-        };
-        // The New Tab dialog is the one place `Ctrl-S` opens the
-        // squad tab (see the key handler's intercept, keyed off the
-        // same title), so it is the one place the hint row says so.
+    if hint_h > 0 {
         let hint = if title == dialogs::NEW_TAB_DIALOG_TITLE {
-            "  [Enter] submit   [Esc] cancel   [Ctrl+S] open squad"
+            "[Enter] submit  [Esc] cancel  [Ctrl+S] open squad"
         } else {
-            "  [Enter] submit   [Esc] cancel"
+            "[Enter] submit  [Esc] cancel  [Ctrl-C] interrupt"
         };
         frame.render_widget(
             Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)),
-            hint_area,
+            Rect {
+                y: inner.y + inner.height - 1,
+                height: 1,
+                ..inner
+            },
         );
     }
-    let text_before_cursor = &editor.text[..editor.cursor];
-    let cursor_display_w = unicode_width::UnicodeWidthStr::width(text_before_cursor) as u16;
-    let cursor_x = input_inner.x + cursor_display_w.min(input_inner.width.saturating_sub(1));
-    let cursor_y = input_inner.y;
-    if cursor_x < input_inner.x + input_inner.width {
-        frame.set_cursor_position(Position::new(cursor_x, cursor_y));
+    if input_inner.width > 0 && input_inner.height > 0 {
+        frame.set_cursor_position(Position::new(
+            input_inner.x + (cursor_w as u16).min(input_inner.width - 1),
+            input_inner.y,
+        ));
     }
 }
 

@@ -22,6 +22,7 @@ mod chat;
 mod clean;
 mod daemon;
 mod exec_workflow;
+mod host_settings_recovery;
 mod init;
 // WI 0118: project management rendering.
 mod project;

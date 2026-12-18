@@ -153,6 +153,7 @@ pub trait PullHandle: Send + Sync {
         &self,
         _item_id: &str,
         _server: Option<&str>,
+        _defer_images: bool,
     ) -> Result<crate::command::worker::tui_host::ForegroundPick, WorkerError> {
         Err(WorkerError::PullDisabled(
             "foreground hosting is unavailable".into(),
@@ -176,7 +177,9 @@ pub trait PullHandle: Send + Sync {
         &self,
         _id: &LeaseId,
         _workdir: std::path::PathBuf,
-    ) -> Result<crate::command::worker::tui_host::ForegroundPick, WorkerError> {
+        _choice: crate::data::worker::queue::CheckoutChoice,
+        _names: Option<crate::data::worker::queue::ReviewedCheckout>,
+    ) -> Result<Option<crate::command::worker::tui_host::ForegroundPick>, WorkerError> {
         Err(WorkerError::LeaseNotFound)
     }
     async fn foreground_result(
@@ -316,8 +319,18 @@ pub async fn queue_prepare_foreground(
     item: &str,
     server: Option<&str>,
 ) -> Result<crate::command::worker::tui_host::ForegroundPick, WorkerError> {
+    prepare_foreground(api, item, server, false).await
+}
+pub async fn prepare_foreground(
+    api: &DaemonApi,
+    item: &str,
+    server: Option<&str>,
+    defer_images: bool,
+) -> Result<crate::command::worker::tui_host::ForegroundPick, WorkerError> {
     known_server(api, server)?;
-    handle(api)?.prepare_foreground(item, server).await
+    handle(api)?
+        .prepare_foreground(item, server, defer_images)
+        .await
 }
 pub async fn foreground_events(
     api: &DaemonApi,
@@ -345,11 +358,13 @@ pub async fn foreground_checkout(
     api: &DaemonApi,
     id: &LeaseId,
     workdir: std::path::PathBuf,
-) -> Result<crate::command::worker::tui_host::ForegroundPick, WorkerError> {
+    choice: crate::data::worker::queue::CheckoutChoice,
+    names: Option<crate::data::worker::queue::ReviewedCheckout>,
+) -> Result<Option<crate::command::worker::tui_host::ForegroundPick>, WorkerError> {
     api.pull
         .as_deref()
         .ok_or_else(|| WorkerError::PullDisabled("worker stopped".into()))?
-        .foreground_checkout(id, workdir)
+        .foreground_checkout(id, workdir, choice, names)
         .await
 }
 pub async fn foreground_result(

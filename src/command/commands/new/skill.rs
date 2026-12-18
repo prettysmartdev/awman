@@ -11,6 +11,28 @@ pub(super) async fn run(
     f: NewSkillFlags,
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<NewOutcome, CommandError> {
+    // Also keep typed command callers on the catalogue's conflict contract.
+    if f.project {
+        for (flag, supplied) in [
+            ("global", f.global),
+            ("pull", f.pull.is_some()),
+            ("pull-all", f.pull_all),
+            ("subdir", f.subdir.is_some()),
+        ] {
+            if supplied {
+                return Err(CommandError::mutually_exclusive(
+                    &["new", "skill"],
+                    "project",
+                    flag,
+                ));
+            }
+        }
+    }
+    let project_scope = if f.project {
+        Some(crate::command::project::authoring::require_project_skill_scope(&command.session)?)
+    } else {
+        None
+    };
     Ok({
         if f.pull_all {
             let skill_dirs = match SkillDirs::from_env(command.session.env(), None) {
@@ -133,6 +155,13 @@ pub(super) async fn run(
             // Admit the launch before any question, and before the seed
             // exists (WI 0118): nothing it decides depends on the answers.
             let prepared = prepare_new(command, "new skill", f.global, frontend).await?;
+            if let Some(scope) = &project_scope {
+                // Admission re-reads the project under its use and writable
+                // setup leases. Keep that admission through writing/authoring.
+                if prepared.project.as_ref().map(|p| p.setup_root()) != Some(scope) {
+                    return Err(CommandError::ProjectPlanMissing);
+                }
+            }
             let headless = command.modes.non_interactive;
             let title = f.input.title(headless, || frontend.ask_skill_name())?;
             // Refuse a name that is too long before asking anything else.
@@ -146,10 +175,16 @@ pub(super) async fn run(
             }
             let summary = f.input.summary(headless, || frontend.ask_skill_summary())?;
             // Author into the same folder this agent selects for delivery.
-            let setup = crate::command::project::authoring::authoring_setup_root(&command.session);
+            let setup = project_scope.unwrap_or_else(|| {
+                crate::command::project::authoring::authoring_setup_root(&command.session)
+            });
             let dirs = SkillDirs::from_setup_root(command.session.env(), &setup)?;
             let dir = if f.global {
                 dirs.global_dir().into()
+            } else if f.project {
+                // An explicit assertion always targets this project-owned
+                // root, even when it has no active skills for delivery yet.
+                setup.skills_dir()
             } else if command.session.project().is_some() {
                 crate::command::project::skills::selection(
                     &command.session,
@@ -171,6 +206,14 @@ pub(super) async fn run(
             } else {
                 setup.path().to_path_buf()
             };
+            if f.project {
+                prepared
+                    .project
+                    .as_ref()
+                    .ok_or(CommandError::ProjectPlanMissing)?
+                    .revalidate(&command.session)
+                    .await?;
+            }
             require_destination(&prepared, f.global, &path, "new skill", frontend)?;
             let created_dirs = missing_dirs(&dir);
             write_seed(&root, &path, &seed)?;

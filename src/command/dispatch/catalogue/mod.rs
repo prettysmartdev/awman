@@ -25,8 +25,10 @@ pub enum FrontendVisibility {
 /// The kind of value a flag accepts.
 #[derive(Debug, Clone, Copy)]
 pub enum FlagKind {
-    /// `--foo` (presence-only).
+    /// `--foo`; legacy raw callers also accept inline boolean values.
     Bool,
+    /// `--foo` only, refusing inline values on every projection.
+    PresenceBool,
     /// `--foo NAME` required string.
     String,
     /// `--foo NAME` optional string.
@@ -752,6 +754,13 @@ impl CommandCatalogue {
         REPLACED_FLAGS.iter().find(|spec| spec.name == name)
     }
 
+    pub(crate) fn removed_flag_message(&self, name: &str) -> Option<String> {
+        REMOVED_FLAGS
+            .iter()
+            .find(|spec| spec.name.strip_prefix("--") == Some(name))
+            .map(|spec| format!("{} has been removed. {}", spec.name, spec.hint))
+    }
+
     /// Resolve the command path at the front of a CLI argv (global flags may
     /// precede it) and parse the rest with the shared parser, reporting only
     /// a replaced flag. Every other error is left for clap to render.
@@ -769,7 +778,7 @@ impl CommandCatalogue {
                     break;
                 };
                 idx += 1;
-                if !inline && !matches!(global.kind, FlagKind::Bool) {
+                if !inline && !matches!(global.kind, FlagKind::Bool | FlagKind::PresenceBool) {
                     idx += 1;
                 }
                 continue;
@@ -989,6 +998,10 @@ const SESSION_KIND_FLAG_VALUES: &[&str] = &["local", "remote"];
 /// before clap parsing so retired flags yield a migration hint. Add an entry
 /// here when a flag is dropped; `main.rs` needs no changes.
 const REMOVED_FLAGS: &[RemovedFlagSpec] = &[
+    RemovedFlagSpec {
+        name: "--allow-docker",
+        hint: "Pass `--overlay 'docker()'` instead (or add \"docker()\" to `overlays` in ~/.awman/config.json). See `docs/08-overlays.md`.",
+    },
     // WI-0082: `--mount-ssh` was removed in favour of `--overlay ssh()`.
     RemovedFlagSpec {
         name: "--mount-ssh",

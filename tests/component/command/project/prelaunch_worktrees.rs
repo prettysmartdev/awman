@@ -227,6 +227,9 @@ impl FailingRuntime {
 }
 
 impl AgentRuntimeEngine for FailingRuntime {
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn probe_agent_cli_version(
         &self,
         _: &str,
@@ -506,6 +509,19 @@ async fn chat_late_launch_failure_removes_only_this_attempts_unused_worktrees() 
     assert_eq!(linked(&git, &f, 0), 0);
     assert_eq!(linked(&git, &f, 1), 1);
     assert!(!git.branch_exists(&root(&f, 0), "topic"));
+    let allocations =
+        awman::data::checkout_allocation::CheckoutAllocationStore::from_env(&f.env).unwrap();
+    for binding in &f.pin.bindings {
+        let mut files = std::fs::read_dir(allocations.repo_dir(&binding.host_root)).unwrap();
+        assert!(
+            files.all(|entry| entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_none_or(|ext| ext != "json")),
+            "unused checkouts must also release their allocation records"
+        );
+    }
     assert!(other.join("package.json").is_file());
     assert!(git.branch_exists(&root(&f, 1), "unrelated"));
     assert!(!output.contains(&other.display().to_string()), "{output}");
@@ -882,6 +898,7 @@ fn workflow_flags(workflow: &Path) -> ExecWorkflowCommandFlags {
         on_existing_worktree: None,
         prerequisites: Box::new(PrerequisiteFlags::default()),
         squad_task_prerequisites: None,
+        overlay_source: awman::data::config::overlays::OverlaySource::Cli,
     }
 }
 
@@ -1690,3 +1707,4 @@ async fn cancellation_during_build_starts_neither_interactive_nor_headless_autom
         );
     }
 }
+mod naming_review;

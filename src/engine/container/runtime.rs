@@ -443,7 +443,10 @@ impl ContainerRuntime {
         &self,
         spec: &PhaseStepContainerSpec<'_>,
     ) -> Result<Box<dyn AgentInstance>, EngineError> {
-        self.build(ResolvedContainerOptions::resolve(spec.options())?)
+        self.build(ResolvedContainerOptions::resolve_in(
+            spec.protected_options(&self.env)?,
+            &self.env,
+        )?)
     }
 
     /// Build a phase with its session environment (including private spool home).
@@ -452,7 +455,10 @@ impl ContainerRuntime {
         spec: &PhaseStepContainerSpec<'_>,
         env: &crate::data::config::env::EnvSnapshot,
     ) -> Result<Box<dyn AgentInstance>, EngineError> {
-        self.build(ResolvedContainerOptions::resolve_in(spec.options(), env)?)
+        self.build(ResolvedContainerOptions::resolve_in(
+            spec.protected_options(env)?,
+            env,
+        )?)
     }
 
     /// A project phase container runs the image revision the invocation's
@@ -500,6 +506,7 @@ impl ContainerRuntime {
             ));
         }
         let spec = PhaseStepContainerSpec {
+            private_git: request.private_git,
             image: project.image,
             workdir: project.view.cwd(),
             overlays: project.overlays,
@@ -516,7 +523,10 @@ impl ContainerRuntime {
         options.remove_on_exit = false;
         options.name = request.name.map(super::options::ContainerName::new);
         for (key, value) in request.labels {
-            if key == "awman" || key.starts_with("awman.project") {
+            if key == "awman"
+                || key.starts_with("awman.project")
+                || key.starts_with("awman.git-protection")
+            {
                 return Err(EngineError::Config(
                     "reserved project background label".into(),
                 ));
@@ -529,11 +539,15 @@ impl ContainerRuntime {
         options.validate_caller_env()?;
         options.register_output_secrets();
         options.validate_project_workspace(project.view)?;
-        let id = self.backend.start_project_background(options)?;
+        options
+            .require_protected_git_view(self.backend.protected_git_view(), self.backend.name())?;
+        let private_git = options.private_git.clone();
+        let id = self.backend.start_project_background(options, request)?;
         Ok(BackgroundContainer::new(
             id,
             Arc::clone(&self.backend),
             project.view.cwd().display().to_string(),
+            private_git,
         ))
     }
 
@@ -548,12 +562,54 @@ impl ContainerRuntime {
         &self,
         request: &BackgroundLaunchRequest<'_>,
     ) -> Result<BackgroundContainer, EngineError> {
-        let container_id = self.backend.start_background(request)?;
-        let workdir_str = request.workdir.display().to_string();
+        // All background phases use the resolved option pipeline, including
+        // Default workspaces. The legacy raw argv path cannot express a plan.
+        let spec = PhaseStepContainerSpec {
+            private_git: request.private_git,
+            image: request.image,
+            workdir: request.workdir,
+            overlays: request.overlays,
+            env: request.env,
+            literal_env: request.literal_env,
+            builtin_launch: request.builtin_launch,
+            command: "sleep infinity",
+            step_env: None,
+        };
+        let mut options =
+            ResolvedContainerOptions::resolve_in(spec.protected_options(&self.env)?, &self.env)?;
+        options.interactive = false;
+        options.remove_on_exit = false;
+        options.name = request.name.map(super::options::ContainerName::new);
+        for (key, value) in request.labels {
+            if key == "awman"
+                || key.starts_with(crate::data::git_layout::GIT_PROTECTION_LABEL)
+                || key.starts_with("awman.project")
+            {
+                return Err(EngineError::Config("reserved background label".into()));
+            }
+            options.labels.push((key.clone(), value.clone()));
+        }
+        options.env_overrides.extend(
+            request
+                .secret_env
+                .iter()
+                .filter(|(key, _)| !request.literal_env.contains_key(key))
+                .cloned(),
+        );
+        options.validate_caller_env()?;
+        options.register_output_secrets();
+        options.validate_read_only_workspace()?;
+        options
+            .require_protected_git_view(self.backend.protected_git_view(), self.backend.name())?;
+        let private_git = options.private_git.clone();
+        let container_id = self.backend.start_project_background(options, request)?;
+
+        let workdir_str = spec.guest_workdir().display().to_string();
         Ok(BackgroundContainer::new(
             container_id,
             Arc::clone(&self.backend),
             workdir_str,
+            private_git,
         ))
     }
 
@@ -616,6 +672,10 @@ impl AgentRuntimeEngine for ContainerRuntime {
 
     fn capabilities(&self) -> &Capabilities {
         ContainerRuntime::capabilities(self)
+    }
+
+    fn protected_git_view(&self) -> bool {
+        self.backend.protected_git_view()
     }
 
     fn is_available(&self) -> bool {

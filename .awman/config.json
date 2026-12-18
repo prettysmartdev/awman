@@ -16,14 +16,14 @@
           "claude-fable-5-2"
         ],
         "codex": [
-          "gpt-6.1-luna",
+          "gpt-6.1-terra",
           "gpt-6.1-sol",
           "gpt-6.3-astra"
         ]
       },
       "guidance": [
         "Spread work evenly amongst the available agents. Don't use one agent type (i.e. only claude or only codex). Determine the best model level (as described below) for each part of the workflow, and then alternate agent types as available to spread out the work. Always use different agents to implement vs review to avoid bias",
-        "Use Sonnet and Luna evenly for simpler, well-scoped tasks like writing pre-designed functions and modules",
+        "Use Sonnet and Terra evenly for simpler, well-scoped tasks like writing pre-designed functions and modules",
         "Use Opus and Sol evenly for more complex tasks like building large modules from scratch or complex refactors",
         "Use Fable and Astra evenly and sparingly - only when there is truly complex or multi-part work that needs to be done, extremely difficult research, important security or architecture issues, or coordination/planning for large groups of sub-agents.",
         "Emulate the BMAD method's 'adverserial review' strategy when configuring the workflow: (docs.bmad-method.org/explanation/adversarial-review/), executed in an audit loop. Any review step should execute a looped adverserial audit where it repeats: [readonly audit, triage findings, fix valid findings] with max of 5 repetitions, or stop when a round ends up with no findings. Minimum 1 adverserial review loop step for any given workflow. Use an Opus/Sol-class model or higher, following point 1's guidance."

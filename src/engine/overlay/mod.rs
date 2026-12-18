@@ -51,6 +51,9 @@ pub struct ContextOverlay {
 /// Description of "overlays I want for this command, with these flags".
 #[derive(Debug, Default, Clone)]
 pub struct OverlayRequest {
+    /// The immutable policy shared with admission and session-storage seeding.
+    pub host_copy: Option<std::sync::Arc<crate::data::config::host_settings::HostCopyPolicy>>,
+    pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Inline directory specs (host:container[:perm]).
     pub directories: Vec<DirectorySpec>,
     /// Read-only credential mounts produced only by `ssh()` expressions.
@@ -430,11 +433,14 @@ impl OverlayEngine {
                     let path = isolated.metadata_dir().to_path_buf();
                     out.overlays.push(OverlaySpec {
                         host_path: path.clone(),
-                        container_path: path.clone(),
+                        container_path: crate::engine::git::remote_push::CONTAINER_WORKFLOW_GIT_DIR
+                            .into(),
                         permission: OverlayPermission::ReadWrite,
                     });
-                    out.env_literals
-                        .push(("GIT_DIR".into(), path.display().to_string()));
+                    out.env_literals.push((
+                        "GIT_DIR".into(),
+                        crate::engine::git::remote_push::CONTAINER_WORKFLOW_GIT_DIR.into(),
+                    ));
                     out.env_literals
                         .push(("GIT_WORK_TREE".into(), repo.display().to_string()));
                     out.transport = Some(std::sync::Arc::new(isolated));
@@ -645,6 +651,12 @@ impl OverlayEngine {
                 )?
             } else if let Some(definition) = definition.as_deref() {
                 let data_home = crate::data::fs::data_paths::data_home(session.env())?;
+                let policy = match &request.host_copy {
+                    Some(policy) => policy.clone(),
+                    None => {
+                        self.host_copy_policy(&session.effective_config(), agent, definition)?
+                    }
+                };
                 let (staged_settings, credentials) = self.agent_settings_overlays(
                     agent,
                     definition,
@@ -654,6 +666,8 @@ impl OverlayEngine {
                         yolo: request.yolo,
                         materialize_credentials: request.materialize_credentials,
                         project: session.project_membership().is_some(),
+                        policy: &policy,
+                        cancelled: &request.cancelled,
                     },
                 )?;
                 let overlays = staged_settings
@@ -871,11 +885,17 @@ impl OverlayEngine {
         } else {
             spec.container.clone()
         };
-        Ok(OverlaySpec {
+        let overlay = OverlaySpec {
             host_path: host_canon,
             container_path: PathBuf::from(container_path),
             permission: spec.permission,
-        })
+        };
+        crate::engine::container::options::reject_runtime_control_mounts(
+            std::slice::from_ref(&overlay),
+            Some(&self.snapshot()),
+            &[],
+        )?;
+        Ok(overlay)
     }
 }
 
@@ -960,6 +980,7 @@ fn insert_or_merge(map: &mut HashMap<String, OverlaySpec>, key: String, spec: Ov
 mod agent_settings;
 pub(crate) use agent_settings::apply_native_settings_patch;
 pub(crate) use agent_settings::overlaps_protected_root as seed_overlaps_protected_root;
+pub use agent_settings::HostSettingsInventory;
 mod claude;
 mod credential_file;
 pub mod prerequisite_grants;

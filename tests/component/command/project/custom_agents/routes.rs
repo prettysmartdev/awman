@@ -186,8 +186,26 @@ max_attempts = 1
 }
 
 #[cfg(unix)] // named-project worktrees are Unix-only (named projects are unsupported on Windows)
-#[tokio::test(flavor = "multi_thread")]
-async fn dynamic_custom_leader_and_generated_workflow_share_context_and_checkout_authority() {
+#[test]
+fn dynamic_custom_leader_and_generated_workflow_share_context_and_checkout_authority() {
+    // Match the API command worker's stack for the full workflow future (the
+    // default test thread overflows in debug builds).
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(dynamic_custom_leader_scenario());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(unix)]
+async fn dynamic_custom_leader_scenario() {
     let w = world("command::project::custom_agents::routes::dynamic_custom_leader_and_generated_workflow_share_context_and_checkout_authority");
     let record = w.create("Pi dynamic", SetupSource::PrimaryRepo);
     define(&w, &w.api, &format!("{PI}[modes]\nyolo = ['--yolo']\n"));

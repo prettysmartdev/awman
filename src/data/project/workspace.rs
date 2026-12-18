@@ -15,6 +15,11 @@ pub struct MountedRepo {
     pub git_dirs: Vec<PathBuf>,
     pub is_git: bool,
     pub is_primary: bool,
+    /// The protected Git view of this repository's checkout at its guest
+    /// path and access (WI 0148). `None`: no Git view (not a Git checkout,
+    /// or a pointer this binding does not authorize). Derived from the
+    /// checkout and the authority's Git directories, never from a guest.
+    pub git: Option<crate::data::git_layout::ProtectedGitMounts>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSetupMount {
@@ -45,6 +50,7 @@ pub struct ResolvedProjectWorkspace {
     /// invocation paths. Empty for the invocation plan. Never persisted: they
     /// stay authorized and identity-checked, and no mount may re-enter them.
     omitted: Vec<MountedRepo>,
+    checkouts: Vec<RepoCheckout>,
 }
 
 /// The image revision each image reference resolved to when an invocation
@@ -117,6 +123,12 @@ pub enum ProjectWorkspaceError {
     /// A per-entry repository selection that cannot form a launch view.
     #[error("{0}")]
     RepoScope(String),
+    /// A repository checkout without a supported protected Git view.
+    #[error("unsupported Git layout for {path}: {reason}")]
+    UnsupportedGitLayout { path: PathBuf, reason: String },
+    /// A saved plan recorded without (or with another) Git protection.
+    #[error("saved run was created without the current Git metadata protection; stop and recreate it (the checkout at {checkout} is kept)")]
+    GitProtectionChanged { checkout: PathBuf },
 }
 impl ResolvedProjectWorkspace {
     pub fn build(input: ProjectWorkspaceInput<'_>) -> Result<Self, ProjectWorkspaceError> {
@@ -136,8 +148,13 @@ impl ResolvedProjectWorkspace {
                 git_dirs: b.authority.git_dirs().to_vec(),
                 is_git: b.is_git,
                 is_primary: b.id == pin.primary,
+                git: None,
             })
             .collect::<Vec<_>>();
+        let mut repos = repos;
+        for repo in &mut repos {
+            repo.git = derive_git(repo)?;
+        }
         let primary = repos
             .iter()
             .find(|r| r.is_primary)
@@ -195,6 +212,7 @@ impl ResolvedProjectWorkspace {
             sources: Vec::new(),
             image_pins: ImagePins::default(),
             omitted: Vec::new(),
+            checkouts: Vec::new(),
         };
         plan.validate_layout(input.other_guest_paths)?;
         plan.capture_sources()?;
@@ -209,6 +227,11 @@ impl ResolvedProjectWorkspace {
                 std::iter::once(r.host_path.clone())
                     .chain(r.git_dirs.clone())
                     .chain(std::iter::once(r.original_root.clone()))
+                    .chain(
+                        r.git
+                            .iter()
+                            .flat_map(|g| g.mounts().iter().map(|m| m.host().to_path_buf())),
+                    )
             })
             .chain(self.setup.iter().map(|s| s.host_path.clone()))
             .map(|p| {
@@ -317,28 +340,67 @@ impl ResolvedProjectWorkspace {
 
     pub fn validate_layout(&self, other: &[PathBuf]) -> Result<(), ProjectWorkspaceError> {
         #[cfg(windows)]
-        if self.repos.iter().any(|repo| !repo.git_dirs.is_empty()) {
+        if self.repos.iter().any(|repo| {
+            !repo.git_dirs.is_empty()
+                || repo.git.as_ref().is_some_and(|g| {
+                    g.layout().kind() == crate::data::git_layout::CheckoutKind::Linked
+                })
+        }) {
             return Err(invalid(
                 "named-project Git metadata mounts are unsupported on Windows",
             ));
         }
-        let mounts: Vec<_> = self
+        // Each repository contributes its workspace mount and its protected
+        // Git plan (never its raw Git directories). Overlaps are admitted
+        // only between mounts of one repository's own plan (WI 0148); two
+        // bindings sharing a common directory still overlap and are refused.
+        let mounts: Vec<LayoutMount<'_>> = self
             .repos
             .iter()
-            .flat_map(|r| {
-                std::iter::once((&r.host_path, &r.guest_path))
-                    .chain(r.git_dirs.iter().map(|g| (g, g)))
+            .enumerate()
+            .flat_map(|(i, r)| {
+                std::iter::once(LayoutMount {
+                    host: &r.host_path,
+                    guest: &r.guest_path,
+                    permission: permission_of(r.access),
+                    owner: Some(i),
+                })
+                .chain(r.git.iter().flat_map(move |g| {
+                    g.mounts().iter().map(move |m| LayoutMount {
+                        host: m.host(),
+                        guest: m.guest(),
+                        permission: m.permission(),
+                        owner: Some(i),
+                    })
+                }))
             })
-            .chain(self.setup.iter().map(|s| (&s.host_path, &s.guest_path)))
+            .chain(self.setup.iter().map(|s| LayoutMount {
+                host: &s.host_path,
+                guest: &s.guest_path,
+                permission: permission_of(s.access),
+                owner: None,
+            }))
             .collect();
-        for (i, (host, guest)) in mounts.iter().enumerate() {
+        let admitted = |a: &LayoutMount<'_>, b: &LayoutMount<'_>| match (a.owner, b.owner) {
+            (Some(i), Some(j)) if i == j => self.repos[i]
+                .git
+                .as_ref()
+                .is_some_and(|g| g.allows_pair(a.as_ref(), b.as_ref())),
+            _ => false,
+        };
+        for (i, entry) in mounts.iter().enumerate() {
+            let (host, guest) = (entry.host, entry.guest);
             normal_host_absolute(host)?;
             normal_guest_absolute(guest)?;
-            for (h, g) in mounts.iter().skip(i + 1) {
+            for later in mounts.iter().skip(i + 1) {
+                let (h, g) = (later.host, later.guest);
+                if admitted(entry, later) {
+                    continue;
+                }
                 if overlaps(host, h) {
                     return Err(ProjectWorkspaceError::HostOverlap {
-                        a: (*host).clone(),
-                        b: (*h).clone(),
+                        a: host.to_path_buf(),
+                        b: h.to_path_buf(),
                     });
                 }
                 if overlaps(guest, g) {
@@ -353,12 +415,24 @@ impl ResolvedProjectWorkspace {
                 if overlaps(guest, overlay) {
                     return Err(ProjectWorkspaceError::OverlayHidesMount {
                         overlay: overlay.clone(),
-                        mount: (*guest).clone(),
+                        mount: guest.to_path_buf(),
                     });
                 }
             }
         }
         Ok(())
+    }
+
+    /// Every repository's protected Git plan, in binding order (WI 0148).
+    pub fn git_plans(&self) -> Vec<&crate::data::git_layout::ProtectedGitMounts> {
+        self.repos.iter().filter_map(|r| r.git.as_ref()).collect()
+    }
+
+    /// The protection identity of this plan's mounted repositories.
+    pub fn git_protection_identity(&self) -> String {
+        crate::data::git_layout::git_protection_identity(
+            &self.git_plans().into_iter().cloned().collect::<Vec<_>>(),
+        )
     }
     pub fn project_id(&self) -> ProjectId {
         self.pin.project_id
@@ -577,6 +651,10 @@ impl ResolvedProjectWorkspace {
     pub fn binding_set_digest(&self) -> &str {
         &self.digest
     }
+    pub fn checkouts(&self) -> &[RepoCheckout] {
+        &self.checkouts
+    }
+
     /// Caller verifies Git ownership before supplying substituted checkouts.
     pub fn rerooted(&self, checkouts: &[RepoCheckout]) -> Result<Self, ProjectWorkspaceError> {
         self.verify_sources()?;
@@ -606,6 +684,13 @@ impl ResolvedProjectWorkspace {
             if !r.git_dirs.contains(&c.git_common_dir) {
                 return Err(invalid("unapproved Git common directory"));
             }
+            r.git = derive_git(r)?;
+        }
+        next.checkouts = checkouts.to_vec();
+        // Creation belongs to an allocation attempt, not the stable checkout
+        // identity used to resume the run. Guards retain the original receipts.
+        for checkout in &mut next.checkouts {
+            checkout.created_by_run = false;
         }
         next.validate_layout(&[])?;
         next.capture_sources()?;
@@ -661,7 +746,7 @@ impl ResolvedProjectWorkspace {
     pub fn with_read_only_repos(&self) -> Self {
         let mut next = self.clone();
         for r in &mut next.repos {
-            r.access = WorkspaceAccess::ReadOnly;
+            set_repo_access(r, WorkspaceAccess::ReadOnly);
         }
         next
     }
@@ -673,7 +758,16 @@ impl ResolvedProjectWorkspace {
         if next.setup_source() == SetupSource::PrimaryRepo {
             for repo in &mut next.repos {
                 if repo.binding == next.pin.primary {
-                    repo.access = self.access;
+                    // Restore the primary exactly as this plan has it (its
+                    // Git view included); a repository whose access already
+                    // differs from the plan's stays read-only.
+                    if let Some(original) = self
+                        .repos
+                        .iter()
+                        .find(|r| r.binding == repo.binding && r.access == self.access)
+                    {
+                        *repo = original.clone();
+                    }
                 }
             }
         }
@@ -684,7 +778,7 @@ impl ResolvedProjectWorkspace {
         if access == WorkspaceAccess::ReadOnly {
             next.access = access;
             for r in &mut next.repos {
-                r.access = access;
+                set_repo_access(r, access);
             }
             if let Some(s) = &mut next.setup {
                 s.access = access;
@@ -708,27 +802,9 @@ impl ResolvedProjectWorkspace {
                     .expect("validated setup path")
                     .to_path_buf()
             }),
-            checkouts: self
-                .repos
-                .iter()
-                .filter(|r| {
-                    r.host_path != r.original_root
-                        || self
-                            .pin
-                            .binding(r.binding)
-                            .is_some_and(|b| b.authority != r.authority)
-                })
-                .map(|r| RepoCheckout {
-                    binding: r.binding,
-                    original_root: r.original_root.clone(),
-                    run_checkout: r.host_path.clone(),
-                    branch: String::new(),
-                    base: None,
-                    git_common_dir: r.git_dirs[0].clone(),
-                    created_by_run: false,
-                })
-                .collect(),
+            checkouts: self.checkouts.clone(),
             sources: self.sources.clone(),
+            git_protection: Some(self.git_protection_identity()),
             agent: self
                 .setup
                 .as_ref()
@@ -753,8 +829,21 @@ impl ResolvedProjectWorkspace {
             agent: p.agent.as_deref(),
             other_guest_paths: &[],
         })?;
+        if p.checkouts
+            .iter()
+            .any(|c| c.run_checkout != c.original_root && c.branch.is_empty())
+        {
+            return Err(invalid("saved checkout has no recorded branch; use --branch or --worktree to open work from earlier versions"));
+        }
         if !p.checkouts.is_empty() {
             plan = plan.rerooted(&p.checkouts)?;
+        }
+        // A record without the current Git protection (or with another) is
+        // never resumed: stop and recreate, nothing is migrated (WI 0148).
+        if p.git_protection.as_deref() != Some(plan.git_protection_identity().as_str()) {
+            return Err(ProjectWorkspaceError::GitProtectionChanged {
+                checkout: plan.primary().host_path.clone(),
+            });
         }
         // Never refresh identities while decoding a private snapshot.
         if plan.sources != p.sources {
@@ -768,6 +857,76 @@ impl ResolvedProjectWorkspace {
 
 fn invalid(e: impl std::fmt::Display) -> ProjectWorkspaceError {
     ProjectWorkspaceError::Persisted(e.to_string())
+}
+
+use crate::data::config::overlays::OverlayPermission;
+
+/// One mount of the layout check, tagged with the repository that owns it.
+struct LayoutMount<'a> {
+    host: &'a Path,
+    guest: &'a Path,
+    permission: OverlayPermission,
+    owner: Option<usize>,
+}
+impl LayoutMount<'_> {
+    fn as_ref(&self) -> crate::data::git_layout::MountRef<'_> {
+        crate::data::git_layout::MountRef {
+            host: self.host,
+            guest: self.guest,
+            permission: self.permission,
+        }
+    }
+}
+
+fn permission_of(access: WorkspaceAccess) -> OverlayPermission {
+    if access.is_read_only() {
+        OverlayPermission::ReadOnly
+    } else {
+        OverlayPermission::ReadWrite
+    }
+}
+
+fn git_layout_error(e: crate::data::git_layout::GitLayoutError) -> ProjectWorkspaceError {
+    match e {
+        crate::data::git_layout::GitLayoutError::Unsupported { path, reason } => {
+            ProjectWorkspaceError::UnsupportedGitLayout { path, reason }
+        }
+    }
+}
+
+/// The protected Git view of `repo`'s checkout, from the checkout and the
+/// Git directories its authority already allows (a linked worktree's common
+/// directory was verified with Git when the authority was re-rooted). A
+/// writable main checkout gets its empty registry directory created first.
+fn derive_git(
+    repo: &MountedRepo,
+) -> Result<Option<crate::data::git_layout::ProtectedGitMounts>, ProjectWorkspaceError> {
+    use crate::data::git_layout::{
+        ensure_registry_dir, CheckoutKind, PresentOptionalPaths, ProtectedGitLayout,
+    };
+    let Some(layout) =
+        ProtectedGitLayout::inspect(&repo.host_path, &repo.git_dirs).map_err(git_layout_error)?
+    else {
+        return Ok(None);
+    };
+    if layout.kind() == CheckoutKind::Main && !repo.access.is_read_only() {
+        ensure_registry_dir(&layout).map_err(git_layout_error)?;
+    }
+    let present = PresentOptionalPaths::observe(&layout);
+    layout
+        .plan(&repo.guest_path, repo.access, &present)
+        .map(Some)
+        .map_err(git_layout_error)
+}
+
+/// Set `repo`'s access and re-plan its Git view for it. Narrowing to
+/// read-only only removes writable children, so it cannot fail.
+fn set_repo_access(repo: &mut MountedRepo, access: WorkspaceAccess) {
+    repo.access = access;
+    repo.git = repo.git.as_ref().map(|g| {
+        g.with_access(access)
+            .expect("narrowing a validated Git plan to read-only cannot fail")
+    });
 }
 fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
@@ -854,6 +1013,10 @@ struct PersistedWorkspace {
         PathBuf,
         Option<crate::data::mount_authority::SourceIdentity>,
     )>,
+    /// [`ResolvedProjectWorkspace::git_protection_identity`] when saved.
+    /// Absent in records written before WI 0148, which are refused.
+    #[serde(default)]
+    git_protection: Option<String>,
 }
 
 /// One container's actual cwd/access/agent, derived from an immutable invocation plan.

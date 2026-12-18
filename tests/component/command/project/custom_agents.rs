@@ -495,7 +495,9 @@ prompt = "fine"
             ("chat", vec!["--agent", "pi", "--headless"]),
             (
                 "chat",
-                vec!["--agent", "pi", "--headless", "--worktree", "pi-topic"],
+                // A worktree-creating launch: its names are discovered and
+                // reviewed before trust, and nothing is created when refused.
+                vec!["--agent", "pi", "--headless", "--branch", "pi-topic"],
             ),
             ("exec prompt", vec!["--agent", "pi", "do it"]),
             ("exec workflow", vec![direct.to_str().unwrap()]),

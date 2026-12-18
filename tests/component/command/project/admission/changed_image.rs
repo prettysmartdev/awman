@@ -15,6 +15,9 @@ pub(super) struct ChangedImage {
     pub changed: AtomicBool,
 }
 impl AgentRuntimeEngine for ChangedImage {
+    fn protected_git_view(&self) -> bool {
+        true
+    }
     fn probe_agent_cli_version(
         &self,
         _: &str,

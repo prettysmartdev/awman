@@ -115,6 +115,12 @@ impl AdmittedProjectJob {
         let crate::engine::container::options::ResolvedContainerOptions {
             // Validated below: the sealed plan, image and every host mount.
             project_workspace: _,
+            // A project launch takes its Git views from the sealed plan;
+            // `validate_project_workspace` refuses any other (WI 0148).
+            protected_git: _,
+            private_git,
+            no_git_view: _,
+            git_alias_boundaries: _,
             settings_skill_mounts: _,
             image: _,
             overlays: _,
@@ -180,7 +186,7 @@ impl AdmittedProjectJob {
             full_transcript: _,
         } = &**options;
         // A credential-refresh lease delivers live credentials.
-        if lease_factory.is_some() {
+        if lease_factory.is_some() || !private_git.is_empty() {
             return Err(refused("unsealed credential delivery is unsupported"));
         }
         if !self.snapshot.agents().any(|agent| {
@@ -267,7 +273,12 @@ impl AdmittedProjectJob {
         }
         Ok(())
     }
-    pub fn recheck_launch(&self, engines: &Engines, agent: &AgentName) -> Result<(), CommandError> {
+    pub fn recheck_launch(
+        &self,
+        engines: &Engines,
+        agent: &AgentName,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), CommandError> {
         self.snapshot.reverify_sources()?;
         let store = ProjectStore::from_env(self.session.env())?;
         let reference = self
@@ -313,7 +324,12 @@ impl AdmittedProjectJob {
             return Err(refused("immutable image changed before launch"));
         }
         if let Some(binding) = &self.admission {
-            crate::command::project::admission::check_launch(&self.session, engines, binding)?;
+            crate::command::project::admission::check_launch(
+                &self.session,
+                engines,
+                binding,
+                cancelled,
+            )?;
         }
         Ok(())
     }

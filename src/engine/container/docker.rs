@@ -10,7 +10,7 @@
 //! `portable-pty`. Otherwise it uses `Stdio::piped()`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::data::message::UserMessageSink;
 use crate::engine::agent_runtime::background::ExecOutput;
@@ -27,7 +27,9 @@ use crate::engine::agent_runtime::execution::{
 use crate::engine::container::agent_argv::AgentArgv;
 use crate::engine::container::backend::ContainerBackend;
 use crate::engine::container::host_env_denylist::{is_host_terminal_var, scrub_run_env};
-use crate::engine::container::options::{ContainerName, ImageRef, ResolvedContainerOptions};
+use crate::engine::container::options::{
+    ContainerName, ImageRef, OverlayPermission, OverlaySpec, ResolvedContainerOptions,
+};
 use crate::engine::container::process::{ContainerCli, ContainerInstance};
 use crate::engine::credential_refresh::register_container_leases;
 use crate::engine::error::EngineError;
@@ -227,6 +229,7 @@ impl ContainerBackend for DockerBackend {
             options.host_env = self.env.clone();
         }
         options.validate_read_only_workspace()?;
+        options.require_protected_git_view(self.protected_git_view(), self.name())?;
         let cli = options
             .host_env
             .as_ref()
@@ -343,6 +346,7 @@ impl ContainerBackend for DockerBackend {
     }
 
     fn attach(&self, handle: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
+        verify_attach_git_protection(self.cli(), handle)?;
         let redaction = attach_output_redaction(self.cli(), &handle.id)?;
         Ok(
             crate::engine::agent_runtime::execution::with_output_redaction(
@@ -383,6 +387,10 @@ impl ContainerBackend for DockerBackend {
 
     fn capabilities(&self) -> &'static Capabilities {
         &CONTAINER_CAPABILITIES
+    }
+
+    fn protected_git_view(&self) -> bool {
+        true
     }
 
     fn reattach_after_owner_exit(&self) -> bool {
@@ -499,20 +507,15 @@ impl ContainerBackend for DockerBackend {
 
     /// Docker and Apple Containers have no builtin launch settings; the
     /// request's `builtin_launch` is ignored.
-    fn start_background(
-        &self,
-        request: &background::BackgroundLaunchRequest<'_>,
-    ) -> Result<String, EngineError> {
-        background::default_start_background(self.cli(), request)
-    }
-
     fn start_project_background(
         &self,
         mut options: ResolvedContainerOptions,
+        _request: &crate::engine::container::background::BackgroundLaunchRequest<'_>,
     ) -> Result<String, EngineError> {
         if options.host_env.is_none() {
             options.host_env = self.env.clone();
         }
+        options.require_protected_git_view(self.protected_git_view(), self.name())?;
         background::default_start_project_background(self.cli(), options)
     }
 
@@ -620,6 +623,118 @@ pub(super) fn kill_local_exec(pid: Option<u32>) {
             let _ = pid; // best-effort no-op; the container is never touched
         }
     }
+}
+
+/// Refuse old containers and changed host layouts before reconnecting to
+/// their input. Inspection re-derives the identity; it never repairs Git.
+fn verify_attach_git_protection(
+    cli: ContainerCli,
+    handle: &AgentHandle,
+) -> Result<(), EngineError> {
+    let output = crate::engine::host_cli::checked_output(
+        cli.command()
+            .args(["inspect", "--format", "{{json .}}", &handle.id]),
+        cli.bin,
+    )?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&output.stdout).map_err(|_| EngineError::GitProtectionMismatch {
+            subject: handle.name.clone(),
+            checkout: "/workspace".into(),
+        })?;
+    validate_attach_git_protection(&value, &handle.name, &cli.snapshot())
+}
+
+/// Validate Docker inspection data through the same Git plan and final-union
+/// validator used for create. Public for component evidence; no Docker needed.
+pub fn validate_attach_git_protection(
+    value: &serde_json::Value,
+    subject: &str,
+    env: &crate::data::config::env::EnvSnapshot,
+) -> Result<(), EngineError> {
+    use crate::data::git_layout::{git_protection_identity, GIT_PROTECTION_LABEL};
+    use crate::data::workspace::WorkspaceAccess;
+    let mounts = value["Mounts"]
+        .as_array()
+        .ok_or_else(|| EngineError::GitProtectionMismatch {
+            subject: subject.into(),
+            checkout: "/workspace".into(),
+        })?;
+    let mut plans = Vec::new();
+    let mut unmounted = Vec::new();
+    let mut union = Vec::new();
+    let mut checkout = PathBuf::from("/workspace");
+    for mount in mounts {
+        if mount["Type"] != "bind" {
+            continue;
+        }
+        let source = mount["Source"]
+            .as_str()
+            .ok_or_else(|| EngineError::Config("missing Docker bind source".into()))?;
+        let guest = mount["Destination"]
+            .as_str()
+            .ok_or_else(|| EngineError::Config("missing Docker bind destination".into()))?;
+        let access = WorkspaceAccess::from_read_only(mount["RW"] != true);
+        union.push(OverlaySpec {
+            host_path: source.into(),
+            container_path: guest.into(),
+            permission: if access.is_read_only() {
+                OverlayPermission::ReadOnly
+            } else {
+                OverlayPermission::ReadWrite
+            },
+        });
+        if guest == "/workspace"
+            || (Path::new(guest).parent() == Some(Path::new("/workspace/repos")))
+        {
+            checkout = source.into();
+            // Inspect, do not create the registry while reattaching.
+            let git = crate::engine::git::GitEngine::with_env(env.clone());
+            if let Some(layout) = git.protected_layout(Path::new(source), Path::new(source))? {
+                let present = crate::data::git_layout::PresentOptionalPaths::observe(&layout);
+                plans.push(layout.plan(Path::new(guest), access, &present)?);
+            } else {
+                let authority = crate::data::mount_authority::MountAuthority::local_invocation(
+                    Path::new(source),
+                );
+                unmounted.push((PathBuf::from(source), authority.unmounted_git_roots()));
+            }
+        }
+    }
+    let mismatch = || EngineError::GitProtectionMismatch {
+        subject: subject.into(),
+        checkout: checkout.clone(),
+    };
+    if plans.len() > 1 {
+        let order: Vec<String> = value["Config"]["Labels"]["awman.git-protection-order"]
+            .as_str()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .ok_or_else(mismatch)?;
+        if order.len() != plans.len()
+            || plans.iter().any(|p| {
+                order
+                    .iter()
+                    .filter(|guest| Path::new(guest) == p.workspace_guest())
+                    .count()
+                    != 1
+            })
+        {
+            return Err(mismatch());
+        }
+        plans.sort_by_key(|p| {
+            order
+                .iter()
+                .position(|guest| Path::new(guest) == p.workspace_guest())
+        });
+    }
+    super::options::protected_git::validate_unmounted_aliases(&unmounted, &union)
+        .map_err(|_| mismatch())?;
+    let label = value["Config"]["Labels"][GIT_PROTECTION_LABEL].as_str();
+    if label != Some(git_protection_identity(&plans).as_str()) {
+        return Err(mismatch());
+    }
+    super::options::protected_git::validate_union(&plans.iter().collect::<Vec<_>>(), &union, &[])
+        .map_err(|_| mismatch())?;
+    Ok(())
 }
 
 fn attach_output_redaction(

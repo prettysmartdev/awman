@@ -34,6 +34,7 @@ use crate::engine::workflow::actions::{
 use std::path::{Path, PathBuf};
 
 mod confirm;
+mod host_settings;
 mod image_source;
 mod workflow;
 mod worktree;
@@ -41,6 +42,15 @@ mod worktree;
 pub use confirm::{
     clean_confirm, delete_task_dir, squad_non_git_workspace, squad_parent_directory_workspace,
     squad_replace_agent_pool, squad_replace_overlays, squad_use_global_config,
+};
+pub use host_settings::{
+    entries_text, exclusion_input_problem, host_settings_disk_budget, host_settings_exclude_path,
+    host_settings_exclusions, host_settings_failure_sentence, host_settings_limit,
+    host_settings_measuring, host_settings_overview, host_settings_overview_text,
+    host_settings_save_confirm, host_settings_save_scope, host_settings_sizes, limit_spelling,
+    paths_text, thousands, usage_text, OverviewInput, HOST_SETTINGS_DONE_LABEL,
+    HOST_SETTINGS_EXCLUSION_WARNING, NOTHING_SAVED, NO_PENDING_CHANGES, NO_SAVE_SCOPE,
+    RETRY_REFUSED, SAVE_NOT_PERMITTED,
 };
 pub use image_source::{
     image_source_builder, image_source_field, image_source_kind, image_source_save,
@@ -52,7 +62,8 @@ pub use workflow::{
 };
 pub use worktree::{
     commit_message, dirty_merge_target, existing_worktree, merge_fix_launch, merge_mode,
-    post_workflow_action, pre_worktree_uncommitted, worktree_cleanup, worktree_commit_before_merge,
+    naming_editor, naming_review, post_workflow_action, pre_worktree_uncommitted, worktree_cleanup,
+    worktree_commit_before_merge, EDIT_NAMES_HINT, EDIT_NAMES_KEY,
 };
 
 /// What Esc is called on a question whose dismissal aborts the command
@@ -95,6 +106,26 @@ pub fn review_request<D: PartialEq>(
         dismiss_label(prompt),
     )
     .with_body(body)
+}
+
+/// Both the local CLI and the instance wire use this scrollable save review.
+pub(crate) fn host_settings_save_review(prompt: &Prompt<bool>) -> ReviewRequest {
+    review_request(prompt, ReviewBody::Exact(prompt.body.clone()), vec![])
+}
+
+pub(crate) fn host_settings_save_answer(
+    prompt: &Prompt<bool>,
+    response: crate::data::dialog::DialogResponse,
+) -> Result<bool, crate::command::error::CommandError> {
+    use crate::data::dialog::DialogResponse;
+    let answer = match response {
+        DialogResponse::Interrupted => return Err(crate::command::error::CommandError::Aborted),
+        DialogResponse::Char(key) => prompt.answer_for_key(key),
+        _ => None,
+    };
+    answer
+        .or(prompt.default_on_dismiss)
+        .ok_or(crate::command::error::CommandError::Aborted)
 }
 
 /// Which kind of work item `awman new spec` is creating.
@@ -1054,8 +1085,9 @@ pub fn prerequisite_image(
 pub fn prerequisite_report(
     report: &crate::data::workflow_prerequisites::WorkflowPrerequisiteReport,
     next: PrerequisiteReportNext,
-) -> Prompt<bool> {
+) -> Prompt<crate::data::naming_review::PrerequisiteReviewDecision> {
     use crate::data::config::workflows::UnresolvedMode;
+    use crate::data::naming_review::PrerequisiteReviewDecision as Decision;
     use crate::data::workflow_prerequisites::{PrerequisiteOrigin, PrerequisiteStatus};
 
     let attention = report.needs_attention();
@@ -1074,7 +1106,7 @@ pub fn prerequisite_report(
                 .into(),
         );
     }
-    if !dynamic {
+    if !dynamic && report.naming.is_none() {
         body.push(
             "Prerequisites are calculated for this workflow and checked together before it starts."
                 .into(),
@@ -1084,19 +1116,34 @@ pub fn prerequisite_report(
         body.push("Continue prepares the listed missing or stale images before any agent starts. A failed refresh warns and keeps the installed image; a missing image must be prepared successfully.".into());
     }
     let choices = match next {
+        PrerequisiteReportNext::RetryCheckout => {
+            body.clear();
+            body.push("Your prerequisite choices are saved for this run.".into());
+            vec![
+                Choice::new('\n', "Retry checkout creation", Decision::Continue),
+                Choice::new('q', "Cancel", Decision::Cancel),
+            ]
+        }
         PrerequisiteReportNext::CheckOnly => {
             body.push(
                 "Check only (--check-prerequisites): nothing was granted and no workflow ran."
                     .into(),
             );
-            vec![Choice::new('c', "Close", true)]
+            vec![Choice::new('c', "Close", Decision::Continue)]
         }
-        PrerequisiteReportNext::Decided => vec![Choice::new('c', "Continue", true)],
+        PrerequisiteReportNext::Decided => vec![Choice::new('c', "Continue", Decision::Continue)],
         PrerequisiteReportNext::Questions { .. } if attention.is_empty() => {
-            body.push("Everything this workflow needs is available.".into());
+            if report.naming.is_none()
+                && report
+                    .checks
+                    .iter()
+                    .all(|check| check.status == PrerequisiteStatus::Satisfied)
+            {
+                body.push("Everything this workflow needs is available.".into());
+            }
             vec![
-                Choice::new('\n', "Start the workflow", true),
-                Choice::new('q', "Cancel", false),
+                Choice::new('\n', "Start the workflow", Decision::Continue),
+                Choice::new('q', "Cancel", Decision::Cancel),
             ]
         }
         PrerequisiteReportNext::Questions { unresolved } => {
@@ -1150,8 +1197,8 @@ pub fn prerequisite_report(
                     .to_string(),
             });
             vec![
-                Choice::new('\n', "Configure missing prerequisites", true),
-                Choice::new('q', "Cancel", false),
+                Choice::new('\n', "Configure missing prerequisites", Decision::Continue),
+                Choice::new('q', "Cancel", Decision::Cancel),
             ]
         }
     };
@@ -1160,7 +1207,7 @@ pub fn prerequisite_report(
         .iter()
         .filter(|c| c.status == PrerequisiteStatus::Unknown)
         .count();
-    if unknown > 0 {
+    if unknown > 0 && next != PrerequisiteReportNext::RetryCheckout {
         body.push(format!(
             "{unknown} {} could not be checked; awman does not ask about {}, and the steps \
              that need {} may still fail.",
@@ -1169,11 +1216,44 @@ pub fn prerequisite_report(
             if unknown == 1 { "it" } else { "them" },
         ));
     }
+    let mut choices = choices;
+    let asking = matches!(
+        next,
+        PrerequisiteReportNext::Questions { .. } | PrerequisiteReportNext::RetryCheckout
+    );
+    if let Some(naming) = &report.naming {
+        if asking && naming.editable {
+            // Offered beside Enter, before anything is satisfied: Enter
+            // accepts every displayed name, `n` opens the one editor.
+            body.push(format!(
+                "Enter accepts the names for every repository. Press {EDIT_NAMES_HINT}."
+            ));
+            choices.insert(
+                1,
+                Choice::new(
+                    EDIT_NAMES_KEY,
+                    "Edit branch/worktree names",
+                    Decision::EditNames,
+                ),
+            );
+        }
+        if naming.has_errors {
+            body.push(
+                "A branch or worktree name needs attention before the run can continue; \
+                 press n to correct it."
+                    .into(),
+            );
+        }
+    }
     Prompt::new(
         report.summary_line(),
         body.join("\n\n"),
         choices,
-        Some(!matches!(next, PrerequisiteReportNext::Questions { .. })),
+        Some(if asking {
+            Decision::Cancel
+        } else {
+            Decision::Continue
+        }),
     )
 }
 

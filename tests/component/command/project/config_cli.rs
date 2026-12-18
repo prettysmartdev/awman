@@ -78,6 +78,67 @@ fn project_cli_get_show_and_set_use_the_root_project_config() {
     .approve(r.metadata.id, &r.revision)
     .unwrap()
     .record;
+    for (scope, name, val) in [
+        ("--global", "worktree.naming.prefix", "connor"),
+        ("--project", "worktree.naming.prefixSeparator", "."),
+        ("--project", "worktree.naming.partSeparator", "_"),
+    ] {
+        let mut args = vec!["config", "set", name, val, scope];
+        if scope == "--project" {
+            args.push("Payments");
+        }
+        let result = support::awman(&s).args(args).run();
+        assert!(
+            result.exit.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let get_naming = |key: &str| {
+        let result = support::awman(&s)
+            .args(["config", "get", key, "--project", "Payments", "--json"])
+            .run();
+        assert!(
+            result.exit.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    assert_eq!(
+        get_naming("worktree.naming.prefix")["source"],
+        json!("global")
+    );
+    assert_eq!(
+        get_naming("worktree.naming.prefixSeparator")["effective_value"],
+        json!(".")
+    );
+    assert_eq!(
+        get_naming("worktree.naming.partSeparator")["source"],
+        json!("project")
+    );
+    let unset = support::awman(&s)
+        .args([
+            "config",
+            "unset",
+            "worktree.naming.partSeparator",
+            "--project",
+            "Payments",
+        ])
+        .run();
+    assert!(
+        unset.exit.success(),
+        "{}",
+        String::from_utf8_lossy(&unset.stderr)
+    );
+    assert_eq!(
+        get_naming("worktree.naming.partSeparator")["effective_value"],
+        json!("-")
+    );
+    assert_eq!(
+        get_naming("worktree.naming.partSeparator")["source"],
+        json!("default")
+    );
     let set = support::awman(&s)
         .args([
             "config",
@@ -138,5 +199,180 @@ fn project_cli_get_show_and_set_use_the_root_project_config() {
         store.find(r.metadata.id).unwrap().metadata.name.as_str(),
         "Payments"
     );
+    s.finish();
+}
+
+#[test]
+fn naming_repo_edits_inherit_and_unset_global_values() {
+    use crate::support;
+    use awman_test_support::fixtures::RepoBuilder;
+    let s = support::sandbox(
+        "command::project::config_cli::naming_repo_edits_inherit_and_unset_global_values",
+    );
+    let repo = RepoBuilder::new(&s, "api").file("README.md", "api").init();
+    for args in [
+        vec![
+            "config",
+            "set",
+            "worktree.naming.prefix",
+            "connor",
+            "--global",
+        ],
+        vec![
+            "config",
+            "set",
+            "worktree.naming.partSeparator",
+            "_",
+            "--repo",
+        ],
+        vec!["config", "set", "worktree.naming.prefix", "", "--repo"],
+    ] {
+        let result = support::awman(&s).current_dir(repo.path()).args(args).run();
+        assert!(
+            result.exit.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let get = |key: &str| {
+        let result = support::awman(&s)
+            .current_dir(repo.path())
+            .args(["config", "get", key, "--json"])
+            .run();
+        assert!(
+            result.exit.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    assert_eq!(get("worktree.naming.prefix")["effective_value"], json!(""));
+    assert_eq!(get("worktree.naming.prefix")["source"], json!("repo"));
+    let result = support::awman(&s)
+        .current_dir(repo.path())
+        .args(["config", "unset", "worktree.naming.prefix", "--repo"])
+        .run();
+    assert!(
+        result.exit.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        get("worktree.naming.prefix")["effective_value"],
+        json!("connor")
+    );
+    assert_eq!(get("worktree.naming.prefix")["source"], json!("global"));
+    assert_eq!(
+        get("worktree.naming.partSeparator")["effective_value"],
+        json!("_")
+    );
+    s.finish();
+}
+
+#[test]
+fn naming_project_resolution_uses_only_the_selected_setup_source_and_primary() {
+    use crate::support;
+    use awman::data::project::*;
+    use awman_test_support::fixtures::RepoBuilder;
+
+    let s = support::sandbox(
+        "command::project::config_cli::naming_project_resolution_uses_only_the_selected_setup_source_and_primary",
+    );
+    let primary = RepoBuilder::new(&s, "primary")
+        .file("README", "primary")
+        .init();
+    let sibling = RepoBuilder::new(&s, "sibling")
+        .file("README", "sibling")
+        .init();
+    for (root, prefix) in [(primary.path(), "primary"), (sibling.path(), "sibling")] {
+        let result = support::awman(&s)
+            .current_dir(root)
+            .args(["config", "set", "worktree.naming.prefix", prefix, "--repo"])
+            .run();
+        assert!(
+            result.exit.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let env = support::env_snapshot(&s);
+    let store = ProjectStore::from_env(&env).unwrap();
+    let git = awman::engine::git::GitEngine::with_env(env.clone());
+    let bindings: Vec<_> = [("primary", primary.path()), ("sibling", sibling.path())]
+        .into_iter()
+        .map(|(slug, root)| RepoBinding {
+            id: RepoBindingId::new(),
+            slug: RepoSlug::parse(slug).unwrap(),
+            source: BindingSource::Local {
+                root: root.canonicalize().unwrap(),
+            },
+            mount_scope: BindingMountScope::Directory,
+        })
+        .collect();
+    for (name, setup, expected, source) in [
+        ("Primary", SetupSource::PrimaryRepo, "primary", "repo"),
+        ("Owned", SetupSource::Project, "project", "project"),
+    ] {
+        let record = store
+            .create(NewProject {
+                name: ProjectName::parse(name).unwrap(),
+                repos: bindings.clone(),
+                primary_repo_id: bindings[0].id,
+                setup_source: setup,
+                default_agent: None,
+            })
+            .unwrap();
+        awman::command::project::ops::ProjectOperations::new(
+            &store,
+            &git,
+            &env,
+            awman::command::project::session::BindingAuthorizer::LocalOwner,
+        )
+        .approve(record.metadata.id, &record.revision)
+        .unwrap();
+        let set = support::awman(&s)
+            .args([
+                "config",
+                "set",
+                "worktree.naming.prefix",
+                "project",
+                "--project",
+                name,
+            ])
+            .run();
+        assert!(
+            set.exit.success(),
+            "{}",
+            String::from_utf8_lossy(&set.stderr)
+        );
+        let get = support::awman(&s)
+            .args([
+                "config",
+                "get",
+                "worktree.naming.prefix",
+                "--project",
+                name,
+                "--json",
+            ])
+            .run();
+        assert!(
+            get.exit.success(),
+            "{}",
+            String::from_utf8_lossy(&get.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&get.stdout).unwrap();
+        assert_eq!(value["effective_value"], json!(expected));
+        assert_eq!(value["source"], json!(source));
+        let record = store.find(record.metadata.id).unwrap();
+        let entries =
+            awman::command::commands::config::project_config_entries(&env, &record).unwrap();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.key == "worktree.naming.prefix")
+            .unwrap();
+        assert!(entry.settable);
+        assert_eq!(entry.effective_value, Some(json!(expected)));
+        assert_eq!(entry.provenance, source);
+    }
     s.finish();
 }

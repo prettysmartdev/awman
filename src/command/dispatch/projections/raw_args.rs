@@ -512,7 +512,9 @@ pub(crate) fn parse_against_spec(
                 let flag_spec = applicable_flags(spec)
                     .find(|f| f.short == Some(ch))
                     .ok_or_else(|| CommandError::unknown_flag(path, format!("-{ch}")))?;
-                if matches!(flag_spec.kind, FlagKind::Bool) && chars.peek().is_some() {
+                if matches!(flag_spec.kind, FlagKind::Bool | FlagKind::PresenceBool)
+                    && chars.peek().is_some()
+                {
                     flags.insert(flag_spec.long.into(), ParsedFlag::Bool(true));
                     continue;
                 }
@@ -636,7 +638,7 @@ pub(crate) fn refuse_misplaced_flags(
                 };
                 recognized = true;
                 // A value-taking short option owns the rest of its token.
-                if !matches!(flag.kind, FlagKind::Bool) {
+                if !matches!(flag.kind, FlagKind::Bool | FlagKind::PresenceBool) {
                     break;
                 }
                 if shorts[offset + ch.len_utf8()..].starts_with('=') {
@@ -699,7 +701,7 @@ impl CommandCatalogue {
                     };
                     let rest_offset = offset + ch.len_utf8();
                     let rest = &short[rest_offset..];
-                    if matches!(flag.kind, FlagKind::Bool)
+                    if matches!(flag.kind, FlagKind::Bool | FlagKind::PresenceBool)
                         && chars.peek().is_some()
                         && !rest.starts_with('=')
                     {
@@ -774,6 +776,18 @@ impl<'a> RawArgCursor<'a> {
         let path = self.path;
         let key = flag_spec.long.to_string();
         match flag_spec.kind {
+            FlagKind::PresenceBool => {
+                if inline.is_some() {
+                    return Err(CommandError::InvalidFlagValue {
+                        command: path.iter().map(|s| (*s).to_string()).collect(),
+                        flag: key,
+                        reason: "this is a presence-only flag; omit its value".into(),
+                    });
+                }
+                flags.insert(key, ParsedFlag::Bool(true));
+                self.advance();
+                Ok(())
+            }
             FlagKind::Bool => {
                 // clap `SetTrue`: presence implies true and no following value is
                 // consumed. An inline `--flag=false` is honored for completeness.
@@ -934,6 +948,9 @@ fn replaced_or_unknown_flag(
     inline: Option<String>,
     next: Option<&String>,
 ) -> CommandError {
+    if let Some(message) = CommandCatalogue::get().removed_flag_message(name) {
+        return CommandError::InvalidRequest(message);
+    }
     let Some(replaced) = CommandCatalogue::get().replaced_flag(name) else {
         return CommandError::unknown_flag(path, name);
     };

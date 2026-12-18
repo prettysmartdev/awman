@@ -34,6 +34,10 @@ mod phase_runtime;
 #[path = "../boundary/support/project_mounts.rs"]
 mod project_mounts;
 
+#[cfg(awman_builtin)]
+#[path = "../boundary/support/protected_git_probe.rs"]
+mod protected_git_probe;
+
 #[cfg(not(awman_builtin))]
 fn main() -> std::process::ExitCode {
     if awman_host_shims::dispatch_worker(std::env::vars_os(), std::env::args_os()) {
@@ -486,6 +490,8 @@ mod driver {
             .await;
             println!("PASS: custom project probe builtin");
             Ok(())
+        } else if args.scenario == "protected-git" {
+            protected_git(runtime.clone(), &args.tag, &args.work).await
         } else if args.scenario == "project-mounts" {
             // The test prepares two repositories and their worktrees in
             // `--work` before starting the driver.
@@ -527,6 +533,118 @@ mod driver {
         }
     }
 
+    /// WI 0148 on builtin. The test prepares `<work>/main` with linked
+    /// worktrees `<work>/main-0` and `<work>/main-1`, snapshots the host
+    /// metadata and judges it; this arm only launches through the production
+    /// Default-workspace plan and reports:
+    ///   `INDEX_UPDATED\t<kind>` for writable views,
+    ///   `LEGACY_REFUSED\t<bool>` for a plain mount of the checkout,
+    ///   `PROBE\t<name>\t<exit>` (tail in `<work>/protected-<name>.tail`),
+    ///   `COHERENCE_STARTED` before the coherence guest is launched.
+    async fn protected_git(
+        runtime: std::sync::Arc<ContainerRuntime>,
+        tag: &str,
+        work: &Path,
+    ) -> Res<()> {
+        use crate::protected_git_probe as probe;
+        use awman::data::workspace::WorkspaceAccess;
+        use awman::engine::agent_runtime::AgentRuntimeEngine;
+        let runtime: std::sync::Arc<dyn AgentRuntimeEngine> = runtime;
+        let env = Env::from_process();
+        let main_dir = work.join("main");
+        let main = probe::main_session(&env, &main_dir);
+        let linked = probe::linked_session(&main, &work.join("main-0"));
+        for (kind, session) in [("main", &main), ("linked", &linked)] {
+            let script = "set -e
+                gitdir=.git
+                if test -f .git; then gitdir=$(sed -n 's/^gitdir: //p' .git); fi
+                test -s \"$gitdir/HEAD\"
+                cp \"$gitdir/index\" \"$gitdir/index.lock\"
+                mv \"$gitdir/index.lock\" \"$gitdir/index\"";
+            let options = probe::launch_options(
+                &runtime,
+                session,
+                tag,
+                WorkspaceAccess::ReadWrite,
+                script,
+                true,
+            )
+            .map_err(|e| format!("{kind}: writable launch refused: {e}"))?;
+            let execution = probe::start(&runtime, options).map_err(|e| format!("{kind}: {e}"))?;
+            let (code, tail) = probe::finish(execution, Duration::from_secs(240)).await;
+            if code != 0 {
+                return Err(format!("{kind}: index update failed ({code}): {tail}"));
+            }
+            println!("INDEX_UPDATED\t{kind}");
+        }
+        let mut legacy = options(tag, "awman-protected-legacy");
+        legacy.overlays = vec![overlay(&main_dir, probe::WORKSPACE, true)];
+        legacy.entrypoint = sh("exit 0");
+        println!(
+            "LEGACY_REFUSED\t{}",
+            runtime
+                .build(
+                    awman::engine::agent_runtime::ResolvedAgentOptions::Container(Box::new(legacy)),
+                )
+                .is_err()
+        );
+
+        let own = std::fs::canonicalize(work.join("main/.git/worktrees/main-0"))
+            .map_err(|e| format!("own admin: {e}"))?;
+        let common =
+            std::fs::canonicalize(work.join("main/.git")).map_err(|e| format!("common: {e}"))?;
+        let workspace_git = Path::new("/workspace/.git");
+        let probes = [
+            (
+                "ro-main",
+                &main,
+                probe::read_only_script(workspace_git, workspace_git, false),
+            ),
+            (
+                "ro-linked",
+                &linked,
+                probe::read_only_script(&own, &common, false),
+            ),
+        ];
+        for (name, session, script) in probes {
+            let options = probe::launch_options(
+                &runtime,
+                session,
+                tag,
+                WorkspaceAccess::ReadOnly,
+                &script,
+                true,
+            )
+            .map_err(|e| format!("{name}: read-only launch refused: {e}"))?;
+            let execution = probe::start(&runtime, options).map_err(|e| format!("{name}: {e}"))?;
+            let (code, tail) = probe::finish(execution, Duration::from_secs(240)).await;
+            let _ = std::fs::write(work.join(format!("protected-{name}.tail")), tail);
+            println!("PROBE\t{name}\t{code}");
+        }
+
+        let head = std::fs::read_to_string(main_dir.join(".git/HEAD"))
+            .map_err(|e| format!("HEAD: {e}"))?;
+        let branch = head
+            .trim()
+            .strip_prefix("ref: ")
+            .ok_or("detached fixture")?;
+        let options = probe::launch_options(
+            &runtime,
+            &main,
+            tag,
+            WorkspaceAccess::ReadOnly,
+            &probe::coherence_script(workspace_git, branch),
+            true,
+        )
+        .map_err(|e| format!("coherence launch refused: {e}"))?;
+        println!("COHERENCE_STARTED");
+        let execution = probe::start(&runtime, options).map_err(|e| format!("coherence: {e}"))?;
+        let (code, tail) = probe::finish(execution, Duration::from_secs(240)).await;
+        let _ = std::fs::write(work.join("protected-coherence.tail"), tail);
+        println!("PROBE\tcoherence\t{code}");
+        Ok(())
+    }
+
     async fn scenario(runtime: &ContainerRuntime, a: &Args) -> Res<()> {
         let tag = a.tag.as_str();
         let name = |n: &str| {
@@ -539,23 +657,21 @@ mod driver {
             // WI 0155: one or more guests share a Git checkout with the host
             // while the test (the driver's parent) changes the index on the
             // host. The test owns every decision; this arm only launches the
-            // guests the plan names, over ordinary read-write bind mounts,
+            // guests the plan names, over the production Git layout,
             // and records their streams and exit codes.
             //
             // `<work>/git-index.plan`, tab-separated:
-            //   mount <host directory> <guest path>   (read-write, every guest)
+            //   checkout <host directory>            (read-write, every guest)
             //   vm    <id>             <guest working directory>
             "git-index" => {
                 let plan = std::fs::read_to_string(a.work.join("git-index.plan"))
                     .map_err(|e| format!("git-index plan: {e}"))?;
-                let mut overlays = vec![overlay(&a.scripts, "/contracts", false)];
+                let mut checkout = None;
                 let mut vms = Vec::new();
                 for line in plan.lines().filter(|line| !line.is_empty()) {
                     let fields: Vec<&str> = line.split('\t').collect();
                     match fields.as_slice() {
-                        ["mount", host, guest] => {
-                            overlays.push(overlay(Path::new(host), guest, true))
-                        }
+                        ["checkout", host] => checkout = Some(Path::new(*host)),
                         ["vm", id, cwd] => vms.push((id.to_string(), cwd.to_string())),
                         _ => return Err(format!("git-index plan line: {line:?}")),
                     }
@@ -563,10 +679,38 @@ mod driver {
                 if vms.is_empty() {
                     return Err("git-index plan names no guest".into());
                 }
+                let checkout = checkout.ok_or("missing git-index checkout")?;
+                let env = Env::from_process();
+                let git = awman::engine::git::GitEngine::with_env(env.clone());
                 let mut launched = Vec::new();
                 for (id, cwd) in &vms {
-                    let mut o = options(tag, &name(&format!("git-index-{id}")));
-                    o.overlays = overlays.clone();
+                    use awman::engine::container::options::ContainerOption;
+                    let mounts = git
+                        .protected_git_mounts(
+                            checkout,
+                            checkout,
+                            Path::new(cwd),
+                            awman::data::workspace::WorkspaceAccess::ReadWrite,
+                        )
+                        .map_err(|e| e.to_string())?
+                        .ok_or("missing Git plan")?;
+                    let mut o = ResolvedContainerOptions::resolve_in(
+                        [
+                            ContainerOption::Image(ImageRef::new(tag)),
+                            ContainerOption::Overlay(overlay(checkout, cwd, true)),
+                            ContainerOption::ProtectedGit(mounts),
+                            ContainerOption::Overlay(overlay(&a.scripts, "/contracts", false)),
+                            ContainerOption::Overlay(overlay(
+                                &a.work.join("git-index-probe"),
+                                "/probe",
+                                true,
+                            )),
+                        ],
+                        &env,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    o.name = Some(ContainerName::new(name(&format!("git-index-{id}"))));
+                    o.builtin_launch = LAUNCH.get().cloned().map(Box::new);
                     o.entrypoint = Some(Entrypoint::new(["/bin/sh", "/contracts/git-index.sh"]));
                     o.working_dir = Some(cwd.into());
                     o.env_literal = vec![EnvLiteral {

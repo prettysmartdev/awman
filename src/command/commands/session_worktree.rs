@@ -1,6 +1,6 @@
 //! Decision flow for retained chat and exec-prompt worktrees.
 //!
-//! All git/GitHub operations run in one blocking worker. Selection itself never
+//! Discovery and materialization run on blocking workers, separated by review. Selection itself never
 //! removes a worktree or branch, including when refresh fails, and a Default
 //! session's worktree is retained whatever happens to its launch. A named
 //! project's preparation returns a [`PrelaunchWorktreeGuard`]: if the launch
@@ -10,15 +10,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use super::worktree_lifecycle::{add_unadopted_worktree, adopt_existing_worktree, PrimaryWorktree};
+use super::checkout_naming::{
+    allocate_checkouts_tracked, review_checkout_names, AllocationMode, CheckoutNameInputs,
+    CheckoutNamePlan, CheckoutStarts, ExplicitBranch, NamingDraft,
+};
+use super::workflow_prerequisites::NamingReviewFrontend;
+use super::worktree_lifecycle::{adopt_existing_worktree, PrimaryWorktree, ProjectWorktreePlan};
 use crate::command::dispatch::catalogue::SessionWorktreeTarget;
 use crate::command::error::CommandError;
 use crate::command::project::worktree_guard::{CreatedWorktree, PrelaunchWorktreeGuard};
-use crate::data::checkout_paths::{
-    branch_worktree_dir_name, pull_request_worktree_dir_name, WorktreePaths,
-};
+use crate::data::checkout_allocation::{AllocationOwner, AllocationOwnerKind};
+use crate::data::checkout_paths::{NamingPolicy, NamingPurpose, WorktreePaths};
 use crate::data::fs::remote_slug::RemoteSlug;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
+use crate::data::naming_review::{NamingFieldOrigin, NamingRowId};
 use crate::data::session::Session;
 use crate::engine::git::pull_request::{
     match_pull_request_remote, parse_pull_request_input, PullRequestClient, PullRequestState,
@@ -33,62 +38,6 @@ pub(crate) struct SessionWorktree {
     pub invoker_root: PathBuf,
     /// What this resolution added; `None` when it reused a worktree.
     pub created: Option<CreatedWorktree>,
-}
-
-impl SessionWorktree {
-    /// Revalidate immediately before building launch options. Ownership checks
-    /// invoke host git, so this bridge also stays off the async runtime.
-    pub(crate) async fn git_directory_overlay(
-        &self,
-        git: Arc<GitEngine>,
-    ) -> Result<Option<crate::engine::overlay::DirectorySpec>, CommandError> {
-        let root = self.invoker_root.clone();
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            super::worktree_overlay::worktree_git_overlay(&git, &root, &path).map(|overlay| {
-                overlay.map(|overlay| crate::engine::overlay::DirectorySpec {
-                    host: overlay.host_path.display().to_string(),
-                    container: overlay.container_path.display().to_string(),
-                    permission: overlay.permission,
-                })
-            })
-        })
-        .await
-        .map_err(|e| CommandError::Other(format!("worktree mount validation failed: {e}")))?
-        .map_err(CommandError::from)
-    }
-}
-
-pub(crate) async fn resolve_session_worktree(
-    target: &SessionWorktreeTarget,
-    invoker: &Session,
-    git: Arc<GitEngine>,
-    sink: &mut dyn UserMessageSink,
-) -> Result<SessionWorktree, CommandError> {
-    resolve_session_worktree_with_client(target, invoker, git, PullRequestClient::default(), sink)
-        .await
-}
-
-pub(crate) async fn resolve_session_worktree_with_client(
-    target: &SessionWorktreeTarget,
-    invoker: &Session,
-    git: Arc<GitEngine>,
-    client: PullRequestClient,
-    sink: &mut dyn UserMessageSink,
-) -> Result<SessionWorktree, CommandError> {
-    let target = target.clone();
-    let invoker = invoker.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let worker = tokio::task::spawn_blocking(move || {
-        let mut sink = BlockingMessageSink(tx);
-        resolve_blocking(&target, &invoker, &git, &client, &mut sink)
-    });
-    while let Some(message) = rx.recv().await {
-        sink.write_message(message);
-    }
-    worker
-        .await
-        .map_err(|e| CommandError::Other(format!("worktree resolution failed: {e}")))?
 }
 
 struct BlockingMessageSink(tokio::sync::mpsc::UnboundedSender<UserMessage>);
@@ -122,13 +71,13 @@ pub(crate) fn report_kept_session_worktree(
     );
 }
 
-fn resolve_blocking(
+fn discover(
     target: &SessionWorktreeTarget,
     invoker: &Session,
     git: &GitEngine,
     client: &PullRequestClient,
     sink: &mut dyn UserMessageSink,
-) -> Result<SessionWorktree, CommandError> {
+) -> Result<PrimaryPlan, CommandError> {
     if !invoker.is_git_repo() {
         return Err(CommandError::Other(
             "session worktrees require a Git repository".into(),
@@ -142,13 +91,24 @@ fn resolve_blocking(
     let root = canonicalize(root)?;
     git.ensure_committed_worktree(&root)?;
     let mut resolver = Resolver {
+        policy: invoker
+            .effective_config()
+            .worktree_naming_policy()
+            .map_err(|e| CommandError::Other(e.to_string()))?,
         invoker,
         root: &root,
         git,
         sink,
     };
     match target {
-        SessionWorktreeTarget::Existing(value) => resolver.resolve_existing(value),
+        SessionWorktreeTarget::Existing(value) => {
+            resolver
+                .resolve_existing(value)
+                .map(|worktree| PrimaryPlan::Reuse {
+                    worktree,
+                    remote: None,
+                })
+        }
         SessionWorktreeTarget::Branch(branch) => {
             git.validate_branch_name(&root, branch)?;
             let remotes = git.remote_names(&root)?;
@@ -156,29 +116,39 @@ fn resolve_blocking(
             if remote.is_none() {
                 resolver.warn("No origin remote; treating the branch as absent from the remote.");
             }
-            resolver.resolve_branch(
-                branch,
-                remote.map(String::as_str),
-                &branch_worktree_dir_name(branch),
-                true,
-            )
+            resolver.resolve_branch(branch, remote.map(String::as_str), true)
         }
         SessionWorktreeTarget::PullRequest(value) => resolver.resolve_pull_request(value, client),
     }
 }
 
-/// How a reused worktree is brought up to date.
-enum Refresh<'r> {
-    /// No remote copy of the branch: nothing to fetch.
-    Nothing,
-    /// `refs/heads/<branch>` on this remote.
-    Branch(&'r str),
-    /// `refs/pull/<N>/head` on this remote.
-    PullRequest(&'r str, u32),
+#[derive(Clone)]
+enum PrimaryPlan {
+    Reuse {
+        worktree: SessionWorktree,
+        remote: Option<String>,
+    },
+    Allocate {
+        names: Box<CheckoutNamePlan>,
+        source: Source,
+    },
+}
+
+#[derive(Clone)]
+enum Source {
+    Branch {
+        remote: Option<String>,
+        base: String,
+    },
+    PullRequest {
+        remote: String,
+        number: u32,
+    },
 }
 
 /// Shared repository context keeps the branch and PR paths on the same policy.
 struct Resolver<'a> {
+    policy: NamingPolicy,
     invoker: &'a Session,
     root: &'a Path,
     git: &'a GitEngine,
@@ -300,47 +270,6 @@ impl Resolver<'_> {
         Ok(())
     }
 
-    /// Fetch whatever the reused worktree's branch follows and apply the
-    /// clean/strictly-behind fast-forward rule.
-    fn refresh_reused(
-        &mut self,
-        worktree: &SessionWorktree,
-        how: &Refresh<'_>,
-    ) -> Result<(), CommandError> {
-        let branch = worktree
-            .branch
-            .as_deref()
-            .expect("branch flow has a branch");
-        let commit = match how {
-            Refresh::Nothing => return Ok(()),
-            Refresh::Branch(remote) => self.git.fetch_branch_tracking(self.root, remote, branch)?,
-            Refresh::PullRequest(remote, number) => self
-                .git
-                .fetch_pull_request_head(self.root, remote, *number)?,
-        };
-        self.refresh(worktree, &commit)
-    }
-
-    /// A concurrent launch can win between our first lookup and our own path
-    /// check or fetch. Look the branch up once more: a valid linked worktree
-    /// is reused; otherwise the original error stands. Nothing is overwritten
-    /// and no second add is attempted.
-    fn reuse_after_collision(
-        &mut self,
-        branch: &str,
-        error: CommandError,
-        how: &Refresh<'_>,
-    ) -> Result<SessionWorktree, CommandError> {
-        match self.checked_out(branch)? {
-            Some(worktree) => {
-                self.announce_reuse(&worktree)?;
-                self.refresh_reused(&worktree, how)?;
-                Ok(worktree)
-            }
-            None => Err(error),
-        }
-    }
-
     fn warn_kept_local(&mut self, outcome: FetchLocalOutcome, branch: &str) {
         if let FetchLocalOutcome::KeptLocal { detail } = outcome {
             self.warn(format!(
@@ -349,81 +278,124 @@ impl Resolver<'_> {
         }
     }
 
-    fn available_path(&self, name: &str) -> Result<PathBuf, CommandError> {
-        let path = self.git.worktree_path_by_name(self.root, name)?;
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => {
-                let entries = self.git.list_worktree_entries(self.root)?;
-                let branch = entries
-                    .iter()
-                    .find(|entry| entry.path == path)
-                    .and_then(|entry| entry.branch.as_deref());
-                Err(CommandError::Other(format!(
-                    "Worktree path {} is already occupied{}; it will not be overwritten.",
-                    path.display(),
-                    branch
-                        .map(|b| format!(" by branch '{b}'"))
-                        .unwrap_or_default()
-                )))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(path),
-            Err(e) => Err(CommandError::Other(format!(
-                "Cannot inspect worktree path {}: {e}",
-                path.display()
-            ))),
+    fn inputs(&self, purpose: NamingPurpose, owner: AllocationOwnerKind) -> CheckoutNameInputs {
+        let mut inputs =
+            CheckoutNameInputs::workflow(None, Path::new("session"), self.policy.clone())
+                .single_repository(self.root.to_path_buf());
+        inputs.purpose = purpose;
+        inputs.label = None;
+        inputs.owner = AllocationOwner {
+            kind: owner,
+            project: self.invoker.project().map(|p| p.project_id.to_string()),
+        };
+        if let Some(project) = self.invoker.project() {
+            let binding = project.primary.to_string();
+            inputs.repositories[0].row = NamingRowId(binding.clone());
+            inputs.repositories[0].binding = Some(binding);
         }
+        inputs
     }
 
-    /// Only a failed add is retried, with one fresh registration lookup. No
-    /// cleanup or additional add is attempted: a concurrent launch may own it.
-    fn finish_add(
+    fn materialize(
         &mut self,
-        path: &Path,
-        branch: &str,
-        branch_created: bool,
-        added: Result<(), crate::engine::error::EngineError>,
-    ) -> Result<(SessionWorktree, bool), CommandError> {
-        if let Err(error) = added {
-            if let Some(worktree) = self.checked_out(branch)? {
-                // A failed checkout/config write can leave our own partially
-                // prepared registration behind. Only collision errors prove
-                // the other-launcher case; do not hide an unrelated failure.
-                if concurrent_add_failure(&error) {
-                    self.announce_reuse(&worktree)?;
-                    return Ok((worktree, true));
+        primary: &PrimaryPlan,
+        mode: AllocationMode,
+    ) -> Result<SessionWorktree, CommandError> {
+        let (plan, source) = match primary {
+            PrimaryPlan::Reuse { worktree, remote } => {
+                self.owned_path(&worktree.path)?;
+                if self.git.try_current_branch(&worktree.path)? != worktree.branch {
+                    return Err(CommandError::Other(
+                        "Selected worktree changed branch during review. Select it again.".into(),
+                    ));
+                }
+                self.announce_reuse(worktree)?;
+                if let (Some(remote), Some(branch)) = (remote, &worktree.branch) {
+                    let commit = self.git.fetch_branch_tracking(self.root, remote, branch)?;
+                    self.refresh(worktree, &commit)?;
+                }
+                return Ok(worktree.clone());
+            }
+            PrimaryPlan::Allocate { names, source } => (names, source),
+        };
+        let branch = &plan.rows[0].branch.value;
+        let local = plan
+            .inputs
+            .explicit_primary_branch
+            .as_ref()
+            .is_some_and(|b| b.exists_locally);
+        let start = match source {
+            Source::Branch {
+                remote: Some(remote),
+                ..
+            } => {
+                let commit = self.git.fetch_branch_tracking(self.root, remote, branch)?;
+                if local {
+                    let outcome = self.git.fetch_local_branch_ff(
+                        self.root,
+                        remote,
+                        &format!("refs/heads/{branch}"),
+                        branch,
+                    )?;
+                    self.warn_kept_local(outcome, branch);
+                }
+                commit
+            }
+            Source::Branch { base, .. } => base.clone(),
+            Source::PullRequest { remote, number } => self
+                .git
+                .fetch_pull_request_head(self.root, remote, *number)?,
+        };
+        let row_id = plan.rows[0].repository.row.clone();
+        let records = allocate_checkouts_tracked(
+            self.git,
+            self.invoker.env(),
+            plan.accept()?,
+            &CheckoutStarts(vec![(row_id, start.clone())]),
+            mode,
+            self.sink,
+        )
+        .map_err(|failure| failure.into_error_for(mode, plan))?;
+        let receipt = records.into_iter().next().expect("one repository");
+        let a = receipt.allocation;
+        let mut worktree = self.result(a.worktree_path, Some(a.branch));
+        worktree.created = receipt.created;
+        if worktree.created.is_none() {
+            self.announce_reuse(&worktree)?;
+        }
+        match source {
+            Source::Branch {
+                remote: Some(remote),
+                ..
+            } if !local => {
+                self.git
+                    .configure_branch_tracking(self.root, branch, remote)?;
+            }
+            Source::PullRequest { number, .. } => {
+                let actual = worktree.branch.as_deref().expect("allocated branch");
+                self.warn(format!("PR #{number} uses local branch '{actual}' without an upstream. Pushing to origin will not update a fork PR; configure the fork remote explicitly."));
+                // Reused worktree, or a recorded branch reattached in a new
+                // one: either way the branch was not created at the fetched
+                // head, so bring it forward (fast-forward only).
+                if worktree
+                    .created
+                    .as_ref()
+                    .is_none_or(|created| !created.branch_created)
+                {
+                    self.refresh(&worktree, &start)?;
                 }
             }
-            return Err(CommandError::Other(format!(
-                "Could not add worktree at {}: {error}. If Git reports a stale registration, inspect it and run `git worktree prune` manually.", path.display()
-            )));
+            _ => {}
         }
-        let path = self.owned_path(path)?;
-        let entries = self.git.list_worktree_entries(self.root)?;
-        if !entries.iter().any(|entry| {
-            entry.branch.as_deref() == Some(branch)
-                && entry.path.canonicalize().is_ok_and(|p| p == path)
-        }) {
-            return Err(CommandError::Other(format!(
-                "Worktree {} is not registered on branch '{branch}'",
-                path.display()
-            )));
-        }
-        let mut worktree = self.result(path, Some(branch.to_string()));
-        worktree.created = Some(CreatedWorktree {
-            branch: branch.to_string(),
-            commit: self.git.head_sha(&worktree.path).ok(),
-            branch_created,
-        });
-        Ok((worktree, false))
+        Ok(worktree)
     }
 
     fn resolve_branch(
         &mut self,
         branch: &str,
         remote: Option<&str>,
-        directory_name: &str,
         allow_head_creation: bool,
-    ) -> Result<SessionWorktree, CommandError> {
+    ) -> Result<PrimaryPlan, CommandError> {
         self.git.validate_branch_name(self.root, branch)?;
         let base = self.git.head_sha(self.invoker.git_root())?;
         let on_remote = match remote {
@@ -433,75 +405,41 @@ impl Resolver<'_> {
         if !on_remote && !allow_head_creation {
             return Err(CommandError::Other(format!("PR head branch '{branch}' disappeared from the remote; retry to use the PR head ref.")));
         }
-        let how = match remote {
-            Some(remote) if on_remote => Refresh::Branch(remote),
-            _ => Refresh::Nothing,
-        };
+        let remote = remote.filter(|_| on_remote).map(str::to_owned);
         if let Some(worktree) = self.checked_out(branch)? {
-            self.announce_reuse(&worktree)?;
-            self.refresh_reused(&worktree, &how)?;
-            return Ok(worktree);
-        };
-        let path = match self.available_path(directory_name) {
-            Ok(path) => path,
-            Err(error) => return self.reuse_after_collision(branch, error, &how),
-        };
-        let local = self.git.local_branch_exists(self.root, branch)?;
-        let added = match (on_remote, local) {
-            (true, false) => {
-                let remote = remote.expect("remote exists");
-                self.git.fetch_branch_tracking(self.root, remote, branch)?;
-                self.info(format!(
-                    "Checking out '{branch}' tracking {remote}/{branch}."
-                ));
-                let git = self.git;
-                add_unadopted_worktree(git, &path, || {
-                    git.create_worktree_tracking(self.root, &path, branch, remote)
-                })
-            }
-            (true, true) => {
-                let outcome = match self.git.fetch_local_branch_ff(
-                    self.root,
-                    remote.expect("remote exists"),
-                    &format!("refs/heads/{branch}"),
-                    branch,
-                ) {
-                    Ok(outcome) => outcome,
-                    Err(error) if concurrent_add_failure(&error) => {
-                        return self.reuse_after_collision(branch, error.into(), &how)
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                self.warn_kept_local(outcome, branch);
-                add_unadopted_worktree(self.git, &path, || {
-                    self.git.add_worktree_existing(self.root, &path, branch)
-                })
-            }
-            (false, true) => add_unadopted_worktree(self.git, &path, || {
-                self.git.add_worktree_existing(self.root, &path, branch)
-            }),
-            (false, false) => {
-                self.info(format!("Creating branch '{branch}' from invoking HEAD {base}. Uncommitted changes in the invoking checkout are not carried into the worktree."));
-                add_unadopted_worktree(self.git, &path, || {
-                    self.git
-                        .create_worktree_from_commit(self.root, &path, branch, &base)
-                })
-            }
-        };
-        let (worktree, reused) = self.finish_add(&path, branch, !local, added)?;
-        // A concurrent launcher may have checked out a different local tip.
-        // Apply the same clean/strictly-behind rule as any other reuse.
-        if reused {
-            self.refresh_reused(&worktree, &how)?;
+            return Ok(PrimaryPlan::Reuse { worktree, remote });
         }
-        Ok(worktree)
+        let local = self.git.local_branch_exists(self.root, branch)?;
+        let mut inputs = self.inputs(
+            NamingPurpose::Session,
+            AllocationOwnerKind::SessionBranch {
+                branch: branch.into(),
+            },
+        );
+        inputs.explicit_primary_branch = Some(ExplicitBranch {
+            name: branch.into(),
+            origin: if allow_head_creation {
+                NamingFieldOrigin::Explicit
+            } else {
+                NamingFieldOrigin::PullRequestHead
+            },
+            exists_locally: local,
+        });
+        Ok(PrimaryPlan::Allocate {
+            names: Box::new(CheckoutNamePlan::plan(
+                self.git,
+                self.invoker.env(),
+                inputs,
+            )?),
+            source: Source::Branch { remote, base },
+        })
     }
 
     fn resolve_pull_request(
         &mut self,
         value: &str,
         client: &PullRequestClient,
-    ) -> Result<SessionWorktree, CommandError> {
+    ) -> Result<PrimaryPlan, CommandError> {
         let origin = if value.trim().bytes().all(|c| c.is_ascii_digit()) && !value.trim().is_empty()
         {
             if self
@@ -534,61 +472,31 @@ impl Resolver<'_> {
                 pr.number
             )),
         }
-        let name = pull_request_worktree_dir_name(pr.number);
         if !info.is_cross_repository
             && self
                 .git
                 .remote_branch_exists(self.root, &remote, &info.head_ref_name)?
         {
-            return self.resolve_branch(&info.head_ref_name, Some(&remote), &name, false);
+            return self.resolve_branch(&info.head_ref_name, Some(&remote), false);
         }
-        let branch = crate::data::checkout_paths::pull_request_branch_name(pr.number);
-        self.git.validate_branch_name(self.root, &branch)?;
-        if info.is_cross_repository {
-            self.warn(format!("Fork PR #{} uses local branch '{branch}' without tracking the fork branch. Pushing to origin will not update the PR; configure the fork's remote explicitly.", pr.number));
-        } else {
-            self.warn(format!("PR #{} head branch was deleted; using its pull ref on '{branch}' with no new upstream.", pr.number));
-        }
-        let how = Refresh::PullRequest(&remote, pr.number);
-        if let Some(worktree) = self.checked_out(&branch)? {
-            self.announce_reuse(&worktree)?;
-            self.refresh_reused(&worktree, &how)?;
-            return Ok(worktree);
-        }
-        let path = match self.available_path(&name) {
-            Ok(path) => path,
-            Err(error) => return self.reuse_after_collision(&branch, error, &how),
-        };
-        let local = self.git.local_branch_exists(self.root, &branch)?;
-        let added = if local {
-            let outcome = match self.git.fetch_local_branch_ff(
-                self.root,
-                &remote,
-                &format!("refs/pull/{}/head", pr.number),
-                &branch,
-            ) {
-                Ok(outcome) => outcome,
-                Err(error) if concurrent_add_failure(&error) => {
-                    return self.reuse_after_collision(&branch, error.into(), &how)
-                }
-                Err(error) => return Err(error.into()),
-            };
-            self.warn_kept_local(outcome, &branch);
-            add_unadopted_worktree(self.git, &path, || {
-                self.git.add_worktree_existing(self.root, &path, &branch)
-            })
-        } else {
-            let commit = self
-                .git
-                .fetch_pull_request_head(self.root, &remote, pr.number)?;
-            self.git
-                .create_worktree_from_commit(self.root, &path, &branch, &commit)
-        };
-        let (worktree, reused) = self.finish_add(&path, &branch, !local, added)?;
-        if reused {
-            self.refresh_reused(&worktree, &how)?;
-        }
-        Ok(worktree)
+        let inputs = self.inputs(
+            NamingPurpose::PullRequest { number: pr.number },
+            AllocationOwnerKind::PullRequest {
+                remote: remote.clone(),
+                number: pr.number,
+            },
+        );
+        Ok(PrimaryPlan::Allocate {
+            names: Box::new(CheckoutNamePlan::plan(
+                self.git,
+                self.invoker.env(),
+                inputs,
+            )?),
+            source: Source::PullRequest {
+                remote,
+                number: pr.number,
+            },
+        })
     }
 
     fn resolve_existing(&mut self, value: &str) -> Result<SessionWorktree, CommandError> {
@@ -601,24 +509,19 @@ impl Resolver<'_> {
                 }
             }
             ExistingWorktreeInput::Name(name) => {
-                let mut found = None;
-                for name in worktree_name_candidates(&name) {
-                    let path = self.git.worktree_path_by_name(self.root, &name)?;
-                    match std::fs::symlink_metadata(&path) {
-                        Ok(_) => {
-                            found = Some(path);
-                            break;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            return Err(CommandError::Other(format!(
-                                "Cannot inspect {}: {e}",
-                                path.display()
-                            )))
-                        }
+                let path = self.git.worktree_path_by_name(self.root, &name)?;
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => path,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(self.missing_name(&name))
+                    }
+                    Err(e) => {
+                        return Err(CommandError::Other(format!(
+                            "Cannot inspect {}: {e}",
+                            path.display()
+                        )))
                     }
                 }
-                found.ok_or_else(|| self.missing_name(&name))?
             }
         };
         let path = self.owned_path(&path)?;
@@ -639,7 +542,6 @@ impl Resolver<'_> {
             ));
         }
         let worktree = self.result(path, entry.branch.clone());
-        self.adopt(&worktree)?;
         Ok(worktree)
     }
 
@@ -700,19 +602,6 @@ impl Resolver<'_> {
     }
 }
 
-/// Errors that a concurrent launch of the same branch produces: our add or
-/// fetch lost a race to a worktree that now exists.
-pub(crate) fn concurrent_add_failure(error: &crate::engine::error::EngineError) -> bool {
-    let crate::engine::error::EngineError::Git(detail) = error else {
-        return false;
-    };
-    detail.contains("already exists")
-        || detail.contains("already checked out")
-        || detail.contains("already used by worktree")
-        // `git fetch` into a branch that another launch just checked out.
-        || detail.contains("checked out at")
-}
-
 fn canonicalize(path: &Path) -> Result<PathBuf, CommandError> {
     path.canonicalize().map_err(|e| {
         CommandError::Other(format!(
@@ -749,16 +638,6 @@ pub(crate) fn parse_existing_worktree_input(
     }
 }
 
-pub(crate) fn worktree_name_candidates(name: &str) -> Vec<String> {
-    let mut candidates = vec![name.to_string()];
-    if !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit()) && name.len() < 4 {
-        candidates.push(crate::data::checkout_paths::work_item_dir_name(
-            name.parse().expect("at most three ASCII digits"),
-        ));
-    }
-    candidates
-}
-
 /// Relative overlay host paths (from the invoking checkout's config or the
 /// command line) mean "relative to where the command ran". The re-rooted
 /// session's working directory is the worktree, whose contents a branch or PR
@@ -792,60 +671,278 @@ pub struct PreparedProjectWorktrees {
     pub guard: PrelaunchWorktreeGuard,
 }
 
-/// Isolate every writable binding of a named-project session (WI 0045 §22.7).
-///
-/// The primary binding resolves `target` exactly like a Default session
-/// (`--branch`/`--pr`/`--worktree`); a launched session retains that worktree
-/// as today. Every secondary Git binding gets a fresh worktree with an
-/// invocation-owned name derived from `run_id`, so two sessions never share a
-/// writable secondary checkout. A plain-directory binding cannot be isolated
-/// and is refused before anything is created.
-///
-/// If a secondary fails, or the returned guard is dropped or cleaned up before
-/// a container starts, only the worktrees this call added that are still clean
-/// and unused (the primary included) are removed; the rest are named.
-pub async fn prepare_project_session_worktrees(
+pub(crate) enum PreparedSession {
+    Default(SessionWorktree),
+    Project(PreparedProjectWorktrees),
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionCheckoutPlan {
+    primary: PrimaryPlan,
+    project: Option<ProjectWorktreePlan>,
+    draft: Option<NamingDraft>,
+}
+
+fn project_plan(
     target: &SessionWorktreeTarget,
-    session: &Session,
+    invoker: &Session,
     git: Arc<GitEngine>,
-    run_id: uuid::Uuid,
-    sink: &mut dyn UserMessageSink,
-) -> Result<PreparedProjectWorktrees, CommandError> {
-    let pin = session
-        .project()
-        .cloned()
-        .ok_or(CommandError::ProjectPlanMissing)?;
-    if let Some(plain) = pin.bindings.iter().find(|b| !b.is_git) {
-        return Err(CommandError::ProjectWorktreePlainDirectory {
-            slug: plain.slug.to_string(),
+) -> Result<Option<ProjectWorktreePlan>, CommandError> {
+    let Some(pin) = invoker.project() else {
+        if invoker.project_membership().is_some() {
+            return Err(CommandError::ProjectPlanMissing);
+        }
+        return Ok(None);
+    };
+    let run_id = uuid::Uuid::new_v4();
+    let mut name = CheckoutNameInputs::workflow(
+        None,
+        Path::new("session"),
+        invoker
+            .effective_config()
+            .worktree_naming_policy()
+            .map_err(|e| CommandError::Other(e.to_string()))?,
+    );
+    name.purpose = NamingPurpose::Session;
+    name.label = match &target {
+        SessionWorktreeTarget::Branch(b) => Some(b.clone()),
+        SessionWorktreeTarget::PullRequest(pr) => pr
+            .rsplit(['/', '#'])
+            .next()
+            .filter(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+            .map(|number| format!("pr {number}")),
+        SessionWorktreeTarget::Existing(_) => None,
+    };
+    name.owner.kind = AllocationOwnerKind::SessionRun {
+        run_id: run_id.to_string(),
+    };
+    ProjectWorktreePlan::new(
+        git,
+        pin,
+        run_id,
+        &name,
+        crate::data::workspace::WorkspaceAccess::ReadWrite,
+    )
+    .map(Some)
+}
+
+impl SessionCheckoutPlan {
+    pub async fn review(
+        target: &SessionWorktreeTarget,
+        invoker: &Session,
+        git: Arc<GitEngine>,
+        frontend: &mut dyn NamingReviewFrontend,
+    ) -> Result<Self, CommandError> {
+        let target = target.clone();
+        let session = invoker.clone();
+        let engine = git.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            let mut sink = BlockingMessageSink(tx);
+            let project = project_plan(&target, &session, engine.clone())?;
+            let primary = discover(
+                &target,
+                &session,
+                &engine,
+                &PullRequestClient::default().with_env(session.env().clone()),
+                &mut sink,
+            )?;
+            Ok::<_, CommandError>((primary, project))
         });
+        while let Some(message) = rx.recv().await {
+            frontend.write_message(message);
+        }
+        let (primary, project) = worker
+            .await
+            .map_err(|e| CommandError::Other(format!("worktree discovery failed: {e}")))??;
+        let mut plan = Self {
+            primary,
+            project,
+            draft: None,
+        };
+        if frontend.can_review_names() {
+            if let Some(names) = plan.combined_names().filter(|n| n.review().editable) {
+                plan.draft = Some(NamingDraft::new(names));
+                plan.ask(&git, frontend)?;
+            }
+        }
+        Ok(plan)
     }
-    let target = target.clone();
-    let invoker = session.clone();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    // One worker: if this future is dropped, the result it returns is dropped
-    // with its guard, which cleans up.
-    let worker = tokio::task::spawn_blocking(move || {
-        let mut sink = BlockingMessageSink(tx);
-        let name = super::worktree_lifecycle::WorktreeName::Workflow(format!(
-            "session-{}",
-            &run_id.simple().to_string()[..12]
-        ));
-        let mut set = super::worktree_lifecycle::ProjectWorktreePlan::new(
-            Arc::clone(&git),
-            &pin,
-            run_id,
-            &name,
-            crate::data::workspace::WorkspaceAccess::ReadWrite,
-        )?
-        .lease()?;
-        let primary = resolve_blocking(
-            &target,
-            &invoker,
-            &git,
-            &PullRequestClient::default(),
-            &mut sink,
-        )?;
+
+    // The selected primary and the invocation-owned auxiliaries have distinct
+    // owners. Combine their display rows only, never their allocation records.
+    fn combined_names(&self) -> Option<CheckoutNamePlan> {
+        let mut combined = self
+            .project
+            .as_ref()
+            .and_then(ProjectWorktreePlan::naming_plan);
+        match &self.primary {
+            PrimaryPlan::Allocate { names, .. } => {
+                let Some(project) = combined.as_mut() else {
+                    return Some(*names.clone());
+                };
+                let label = project.rows[0].repository.label.clone();
+                project.rows[0] = names.rows[0].clone();
+                project.rows[0].repository.label = label;
+                project.inputs.explicit_primary_branch =
+                    names.inputs.explicit_primary_branch.clone();
+            }
+            PrimaryPlan::Reuse { worktree, .. } => {
+                let project = combined.as_mut()?;
+                let repo = project.rows.remove(0).repository;
+                use crate::data::naming_review::{NamingField, NamingReviewRow};
+                let fixed = |value: String| NamingField {
+                    value,
+                    origin: NamingFieldOrigin::Existing,
+                    editable: false,
+                    note: Some("selected worktree".into()),
+                    warning: None,
+                    error: None,
+                    suggestion: None,
+                };
+                project.selected_primary = Some(NamingReviewRow {
+                    id: repo.row,
+                    repository: repo.label,
+                    is_primary: true,
+                    branch: fixed(
+                        worktree
+                            .branch
+                            .clone()
+                            .unwrap_or_else(|| "detached HEAD".into()),
+                    ),
+                    worktree: fixed(
+                        worktree
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into(),
+                    ),
+                    parent: worktree
+                        .path
+                        .parent()
+                        .unwrap_or(Path::new(""))
+                        .display()
+                        .to_string(),
+                    destination: worktree.path.display().to_string(),
+                });
+            }
+        }
+        combined
+    }
+
+    fn ask(
+        &mut self,
+        git: &GitEngine,
+        frontend: &mut dyn NamingReviewFrontend,
+    ) -> Result<(), CommandError> {
+        let draft = self.draft.as_mut().expect("interactive draft");
+        review_checkout_names(draft, git, frontend, "Start the session")?;
+        if let PrimaryPlan::Allocate { names, .. } = &mut self.primary {
+            names.rows[0] = draft.plan.rows[0].clone();
+        }
+        if let Some(project) = &mut self.project {
+            let mut names = project.naming_plan().expect("writable project");
+            for row in names.rows.iter_mut().filter(|r| !r.repository.is_primary) {
+                *row = draft
+                    .plan
+                    .rows
+                    .iter()
+                    .find(|r| r.repository.row == row.repository.row)
+                    .expect("pinned binding")
+                    .clone();
+            }
+            project.apply_naming_plan(names)?;
+            project.set_interactive_allocation();
+        }
+        Ok(())
+    }
+
+    pub async fn prepare(
+        mut self,
+        invoker: &Session,
+        git: Arc<GitEngine>,
+        frontend: &mut dyn NamingReviewFrontend,
+    ) -> Result<PreparedSession, CommandError> {
+        loop {
+            let session = invoker.clone();
+            let engine = git.clone();
+            let attempt = self.clone();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                attempt.create(&session, &engine, &mut BlockingMessageSink(tx))
+            });
+            while let Some(message) = rx.recv().await {
+                frontend.write_message(message);
+            }
+            let result = worker
+                .await
+                .map_err(|e| CommandError::Other(format!("worktree preparation failed: {e}")))?;
+            match (result, self.draft.as_mut()) {
+                (
+                    Err(CommandError::CheckoutNameConflict {
+                        row,
+                        field,
+                        conflict,
+                        ..
+                    }),
+                    Some(draft),
+                ) => {
+                    let review = draft.plan.review();
+                    if !review.rows.iter().any(|r| {
+                        r.id == row
+                            && match field {
+                                crate::data::naming_review::NamingFieldKind::Branch => {
+                                    r.branch.editable
+                                }
+                                crate::data::naming_review::NamingFieldKind::Worktree => {
+                                    r.worktree.editable
+                                }
+                            }
+                    }) {
+                        return Err(CommandError::Other(format!(
+                            "{conflict}. Select the branch again."
+                        )));
+                    }
+                    draft.conflict(&git, &row, field, *conflict)?;
+                    self.ask(&git, frontend)?;
+                }
+                (result, _) => return result,
+            }
+        }
+    }
+
+    fn create(
+        self,
+        invoker: &Session,
+        git: &GitEngine,
+        sink: &mut BlockingMessageSink,
+    ) -> Result<PreparedSession, CommandError> {
+        let set = self.project.map(ProjectWorktreePlan::lease).transpose()?;
+        let root = match &self.primary {
+            PrimaryPlan::Reuse { worktree, .. } => &worktree.invoker_root,
+            PrimaryPlan::Allocate { names, .. } => &names.rows[0].repository.root,
+        };
+        let mode = if self.draft.is_some() {
+            AllocationMode::Interactive
+        } else {
+            AllocationMode::Unattended
+        };
+        let mut resolver = Resolver {
+            policy: invoker
+                .effective_config()
+                .worktree_naming_policy()
+                .map_err(|e| CommandError::Other(e.to_string()))?,
+            invoker,
+            root,
+            git,
+            sink,
+        };
+        let primary = resolver.materialize(&self.primary, mode)?;
+        let Some(mut set) = set else {
+            return Ok(PreparedSession::Default(primary));
+        };
+        let pin = invoker.project().ok_or(CommandError::ProjectPlanMissing)?;
         let (mut checkouts, guard) = set.after_primary_guarded(
             PrimaryWorktree {
                 path: primary.path.clone(),
@@ -854,23 +951,19 @@ pub async fn prepare_project_session_worktrees(
                 created: primary.created.clone(),
                 resumed: false,
             },
-            &mut sink,
+            sink,
         )?;
         if let Some(checkout) = checkouts.iter_mut().find(|c| c.binding == pin.primary) {
             checkout.branch = primary
                 .branch
                 .clone()
                 .or_else(|| git.current_branch(&primary.path))
-                .unwrap_or_default();
+                .unwrap_or_else(|| "HEAD".into());
         }
-        Ok::<_, CommandError>(PreparedProjectWorktrees { checkouts, guard })
-    });
-    while let Some(message) = rx.recv().await {
-        sink.write_message(message);
+        Ok(PreparedSession::Project(PreparedProjectWorktrees {
+            checkouts,
+            guard,
+        }))
     }
-    worker
-        .await
-        .map_err(|e| CommandError::Other(format!("project worktree preparation failed: {e}")))?
 }
-
 impl crate::engine::git::GitFrontend for BlockingMessageSink {}

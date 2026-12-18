@@ -305,8 +305,8 @@ fn worktree_create_squash_merge_remove_cycle_commits_implement_subject() {
         .file("README.md", "initial\n")
         .init();
     let g = engine(&sandbox);
-    let branch = awman::data::checkout_paths::worktree_branch_name(42);
-    assert_eq!(branch, "awman/work-item-0042");
+    let branch = "awman/0042".to_string();
+    assert_eq!(branch, "awman/0042");
     let wt = sandbox.work().join("wt-0042");
     g.create_worktree(repo.path(), &wt, &branch).unwrap();
     std::fs::write(wt.join("change.txt"), "hello\n").unwrap();
@@ -315,7 +315,7 @@ fn worktree_create_squash_merge_remove_cycle_commits_implement_subject() {
     g.merge_branch(repo.path(), &branch, &wt).unwrap();
     assert_eq!(
         repo.git(&["log", "-1", "--pretty=%s", "main"]),
-        "Implement awman/work-item-0042"
+        "Implement awman/0042"
     );
     assert_eq!(
         std::fs::read_to_string(repo.path().join("change.txt")).unwrap(),
@@ -340,37 +340,15 @@ fn worktree_paths_are_keyed_by_home_repo_and_item() {
     let second_root = second.path().canonicalize().unwrap();
     let home = sandbox.home();
 
-    let item = g.worktree_path(&first_root, 42).unwrap();
-    assert!(item.starts_with(home), "{item:?}");
-    assert!(item.ends_with(format!("worktrees/{}/0042", repo_key(&first_root))));
-    assert!(g
-        .worktree_path(&first_root, 1)
-        .unwrap()
-        .ends_with(format!("worktrees/{}/0001", repo_key(&first_root))));
-    assert!(g
-        .worktree_path(&first_root, 9999)
-        .unwrap()
-        .ends_with("9999"));
-    let flow = g.worktree_path_named(&first_root, "build-docs").unwrap();
-    assert!(flow.ends_with(format!("worktrees/{}/wf-build-docs", repo_key(&first_root))));
-
-    // Same final directory name, different checkouts: distinct, stable keys.
-    let a = g.worktree_path(&first_root, 8136).unwrap();
-    let b = g.worktree_path(&second_root, 8136).unwrap();
-    assert_ne!(a, b);
-    assert_eq!(a, g.worktree_path(&first_root, 8136).unwrap());
-    assert_ne!(
-        g.worktree_path_named(&first_root, "same-flow").unwrap(),
-        g.worktree_path_named(&second_root, "same-flow").unwrap()
-    );
-    assert_eq!(
-        awman::data::checkout_paths::worktree_branch_name(9999),
-        "awman/work-item-9999"
-    );
-    assert_eq!(
-        awman::data::checkout_paths::worktree_branch_name_for_workflow("my-wf"),
-        "awman/workflow-my-wf"
-    );
+    let leaf = awman::data::checkout_paths::WorktreeLeaf::parse("awman-0042-test").unwrap();
+    let item = g.worktree_leaf_path(&first_root, &leaf).unwrap();
+    assert!(item.starts_with(home));
+    assert!(item.ends_with(format!(
+        "worktrees/{}/awman-0042-test",
+        repo_key(&first_root)
+    )));
+    assert_ne!(item, g.worktree_leaf_path(&second_root, &leaf).unwrap());
+    assert_eq!(item, g.worktree_leaf_path(&first_root, &leaf).unwrap());
     sandbox.finish();
 }
 
@@ -394,13 +372,10 @@ fn worktree_resolution_ignores_retired_unhashed_directories() {
         assert!(retired.join("a").is_file());
         assert!(!canonical.exists());
     }
+    let leaf = awman::data::checkout_paths::WorktreeLeaf::parse("awman-build").unwrap();
     assert_eq!(
-        g.worktree_path(&root, 8134).unwrap(),
-        paths.for_work_item(&root, 8134)
-    );
-    assert_eq!(
-        g.worktree_path_named(&root, "build").unwrap(),
-        paths.for_workflow(&root, "build")
+        g.worktree_leaf_path(&root, &leaf).unwrap(),
+        paths.leaf_path(&root, &leaf)
     );
 }
 
@@ -2315,4 +2290,800 @@ fn a_failed_config_probe_is_never_reported_as_a_detached_head() {
     assert!(check.explanation.contains("bad config line"), "{check:?}");
     assert!(!check.explanation.contains("detached"), "{check:?}");
     sandbox.finish();
+}
+
+#[test]
+fn protected_git_plans_share_real_state_and_keep_linkage_read_only() {
+    use awman::data::git_layout::{CheckoutKind, GitMountRole};
+    use awman::data::workspace::WorkspaceAccess;
+    use awman::engine::container::options::OverlayPermission;
+    let s = sandbox("engine::git::protected_git_plans_share_real_state_and_keep_linkage_read_only");
+    let repo = RepoBuilder::new(&s, "protected")
+        .file("README.md", "initial\n")
+        .init();
+    let git = engine(&s);
+    let metadata_root = repo.path().join(".git");
+    assert!(matches!(
+        git.protected_git_mounts(
+            &metadata_root,
+            &metadata_root,
+            Path::new("/workspace"),
+            WorkspaceAccess::ReadWrite
+        ),
+        Err(EngineError::UnsupportedGitLayout { .. })
+    ));
+    let main = git
+        .protected_git_mounts(
+            repo.path(),
+            repo.path(),
+            Path::new("/workspace"),
+            WorkspaceAccess::ReadWrite,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(main.layout().kind(), CheckoutKind::Main);
+    assert!(repo.path().join(".git/worktrees").is_dir());
+    assert!(main.mounts().iter().any(
+        |m| m.role() == GitMountRole::Registry && m.permission() == OverlayPermission::ReadOnly
+    ));
+    let linked = s.work().join("selected");
+    git.create_worktree(repo.path(), &linked, "selected")
+        .unwrap();
+    let plan = git
+        .protected_git_mounts(
+            repo.path(),
+            &linked,
+            Path::new("/workspace"),
+            WorkspaceAccess::ReadWrite,
+        )
+        .unwrap();
+    if !cfg!(unix) {
+        assert!(plan.is_none());
+        assert!(git
+            .protected_git_mounts(
+                repo.path(),
+                &linked,
+                Path::new("/workspace"),
+                WorkspaceAccess::ReadOnly,
+            )
+            .unwrap()
+            .is_none());
+        s.finish();
+        return;
+    }
+    let plan = plan.unwrap();
+    assert_eq!(plan.layout().kind(), CheckoutKind::Linked);
+    assert_eq!(
+        plan.layout().common_dir(),
+        repo.path().join(".git").canonicalize().unwrap()
+    );
+    assert!(plan
+        .mounts()
+        .iter()
+        .any(|m| m.role() == GitMountRole::OwnAdmin
+            && m.permission() == OverlayPermission::ReadWrite));
+    for role in [
+        GitMountRole::CheckoutPointer,
+        GitMountRole::OwnGitdirLink,
+        GitMountRole::OwnCommondirLink,
+        GitMountRole::CommonView,
+    ] {
+        assert!(plan
+            .mounts()
+            .iter()
+            .any(|m| m.role() == role && m.permission() == OverlayPermission::ReadOnly));
+    }
+    let ro = git
+        .protected_git_mounts(
+            repo.path(),
+            &linked,
+            Path::new("/workspace"),
+            WorkspaceAccess::ReadOnly,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(ro.mounts().len(), 1);
+    assert!(ro
+        .mounts()
+        .iter()
+        .all(|m| m.permission() == OverlayPermission::ReadOnly));
+    assert!(
+        git.protected_git_mounts(
+            repo.path(),
+            &linked,
+            Path::new("/different"),
+            WorkspaceAccess::ReadWrite
+        )
+        .unwrap()
+        .unwrap()
+        .identity()
+            != plan.identity()
+    );
+    s.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn protected_git_refuses_replaced_registry_and_pointer_without_repair() {
+    use awman::data::workspace::WorkspaceAccess;
+    let s =
+        sandbox("engine::git::protected_git_refuses_replaced_registry_and_pointer_without_repair");
+    let repo = RepoBuilder::new(&s, "protection-refusals")
+        .file("README.md", "initial\n")
+        .init();
+    let git = engine(&s);
+    let plan = git
+        .protected_git_mounts(
+            repo.path(),
+            repo.path(),
+            Path::new("/workspace"),
+            WorkspaceAccess::ReadWrite,
+        )
+        .unwrap()
+        .unwrap();
+    // Keep the old inode alive to avoid filesystem inode reuse in this proof.
+    let registry = repo.path().join(".git/worktrees");
+    std::fs::rename(&registry, repo.path().join(".git/old-registry")).unwrap();
+    std::fs::create_dir(&registry).unwrap();
+    assert!(plan
+        .verify_reuse()
+        .unwrap_err()
+        .to_string()
+        .contains("recreate"));
+    std::fs::remove_dir(&registry).unwrap();
+    std::os::unix::fs::symlink(s.work(), &registry).unwrap();
+    let error = git
+        .protected_git_mounts(
+            repo.path(),
+            repo.path(),
+            Path::new("/workspace"),
+            WorkspaceAccess::ReadWrite,
+        )
+        .unwrap_err();
+    assert!(matches!(error, EngineError::UnsupportedGitLayout { .. }));
+    assert!(registry.is_symlink(), "no repair");
+    s.finish();
+}
+
+// ─── checkout name allocation (WI 0172) ─────────────────────────────────────
+
+mod checkout_allocation {
+    use super::{engine, sandbox};
+    use awman::data::checkout_allocation::{
+        AllocationOwner, AllocationOwnerKind, CheckoutAllocation, CheckoutAllocationStore,
+        NameOrigin, CHECKOUT_ALLOCATION_SCHEMA,
+    };
+    use awman::data::checkout_paths::{
+        repo_key, NamingPolicy, NamingPurpose, NamingRequest, WorktreeLeaf, WorktreePaths,
+    };
+    use awman::engine::git::{
+        BranchMode, CheckoutCreateError, GitEngine, NameConflict, ALLOCATION_RACE_RETRIES,
+    };
+    use awman_test_support::fixtures::{Repo, RepoBuilder};
+    use awman_test_support::{DeadlineBudget, TestSandbox};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    fn repo<'a>(sandbox: &'a TestSandbox, name: &str) -> Repo<'a> {
+        RepoBuilder::new(sandbox, name)
+            .file("README.md", "init")
+            .init()
+    }
+
+    fn root(repo: &Repo<'_>) -> PathBuf {
+        repo.path().canonicalize().unwrap()
+    }
+
+    fn leaf(value: &str) -> WorktreeLeaf {
+        WorktreeLeaf::parse(value).unwrap()
+    }
+
+    fn parent(sandbox: &TestSandbox, repo: &Repo<'_>) -> PathBuf {
+        WorktreePaths::with_home(sandbox.home()).repository_parent(&root(repo))
+    }
+
+    fn request<'a>(policy: &'a NamingPolicy) -> NamingRequest<'a> {
+        NamingRequest {
+            purpose: NamingPurpose::WorkItem,
+            identifier: Some("ENV-123"),
+            title: Some("Some issue name"),
+            label: Some("implement"),
+            policy,
+            ordinal: None,
+        }
+    }
+
+    fn branches(repo: &Repo<'_>) -> Vec<String> {
+        repo.git(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn base_name_taken_allocates_ordinal_two_and_records_actual_names() {
+        let sandbox = sandbox(
+            "engine::git::checkout_allocation::base_name_taken_allocates_ordinal_two_and_records_actual_names",
+        );
+        let repo = repo(&sandbox, "app");
+        let g = engine(&sandbox);
+        let policy = NamingPolicy::default();
+
+        let free = g
+            .first_available_name(&[repo.path()], &request(&policy))
+            .unwrap();
+        assert_eq!(free.branch.as_str(), "awman/ENV-123-some-issue-name");
+        assert_eq!(free.ordinal, None);
+
+        repo.create_branch("awman/ENV-123-some-issue-name");
+        let next = g
+            .first_available_name(&[repo.path()], &request(&policy))
+            .unwrap();
+        assert_eq!(next.branch.as_str(), "awman/ENV-123-some-issue-name-2");
+        assert_eq!(next.leaf.as_str(), "awman-ENV-123-some-issue-name-2");
+
+        let head = repo.head();
+        let (name, created) = g
+            .allocate_checkout_unattended(repo.path(), &request(&policy), &head)
+            .unwrap();
+        assert_eq!(name, next);
+        assert!(created.branch_created);
+        assert_eq!(created.base_commit, head);
+        assert_eq!(
+            created.path,
+            g.worktree_leaf_path(repo.path(), &name.leaf).unwrap()
+        );
+        assert_eq!(
+            created.path.canonicalize().unwrap(),
+            parent(&sandbox, &repo)
+                .canonicalize()
+                .unwrap()
+                .join("awman-ENV-123-some-issue-name-2")
+        );
+        assert_eq!(
+            repo.git(&[
+                "-C",
+                &created.path.to_string_lossy(),
+                "symbolic-ref",
+                "HEAD"
+            ]),
+            "refs/heads/awman/ENV-123-some-issue-name-2"
+        );
+        // The pre-existing branch is untouched (still at HEAD, not checked out).
+        assert_eq!(
+            repo.git(&["rev-parse", "refs/heads/awman/ENV-123-some-issue-name"]),
+            head
+        );
+
+        // The resulting per-binding record round-trips through the store.
+        let store = CheckoutAllocationStore::from_env(g.env()).unwrap();
+        let owner = AllocationOwner {
+            kind: AllocationOwnerKind::WorkItem {
+                key: "linear:7d6c0b1e-uuid".into(),
+            },
+            project: None,
+        };
+        let record = CheckoutAllocation {
+            schema_version: CHECKOUT_ALLOCATION_SCHEMA,
+            owner: owner.clone(),
+            repo_root: root(&repo),
+            repo_key: repo_key(&root(&repo)),
+            binding: None,
+            branch: created.branch.clone(),
+            branch_origin: NameOrigin::Generated,
+            branch_created: created.branch_created,
+            worktree_path: created.path.clone(),
+            leaf: name.leaf.as_str().to_string(),
+            leaf_origin: NameOrigin::Generated,
+            base_commit: Some(created.base_commit.clone()),
+            policy: policy.clone(),
+            created_at: awman_time::Utc::now(),
+        };
+        assert_eq!(store.load(&root(&repo), &owner).unwrap(), None);
+        store.save(&record).unwrap();
+        assert_eq!(store.load(&root(&repo), &owner).unwrap(), Some(record));
+        assert!(store.root().starts_with(sandbox.root()));
+        store.remove(&root(&repo), &owner).unwrap();
+        assert_eq!(store.load(&root(&repo), &owner).unwrap(), None);
+    }
+
+    #[test]
+    fn allocation_record_with_another_schema_or_garbage_is_an_error_naming_the_file() {
+        let sandbox = sandbox(
+            "engine::git::checkout_allocation::allocation_record_with_another_schema_or_garbage_is_an_error_naming_the_file",
+        );
+        let repo = repo(&sandbox, "app");
+        let store =
+            CheckoutAllocationStore::from_env(&super::support::env_snapshot(&sandbox)).unwrap();
+        let owner = AllocationOwner {
+            kind: AllocationOwnerKind::Workflow {
+                name: "build".into(),
+            },
+            project: Some("proj".into()),
+        };
+        let path = store.record_path(&root(&repo), &owner);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for dir in [path.parent().unwrap(), store.root()] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        let write = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        };
+        write(r#"{"schemaVersion": 2}"#);
+        let err = store.load(&root(&repo), &owner).unwrap_err().to_string();
+        assert!(err.contains("schema version 2"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+
+        write(r#"{"schemaVersion": 1, "branch": 7}"#);
+        let err = store.load(&root(&repo), &owner).unwrap_err().to_string();
+        assert!(err.contains("not valid"), "{err}");
+        assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn probe_reports_every_branch_and_path_conflict_kind() {
+        let sandbox = sandbox(
+            "engine::git::checkout_allocation::probe_reports_every_branch_and_path_conflict_kind",
+        );
+        let repo = repo(&sandbox, "app");
+        let g = engine(&sandbox);
+        repo.create_branch("team");
+        repo.create_branch("awman/ENG-1-x");
+        repo.create_branch("Mixed");
+
+        let branch = |name: &str| {
+            g.probe_checkout_name(repo.path(), Some(name), None)
+                .unwrap()
+                .branch
+        };
+        assert_eq!(branch("awman/ENG-2-y"), None);
+        assert_eq!(
+            branch("team"),
+            Some(NameConflict::BranchExists {
+                branch: "team".into()
+            })
+        );
+        assert_eq!(
+            branch("mixed"),
+            Some(NameConflict::BranchCaseAlias {
+                branch: "mixed".into(),
+                existing: "Mixed".into()
+            })
+        );
+        // Ref directory/file conflicts in both directions.
+        assert_eq!(
+            branch("team/feature"),
+            Some(NameConflict::BranchRefHierarchy {
+                branch: "team/feature".into(),
+                existing: "team".into()
+            })
+        );
+        assert_eq!(
+            branch("awman"),
+            Some(NameConflict::BranchRefHierarchy {
+                branch: "awman".into(),
+                existing: "awman/ENG-1-x".into()
+            })
+        );
+
+        let parent = parent(&sandbox, &repo);
+        std::fs::create_dir_all(parent.join("taken")).unwrap();
+        std::fs::create_dir_all(parent.join("Folder")).unwrap();
+        let canonical_parent = parent.canonicalize().unwrap();
+        let leaf_conflict = |value: &str| {
+            g.probe_checkout_name(repo.path(), None, Some(&leaf(value)))
+                .unwrap()
+                .leaf
+        };
+        assert_eq!(leaf_conflict("free"), None);
+        assert_eq!(
+            leaf_conflict("taken"),
+            Some(NameConflict::PathExists {
+                path: canonical_parent.join("taken")
+            })
+        );
+        assert_eq!(
+            leaf_conflict("folder"),
+            Some(NameConflict::PathCaseAlias {
+                path: canonical_parent.join("folder"),
+                existing: canonical_parent.join("Folder")
+            })
+        );
+
+        // A registration whose directory is gone still blocks the name.
+        let registered = parent.join("gone");
+        repo.git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "gone-branch",
+            &registered.to_string_lossy(),
+        ]);
+        std::fs::remove_dir_all(&registered).unwrap();
+        assert_eq!(
+            leaf_conflict("gone"),
+            Some(NameConflict::WorktreeRegistered {
+                path: canonical_parent.join("gone")
+            })
+        );
+        let shown = NameConflict::BranchRefHierarchy {
+            branch: "team/feature".into(),
+            existing: "team".into(),
+        }
+        .to_string();
+        assert!(
+            shown.contains("team/feature") && shown.contains("'team'"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn failed_probe_queries_are_errors_never_available() {
+        let sandbox = sandbox(
+            "engine::git::checkout_allocation::failed_probe_queries_are_errors_never_available",
+        );
+        let g = engine(&sandbox);
+        let not_a_repo = sandbox.work().join("plain");
+        std::fs::create_dir_all(&not_a_repo).unwrap();
+        assert!(g
+            .probe_checkout_name(&not_a_repo, None, Some(&leaf("x")))
+            .is_err());
+        let policy = NamingPolicy::default();
+        assert!(g
+            .first_available_name(&[&not_a_repo], &request(&policy))
+            .is_err());
+        assert!(g
+            .probe_checkout_name(&sandbox.work().join("missing"), None, Some(&leaf("x")))
+            .is_err());
+        // An invalid branch is refused, not reported as available.
+        let repo = repo(&sandbox, "app");
+        assert!(g
+            .probe_checkout_name(repo.path(), Some("bad..name"), None)
+            .is_err());
+    }
+
+    #[test]
+    fn secondary_only_conflict_moves_every_binding_to_the_same_ordinal() {
+        let sandbox = sandbox(
+            "engine::git::checkout_allocation::secondary_only_conflict_moves_every_binding_to_the_same_ordinal",
+        );
+        let primary = repo(&sandbox, "foo");
+        let secondary = repo(&sandbox, "bar");
+        let g = engine(&sandbox);
+        let policy = NamingPolicy::default();
+        // Only the secondary's destination folder is taken.
+        std::fs::create_dir_all(parent(&sandbox, &secondary).join("awman-ENV-123-some-issue-name"))
+            .unwrap();
+        let name = g
+            .first_available_name(&[primary.path(), secondary.path()], &request(&policy))
+            .unwrap();
+        assert_eq!(name.branch.as_str(), "awman/ENV-123-some-issue-name-2");
+        assert!(g
+            .probe_checkout_name(primary.path(), Some(name.branch.as_str()), Some(&name.leaf))
+            .unwrap()
+            .is_available());
+        // Branch-only conflict in the secondary also moves the shared ordinal.
+        secondary.create_branch("awman/ENV-123-some-issue-name-2");
+        let name = g
+            .first_available_name(&[primary.path(), secondary.path()], &request(&policy))
+            .unwrap();
+        assert_eq!(name.branch.as_str(), "awman/ENV-123-some-issue-name-3");
+
+        // Leaf-only helper: `<leaf>-2` after the base.
+        let leaf_base = leaf("awman-ENV-123-some-issue-name");
+        assert_eq!(
+            g.first_available_leaf(secondary.path(), &leaf_base, &policy)
+                .unwrap()
+                .as_str(),
+            "awman-ENV-123-some-issue-name-2"
+        );
+    }
+
+    #[test]
+    fn exclusive_creation_refuses_existing_names_and_never_attaches() {
+        let sandbox = sandbox(
+            "engine::git::checkout_allocation::exclusive_creation_refuses_existing_names_and_never_attaches",
+        );
+        let repo = repo(&sandbox, "app");
+        let g = engine(&sandbox);
+        let head = repo.head();
+        repo.create_branch("taken");
+        repo.create_branch("team");
+
+        let create = |branch: &str, value: &str| {
+            g.create_checkout_exclusive(
+                repo.path(),
+                branch,
+                &leaf(value),
+                BranchMode::CreateNew { start: &head },
+            )
+        };
+        match create("taken", "fresh") {
+            Err(CheckoutCreateError::Conflict(NameConflict::BranchExists { branch })) => {
+                assert_eq!(branch, "taken")
+            }
+            other => panic!("expected BranchExists, got {other:?}"),
+        }
+        match create("team/x", "fresh") {
+            Err(CheckoutCreateError::Conflict(NameConflict::BranchRefHierarchy { .. })) => {}
+            other => panic!("expected BranchRefHierarchy, got {other:?}"),
+        }
+        let parent = parent(&sandbox, &repo);
+        std::fs::create_dir_all(parent.join("occupied")).unwrap();
+        std::fs::write(parent.join("occupied/keep.txt"), "mine").unwrap();
+        match create("new-branch", "occupied") {
+            Err(CheckoutCreateError::Conflict(NameConflict::PathExists { .. })) => {}
+            other => panic!("expected PathExists, got {other:?}"),
+        }
+        // Nothing was created by the refused attempts.
+        assert!(!branches(&repo).contains(&"new-branch".to_string()));
+        assert!(!parent.join("fresh").exists());
+        assert_eq!(
+            std::fs::read_to_string(parent.join("occupied/keep.txt")).unwrap(),
+            "mine"
+        );
+
+        // UseExisting attaches only an explicitly requested existing branch.
+        let created = g
+            .create_checkout_exclusive(
+                repo.path(),
+                "taken",
+                &leaf("taken"),
+                BranchMode::UseExisting,
+            )
+            .unwrap();
+        assert!(!created.branch_created);
+        assert_eq!(created.base_commit, head);
+        // A second checkout of the same leaf is a conflict, not a reuse.
+        match g.create_checkout_exclusive(
+            repo.path(),
+            "taken",
+            &leaf("taken"),
+            BranchMode::UseExisting,
+        ) {
+            Err(CheckoutCreateError::Conflict(NameConflict::PathExists { .. })) => {}
+            other => panic!("expected PathExists, got {other:?}"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaf_stays_inside_the_repository_parent_and_symlinks_are_refused() {
+        let sandbox = sandbox(
+            "engine::git::checkout_allocation::leaf_stays_inside_the_repository_parent_and_symlinks_are_refused",
+        );
+        let repo = repo(&sandbox, "app");
+        let g = engine(&sandbox);
+        let parent = parent(&sandbox, &repo);
+        let path = g.worktree_leaf_path(repo.path(), &leaf("ok")).unwrap();
+        assert_eq!(path.parent().unwrap().file_name(), parent.file_name());
+
+        std::fs::create_dir_all(&parent).unwrap();
+        let outside = sandbox.work().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, parent.join("link")).unwrap();
+        assert!(g.worktree_leaf_path(repo.path(), &leaf("link")).is_err());
+        // A probe reports the symlink as a taken name (so an edited name can
+        // be corrected) instead of failing the whole review.
+        let probe = g
+            .probe_checkout_name(repo.path(), None, Some(&leaf("link")))
+            .unwrap();
+        assert!(
+            matches!(probe.leaf, Some(NameConflict::PathExists { .. })),
+            "{probe:?}"
+        );
+        let head = repo.head();
+        match g.create_checkout_exclusive(
+            repo.path(),
+            "via-link",
+            &leaf("link"),
+            BranchMode::CreateNew { start: &head },
+        ) {
+            Err(_) => {}
+            Ok(created) => panic!("followed a symlinked leaf: {created:?}"),
+        }
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        // A symlinked repository parent is refused too.
+        std::fs::remove_file(parent.join("link")).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        std::os::unix::fs::symlink(&outside, &parent).unwrap();
+        assert!(g.worktree_leaf_path(repo.path(), &leaf("ok")).is_err());
+        assert!(!branches(&repo).contains(&"via-link".to_string()));
+    }
+
+    #[test]
+    fn failure_cleanup_removes_only_what_this_attempt_created() {
+        let sandbox = sandbox(
+            "engine::git::checkout_allocation::failure_cleanup_removes_only_what_this_attempt_created",
+        );
+        let repo = repo(&sandbox, "app");
+        let g = engine(&sandbox);
+        let head = repo.head();
+        let parent = parent(&sandbox, &repo);
+        // Pre-existing resources that belong to someone else.
+        let theirs = repo.worktree("theirs-tree", "theirs");
+        std::fs::create_dir_all(parent.join("sibling")).unwrap();
+
+        // Make `git worktree add` fail after the branch was created.
+        let admin = repo.path().join(".git/worktrees");
+        let saved = repo.path().join(".git/worktrees.saved");
+        std::fs::rename(&admin, &saved).unwrap();
+        std::fs::write(&admin, "not a directory").unwrap();
+        let result = g.create_checkout_exclusive(
+            repo.path(),
+            "mine",
+            &leaf("mine"),
+            BranchMode::CreateNew { start: &head },
+        );
+        std::fs::remove_file(&admin).unwrap();
+        std::fs::rename(&saved, &admin).unwrap();
+        match result {
+            Err(CheckoutCreateError::Other(_)) => {}
+            other => panic!("expected an engine error, got {other:?}"),
+        }
+        assert!(!branches(&repo).contains(&"mine".to_string()));
+        assert!(!parent.join("mine").exists());
+        assert!(branches(&repo).contains(&"theirs".to_string()));
+        assert!(theirs.join("README.md").exists());
+        assert!(parent.join("sibling").is_dir());
+
+        // UseExisting on a branch checked out elsewhere: Git refuses; the
+        // branch and its worktree are untouched and the new folder is gone.
+        let result = g.create_checkout_exclusive(
+            repo.path(),
+            "theirs",
+            &leaf("second"),
+            BranchMode::UseExisting,
+        );
+        assert!(
+            matches!(result, Err(CheckoutCreateError::Other(_))),
+            "{result:?}"
+        );
+        assert!(!parent.join("second").exists());
+        assert!(branches(&repo).contains(&"theirs".to_string()));
+        assert!(theirs.join("README.md").exists());
+    }
+
+    #[test]
+    fn simultaneous_allocations_have_exactly_one_winner() {
+        let sandbox = sandbox(
+            "engine::git::checkout_allocation::simultaneous_allocations_have_exactly_one_winner",
+        );
+        let repo = repo(&sandbox, "app");
+        let head = repo.head();
+        let path: PathBuf = repo.path().to_path_buf();
+        let budget = DeadlineBudget::new(Duration::from_secs(60));
+
+        // Interactive-style: both claim the same accepted names.
+        let contenders = 4;
+        let barrier = Arc::new(Barrier::new(contenders));
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..contenders)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    // Separate engines open the lock independently, exactly
+                    // as separate processes do.
+                    let g: GitEngine = engine(&sandbox);
+                    let (path, head) = (&path, &head);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        g.create_checkout_exclusive(
+                            path,
+                            "awman/race",
+                            &leaf("awman-race"),
+                            BranchMode::CreateNew { start: head },
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert!(
+            !budget.is_expired(),
+            "racing creation exceeded its deadline"
+        );
+        let winners = results.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(winners, 1, "{results:?}");
+        for loser in results.iter().filter(|r| r.is_err()) {
+            assert!(
+                matches!(loser, Err(CheckoutCreateError::Conflict(_))),
+                "{loser:?}"
+            );
+        }
+
+        // Unattended: every contender gets its own ordinal.
+        let policy = NamingPolicy::default();
+        let barrier = Arc::new(Barrier::new(contenders));
+        let mut allocated: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..contenders)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    let g: GitEngine = engine(&sandbox);
+                    let (path, head, policy) = (&path, &head, &policy);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        g.allocate_checkout_unattended(path, &request(policy), head)
+                            .map(|(_, created)| created.branch)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap().unwrap())
+                .collect()
+        });
+        assert!(
+            !budget.is_expired(),
+            "racing allocation exceeded its deadline"
+        );
+        allocated.sort();
+        assert_eq!(
+            allocated,
+            vec![
+                "awman/ENV-123-some-issue-name",
+                "awman/ENV-123-some-issue-name-2",
+                "awman/ENV-123-some-issue-name-3",
+                "awman/ENV-123-some-issue-name-4",
+            ]
+        );
+        assert!(ALLOCATION_RACE_RETRIES >= contenders);
+    }
+
+    #[test]
+    fn allocation_lock_is_exclusive_and_repository_scoped() {
+        let sandbox = sandbox(
+            "engine::git::checkout_allocation::allocation_lock_is_exclusive_and_repository_scoped",
+        );
+        let repo = repo(&sandbox, "app");
+        let g = engine(&sandbox);
+        let head = repo.head();
+        let store = CheckoutAllocationStore::from_env(g.env()).unwrap();
+        let held = store.lock(&root(&repo)).unwrap();
+        // While held, a bounded attempt by another holder times out.
+        assert!(store
+            .lock_with_wait(&root(&repo), Duration::from_millis(200))
+            .is_err());
+        // Under the held lock, the caller can create directly.
+        let created = g
+            .create_checkout_exclusive_locked(
+                &held,
+                repo.path(),
+                "under-lock",
+                &leaf("under-lock"),
+                BranchMode::CreateNew { start: &head },
+            )
+            .unwrap();
+        assert!(created.branch_created);
+        // A lock for another repository is refused.
+        let second = RepoBuilder::new(&sandbox, "second")
+            .file("README.md", "x")
+            .init();
+        assert!(g
+            .create_checkout_exclusive_locked(
+                &held,
+                second.path(),
+                "b",
+                &leaf("b"),
+                BranchMode::CreateNew {
+                    start: &second.head()
+                },
+            )
+            .is_err());
+        drop(held);
+        assert!(store
+            .lock_with_wait(&root(&repo), Duration::from_secs(5))
+            .is_ok());
+    }
 }

@@ -253,6 +253,7 @@ pub(crate) async fn create_new_spec(
     let collected = session
         .effective_config()
         .collected_overlays(Vec::new(), None, None)?;
+    crate::command::commands::launch_policy::report_docker_requests(&collected.docker, frontend);
     // Agent and named-project admission (bindings, trust, plan, leases):
     // none depends on the answers below, so a refusal comes before any
     // question, and all before a local file or a remote draft exists. A

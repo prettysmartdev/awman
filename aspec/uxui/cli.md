@@ -79,8 +79,8 @@ command and no alias for the retired spec-amendment subcommand.
 
 - **Flags.** Every leaf has `--amend`, `--prompt`, `--headless`
   (`-n`), `--json` (implies headless), and the shared agent launch flags
-  (`--agent`, `--model`, `--overlay`, `--agent-flag`, `--auto`, `--yolo`,
-  `--allow-docker`). `workflow`, `skill` and `agent` also take `--global`.
+  (`--agent`, `--model`, `--overlay`, `--agent-flag`, `--auto`, `--yolo`).
+  Host Docker access is `--overlay 'docker()'`. `workflow`, `skill` and `agent` also take `--global`.
   `--plan` is not offered.
 - **Usage rules.** A headless edit requires `--prompt` unless `--amend` is
   set. An empty `--prompt` is treated as absent.
@@ -123,6 +123,27 @@ it is never a successful alternative to running the agent. Headless and JSON
 sessions remain supported, with explicit inputs replacing questions.
 Skill-library pulls remain import operations and do not launch an authoring
 agent.
+
+`awman new skill --project` is a boolean current-scope assertion with no argument,
+distinct from other commands' `--project <name|id>` selector. It neither selects nor
+infers a project and is not a project-selector route. It conflicts with `--global`,
+`--pull`, `--pull-all` and `--subdir` through normal argument validation. Without a
+current named project it errors before authoring side effects, explaining that a current
+named project with project-owned settings is required and suggesting opening one or
+omitting the flag. With primary-repository-owned settings it names the setup source,
+explains the requirement, and suggests omitting the flag to author in the selected
+primary repository or using a project with project-owned settings; it never switches mode.
+With project-owned settings it runs the existing authoring agent and writes
+`$projectdir/.awman/skills/<name>/SKILL.md` via the admitted writable guest path.
+For example: `awman new skill --project --title "Review changes" --prompt "Describe the project's review conventions"`.
+Validate scope before questions, image preparation, seed creation or agent start; retain
+project pinning and authorization and revalidate membership and setup under leases before
+writing. Stale scope is an error, never a fallback. Reuse the existing safe destination,
+seed, authoring, existing-name refusal, cancellation and rollback contracts, preserving
+modified user or agent content on failure. The agent runs in the supported container or
+microVM boundary. Unflagged creation, `edit skill`, title/prompt and interactive/headless
+behavior, and existing frontend and API availability remain unchanged. Subsequent ordinary
+launches deliver authored skills and helpers read-only at native depth.
 
 For creation, `--title` and `--prompt` supply the title/name and summary;
 `new agent` takes its name positionally. Headless creation requires these
@@ -294,6 +315,79 @@ An omitted creation team does not affect reads. A configured invalid team UUID
 is a configuration error for every command, consistently with validation of
 other configured values; it must be removed or corrected before use.
 
+## Generated branch and worktree names
+
+Normative rules are in `aspec/architecture/design.md`, "Repository checkout
+naming" and "Workflow prerequisite lifecycle"; this is their user-visible
+surface.
+
+- **Readable by default.** Every branch and worktree folder awman generates is
+  named after the work: the public identifier and title of the work item
+  (`awman/ENG-123-some-issue-name`), else the workflow file's name, else a
+  plain word (`work-item`, `workflow`, `session`). Names never contain a UUID,
+  run ID, internal key or hash, and never the project's name. All repositories
+  of a named project are suggested the same name.
+- **Leaf, not path.** Worktrees stay under
+  `~/.awman/worktrees/<repo-key>/<name>`. Only the final folder follows the
+  naming rule; `<repo-key>` keeps its internal hash, and output may show the
+  full path. A `/` in the branch is never a nested folder: `connor/ENG-123-fix`
+  is checked out in `connor-ENG-123-fix`.
+- **Settings.** Three ordinary settings, valid in global, project and repo
+  configuration with the usual precedence, provenance, `config set`/`unset`
+  and project-editor behavior; there are no dedicated flags.
+
+  | Key | Default | Values |
+  |---|---|---|
+  | `worktree.naming.prefix` | `awman` | text; empty means no prefix and no prefix separator |
+  | `worktree.naming.prefixSeparator` | `/` | `/`, `.`, `-`, `_` |
+  | `worktree.naming.partSeparator` | `-` | `-`, `_`, `.` |
+
+  | Prefix | Prefix separator | Part separator | Name |
+  |---|---|---|---|
+  | `connor` | `.` | `-` | `connor.ENG-123-some-issue-name` |
+  | `connor` | `/` | `_` | `connor/ENG-123_some_issue_name` |
+
+  Enter the prefix and its separator separately (`connor` and `/`, not
+  `connor/`). A prefix ending in a separator, or any other invalid value, fails
+  before anything is created with a message naming the key and the layer that
+  supplied it; awman never repairs the value or falls back to `awman`. Unsetting
+  a key inherits the next layer; an empty prefix is a value.
+- **Review before anything happens.** When an interactive workflow will create
+  branches or worktrees, the initial prerequisite review always appears, also
+  with no unmet prerequisite, and lists the branch and worktree name for every
+  repository. Its actions are Enter (satisfy the prerequisites, or start, with
+  the names as shown), `n to edit branch/worktree names`, and cancel. Nothing
+  is written, built, committed or created until the review is accepted.
+- **One editor.** `n` opens a single scrollable list of every repository with
+  its branch field, worktree field and read-only destination. Up/Down move
+  between fields, Enter edits the selected field with its text prefilled, Enter
+  again commits it, Esc cancels that edit, and Done/Back (or Esc) returns to
+  the review, which shows the changed names. Reopening keeps the edits and the
+  position. Editing a branch updates that repository's suggested worktree name
+  until the worktree name is edited itself. Typed values are used exactly as
+  entered or refused with a message for that field and repository; they are not
+  slugified or prefixed. The TUI, the local CLI and the relayed CLI provide the
+  same editor; none asks one question per name.
+- **Labels.** A branch given with `--branch` and a pull request's own head
+  branch are shown as given and are not editable; a reused worktree is labelled
+  as existing. A workflow's `checkout_create_branch` value is likewise used as
+  written.
+- **Collisions.** A name already used by another branch, worktree or folder is
+  shown as a warning naming what it conflicts with, and the field already holds
+  a free alternative with a numeric suffix (`…-2`, `…-3`). A conflict that
+  appears later returns to the same review with the draft kept. awman never
+  reuses, resets or overwrites the other branch or folder.
+- **Unattended runs.** `--headless`, `--json`, the API, queue, squad and worker
+  routes never show the review. They take the name, or the next free numeric
+  suffix, and report the branch and path they used. `--check-prerequisites`
+  lists the planned names and changes nothing.
+- **Resume.** A run resumes the branch and worktree it was given, whatever the
+  work item's title, the project's name or the naming settings are now.
+- **Earlier versions.** Branches and worktrees created under earlier naming
+  are left as they are and are not found, migrated or resumed automatically.
+  Open them with the session selectors below (`--branch <branch>` or
+  `--worktree <name-or-path>`).
+
 ## Session worktree selectors
 
 The two single-agent session commands (interactive chat and the one-shot
@@ -312,10 +406,14 @@ checkout:
 - The pull-request selector (a number, a github.com pull-request URL, or
   `owner/repo#N`) picks a worktree for a GitHub pull request. A
   same-repository PR uses its head branch like the branch selector; a fork or
-  deleted-head PR uses a local `pr/<N>` branch from `refs/pull/<N>/head` and
-  warns that pushes to `origin` will not update the PR.
+  deleted-head PR uses a generated local branch from `refs/pull/<N>/head`
+  (`awman/pr-<N>-<title>` with the default naming settings) and warns that
+  pushes to `origin` will not update the PR.
 - The existing-worktree selector (a name or a path) reuses an existing linked
   worktree of this repository. It never fetches, checks out, merges or creates.
+  A name is the exact folder name under the repository's worktree directory;
+  no alternative or historical spelling is tried. Together with the branch
+  selector it is the way to open work created under earlier naming.
 
 The selectors are catalogued for the CLI and TUI only; every other frontend
 refuses them with the standard "not available" error. The workflow command's
@@ -342,8 +440,16 @@ the user chose an SSH command in their environment or global config); and is
 bounded by a timeout. The pull-request lookup always names the `github.com`
 host explicitly.
 
-Created worktrees live under `~/.awman/worktrees/<repo-key>/` as `br-<branch>`
-(with a hash suffix when the branch name had to be sanitised) or `pr-<N>`.
+Created worktrees live under `~/.awman/worktrees/<repo-key>/` in a folder named by
+[Generated branch and worktree names](#generated-branch-and-worktree-names): the
+branch's readable form for the branch selector, and the pull request's number and
+title for the pull-request selector, with a numeric suffix when that folder name is
+taken. A branch already checked out in a worktree is found through Git's worktree
+registration, not through the folder name. When an interactive session will create
+a worktree, a synthesized pull-request branch or auxiliary project worktrees, the
+same naming review and editor are shown first; a requested branch and a
+same-repository pull-request head stay as given. Reusing an existing worktree asks
+nothing.
 They are retained: the commands report `Worktree kept at <path> (<branch>).`
 on exit and never merge, delete or prune. In a named project, a launch that fails
 or is cancelled before a container starts removes the clean, unused worktrees it
@@ -352,6 +458,77 @@ or could not remove. Default-project sessions are unchanged.
 Agent, trust, config and overlays resolve from the invoking checkout, not the
 worktree.
 
+## Git in agent containers
+
+The selected checkout is mounted directly; there is one Git state. What an
+agent stages or commits is immediately what host Git sees, and no publication
+step exists. The links between the selected checkout, the main checkout and
+sibling worktrees receive best-effort protection from the mount layout
+(`aspec/architecture/security.md`, "Worktree Git metadata protection"). User
+interfaces state the consequences in these terms and never promise more:
+
+- `git worktree list` in a container shows the live registry, including
+  worktrees added on the host later. Paths are host paths; those not mounted
+  are reported by Git as prunable.
+- `git worktree add`, `remove`, `move`, `prune`, `repair`, `lock` and
+  `unlock` against the host repository fail in a container with a read-only
+  filesystem error. Creating linked worktrees of the host repository from
+  inside a container is not supported. awman does not intercept or rewrite the
+  command; the error is Git's.
+- Explicit `git gc` fails in a container. In a linked worktree session,
+  commands that write repository configuration, delete or rename refs, or
+  pack refs also fail; committing, branching, merging, rebasing, fetching and
+  pushing work. Run the restricted commands on the host.
+- Help, documentation and messages say that shared objects and refs remain
+  writable (history is not isolated), that agents sharing a writable checkout
+  can interfere with each other, and that `docker()` is outside the
+  protection.
+- **Refusals** happen before any agent starts and name the cause and the way
+  out:
+  - a runtime that cannot build the protected view:
+    `` runtime `<runtime>` cannot protect Git worktree metadata for <path>; select a read-only workspace or a non-Git directory ``;
+  - an unsupported Git layout: `unsupported Git layout for <path>: <reason>`;
+  - an overlay that exposes protected metadata under another path:
+    `overlay <host path> exposes protected Git metadata of <repository>`;
+  - a container or saved run created before the current protection:
+    `<container or run> was created without the current Git metadata protection; stop and recreate it (the checkout at <path> is kept)`.
+- No command reports, checks or repairs worktree health, and no flag turns
+  the protection off.
+
+### Host Docker access: `docker()`
+
+- The interface is the overlay `docker()`: `--overlay 'docker()'` or
+  `-o 'docker()'` (quote it; parentheses are shell syntax). It takes no
+  arguments: `docker(/path)` and any other argument are refused with
+  `invalid overlay spec 'docker(…)': docker() takes no arguments`.
+- It is accepted wherever `--overlay` is, and in the `overlays` setting.
+  It grants access only from the invocation (`--overlay`, `--set overlays=…`,
+  `AWMAN_OVERLAYS`) or the user's global configuration. In repository or
+  project configuration, a workflow file, a generated workflow or a squad
+  task it is a request only: without a grant the run continues without host
+  Docker access and warns
+  `` docker() in <source> does not grant host Docker access; pass --overlay 'docker()' or set it in ~/.awman/config.json ``.
+  A granted invocation applies to every agent of that command, as the retired
+  flag did.
+- It is refused with a read-only workspace
+  (`docker() gives the agent the host Docker daemon, which can write to the workspace`)
+  and on a runtime without the Docker socket bridge, whichever source
+  declared the grant. Because the grant can come from configuration, this is
+  validated on the effective grant rather than declared as a flag conflict.
+- Before each agent execution that has the grant, awman prints one warning
+  (CLI: stderr with the usual `awman warning:` prefix; TUI: status log; API:
+  a warning status event; workflow steps: prefixed with the step):
+  `docker() gives the agent access to the host Docker daemon. It can start containers with additional host mounts and modify files outside this workspace, including other worktrees' Git metadata. Worktree mount protection does not cover this access.`
+  It is never written to stdout, is not suppressed by `--json` or
+  non-interactive mode, and appears once per execution however many sources
+  declared the overlay.
+- **`--allow-docker` is removed**, like `--mount-ssh` before it. It is
+  recognized before parsing, on every command and frontend that had it, and
+  answered with
+  `` --allow-docker has been removed. Pass `--overlay 'docker()'` instead (or add "docker()" to `overlays` in ~/.awman/config.json). See `docs/08-overlays.md`. ``
+  It is a usage error; nothing is launched and no grant is inferred. API and
+  remote requests carrying the flag receive the same message.
+
 ## Credential prerequisite decisions
 
 Credential grants require explicit decisions and are never implied by bulk
@@ -359,7 +536,8 @@ approval or automatic progression. Interactive frontends share the same command
 prompts and safe dismissal defaults; unattended frontends use policy and explicit
 inputs. Remote clients cannot widen the operator's credential ceiling without a
 global opt-in. Check-only output exits 0 only when every check is satisfied,
-otherwise 1 (including unknown checks). Summary Enter continues to the questions
+otherwise 1 (including unknown checks). Summary Enter continues to the questions,
+`n` opens the branch/worktree name editor when the run will create checkouts,
 and Esc or Ctrl-C cancels. Prerequisite answers use ordered numeric keys, then
 letters for longer lists. Invalid credential inputs, refused widening and unresolved fail policies
 use exit 2; explicit abort uses 130. Per-command syntax belongs in the generated
@@ -382,7 +560,9 @@ A command that introduces a new failure mode maps it to the class it
 belongs to rather than inventing a new code. Every error type's exit-code
 mapping is an exhaustive match, so a new variant must pick its class.
 A workflow the user must fix before anything runs (a step that resolves to no
-agent, two concurrent steps sharing a settings profile) is class 2.
+agent, two concurrent steps sharing a settings profile) is class 2. A host
+settings copy over its budget with no decision available
+(`host_settings_budget_exceeded`) is class 2; cancelling its recovery is 130.
 
 The CLI prints an error as `awman: ` followed by the error's own text, which
 names every fix as an `awman` command, and then any CLI-only next step it keys
@@ -460,6 +640,10 @@ code-keyed table to the relayed code and message.
   step and writes no file; a headless run still answers `CreateNew`.
   Dismissing any image-source question leaves the source unconfigured and
   writes nothing.
+- The host-settings recovery questions ("Host settings copy budgets and
+  recovery") are keyed prompts, text questions and one row list, all from
+  Layer 2. Dismissing the overview cancels the launch; dismissing any later
+  question returns to the overview without applying or writing anything.
 - A relayed list of data rows (`ListPicker`, the queue's work-item picker)
   is numbered with no default: an empty line or Esc dismisses and a typo is
   asked again.
@@ -786,6 +970,15 @@ body. Source failures are shown once above the candidates. Before an isolated
 project workflow creates worktrees, every bound repository receives its own Git
 status decision, with the repository path shown in the prompt.
 
+The review's names overview has one entry per repository, in binding order with
+the primary first: repository label, branch, worktree folder name and, on
+request or where width allows, the full destination path. It is always visible,
+never folded into the satisfied checks. In the editor the selected field is
+marked, long values scroll horizontally while edited and are shown in full for
+the selected field, warnings and errors stay attached to their field, and the
+key hints (move, edit, Done/Back, cancel) stay pinned below the scrolling list
+in narrow and short terminals.
+
 ### Workflows in a named project
 
 Normative behaviour is in `aspec/architecture/design.md`, "Workflows in a named
@@ -835,6 +1028,11 @@ project"; this is its user-visible surface.
   any secondary checkout says so in its final status line as well.
 - **Cancellation** never publishes any repository and lists the checkouts it
   kept, including when an interrupted cancellation is finished later.
+- **Names.** Every bound repository is suggested the same readable name; the
+  project's name is never part of it. Each repository's branch and worktree
+  name can be changed independently in the initial review, and a conflict in
+  any repository, including a secondary only, is shown with a suffixed
+  suggestion that is free in all of them.
 - **One invocation per run.** A second invocation for a run whose worktrees
   are in use fails with `workflow_run_in_progress` before preparing anything.
   Recreate discards the run's existing worktrees and branches in every bound
@@ -889,23 +1087,23 @@ skills"). This section fixes the names users see.
   hides a folder. Editing it invalidates existing approval under the normal definition trust
   rules, like any other edit.
   A definition without it is checked against awman's known folder names, for warnings only.
-- **Warnings, never refusals.** A skill collision never fails a command and never changes its
-  exit code. Each one is a single `Warning`-level user message, shown before the agent starts:
-  in the TUI status log, on standard error in command mode, and as a warning message event over
-  the API. Machine-readable output on standard output is unchanged. The text
-  has one fixed shape, so it can be recognised and searched for:
-
-  ```
-  skill collision: <what> (<source>, <full path>) and <what> (<source>, <full path>): <which one wins | the agent's own precedence decides>. To resolve: <the exact setting or action>.
-  ```
-
-  `<source>` is one of `selected setup`, `global skill`, `library <name>`, `overlay skill(<ref>)`,
-  `agent settings for <agent>`, or `repository discovery in <repository>`. The resolution names what to
-  change: rename or remove a skill, change the `skill(...)` overlay, set `skills.setupDir`, or
-  declare or adjust `settings.repo_skill_discovery` in the custom agent definition. A warning
-  that has only one side (a folder that is not a real directory, a configured folder that does
-  not exist, a skill folder no candidate matches, setup skills an agent cannot receive) uses
-  the same prefix and the same `To resolve:` ending. Warnings contain names and paths only.
+- **Warnings, never refusals.** A collision requires distinct sources sharing an effective
+  directory-based skill name, not merely another folder or an empty selected source. A collision
+  never blocks or delays launch, asks for approval, changes admission, or changes success or
+  exit status, on Default sessions, named projects, workflows, squads or queued jobs. For each
+  named-project agent launch all observed collisions are aggregated into exactly one `Warning`
+  UserMessage with the stable `skill collision:` prefix, before agent start. It names all observed
+  skills, sources, paths and repositories, the awman winner or the agent's own precedence for
+  repository discovery, and applicable remedies once per group. It never suggests
+  `skills.setupDir` for project-owned settings. The shared sink delivers the same report to TUI,
+  CLI stderr and API events; stdout/JSON is unchanged. Missing configured paths, unsafe paths,
+  incomplete inventories and missing capabilities have separate diagnostics without that prefix.
+  Incomplete inventory is non-blocking and cannot prove absence of collisions. Reports omit skill
+  bodies, secrets and unsanitized control characters.
+- Project setup, readiness and ordinary launch do not create `.awman/skills`. Authored
+  `<name>/SKILL.md` content activates delivery; missing, empty or skill-less selected paths
+  produce no automatic carrier or mount. Existing directories remain untouched. Explicit global
+  and library overlays resolve independently. Repository folders remain visible without masks.
 - `new skill` and `edit skill` in a named project with primary-repository setup use the folder
   the setup-source order selects for the authoring agent. When none exists yet, `new skill`
   creates the first candidate: `skills.setupDir` when set, else the agent's first
@@ -933,8 +1131,10 @@ skills"). This section fixes the names users see.
   bytes with no absolute or drive-qualified path, `.`, `..`, empty components, backslashes or
   control characters, and `<host_dir>/<entry>` must not be on the host directory deny-list. An
   entry may not repeat or lie inside another entry. Entries are literal paths, not patterns.
-  Size and entry limits and the file checks still apply to what is listed; an unsafe listed
-  entry refuses the launch and names the entry. Editing the list invalidates existing
+  The copy budgets and the file checks still apply to what is listed; an unsafe listed
+  entry refuses the launch and names the entry. `agents.hostSettings.overrides.<agent>.exclude`
+  can leave listed content out for a launch but can never add to the list ("Host settings copy
+  budgets and recovery"). Editing the list invalidates existing
   approval, and the approval review shows it.
 - **Settings and skills destinations.** The settings directory is writable and delivered
   skills are read-only. With nothing to deliver no skill mount is made, whatever
@@ -962,6 +1162,161 @@ skills"). This section fixes the names users see.
   removed with the runtime's image command (`docker image rm <reference>`).
 - **Project names.** Every project name that can be created (up to 64 characters, any
   script) is delivered in the project context; a long non-ASCII name never fails a launch.
+
+### Host settings copy budgets and recovery
+
+awman copies an agent's selected host settings into every session and never copies part of
+them. The copy has a byte budget and an entry budget per settings root, and a per-agent list of
+excluded paths. The same keys, the same refusal and the same recovery apply to every built-in
+and custom agent.
+
+**Configuration.**
+
+| Key | Default | Notes |
+|---|---|---|
+| `agents.hostSettings.maxBytes` | `128MiB` | Size with a binary unit, `1KiB` to `64GiB`. |
+| `agents.hostSettings.maxEntries` | `5000` | Whole number, 1 to 1,000,000. |
+| `agents.hostSettings.overrides.<agent>.maxBytes` | unset | Replaces the common value for that agent. |
+| `agents.hostSettings.overrides.<agent>.maxEntries` | unset | Replaces the common value for that agent. |
+| `agents.hostSettings.overrides.<agent>.exclude` | `[]` | HOME-relative literal paths, comma-separated on `--set`, the environment and `config set`. |
+
+- The keys are valid in the global, project and repo files, as environment overrides and as
+  `--set`. Normal precedence applies; a default session has no project level and project-owned
+  setup has no repo level. A squad task file does not accept them.
+- `<agent>` is the agent's name as used with `--agent`. Setting one agent's value never changes
+  another agent's, or that agent's other values, at any layer. Custom names use the definition's
+  full 1–64 character stem grammar, including in environment and invocation overrides.
+- `exclude` is replaced as a whole by the highest layer that sets it; it is never merged with a
+  lower list. An empty list (`exclude=` on `--set`, `[]` in a file) clears lower lists.
+  `config unset` at a layer makes that layer inherit again.
+- An exclusion names a file or a folder (the folder and everything in it), for example
+  `.codex/plugins/cache`. It is a literal path: no patterns, no `.` or `..`, no absolute path,
+  backslash, control character or comma; no entry may repeat or contain another; at most 64
+  entries. It must be at or below one of the launched agent's settings directories; a launch
+  whose list names anything else is refused (exit 2) naming the entry, the key and its layer. A
+  path that does not exist is accepted and has no effect until it does.
+- `config show` and `config get` report each value with its layer. Launch output never lists
+  excluded paths; a launch that applies exclusions says so once, as an `Info` message naming
+  the agent, the number of excluded paths and the key.
+
+**The refusal.** A selection over a budget stops the launch before any agent starts, with code
+`host_settings_budget_exceeded`. The message is the same text in every frontend, names no key
+of a particular frontend, and states: the agent and the settings root; which budget was exceeded
+(size or entries); the limit, its key and the layer it came from; that awman refuses a partial
+copy; and the two remedies as `awman` commands. The path at which counting stopped may be shown
+as context and is never described as the cause.
+
+```
+host_settings_budget_exceeded: codex host settings (~/.codex) are larger than the 128MiB copy limit (agents.hostSettings.maxBytes, default). awman copies the selected settings into each session and refuses a partial copy. Raise the limit for this agent with `--set agents.hostSettings.overrides.codex.maxBytes=256MiB`, or leave a path out with `--set agents.hostSettings.overrides.codex.exclude=<path>`; `awman config set` saves either.
+```
+
+**Interactive recovery.** In the TUI, the interactive CLI and a CLI relayed through the daemon,
+the refusal opens a recovery question instead of ending the command. Layer 2 supplies every
+title, body, key, label, availability and validation message; the frontends lay them out. The
+question keeps the original command, task and options, and the launch continues from the same
+point when a retry succeeds.
+
+- **Overview.** Shows the refusal facts, each settings root with what was observed (marked
+  `at least` when the observation is partial), the effective limits and exclusions with their
+  layers, and the pending changes, if any. For multiple roots, show the aggregate observed
+  lower bound (including how many roots have observations) and the proposed aggregate byte
+  bound for disk planning; generated files and temporary overhead are additional. Choices,
+  in this order and with these keys:
+
+  | Key | Choice | Offered |
+  |---|---|---|
+  | `s` | Show what uses the space | always |
+  | `l` | Change the limits | always |
+  | `x` | Choose paths to leave out | always |
+  | `o` | Retry once with these changes | when there are pending changes |
+  | `v` | Save for `<agent>` and retry | when changes are pending and the caller can save to a session scope |
+  | `r` | Retry without changes | always |
+  | Esc | Cancel | always |
+
+  Unavailable choices are shown with the reason. Esc and Ctrl-C cancel the launch (exit 130);
+  nothing is written and staging is removed.
+- **Sizes.** One directory level at a time: a row per file or folder with its logical size and
+  entry count, largest first, then the largest files seen below this level. Sizes use binary
+  units with one decimal; counts use thousands separators. Rows already proposed for exclusion
+  are marked. A partial inventory is headed `Partial: sizes are lower bounds` and gives no
+  total. Actions on a row: open a folder (`o`, or Enter in the TUI), toggle it in the proposed
+  exclusions (`x`), go up (`u`), finish (Enter in the CLI, Esc in the TUI). In the CLI a row
+  action is its key followed by the row number (`x3`). During a slow measurement Esc stops inspection
+  and returns to the overview with the counts gathered so far. Ctrl-C cancels the launch.
+- **Limits.** Two text questions, size then entries. Each shows the current value and its
+  layer and a suggestion: from a complete inventory, the observed amount plus at least 25%
+  headroom rounded up to a multiple of 64 MiB (or 1,000 entries); from a partial one, twice the
+  current limit, labelled `provisional`. A limit that was not the one exceeded is suggested as
+  kept (`keep <value>`) unless a complete inventory shows it would be exceeded next. An empty
+  answer keeps the current value, also after an invalid answer. An invalid answer is asked
+  again quoting the typed text with the reason; the TUI box opens on the typed text so it can be
+  corrected in place, and Enter in the CLI keeps the current value instead of resubmitting it. The overview then states the
+  consequence: up to the new size is copied for each settings root on every launch of this
+  agent, with the estimated copy size where it is known.
+- **Exclusions.** Selecting a row or typing a path (`a`) adds it to a proposed list; nothing is
+  left out until a retry. A typed path may be written as the views show it, with a leading `~/`
+  and a trailing `/`; an empty answer returns to the list, and a rejected path is asked again
+  with a plain reason (for example that it is not inside the agent's settings directories). The list shown is the whole resulting list: the effective entries
+  with their layer and the proposed ones. Entries can be removed (`d` and the entry number).
+  The question always carries this warning: `Excluded paths are not copied into the session.
+  They may hold plugins, credentials or permission rules; awman cannot tell. Nothing is deleted
+  from your computer.` Where the inventory covers an entry, the remaining size is shown. No
+  entry is ever preselected.
+- **Retry once.** Applies the pending changes to this launch and to later launches of the same
+  agent in the same command (a workflow's later steps); nothing is written.
+- **Save and retry.** Asks where to save: `g` global, `r` this repository, `p` the named
+  project, each with its file path, listing only scopes available to the caller in
+  this session. Saving can create a missing config file. A filesystem permission
+  error is reported at save time. A scope where a higher layer already sets a key is offered with
+  `overridden by <layer>` and saving there is followed by a notice that the retry uses the reviewed
+  values for this invocation. The higher layer still wins on subsequent invocations. Then a review shows the exact keys and values to be written and the file;
+  Enter saves; `n` or Esc returns without writing, and the overview then says that nothing was
+  saved. Only `agents.hostSettings.overrides.<agent>` keys
+  are written. On success one `Success` message names the file. On failure an `Error` message
+  gives the reason, says that nothing was saved, and the overview returns with `o` still
+  available.
+- **After a retry.** Success prints one `Info` line (`<agent> host settings copied with <what
+  changed>`) and the launch proceeds. A second budget failure returns to the overview, which
+  first says that the retry was refused too, with the new figures and the pending changes kept; awman never raises a limit by itself. Any other
+  failure ends the launch with its own error.
+
+**Unattended.** `--headless`, `--json`, the HTTP API, workers, squad runs and queued jobs never
+ask. The launch fails immediately with exit code 2 and the refusal above. The structured
+failure carries `code: "host_settings_budget_exceeded"` and a `details` object:
+
+```json
+{
+  "agent": "codex",
+  "root": ".codex",
+  "dimension": "bytes",
+  "limit": 134217728,
+  "limit_key": "agents.hostSettings.maxBytes",
+  "limit_source": "default",
+  "observed_bytes": 134912000,
+  "observed_entries": 2210,
+  "observations_complete": false,
+  "crossing_path": ".codex/skills/.system/example.md",
+  "policy": {"max_bytes": 134217728, "max_bytes_source": "default", "max_entries": 5000, "max_entries_source": "default", "exclude": [], "exclude_source": "default"},
+  "inventory": {"complete": true, "path": ".codex", "rows": [{"path": ".codex/plugins", "kind": "directory", "bytes": 33554432, "entries": 812}], "largest_files": []},
+  "remediation": {
+    "raise_limit": ["awman", "chat", "--set", "agents.hostSettings.overrides.codex.maxBytes=256MiB"],
+    "exclude": ["awman", "chat", "--set", "agents.hostSettings.overrides.codex.exclude=<path>"],
+    "save": ["awman", "config", "set", "agents.hostSettings.overrides.codex.maxBytes", "256MiB"]
+  }
+}
+```
+
+Sizes are bytes; `limit_source` and `exclude_source` are layer names. `inventory` is bounded
+and may be absent or `complete: false`. At the maximum for the exceeded limit, the
+question states the maximum, `raise_limit` is empty, and `save` names the exclusion
+list. If the list already contains 64 paths, `<reviewed-list>` represents the whole
+replacement list. Remediation commands repeat the active command path and
+the agent, and only arguments that are safe to repeat: never a prompt, a secret, an environment
+value or a file's content. The `--json` CLI prints `error`, `code` and `details`; the API result
+carries the same `code` and `details` in its failure. Explicit configuration is sufficient: a
+launch whose effective limits and exclusions fit proceeds without any question in every mode.
+`--yes`, yolo and agent auto-approval never raise a limit or exclude a path. Other failures of
+the copy keep their own class (a refused entry or an I/O failure is exit 1; a cancel is 130).
 
 ## Runtime and image-source configuration
 

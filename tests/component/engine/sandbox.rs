@@ -52,11 +52,11 @@ impl World {
                 "agents": {"auth": {"refresh": {"enabled": false}}}
             }))
             .write(&s, None);
-        let repo = RepoBuilder::new(&s, "workspace")
-            .file("README.md", "sbx component workspace\n")
-            .init()
-            .path()
-            .to_path_buf();
+        // Sandbox launches need a plain workspace. Check Git admission
+        // separately so it cannot mask the CLI and workload checks below.
+        let repo = s.work().join("workspace");
+        std::fs::create_dir(&repo).unwrap();
+        std::fs::write(repo.join("README.md"), "sbx component workspace\n").unwrap();
         let sbx = s.install_fake(support::fake_cli_exe(), "sbx");
         sbx.on(&["--version"]).stdout(SBX_VERSION);
         sbx.on(&["--no-input", "ls", "--json"]).stdout("[]");
@@ -256,6 +256,30 @@ fn refused_agents_old_clients_and_signed_out_clients_never_reach_a_sandbox() {
     assert!(text.contains("run 'sbx login'"), "{text}");
     assert!(!world.sbx_verbs().iter().any(|v| v == "kit validate"));
     world.assert_no_fallback(&text);
+    world.finish();
+}
+
+#[test]
+fn git_checkout_requires_a_runtime_with_nested_mounts() {
+    let mut world =
+        World::new("engine::sandbox::git_checkout_requires_a_runtime_with_nested_mounts");
+    world.repo = RepoBuilder::new(&world.s, "checkout")
+        .file("README.md", "sbx component checkout\n")
+        .init()
+        .path()
+        .to_path_buf();
+    let (exit, text) = world.awman(&["exec", "prompt", "--agent", "claude", "--headless", "hello"]);
+    if QUALIFIED_HOST {
+        assert_failed(exit, &text);
+        assert!(
+            text.contains("cannot protect Git worktree metadata"),
+            "{text}"
+        );
+        assert!(world.sbx_calls().is_empty());
+        world.assert_no_fallback(&text);
+    } else {
+        assert_platform_refusal(&world, exit, &text);
+    }
     world.finish();
 }
 

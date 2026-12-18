@@ -4,7 +4,7 @@
 //! Split out of `commands/exec_workflow.rs` by WI 0114 F-51. A child module
 //! of `exec_workflow`, so it reaches that module's private items unchanged.
 
-use super::execute::RunWorktrees;
+use super::execute::{ReviewedWorktrees, RunWorktrees};
 use super::*;
 use crate::command::commands::worktree_lifecycle::ProjectWorktreePlan;
 use crate::command::project::worktree_guard::LaunchMarker;
@@ -216,7 +216,7 @@ pub(crate) struct DynamicExecution {
     mount_path: PathBuf,
     worktree_path: Option<PathBuf>,
     lifecycle: Option<WorktreeLifecycle>,
-    worktree_git_mount: Option<crate::engine::container::options::OverlaySpec>,
+    worktree_git_mount: Option<crate::data::git_layout::ProtectedGitMounts>,
     skip_state_resume_prompt: bool,
     /// Granted before the leader started (assume-all); narrowed to the
     /// generated workflow in `execute_generated_workflow`.
@@ -363,7 +363,7 @@ pub(crate) struct LeaderLaunch<'a> {
     /// The run's fixed commit identity, as every step gets it.
     grant_env: Vec<(String, String)>,
     project_plan: Option<&'a Arc<crate::data::project::ResolvedProjectWorkspace>>,
-    worktree_git_mount: Option<&'a crate::engine::container::options::OverlaySpec>,
+    worktree_git_mount: Option<&'a crate::data::git_layout::ProtectedGitMounts>,
     launched: &'a LaunchMarker,
 }
 
@@ -385,21 +385,27 @@ impl ExecWorkflowCommand {
             validate_dynamic_agent_dockerfiles(&self.session, &dynamic, &choice)?;
         }
         let leader_agent = choice.agent.clone();
-        frontend
-            .with(|f| {
-                crate::command::commands::agent_trust::ensure_agent_trusted(
-                    &self.session,
-                    &leader_agent,
-                    f,
-                )
-            })
-            .map_err(|e| choice.origin.attribute(e))?;
+        // A pending leader is listed by name only. Its definition is
+        // resolved by admission after the explicit approval below.
+        let pending = matches!(
+            crate::command::commands::agent_trust::check_agent_trust(&self.session, &leader_agent)
+                .map_err(|e| choice.origin.attribute(e))?,
+            crate::command::commands::agent_trust::TrustCheck::Pending(_)
+        );
         // Discovery reads the recipe folder and every definition: on the
         // blocking pool.
         let (available, warnings) = {
             let (engine, session) = (Arc::clone(&self.engines.agent_engine), self.session.clone());
+            let leader = leader_agent.clone();
             crate::command::launch::off_executor(move || {
-                Ok(engine.filter_available_agents(&session, paths.discover_agent_dockerfiles()))
+                let mut files = paths.discover_agent_dockerfiles();
+                let deferred = files
+                    .iter()
+                    .position(|(name, _)| pending && name == leader.as_str())
+                    .map(|index| files.remove(index));
+                let (mut available, warnings) = engine.filter_available_agents(&session, files);
+                available.extend(deferred);
+                Ok((available, warnings))
             })
             .await?
         };
@@ -450,14 +456,6 @@ impl ExecWorkflowCommand {
                 &self.session,
                 flags,
             )?;
-        let names = preflight.image_agents()?;
-        frontend.with(|f| {
-            crate::command::commands::agent_trust::ensure_workflow_agents_trusted(
-                &self.session,
-                &names,
-                f,
-            )
-        })?;
         Ok(DynamicPreflight {
             plan: preflight,
             leader: LeaderSelection {
@@ -495,6 +493,18 @@ impl ExecWorkflowCommand {
         // leader and its offered agents, a resumed workflow, and each
         // generated workflow inside the repair loop.
         let admission = self.admission(&effective_flags, self.access())?;
+        // Validated before any question, and only when worktrees are created
+        // (a remote session clones instead and names no checkout).
+        let naming_policy = if base_session.session_type().is_remote() {
+            None
+        } else {
+            Some(
+                self.session
+                    .effective_config()
+                    .worktree_naming_policy()
+                    .map_err(|e| CommandError::Other(e.to_string()))?,
+            )
+        };
         // The leader and the agents offered to it have no access field.
         let access = admission.access().agent();
         let git_root_for_scope = base_session.git_root().to_path_buf();
@@ -534,8 +544,12 @@ impl ExecWorkflowCommand {
         // Decided, not owned: planning names every checkout (and refuses a
         // writable plain-directory binding) without side effects. The run
         // lease is taken only after admission, below.
-        let worktree_name = WorktreeLifecycle::name_for(Some(item), Path::new("dynamic"));
-        let project_worktree_plan =
+        let worktree_name = super::super::checkout_naming::CheckoutNameInputs::workflow(
+            Some(item),
+            Path::new("dynamic"),
+            naming_policy.unwrap_or_default(),
+        );
+        let mut project_worktree_plan =
             self.plan_project_worktrees(!remote_clone, &worktree_name, plan_access)?;
         if remote_clone && !self.flags.prerequisites.check_only {
             frontend.write_message(UserMessage {
@@ -544,7 +558,7 @@ impl ExecWorkflowCommand {
                     .into(),
             });
         }
-        let default_lifecycle = self.default_lifecycle(!remote_clone, &worktree_name)?;
+        let mut default_lifecycle = self.default_lifecycle(!remote_clone, &worktree_name)?;
         let primary = project_worktree_plan
             .as_ref()
             .and_then(ProjectWorktreePlan::primary)
@@ -563,7 +577,7 @@ impl ExecWorkflowCommand {
         let resume_root = primary
             .map(|lifecycle| lifecycle.worktree_path())
             .unwrap_or(&git_root_for_scope);
-        let offer_resume = match primary {
+        let offer_resume = match primary.filter(|_| !self.flags.prerequisites.check_only) {
             Some(lifecycle) => frontend.with(|frontend| {
                 lifecycle.should_offer_resume(frontend, self.flags.on_existing_worktree)
             })?,
@@ -605,8 +619,7 @@ impl ExecWorkflowCommand {
         );
         // Every agent this run may launch, deduplicated: the project plan
         // covers each of them.
-        let (mut preflight, leader_plan, _project_launch_agents) = if let Some(plan) = &resume_plan
-        {
+        let (mut preflight, leader_plan) = if let Some(plan) = &resume_plan {
             let launched = admission.launched(&plan.workflow)?;
             validate_workflow_agent_dockerfiles(&launched, &paths)?;
             let preflight =
@@ -616,20 +629,7 @@ impl ExecWorkflowCommand {
                     &base_session,
                     admission.default_agent(),
                 );
-            let image_agents = preflight.image_agents()?;
-            frontend.with(|f| {
-                crate::command::commands::agent_trust::ensure_workflow_agents_trusted(
-                    &base_session,
-                    &image_agents,
-                    f,
-                )
-            })?;
-            // A resumed workflow skips the repair loop; it is admitted the
-            // same way a freshly generated one is.
-            let mut definitions = admission.launched_definitions(&launched).await?;
-            let admitted = frontend
-                .with(|f| admission.check(&plan.workflow, &launched, &mut definitions, f))?;
-            (preflight, None, workflow_launch_agents(&admitted))
+            (preflight, None)
         } else {
             let fresh = match fresh {
                 Some(fresh) => fresh,
@@ -638,51 +638,90 @@ impl ExecWorkflowCommand {
                         .await?
                 }
             };
-            // A fresh run: admit the leader and every agent it may choose
-            // before the worktree, images or leader exist.
-            let mut definitions = admission
-                .definitions(
-                    std::iter::once(&fresh.leader.admitted)
-                        .chain(&fresh.offered)
-                        .map(|agent| agent.agent.clone()),
-                )
-                .await?;
-            frontend.with(|f| {
-                admission.check_dynamic(
-                    &fresh.leader.admitted,
-                    &fresh.offered,
-                    &fresh.leader.origin,
-                    &mut definitions,
-                    f,
-                )
-            })?;
-            let mut admitted = vec![fresh.leader.admitted.clone()];
-            admitted.extend(fresh.offered.iter().cloned());
-            let agents = workflow_launch_agents(&admitted);
-            (fresh.plan, Some(fresh.leader), agents)
+            (fresh.plan, Some((fresh.leader, fresh.offered)))
         };
+        let trust = self.workflow_trust_checks(&preflight)?;
+        let admission_frontend = frontend.clone();
+        let defer = !trust.is_empty();
+        let admit = async {
+            self.approve_workflow_agents(trust, &admission_frontend)?;
+            if let Some(plan) = &resume_plan {
+                let launched = admission.launched(&plan.workflow)?;
+                let mut definitions = admission.launched_definitions(&launched).await?;
+                let admitted = admission_frontend
+                    .with(|f| admission.check(&plan.workflow, &launched, &mut definitions, f))?;
+                admission.check_host_settings(&admitted).await?;
+            } else if let Some((leader, offered)) = &leader_plan {
+                // A fresh run: admit the leader and every agent it may choose
+                // before the worktree, images or leader exist.
+                let mut definitions = admission
+                    .definitions(
+                        std::iter::once(&leader.admitted)
+                            .chain(offered)
+                            .map(|agent| agent.agent.clone()),
+                    )
+                    .await?;
+                admission_frontend.with(|f| {
+                    admission.check_dynamic(
+                        &leader.admitted,
+                        offered,
+                        &leader.origin,
+                        &mut definitions,
+                        f,
+                    )
+                })?;
+                let mut admitted = vec![leader.admitted.clone()];
+                admitted.extend(offered.iter().cloned());
+                admission.check_host_settings(&admitted).await?;
+            }
+            Ok::<_, CommandError>(())
+        };
+        // C: the initial review, once, before the leader: every repository's
+        // branch/worktree names when this interactive run creates checkouts
+        // (WI 0172). The leader, generated steps, retries, setup/teardown and
+        // failure agents all use the allocation accepted here.
+        let mut naming = self.naming_draft(
+            project_worktree_plan.as_ref(),
+            default_lifecycle.as_ref(),
+            &frontend,
+        );
+        let review = self.review_prerequisites(
+            &preflight,
+            Some(&frozen),
+            reviewed,
+            naming.as_mut(),
+            format!("dynamic-{wi_key}"),
+            &frontend,
+        );
+        let result = if defer {
+            let result = review.await?;
+            admit.await?;
+            result
+        } else {
+            admit.await?;
+            review.await?
+        };
+        let accepted = match result {
+            PrerequisiteReview::Accepted(accepted) => *accepted,
+            PrerequisiteReview::CheckOnly(outcome) => return Ok(outcome),
+        };
+        let leader_plan = leader_plan.map(|(leader, _)| leader);
         preflight.definitions = admission.admitted_definitions();
-        // Admitted: own the run, then clear a run the user chose not to resume.
+        self.apply_reviewed_names(
+            naming.as_ref(),
+            project_worktree_plan.as_mut(),
+            default_lifecycle.as_mut(),
+        )?;
+        // Accepted: own the run, then clear a run the user chose not to resume.
         let project_worktrees = project_worktree_plan
             .map(ProjectWorktreePlan::lease)
             .transpose()?;
         if let Some(abandoned) = abandoned {
             frontend.with(|frontend| abandoned.discard(frontend));
         }
-        let mut prerequisites = match self
-            .start_prerequisites(
-                &preflight,
-                Some(&frozen),
-                reviewed,
-                format!("dynamic-{wi_key}"),
-                false,
-                &frontend,
-            )
-            .await?
-        {
-            PrerequisiteStart::Run(prepared) => prepared,
-            PrerequisiteStart::CheckOnly(outcome) => return Ok(outcome),
-        };
+        let mut prerequisites = self
+            .remediate_prerequisites(&preflight, accepted, false, &frontend)
+            .await?;
         // Admitted and running: stage the frozen work item, kept alive
         // through the leader, every step, teardown and cancellation.
         let prepared_input =
@@ -693,10 +732,16 @@ impl ExecWorkflowCommand {
         // clone of a remote session has a real .git directory and no parent
         // checkout to merge into: no worktree, Git mount or finalization.
         let run = self
-            .prepare_run_worktrees(
+            .prepare_reviewed_worktrees(
                 &mut frontend,
-                default_lifecycle,
-                project_worktrees,
+                ReviewedWorktrees {
+                    default_lifecycle,
+                    project_worktrees,
+                    naming,
+                    isolate: !remote_clone,
+                    inputs: &worktree_name,
+                },
+                &mut prerequisites.report,
                 resume_plan.is_some(),
                 plan_access,
                 &preflight.definitions,
@@ -1059,9 +1104,16 @@ impl ExecWorkflowCommand {
             // Validate: file present → parse → agent validation. The file
             // and definitions are read off the executor, then admitted.
             let result = match load_generated_workflow(&generated_path, &admission).await {
-                Ok(generated) => frontend
-                    .with(|f| admit_generated_workflow(generated, &admission, f))
-                    .map(|(workflow, _)| workflow),
+                Ok(generated) => {
+                    match frontend.with(|f| admit_generated_workflow(generated, &admission, f)) {
+                        Ok((workflow, agents)) => {
+                            // Host configuration never belongs in a leader repair prompt.
+                            admission.check_host_settings(&agents).await?;
+                            Ok(workflow)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
                 Err(error) => Err(error),
             };
 
@@ -1384,15 +1436,7 @@ impl ExecWorkflowCommand {
         // A Default run's linked worktree needs its repository's Git
         // directory, as every step gets. The leader only designs the
         // workflow, so it may read history but never commit.
-        if let Some(mut mount) =
-            worktree_git_mount.and_then(crate::command::commands::worktree_overlay::agent_git_mount)
-        {
-            crate::command::commands::workspace_access::restrict_to_access(
-                &mut mount,
-                crate::data::workspace::WorkspaceAccess::ReadOnly,
-            );
-            command_mounts.push(mount);
-        }
+        let _ = worktree_git_mount; // The engine derives the read-only plan.
         let system_prompt = match self
             .output_dir
             .as_ref()
@@ -1415,6 +1459,10 @@ impl ExecWorkflowCommand {
         };
 
         let collected = admission.collected_overlays()?.clone();
+        crate::command::commands::launch_policy::report_docker_requests(
+            &collected.docker,
+            &mut **shared.lock().unwrap(),
+        );
         // The leader sees the same configured directories and skills as the
         // steps it designs. SSH directories are left out: it only writes
         // `workflow.toml` and never needs push credentials.
@@ -1505,7 +1553,7 @@ impl ExecWorkflowCommand {
         .await?;
         // The leader's modes come from the policy step above, which the
         // build step reports. `label` names the role.
-        let mut reports = crate::command::launch::BufferedLaunchReports::default();
+        let mut reports = shared.launch_reports();
         let gate = crate::command::launch::build_agent_gated(
             &self.engines,
             crate::command::launch::BuildRequest {
@@ -1525,12 +1573,17 @@ impl ExecWorkflowCommand {
                 policy: prepared.policy,
                 step: None,
                 squad: self.squad_identity.clone(),
+                host_settings: self.host_settings.clone(),
+                recovery: crate::command::launch::RecoveryContext::workflow(
+                    session,
+                    self.squad_identity.is_some() || self.flags.non_interactive,
+                ),
             },
             &self.cancel,
             &mut reports,
         )
         .await;
-        shared.with(|frontend| reports.replay(frontend));
+        reports.replay();
         // The shared start gate: a cancel during the build starts nothing.
         let instance = match gate? {
             crate::command::launch::StartGate::Start(instance) => instance,

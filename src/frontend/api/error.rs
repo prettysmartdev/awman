@@ -13,6 +13,7 @@ pub struct ApiError {
     pub status: StatusCode,
     pub code: String,
     pub message: String,
+    pub details: Option<serde_json::Value>,
 }
 
 macro_rules! constructors {
@@ -26,7 +27,7 @@ macro_rules! constructors {
             ];
 
             $(pub fn $name(message: impl Into<String>) -> Self {
-                Self { status: StatusCode::$status, code: $code.into(), message: message.into() }
+                Self { status: StatusCode::$status, code: $code.into(), message: message.into(), details: None }
             })+
         }
 
@@ -127,6 +128,7 @@ impl ApiError {
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             code: error.code().into(),
             message: error.to_string(),
+            details: error.details(),
         }
     }
 
@@ -136,8 +138,10 @@ impl ApiError {
         struct Body {
             error: String,
             code: String,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            details: Option<serde_json::Value>,
             #[serde(flatten)]
-            details: serde_json::Value,
+            extra: serde_json::Value,
         }
         let unavailable = self.status == StatusCode::SERVICE_UNAVAILABLE;
         let mut response = (
@@ -145,7 +149,8 @@ impl ApiError {
             Json(Body {
                 error: self.message,
                 code: self.code,
-                details,
+                details: self.details,
+                extra: details,
             }),
         )
             .into_response();

@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 
+use crate::data::host_settings_report::HostSettingsBudgetFailure;
 use thiserror::Error;
 
 use crate::data::project::ProjectErrorCode;
@@ -27,6 +28,9 @@ pub struct RelayedError {
     pub code: String,
     pub exit_code: i32,
     pub message: String,
+    /// A failure's structured detail ([`CommandError::details`]), carried so a
+    /// relayed CLI prints the same machine-readable failure as a local one.
+    pub details: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Error)]
@@ -281,6 +285,11 @@ pub enum CommandError {
     #[error("invalid request: {0}")]
     InvalidRequest(String),
 
+    /// WI 0165: a host settings copy over its budget with no decision
+    /// available (`host_settings_budget_exceeded`, exit 2).
+    #[error("{}", .0.message)]
+    HostSettingsBudget(Box<HostSettingsBudgetFailure>),
+
     /// WI 0070: the selected agent/route lacks a native facility (409).
     #[error("native capability unavailable: {0}")]
     NativeCapabilityUnavailable(String),
@@ -378,6 +387,19 @@ pub enum CommandError {
     // ── Workflow / worktree lifecycle ─────────────────────────────────────
     #[error("command aborted by user")]
     Aborted,
+
+    /// An interactively accepted branch/worktree name was claimed by
+    /// someone else between review and exclusive creation (WI 0172). The
+    /// workflow returns to the same review with the draft retained; nothing
+    /// of this attempt remains except `retained`.
+    #[error("{conflict} (repository {repository}); choose another name")]
+    CheckoutNameConflict {
+        row: crate::data::naming_review::NamingRowId,
+        repository: String,
+        field: crate::data::naming_review::NamingFieldKind,
+        conflict: Box<crate::engine::git::NameConflict>,
+        retained: Vec<String>,
+    },
 
     /// A failed worktree merge-back that is still unresolved after the
     /// merge-fix agent ran. The merge state is left in `git_root`.
@@ -878,6 +900,24 @@ impl From<DataError> for CommandError {
 }
 
 impl CommandError {
+    /// Structured detail for machine-readable failures, when a variant has
+    /// it: the `details` object of a `--json` error, an API failure and a
+    /// relayed result. `None` for every other failure.
+    pub fn details(&self) -> Option<serde_json::Value> {
+        match self {
+            Self::HostSettingsBudget(failure) => failure.details(),
+            Self::WorkflowRepairExhausted { error, .. }
+            | Self::LeaderConfigured { error, .. }
+            | Self::SquadImagePreparationFailed { error, .. } => error.details(),
+            Self::Relayed(error) => error.details.clone(),
+            Self::Startup { source, .. } => source.details(),
+            Self::Engine(EngineError::Caller(inner)) => inner
+                .downcast_ref::<CommandError>()
+                .and_then(CommandError::details),
+            _ => None,
+        }
+    }
+
     /// Shared process and API completion classification.
     pub fn exit_code(&self) -> u8 {
         match self {
@@ -904,6 +944,7 @@ impl CommandError {
             | CommandError::ProjectWorktreePlainDirectory { .. }
             | CommandError::Project(_) => 2,
         CommandError::Aborted => 130,
+        CommandError::CheckoutNameConflict { .. } => 1,
         CommandError::Edit(_) => 1,
         CommandError::WorkItem(e) => e.exit_code(),
         CommandError::DraftSync(_) => 1,
@@ -966,6 +1007,7 @@ impl CommandError {
         CommandError::ProfileOutputIncomplete => 1,
         CommandError::NativeCapabilityUnavailable(_) => 1,
         CommandError::InvalidRequest(_) => 2,
+        CommandError::HostSettingsBudget(_) => 2,
         // A known nonzero provider exit is reported through the outcome; a
         // failed automation result is a runtime failure.
         CommandError::AutomationFailed { .. } => 1,
@@ -1070,7 +1112,8 @@ impl CommandError {
             | "capacity_saved_not_applied"
             | "conflict"
             | "taken"
-            | "ineligible" => 409,
+            | "ineligible"
+            | crate::data::host_settings_report::HOST_SETTINGS_BUDGET_EXCEEDED => 409,
             "git_auth_failed" => 422,
             "invalid_request"
             | "unknown_subcommand"
@@ -1317,10 +1360,12 @@ impl CommandError {
             | CommandError::AgentReferenceEmpty
             | CommandError::NotImplemented(_)
             | CommandError::NativeCapabilityUnavailable(_)
-            | CommandError::InvalidRequest(_) => PREFLIGHT,
+            | CommandError::InvalidRequest(_)
+            | CommandError::HostSettingsBudget(_) => PREFLIGHT,
 
             CommandError::AutomationFailed { .. } => STEP,
             CommandError::WorktreeGitMountUnsupported { .. } => PREFLIGHT,
+            CommandError::CheckoutNameConflict { .. } => PREFLIGHT,
             CommandError::Engine(source) => source.stage(),
             CommandError::RuntimeWaitFailed(_)
             | CommandError::ProfileOutputIncomplete
@@ -1477,6 +1522,9 @@ impl CommandError {
             CommandError::WorktreeGitMountUnsupported { .. } => "worktree_git_mount_unsupported",
             CommandError::ProfileOutputIncomplete => crate::data::agent_failure::OUTPUT_INCOMPLETE,
             CommandError::InvalidRequest(_) => "invalid_request",
+            CommandError::HostSettingsBudget(_) => {
+                crate::data::host_settings_report::HOST_SETTINGS_BUDGET_EXCEEDED
+            }
             CommandError::NativeCapabilityUnavailable(_) => {
                 crate::data::agent_failure::NATIVE_CAPABILITY_UNAVAILABLE
             }
@@ -1500,6 +1548,7 @@ impl CommandError {
             CommandError::CommandBoxParse(_) => "command_box_parse_failed",
 
             CommandError::Aborted => outcome_codes::ABORTED,
+            CommandError::CheckoutNameConflict { .. } => "checkout_name_conflict",
             CommandError::MergeConflict { .. } => failure_codes::MERGE_CONFLICT,
             CommandError::MergeTargetDirty { .. } => failure_codes::MERGE_TARGET_DIRTY,
             CommandError::WorktreeExists { .. } => failure_codes::WORKTREE_EXISTS,

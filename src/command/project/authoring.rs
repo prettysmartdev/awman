@@ -67,6 +67,29 @@ pub fn authoring_setup_root(session: &Session) -> SetupRoot {
     crate::engine::image_prep::image_setup_root(session)
 }
 
+/// Explicit skill scope asserts the invocation's pinned project, without
+/// inferring membership or falling back to a repository authoring root.
+pub(crate) fn require_project_skill_scope(session: &Session) -> Result<SetupRoot, CommandError> {
+    if session.project_membership().is_none() {
+        return Err(refused(
+            "new skill --project requires a current named project with project-owned settings; open such a project, or omit --project for ordinary skill authoring".into(),
+        ));
+    }
+    let pin = session.project().ok_or(CommandError::ProjectPlanMissing)?;
+    if session.project_membership() != Some(&pin.membership()) {
+        return Err(refused(
+            "new skill --project: session membership differs from the pinned project".into(),
+        ));
+    }
+    if !pin.setup_root.is_project_owned() {
+        return Err(refused(format!(
+            "new skill --project requires project-owned settings; the current setup source is primary repository {}. Omit --project to author in the selected primary repository, or use a project with project-owned settings",
+            pin.setup_root.path().display()
+        )));
+    }
+    Ok(pin.setup_root.clone())
+}
+
 /// The one runtime rule for every authoring path (local and remote specs,
 /// workflows, skills, agents): a container-class runtime. Each authoring
 /// command calls it first, before it asks a question or looks anything up.
@@ -116,6 +139,22 @@ impl AdmittedAuthoring {
 
     pub fn setup_root(&self) -> &SetupRoot {
         &self.setup_root
+    }
+
+    /// Re-read the approved record while this admission still holds its
+    /// leases. Authoring questions can leave time for out-of-band edits.
+    pub(crate) async fn revalidate(&self, session: &Session) -> Result<(), CommandError> {
+        let pin = session.project().ok_or(CommandError::ProjectPlanMissing)?;
+        if session.project_membership() != Some(&pin.membership())
+            || self.plan.pin() != pin
+            || self.setup_root != pin.setup_root
+        {
+            return Err(refused(
+                "the authoring admission differs from the current project scope".into(),
+            ));
+        }
+        let session = session.clone();
+        crate::command::launch::off_executor(move || verify_authoring_pin(&session)).await
     }
 
     /// Refuse a host path outside the selected setup source. A sibling bound
@@ -259,7 +298,12 @@ pub async fn prepare_authoring(
     frontend: &mut dyn LaunchReportFrontend,
 ) -> Result<PreparedAuthoring, CommandError> {
     let label = request.label;
-    let modes = request.modes;
+    let mut modes = request.modes;
+    let collected = session
+        .effective_config()
+        .collected_overlays(Vec::new(), None, None)?;
+    modes.allow_docker |= collected.docker.effective();
+    crate::command::commands::launch_policy::report_docker_requests(&collected.docker, frontend);
     let report = |frontend: &mut dyn LaunchReportFrontend, error: CommandError| {
         frontend.write_message(UserMessage {
             level: MessageLevel::Error,
@@ -393,6 +437,16 @@ fn admit_authoring(
     )?;
     // Under the leases nothing can edit or delete the project; prove the pin
     // still names the current approved record.
+    verify_authoring_pin(session)?;
+    Ok(Some(AdmittedAuthoring {
+        plan,
+        setup_root,
+        _leases: leases,
+    }))
+}
+
+fn verify_authoring_pin(session: &Session) -> Result<(), CommandError> {
+    let pin = session.project().ok_or(CommandError::ProjectPlanMissing)?;
     let record = ProjectStore::from_env(session.env())?
         .find(pin.project_id)
         .map_err(|e| CommandError::ProjectUnavailable {
@@ -410,11 +464,7 @@ fn admit_authoring(
             name: record.metadata.name.to_string(),
         });
     }
-    Ok(Some(AdmittedAuthoring {
-        plan,
-        setup_root,
-        _leases: leases,
-    }))
+    Ok(())
 }
 
 fn refused(message: String) -> CommandError {

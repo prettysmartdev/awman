@@ -68,6 +68,7 @@ async fn handle(
         // message. Anything else (private storage, I/O) is the target's, and
         // its text may name private host paths: report a fixed message.
         Err(error @ CommandError::Project(_)) => ApiError {
+            details: None,
             status: StatusCode::BAD_REQUEST,
             code: error.code().into(),
             message: error.to_string(),
@@ -76,6 +77,7 @@ async fn handle(
         Err(error) => {
             tracing::warn!(target: "awman::admission", %error, "project admission failed");
             ApiError {
+                details: None,
                 status: StatusCode::INTERNAL_SERVER_ERROR,
                 code: ProjectErrorCode::ProjectAdmissionUnavailable
                     .as_str()

@@ -151,6 +151,14 @@ pub trait AgentRuntimeEngine: Send + Sync {
     /// to decide how to map cross-paradigm options before calling build().
     fn capabilities(&self) -> &Capabilities;
 
+    /// Whether this runtime requests the protected Git view's nested directory
+    /// and file mounts. This is best-effort protection against changes to other
+    /// worktrees. Guest privileges and host filesystem behavior also matter.
+    /// Admission refuses writable Git launches on single-share runtimes.
+    fn protected_git_view(&self) -> bool {
+        false
+    }
+
     /// Probe whether the underlying tooling is reachable. Times out on its own.
     fn is_available(&self) -> bool;
 

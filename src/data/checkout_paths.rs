@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use crate::data::error::DataError;
 use crate::data::fs::hash::sha256_hex;
 
+mod naming;
+pub use naming::*;
+
 fn ascii_component(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -57,42 +60,12 @@ fn generated_component(name: &str) -> String {
     safe
 }
 
-/// An awman-owned branch from a generated issue or worker-run name.
-pub fn awman_branch_name(name: &str) -> String {
-    format!("awman/{}", generated_component(name))
-}
-
-/// Directory component for a named workflow worktree.
-pub fn workflow_worktree_dir_name(name: &str) -> String {
-    format!("wf-{}", generated_component(name))
-}
-
 /// A workflow's logical name, before the shared branch/path encoding.
 pub fn workflow_name_from_path(path: &Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("workflow")
         .to_string()
-}
-
-/// GitHub issue worktrees use a number plus a bounded readable title.
-pub fn github_worktree_name(number: u32, title: &str) -> String {
-    let title = crate::data::issue::slugify(title, 40);
-    if title.is_empty() {
-        number.to_string()
-    } else {
-        format!("{number}-{title}")
-    }
-}
-
-/// Non-GitHub remote items include their provider slug and stable key.
-pub fn remote_worktree_name(slug: Option<&str>, key: &str) -> String {
-    format!("{}-{key}", slug.unwrap_or("work-item"))
-}
-
-/// Local branch for fork/deleted-head pull requests.
-pub fn pull_request_branch_name(number: u32) -> String {
-    format!("pr/{number}")
 }
 
 /// Private cache ref for a PR head; `remote` has passed Git remote validation.
@@ -142,41 +115,6 @@ pub fn squad_workspace_path(task_dir: &Path) -> PathBuf {
 /// Shared with image identity recognition of squad workspace paths.
 pub const SQUAD_WORKSPACE_LEAF: &str = "workspace";
 
-/// Branch name for a work-item worktree: `awman/work-item-NNNN`.
-pub fn worktree_branch_name(work_item: u32) -> String {
-    awman_branch_name(&format!("work-item-{}", work_item_dir_name(work_item)))
-}
-
-/// Canonical local work-item directory component, also used for numeric input.
-pub fn work_item_dir_name(work_item: u32) -> String {
-    format!("{work_item:04}")
-}
-
-/// Branch name for a named workflow worktree: `awman/workflow-<name>`.
-pub fn worktree_branch_name_for_workflow(name: &str) -> String {
-    format!("awman/workflow-{}", generated_component(name))
-}
-
-/// Directory name for a session worktree created by `--branch <branch>`:
-/// `br-<sanitized>`. Every character outside ASCII `[A-Za-z0-9._-]` becomes
-/// `-` (case is preserved). When that changed the name, `-<hash8>` of the
-/// original branch name's SHA-256 is appended, so `a/b` and `a-b` map to
-/// different directories. Names are never truncated.
-pub fn branch_worktree_dir_name(branch: &str) -> String {
-    let sanitized = ascii_component(branch);
-    if sanitized == branch {
-        format!("br-{sanitized}")
-    } else {
-        let hash = sha256_hex(branch.as_bytes());
-        format!("br-{sanitized}-{}", &hash[..8])
-    }
-}
-
-/// Directory name for a session worktree created by `--pr <N>`: `pr-<N>`.
-pub fn pull_request_worktree_dir_name(number: u32) -> String {
-    format!("pr-{number}")
-}
-
 /// `<dirname>-<hash8>`: dirname = last component of `git_root` (or `repo`),
 /// hash8 = first 8 lowercase hex digits of SHA-256 over the path's
 /// `to_string_lossy()` bytes. Two checkouts that share a directory name get
@@ -201,6 +139,17 @@ pub struct WorktreePaths {
 }
 
 impl WorktreePaths {
+    /// The existing ID-bearing storage parent; names never change its identity.
+    pub fn repository_parent(&self, git_root: &Path) -> PathBuf {
+        self.repo_dir(git_root)
+    }
+
+    /// Join one validated leaf. Layer 1 still checks the actual filesystem and
+    /// full-path limits before creation (including symlinks/reparse points).
+    pub fn leaf_path(&self, git_root: &Path, leaf: &WorktreeLeaf) -> PathBuf {
+        self.repository_parent(git_root).join(leaf.as_str())
+    }
+
     /// Resolve against the invoking instance, including when a daemon's
     /// own process has a different HOME.
     pub fn from_env(env: &crate::data::config::env::EnvSnapshot) -> Result<Self, DataError> {
@@ -218,17 +167,6 @@ impl WorktreePaths {
     /// Construct with an explicit home directory (mostly for tests).
     pub fn with_home(home: impl Into<PathBuf>) -> Self {
         Self { home: home.into() }
-    }
-
-    /// `~/.awman/worktrees/<dirname>-<hash8>/<NNNN>/`.
-    pub fn for_work_item(&self, git_root: &Path, work_item: u32) -> PathBuf {
-        self.repo_dir(git_root).join(work_item_dir_name(work_item))
-    }
-
-    /// `~/.awman/worktrees/<dirname>-<hash8>/wf-<name>/`.
-    pub fn for_workflow(&self, git_root: &Path, name: &str) -> PathBuf {
-        self.repo_dir(git_root)
-            .join(workflow_worktree_dir_name(name))
     }
 
     /// `~/.awman/worktrees/<dirname>-<hash8>/<name>/`, with `name` joined
@@ -252,41 +190,757 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn generated(
+        policy: &NamingPolicy,
+        purpose: NamingPurpose,
+        identifier: Option<&str>,
+        title: Option<&str>,
+        label: Option<&str>,
+        ordinal: Option<NameOrdinal>,
+    ) -> GeneratedCheckoutName {
+        generate_checkout_name(&NamingRequest {
+            policy,
+            purpose,
+            identifier,
+            title,
+            label,
+            ordinal,
+        })
+    }
+
+    #[test]
+    fn generated_names_follow_the_shared_examples() {
+        use PartSeparator::{Dash as D, Underscore as U};
+        use PrefixSeparator::{Dot, Slash};
+        for (prefix, prefix_sep, part_sep, identifier, title, ordinal, branch, leaf) in [
+            (
+                "awman",
+                Slash,
+                D,
+                "ENV-123",
+                "Some issue name",
+                None,
+                "awman/ENV-123-some-issue-name",
+                "awman-ENV-123-some-issue-name",
+            ),
+            (
+                "awman",
+                Slash,
+                D,
+                "ENV-123",
+                "Some issue name",
+                Some(2),
+                "awman/ENV-123-some-issue-name-2",
+                "awman-ENV-123-some-issue-name-2",
+            ),
+            (
+                "connor",
+                Dot,
+                D,
+                "ENG-123",
+                "Some issue name",
+                None,
+                "connor.ENG-123-some-issue-name",
+                "connor.ENG-123-some-issue-name",
+            ),
+            (
+                "connor",
+                Slash,
+                U,
+                "ENG-123",
+                "Some issue name",
+                None,
+                "connor/ENG-123_some_issue_name",
+                "connor_ENG-123_some_issue_name",
+            ),
+            (
+                "",
+                Slash,
+                D,
+                "ENV-123",
+                "Some issue name",
+                None,
+                "ENV-123-some-issue-name",
+                "ENV-123-some-issue-name",
+            ),
+            (
+                "awman",
+                Slash,
+                D,
+                "84",
+                "Fix login timeout",
+                None,
+                "awman/84-fix-login-timeout",
+                "awman-84-fix-login-timeout",
+            ),
+            (
+                "awman",
+                Slash,
+                D,
+                "0042",
+                "💥",
+                None,
+                "awman/0042",
+                "awman-0042",
+            ),
+            (
+                "awman",
+                Slash,
+                D,
+                "1c920b65-827f-4906-afca-a670f098a066",
+                "",
+                None,
+                "awman/work-item",
+                "awman-work-item",
+            ),
+        ] {
+            let policy = NamingPolicy::new(prefix, prefix_sep, part_sep).unwrap();
+            let name = generated(
+                &policy,
+                NamingPurpose::WorkItem,
+                Some(identifier),
+                Some(title),
+                None,
+                ordinal.and_then(NameOrdinal::new),
+            );
+            assert_eq!(name.branch.as_str(), branch);
+            assert_eq!(name.leaf.as_str(), leaf);
+        }
+        let policy = NamingPolicy::default();
+        for (purpose, title, label, ordinal, expected) in [
+            (
+                NamingPurpose::Workflow,
+                None,
+                Some("build-v2"),
+                None,
+                "awman/build-v2",
+            ),
+            (
+                NamingPurpose::PullRequest { number: 12 },
+                Some("Fix login"),
+                None,
+                None,
+                "awman/pr-12-fix-login",
+            ),
+            (
+                NamingPurpose::Session,
+                None,
+                None,
+                NameOrdinal::new(3),
+                "awman/session-3",
+            ),
+        ] {
+            assert_eq!(
+                generated(&policy, purpose, None, title, label, ordinal)
+                    .branch
+                    .as_str(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_selection_and_portable_fallbacks() {
+        let policy = NamingPolicy::new("", PrefixSeparator::Slash, PartSeparator::Dash).unwrap();
+        for (purpose, id, title, label, expected) in [
+            (
+                NamingPurpose::WorkItem,
+                None,
+                None,
+                Some("ignored-workflow"),
+                "work-item",
+            ),
+            (
+                NamingPurpose::WorkItem,
+                None,
+                Some("  HTTP title!  "),
+                None,
+                "http-title",
+            ),
+            (
+                NamingPurpose::WorkItem,
+                Some(" #ENG-123 "),
+                Some("  SOME... issue__name!! "),
+                None,
+                "ENG-123-some-issue-name",
+            ),
+            (
+                NamingPurpose::WorkItem,
+                Some("ABC_42.x"),
+                Some("Café 🐱 中文 OK"),
+                None,
+                "ABC_42.x-caf-ok",
+            ),
+            (
+                NamingPurpose::WorkItem,
+                Some("remote-0123456789abcdef"),
+                Some("💥 中文"),
+                None,
+                "work-item",
+            ),
+            (
+                NamingPurpose::WorkItem,
+                None,
+                Some("  \n\t "),
+                None,
+                "work-item",
+            ),
+            (
+                NamingPurpose::Workflow,
+                Some("ignored"),
+                Some("ignored"),
+                None,
+                "workflow",
+            ),
+            (
+                NamingPurpose::Workflow,
+                None,
+                None,
+                Some("../Build_v2.workflow"),
+                "build-v2-workflow",
+            ),
+            (
+                NamingPurpose::Session,
+                None,
+                None,
+                Some("feature/fix-login"),
+                "feature-fix-login",
+            ),
+            (
+                NamingPurpose::WorkerRun,
+                None,
+                None,
+                Some("Run build tests"),
+                "run-build-tests",
+            ),
+            (NamingPurpose::WorkerRun, None, None, None, "work-item"),
+            (
+                NamingPurpose::WorkerRun,
+                Some("42"),
+                None,
+                Some("ignored"),
+                "42",
+            ),
+            (
+                NamingPurpose::Workflow,
+                None,
+                None,
+                Some("abcdef12-abcd-abcd-abcd-abcdefabcdef"),
+                "workflow",
+            ),
+            (
+                NamingPurpose::WorkItem,
+                None,
+                Some("Fix 0123456789abcdef bug"),
+                None,
+                "fix-bug",
+            ),
+            (
+                NamingPurpose::WorkItem,
+                Some("HEAD"),
+                None,
+                None,
+                "work-item-HEAD",
+            ),
+            (
+                NamingPurpose::WorkItem,
+                None,
+                Some("CON"),
+                None,
+                "work-item-con",
+            ),
+            (
+                NamingPurpose::WorkItem,
+                Some("NUL.txt"),
+                None,
+                None,
+                "work-item-NUL.txt",
+            ),
+            (
+                NamingPurpose::WorkItem,
+                Some("thing.LOCK"),
+                None,
+                None,
+                "thing",
+            ),
+        ] {
+            let name = generated(&policy, purpose, id, title, label, None);
+            assert_eq!(
+                name.branch.as_str(),
+                expected,
+                "{purpose:?} {id:?} {title:?} {label:?}"
+            );
+            assert_eq!(name.leaf.as_str(), expected);
+        }
+        let dotted = NamingPolicy::new("", PrefixSeparator::Dot, PartSeparator::Dot).unwrap();
+        for (title, expected) in [
+            ("lock", "work.item"),
+            ("file lock lock", "file"),
+            ("con txt", "work.item.con.txt"),
+            ("file...name", "file.name"),
+        ] {
+            assert_eq!(
+                generated(
+                    &dotted,
+                    NamingPurpose::WorkItem,
+                    None,
+                    Some(title),
+                    None,
+                    None
+                )
+                .branch
+                .as_str(),
+                expected
+            );
+        }
+        let label = workflow_name_from_path(Path::new("/workflow/build-v2.toml"));
+        assert_eq!(
+            generated(
+                &policy,
+                NamingPurpose::Workflow,
+                None,
+                None,
+                Some(&label),
+                None
+            )
+            .base,
+            "build-v2"
+        );
+    }
+
+    #[test]
+    fn adversarial_metadata_composes_with_each_separator() {
+        for prefix in ["", "awman", "team-/Owner", "A.b"] {
+            for prefix_separator in PrefixSeparator::ALL {
+                for part_separator in PartSeparator::ALL {
+                    let policy = NamingPolicy::new(
+                        prefix,
+                        prefix_separator.parse().unwrap(),
+                        part_separator.parse().unwrap(),
+                    )
+                    .unwrap();
+                    for value in [
+                        "HEAD",
+                        "CON",
+                        "CON.txt",
+                        "COM1.txt",
+                        "x.LOCK",
+                        "x.lock.lock",
+                        "../escape",
+                        "@{bad}",
+                        "💥",
+                        "",
+                        "a/b\\c",
+                        "ENG_123.x",
+                    ] {
+                        let name = generated(
+                            &policy,
+                            NamingPurpose::WorkItem,
+                            Some(value),
+                            None,
+                            None,
+                            Some(NameOrdinal::FIRST),
+                        );
+                        assert!(BranchCandidate::parse(name.branch.as_str()).is_ok());
+                        assert!(WorktreeLeaf::parse(name.leaf.as_str()).is_ok());
+                        assert_eq!(leaf_for_branch(name.branch.as_str(), &policy), name.leaf);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn human_identifier_recognition() {
+        for id in [
+            "ENG-123",
+            "84",
+            "0042",
+            " #84 ",
+            "Ab_c.D-42",
+            "abcdefABCDEF",
+            "1234567890",
+        ] {
+            assert!(is_human_identifier(id), "{id}");
+        }
+        for id in [
+            "",
+            " ",
+            "#",
+            "##84",
+            "ENG/123",
+            "-123",
+            "123-",
+            "x..y",
+            "x@{y",
+            "💥",
+            "12345678901",
+            "remote-0123456789abcdef",
+            "abcdefab-abcd-abcd-abcd-abcdefabcdef",
+            "ABCDEFAB-ABCD-ABCD-ABCD-ABCDEFABCDEF",
+            &"G".repeat(33),
+        ] {
+            assert!(!is_human_identifier(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn policy_validation_and_serialization_preserve_admission() {
+        for sep in PrefixSeparator::ALL {
+            let parsed: PrefixSeparator = sep.parse().unwrap();
+            assert_eq!(parsed.as_str(), sep);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), sep);
+        }
+        for sep in PartSeparator::ALL {
+            let parsed: PartSeparator = sep.parse().unwrap();
+            assert_eq!(parsed.as_str(), sep);
+            assert_eq!(serde_json::to_value(parsed).unwrap(), sep);
+        }
+        assert!("/".parse::<PartSeparator>().is_err());
+        assert!("!".parse::<PrefixSeparator>().is_err());
+        for prefix in ["connor/", "connor.", "connor-", "connor_", "connor/._-"] {
+            let err =
+                NamingPolicy::new(prefix, PrefixSeparator::Slash, PartSeparator::Dash).unwrap_err();
+            assert!(
+                matches!(err, NamingPolicyError::PrefixEndsWithSeparator { ref trimmed, .. } if trimmed == "connor")
+            );
+            assert!(err
+                .to_string()
+                .contains("set the prefix separator separately"));
+        }
+        for prefix in [
+            "..bad",
+            "-bad",
+            "/bad",
+            "a//b",
+            "a..b",
+            "a/.b",
+            "a/X.LOCK/b",
+            "a b",
+            "a\\b",
+            "a@{b",
+            "a\n",
+            "é",
+            "CON",
+            "NUL.txt",
+            "refs",
+            "refs/team",
+            &"a".repeat(41),
+        ] {
+            assert!(
+                NamingPolicy::new(prefix, PrefixSeparator::Slash, PartSeparator::Dash).is_err(),
+                "{prefix}"
+            );
+        }
+        for prefix in ["", "team/Connor", "A_b.c-d", &"a".repeat(40)] {
+            let policy =
+                NamingPolicy::new(prefix, PrefixSeparator::Slash, PartSeparator::Dash).unwrap();
+            let json = serde_json::to_value(&policy).unwrap();
+            assert_eq!(json["prefix"], prefix);
+            assert_eq!(json["prefixSeparator"], "/");
+            assert_eq!(
+                serde_json::from_value::<NamingPolicy>(json).unwrap(),
+                policy
+            );
+        }
+        assert_eq!(
+            NamingPolicy::new("", PrefixSeparator::Dot, PartSeparator::Dot)
+                .unwrap()
+                .branch_prefix(),
+            ""
+        );
+        assert!(serde_json::from_value::<NamingPolicy>(
+            serde_json::json!({"prefix": "../escape", "prefixSeparator": "/", "partSeparator": "-"})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<BranchCandidate>(serde_json::json!("../escape")).is_err());
+        assert!(serde_json::from_value::<WorktreeLeaf>(serde_json::json!("../escape")).is_err());
+        assert_eq!(
+            serde_json::to_value(BranchCandidate::parse("team/fix").unwrap()).unwrap(),
+            "team/fix"
+        );
+        assert_eq!(
+            serde_json::to_value(WorktreeLeaf::parse("team-fix").unwrap()).unwrap(),
+            "team-fix"
+        );
+    }
+
+    #[test]
+    fn explicit_names_validate_without_rewriting() {
+        for value in [
+            "",
+            "@",
+            "HEAD",
+            "-x",
+            "/x",
+            "x/",
+            "x.",
+            ".x",
+            "x/.y",
+            "x..y",
+            "x//y",
+            "x@{y",
+            "x.lock",
+            "x.LOCK/y",
+            "refs/heads/x",
+            "x y",
+            "x\n",
+            "x\u{85}",
+            "x~y",
+            "x^y",
+            "x:y",
+            "x?y",
+            "x*y",
+            "x[y",
+            "x\\y",
+            &"x".repeat(245),
+        ] {
+            assert!(BranchCandidate::parse(value).is_err(), "{value:?}");
+        }
+        for value in [
+            "team/Fix-42",
+            "foo_bar.x",
+            "x/@",
+            "head",
+            "feature/a-b",
+            &"x".repeat(244),
+        ] {
+            assert_eq!(BranchCandidate::parse(value).unwrap().as_str(), value);
+        }
+        for value in [
+            "",
+            ".",
+            "..",
+            "-x",
+            ".x",
+            "x.",
+            "x ",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a<b",
+            "a>b",
+            "a\"b",
+            "a|b",
+            "a?b",
+            "a*b",
+            "x\0",
+            "x\u{85}",
+            "file.LOCK",
+            "con",
+            "NUL.txt",
+            "COM1",
+            "lpt9.ext",
+            &"x".repeat(256),
+        ] {
+            assert!(WorktreeLeaf::parse(value).is_err(), "{value:?}");
+        }
+        for value in [
+            "Team-ENG_42",
+            "x y",
+            "COM0",
+            "LPT10",
+            "my..file",
+            &"x".repeat(255),
+        ] {
+            assert_eq!(WorktreeLeaf::parse(value).unwrap().as_str(), value);
+        }
+    }
+
+    #[test]
+    fn ordinal_budget_preserves_the_semantic_base_and_identifier() {
+        assert!(NameOrdinal::new(0).is_none());
+        assert!(NameOrdinal::new(1).is_none());
+        assert!(NameOrdinal::new(1000).is_none());
+        assert_eq!(NameOrdinal::FIRST.next().unwrap().get(), 3);
+        assert!(NameOrdinal::new(999).unwrap().next().is_none());
+        assert!(serde_json::from_str::<NameOrdinal>("1").is_err());
+        assert_eq!(serde_json::to_value(NameOrdinal::FIRST).unwrap(), 2);
+        let prefix = "p".repeat(40);
+        let id = "G".repeat(32);
+        let title = "whole words after the public identifier must be dropped first";
+        let policy =
+            NamingPolicy::new(&prefix, PrefixSeparator::Slash, PartSeparator::Dash).unwrap();
+        let original = generated(
+            &policy,
+            NamingPurpose::WorkItem,
+            Some(&id),
+            Some(title),
+            None,
+            None,
+        );
+        assert_eq!(original.base, format!("{id}-whole-words-after-the"));
+        for n in [2, 3, 99, 999] {
+            let name = generated(
+                &policy,
+                NamingPurpose::WorkItem,
+                Some(&id),
+                Some(title),
+                None,
+                NameOrdinal::new(n),
+            );
+            assert_eq!(name.base, original.base);
+            assert_eq!(
+                name.branch.as_str(),
+                format!("{}-{n}", original.branch.as_str())
+            );
+            assert!(name.branch.as_str().len() <= GENERATED_NAME_MAX_BYTES);
+            assert!(name.leaf.as_str().len() <= GENERATED_NAME_MAX_BYTES);
+            assert_eq!(leaf_for_branch(name.branch.as_str(), &policy), name.leaf);
+        }
+        let long_title = "w".repeat(10000);
+        let full = generated(
+            &policy,
+            NamingPurpose::WorkItem,
+            Some(&id),
+            Some("abcdefghijklmnopqrstuv"),
+            None,
+            NameOrdinal::new(999),
+        );
+        assert_eq!(full.branch.as_str().len(), GENERATED_NAME_MAX_BYTES);
+        assert_eq!(full.leaf.as_str().len(), GENERATED_NAME_MAX_BYTES);
+        assert_eq!(leaf_for_branch(full.branch.as_str(), &policy), full.leaf);
+        let default = NamingPolicy::default();
+        let name = generated(
+            &default,
+            NamingPurpose::WorkItem,
+            None,
+            Some(&long_title),
+            None,
+            None,
+        );
+        assert_eq!(name.base, "w".repeat(TITLE_MAX_BYTES));
+        let suffix = suffixed_name(&"é".repeat(200), NameOrdinal::new(999).unwrap(), &policy);
+        assert_eq!(suffix.len(), GENERATED_NAME_MAX_BYTES);
+        assert!(suffix.ends_with("-999"));
+        assert_eq!(
+            suffixed_name(&original.base, NameOrdinal::FIRST, &policy),
+            format!("{}-2", original.base)
+        );
+    }
+
+    #[test]
+    fn explicit_branch_encoding_stays_inside_the_repository_parent() {
+        let policy = NamingPolicy::default();
+        for (input, expected) in [
+            ("feature/fix", "feature-fix"),
+            ("../a\\b", "a-b"),
+            ("💥", "session"),
+            ("CON.txt", "branch-CON.txt"),
+            ("foo.LOCK", "foo"),
+            (".lock", "lock"),
+            ("a\n\t b", "a-b"),
+            ("---", "session"),
+        ] {
+            assert_eq!(leaf_for_branch(input, &policy).as_str(), expected);
+        }
+        // These are collisions for the allocator, never a hash/identity fallback.
+        assert_eq!(
+            leaf_for_branch("a/b", &policy),
+            leaf_for_branch("a-b", &policy)
+        );
+        let root = Path::new("/repos/app");
+        let paths = WorktreePaths::with_home("/private-test-home");
+        let leaf = leaf_for_branch("../../escape", &policy);
+        let parent = paths.repository_parent(root);
+        let path = paths.leaf_path(root, &leaf);
+        assert_eq!(parent, paths.repo_dir(root));
+        assert_eq!(path.parent(), Some(parent.as_path()));
+        assert_eq!(path.file_name().unwrap(), leaf.as_str());
+    }
+
+    #[test]
+    fn repeated_lock_tails_never_panic_or_escape() {
+        for sep in [
+            PartSeparator::Dash,
+            PartSeparator::Underscore,
+            PartSeparator::Dot,
+        ] {
+            let policy = NamingPolicy::new("awman", PrefixSeparator::Slash, sep).unwrap();
+            let empty = NamingPolicy::new("", PrefixSeparator::Slash, sep).unwrap();
+            for branch in [
+                "a.lock-.lock-.lock-.lock",
+                "a.lock-.lock-.lock-.lock\u{e9}",
+                "con-.lock-.lock",
+                "con-.lock-.lock\u{e9}",
+                "x/a.lock_.lock_.lock_.lock\u{e9}",
+            ] {
+                for p in [&policy, &empty] {
+                    let leaf = leaf_for_branch(branch, p);
+                    assert!(
+                        WorktreeLeaf::parse(leaf.as_str()).is_ok(),
+                        "{branch:?} -> {leaf:?}"
+                    );
+                }
+            }
+            for identifier in [
+                "a.lock-.lock",
+                "a.lock-.lock-.lock",
+                "a.lock_.lock",
+                "CON-.lock",
+            ] {
+                for p in [&policy, &empty] {
+                    for purpose in [NamingPurpose::WorkItem, NamingPurpose::WorkerRun] {
+                        let name = generate_checkout_name(&NamingRequest {
+                            purpose,
+                            identifier: Some(identifier),
+                            title: None,
+                            label: None,
+                            policy: p,
+                            ordinal: None,
+                        });
+                        assert!(!name.branch.as_str().ends_with(".lock"), "{name:?}");
+                        assert_eq!(leaf_for_branch(name.branch.as_str(), p), name.leaf);
+                    }
+                }
+            }
+        }
+    }
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+        #[test]
+        fn shared_generator_is_deterministic_and_never_traverses(
+            id in ".{0,90}", title in ".{0,220}", label in ".{0,120}",
+            prefix in prop::sample::select(vec!["", "awman", "Connor", "team/connor", "team-/owner", "a.b", "COM1/team"]),
+            prefix_sep in prop::sample::select(vec![PrefixSeparator::Slash, PrefixSeparator::Dot, PrefixSeparator::Dash, PrefixSeparator::Underscore]),
+            part_sep in prop::sample::select(vec![PartSeparator::Dash, PartSeparator::Underscore, PartSeparator::Dot]),
+            purpose in prop::sample::select(vec![NamingPurpose::WorkItem, NamingPurpose::Workflow, NamingPurpose::Session, NamingPurpose::WorkerRun, NamingPurpose::PullRequest { number: 42 }]),
+            ordinal in 2u16..=999,
+        ) {
+            if let Ok(policy) = NamingPolicy::new(prefix, prefix_sep, part_sep) {
+                let request = NamingRequest { purpose, identifier: Some(&id), title: Some(&title), label: Some(&label), policy: &policy, ordinal: NameOrdinal::new(ordinal) };
+                let name = generate_checkout_name(&request);
+                prop_assert_eq!(generate_checkout_name(&request), name.clone());
+                prop_assert!(BranchCandidate::parse(name.branch.as_str()).is_ok());
+                prop_assert!(WorktreeLeaf::parse(name.leaf.as_str()).is_ok());
+                prop_assert_eq!(Path::new(name.leaf.as_str()).components().count(), 1);
+                prop_assert!(!name.leaf.as_str().contains('/'));
+                prop_assert!(!name.leaf.as_str().contains('\\'));
+                prop_assert!(name.branch.as_str().len() <= GENERATED_NAME_MAX_BYTES);
+                prop_assert!(name.leaf.as_str().len() <= GENERATED_NAME_MAX_BYTES);
+                prop_assert_eq!(leaf_for_branch(name.branch.as_str(), &policy), name.leaf);
+                let unsuffixed = generate_checkout_name(&NamingRequest { ordinal: None, ..request });
+                prop_assert_eq!(name.base, unsuffixed.base);
+            }
+        }
+
+        #[test]
+        fn arbitrary_branches_have_a_bounded_portable_leaf(branch in ".{0,400}", separator in prop::sample::select(vec![PartSeparator::Dash, PartSeparator::Underscore, PartSeparator::Dot])) {
+            let policy = NamingPolicy::new("", PrefixSeparator::Slash, separator).unwrap();
+            let leaf = leaf_for_branch(&branch, &policy);
+            prop_assert_eq!(leaf_for_branch(&branch, &policy), leaf.clone());
+            prop_assert!(WorktreeLeaf::parse(leaf.as_str()).is_ok());
+            prop_assert_eq!(Path::new(leaf.as_str()).components().count(), 1);
+            prop_assert!(leaf.as_str().len() <= GENERATED_NAME_MAX_BYTES);
+        }
+    }
+
     #[test]
     fn existing_names_and_storage_namespaces_remain_stable() {
         let root = Path::new("/repos/app");
         let paths = WorktreePaths::with_home("/home/test");
         let base = Path::new("/home/test/.awman/worktrees").join(repo_key(root));
-        assert_eq!(paths.for_work_item(root, 42), base.join("0042"));
-        assert_eq!(worktree_branch_name(42), "awman/work-item-0042");
-        assert_eq!(
-            paths.for_workflow(root, "build-v2"),
-            base.join("wf-build-v2")
-        );
-        assert_eq!(
-            worktree_branch_name_for_workflow("build-v2"),
-            "awman/workflow-build-v2"
-        );
-        assert_eq!(
-            github_worktree_name(84, "Fix login timeout"),
-            "84-fix-login-timeout"
-        );
-        assert_eq!(github_worktree_name(84, "💥"), "84");
-        assert_eq!(
-            awman_branch_name("84-fix-login-timeout"),
-            "awman/84-fix-login-timeout"
-        );
-        assert_eq!(
-            remote_worktree_name(Some("ghb84-fix"), "remote-deadbeef"),
-            "ghb84-fix-remote-deadbeef"
-        );
-        assert_eq!(pull_request_branch_name(12), "pr/12");
-        assert_eq!(pull_request_worktree_dir_name(12), "pr-12");
-        assert_eq!(branch_worktree_dir_name("main"), "br-main");
-        assert_ne!(
-            branch_worktree_dir_name("feature/a"),
-            branch_worktree_dir_name("feature-a")
-        );
+        assert_eq!(paths.repository_parent(root), base);
         assert_ne!(repo_key(root), repo_key(Path::new("/other/app")));
         let lease = crate::data::ids::LeaseId::parse("lease_00000000000000000000000000000000");
         // The typed ID's prefix is part of the worker protocol, not a URL slug.
@@ -294,24 +948,6 @@ mod tests {
         assert_eq!(
             lease_dir(Path::new("/worker"), &lease),
             Path::new("/worker/leases").join(lease.as_str())
-        );
-    }
-
-    /// Linear uses the generic remote policy with a constant slug, so the name
-    /// is built only from `linear` and the hash key, and needs no escaping.
-    #[test]
-    fn linear_checkout_names_are_safe_components_used_verbatim() {
-        let name = remote_worktree_name(Some("linear"), "remote-0123456789abcdef01234567");
-        assert_eq!(name, "linear-remote-0123456789abcdef01234567");
-        assert_eq!(generated_component(&name), name);
-        assert_eq!(workflow_worktree_dir_name(&name), format!("wf-{name}"));
-        assert_eq!(
-            worktree_branch_name_for_workflow(&name),
-            format!("awman/workflow-{name}")
-        );
-        assert_ne!(
-            name,
-            remote_worktree_name(Some("linear"), "remote-0123456789abcdef01234568")
         );
     }
 
@@ -356,22 +992,6 @@ mod tests {
             assert!(!component.ends_with(".lock"));
             assert!(!component.starts_with('.'));
             assert!(!component.ends_with('.'));
-        }
-    }
-
-    proptest! {
-        #[test]
-        fn workflow_branch_and_directory_use_the_same_safe_identity(name in ".{0,300}") {
-            let branch = worktree_branch_name_for_workflow(&name);
-            let directory = workflow_worktree_dir_name(&name);
-            let component = directory.strip_prefix("wf-").unwrap();
-            prop_assert_eq!(branch.strip_prefix("awman/workflow-").unwrap(), component);
-            prop_assert!(!component.is_empty());
-            prop_assert!(component.len() <= 200);
-            prop_assert!(component.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')));
-            prop_assert!(!component.contains(".."));
-            prop_assert!(!component.ends_with(".lock"));
-            prop_assert_eq!(generated_component(component), component);
         }
     }
 }

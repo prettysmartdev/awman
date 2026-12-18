@@ -243,13 +243,13 @@ A project makes **one** choice that covers its whole setup. There are no separat
 
 With **primary-repository setup**, setup follows each tab's primary repository. Prepare the images as usual with `awman ready` in that repository.
 
-With **project-owned setup**, creating the project adds `config.json`, a `Dockerfile.dev` from awman's template, and `.awman/agents/`, `.awman/workflows/` and `.awman/skills/` to the project folder. The TUI wizard can save a chosen `agents.default` in that config; leaving it blank uses the global default. Nothing is added to your repositories, and existing files are never overwritten. Agent Dockerfiles are added when first needed.
+With **project-owned setup**, creating the project adds `config.json`, a `Dockerfile.dev` from awman's template, and `.awman/agents/` and `.awman/workflows/` to the project folder. `.awman/skills/` is created when you first [author a project skill](03-agent-sessions.md#project-skills). The TUI wizard can save a chosen `agents.default` in that config; leaving it blank uses the global default. Nothing is added to your repositories, and existing files are never overwritten. Agent Dockerfiles are added when first needed.
 
 If a required setup file is missing or unreadable, awman says so and stops. Adding a repository or changing the primary does not change the setup source. Workflow arguments can also name files in the invoking directory; [prerequisite review resolves colliding names](05-workflows.md#selecting-workflow-inputs).
 
 #### Project skills
 
-A named project takes skills from its selected setup source: `<project>/.awman/skills/` with project-owned setup, or a folder of the primary repository with primary-repository setup. In the second case awman uses the first folder that exists of: `skills.setupDir`, the folders the launched agent scans for skills, then `.agents/skills`. See [which repository folder is used](03-agent-sessions.md#which-repository-folder-is-used).
+A named project takes skills from its selected setup source: `<project>/.awman/skills/` with project-owned setup, or a folder of the primary repository with primary-repository setup. In the second case awman uses the first folder that exists of: `skills.setupDir`, the folders the launched agent scans for skills, then `.agents/skills`. See [which repository folder is used](03-agent-sessions.md#which-repository-folder-is-used). Only folders holding a `SKILL.md` are delivered; a missing or empty source means no project skills.
 
 `skills.setupDir` names that folder yourself. It is relative to the primary repository root, and may go in the repository, project or global config file:
 
@@ -628,6 +628,37 @@ behavior, see [GitHub and Linear Work Items](10-github-integration.md).
 
 ---
 
+## Branch and worktree names
+
+When awman creates a branch and a worktree for you, it names them after the work. The names are readable: a work item's identifier and title (`awman/ENG-123-some-issue-name`), otherwise the workflow file's name, otherwise a plain word such as `work-item`, `workflow` or `session`. They never contain a UUID, run ID, hash or the project's name. Three ordinary settings control the shape. They are valid in the global file, a named project's file and a repository file, with the [usual precedence](#precedence-and-merge-rules), and there are no dedicated flags.
+
+| Key | Default | Values |
+|---|---|---|
+| `worktree.naming.prefix` | `awman` | Text. Empty means no prefix and no prefix separator. |
+| `worktree.naming.prefixSeparator` | `/` | `/`, `.`, `-` or `_` |
+| `worktree.naming.partSeparator` | `-` | `-`, `_` or `.`. Joins the title words and the numeric suffix (`-2`, `-3`) that is added when a name is taken. |
+
+For a work item `ENG-123` titled "Some issue name", the same settings give:
+
+| Prefix | Prefix separator | Part separator | Branch name |
+|---|---|---|---|
+| `connor` | `.` | `-` | `connor.ENG-123-some-issue-name` |
+| `connor` | `/` | `_` | `connor/ENG-123_some_issue_name` |
+
+```sh
+awman config set worktree.naming.prefix connor
+awman config set worktree.naming.prefixSeparator . --global
+awman config set worktree.naming.partSeparator _ --repo
+```
+
+- **Enter the prefix and its separator separately.** Set the prefix to `connor` and the separator to `/`, not a prefix of `connor/`. A prefix that ends in `/`, `.`, `-` or `_`, or that cannot form a valid Git branch (for example one with a space), is refused before anything is created. The message names the key and the layer, such as the global file or a project, that supplied the value. awman never repairs it and never falls back to `awman`.
+- **Empty is a value; unset is not.** `awman config set worktree.naming.prefix ""` means "no prefix" and wins over a global `connor`. `awman config unset worktree.naming.prefix` removes the value from that layer, so the next layer down (or the default `awman`) applies again. The prefix separator is ignored when the prefix is empty.
+- **Precedence and provenance** work as for every other key: `--set`, then the environment (`AWMAN_WORKTREE_NAMING_PREFIX`, `AWMAN_WORKTREE_NAMING_PREFIX_SEPARATOR`, `AWMAN_WORKTREE_NAMING_PART_SEPARATOR`), then repo, project and global files. Each of the three keys is resolved on its own, so a repository can set only the prefix and inherit the separators. `awman config get worktree.naming.prefix` shows every layer and which one supplied the effective value. In a named project the [setup source](#precedence-in-a-named-project) decides which repository file counts: the primary repository's file, or none with project-owned setup. Other bound repositories' files are never consulted, so every repository in a project is suggested the same name.
+- **The worktree folder.** A `/` in the branch is never a nested folder. With `connor` and `/`, the branch `connor/ENG-123-fix` is checked out in a folder named `connor-ENG-123-fix` (with a `_` part separator, `connor_ENG-123_fix`). Only that final folder follows the naming settings: its parent under `~/.awman/worktrees/` keeps its internal repository name and hash.
+- **Changes apply to new names.** Changing a setting never renames existing branches or worktrees, and a run that already has a branch and worktree keeps them. See [Resuming](05-workflows.md#resuming).
+
+Before awman creates anything in an interactive run, you see the names it plans and can edit them; see [Branch and worktree names in workflows](05-workflows.md#branch-and-worktree-names).
+
 ## Managing config from the terminal
 
 ```sh
@@ -851,6 +882,46 @@ complete validation rules.
 `gemini` is no longer a built-in agent. If `agents.default` is `"gemini"` and no custom agent named `gemini` exists, awman refuses to run and names the two ways forward: the built-in `antigravity` agent, or a [custom Gemini agent](15-custom-agents.md#example-gemini-cli). It does not change your setting for you. See [Gemini is no longer built in](03-agent-sessions.md#gemini-is-no-longer-built-in) for the scope of Google's consumer-account deprecation.
 
 A repo-scope write accepts custom agents defined in the repo or globally; a `--global` write accepts only globally defined ones. Anything else is rejected at write time with the list of valid agents.
+
+### Host settings limits
+
+awman copies an agent's selected host settings into each session, up to a byte limit and an entry limit per settings directory, and refuses a partial copy. Defaults are `128MiB` and `5000`. See [When host settings are too large](03-agent-sessions.md#when-host-settings-are-too-large) for the launch-time recovery.
+
+```json
+{
+  "agents": {
+    "hostSettings": {
+      "maxBytes": "256MiB",
+      "maxEntries": 8000,
+      "overrides": {
+        "claude": { "exclude": [".claude/plugins/cache"] },
+        "codex":  { "maxBytes": "512MiB" },
+        "pi":     { "exclude": [".pi/agent/cache"] }
+      }
+    }
+  }
+}
+```
+
+- **Units.** `maxBytes` is a size with a binary unit, from `1KiB` to `64GiB`. `maxEntries` is a whole number from 1 to 1,000,000. The common values apply to every agent; `overrides.<agent>.maxBytes` and `.maxEntries` replace them for that agent only, where `<agent>` is the name used with `--agent`, built-in or custom. Setting one agent never changes another, or that agent's other values.
+- **Where they can live.** The global file, the project file, the repo file, the environment (`AWMAN_AGENTS_HOST_SETTINGS_OVERRIDES_CLAUDE_EXCLUDE`) and `--set` all work, with the normal [precedence](#precedence-and-merge-rules). A squad task file refuses them. In a [named project with project-owned setup](#precedence-in-a-named-project) the repo file is left out, so a limit or exclusion written in the repository does not apply there; save it in the project or global file instead. A default session has no project level.
+- **Exclusions.** `exclude` lists HOME-relative literal paths such as `.claude/plugins/cache`. An entry names a file, or a folder and everything in it. No patterns, `.` or `..`, absolute paths, backslashes, control characters or commas are accepted; no entry may repeat or contain another; at most 64. Every entry must be inside one of the launched agent's settings directories, or the launch is refused naming the entry, the key and its layer. A path that does not exist has no effect until it does. On `--set`, in the environment and in `config set`, separate entries with commas.
+- **A list replaces; it never merges.** The highest layer that sets `exclude` supplies the whole list. An empty list clears lower lists: `--set agents.hostSettings.overrides.claude.exclude=` on the command line, or `"exclude": []` in a file. `config unset` makes that layer inherit again.
+- **Only listed paths are left out.** An exclusion never deletes host files and never removes a required launch-policy check. Excluding plugins, policy or auth files can change what the agent can do and which restrictions apply inside the session.
+- `awman config show` and `awman config get` report each value with its layer. A launch that applies exclusions prints one `Info` line naming the agent and the number of paths.
+
+Larger limits cost launch time and temporary disk space on every launch of the agent, and a saved value applies to every launch in its scope: global to all repositories, repo to that repository, project to that project.
+
+```sh
+# One launch only
+awman chat --agent claude --set agents.hostSettings.overrides.claude.exclude=.claude/plugins/cache
+
+# Save for this repository
+awman config set agents.hostSettings.overrides.claude.exclude .claude/plugins/cache
+
+# Clear lower exclusions for one agent
+awman config set agents.hostSettings.overrides.claude.exclude ''
+```
 
 ### Show status in the terminal tab bar
 
@@ -1146,9 +1217,9 @@ Precedence is per key: a repository value overrides the matching global value, w
 | Value | Platform | Notes |
 |---|---|---|
 | `docker` (default) | Linux, macOS, Windows | Standard Docker; ephemeral containers torn down when the session ends |
-| `apple` | macOS 26+ only | Native `container` CLI; same user experience as Docker. On Linux/Windows this value is an error, not a silent fallback. `--allow-docker` is not supported under this runtime |
-| `sbx` | macOS on Apple silicon and Linux x86_64 (experimental) | Docker Sandboxes with per-agent kits and explicit option refusals. See [Runtimes](11-runtimes.md#docker-sandboxes-experimental) |
-| `builtin` | macOS on Apple Silicon and Linux x86_64 with KVM (experimental) | MicroVM per session embedded in the awman binary; needs no Docker, `container`, or `sbx` to run agents. Included in `awman-linux-amd64` and `awman-macos-arm64`; the macOS binary is ad-hoc signed (see [Gatekeeper and permissions](11-runtimes.md#the-macos-binary-gatekeeper-and-permissions)). Must be set explicitly in the global config. `awman ready` imports images from a configured source (and, with `runtime.builtin.builder.enabled`, can build them first in a local Docker or Apple Containers store). See [Runtimes](11-runtimes.md#builtin-microvm-experimental) |
+| `apple` | macOS 26+ only | Native `container` CLI; same user experience as Docker. On Linux/Windows this value is an error, not a silent fallback. `docker()` is not supported under this runtime, and writable Git checkouts use nested mounts (see [Git protection by runtime](11-runtimes.md#git-protection-by-runtime)) |
+| `sbx` | macOS on Apple silicon and Linux x86_64 (experimental) | Docker Sandboxes with per-agent kits and explicit option refusals. Refuses a writable Git checkout. See [Runtimes](11-runtimes.md#docker-sandboxes-experimental) |
+| `builtin` | macOS on Apple Silicon and Linux x86_64 with KVM (experimental) | MicroVM per session embedded in the awman binary; supports writable Git checkouts with nested mounts; needs no Docker, `container`, or `sbx` to run agents. Included in `awman-linux-amd64` and `awman-macos-arm64`; the macOS binary is ad-hoc signed (see [Gatekeeper and permissions](11-runtimes.md#the-macos-binary-gatekeeper-and-permissions)). Must be set explicitly in the global config. `awman ready` imports images from a configured source (and, with `runtime.builtin.builder.enabled`, can build them first in a local Docker or Apple Containers store). See [Runtimes](11-runtimes.md#builtin-microvm-experimental) |
 
 `builtin` and `sbx` are experimental; their configuration values do not include that label. Unsupported SBX hosts fail explicitly without falling back to another isolation model. An unrecognized value (e.g. a typo, or one of the old spellings) is also a fatal error. CLI commands print the invalid value and the list of valid values, then exit; the TUI shows the same message in a startup modal (Enter quits). `runtime.kind` is global scope and fixed for each awman process (see [Settings fixed for an awman process](#settings-fixed-for-an-awman-process)): fix it in the global file and relaunch. Builtin is an experimental preview on macOS Apple Silicon and Linux x86_64 GNU/KVM; Linux ARM64 is not supported yet.
 
@@ -1277,6 +1348,11 @@ the obsolete entries are dropped the next time awman writes the global config.
 | `agents.auth.refresh.threshold` | duration | `"20m"` | global | no | no | `AWMAN_AGENTS_AUTH_REFRESH_THRESHOLD` | Refresh a credential when it expires sooner than this. |
 | `agents.auth.refresh.tick` | duration | `"60s"` | global | no | no | `AWMAN_AGENTS_AUTH_REFRESH_TICK` | How often credential expiry is checked. |
 | `agents.programStatus.enabled` | bool | `true` | repo | no | no | `AWMAN_AGENTS_PROGRAM_STATUS_ENABLED` | Collect program status from agents. |
+| `agents.hostSettings.maxBytes` | size | `"128MiB"` | repo | no | no | `AWMAN_AGENTS_HOST_SETTINGS_MAX_BYTES` | Most bytes of one agent settings directory copied into a session (1KiB to 64GiB). |
+| `agents.hostSettings.maxEntries` | int 1..1000000 | `5000` | repo | no | no | `AWMAN_AGENTS_HOST_SETTINGS_MAX_ENTRIES` | Most files and folders of one agent settings directory copied into a session. |
+| `agents.hostSettings.overrides.*.maxBytes` | size | `null` | repo | no | no | `AWMAN_AGENTS_HOST_SETTINGS_OVERRIDES_<NAME>_MAX_BYTES` | Byte limit for the named agent's settings copy. |
+| `agents.hostSettings.overrides.*.maxEntries` | int 1..1000000 | `null` | repo | no | no | `AWMAN_AGENTS_HOST_SETTINGS_OVERRIDES_<NAME>_MAX_ENTRIES` | Entry limit for the named agent's settings copy. |
+| `agents.hostSettings.overrides.*.exclude` | list<string> | `[]` | repo | no | no | `AWMAN_AGENTS_HOST_SETTINGS_OVERRIDES_<NAME>_EXCLUDE` | HOME-relative files or folders of the named agent's settings that are not copied. |
 | `agents.automation.startupTimeout` | duration | `"120s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_STARTUP_TIMEOUT` | How long an automation launch may take to become ready for a task (1s to 1h). |
 | `agents.automation.cancelTimeout` | duration | `"10s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_CANCEL_TIMEOUT` | Total time to stop an owned agent after cancellation is accepted (1s to 1h). |
 | `agents.automation.outputDrainTimeout` | duration | `"5s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_OUTPUT_DRAIN_TIMEOUT` | How long to collect remaining output after an agent exits; at most the cancel timeout. |
@@ -1323,6 +1399,9 @@ the obsolete entries are dropped the next time awman writes the global config.
 | `workflows.dynamic.defaultLeader` | string | `null` | task | no | yes | `AWMAN_WORKFLOWS_DYNAMIC_DEFAULT_LEADER` | Default dynamic-workflow leader as agent::model. |
 | `workflows.dynamic.agentsToModels.*` | list<string> | `[]` | task | no | yes | `AWMAN_WORKFLOWS_DYNAMIC_AGENTS_TO_MODELS_<NAME>` | Models a dynamic-workflow leader may schedule for the named agent. |
 | `workflows.dynamic.guidance` (additive) | list<string> | `[]` | task | no | yes | `AWMAN_WORKFLOWS_DYNAMIC_GUIDANCE` | Instructions the dynamic-workflow leader follows; layers add (at most 50). |
+| `worktree.naming.prefix` | string | `"awman"` | repo | no | no | `AWMAN_WORKTREE_NAMING_PREFIX` | Prefix of generated branch and worktree names; empty for none. Enter it without the separator (connor, not connor/). |
+| `worktree.naming.prefixSeparator` | enum `/\|.\|-\|_` | `"/"` | repo | no | no | `AWMAN_WORKTREE_NAMING_PREFIX_SEPARATOR` | Separator between prefix and name: /, ., -, or _. |
+| `worktree.naming.partSeparator` | enum `-\|_\|.` | `"-"` | repo | no | no | `AWMAN_WORKTREE_NAMING_PART_SEPARATOR` | Separator between name parts and before a numeric collision suffix: -, _, or .. |
 | `worktree.onDirtyMergeTarget` | enum `ask\|commit\|stash\|fail` | `"ask"` | repo | no | no | `AWMAN_WORKTREE_ON_DIRTY_MERGE_TARGET` | What to do when the merge target has uncommitted changes. |
 | `worktree.mergeFix.onFailure` | enum `ask\|agent\|keep` | `"ask"` | repo | no | no | `AWMAN_WORKTREE_MERGE_FIX_ON_FAILURE` | What to do when merging a worktree branch fails. |
 | `worktree.mergeFix.promptTemplate` | string | `null` | repo | no | no | `AWMAN_WORKTREE_MERGE_FIX_PROMPT_TEMPLATE` | Prompt template, relative to the repo root, for the merge-fix agent. |

@@ -85,6 +85,7 @@ pub struct ExecWorkflowCommandFlags {
     /// A squad task's stored prerequisite policy, layered under the flags by
     /// `EffectiveConfig::prerequisite_policy`. `None` outside squad.
     pub squad_task_prerequisites: Option<Box<crate::data::config::workflows::PrerequisitePolicy>>,
+    pub overlay_source: crate::data::config::overlays::OverlaySource,
 }
 
 pub use crate::data::config::leader_spec::LeaderSpec;
@@ -357,6 +358,8 @@ pub(crate) struct CallerAdmission {
 }
 
 pub struct ExecWorkflowCommand {
+    /// Shared by the leader, every repair, admission and every step of this invocation.
+    host_settings: crate::command::launch::HostSettingsDecisions,
     profile_owner: bool,
     publication_owner: bool,
     settings_profile: Option<crate::data::settings_profile::SettingsProfileName>,
@@ -420,6 +423,7 @@ pub struct ExecWorkflowCommand {
 impl ExecWorkflowCommand {
     pub fn new(flags: ExecWorkflowCommandFlags, engines: Engines, session: Session) -> Self {
         Self {
+            host_settings: Default::default(),
             profile_owner: true,
             publication_owner: false,
             settings_profile: None,
@@ -499,11 +503,15 @@ impl ExecWorkflowCommand {
         let flags = ExecWorkflowCommandFlags {
             prerequisites: Box::new(prerequisites),
             squad_task_prerequisites: None,
+            overlay_source: crate::data::config::overlays::OverlaySource::Cli,
             workflow: ctx.args.get("workflow").map(PathBuf::from),
             work_item: ctx.flags.string("work-item"),
             non_interactive: ctx.flags.bool("headless"),
             plan: ctx.flags.bool("plan"),
-            allow_docker: ctx.flags.bool("allow-docker"),
+            allow_docker: crate::command::commands::launch_policy::effective_docker_grant(
+                &ctx.session,
+                ctx.flags.strs("overlay"),
+            )?,
             worktree: ctx.flags.bool("worktree"),
             yolo: ctx.flags.bool("yolo"),
             yolo_authorized: ctx.flags.explicit("yolo"),

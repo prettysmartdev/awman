@@ -50,6 +50,7 @@ pub(super) async fn run(
         session
             .effective_config()
             .collected_overlays(cli_overlays.clone(), None, None)?;
+    crate::command::commands::launch_policy::report_docker_requests(&collected.docker, frontend);
     // Agent and named-project admission before any draft. A local spec is
     // edited in the workspace; a remote one through a draft.
     let prepared = prepare_authoring(

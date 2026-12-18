@@ -901,6 +901,21 @@ fn instance_answer<T: Send>(
         + Send,
     mut answer: impl FnMut(crate::data::dialog::DialogRequest) -> crate::data::dialog::DialogResponse,
 ) -> Result<T, crate::command::error::CommandError> {
+    instance_answer_with_kind(
+        ask,
+        &mut answer,
+        crate::command::dispatch::catalogue::FrontendKind::Tui,
+    )
+}
+
+fn instance_answer_with_kind<T: Send>(
+    ask: impl FnOnce(
+            &mut crate::command::instance::frontend::InstanceCommandFrontend,
+        ) -> Result<T, crate::command::error::CommandError>
+        + Send,
+    mut answer: impl FnMut(crate::data::dialog::DialogRequest) -> crate::data::dialog::DialogResponse,
+    kind: crate::command::dispatch::catalogue::FrontendKind,
+) -> Result<T, crate::command::error::CommandError> {
     use crate::command::instance::{feeds::TabCommandFeeds, frontend::DialogChannels};
     let (request_tx, request_rx) = std::sync::mpsc::channel();
     let (response_tx, response_rx) = std::sync::mpsc::channel();
@@ -918,7 +933,9 @@ fn instance_answer<T: Send>(
             initial_size: None,
         },
         TabCommandFeeds::new(),
-    );
+    )
+    .with_kind(kind)
+    .with_input_available(true);
     std::thread::scope(|scope| {
         let asked = scope.spawn(move || ask(&mut frontend));
         // The frontend (and its request sender) drops when the question ends.
@@ -1242,5 +1259,8 @@ fn a_dismissed_commit_message_commits_nothing() {
 }
 
 mod launch_frames;
+mod naming_editor;
 mod squad_follow;
 mod yolo_countdown;
+
+mod host_settings;

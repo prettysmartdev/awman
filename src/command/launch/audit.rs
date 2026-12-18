@@ -82,6 +82,8 @@ impl AuditLauncher for CommandAuditLauncher {
         let credentials =
             credentials::resolve(engines, &launch_engine, session, agent, &definition).await?;
         let facts = super::launch_facts(engines, agent, &options);
+        let recovery_authority =
+            super::RecoveryAuthority::for_session(session, options.non_interactive);
         let instance = build_agent(
             engines,
             BuildRequest {
@@ -95,6 +97,12 @@ impl AuditLauncher for CommandAuditLauncher {
                 step: None,
                 facts: facts.clone(),
                 squad: None,
+                host_settings: Default::default(),
+                recovery: super::RecoveryContext {
+                    command: &[],
+                    named_agent: false,
+                    authority: recovery_authority,
+                },
             },
             &mut reports,
         )

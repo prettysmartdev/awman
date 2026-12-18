@@ -446,3 +446,66 @@ fn launch_view_names_the_effective_recipe_not_a_companion_source() {
     .unwrap();
     assert_eq!(view.agent_dockerfile_guest_path(), None);
 }
+
+/// Each mounted repository carries its own protected Git view (WI 0148): a
+/// main checkout's `.git` is pinned and its registry mounted read-only,
+/// overlaps are admitted only within that repository's plan, and narrowing
+/// the plan to read-only collapses the view.
+#[test]
+fn project_repositories_carry_their_protected_git_view() {
+    use crate::data::git_layout::{CheckoutKind, GitMountRole};
+    let s = sandbox("data::project::project_repositories_carry_their_protected_git_view");
+    let work = s.work();
+    // Hand-built main checkout at `api` (no registry yet).
+    let git = work.join("api/.git");
+    for dir in ["objects", "refs/heads"] {
+        std::fs::create_dir_all(git.join(dir)).unwrap();
+    }
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let plan = super::workspace::test_plan(&work, None, None);
+    let api = plan.repo_by_slug("api").unwrap();
+    let view = api.git.as_ref().expect("api is a Git checkout");
+    assert_eq!(view.layout().kind(), CheckoutKind::Main);
+    // The writable launch created the empty registry mount point.
+    assert!(git.join("worktrees").is_dir());
+    let roles: Vec<_> = view.mounts().iter().map(|m| m.role()).collect();
+    assert_eq!(roles, [GitMountRole::DotGitPin, GitMountRole::Registry]);
+    assert_eq!(
+        view.mounts()[1].guest(),
+        std::path::Path::new("/workspace/repos/api/.git/worktrees")
+    );
+    assert!(plan.repo_by_slug("web").unwrap().git.is_none());
+    plan.validate_layout(&[]).unwrap();
+    // A user overlay at a plan destination is still refused.
+    assert!(plan
+        .validate_layout(&[std::path::PathBuf::from("/workspace/repos/api/.git")])
+        .is_err());
+    let read_only = plan.restricted_to(crate::data::workspace::WorkspaceAccess::ReadOnly);
+    assert!(read_only
+        .repo_by_slug("api")
+        .unwrap()
+        .git
+        .as_ref()
+        .unwrap()
+        .mounts()
+        .is_empty());
+    assert_ne!(
+        read_only.git_protection_identity(),
+        plan.git_protection_identity()
+    );
+    // A saved plan round-trips with its protection identity; one without it
+    // is refused with recreate guidance.
+    let saved = plan.to_persisted();
+    let restored = ResolvedProjectWorkspace::from_persisted(&saved).unwrap();
+    assert_eq!(
+        restored.git_protection_identity(),
+        plan.git_protection_identity()
+    );
+    let mut legacy: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    legacy.as_object_mut().unwrap().remove("git_protection");
+    let error = ResolvedProjectWorkspace::from_persisted(&legacy.to_string()).unwrap_err();
+    assert!(matches!(
+        error,
+        ProjectWorkspaceError::GitProtectionChanged { .. }
+    ));
+}

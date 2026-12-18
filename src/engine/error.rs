@@ -52,6 +52,26 @@ pub enum ImageRetryClass {
 pub enum EngineError {
     #[error("this session belongs to a project but the launch carries no project workspace plan")]
     ProjectPlanMissing,
+    /// A checkout whose Git layout has no supported protected view (WI 0148).
+    /// Refused before any agent starts; nothing is repaired.
+    #[error("unsupported Git layout for {path}: {reason}")]
+    UnsupportedGitLayout {
+        path: std::path::PathBuf,
+        reason: String,
+    },
+    /// A runtime without the nested mounts needed for writable Git checkouts.
+    #[error("runtime `{runtime}` cannot protect Git worktree metadata for {path}. Select a runtime with nested mounts or a non-Git directory.")]
+    ProtectedGitViewUnsupported {
+        runtime: String,
+        path: std::path::PathBuf,
+    },
+    /// A container or saved run whose Git protection identity is missing or
+    /// differs from the current plan. Never reused, migrated or repaired.
+    #[error("{subject} was created without the current Git metadata protection; stop and recreate it (the checkout at {checkout} is kept)")]
+    GitProtectionMismatch {
+        subject: String,
+        checkout: std::path::PathBuf,
+    },
     #[error("project prompt cannot be delivered to {agent}: {reason}")]
     ProjectPromptUndeliverable { agent: String, reason: String },
     #[error("agent {agent} cannot access the required project directories")]
@@ -313,6 +333,12 @@ pub enum EngineError {
 
     #[error("invalid configuration: {0}")]
     Config(String),
+
+    #[error("{0}")]
+    HostSettingsBudget(Box<crate::data::host_settings_report::HostSettingsBudgetExceeded>),
+
+    #[error("host settings copy was cancelled")]
+    HostSettingsCopyCancelled,
 
     /// An agent's host settings could not be delivered.
     #[error("{agent} host settings (~/{relative}): {source}")]
@@ -1026,6 +1052,10 @@ impl EngineError {
     /// Stable classification retained when a worker or command wraps this cause.
     pub fn code(&self) -> &str {
         match self {
+            Self::HostSettingsBudget(_) => {
+                crate::data::host_settings_report::HOST_SETTINGS_BUDGET_EXCEEDED
+            }
+            Self::HostSettingsCopyCancelled => "cancelled",
             Self::ImageAcquisitionCancelled => "cancelled",
             Self::ImageUnverifiable { .. } => "image_unverifiable",
             Self::ImageBuildFailed { .. }
@@ -1047,6 +1077,9 @@ impl EngineError {
             Self::AgentProjectsDisabled { .. } => "agent_projects_disabled",
             Self::SkillDeliveryUnsupported { .. } => "skill_delivery_unsupported",
             Self::SkillDestinationConflict { .. } => "skill_destination_conflict",
+            Self::UnsupportedGitLayout { .. } => "unsupported_git_layout",
+            Self::ProtectedGitViewUnsupported { .. } => "protected_git_view_unsupported",
+            Self::GitProtectionMismatch { .. } => "git_protection_mismatch",
             e if e.is_native_capability_unavailable() => "native_capability_unavailable",
             Self::Data(e) => e.refusal_code().unwrap_or("internal"),
             _ => "internal",
@@ -1064,13 +1097,17 @@ impl EngineError {
         } else if self.is_native_capability_unavailable()
             || matches!(
                 self,
-                Self::UnknownAgent { .. }
+                Self::HostSettingsBudget(_)
+                    | Self::UnknownAgent { .. }
                     | Self::AgentDefinitionUntrusted { .. }
                     | Self::AgentModeConflict { .. }
                     | Self::AgentModeUnsupported { .. }
                     | Self::AgentProjectsDisabled { .. }
                     | Self::SkillDeliveryUnsupported { .. }
                     | Self::SkillDestinationConflict { .. }
+                    | Self::UnsupportedGitLayout { .. }
+                    | Self::ProtectedGitViewUnsupported { .. }
+                    | Self::GitProtectionMismatch { .. }
             )
             || matches!(self, Self::Data(e) if e.refusal_code().is_some())
         {
@@ -1090,7 +1127,8 @@ impl EngineError {
         match self {
             // A referenced agent that does not exist is "resource missing",
             // the same class as a vanished agent container.
-            EngineError::ImageAcquisitionCancelled => 130,
+            EngineError::ImageAcquisitionCancelled | EngineError::HostSettingsCopyCancelled => 130,
+            EngineError::HostSettingsBudget(_) => 2,
             EngineError::AgentNotFound { .. } | EngineError::UnknownAgent { .. } => 4,
             EngineError::Container(_) | EngineError::ContainerRuntimeUnavailable { .. } => 3,
             EngineError::UnknownRuntime { .. }
@@ -1113,7 +1151,12 @@ impl EngineError {
             // agent or session (WI 0142 §3a).
             | EngineError::AgentProjectsDisabled { .. }
             | EngineError::SkillDeliveryUnsupported { .. }
-            | EngineError::SkillDestinationConflict { .. } => 2,
+            | EngineError::SkillDestinationConflict { .. }
+            // Protected Git view refusals (WI 0148): the user changes the
+            // runtime, the layout or recreates the container.
+            | EngineError::UnsupportedGitLayout { .. }
+            | EngineError::ProtectedGitViewUnsupported { .. }
+            | EngineError::GitProtectionMismatch { .. } => 2,
             // A workflow definition the user must fix is invalid usage; any
             // other Layer 0 failure is an engine failure.
             EngineError::Data(e) => e.exit_code(),

@@ -57,6 +57,7 @@ mod contracts {
             on_existing_worktree: None,
             prerequisites: Default::default(),
             squad_task_prerequisites: None,
+            overlay_source: crate::data::config::overlays::OverlaySource::Cli,
         };
         let plan = if origin == PrerequisiteOrigin::AssumedAll {
             WorkflowPreflightPlan::dynamic(agents.to_vec(), None, session, &flags)?
@@ -137,7 +138,7 @@ mod contracts {
             &mut self,
             report: &WorkflowPrerequisiteReport,
             next: PrerequisiteReportNext,
-        ) -> Result<(), CommandError> {
+        ) -> Result<crate::data::naming_review::PrerequisiteReviewDecision, CommandError> {
             self.reports += 1;
             self.observed.push(report.clone());
             if matches!(next, PrerequisiteReportNext::Questions { .. }) {
@@ -147,7 +148,7 @@ mod contracts {
                     return Err(CommandError::Aborted);
                 }
             }
-            Ok(())
+            Ok(crate::data::naming_review::PrerequisiteReviewDecision::Continue)
         }
     }
 
@@ -959,6 +960,7 @@ mod contracts {
             on_existing_worktree: None,
             prerequisites: Default::default(),
             squad_task_prerequisites: None,
+            overlay_source: crate::data::config::overlays::OverlaySource::Cli,
         };
         let workflow = Workflow::load(&path).unwrap();
         let mut caller = Frontend::default();

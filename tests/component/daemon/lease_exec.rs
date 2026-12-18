@@ -290,6 +290,7 @@ impl Host {
             .into_iter()
             .filter(|call| call.argv.first().map(String::as_str) == Some("run"))
             .filter(|call| !call.argv.iter().any(|a| a == "--entrypoint"))
+            .filter(|call| !call.argv.iter().any(|a| a == "-d"))
             .collect()
     }
 
@@ -1160,13 +1161,13 @@ async fn push_prerequisite_identity_reaches_the_same_containers_as_a_lease() {
         .collect();
     let agents: Vec<&Call> = started
         .iter()
-        .filter(|call| !call.argv.iter().any(|a| a == "--entrypoint"))
+        .filter(|call| !call.argv.iter().any(|a| a == "--entrypoint" || a == "-d"))
         .collect();
     // The teardown step runs by `exec` in its phase container, which is
     // started (with its environment) by the one non-agent `run`.
     let teardown: Vec<&Call> = started
         .iter()
-        .filter(|call| call.argv.iter().any(|a| a == "--entrypoint"))
+        .filter(|call| call.argv.iter().any(|a| a == "-d"))
         .collect();
     assert!(host.docker.calls()[before..].iter().any(|call| {
         call.argv.first().map(String::as_str) == Some("exec")

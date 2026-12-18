@@ -47,17 +47,6 @@ pub trait IssueSource: Send + Sync {
             detail: "update_issue is not supported".into(),
         })
     }
-    fn title_slug(&self, issue: &Issue) -> String {
-        let title = slugify(&issue.title, 40);
-        slugify(
-            &format!(
-                "{}{}-{title}",
-                self.provider_prefix(),
-                self.issue_identifier(issue)
-            ),
-            100,
-        )
-    }
     fn format_as_markdown(&self, issue: &Issue) -> String {
         if issue.body.is_empty() {
             format!("# {}", issue.title)

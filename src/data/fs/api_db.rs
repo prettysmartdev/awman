@@ -350,6 +350,10 @@ pub struct CommandFailure {
     /// The step to blame, when a single one is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<String>,
+    /// Structured detail of the failure (`CommandError::details`), e.g. a
+    /// host-settings budget report and its remediation commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 /// `CommandFailure::stage` values (the stages listed on [`CommandFailure::stage`]

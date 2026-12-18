@@ -16,6 +16,7 @@ mod container_frontend;
 mod daemon;
 mod edit;
 mod exec_workflow;
+mod host_settings_recovery;
 mod init;
 mod launch;
 mod mount_scope;

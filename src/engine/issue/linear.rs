@@ -669,11 +669,6 @@ impl IssueSource for LinearIssueSource {
             .map(str::to_owned)
             .unwrap_or_else(|| issue.id.clone())
     }
-    /// Constant: checkout names must not change when the title, team or
-    /// identifier does (the stable key distinguishes issues).
-    fn title_slug(&self, _issue: &Issue) -> String {
-        "linear".into()
-    }
     fn fetch_issue(&self, input: &str, _git_root: &Path) -> Result<Issue, IssueSourceError> {
         let target = self.parse_input(input)?;
         self.fetch(&target)

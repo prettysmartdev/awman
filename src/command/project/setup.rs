@@ -53,13 +53,9 @@ pub struct SetupScaffoldReport {
 }
 
 /// The project-owned setup directories, relative to the project folder,
-/// in the existing `.awman/` artifact layout.
-const SETUP_DIRS: [&str; 4] = [
-    ".awman",
-    ".awman/agents",
-    ".awman/workflows",
-    ".awman/skills",
-];
+/// in the existing `.awman/` artifact layout. `.awman/skills` is not one:
+/// skill authoring creates it lazily, and an existing one is left intact.
+const SETUP_DIRS: [&str; 3] = [".awman", ".awman/agents", ".awman/workflows"];
 
 /// Create missing project-owned setup files from the existing templates under
 /// `project_dir`: `Dockerfile.dev` (`templates::project_dockerfile_dev`) and

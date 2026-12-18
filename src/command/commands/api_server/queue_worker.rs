@@ -99,6 +99,7 @@ fn failure(
         code: code.into(),
         message: message.into(),
         step,
+        details: None,
     }
 }
 
@@ -171,10 +172,10 @@ impl QueuedCommandResult {
                 }
                 _ => None,
             },
-            failure: result
-                .as_ref()
-                .err()
-                .map(|error| failure(error.stage(), error.code(), error.to_string(), None)),
+            failure: result.as_ref().err().map(|error| CommandFailure {
+                details: error.details(),
+                ..failure(error.stage(), error.code(), error.to_string(), None)
+            }),
             worktree_path: match result {
                 Err(CommandError::WorktreeExists { path, .. }) if path.is_dir() => {
                     Some(path.display().to_string())
@@ -1733,12 +1734,21 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
                 .map(Into::into)
                 .collect(),
         );
-        let project = crate::command::project::admission::dequeue(
-            &*session.read().await,
-            &engines,
-            &policy,
-            &cmd,
-        );
+        // Verification can walk host settings. Release the session read lock
+        // before the blocking scan, and stop it when this job is cancelled.
+        let project = {
+            let seed = session.read().await.clone();
+            let guard =
+                crate::command::launch::host_settings_recovery::CancelFlag::linked(Some(&cancel));
+            let cancelled = guard.flag.clone();
+            let (target, command) = (engines.clone(), cmd.clone());
+            crate::command::launch::off_executor(move || {
+                crate::command::project::admission::dequeue(
+                    &seed, &target, &policy, &command, &cancelled,
+                )
+            })
+            .await
+        };
         let dispatch = match project {
             Ok(Some(admitted)) => {
                 crate::command::project::admission::queue::QueuedDispatch::Project(

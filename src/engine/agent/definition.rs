@@ -612,7 +612,73 @@ fn normalise_config_assignment(text: &str) -> String {
     }
 }
 
+/// One private settings directory a definition's settings delivery stages,
+/// below HOME.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SettingsSource<'a> {
+    /// `.claude`, with a generated global config and settings.
+    Claude,
+    /// A plain copy; an optional (extra) source is mounted only when it
+    /// exists on the host.
+    Direct { relative: &'a str, required: bool },
+    /// `.gemini`, with the agent's secret files planted.
+    Antigravity,
+}
+
+impl<'a> SettingsSource<'a> {
+    pub(crate) fn relative(self) -> &'a str {
+        match self {
+            Self::Claude => ".claude",
+            Self::Direct { relative, .. } => relative,
+            Self::Antigravity => ".gemini",
+        }
+    }
+}
+
 impl AgentDefinition {
+    /// The one declaration used for staging, admission, skill overlap
+    /// checks and host-settings policy validation.
+    pub(crate) fn settings_sources(&self) -> Vec<SettingsSource<'_>> {
+        match &self.settings_mount {
+            SettingsMount::None => Vec::new(),
+            SettingsMount::Claude => vec![SettingsSource::Claude],
+            SettingsMount::Antigravity => vec![SettingsSource::Antigravity],
+            SettingsMount::Direct(root) => std::iter::once(SettingsSource::Direct {
+                relative: root,
+                required: true,
+            })
+            .chain(
+                self.extra_settings_mounts
+                    .iter()
+                    .map(|relative| SettingsSource::Direct {
+                        relative,
+                        required: false,
+                    }),
+            )
+            .collect(),
+        }
+    }
+
+    /// All possible host-settings seed roots, deduplicated in declaration order.
+    pub fn host_settings_roots(&self) -> Vec<String> {
+        let mut roots = Vec::new();
+        for root in self
+            .settings_sources()
+            .into_iter()
+            .map(SettingsSource::relative)
+            .chain(
+                self.session_storage_dirs
+                    .iter()
+                    .filter_map(|storage| storage.seed_from_home.as_deref()),
+            )
+        {
+            if !roots.iter().any(|existing| existing == root) {
+                roots.push(root.to_owned());
+            }
+        }
+        roots
+    }
+
     /// Reviewed first-party SBX route, including explicit refused dispositions.
     pub fn sbx_route(&self) -> Option<super::sbx_contract::SbxRoute> {
         if self.is_custom() {
@@ -802,8 +868,8 @@ impl AgentDefinition {
                     return Err(self.sbx_option_refusal(option));
                 }
             }
-            if req.allow_docker && route.is_owned_workload() {
-                return Err(self.sbx_option_refusal("--allow-docker"));
+            if req.allow_docker {
+                return Err(self.sbx_option_refusal("docker()"));
             }
         }
         let (yolo, auto, plan) = (req.yolo, req.auto, req.plan);
@@ -2378,6 +2444,27 @@ mod sbx_tests {
     };
     use super::*;
     use crate::engine::container::options::ModelFlagForm;
+
+    #[test]
+    fn every_sbx_workload_refuses_the_docker_grant() {
+        for name in SBX_AGENTS {
+            let definition = first_party(name).unwrap();
+            let error = definition
+                .validate_run(
+                    &AgentRunOptions {
+                        allow_docker: true,
+                        ..Default::default()
+                    },
+                    RunParadigm::Sandbox,
+                )
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("docker()")
+                    || error.to_string().contains("select a container runtime"),
+                "{name}: {error}"
+            );
+        }
+    }
 
     #[test]
     fn published_workload_tails_preserve_entrypoints_and_deliver_headless_prompts() {

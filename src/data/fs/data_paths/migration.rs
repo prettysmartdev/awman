@@ -166,11 +166,15 @@ impl DataPaths {
     ) -> Result<Arc<SqliteSessionStore>, DataError> {
         let (store, outcome) =
             self.open_session_store_with(legacy_root, &StoreOpenOptions::default())?;
-        tracing::info!(
-            db = %self.db_path().display(),
-            migration = ?outcome,
-            "opened the shared session store"
-        );
+        // Queue polling reopens the store while the CLI owns a raw
+        // terminal. Only a new store or a migration merits an info line.
+        if !matches!(outcome, MigrationOutcome::AlreadyMigrated) {
+            tracing::info!(
+                db = %self.db_path().display(),
+                migration = ?outcome,
+                "opened the shared session store"
+            );
+        }
         Ok(store)
     }
 

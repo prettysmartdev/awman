@@ -364,6 +364,12 @@ impl<F: CommandFrontend> Dispatch<F> {
         self
     }
 
+    /// Only the host owner's invocation may override host-copy policy.
+    /// Worker/squad/API callers remain restricted on the local listener too.
+    fn may_override_host_settings(&self) -> bool {
+        !self.project_api_key && self.frontend.kind().is_local_user()
+    }
+
     /// Whether commands dispatched here act with the local owner's project
     /// authority: not an API-key frontend, and a session that was not
     /// admitted by API policy.
@@ -567,6 +573,23 @@ impl<F: CommandFrontend> Dispatch<F> {
         let set = self.frontend.flag_strings(path, catalogue::SET_FLAG)?;
         if set.is_empty() {
             return Ok(());
+        }
+        // WI 0165 (security.md "Decisions need authority"): remote or queued
+        // callers and those holding only a project API key cannot raise the owner's
+        // host-settings copy budgets or exclude host paths for this launch.
+        if !self.may_override_host_settings() {
+            if let Some(entry) = set.iter().find(|entry| {
+                entry
+                    .split_once('=')
+                    .map_or(entry.as_str(), |(key, _)| key)
+                    .trim()
+                    .starts_with("agents.hostSettings")
+            }) {
+                return Err(CommandError::InvalidRequest(format!(
+                    "{} cannot be supplied by a remote, queued or API caller; the host's owner sets host-settings copy limits and exclusions in configuration",
+                    entry.split_once('=').map_or(entry.as_str(), |(key, _)| key).trim()
+                )));
+            }
         }
         let overrides = crate::data::config::overrides::ConfigOverrides::parse_set_args(&set)
             .map_err(|e| CommandError::InvalidFlagValue {
@@ -973,7 +996,7 @@ impl<F: CommandFrontend> Dispatch<F> {
                 FlagKind::Bool if flag.long == "headless" => {
                     resolved.bool(flag.long).then_some(ParsedFlag::Bool(true))
                 }
-                FlagKind::Bool => self
+                FlagKind::Bool | FlagKind::PresenceBool => self
                     .frontend
                     .flag_bool(&refs, flag.long)?
                     .filter(|v| *v)

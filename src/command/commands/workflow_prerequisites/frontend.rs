@@ -15,6 +15,9 @@ use crate::command::commands::agent_trust::TrustDecision;
 use crate::command::error::CommandError;
 use crate::data::config::workflows::UnresolvedMode;
 use crate::data::message::UserMessageSink;
+use crate::data::naming_review::{
+    NamingEditorAction, NamingEditorRequest, NamingReview, PrerequisiteReviewDecision,
+};
 use crate::data::prompt::{Prompt, TextPrompt};
 use crate::data::workflow_prerequisites::WorkflowPrerequisiteReport;
 use crate::engine::auth::credential::SecretString;
@@ -98,6 +101,8 @@ pub enum PrerequisiteReportNext {
     /// next, one at a time, then `unresolved` decides what an item left
     /// unresolved does to the run.
     Questions { unresolved: UnresolvedMode },
+    /// Remediation is complete. Only checkout creation will be retried.
+    RetryCheckout,
     /// Nobody to ask: the headless answers have already been applied.
     Decided,
 }
@@ -144,18 +149,38 @@ pub trait WorkflowPrerequisiteFrontend: UserMessageSink {
     ///
     /// The default writes the report's one text rendering
     /// ([`WorkflowPrerequisiteReport::render_lines`]) as info messages.
+    ///
+    /// Returns the typed review decision (WI 0172): `Continue` (Enter: accept
+    /// every displayed name and satisfy/start), `EditNames` (`n`, offered only
+    /// for `Questions` with an editable `report.naming`) or `Cancel` (the
+    /// user's explicit cancel or Esc on `Questions`). Ctrl-C and a lost relay
+    /// are `Err(CommandError::Aborted)`, never `Continue`. A frontend that
+    /// only displays (`CheckOnly`, `Decided`, unattended) returns `Continue`.
     fn show_workflow_prerequisites(
         &mut self,
         report: &WorkflowPrerequisiteReport,
         _next: PrerequisiteReportNext,
-    ) -> Result<(), CommandError> {
+    ) -> Result<PrerequisiteReviewDecision, CommandError> {
         for line in report.render_lines() {
             self.write_message(crate::data::message::UserMessage {
                 level: crate::data::message::MessageLevel::Info,
                 text: line,
             });
         }
-        Ok(())
+        Ok(PrerequisiteReviewDecision::Continue)
+    }
+
+    /// One round of the unified branch/worktree name editor (WI 0172),
+    /// opened after `show_workflow_prerequisites` answered `EditNames`.
+    /// Return `Commit` when the user saves one field (Enter while editing),
+    /// `Done` for Done/Back or Esc outside a field edit. Ctrl-C is
+    /// `Err(CommandError::Aborted)`. The default refuses: only a frontend that
+    /// offers `EditNames` is ever asked.
+    fn edit_checkout_names(
+        &mut self,
+        request: &NamingEditorRequest,
+    ) -> Result<NamingEditorAction, CommandError> {
+        Err(unavailable(&request.title))
     }
 
     /// The report of the headless re-check run just before teardown.
@@ -257,5 +282,38 @@ pub trait WorkflowPrerequisiteFrontend: UserMessageSink {
         f: &mut dyn FnMut() -> Result<HostSecretOutput, HostSecretCommandError>,
     ) -> Result<HostSecretOutput, HostSecretCommandError> {
         f()
+    }
+}
+
+/// The standalone naming review (WI 0172) for interactive hosts that create a
+/// generated branch/worktree outside a workflow: session selectors and
+/// interactive worker rehoming. Workflows use the same decision and editor
+/// through [`WorkflowPrerequisiteFrontend`] instead.
+///
+/// The defaults describe a host with nobody at it (API, squad, queue,
+/// headless CLI): it never reviews, so the caller allocates unattended.
+pub trait NamingReviewFrontend: UserMessageSink {
+    /// `true` only when a person can answer the review now.
+    fn can_review_names(&self) -> bool {
+        false
+    }
+
+    /// Show the names with Enter (`prompt`'s Continue), `n` (EditNames, when
+    /// offered) and `q`/Esc (Cancel). Ctrl-C is `Err(CommandError::Aborted)`.
+    fn review_checkout_names(
+        &mut self,
+        _review: &NamingReview,
+        prompt: &Prompt<PrerequisiteReviewDecision>,
+    ) -> Result<PrerequisiteReviewDecision, CommandError> {
+        Err(unavailable(&prompt.title))
+    }
+
+    /// One editor round; the same contract as
+    /// [`WorkflowPrerequisiteFrontend::edit_checkout_names`].
+    fn edit_checkout_names(
+        &mut self,
+        request: &NamingEditorRequest,
+    ) -> Result<NamingEditorAction, CommandError> {
+        Err(unavailable(&request.title))
     }
 }

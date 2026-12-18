@@ -146,20 +146,24 @@ The daemon sends no CORS headers.
 - **Image provenance and source isolation** — Image acquisition uses an explicit typed source (`registry`, `docker-local`, `apple-local`, or `archive`), platform selection, and content digests. A source daemon or registry is used only to acquire an image; execution uses the imported local image. Never scrape private daemon storage or resolve a source against another source kind. Unsupported or blocked source adapters fail explicitly; there is no implicit fallback to another source or runtime. The Apple store is reached only through the in-process XPC bridge (`engine::oci::apple_store`), which pins exact service releases (version and commit) before any image route, has the helper write only into awman's private leased staging directory, and accepts only a single-link regular file owned by the user before normal validation.
 - **macOS code signing (ad-hoc)** — Hypervisor.framework requires the `com.apple.security.hypervisor` entitlement, which only a code signature can carry. The released Apple Silicon binary is ad-hoc signed with exactly the entitlements in `packaging/macos/awman.entitlements`; `com.apple.security.cs.disable-library-validation` is deliberately absent because awman loads no dynamic library. An ad-hoc signature proves integrity since signing, not origin: users verify the published SHA-256. It is not Developer ID signed or notarized, so quarantined downloads are blocked by Gatekeeper and background (launchd) processes' folder-access grants do not survive upgrades; both are documented for users.
 - **Unsafe code boundary** — The awman library is `#![forbid(unsafe_code)]`. Unsafe code lives only in the `awman-host-shims` workspace crate: the builtin worker's descriptor probe, the embedded version marker, and the macOS libxpc transport (`crates/awman-host-shims/src/apple_xpc.rs`). The CLI owns the single awman binary and connects those safe shim interfaces to the engine through a safe adapter; shims may import only awman's Layer 0 constants. The transport uses only public libxpc/libSystem symbols and one capture-free global block. It extracts, loads and spawns nothing.
-- **Opt-in Docker socket bridge** — The builtin runtime does not expose a host Docker socket. If a future builtin bridge is implemented, it must require an explicit user opt-in, mount only the selected socket at the documented guest path, and receive its own threat review and integration gate. The existing `--allow-docker` bridge remains a Docker CLI-backend-only exception and stays off by default. As defense in depth, the builtin driver's spec check (`SandboxSpec::check`) refuses any mount whose host path is not a regular file or directory before a VM is created, so a Unix socket, FIFO, or device node — the Docker socket included — can never be shared into a guest through an overlay or other mount.
+- **Opt-in Docker socket bridge** — The builtin runtime does not expose a host Docker socket. If a future builtin bridge is implemented, it must require an explicit user opt-in, mount only the selected socket at the documented guest path, and receive its own threat review and integration gate. The existing host Docker bridge (the `docker()` overlay, see [The `docker()` host-control grant](#the-docker-host-control-grant)) remains a Docker CLI-backend-only exception and stays off by default. As defense in depth, the builtin driver's spec check (`SandboxSpec::check`) refuses any mount whose host path is not a regular file or directory before a VM is created, so a Unix socket, FIFO, or device node — the Docker socket included — can never be shared into a guest through an overlay or other mount.
 - **Builtin guest network policy** — Policy enforcement belongs in the SDK host-side worker stack. Guest traffic must obey configured destinations, DNS, host-port and resource boundaries without TLS interception, ambient proxy inheritance or a host helper. Repo settings may only narrow the global ceiling. The explicit `strict_sni` mode keeps strict checking enabled and admits end-to-end TLS only when visible ClientHello SNI matches an allowed name and that exact name has a DNS binding to the destination IP. Missing/unlisted SNI, missing bindings and sibling-name bindings cannot authorize a name-based TLS flow. Host-side SDK tests exercise a real TLS handshake and denied requests before upstream connection. This boundary does not inspect encrypted HTTP `Host`/`:authority`, domain fronting behind an allowed service, or ECH inner names; an allowed outer SNI establishes only that outer name. Name rules admit TCP only, preventing cached DNS from authorizing UDP/QUIC. Native guest denied-egress, positive-control and isolation tests pass on Apple Silicon (WI 0123); host-side tests alone do not prove guest packet routing, and Linux guests are verified in WI 0124. See the [WI 0121 evidence register](../review-notes/0121-evidence-register.md).
 - Never mount any directory to any Docker container other than the current directory. If any parent directories are a Git repo root, the aspec CLI will prompt the user if the mounted directory should be limited to the current CWD or can be expanded to the Git repo root. Follow this instruction for every single container launched. A session in a named project (WI 0045) mounts, instead of that one directory, each repository root that was individually authorized for the project, under the rules in [Projects](#projects-wi-0045) below. The prohibition on broad mounts is unchanged: a parent directory, a common ancestor of several repositories, the awman home and the projects directory are never mounted, for any number of repositories and on every runtime.
-  - **Explicit case — session worktrees.** `chat` and `exec prompt` with `--branch`, `--pr` or `--worktree` mount a linked worktree of the *same* repository as the working tree, plus that repository's main `.git` directory (a linked worktree's history lives there). No parent directory is mounted. The worktree must be verified as a registered linked worktree of the invoking repository before it is mounted, and a runtime that cannot mount the extra Git directory refuses the launch rather than starting with a dangling pointer. The selectors exist only on the local CLI/TUI frontends; the API refuses them, so remote callers cannot choose a host directory to mount. All configuration (repo config, trust, agents, overlays, the Dockerfile used to infer the container `HOME`, and the base directory for relative overlay host paths) is read from the invoking checkout, never from the worktree's contents. Host `ls-remote`/`fetch` for these selectors runs against the user's repository config, which agents can write, so it refuses repository-scoped (local or worktree) transport programs and credential sources (`core.sshCommand`, `core.gitProxy`, `core.askPass`, `credential.*helper`, `remote.*.vcs|uploadpack|receivepack|proxy`, `http.*` proxy/TLS/cookie/resolve settings), pins the remote's upload/receive-pack programs, runs SSH with `BatchMode=yes` unless the user chose an SSH command in their environment or global config, and is bounded by a timeout. The `gh` lookup names the `github.com` host so an ambient `GH_HOST` cannot redirect it.
+  - **Explicit case — session worktrees.** `chat` and `exec prompt` with `--branch`, `--pr` or `--worktree` mount a linked worktree of the *same* repository as the working tree, plus the protected view of that repository's common Git directory defined in [Worktree Git metadata protection](#worktree-git-metadata-protection-wi-0148) (a linked worktree's history lives there; the directory is never mounted read-write as a whole). No parent directory is mounted. The worktree must be verified as a registered linked worktree of the invoking repository before it is mounted, and a runtime that cannot mount the extra Git directory refuses the launch rather than starting with a dangling pointer. The selectors exist only on the local CLI/TUI frontends; the API refuses them, so remote callers cannot choose a host directory to mount. All configuration (repo config, trust, agents, overlays, the Dockerfile used to infer the container `HOME`, and the base directory for relative overlay host paths) is read from the invoking checkout, never from the worktree's contents. Host `ls-remote`/`fetch` for these selectors runs against the user's repository config, which agents can write, so it refuses repository-scoped (local or worktree) transport programs and credential sources (`core.sshCommand`, `core.gitProxy`, `core.askPass`, `credential.*helper`, `remote.*.vcs|uploadpack|receivepack|proxy`, `http.*` proxy/TLS/cookie/resolve settings), pins the remote's upload/receive-pack programs, runs SSH with `BatchMode=yes` unless the user chose an SSH command in their environment or global config, and is bounded by a timeout. The `gh` lookup names the `github.com` host so an ambient `GH_HOST` cannot redirect it.
 - **API working-directory allowlist.** A `local` API session may mount only (1) an exact `--workdirs`/`api.workDirs` entry, or (2) a *direct child* of a `--workdir-root`/`api.workDirRoots` entry whose git root is the child itself (`git rev-parse --show-toplevel` equals the child) and whose `.git` is a real directory, not a pointer file or symlink. The requested path is canonicalized (symlinks resolved) before either rule is applied, and roots are canonicalized again at every request. Rule 2's conditions keep the mounted tree inside the allowlist: the API mounts the session's git root, a non-repository child would resolve to an enclosing repository above the root, and a linked-worktree child would pull its main repository's `.git` into the container. A root that is a git repository or lies inside one is refused at startup and rechecked at request time; other discovery failures fail closed. Grandchildren of a root are refused at request time. Exact workdir mounts must not contain a root (or an ancestor of it), so agents cannot rename or replace other sessions' checkout directories. Workflow commands retain the session's resolved root rather than rereading writable `core.worktree`. Linked-worktree overlays come from the invoking repository's common Git directory only after verifying both the checkout pointer and administrative backlink; stale registrations and replacement symlinks do not establish ownership. Host Git disables hooks, fsmonitor, signing, automatic maintenance, and configured external content drivers (filters, diff commands/textconv and merge drivers), and does not read system Git configuration. Refusals name the failed rule and return HTTP 403.
-  - **Sanctioned exception — the Docker socket.** `--allow-docker` mounts the
-    host's `docker.sock` into the container (`/var/run/docker.sock` on
-    Unix, an `npipe` on Windows) alongside the current-directory-only bind
-    mount above, so a container that needs to drive Docker itself (e.g. an
-    agent building or running images as part of its task) can reach the host
-    daemon. This is a deliberate, opt-in widening of what the container can
-    reach beyond its filesystem mount: a socket, not a directory, and
-    off by default. `docker.rs`'s `allow_docker` argv builder is the only
-    place this mount is constructed.
+  - **Sanctioned exception — the Docker socket.** The typed, zero-argument
+    `docker()` overlay (`--overlay 'docker()'`) mounts the host's
+    `docker.sock` into the container (`/var/run/docker.sock` on Unix, an
+    `npipe` on Windows) alongside the mounts above, so a container that
+    needs to drive Docker itself (e.g. an agent building or running images
+    as part of its task) can reach the host daemon. This is a deliberate,
+    opt-in widening of what the container can reach beyond its filesystem
+    mount: a socket, not a directory, off by default, on the Docker backend
+    only. `docker.rs`'s `allow_docker` argv builder is the only place this
+    mount is constructed, and the typed grant is the only thing that sets
+    it. Who may grant it, its refusals, its warning and its effect on mount
+    containment are specified in
+    [The `docker()` host-control grant](#the-docker-host-control-grant).
 - **Mount authority (WI 0078, A01).** Admission produces a typed Layer 0 `MountAuthority { root, git_dirs, source }` and the launch may never exceed it. A named-project launch holds one authority per binding (and one of source `ProjectSetup` for the setup folder); each rule below applies to each of them, with `/workspace/repos/<slug>` in place of `/workspace`. `root` is the canonical directory the caller is authorized to mount at `/workspace`; `git_dirs` lists the canonical auxiliary Git directories (a linked worktree's main `.git`) that were verified for it; `source` is one of `LocalInvocation` (CLI/TUI: the cwd, or the Git root the user confirmed), `ExactWorkdir`, `WorkdirRootChild`, `RemoteClone` (awman-owned clone under the API root) or `VerifiedWorktree`.
   - An exact `workDirs` entry authorizes exactly that directory. If the requested directory is not its own Git root (it lies inside an enclosing checkout, or its `.git` is a pointer file or symlink), admission refuses with HTTP 403 and rule `exact_workdir_not_git_root`, naming the enclosing root the operator would have to allowlist explicitly. A directory with no enclosing repository keeps working as a non-Git workdir. The parent is never mounted, and an interactive confirmation never widens an API caller's allowlist; noninteractive callers fail closed.
   - `SessionCreatePlan` carries the authority into `SessionSetup`; a session opened with an explicit authority must resolve its mount root to `authority.root` or setup fails. The authority is persisted with the session row (`sessions.mount_authority`, versioned JSON).
@@ -645,6 +649,57 @@ proof, at startup and before a project mutation or deletion:
 - A caller-supplied count, a stale label on its own, an elapsed time or a frontend's view of open
   tabs never authorizes removal. Normal recovery needs no manual file deletion.
 
+### Generated and edited checkout names
+
+Readable, configurable and user-editable names (see `aspec/architecture/design.md`,
+"Repository checkout naming") change what a branch or worktree is called, never what awman is
+authorized to mount, publish or delete.
+
+- **A name is not authority.** Ownership, resume, publication, merge-back and deletion are decided
+  from recorded allocations, run leases and the existing ownership checks (registered linked
+  worktree of the authorized repository, recorded branch, creation commit). No code path treats a
+  prefix such as `awman/`, a matching readable name or a matching folder name as proof that awman
+  or this run owns a branch or directory. The naming configuration can therefore never widen
+  deletion, recreation or publication authority.
+- **Leaf containment.** A generated or edited worktree name is exactly one normal path component
+  joined to the repository-key parent `~/.awman/worktrees/<dirname>-<hash8>/` of an authorized
+  repository. Separators, `.`/`..`, absolute paths, drive or UNC prefixes, control characters,
+  leading `-` or `.`, trailing `.` or space, `.lock` endings and reserved device names are refused.
+  The configured prefix separator `/` is encoded, never turned into directory nesting. Before
+  creation the engine resolves the parent, refuses a symlinked or reparse-point leaf, and verifies
+  that the destination is a direct child of that parent. Editing a name cannot change the parent,
+  the mount scope or the set of authorized roots.
+- **Refs.** Generated and edited branches must pass the production branch validator (literal branch
+  name, no option-like or checkout-shorthand spelling, unchanged by `git check-ref-format
+  --branch`) before any Git command receives them. They are always passed as arguments after the
+  options they belong to, never interpolated into a shell command.
+- **Explicit values are validated, not rewritten.** A user-edited name, an explicit branch, a
+  pull-request head name and a configured prefix are either accepted as written or refused with the
+  field, repository or configuration key and layer. awman does not silently repair, slugify,
+  re-prefix or replace them, so what the user reviewed is what is created and later published.
+- **Collisions never grant reuse.** A candidate that matches an existing ref (including
+  directory/file conflicts and names differing only in case), a registered worktree or an existing
+  path is unavailable. Allocation never attaches to, resets, force-updates or deletes the existing
+  branch and never writes into the existing directory; creation is exclusive and serialized per
+  repository. A failed availability query fails the operation instead of being read as "free".
+- **No ambient discovery.** awman does not search for, adopt, migrate or resume branches or
+  worktrees by historical or alternative spellings. Work from earlier versions is opened only by
+  the explicit `--branch` and `--worktree` selectors, which keep their repository-ownership
+  verification.
+- **Review before side effects.** The naming review and editor run on read-only planning data.
+  Opening, using or leaving them writes no configuration, credential, image, repository or lease
+  state and starts no container; the host-agent rule and its single `HostAgentPinger` exception are
+  unaffected. A dismissed dialog or a dropped relay is a cancellation, never an acceptance.
+- **Private records.** Allocation records live in `<data home>/worktree-allocations/` (directories
+  0700, files 0600, written atomically, one lock per repository key). They hold repository paths,
+  branch names and internal owner identities, never credentials or work-item content, and are not
+  mounted into any container. Internal IDs remain in these records, state keys, lease directories,
+  the repository-key parent and private refs (`refs/awman/pull-heads/…`); they do not appear in a
+  generated branch name or worktree leaf.
+- **Metadata is untrusted input.** Titles and identifiers come from issue providers and work
+  servers. Only ASCII letters and digits of a title, and an identifier that passes the
+  human-identifier rule, can reach a name; everything is length-bounded before validation.
+
 ### Prelaunch worktree cleanup and project skills (WI 0118)
 
 - Session-worktree preparation records every worktree a launch attempt creates. Until the run or
@@ -664,40 +719,31 @@ proof, at startup and before a project mutation or deletion:
   (`update-ref -d <ref> <creation commit>`) succeeds; a moved branch is kept. A new worktree that
   cannot be verified after creation is kept and named, never force-removed. In `exec workflow`, ownership transfers
   when the first container (setup, leader or step) starts; a paused run keeps its checkouts.
-- **Skill collisions warn and never block; awman never hides repository folders (WI 0160,
-  developer decision).** A skill collision anywhere in awman never refuses, delays or changes the
-  admission of a launch: in named projects and Default sessions, for `skill(...)` overlays,
-  workflows, squads and queued jobs alike. Each collision produces one warning through the user
-  message sink, and the launch goes ahead. The risk is small, because an agent can already read
-  every file in a repository mounted into its session, and a refusal blocks work the user asked
-  for. Skill delivery never mounts anything over a repository folder to hide it and never
-  creates, renames or removes one: there are no skill masks. Authoring commands still create
-  and edit skills in the selected setup folder. An agent CLI may discover skills in any
-  repository mounted into its session, sibling repositories included; awman cannot prevent that
-  and does not try to. A collision is two skills that would have one name for the agent, or a
-  second skill folder the agent can discover beside the one awman selected. The refusals this
-  section keeps are about unsafe reads and missing capabilities, never about a collision.
+- **Skill collisions never block.** On every route, including Default sessions, named projects,
+  workflows, squads and queued jobs, a collision never blocks or delays a launch, asks for
+  approval, changes admission, or changes success or exit status. It is at most a `Warning`
+  through the user message sink. A collision requires distinct sources sharing an effective
+  directory-based skill name, without YAML-name parsing or new case folding; folder presence alone
+  is insufficient. Skill delivery never masks,
+  creates, renames or removes repository folders. Agents may discover skills in mounted sibling
+  repositories. Independent unsafe-read, invalid-mount and capability errors remain in force.
 - A project launch selects exactly one setup skill source: `<project>/.awman/skills` for
   project-owned setup, or one folder of the primary repository chosen by the setup-source order
   below. Global library skills are resolved separately with the documented precedence. A sibling
   repository is never *selected* as a skill source, and a missing directory never falls back to
-  one; the agent may still discover a sibling's skills by itself, and awman warns when it can see
-  that. Discovery and delivery use the same resolved set, read with the held, no-follow, bounded
+  one; the agent may still discover a sibling's skills by itself. Discovery and delivery use the same resolved set, read with the held, no-follow, bounded
   readers above; an unsupported required delivery mode is refused or reported, never silently
   dropped.
 - **Setup-source order for primary-repository setup.** No folder name is authoritative. The
   candidates are, in order: the folder named by the `skills.setupDir` setting when it is set;
   then the launched agent's declared repository skill folders (`repo_skill_discovery`), in their
   declared order; then `.agents/skills`. The first candidate that exists as a real directory
-  below the primary repository root is the selected source. Every other candidate that exists is
-  named in a warning that also names `skills.setupDir` as the setting that picks one. A candidate
+  below the primary repository root is the selected source, even if empty. A candidate
   that is a link, is not a directory, or is reached through a link is never followed and never
   selected: it is named in a warning and the next candidate is tried. A `skills.setupDir` that
-  does not exist is named in a warning and the order continues. When no candidate exists there
-  are no setup skills and no warning, unless the primary repository holds a skill folder under a
-  known convention that is not a candidate for this agent (for example `.claude/skills` for an
-  agent that does not scan it): that folder is named in a warning with `skills.setupDir`, so
-  skills are never dropped silently. The selection is made per launched agent, so two agents in
+  does not exist is named in a diagnostic and the order continues. Additional candidates alone
+  do not constitute collisions; an overlap is reported only when a candidate is in the agent's
+  discovery inventory. The selection is made per launched agent, so two agents in
   one project may select different folders. `skills.setupDir` is a normalised relative path
   (non-empty, no `.` or `..` component, not absolute, no backslash or control character). It is
   ordinary configuration: primary-repository configuration overrides project configuration,
@@ -748,14 +794,20 @@ proof, at startup and before a project mutation or deletion:
   resolved set stages no carrier and mounts nothing at the native skills path, even when a
   setup skill folder exists; an empty mount never blocks a launch and never removes anything
   from the settings copy.
+- Project creation, setup, readiness and ordinary launch never create `.awman/skills`.
+  Authoring creates directories lazily; existing content is not deleted or migrated. A planned
+  or selected path is an authoring destination, not evidence of an active source: missing,
+  empty and skill-less trees have no deliverable skills without `<name>/SKILL.md`. Delivery
+  uses verified names, origins and files, without bypassing unsafe selected content. Independent
+  global and library overlays may still deliver skills and produce real collisions.
 - Host settings delivery uses one bounded, private, no-follow copy path for every
   container-class runtime and frontend, including setup/audit launches. Each built-in
   definition positively selects its configuration, policy, customizations and permitted
   credential files. Unknown host entries are not settings: exclude them before inspection
   or traversal, rather than maintaining runtime filename exclusions. Never mount live
   host settings as a fallback or silently replace unreadable policy with empty settings.
-  Selected symlinks, special files, hard links, entries another user owns and over-budget
-  files refuse the launch. Files a container can write (a repository's selected skills) are
+  Selected symlinks, special files, hard links, entries another user owns and a selection
+  over its copy budget refuse the launch. Files a container can write (a repository's selected skills) are
   pinned only in an awman-owned directory, never beside the source; where pinning needs one
   filesystem (macOS `linkat` into `<data home>/tmp`), a repository on another volume is
   refused with the fix rather than read unpinned.
@@ -775,12 +827,60 @@ proof, at startup and before a project mutation or deletion:
   without reading it. Custom-agent admission validates selected input before image
   preparation without staging it, and staging rechecks the mutable source.
   Selection is shared by staging, session-storage seeding and queued admission.
-  Everything selected keeps the entry
-  and byte limits and every file check; a selected link, special file, hard link, foreign-owned
+  Everything selected keeps the copy
+  budgets and every file check; a selected link, special file, hard link, foreign-owned
   entry or over-budget tree still refuses the launch, naming the entry and the remedy (remove
   it, or select a narrower path). awman never guesses a provider's layout, never truncates a
   selected tree, and unknown content inside a selected subtree must fail validation, not be
   guessed to be runtime state. Copies never write back to the host.
+- Host settings copy budgets and exclusions are explicit, finite configuration
+  (`agents.hostSettings.*`, `design.md` "Host settings delivery"), never a way around the copy
+  contract:
+  - **Budgets are ceilings, not approvals.** The byte budget defaults to 128 MiB and the entry
+    budget to 5,000, per settings root; both are always finite (at most 64 GiB and 1,000,000
+    entries) and there is no unlimited value. Raising one changes only how much may be copied.
+    Link, special-file, hard-link, ownership, credential, deny-list, protected-directory and
+    platform refusals are unchanged at any budget, and a budget failure is never used to report
+    or recover from one of them. Each attempt validates the source again; a budget approved
+    after an inventory authorizes nothing that a later check refuses.
+  - **Exclusions only narrow.** An exclusion is a literal, validated HOME-relative path at or
+    below one of the launched agent's declared settings roots. It is applied as selection,
+    before the entry is opened, inspected, counted or traversed, so an excluded link, socket or
+    oversized tree cannot affect the launch and is never read. It cannot select anything the
+    definition (or an approved `settings.host_paths` list) did not, cannot undo a mandatory
+    credential or deny-list exclusion, and does not suppress generated credential or trust
+    material, delivered project skills or launch-policy validation of the resulting settings.
+    An exclusion may remove plugins, credentials or restrictive rules (including `deny` rules)
+    from the copy: it is the user's explicit choice, every surface that proposes one says so,
+    and awman never proposes, preselects or applies one because of a name or a size.
+  - **Complete or refused.** Every entry that remains selected is copied in full or the launch
+    is refused. There is no truncation, no omission of oversized files, no automatic deletion
+    of host data and no live host mount, on any path including recovery. A failed, unstable,
+    cancelled or out-of-space copy leaves no partial settings tree: staging is private, owned
+    by a guard and removed, and bytes from a failed attempt never remain in an accepted copy.
+  - **Streaming keeps the stable-file contract.** A large file is copied with a fixed working
+    buffer and the same checks as the buffered reader: no-follow open relative to a held
+    directory, regular file, same device and inode, owned by the host user, singly linked,
+    and unchanged size and times after the transfer, with the same bounded rereads. The bytes
+    written are verified against the size checked.
+  - **Diagnostics read metadata only.** The size inventory uses the same selection and
+    no-follow traversal as the copy, never opens file contents, never visits an excluded entry,
+    is bounded in entries, depth, output and time, and reports lower bounds as such. Paths are
+    shown with control characters replaced. Reports and suggested commands never contain file
+    contents, credentials, environment values or prompt text.
+  - **Decisions need authority.** Only an explicit answer or explicit effective configuration
+    raises a budget or excludes a path. `--yes`, yolo, agent auto-approval and unattended
+    defaults do not; without a decision the launch fails with `host_settings_budget_exceeded`
+    (exit 2) and does not wait for input. Configuration is written only by the local owner,
+    only to the file they chose, and only the per-agent host-settings keys. A remote, pushed or
+    queued caller cannot supply `agents.hostSettings.*` overrides, cannot save configuration
+    through recovery, and cannot use an exclusion or a budget to gain host-settings delivery
+    that frozen-input admission refuses: admission and revalidation use the policy resolved
+    from the owner's frozen effective configuration. The host that performs the copy evaluates
+    the policy; an interactive choice never creates a second read of host files elsewhere.
+  - **Repository trust.** These keys have repository-level trust, like `agents.flags`: a repo
+    or project file may raise a budget or exclude a host path for launches in that repository.
+    Effective configuration output shows the value and the layer that set it.
 - Agent settings remain writable directory mounts so atomic config replacement
   works. A selected read-only skills directory may nest inside an owned private
   settings directory through a typed, exact mount-pair exception; arbitrary
@@ -828,11 +928,12 @@ proof, at startup and before a project mutation or deletion:
   re-read at the final backend check: a folder that appears later is simply not reported, and
   nothing about it refuses or delays the launch. It applies whether or not the definition has a
   home skills directory and whether or not anything is delivered.
-  - In a named project, every discovered folder other than the selected setup source that holds
-    at least one skill is named in a warning, in the primary repository or a sibling. The warning
-    lists the names that also belong to delivered skills. An empty selected set changes nothing:
-    discovered folders are only reported. The selected folder seen at its own repository path is
-    not a collision.
+  - Compare delivered names with discovered names in each repository. A populated folder,
+    missing or empty selected source, or an unselected candidate alone is not a collision.
+    The selected primary source at its repository path or mapped worktree is the same source,
+    not a collision. Discovery does not deliver repository skills or create a project source;
+    no repository-to-repository scanner is required. Native settings collisions require actual
+    same-named skills, not empty child directories.
   - In a Default session, where the repository is not a setup source, a warning is produced only
     when a delivered `skill(...)` name is also found in a discovered folder.
   - awman cannot control the CLI's own precedence between a delivered skill and one the CLI
@@ -846,22 +947,23 @@ proof, at startup and before a project mutation or deletion:
   Custom ACP delivery uses the same selected source, the same warnings and the same project
   roots/context delivery as stdio. Adapters without project roots/context delivery, and sandbox
   runtimes without project mounts, remain capability refusals.
-- **Skill warnings.** There is one warning type for every case above. It states what collides
-  (the skill name or folder, its full path and its source: selected setup, global skill, library,
-  `skill(...)` overlay, agent settings, or repository discovery in a named repository), what it
-  collides with (the same details), which side wins or that the agent's own precedence decides,
-  and how to resolve it by naming the exact setting: rename or remove a skill, change the
-  `skill(...)` overlay, set `skills.setupDir`, or declare or adjust the custom agent's
-  `settings.repo_skill_discovery`. Each collision is reported once per launch, before the agent
-  starts, through the user message sink, so it reaches the TUI, CLI standard error and API
-  events alike. A warning carries names and paths only: never file contents, environment values
-  or credentials.
-- Queued (target-admitted) jobs have no frozen skill delivery: a selected skills directory refuses
+- **Skill warnings.** For each named-project agent launch, aggregate all observed collision
+  records into exactly one `Warning` UserMessage, prefixed `skill collision:`, before agent start
+  through the shared sink. Group all names and affected sources, paths and repository labels;
+  state the awman-resolved winner or that the agent's own precedence decides for repository
+  discovery, with applicable remedies once per group. Never suggest `skills.setupDir` for
+  project-owned setup. Deterministically deduplicate source/name identities without dropping
+  observed collisions. CLI stderr, TUI and API events receive the same report; stdout/JSON is
+  unchanged. Separate launches, including workflow steps, have separate aggregates. Diagnostics
+  for missing configured paths, unsafe paths, incomplete inventories and missing capabilities
+  are not labelled `skill collision:`. Incomplete advisory inventory never blocks or claims
+  exhaustive absence of collisions. Reports contain no skill bodies, secrets or unsanitized
+  control characters.
+- Queued (target-admitted) jobs retain `refuse_unfrozen_skills` and have no frozen skill delivery: a selected skills directory refuses
   admission, and one that appears later refuses dequeue and launch. The selected directory is the
   one the setup-source order gives for an admitted agent. This is a delivery rule, not a
-  collision rule: a skill folder that is only discovered in a repository, and any skill
-  collision, produces the same warning as elsewhere and never refuses admission, dequeue or
-  launch.
+  collision rule: repository discovery and any actual skill collision never refuse admission,
+  dequeue or launch.
 - `edit` and `new` in a named project resolve and authorize the bindings, definition and Dockerfile
   trust, the writable setup lease, runtime capability and the agent launch before any local seed or
   remote draft is created, and write only under the admitted setup root.
@@ -873,6 +975,235 @@ not passed to the SDK. Config and layer blobs remain byte-identical; rewriting
 outer selection metadata does not flatten the root filesystem. Acquisition
 cache references retain their own identity and source metadata even when their
 archive bytes are shared.
+
+## Worktree Git metadata protection (WI 0148)
+
+awman uses read-only mounts to guard the links and administrative paths
+that connect the selected checkout to the main checkout and to sibling
+worktrees. This is best-effort protection for both Git commands and raw
+filesystem operations. The table below describes the intended permissions
+while the mounts remain in place. awman installs no command
+wrapper, filters no Git subcommand, changes no host permission or ownership,
+locks no host worktree, rewrites no host back-pointer, and runs no metadata
+health check, repair or reconstruction, at launch, between steps or at
+teardown.
+
+There is one live host Git state. The selected checkout stays directly
+bind-mounted; staging and commits made in the container are the host's
+index, objects and refs and are visible to host Git immediately. No private
+Git repository, copied Git state, publication step or synchronization
+service exists for agent work.
+
+### What is protected
+
+| Path or state | Selected checkout is the main checkout | Selected checkout is a linked worktree |
+|---|---|---|
+| Checkout source files | Read-write (or the requested read-only access) | Same |
+| Selected checkout's own `HEAD`, index, per-worktree refs and reflogs, operation state (merge, rebase, bisect, sequencer), present or absent | Writable (they are the common directory's root entries) | Writable (its own administrative directory) |
+| The common `worktrees` registry: its directory entry, every registration name, every sibling administrative directory and everything inside them, including registrations the host adds later | Readable, not writable, not removable, not renamable, not replaceable | Same |
+| The selected linked checkout's `.git` pointer and its `gitdir` / `commondir` linkage entries | Not applicable | Readable; the entries cannot be written, unlinked, renamed or replaced |
+| The common Git directory's own directory entry (`.git`) | Cannot be renamed or replaced through the workspace | Cannot be renamed or replaced (it is the root of a read-only view) |
+| Main checkout administration: `HEAD`, index, `logs/HEAD`, operation state, present or absent | Own state: writable | Readable, not writable; absent names cannot be created |
+| Repository configuration, hooks, `info/`, `packed-refs` and other common-root entries | Writable | Readable, not writable (see restrictions) |
+| Shared object database, shared refs and their reflogs | Writable | Writable |
+| Main or sibling working directories that are not part of the selected mount | Never mounted; a backlink naming a host path never authorizes a mount | Same |
+
+The classification is by role in the supported Git layout, never by a
+filename prefix. The layout (`data::git_layout::ProtectedGitLayout`) is
+derived on the host from the invoking repository and the existing ownership
+verification (`validate_worktree_owner`); contents a guest wrote never
+choose a mount source. It is built independently for each authorized
+repository of a named project, and the existing rule refusing two bindings
+that share a common directory is unchanged.
+
+### How it is enforced
+
+Docker, Apple Containers and builtin request the following nested mounts for
+writable checkouts. Preserve live staging and commits. Isolation of other
+worktrees is best effort, including on filesystems that allow aliases, during
+host maintenance and in guests with mount privileges. Support for requesting
+the layout is distinct from proof that a particular runtime enforces it.
+Keep the read-only policy and refuse missing or invalid mount plans.
+
+- **Linked checkout.** The common Git directory is mounted read-only, as a
+  live directory view, at its host-absolute path. Only these children are
+  mounted read-write on top of it: the shared stores (`objects`, `refs`,
+  `logs/refs`, and `reftable` or `lfs` where the repository has them) and
+  the selected checkout's own administrative directory. Inside that
+  writable directory the `gitdir` and `commondir` entries, and in the
+  workspace the checkout's `.git` pointer, are separate read-only mounts,
+  so the names cannot be unlinked, renamed or replaced through those mounts.
+  If the guest workspace path differs from the verified host checkout path,
+  mount the same pointer file read-only at the verified path too. This lets
+  Git follow the registration's backlink during pruning without exposing
+  another working directory. A lost read-only mount can expose its writable
+  parent, so protection depends on the mounts staying in place.
+- **Main checkout.** `.git` lies inside the writable workspace mount. Its
+  directory entry is pinned by a mount of its own, and the registry is a
+  read-only live directory mount on top of it. When the registry directory
+  does not exist at launch, awman creates the empty `worktrees` directory
+  once so that the protection has something to attach to; it creates no
+  registration and never removes the directory.
+- **Live registry.** The registry is one directory mount, not a list of
+  per-sibling masks, so a sibling the host registers after launch is
+  covered without polling.
+- **Read-only runs.** A read-only workspace mounts the common directory
+  read-only with no writable children; protection never grants a write.
+- **Exact typed exception.** These nested mounts overlap the workspace and
+  one another by design. The project layout check and the final mount-union
+  check admit them only through the plan's own exact pairs (source,
+  destination, access and owning repository all equal to the plan). A
+  `dir()` overlay, context, output, settings or any other mount cannot
+  borrow the exception, and any such mount whose canonical host path
+  equals, contains or lies inside a common Git directory, an administrative
+  directory or a selected checkout's `.git` is refused as a writable or
+  readable alias of protected metadata. Mount authority, the protected-root
+  rules and the omitted-repository rules are unchanged and still apply to
+  every mount source of the plan immediately before each runtime create.
+- **No fallback to the old mount.** A runtime or layout that cannot express
+  the plan refuses before any agent starts, with an error naming the
+  runtime or layout. A linked checkout never receives a writable mount of
+  the whole common directory. Docker Sandboxes cannot nest mounts and refuses a
+  checkout whose Git common directory would be writable in the guest. A
+  Windows host cannot spell a linked worktree's host-absolute Git path in a
+  Linux guest: Default workflow agents there keep running without Git
+  metadata (nothing is exposed), and named-project linked checkouts stay
+  refused.
+- **Reuse.** The plan has a version and an identity digest, carried as a
+  container label and in persisted launch records. A container or record
+  without the current identity is never reused or resumed: the launch
+  refuses and names stopping or recreating the owned container. The
+  checkout is retained and no Git metadata is migrated or repaired. For a
+  main checkout the identity includes the registry directory's on-disk
+  identity, so a container whose registry mount no longer matches the
+  host's registry is recreated at its next launch.
+
+### Last-resort hiding
+
+Hiding sibling registrations from the guest (an empty read-only directory
+over the registry, with only the selected checkout's own administrative
+directory mounted inside it) is specified as a last resort for a runtime
+that cannot provide the live read-only view. It is **not enabled on any
+runtime**. It makes `git worktree list` incomplete and removes Git's
+knowledge that a sibling has a branch checked out, which weakens a sibling
+safeguard; enabling it for a runtime needs an explicit user decision and
+documentation of that effect. Until then such a runtime refuses. A hidden
+view never deletes or rewrites host registrations, never exposes a writable
+registry path, and never replaces the selected checkout's live Git state.
+
+### Accepted restrictions
+
+Filesystem permissions decide what a Git command may do; nothing is
+filtered by name.
+
+- `git worktree add`, `remove`, `move`, `prune`, `repair`, `lock` and
+  `unlock` that would change the shared registry or protected linkage fail
+  in the container. An agent cannot create linked worktrees of the host
+  repository. Repositories and clones the agent initializes inside its own
+  writable space, and their worktrees, are unaffected.
+- Explicit `git gc` and `git reflog expire --all` fail because they touch
+  sibling administration. Automatic maintenance after a commit or fetch
+  fails without failing the commit or fetch.
+- In a linked checkout the common directory's root is read-only, so
+  operations that lock-and-rename a root entry fail: writing repository
+  configuration (`git config`, `git remote add`, upstream tracking set by
+  `git push -u` or `git checkout -b <new> <remote>/<branch>`), deleting or
+  renaming a ref (`git branch -d`/`-m`, `git tag -d`, dropping the last
+  stash, `git fetch --prune`, `git bisect reset`) and `git pack-refs`, with
+  the default files ref format; changing a shallow boundary; initializing
+  submodules. Status, diff, log, add, reset, commit, branch creation,
+  switch, merge, rebase, stash push and apply, fetch, pull and push work
+  (`git stash pop` applies the change but cannot drop the last entry). A main
+  checkout session has none of these root restrictions.
+- For writable linked sessions, expose the selected checkout's verified
+  `.git` pointer read-only at its canonical host path too, unless the workspace
+  already uses that path. Git can then follow the backlink during pruning
+  without treating its own live registration as stale. This grants no new
+  host directory. A recursive deletion can still damage the selected
+  checkout's own writable files.
+
+### What is not guaranteed
+
+- **Shared history.** Objects and shared refs stay writable for ordinary
+  Git. An agent can corrupt or delete shared objects, branches, tags and
+  their reflogs, including a branch a sibling has checked out. This
+  protection does not isolate history.
+- **The selected checkout.** An agent can damage its own source files,
+  index, `HEAD` and operation state. Agents that share one writable
+  checkout can interfere with each other.
+- **Main checkout ref namespaces in the shared ref store.** While a linked
+  checkout is selected, the main checkout's `refs/bisect`, `refs/worktree`
+  and `refs/rewritten` are mounted read-only only if they exist at launch;
+  otherwise they live in the writable shared ref store.
+- **A registry directory the host deletes.** Host Git deletes the
+  `worktrees` directory when the last linked worktree is removed or pruned.
+  A main-checkout container that is already running then no longer covers a
+  registry the host creates afterwards; the next launch does. Linked
+  checkout containers are unaffected, because their view is read-only
+  underneath.
+- **Sibling checkouts placed inside the selected checkout's directory.**
+  Their working files and `.git` pointer are part of the writable
+  workspace. Their registrations in the registry stay protected.
+- **Nested repositories and submodules** inside the workspace are the
+  agent's writable data; only the selected repository's registry and
+  linkage are protected.
+- **Unqualified combinations.** The guarantee is claimed only for a
+  runtime, host platform and filesystem with passing registered
+  real-runtime evidence, including the guest's inability to unmount or
+  remount the protected mounts. A combination without that evidence is
+  blocked or unsupported, not protected.
+- **Host Docker access.** See below.
+
+### The `docker()` host-control grant
+
+`docker()` gives the agent the host Docker daemon. It is the one accepted
+exception to this section: an agent holding it can ask the daemon for new
+host mounts and thereby modify files outside its workspace, including other
+worktrees' Git metadata.
+
+- **Typed and closed.** `docker()` takes no arguments; a socket path or any
+  other argument is a parse error. It never becomes a directory overlay,
+  and a `dir()` overlay naming a Docker socket or control path stays
+  refused. The Docker backend's bridge (socket or named pipe, host
+  `docker` group) is unchanged; builtin, Apple Containers and Docker
+  Sandboxes have no bridge and refuse the grant.
+- **Explicit grant only.** The grant takes effect only when it is declared
+  by the caller or the trusted user: `--overlay 'docker()'` on the
+  invocation (CLI/TUI, or an API request where the retired flag was
+  accepted), `--set overlays=…`, `AWMAN_OVERLAYS`, or the user's global
+  configuration. A declaration in repository configuration, named-project
+  configuration, a workflow file (top level, step, setup or teardown), a
+  generated workflow or a squad task is a request, never a grant: without
+  an explicit grant it is ignored with a warning that names its source and
+  how to grant it. Worker leases and queued named-project jobs keep
+  refusing host Docker access. Provenance is retained through collection;
+  the effective grant is decided once and carried to launch options.
+- **Refusals on the effective grant.** A read-only workspace (flag, plan
+  mode, read-only step or engine) with an effective grant is refused before
+  any agent starts, whatever route declared it. A runtime without the
+  bridge refuses likewise. These checks read the collected effective grant,
+  not the spelling of a flag.
+- **Warning.** Before every agent execution with an effective grant (first
+  launch, workflow steps and remediation agents, leaders, audits and
+  authoring sessions, reuse of a running container, interactive and
+  noninteractive, CLI, TUI and API) awman emits once for that execution,
+  through the user-message sink (stderr on the CLI, never structured
+  stdout): `docker() gives the agent access to the host Docker daemon. It
+  can start containers with additional host mounts and modify files outside
+  this workspace, including other worktrees' Git metadata. Worktree mount
+  protection does not cover this access.` Repeated declarations produce one
+  warning; a grant from configuration is not quieter than one from a flag.
+- **Protection stays in place.** The protected Git mounts are built the
+  same with or without the grant, and no other overlay gains anything from
+  it.
+- **Retired flag.** `--allow-docker` is removed. It is answered before
+  parsing with a migration hint to `--overlay 'docker()'`; there is no
+  second code path.
+
+Implicit or unauthorized enablement, loss of provenance, a missing warning,
+a read-only or runtime refusal that can be bypassed, or a generic overlay
+obtaining the socket are security defects, not part of the accepted
+exception.
 
 ## Remote session push-back
 
@@ -947,6 +1278,14 @@ command secret or workflow-file step `env` entry of the same name, so a
 workflow cannot replace the settings that isolate the step's transport. Only
 tokens (`AWMAN_GIT_TOKEN`, `GH_TOKEN`) and the run's fixed identity are
 name-passed, keeping them out of argv and registered for output redaction.
+
+The final mount validator recognizes private publication metadata only through
+an ownership token issued by its `RemotePushGit` helper. The token retains the
+helper, pins the directory's source identity, and admits exactly one bind at
+the helper's original host path and its fixed guest path outside `/tmp`.
+Generic overlays cannot acquire
+this authority; aliases, conflicting mounts and checkout Git metadata remain
+subject to the protected-view rules.
 
 Host token tools are trusted installed programs outside Git checkouts. Known
 agent identities (including canonical paths and content hashes of configured

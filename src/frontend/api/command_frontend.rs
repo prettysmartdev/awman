@@ -1414,6 +1414,7 @@ impl WorkflowFrontend for ApiDispatchFrontend {
                     code: crate::data::fs::api_db::failure_codes::TEARDOWN_FAILED.into(),
                     message: "Teardown failed".into(),
                     step: Some(description.into()),
+                    details: None,
                 }));
                 self.phase_sender(EventSourcePhase::Main).emit(
                     EventPayload::WorkflowPhaseTransition {
@@ -1485,6 +1486,7 @@ impl WorkflowFrontend for ApiDispatchFrontend {
                         code: crate::data::fs::api_db::failure_codes::STEP_FAILED.into(),
                         message: format!("Step '{last_step}' failed"),
                         step: Some(last_step.clone()),
+                        details: None,
                     })
                 }
                 WorkflowOutcome::CompletedTeardownFailed => {
@@ -1493,6 +1495,7 @@ impl WorkflowFrontend for ApiDispatchFrontend {
                         code: crate::data::fs::api_db::failure_codes::TEARDOWN_FAILED.into(),
                         message: "Teardown failed".into(),
                         step: None,
+                        details: None,
                     })
                 }
                 WorkflowOutcome::Cancelled => Some(crate::data::fs::api_db::CommandFailure {
@@ -1505,6 +1508,7 @@ impl WorkflowFrontend for ApiDispatchFrontend {
                     code: crate::data::fs::api_db::failure_codes::CANCELLED.into(),
                     message: "cancelled".into(),
                     step: None,
+                    details: None,
                 }),
                 _ => None,
             });
@@ -1942,6 +1946,10 @@ impl AcpFrontend for ApiDispatchFrontend {
 }
 
 /// One prompted-session surface for `chat` and `exec prompt` over the API.
+impl crate::command::commands::workflow_prerequisites::NamingReviewFrontend
+    for ApiDispatchFrontend
+{
+}
 impl crate::command::launch::SessionLaunchFrontend for ApiDispatchFrontend {}
 
 /// Launch reports for every API command that starts an agent.
@@ -2039,13 +2047,13 @@ impl crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFront
         &mut self,
         report: &crate::data::workflow_prerequisites::WorkflowPrerequisiteReport,
         _next: crate::command::commands::workflow_prerequisites::PrerequisiteReportNext,
-    ) -> Result<(), CommandError> {
+    ) -> Result<crate::data::naming_review::PrerequisiteReviewDecision, CommandError> {
         self.event_bus.emit(EventPayload::WorkflowPrerequisites {
             phase: report.phase,
             report: report.clone(),
         });
         self.flush_prerequisite_messages();
-        Ok(())
+        Ok(crate::data::naming_review::PrerequisiteReviewDecision::Continue)
     }
 
     fn report_workflow_prerequisites_recheck(
@@ -2201,6 +2209,7 @@ mod phase_capture_tests {
             },
             "fixture",
             PhaseContainerWorkspace {
+                private_git: None,
                 workdir: s.work(),
                 host_env: env,
                 env: Default::default(),

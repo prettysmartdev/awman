@@ -464,6 +464,7 @@ async fn creation_and_edit_sessions_connect_agent_status_before_waiting() {
                         summary: Some("Status summary".into()),
                     },
                     global: false,
+                    project: false,
                     pull: None,
                     pull_all: false,
                     subdir: None,
@@ -2057,7 +2058,7 @@ mod linear_edit {
             .run_with_frontend(front)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("--allow-docker"), "{error}");
+        assert!(error.to_string().contains("docker()"), "{error}");
         assert!(log.draft_path().is_none(), "no draft before admission");
         assert_updates(&r, &[]);
         assert!(r.w.drafts().is_empty());

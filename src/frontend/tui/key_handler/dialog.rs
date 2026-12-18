@@ -62,6 +62,11 @@ pub(super) fn handle(app: &mut App, action: Action) {
                     return;
                 }
             }
+            // In the name editor Esc discards the field edit in progress, or
+            // (while browsing) goes back to the review as Done.
+            if dialog_router::naming_editor_escape(app) {
+                return;
+            }
             // Esc in the run-history modal walks back exactly one step: to the
             // detail modal when that is where `h` was pressed, and to the card
             // grid when the history was opened from the grid itself.

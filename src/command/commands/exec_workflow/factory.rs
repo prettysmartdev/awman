@@ -191,6 +191,10 @@ pub(crate) struct CommandLayerFactory {
     >,
 
     pub(crate) shared: SharedWorkflowFrontend,
+    /// The invocation's host-settings decisions (WI 0165): a recovery answer
+    /// for one step's agent applies to its later steps, retries and
+    /// remediation agents too.
+    pub(crate) host_settings: crate::command::launch::HostSettingsDecisions,
     pub(crate) engines: Engines,
     pub(crate) flags: Arc<ExecWorkflowCommandFlags>,
     pub(crate) cli_typed_overlays: Vec<TypedOverlay>,
@@ -234,7 +238,6 @@ pub(crate) struct CommandLayerFactory {
     pub(crate) launched: crate::command::project::worktree_guard::LaunchMarker,
     /// A Default run's linked worktree points at its repository's common Git
     /// directory; every agent step mounts it, as chat and phases do.
-    pub(crate) worktree_git_mount: Option<crate::engine::overlay::DirectorySpec>,
     /// Roots an authentication-recovery ping never resolves its executable
     /// from: the run's checkouts and every root the plan mounts
     /// ([`ping_excluded_roots`](crate::command::launch::credentials::ping_excluded_roots)).
@@ -475,11 +478,17 @@ impl CommandLayerFactory {
         };
         let admitted_definition = def.clone();
         // Compute per-step overlays by merging config/env/CLI with step-level overlays.
-        let collected = session.effective_config().collected_overlays(
+        let collected = session.effective_config().collected_overlays_from(
             self.cli_typed_overlays.clone(),
+            self.flags.overlay_source,
             self.workflow_overlays.as_deref(),
             step.overlays.as_deref(),
         )?;
+
+        crate::command::commands::launch_policy::report_docker_requests(
+            &collected.docker,
+            &mut **self.shared.lock().unwrap(),
+        );
 
         // Resolve context overlays.
         let (mut context_overlays, system_prompt) = resolve_step_context(
@@ -544,15 +553,6 @@ impl CommandLayerFactory {
         if let Some(TypedOverlay::Directory(directory)) = &self.work_item_overlay {
             command_mounts.push(directory.clone());
         }
-        if let Some(mount) = &self.worktree_git_mount {
-            // Part of the workspace: a read-only step must not commit there.
-            let mut mount = mount.clone();
-            crate::command::commands::workspace_access::restrict_to_access(
-                &mut mount,
-                workspace_access,
-            );
-            command_mounts.push(mount);
-        }
         let outputs_dir = self
             .output_dir
             .as_ref()
@@ -594,6 +594,8 @@ impl CommandLayerFactory {
             }
         }
         let mut run_opts = AgentRunOptions {
+            host_copy: None,
+            staging_cancel: Default::default(),
             workspace_plan: step_plan,
             working_dir_override: step_cwd,
             native_session: None,
@@ -704,7 +706,7 @@ impl CommandLayerFactory {
         };
         // Buffered, then replayed under one lock, so parallel steps' output
         // is never blocked behind this step's build.
-        let mut reports = crate::command::launch::BufferedLaunchReports::default();
+        let mut reports = self.shared.launch_reports();
         let instance = crate::command::launch::build_agent_gated(
             &self.engines,
             crate::command::launch::BuildRequest {
@@ -718,12 +720,17 @@ impl CommandLayerFactory {
                 step: Some(step.name.clone()),
                 facts,
                 squad: self.squad_identity.clone(),
+                host_settings: self.host_settings.clone(),
+                recovery: crate::command::launch::RecoveryContext::workflow(
+                    session,
+                    self.squad_identity.is_some() || self.flags.non_interactive,
+                ),
             },
             &self.cancel,
             &mut reports,
         )
         .await;
-        self.shared.with(|frontend| reports.replay(frontend));
+        reports.replay();
         let instance = self.gated(instance?, &step.name)?;
         let proxy =
             AgentFrontendProxy::new(self.shared.clone()).with_source(runtime.source.clone());
@@ -834,6 +841,14 @@ impl AgentExecutionFactory for CommandLayerFactory {
         // `Ok(false)` if it can't inject (inherit-stdio with no PTY) — in
         // which case we report `Ok(None)` and the engine launches a fresh
         // container.
+        if !execution.prepare_workflow_reuse()? {
+            return Ok(None);
+        }
+        if self.flags.allow_docker {
+            self.shared.lock().unwrap().write_message(
+                crate::command::commands::launch_policy::docker_warning(None),
+            );
+        }
         let mut payload = prompt.as_bytes().to_vec();
         payload.push(b'\r');
         match execution.try_inject_stdin(&payload)? {

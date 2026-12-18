@@ -329,9 +329,9 @@ awman exec prompt --agent-flag=--config --agent-flag=key=value "fix the build"
 
 `--agent-flag` replaces the [`agents.flags`](07-configuration.md#pass-extra-flags-to-an-agent) config entry for the agent the command launches; it does not add to it. In `exec workflow` it applies to the workflow's default agent (the workflow's `agent` field, else `--agent`, else config); steps that name a different agent keep that agent's configured `agents.flags`. With `--dynamic`, it also reaches the leader when the leader's agent is the selected one (`--agent`, else config).
 
-### `--allow-docker`
+### Host Docker access: `--overlay 'docker()'`
 
-Mount the host Docker socket into the container, giving the agent the ability to build and run Docker containers. See [Security & Isolation](04-security-and-isolation.md#docker-socket-access) for details on when to use this.
+`--overlay 'docker()'` (quote it) mounts the host Docker socket into the container, giving the agent the ability to build and run Docker containers. It replaces the removed `--allow-docker` flag, which now stops with a message pointing here. Granting it prints a warning: the agent can then modify files outside its workspace, including other worktrees' Git metadata. See [Security & Isolation](04-security-and-isolation.md#docker-socket-access) for details on when to use this.
 
 ### `--read-only-workspace`
 
@@ -361,7 +361,7 @@ The `--read-only-workspace` option is allowed for both `exec prompt` and
 runtime supports it by looking for `read_only_workspace` in the `capabilities`
 array returned by `GET /v1/status`; the capability is absent when the runtime
 cannot enforce a read-only workspace.
-It conflicts with `--allow-docker`, since access to the host Docker daemon
+It cannot be combined with `docker()` (from any source), since access to the host Docker daemon
 could bypass the workspace mount. Overlays exposing a runtime control socket
 or its protected parent directories are also refused, including paths reached
 through symlinks. See [API & Remote Mode](09-api-and-remote-mode.md#get-v1status)
@@ -417,18 +417,22 @@ Before launch awman prints the worktree path and branch. The session's container
 
 If there is no `origin` remote, awman warns and treats the branch as absent from the remote. A network or authentication failure while checking `origin` stops the command rather than quietly creating a new branch. awman never waits for a password or SSH prompt: SSH runs in batch mode (unless you set `GIT_SSH_COMMAND`, `GIT_SSH` or a global `core.sshCommand`), so connect to a new SSH host once outside awman to accept its host key, and use an SSH agent for keys with a passphrase. A remote that does not answer within five minutes is reported as an error. A remote-only branch in a single-branch clone gets a fetch mapping for that branch added to the remote, so its upstream works.
 
-**`--pr <number|URL|owner/repo#N>`** runs in a worktree for a GitHub pull request. For a pull request from the same repository, the worktree uses the PR's head branch just like `--branch`. A pull request from a fork, or whose head branch was deleted, gets a local `pr/<N>` branch created from GitHub's pull ref; pushes from it do not update the PR. A closed or merged PR still works, with a warning. See [GitHub Integration](10-github-integration.md#pull-requests-for---pr) for accepted formats, authentication and fork details.
+**`--pr <number|URL|owner/repo#N>`** runs in a worktree for a GitHub pull request. For a pull request from the same repository, the worktree uses the PR's head branch just like `--branch`. A pull request from a fork, or whose head branch was deleted, gets a suggested local branch such as `awman/pr-482-fix-login-timeout`, created from GitHub's pull ref; pushes from it do not update the PR. A closed or merged PR still works, with a warning. See [GitHub Integration](10-github-integration.md#pull-requests-for---pr) for accepted formats, authentication and fork details.
 
-**`--worktree <name|path>`** reuses a worktree that already exists. A bare name is looked up under `~/.awman/worktrees/`; a value containing a path separator or starting with `.` is a path, and a relative path is resolved from the directory you ran the command in. A numeric name is also tried zero-padded to four digits (`7` also tries `0007`). The worktree must belong to this repository. Nothing is fetched, checked out or merged, and a worktree with a detached HEAD runs with a warning. If the name isn't found, the error lists the directories searched and the worktrees available.
+**`--worktree <name|path>`** reuses a worktree that already exists. A bare name is the exact folder name inside this repository's directory under `~/.awman/worktrees/`; no other spelling is tried (a number is not zero-padded, and there is no search by branch or work item). A value containing a path separator or starting with `.` is a path, and a relative path is resolved from the directory you ran the command in. The worktree must belong to this repository. Nothing is fetched, checked out or merged, and a worktree with a detached HEAD runs with a warning. If the name isn't found, the error lists the directories searched and the worktrees available.
 
-Worktrees created by `--branch` and `--pr` live under `~/.awman/worktrees/<repo-name>-<hash>/`, in a directory named `br-<branch>` or `pr-<N>`. Characters in a branch name other than letters, digits, `.`, `_` and `-` become `-`, with a short hash appended so `a/b` and `a-b` never collide. Because of that hash, `--branch feature/login` creates a directory such as `br-feature-login-1a2b3c4d`, while `--branch fix-123` creates plain `br-fix-123`. Reopen one later with the directory name awman printed, for example `--worktree br-feature-login-1a2b3c4d` or `--worktree pr-482`; if you get the name wrong, the error lists the worktrees that exist.
+Worktrees created by `--branch` and `--pr` live under `~/.awman/worktrees/<repo-name>-<hash>/`. The parent folder keeps its hash so two checkouts with the same name never collide; the folder inside it is the branch's readable form, with each `/` and any other character outside letters, digits, `.`, `_` and `-` replaced by your [part separator](07-configuration.md#branch-and-worktree-names) (`-` by default). `--branch feature/login` is checked out in `feature-login`, and `--branch connor/ENG-123-fix` in `connor-ENG-123-fix`. awman prints the path and branch before launch and when the session ends, so you can reopen one with `--worktree feature-login`, the full path, or `--branch feature/login`.
+
+**Names are suggested, and you can edit them.** In the TUI and an interactive CLI, `chat` and `exec prompt` show a **Branch and worktree names** review before awman fetches, creates or builds anything: Enter accepts the names as shown, **n** opens the [names editor](05-workflows.md#branch-and-worktree-names), and Esc cancels. A branch you gave with `--branch` and a pull request's own head branch are used exactly as given and are not editable; the worktree folder can be edited, and a generated name (a fork pull request's `awman/pr-<N>-<title>` branch, or a new branch in a named project's other repositories) can be edited too. A name that is already taken is warned about and offered with a numeric suffix; awman never reuses or overwrites an existing branch or folder. With `--headless` or `--json`, no review is shown and the next free name is used.
+
+**Work created by earlier versions.** Branches and worktrees created under earlier naming (such as `br-<branch>-<hash>` or `pr-<N>` folders) are left as they are and are not found, migrated or resumed automatically. Open them with `--branch <branch>` (when the branch exists) or `--worktree <name-or-path>`, using the folder name shown by `git worktree list`.
 
 Details that apply to all three:
 
 - **Worktrees are kept.** awman never merges, discards or deletes these worktrees, and there is no prompt afterwards. When the session ends it prints `Worktree kept at <path> (<branch>).` Remove one yourself with `git worktree remove`.
 - **Already checked out is reused.** If the branch is already checked out in another worktree of this repository, awman uses that one. awman records privately that this launch is using it, so a launch that created it and then failed never removes it; if that record cannot be written, the launch is refused. If it is checked out in your main checkout, the command stops and tells you to switch that checkout to another branch or run without the flag.
 - **Reused worktrees are refreshed carefully.** awman fast-forwards a reused worktree only if it is clean and strictly behind its remote; one with uncommitted changes, local commits or diverged history is left as it is, with a warning. This also applies when another session is already running in that worktree: if its tree is clean and behind, the second launch fast-forwards it underneath the first. Use `--worktree <name>` for the second session if you want to join it without any fetch or fast-forward.
-- **A taken path is never overwritten.** If the default `br-`/`pr-` directory already exists for something else, the command stops and names it. A stale worktree registration also stops the command; run `git worktree prune` yourself after inspecting it.
+- **A taken name is never overwritten.** If the suggested folder or branch is already used by something else, awman warns and offers the next free name with a numeric suffix (`feature-login-2`) instead; it never reuses, resets or removes the other branch or folder. A stale worktree registration still stops the command; run `git worktree prune` yourself after inspecting it.
 - **Your checkout's configuration applies.** Agent, trust, repo config and overlays come from the checkout you ran the command in, not from the worktree. See [Security & Isolation](04-security-and-isolation.md#session-worktrees).
 - The repository must have at least one commit.
 
@@ -684,7 +688,7 @@ A named-project session takes its skills from **one** setup source:
 - **Project-owned setup:** `<project>/.awman/skills/`.
 - **Primary-repository setup:** one folder of the tab's primary repository, chosen as below.
 
-Selected setup skills are delivered automatically. Global and library skills are added only when you ask with [`skill()` overlays](08-overlays.md#skillname). Choosing a different primary repository for a tab also changes where its setup skills come from. awman never selects a sibling repository's skills, even when the primary has none.
+A skill is a folder holding a `SKILL.md`. Selected setup skills are delivered automatically. If the folder is missing, empty or holds only other files, the project contributes no skills and awman mounts nothing for it; add `<name>/SKILL.md` and the next launch delivers it. awman does not create `.awman/skills/` when you create or prepare a project or launch an agent. [Creating a skill](#creating-skills) makes it when it is first needed. Global and library skills are added only when you ask with [`skill()` overlays](08-overlays.md#skillname). Choosing a different primary repository for a tab also changes where its setup skills come from. awman never selects a sibling repository's skills, even when the primary has none.
 
 Skill delivery problems that awman can identify from the request and agent
 definition are refused before image preparation. A custom agent without
@@ -737,13 +741,13 @@ The choice is made for each launched agent, so two agents in one project can use
 awman config set skills.setupDir .agents/skills --project Payments
 ```
 
-If several of these folders exist, awman uses the first and warns about the others. A folder that is a symlink (or is reached through one) is never followed: awman warns and tries the next. If nothing matches but the repository has skills in another well-known folder (for example only `.claude/skills` when you launch `codex`), awman warns you so the skills are not dropped silently. If there is no skill folder at all, the session simply has no setup skills.
+The first folder that exists is selected, even if it is empty: awman does not move on to a later one. Skills in the other folders are not delivered, and their presence alone produces no warning. A folder that is a symlink (or is reached through one) is never followed: awman says so and tries the next. It also tells you when the folder named by `skills.setupDir` does not exist. If there is no skill folder at all, the session has no setup skills.
 
-**Queued project jobs.** If the selected setup skill folder exists, awman refuses to queue the job. If it appears while the job is waiting, awman refuses to start it. A folder the agent can discover elsewhere in a repository only triggers a warning.
+**Queued project jobs.** If the selected setup skill folder exists, awman refuses to queue the job. If it appears while the job is waiting, awman refuses to start it. A folder the agent can discover elsewhere in a repository never causes a refusal.
 
 #### Repository folders stay visible
 
-When delivering skills for a launch, awman leaves repository skill folders visible and unchanged. Each repository is mounted as it is, so an agent may discover skills there by itself, including in sibling repositories and in folders between a repository root and the working directory. awman cannot control which copy an agent prefers. It [warns you](#skill-collisions-and-warnings) about the folders it finds and starts the agent. Authoring commands such as `new skill` still create files in the selected setup folder.
+When delivering skills for a launch, awman leaves repository skill folders visible and unchanged. Each repository is mounted as it is, so an agent may discover skills there by itself, including in sibling repositories and in folders between a repository root and the working directory. awman cannot control which copy an agent prefers. When a skill awman delivers has the same name as one in such a folder, awman [reports the overlap](#skill-collisions-and-warnings) and starts the agent. A repository folder on its own, with no shared name, is not reported. Authoring commands such as `new skill` still create files in the selected setup folder.
 
 Built-in agents cannot use ACP in a named project. [Custom agents](#which-agents-work-in-a-project) can use it when their definition supports the required directory and project-description delivery. Docker Sandboxes do not support named-project launches.
 
@@ -772,6 +776,9 @@ Keep custom helper files within the supported customization directories, or
 provide them with an explicit directory overlay. Unsafe or oversized selected
 configuration fails the launch with the affected settings path; awman does not
 drop that configuration or fall back to mounting the live host directory.
+Each agent's settings directory is copied up to a limit of **128 MiB and
+5,000 files and folders** by default. A directory over the limit is never
+partly copied; see [When host settings are too large](#when-host-settings-are-too-large).
 Secure host-settings copying currently requires Unix. On Windows, an existing
 host settings directory is refused; missing settings start empty. Cursor's
 no-host-seed behavior is unchanged.
@@ -810,7 +817,7 @@ A launch that cannot work stops before the agent starts: `agent <name> cannot ac
 
 ### Planning, read-only runs and worktrees
 
-- **`--plan` is also read-only in a project.** Every repository, the project folder and the project and repository contexts are mounted read-only. This differs from the Default project, and means `--plan` cannot be combined with `--allow-docker`.
+- **`--plan` is also read-only in a project.** Every repository, the project folder and the project and repository contexts are mounted read-only. This differs from the Default project, and means `--plan` cannot be combined with `docker()`.
 - **`--read-only-workspace`** applies the same read-only mounts.
 - **`--branch`, `--pr` and `--worktree`** select the branch or worktree for the **primary** repository. Every other repository gets a new session worktree on its own branch, mounted at its usual `/workspace/repos/<slug>` path. awman keeps them all after the session. Every repository must be a Git repository: a plain directory stops the command with `writable plain-directory binding <slug> cannot be isolated`.
 
@@ -908,7 +915,7 @@ Interactive agents clarify the request with you as needed. Choose the starting b
 - **A brief.** Give `--prompt "..."` describing the change.
 - **`--amend`.** The agent reviews the artifact against the available evidence and corrects what has drifted. For a spec that is the code that was written; for a workflow, the commands and files it references; for a skill, the behavior it describes; for an agent definition, the settings it declares. It keeps what it can verify, records what was intended, and reports what it cannot determine instead of guessing. `--amend --headless` can run without `--prompt`; any other headless edit needs one.
 
-The agent launch flags (`--agent`, `--model`, `--overlay`, `--agent-flag`, `--auto`, `--yolo`, `--allow-docker`) work as they do for `chat`. `--json` prints the outcome as JSON and implies `--headless`.
+The agent launch flags (`--agent`, `--model`, `--overlay`, `--agent-flag`, `--auto`, `--yolo`) work as they do for `chat`. `--json` prints the outcome as JSON and implies `--headless`.
 
 Headless authoring and editing use piped output. Interactive sessions use the
 agent terminal; both wait for final output before returning to awman.
@@ -950,12 +957,14 @@ Editing a custom agent definition does not approve or run it. After a change, aw
 
 ## Skill collisions and warnings
 
-awman delivers one skill per name. Your agent may also discover skills in repository folders that awman did not choose. **A skill collision never stops a launch and never changes a command's exit code.** awman warns you and carries on. This applies to Default and project sessions, workflows, squad tasks and worker jobs.
+A collision is two different sources holding a skill with the same name, such as a delivered `review` and a `review` in a repository folder your agent scans. The name is the skill's folder name. A skill folder that merely exists, is empty, or holds differently named skills is not a collision.
 
-Warnings appear before the agent starts: in the TUI status log, on standard error from the command line, and as warning messages over the API. Each one is reported once per launch, so a workflow or squad can repeat it for each agent it starts. A warning names the skills or folders, their sources and full paths, which one wins, and what to change. It never includes file contents.
+**A skill collision never blocks or delays a launch, never asks for approval and never changes a command's exit code.** This applies to Default and project sessions, workflows, squad tasks and worker jobs.
+
+Each agent launch produces at most one collision warning, starting `skill collision:`, that lists every shared name with its sources, repositories and full paths, which copy wins, and what to change. It appears before the agent starts: in the TUI status log, on standard error from the command line, and as a warning message over the API. A workflow or squad can show it again for each agent it starts. It never includes file contents. When there are several groups, they are numbered:
 
 ```
-skill collision: skill 'review' (overlay skill(review), /home/you/.awman/skills/review) and skill 'review' (agent settings for pi, /home/you/.pi/agent/skills/review): the overlay skill(review) wins for this session. To resolve: rename or remove one of the two skills, or change the skill(review) overlay.
+skill collision: [1/2] skill 'deploy' in selected setup (/home/you/payments/.awman/skills/deploy) and repository discovery in web (/home/you/web/.agents/skills/deploy): the agent's own precedence decides. To resolve: rename or remove one of the two skills. [2/2] skill 'review' in overlay skill(review) (/home/you/.awman/skills/review) and agent settings for claude (/home/you/.claude/skills/review): the overlay skill(review) wins for this session. To resolve: rename or remove one of the two skills, or change the skill(review) overlay.
 ```
 
 ### Which skill wins
@@ -969,19 +978,27 @@ When two skills that awman delivers share a name, the first of these applies:
 
 A skill awman delivers also replaces a same-named skill in the agent's own skills folder for that session. Your files on the host are not changed.
 
-A skill in a **repository** folder is different: the agent's own rules decide whether it or the delivered skill is used, and the warning says so. In a Default session you are only warned about repository folders that contain a name you requested with `skill()`. In a project session you are also told about other skill folders the agent could discover.
+A skill in a **repository** folder is different: the agent's own rules decide whether it or the delivered skill is used, and the warning says so. Only names that awman also delivers are compared, in Default and project sessions alike.
 
-### Resolving a warning
+### Resolving a collision
 
-| The warning is about | What to do |
+| The collision is with | What to do |
 |---|---|
-| Two skills with one name | Rename or remove one, or change which you request with `skill()` |
-| A skill in your agent's settings folder | Rename or remove one of the two, or drop the `skill()` overlay |
-| More than one setup folder, a missing `skills.setupDir` folder, or skills in a folder awman does not use | Set [`skills.setupDir`](07-configuration.md#project-skills) to the folder you want, or remove the other folder |
-| A skill folder the agent may discover in a repository | Rename or remove a skill, or set `skills.setupDir` if it is in the primary repository |
-| A custom agent with no declared folders | Add [`repo_skill_discovery`](15-custom-agents.md#settings) to its definition |
-| A folder that is a link or cannot be read | Replace the link with a real directory, or point `skills.setupDir` elsewhere |
-| An agent with no skills directory | Add `skills_dir` to the [custom agent definition](15-custom-agents.md#settings) |
+| Another skill awman delivers | Rename or remove one, or change which you request with `skill()` |
+| A skill in your agent's settings folder | Rename or remove one of the two, or change the `skill()` overlay |
+| A skill in a repository folder | Rename or remove one of the two. With primary-repository setup, you can instead point [`skills.setupDir`](07-configuration.md#project-skills) at a folder in the primary repository |
+| A custom agent's repository folder | Also check [`repo_skill_discovery`](15-custom-agents.md#settings) in its definition |
+
+### Other skill warnings
+
+These are separate messages, without the `skill collision:` prefix, and do not block a launch either:
+
+| The message says | What to do |
+|---|---|
+| The `skills.setupDir` folder does not exist | Create it, or change the setting |
+| A folder is a link or cannot be read | Replace the link with a real directory, or choose another folder |
+| A repository folder could not be fully listed, so overlaps with it may be missed | Optional: reduce its entries or fix its permissions |
+| Setup skills are not delivered because the agent has no skills directory | Add `skills_dir` to the [custom agent definition](15-custom-agents.md#settings) |
 
 ---
 
@@ -1002,7 +1019,8 @@ In a named project tab with primary-repository setup, they are saved in the
 [setup folder selected](#which-repository-folder-is-used) for the authoring agent;
 if none exists yet, awman creates `skills.setupDir` when set, otherwise the first
 folder that agent scans, otherwise `.agents/skills`. With project-owned setup they
-go in `<project>/.awman/skills/`. Creation refuses
+go in `<project>/.awman/skills/`. In every case awman creates the folders only when
+you create a skill. Creation refuses
 an existing target. The seed includes YAML `name` and `description` frontmatter;
 the agent follows the [Agent Skills specification](https://agentskills.io/specification)
 and keeps supporting resources inside the selected directory.
@@ -1010,6 +1028,34 @@ and keeps supporting resources inside the selected directory.
 The summary is multi-line: **Ctrl+Enter** submits in the TUI; a blank line or
 **Ctrl-D** ends CLI input. `--title` and `--prompt` supply these answers for
 headless or JSON sessions. `--json` implies headless mode.
+
+### Project skills
+
+In a project tab, `--project` says that the skill must belong to the current
+project's own settings:
+
+```
+new skill --project
+new skill --project --headless --title "review-changes" --prompt "Describe the project's review conventions"
+```
+
+The skill is written to `<project>/.awman/skills/<name>/SKILL.md`, and later
+launches in the project deliver it read-only. The flag takes no value. It is not
+the `--project <name>` option other commands use to choose a project, so
+`new skill` cannot select one: run it in the TUI command box of a
+[project tab](02-using-the-tui.md#tabs-in-a-project). It needs project-owned
+setup.
+
+It stops before asking any questions or starting anything when:
+
+- **There is no current project,** including when run from your shell:
+  `new skill --project requires a current named project with project-owned settings; open such a project, or omit --project for ordinary skill authoring`.
+- **The project uses primary-repository setup:**
+  `new skill --project requires project-owned settings; the current setup source is primary repository <path>. Omit --project to author in the selected primary repository, or use a project with project-owned settings`.
+
+`--project` cannot be combined with `--global`, `--pull`, `--pull-all` or
+`--subdir`. As with any new skill, an existing name is refused, and a read-only
+workspace stops authoring.
 
 ### Global skills
 
@@ -1102,6 +1148,7 @@ Mount a pulled library with `skill(<library>)`, or one skill from it with `skill
 | `--json` | Print the outcome as JSON; implies headless mode |
 | `--yolo` | Use the agent's configured most-permissive mode |
 | `--global` | Write to `~/.awman/skills/<name>/` instead of the current repo |
+| `--project` | Write to the current project's own skills folder ([project tabs](#project-skills) with project-owned setup) |
 | `--pull <repo>` | Pull a GitHub skills library, or refresh one by its short name |
 | `--pull-all` | Refresh every previously-pulled skills library |
 | `--subdir <path>` | Use a different relative folder inside the pulled repository instead of `skills/` |
@@ -1233,9 +1280,55 @@ The token value is never shown in displayed container commands; the mounted `~/.
 
 `env()` overlays pass named host variables into the agent container. Automatically delivered host settings use private copies; changes inside the container are discarded when the execution ends. Account credentials in those copies remain secrets. Explicit directory overlays have their own mount permissions.
 
-awman never follows or copies links when it makes these copies. If a selected entry in an agent's host settings directory is a symbolic link, a special file or a hard link, or the directory has too many entries or is too large, the launch is refused before the container starts. The error names the entry and the fix: replace a link with a regular file (for example, copy the link target in its place) or remove it, or remove unneeded files from an oversized directory, then retry. A settings file that the host agent rewrites while awman copies it, such as `~/.claude.json`, is read again a few times before awman gives up and asks you to retry once that program is idle.
+awman never follows or copies links when it makes these copies. If a selected entry in an agent's host settings directory is a symbolic link, a special file or a hard link, the launch is refused before the container starts. The error names the entry and the fix: replace a link with a regular file (for example, copy the link target in its place) or remove it, then retry. A directory over the copy limits is handled separately; see [When host settings are too large](#when-host-settings-are-too-large). A settings file that the host agent rewrites while awman copies it, such as `~/.claude.json`, is read again a few times before awman gives up and asks you to retry once that program is idle.
 
 For Codex container launches, awman sets `CODEX_SQLITE_HOME` and a `sqlite_home` CLI override to the private directory, so a host `config.toml` setting cannot redirect the database outside that directory. The directory is removed after the container or microVM exits. File-backed `auth.json` is also copied separately for each execution; session changes do not update host credentials.
+
+### When host settings are too large
+
+awman copies an agent's selected host settings into every session and never copies part of them. Each settings directory (for example `~/.codex` or `~/.claude`) has a **byte limit, 128 MiB by default**, and an **entry limit, 5,000 files and folders by default**. The same limits, refusal and recovery apply to every built-in and [custom agent](15-custom-agents.md#host-settings-copy-limits-and-exclusions). Plugin caches and other large folders count when the agent's selection includes them, so a directory that grows over time can eventually cross a limit.
+
+A launch over a limit stops before any agent starts. The message names the agent, the settings directory, which limit was crossed, the key and layer that set it, and the commands that fix it. The path where counting stopped is context only; it is not necessarily the cause. In the TUI, in the interactive CLI and in a CLI relayed through the daemon, awman instead opens a recovery question and continues your command from the same point once you choose. Your task, flags and options are kept.
+
+| Key | Choice |
+|---|---|
+| `s` | Show what uses the space, one folder level at a time, largest first |
+| `l` | Change the byte and entry limits (a complete measurement adds 25% headroom before rounding, a partial measurement suggests doubling the exceeded limit, both capped at the allowed maximum) |
+| `x` | Choose paths to leave out of the copy |
+| `o` | Retry once with these changes, writing nothing (offered when there are changes) |
+| `v` | Save for this agent and retry (offered when there are changes and a file you may write) |
+| `r` | Retry without changes |
+| Esc | Cancel the launch (exit 130); nothing is written |
+
+Nothing is chosen for you: no path is preselected, and awman never raises a limit by itself. A second failure after a retry returns to the overview, says the retry was refused too, and shows the new figures with your changes kept.
+
+During a slow size check, Esc stops measuring and returns to the overview with the counts so far. Ctrl-C cancels the launch.
+
+An empty answer to a limit question keeps the current value, also after a mistyped one. A path to leave out can be typed as the views show it, such as `~/.codex/plugins/cache/`. On the save review, Enter saves and `n` or Esc goes back without writing.
+
+**One launch or saved.** `o` applies your changes to this launch, and to later steps of the same command, and writes nothing. `v` asks where to save: the global file, this repository, or the named project, each with its file path, and shows the exact keys before writing. Only that agent's `agents.hostSettings.overrides.<agent>` keys are written. A scope a higher layer overrides is offered as `overridden by <layer>`, and the retry uses your chosen values. The higher layer still wins on future commands. A project with project-owned setup has no repository choice. A saved value applies to every later launch in its scope, so choose the narrowest one that fits. See [Host settings limits](07-configuration.md#host-settings-limits) for keys and precedence.
+
+**Leaving paths out.** An excluded path is not copied into the session. Only paths you exclude are omitted, and nothing is deleted from your computer. Excluded paths may hold plugins, credentials or permission rules, and awman cannot tell which: leaving them out can remove plugins or sign-in from the session, or restrictions your host agent normally enforces there. An exclusion never removes awman's own launch-policy checks. Prefer excluding what you know is a regenerable cache.
+
+**Cost of raising a limit.** Selected settings are copied for each launch of that agent, for each settings directory, and removed when the session ends. Larger copies take longer to start and need temporary disk space for each running session. For agents with multiple settings roots, recovery shows their combined file-byte budget and the sum of observed sizes; observations remain lower bounds when other roots are unmeasured. Generated files and temporary overhead need additional space. Excluding a cache is usually cheaper than a bigger limit.
+
+```sh
+# One launch, built-in agent: raise the limit
+awman exec prompt "update the changelog" --agent codex \
+  --set agents.hostSettings.overrides.codex.maxBytes=256MiB
+
+# One launch: leave a cache out (this list replaces any saved list)
+awman chat --agent claude \
+  --set agents.hostSettings.overrides.claude.exclude=.claude/plugins/cache
+
+# Save the same choices
+awman config set agents.hostSettings.overrides.codex.maxBytes 256MiB
+awman config set agents.hostSettings.overrides.claude.exclude .claude/plugins/cache
+```
+
+Some users reported getting past this error by deleting a plugin cache directory on the host. That is a reported workaround, not a guaranteed safe repair: the directory may hold plugins your agent expects, and awman does not recommend deleting host files. Excluding the path leaves your host files untouched.
+
+In unattended runs (`--headless`, `--json`, the API, workers, squad runs and queued jobs) awman never asks: the launch fails with exit code 2 and the commands to fix it. See [Host settings copy limits in automation](09-api-and-remote-mode.md#host-settings-copy-limits-in-automation). `--yes`, yolo and auto-approval never raise a limit or exclude a path.
 
 ### Host settings injection
 

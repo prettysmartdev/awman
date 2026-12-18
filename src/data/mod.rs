@@ -14,6 +14,7 @@ pub mod ci_poll_event;
 pub mod clock;
 // `command_status::CommandStatus` (API command rows) is not re-exported here;
 // `data::InvocationStatus` names the in-memory session command status.
+pub mod checkout_allocation;
 pub mod checkout_paths;
 pub mod command_status;
 pub mod config;
@@ -22,6 +23,7 @@ pub mod dynamic_workflow_assets;
 pub mod error;
 pub mod execution_event;
 pub mod fs;
+pub mod git_layout;
 pub mod ids;
 pub mod image_build_lock;
 pub mod image_build_state;
@@ -33,6 +35,7 @@ pub mod jsonc;
 pub mod merge_fix_prompt;
 pub mod message;
 pub mod mount_authority;
+pub mod naming_review;
 pub mod network;
 pub mod oci_cache;
 pub mod oci_identity;
@@ -115,3 +118,6 @@ pub mod automation_store;
 pub mod project;
 
 pub mod skill_warning;
+
+pub mod host_settings_recovery;
+pub mod host_settings_report;

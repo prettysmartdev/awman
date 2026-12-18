@@ -1003,6 +1003,7 @@ mod dynamic_flag_tests {
         ExecWorkflowCommandFlags {
             prerequisites: Default::default(),
             squad_task_prerequisites: None,
+            overlay_source: crate::data::config::overlays::OverlaySource::Cli,
             workflow: None,
             work_item: work_item.map(str::to_string),
             non_interactive: true,

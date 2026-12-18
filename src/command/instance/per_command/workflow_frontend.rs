@@ -367,9 +367,9 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         Ok(self.pick_from_keyed_prompt(&prompts::confirm_resume(mismatch))?)
     }
 
-    /// A TUI always has a user in front of it.
+    /// Explicit headless/JSON mode cannot open an interactive repair dialog.
     fn supports_interactive_recovery(&self) -> bool {
-        !self.is_headless_cli()
+        !self.is_headless_invocation()
     }
 
     fn on_phase_step_started(&mut self, kind: PhaseKind, description: &str) {

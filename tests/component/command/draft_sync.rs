@@ -1076,8 +1076,9 @@ mod linear_sync {
             }
         }
         async fn provider_warning(&mut self) -> String {
-            // Stable-read refusals and provider failures share the event stream.
-            // Keep read warnings observable while waiting for this boundary.
+            // The poller can meet an in-place fixture edit before the provider
+            // responds. Retain that read warning, then wait for the response
+            // this journey asserts, within one bounded deadline.
             tokio::time::timeout(LIMIT, async {
                 loop {
                     let warning = self.warning().await;
@@ -1197,8 +1198,6 @@ mod linear_sync {
         f.api
             .script("AwmanIssueUpdate", Reply::Json(503, json!({})));
         f.edit("First version");
-        // A poll can meet the fixture's in-place edit. Its recoverable read
-        // warning is not the provider response this boundary waits for.
         let warning = f.provider_warning().await;
         assert!(warning.contains("rate limit"), "{warning}");
         let limited_at = tokio::time::Instant::now();
@@ -1251,7 +1250,8 @@ mod linear_sync {
         .await;
         std::fs::remove_dir(&f.path).unwrap();
         f.edit("Retry me");
-        assert!(f.provider_warning().await.contains("Draft upload failed"));
+        let warning = f.provider_warning().await;
+        assert!(warning.contains("Draft upload failed"), "{warning}");
         f.wait_updates(2).await;
         let outcome = f
             .running

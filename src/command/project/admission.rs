@@ -1,6 +1,7 @@
 //! Target-owned issue, one-shot enqueue and worker revalidation. Only owner-local
 //! callers are currently supported: API-key adoption is explicitly refused.
 use super::session::{BindingAuthorizer, ProjectSessionBinder};
+use crate::command::launch::{host_settings_recovery::CancelFlag, off_executor};
 use crate::command::worker::project::{admit, resume, AdmittedProjectJob};
 use crate::command::{
     daemon_api::worker::WorkerApi,
@@ -18,6 +19,7 @@ use crate::data::{
     },
     session::{AgentName, Session, SessionOpenOptions},
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub mod queue;
 
@@ -90,14 +92,21 @@ impl ProjectAdmissions {
         }
         let engines = target_engines(api);
         let policy = target_policy(api);
-        let seed = target_seed(
-            &engines,
-            &policy,
-            project,
-            request.primary,
-            request.subdir.clone(),
-        )?;
-        self.issue_prepared(&seed, &engines, &policy, request)
+        let admissions = Self::new(self.caller.clone());
+        // Dropping the request also cancels the blocking settings scan.
+        let guard = CancelFlag::linked(None);
+        let cancelled = guard.flag.clone();
+        off_executor(move || {
+            let seed = target_seed(
+                &engines,
+                &policy,
+                project,
+                request.primary,
+                request.subdir.clone(),
+            )?;
+            admissions.issue_prepared(&seed, &engines, &policy, request, &cancelled)
+        })
+        .await
     }
     /// Images are required to have completed target preparation (e.g. ready).
     /// Inspection is synchronous and never falls back to a mutable tag at launch.
@@ -107,6 +116,7 @@ impl ProjectAdmissions {
         engines: &Engines,
         policy: &SessionCreatePolicy,
         request: ProjectAdmissionRequest,
+        cancelled: &AtomicBool,
     ) -> Result<ProjectAdmissionResponse, CommandError> {
         use ring::rand::{SecureRandom, SystemRandom};
         self.owner()?;
@@ -128,7 +138,7 @@ impl ProjectAdmissions {
                 .map(AgentName::new)
                 .collect::<Result<Vec<_>, _>>()?
         };
-        supported_delivery(seed, engines, &names)?;
+        supported_delivery(seed, engines, &names, cancelled)?;
         let admitted = admit(
             seed,
             &reference,
@@ -168,6 +178,9 @@ impl ProjectAdmissions {
             snapshot_version: record.version,
             expires_at: record.unstarted_expiry(),
         };
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(CommandError::Aborted);
+        }
         store.issue(record).map_err(storage)?;
         Ok(response)
     }
@@ -244,7 +257,13 @@ impl ProjectAdmissions {
         }
         let engines = target_engines(api);
         let policy = target_policy(api);
-        let _verified = verify(&seed, &engines, &policy, &record)?;
+        let guard = CancelFlag::linked(None);
+        let cancelled = guard.flag.clone();
+        let (record, _verified) = off_executor(move || {
+            let verified = verify(&seed, &engines, &policy, &record, &cancelled)?;
+            Ok((record, verified))
+        })
+        .await?;
         let command_id = crate::data::ids::CommandId::new().to_string();
         let args = vec!["--".to_owned(), request.prompt];
         let args_json =
@@ -304,7 +323,11 @@ fn supported_delivery(
     seed: &Session,
     engines: &Engines,
     names: &[AgentName],
+    cancelled: &AtomicBool,
 ) -> Result<(), CommandError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(CommandError::Aborted);
+    }
     let pin = seed.project().ok_or(CommandError::ProjectPlanMissing)?;
     // Prompt jobs select a single agent. Workflow pools require a frozen
     // workflow graph and are refused until that delivery is implemented.
@@ -322,7 +345,8 @@ fn supported_delivery(
     let overlays = seed
         .effective_config()
         .collected_overlays(Vec::new(), None, None)?;
-    if !overlays.directories.is_empty()
+    if overlays.docker.effective()
+        || !overlays.directories.is_empty()
         || !overlays.env_passthrough.is_empty()
         || overlays.include_all_skills
         || !overlays.named_skills.is_empty()
@@ -352,7 +376,21 @@ fn supported_delivery(
         // configuration. Any seeded content still needs frozen delivery.
         if engines
             .overlay_engine
-            .delivers_project_host_settings(agent, &definition)?
+            .delivers_project_host_settings(
+                agent,
+                &definition,
+                engines
+                    .overlay_engine
+                    .host_copy_policy(&seed.effective_config(), agent, &definition)?
+                    .as_ref(),
+                cancelled,
+            )
+            .map_err(|error| match error {
+                crate::engine::error::EngineError::HostSettingsCopyCancelled => {
+                    CommandError::Aborted
+                }
+                error => error.into(),
+            })?
         {
             return Err(CommandError::Project(ProjectOpErrorData {
                 code: ProjectErrorCode::ProjectAdmissionUnsupported,
@@ -441,6 +479,7 @@ fn verify(
     engines: &Engines,
     policy: &SessionCreatePolicy,
     record: &AdmissionRecord,
+    cancelled: &AtomicBool,
 ) -> Result<AdmittedProjectJob, CommandError> {
     let snapshot = ProjectRunStore::from_env(seed.env())?.load(record.binding.run_id)?;
     if snapshot.project_id() != record.binding.project_id
@@ -472,7 +511,7 @@ fn verify(
         Some(snapshot.pin().primary),
         snapshot.pin().subdir.clone(),
     )?;
-    supported_delivery(&fresh, engines, &agents)?;
+    supported_delivery(&fresh, engines, &agents, cancelled)?;
     resume(
         &fresh,
         &job,
@@ -495,6 +534,7 @@ pub fn dequeue(
     engines: &Engines,
     policy: &SessionCreatePolicy,
     command: &CommandRecord,
+    cancelled: &AtomicBool,
 ) -> Result<Option<AdmittedProjectJob>, CommandError> {
     let store = AdmissionStore::from_env(seed.env())?;
     let Some(stored) = store.for_job(&command.id).map_err(storage)? else {
@@ -509,7 +549,10 @@ pub fn dequeue(
     {
         return Err(refusal(AdmissionRefusal::Unauthorized));
     }
-    let mut admitted = verify(seed, engines, policy, &stored.record)?;
+    let mut admitted = verify(seed, engines, policy, &stored.record, cancelled)?;
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(CommandError::Aborted);
+    }
     store
         .start(
             &stored.record.binding,
@@ -525,6 +568,7 @@ pub fn check_launch(
     session: &Session,
     engines: &Engines,
     binding: &AdmissionBinding,
+    cancelled: &AtomicBool,
 ) -> Result<(), CommandError> {
     let store = AdmissionStore::from_env(session.env())?;
     if binding.target != store.target().map_err(storage)? || binding.caller != OWNER_CALLER {
@@ -571,7 +615,13 @@ pub fn check_launch(
         )
         .map_err(storage)?
         .ok_or_else(|| refusal(AdmissionRefusal::Unknown))?;
-    let _verified = verify(session, &current_engines, &policy, &stored.record)?;
+    let _verified = verify(
+        session,
+        &current_engines,
+        &policy,
+        &stored.record,
+        cancelled,
+    )?;
     let snapshot = ProjectRunStore::from_env(session.env())?.load(binding.run_id)?;
     let reference = snapshot.pin().launch_ref(snapshot.run_id().to_string());
     let project_store = ProjectStore::from_env(session.env())?;

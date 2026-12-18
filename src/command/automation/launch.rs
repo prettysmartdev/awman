@@ -196,6 +196,7 @@ impl ForegroundRecord {
                     code: f.code.clone(),
                     message: f.message.clone(),
                     step: None,
+                    details: None,
                 }),
             outcome: Some(if finished.cancelled {
                 crate::data::execution_event::CommandStatusKind::Cancelled
