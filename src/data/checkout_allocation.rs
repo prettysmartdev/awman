@@ -91,7 +91,8 @@ pub struct CheckoutAllocation {
     pub branch_origin: NameOrigin,
     /// True when this allocation created the branch (cleanup may delete only then).
     pub branch_created: bool,
-    /// Canonical worktree path (`<repository parent>/<leaf>`) and its leaf.
+    /// Resolved worktree path (`<repository parent>/<leaf>`) in the host's
+    /// Git-compatible spelling, and its leaf.
     pub worktree_path: PathBuf,
     pub leaf: String,
     pub leaf_origin: NameOrigin,

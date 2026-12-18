@@ -2379,6 +2379,10 @@ mod checkout_allocation {
         assert_eq!(created.base_commit, head);
         assert_eq!(
             created.path,
+            g.worktree_leaf_path(repo.path(), &name.leaf).unwrap()
+        );
+        assert_eq!(
+            created.path.canonicalize().unwrap(),
             parent(&sandbox, &repo)
                 .canonicalize()
                 .unwrap()

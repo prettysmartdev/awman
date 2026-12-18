@@ -251,8 +251,8 @@ fn forget_removed_checkout(
     if worktree.path.try_exists().unwrap_or(true) {
         return Ok(());
     }
-    // Records hold the canonical path; the removed leaf can no longer be
-    // canonicalized, so canonicalize its parent.
+    // The removed leaf can no longer be canonicalized, so resolve its parent
+    // and retain the same host spelling used by allocation records.
     let path = match (worktree.path.parent(), worktree.path.file_name()) {
         (Some(parent), Some(name)) => parent
             .canonicalize()
@@ -260,6 +260,7 @@ fn forget_removed_checkout(
             .unwrap_or_else(|_| worktree.path.clone()),
         _ => worktree.path.clone(),
     };
+    let path = crate::data::mount_authority::session_spelling(&path, &worktree.path);
     match git.try_branch_exists(&worktree.repo_root, &worktree.branch) {
         Ok(false) => store.remove_completed_checkout(&lock, &repo_root, &path, &worktree.branch)?,
         // The kept branch existed before this attempt (an explicit or

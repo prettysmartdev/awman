@@ -38,6 +38,7 @@ use crate::data::checkout_paths::{
     generate_checkout_name, repo_key, suffixed_name, GeneratedCheckoutName, NameOrdinal,
     NamingPolicy, NamingRequest, WorktreeLeaf, WorktreePaths,
 };
+use crate::data::mount_authority::session_spelling;
 use crate::engine::error::EngineError;
 
 /// How many times unattended allocation re-plans after a proven collision race.
@@ -147,7 +148,7 @@ pub enum BranchMode<'a> {
 /// A worktree created by [`GitEngine::create_checkout_exclusive`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatedCheckout {
-    /// Canonical worktree path.
+    /// Resolved worktree path in the host's Git-compatible spelling.
     pub path: PathBuf,
     pub branch: String,
     /// True when this call created the branch.
@@ -359,7 +360,11 @@ impl GitEngine {
     ) -> Result<PathBuf, EngineError> {
         let path = self.contained_leaf_path(repo, leaf)?;
         refuse_link(&path, "worktree")?;
-        Ok(path)
+        // Keep canonical identities for containment and collision checks, but
+        // don't pass Windows verbatim paths to Git (including on later retries).
+        let paths = WorktreePaths::from_env(self.env()).map_err(EngineError::Data)?;
+        let lexical = paths.leaf_path(&self.allocation_root(repo)?, leaf);
+        Ok(session_spelling(&path, &lexical))
     }
 
     /// Containment only: an existing entry at the leaf (including a symlink) is a
@@ -750,7 +755,8 @@ impl GitEngine {
             ));
             return Err(with_leftover(error, leftover).into());
         }
-        let path = path.canonicalize().map_err(|e| EngineError::io(&path, e))?;
+        let resolved = path.canonicalize().map_err(|e| EngineError::io(&path, e))?;
+        let path = session_spelling(&resolved, &path);
         Ok(CreatedCheckout {
             path,
             branch: branch.to_string(),
