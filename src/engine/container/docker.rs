@@ -388,10 +388,8 @@ impl ContainerBackend for DockerBackend {
         &CONTAINER_CAPABILITIES
     }
 
-    // Host replacement of a mount point can expose its writable parent.
-    // Keep this capability disabled pending a qualified live layout.
     fn protected_git_view(&self) -> bool {
-        false
+        true
     }
 
     fn reattach_after_owner_exit(&self) -> bool {
@@ -705,9 +703,6 @@ pub fn validate_attach_git_protection(
         subject: subject.into(),
         checkout: checkout.clone(),
     };
-    if plans.iter().any(|plan| plan.needs_nested_protection()) {
-        return Err(mismatch());
-    }
     if plans.len() > 1 {
         let order: Vec<String> = value["Config"]["Labels"]["awman.git-protection-order"]
             .as_str()

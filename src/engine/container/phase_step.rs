@@ -27,8 +27,7 @@ pub struct PhaseStepContainerSpec<'a> {
     pub builtin_launch: Option<&'a crate::data::config::builtin_launch::BuiltinLaunchSettings>,
     /// The project's base image.
     pub image: &'a str,
-    /// The workspace, mounted read-write at its own path and used as the
-    /// working directory.
+    /// The host workspace, mounted read-write as the working directory.
     pub workdir: &'a Path,
     /// The step's resolved overlays.
     pub overlays: &'a [OverlaySpec],
@@ -59,6 +58,15 @@ impl std::fmt::Debug for PhaseStepContainerSpec<'_> {
 }
 
 impl PhaseStepContainerSpec<'_> {
+    fn guest_workdir(&self) -> &Path {
+        // A Linux guest cannot use a Windows drive path as a mount target.
+        if cfg!(windows) && self.workdir.is_absolute() {
+            Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH)
+        } else {
+            self.workdir
+        }
+    }
+
     /// The container options for this step.
     ///
     /// - The entrypoint is `sh -c <command>`, so the command is the only thing
@@ -78,7 +86,7 @@ impl PhaseStepContainerSpec<'_> {
     ///   transport.
     ///
     /// Derive the Git view from this authorized workspace immediately before
-    /// launch. Phase containers use the host path as their guest workspace.
+    /// launch. The Git plan and workspace must use the same guest path.
     pub fn protected_options(
         &self,
         env: &crate::data::config::env::EnvSnapshot,
@@ -89,7 +97,7 @@ impl PhaseStepContainerSpec<'_> {
         match git.protected_git_mounts(
             self.workdir,
             self.workdir,
-            self.workdir,
+            self.guest_workdir(),
             crate::data::workspace::WorkspaceAccess::ReadWrite,
         )? {
             Some(plan) => options.push(ContainerOption::ProtectedGit(plan)),
@@ -141,7 +149,7 @@ impl PhaseStepContainerSpec<'_> {
     }
 
     pub(crate) fn options(&self) -> Vec<ContainerOption> {
-        let workdir: PathBuf = self.workdir.to_path_buf();
+        let workdir: PathBuf = self.guest_workdir().to_path_buf();
         let mut options = vec![
             ContainerOption::Image(ImageRef::new(self.image)),
             ContainerOption::Interactive(true),
@@ -149,7 +157,7 @@ impl PhaseStepContainerSpec<'_> {
             ContainerOption::FullTranscript,
             ContainerOption::WorkingDir(workdir.clone()),
             ContainerOption::Overlay(OverlaySpec {
-                host_path: workdir.clone(),
+                host_path: self.workdir.to_path_buf(),
                 container_path: workdir,
                 permission: OverlayPermission::ReadWrite,
             }),

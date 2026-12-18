@@ -537,7 +537,7 @@ mod driver {
     /// worktrees `<work>/main-0` and `<work>/main-1`, snapshots the host
     /// metadata and judges it; this arm only launches through the production
     /// Default-workspace plan and reports:
-    ///   `REFUSED\t<kind>\t<error>` / `ACCEPTED\t<kind>` for writable views,
+    ///   `INDEX_UPDATED\t<kind>` for writable views,
     ///   `LEGACY_REFUSED\t<bool>` for a plain mount of the checkout,
     ///   `PROBE\t<name>\t<exit>` (tail in `<work>/protected-<name>.tail`),
     ///   `COHERENCE_STARTED` before the coherence guest is launched.
@@ -555,17 +555,27 @@ mod driver {
         let main = probe::main_session(&env, &main_dir);
         let linked = probe::linked_session(&main, &work.join("main-0"));
         for (kind, session) in [("main", &main), ("linked", &linked)] {
-            match probe::launch_options(
+            let script = "set -e
+                gitdir=.git
+                if test -f .git; then gitdir=$(sed -n 's/^gitdir: //p' .git); fi
+                test -s \"$gitdir/HEAD\"
+                cp \"$gitdir/index\" \"$gitdir/index.lock\"
+                mv \"$gitdir/index.lock\" \"$gitdir/index\"";
+            let options = probe::launch_options(
                 &runtime,
                 session,
                 tag,
                 WorkspaceAccess::ReadWrite,
-                "exit 0",
+                script,
                 true,
-            ) {
-                Err(error) => println!("REFUSED\t{kind}\t{error}"),
-                Ok(_) => println!("ACCEPTED\t{kind}"),
+            )
+            .map_err(|e| format!("{kind}: writable launch refused: {e}"))?;
+            let execution = probe::start(&runtime, options).map_err(|e| format!("{kind}: {e}"))?;
+            let (code, tail) = probe::finish(execution, Duration::from_secs(240)).await;
+            if code != 0 {
+                return Err(format!("{kind}: index update failed ({code}): {tail}"));
             }
+            println!("INDEX_UPDATED\t{kind}");
         }
         let mut legacy = options(tag, "awman-protected-legacy");
         legacy.overlays = vec![overlay(&main_dir, probe::WORKSPACE, true)];
@@ -647,23 +657,21 @@ mod driver {
             // WI 0155: one or more guests share a Git checkout with the host
             // while the test (the driver's parent) changes the index on the
             // host. The test owns every decision; this arm only launches the
-            // guests the plan names, over ordinary read-write bind mounts,
+            // guests the plan names, over the production Git layout,
             // and records their streams and exit codes.
             //
             // `<work>/git-index.plan`, tab-separated:
-            //   mount <host directory> <guest path>   (read-write, every guest)
+            //   checkout <host directory>            (read-write, every guest)
             //   vm    <id>             <guest working directory>
             "git-index" => {
                 let plan = std::fs::read_to_string(a.work.join("git-index.plan"))
                     .map_err(|e| format!("git-index plan: {e}"))?;
-                let mut overlays = vec![overlay(&a.scripts, "/contracts", false)];
+                let mut checkout = None;
                 let mut vms = Vec::new();
                 for line in plan.lines().filter(|line| !line.is_empty()) {
                     let fields: Vec<&str> = line.split('\t').collect();
                     match fields.as_slice() {
-                        ["mount", host, guest] => {
-                            overlays.push(overlay(Path::new(host), guest, true))
-                        }
+                        ["checkout", host] => checkout = Some(Path::new(host)),
                         ["vm", id, cwd] => vms.push((id.to_string(), cwd.to_string())),
                         _ => return Err(format!("git-index plan line: {line:?}")),
                     }
@@ -671,10 +679,38 @@ mod driver {
                 if vms.is_empty() {
                     return Err("git-index plan names no guest".into());
                 }
+                let checkout = checkout.ok_or("missing git-index checkout")?;
+                let env = Env::from_process();
+                let git = awman::engine::git::GitEngine::with_env(env.clone());
                 let mut launched = Vec::new();
                 for (id, cwd) in &vms {
-                    let mut o = options(tag, &name(&format!("git-index-{id}")));
-                    o.overlays = overlays.clone();
+                    use awman::engine::container::options::ContainerOption;
+                    let mounts = git
+                        .protected_git_mounts(
+                            checkout,
+                            checkout,
+                            Path::new(cwd),
+                            awman::data::workspace::WorkspaceAccess::ReadWrite,
+                        )
+                        .map_err(|e| e.to_string())?
+                        .ok_or("missing Git plan")?;
+                    let mut o = ResolvedContainerOptions::resolve_in(
+                        [
+                            ContainerOption::Image(ImageRef::new(tag)),
+                            ContainerOption::Overlay(overlay(checkout, cwd, true)),
+                            ContainerOption::ProtectedGit(mounts),
+                            ContainerOption::Overlay(overlay(&a.scripts, "/contracts", false)),
+                            ContainerOption::Overlay(overlay(
+                                &a.work.join("git-index-probe"),
+                                "/probe",
+                                true,
+                            )),
+                        ],
+                        &env,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    o.name = Some(ContainerName::new(name(&format!("git-index-{id}"))));
+                    o.builtin_launch = LAUNCH.get().cloned().map(Box::new);
                     o.entrypoint = Some(Entrypoint::new(["/bin/sh", "/contracts/git-index.sh"]));
                     o.working_dir = Some(cwd.into());
                     o.env_literal = vec![EnvLiteral {

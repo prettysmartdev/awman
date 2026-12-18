@@ -1183,7 +1183,7 @@ committed on it. If Git cannot delete the branch (for example, it is checked out
 in another worktree), the run stops with Git's error and the branch is left
 intact, together with the original checkout and its uncommitted files. Recreate also refuses a target that has been switched to a different branch.
 
-All runtimes refuse writable Git checkouts. Where the runtime supports read-only workspaces, agents can inspect the selected checkout and its Git history. See [Git in agent containers](04-security-and-isolation.md#git-in-agent-containers). A run saved by an older awman is not resumed into a container created before this protection: stop and remove the old container and run again (the worktree and its branch are kept).
+Docker, Apple Containers and builtin keep the selected checkout writable for staging and commits, with best-effort protection for other worktrees. See [Git in agent containers](04-security-and-isolation.md#git-in-agent-containers). A run saved by an older awman is not resumed into a container created before this protection: stop and remove the old container and run again (the worktree and its branch are kept).
 
 Host-side Git operations disable repository hooks, fsmonitor, signing, automatic maintenance and configured external content drivers (filters, diff and merge drivers). Git commands run by agents inside their containers retain their usual repository configuration.
 

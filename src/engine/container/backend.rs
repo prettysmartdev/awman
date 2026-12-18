@@ -65,12 +65,9 @@ pub(super) trait ContainerBackend: Send + Sync {
     /// `runtime::CONTAINER_CAPABILITIES`; the builtin backend has its own.
     fn capabilities(&self) -> &'static Capabilities;
 
-    /// Whether this backend enforces the protected Git view (WI 0148):
-    /// nested read-only directory and file binds over a writable parent that
-    /// the guest cannot unmount, remount or bypass through an alias. A
-    /// statement about this backend's mount implementation, never inferred
-    /// from `arbitrary_host_mounts` or read-only support. `false` (the
-    /// default) refuses any launch whose plan needs nested protection.
+    /// Whether the backend emits the plan's nested directory and file binds.
+    /// Guest privileges and host filesystem semantics limit their protection.
+    /// The default refuses launches that need nested protection.
     fn protected_git_view(&self) -> bool {
         false
     }

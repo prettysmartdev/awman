@@ -373,15 +373,14 @@ fn teardown_publication_grants_reach_phase_containers_as_literals() {
                 overlays: &grant.overlays,
                 builtin_launch: None,
             };
-            // A writable Git checkout is refused on both runtimes. Exercise the
-            // literal transport on the admitted read-only project and a plain directory.
-            assert!(matches!(
-                runtime.launch_background(&BackgroundLaunchRequest {
+            runtime
+                .launch_background(&BackgroundLaunchRequest {
                     workdir: &primary,
                     ..request
-                }),
-                Err(awman::engine::error::EngineError::ProtectedGitViewUnsupported { .. })
-            ));
+                })
+                .unwrap()
+                .kill()
+                .unwrap();
             // The named-project background container (the failing path) and
             // the single-repository one.
             runtime
@@ -402,10 +401,10 @@ fn teardown_publication_grants_reach_phase_containers_as_literals() {
                 .iter()
                 .filter(|c| c.argv.first().is_some_and(|a| a == "run"))
                 .collect();
-            // This step kind's two launches.
-            assert!(runs.len() >= 2, "{program}");
+            // The writable Git checkout, named project and plain directory.
+            assert!(runs.len() >= 3, "{program}");
             let git_dir_literal = format!("GIT_DIR={git_dir}");
-            for run in &runs[runs.len() - 2..] {
+            for run in &runs[runs.len() - 3..] {
                 let argv = &run.argv;
                 let passes = |value: &str| argv.windows(2).any(|a| a[0] == "-e" && a[1] == value);
                 assert!(passes("GIT_CONFIG_GLOBAL=/dev/null"), "{program}: {argv:?}");

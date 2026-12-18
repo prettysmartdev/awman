@@ -463,7 +463,7 @@ worktree.
 The selected checkout is mounted directly; there is one Git state. What an
 agent stages or commits is immediately what host Git sees, and no publication
 step exists. The links between the selected checkout, the main checkout and
-sibling worktrees are protected by the mount layout
+sibling worktrees receive best-effort protection from the mount layout
 (`aspec/architecture/security.md`, "Worktree Git metadata protection"). User
 interfaces state the consequences in these terms and never promise more:
 

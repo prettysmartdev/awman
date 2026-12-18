@@ -85,10 +85,9 @@ impl ContainerBackend for DeferredBackend {
     fn capabilities(&self) -> &'static Capabilities {
         &CAPABILITIES
     }
-    /// The deferred backend is always builtin, which does not (yet) enforce
-    /// the protected Git view.
+    // Match the builtin backend before initialization.
     fn protected_git_view(&self) -> bool {
-        false
+        true
     }
     fn reattach_after_owner_exit(&self) -> bool {
         false

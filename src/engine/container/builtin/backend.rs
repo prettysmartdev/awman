@@ -571,12 +571,8 @@ impl ContainerBackend for BuiltinBackend {
     fn capabilities(&self) -> &'static Capabilities {
         &CAPABILITIES
     }
-    /// Not yet qualified (WI 0148): the guest runs as root in its own VM
-    /// kernel, so a nested read-only volume it can unmount would reveal the
-    /// writable parent share. Refuse writable Git checkouts until
-    /// `guest-exec` evidence shows the guest cannot undo nested volumes.
     fn protected_git_view(&self) -> bool {
-        false
+        true
     }
     fn reattach_after_owner_exit(&self) -> bool {
         false

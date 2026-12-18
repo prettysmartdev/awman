@@ -1169,6 +1169,10 @@ metadata protection". The layering is:
   (`PROTECTED_GIT_PLAN_VERSION` is part of it). `MountedRepo` carries the
   plan for its repository; `ResolvedProjectWorkspace::validate_layout`
   admits overlaps only between mounts of one repository's own plan.
+  A writable linked checkout also exposes its read-only pointer file at
+  the verified checkout path so Git can resolve its own registration.
+  The host source is derived from the checkout root. The registration
+  never authorizes another directory.
 - **Layer 1.** `GitEngine::protected_layout` derives the layout on the host,
   reusing `validate_worktree_owner` for a linked checkout; it reads no
   guest-written pointer to choose a source and refuses an unsupported
@@ -1177,8 +1181,8 @@ metadata protection". The layering is:
   final mount-union validation (the same shape as the settings/skills
   exception), and refuses any other mount that aliases protected metadata.
   That validation runs on every backend create, read-only or not. A runtime
-  reports `AgentRuntimeEngine::protected_git_view`; it is a statement about nested
-  read-only directory and file mounts, never inferred from
+  reports `AgentRuntimeEngine::protected_git_view` when it requests nested
+  read-only directory and file mounts for best-effort protection, never inferred from
   `arbitrary_host_mounts` or `read_only_workspace`. Each backend emits the
   plan's mounts parent-first and labels the container with the plan
   identity.

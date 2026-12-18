@@ -1017,7 +1017,12 @@ that share a common directory is unchanged.
 
 ### How it is enforced
 
-The following writable layout is a candidate. All production backends refuse it until protection through host replacement and filesystem aliases is qualified. Read-only views use the existing runtime admission rules.
+Docker, Apple Containers and builtin request the following nested mounts for
+writable checkouts. Preserve live staging and commits. Isolation of other
+worktrees is best effort, including on filesystems that allow aliases, during
+host maintenance and in guests with mount privileges. Support for requesting
+the layout is distinct from proof that a particular runtime enforces it.
+Keep the read-only policy and refuse missing or invalid mount plans.
 
 - **Linked checkout.** The common Git directory is mounted read-only, as a
   live directory view, at its host-absolute path. Only these children are
@@ -1106,10 +1111,12 @@ filtered by name.
   switch, merge, rebase, stash push and apply, fetch, pull and push work
   (`git stash pop` applies the change but cannot drop the last entry). A main
   checkout session has none of these root restrictions.
-- `git worktree prune` run in a linked checkout can still remove that
-  checkout's own index and reflogs, because its back-pointer names a host
-  path the container cannot see. That is damage to the agent's own writable
-  state.
+- For writable linked sessions, expose the selected checkout's verified
+  `.git` pointer read-only at its canonical host path too, unless the workspace
+  already uses that path. Git can then follow the backlink during pruning
+  without treating its own live registration as stale. This grants no new
+  host directory. A recursive deletion can still damage the selected
+  checkout's own writable files.
 
 ### What is not guaranteed
 

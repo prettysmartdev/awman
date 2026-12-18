@@ -313,6 +313,24 @@ fn linked_writable_plan_matrix() {
     ] {
         assert_eq!(p.effective_permission(&path), want, "{}", path.display());
     }
+    let backlink = p
+        .mounts()
+        .iter()
+        .find(|m| m.role() == GitMountRole::BacklinkTarget)
+        .unwrap();
+    assert_eq!(backlink.guest(), f.sel.join(".git"));
+    assert_eq!(backlink.permission(), OverlayPermission::ReadOnly);
+    assert_eq!(backlink.kind(), GitMountKind::File);
+    #[cfg(unix)]
+    assert_eq!(
+        p.at_guest(&f.sel)
+            .unwrap()
+            .mounts()
+            .iter()
+            .filter(|m| m.host() == backlink.host())
+            .count(),
+        1
+    );
     // Pointer at the workspace, everything else at its host path.
     for m in p.mounts() {
         if m.role() == GitMountRole::CheckoutPointer {

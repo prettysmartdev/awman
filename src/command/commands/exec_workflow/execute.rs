@@ -16,7 +16,7 @@ impl Command for ExecWorkflowCommand {
     type Outcome = ExecWorkflowOutcome;
 
     async fn run_with_frontend(
-        self,
+        mut self,
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
         let collected = self.session.effective_config().collected_overlays_from(

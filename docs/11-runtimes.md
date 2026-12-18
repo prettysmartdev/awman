@@ -67,7 +67,7 @@ Apple Containers is a macOS-native runtime that runs each agent in a lightweight
 
 **Limitations:**
 - macOS only — not available on Linux or Windows. Configuring it on those platforms is an error, not a silent fallback.
-- `docker()` (host Docker socket mount) is not supported under this runtime. A writable Git checkout is refused; see [Git protection by runtime](#git-protection-by-runtime).
+- `docker()` (host Docker socket mount) is not supported under this runtime. For writable checkouts, see [Git protection by runtime](#git-protection-by-runtime).
 - Agent attach is available only while the awman process that launched the agent is still running. Once that process exits, the agent terminal cannot be reattached.
 
 **`awman ready` for Apple Containers** builds the same per-agent images used by Docker, using `container build` instead of `docker build`. Images are rebuilt when you run `awman ready --build` or when another normal ready rule schedules a build; `--no-cache` disables build cache for builds that run.
@@ -76,16 +76,16 @@ Apple Containers is a macOS-native runtime that runs each agent in a lightweight
 
 ## Git protection by runtime
 
-Agents work directly in your live checkout, and awman lays out the container's mounts so an agent cannot delete or rewrite the links between your worktrees (see [Git in agent containers](04-security-and-isolation.md#git-in-agent-containers) for what is and is not protected). Whether a runtime can build that layout:
+Docker, Apple Containers and the builtin microVM keep the selected checkout writable for ordinary Git operations. They request nested read-only mounts for the worktree registry and linkage files. The protection is best effort and depends on the host filesystem and the guest’s mount privileges. See [Git in agent containers](04-security-and-isolation.md#git-in-agent-containers) for restrictions and shared history risks.
 
-| Runtime | Writable Git checkout | Read-only workspace or non-Git folder |
+| Runtime | Writable Git checkout | Read-only workspace |
 |---|---|---|
-| Docker | Refused before any container starts | Works |
-| Apple Containers | Refused before any container starts | Works |
-| Builtin microVM | Refused before any VM starts | Works |
-| Docker Sandboxes (`sbx`) | Refused before any sandbox starts | Works where the runtime already supports it |
+| Docker | Yes | Yes |
+| Apple Containers | Yes | Yes |
+| Builtin microVM | Yes | Yes |
+| Docker Sandboxes (`sbx`) | No nested mounts available | Unsupported |
 
-Use a read-only checkout or a non-Git working directory. Writable checkout support requires a layout that protects foreign metadata through host maintenance and passes the runtime boundary tests.
+The runtime must accept the full mount plan for a writable Git checkout. If it cannot, the launch fails. Windows hosts cannot map linked worktree metadata at its host path in a Linux guest. Default workflow agents there run without that metadata, and named projects refuse linked checkouts.
 
 A container created before this protection existed is not reused: stop and remove it, then launch again. Your checkout is kept.
 

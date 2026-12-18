@@ -114,8 +114,6 @@ The `--worktree` flag on `exec workflow` runs agent sessions in an isolated Git 
 awman exec workflow path/to/workflow.toml --worktree
 ```
 
-> **Currently refused.** A worktree run mounts a writable Git checkout, and every runtime refuses writable Git checkouts at present (see [Git in agent containers](#git-in-agent-containers)). `--worktree`, `--branch` and `--pr` launches stop before any agent starts until a runtime is qualified for the protected layout. The rest of this section describes how worktree runs behave once that is the case.
-
 ### Why use it
 
 - The agent can make sweeping changes without your working branch becoming unstable mid-implementation
@@ -212,13 +210,17 @@ Two overlay types have host-access implications significant enough to document o
 
 ## Git in agent containers
 
-All production runtimes currently refuse writable Git checkouts. Use a read-only checkout for inspection. A non-Git working directory can still hold an independent repository created by the agent.
+On Docker, Apple Containers and the builtin microVM, a writable session works directly in your checkout. You can inspect changes, stage and unstage files, commit, create branches and switch branches. The host sees the same index and commits immediately. Use `--read-only-workspace` for inspection only.
 
-The candidate writable layout shares objects and refs, including branches used by other worktrees. It cannot provide history isolation. The host Docker grant allows an agent to request new host mounts and remains incompatible with read-only workspaces.
+awman mounts the worktree registry read-only. In a linked worktree it also mounts the common Git directory read-only, then gives Git write access to the selected worktree’s own state and the shared objects, refs and ref logs. The selected `.git` pointer is readable at both its workspace and host paths so Git can recognize the worktree during pruning. Other checkout directories stay outside the mount.
+
+Manage worktrees and run maintenance such as `git gc` on the host. In linked sessions, changing repository configuration, packing refs, deleting or renaming branches, and setting an upstream with `git push -u` can fail because Git needs to write to the common directory.
+
+**Protection is best effort.** Agents can change shared history, including refs used by other worktrees. Two agents in one checkout can change the same files and index. Filesystem aliases, changes to mount points by the host, guest mount privileges and the `docker()` grant can defeat protection. Restart the session if you remove the last linked worktree and then create another, so the new registry is mounted read-only.
 
 ### Runtimes and refusals
 
-Read-only checkouts and non-Git working directories follow the existing runtime restrictions. See [Runtimes](11-runtimes.md#git-protection-by-runtime). On a Windows host, Default-project workflow agents run without Git metadata (so Git commands there fail) and named-project linked checkouts are refused.
+Docker Sandboxes cannot mount a protected Git checkout. On Windows, linked worktrees in Default workflows run without Git metadata and named projects refuse linked checkouts. See [Git protection by runtime](11-runtimes.md#git-protection-by-runtime).
 
 Launches stop before any agent starts, with a message naming the cause:
 
@@ -292,7 +294,7 @@ docker() in <source> does not grant host Docker access; pass --overlay 'docker()
 
 Mounting the Docker socket gives the agent root-equivalent access to your host: it can start containers with any host mount, delete images, and interact with any running container. That reaches outside the workspace, including other worktrees' Git metadata, so the [Git linkage protection](#git-in-agent-containers) does not apply to an agent holding it. Only grant `docker()` for tasks that genuinely require it and when you trust the agent and work item. awman never mounts the socket without an explicit grant.
 
-**Refusals.** `docker()` is refused with a read-only workspace (`--read-only-workspace`, or `--plan` in a named project) (`docker() gives the agent the host Docker daemon, which can write to the workspace`), and on runtimes with no Docker bridge, whichever source declared it. Apple Containers, Docker Sandboxes and the builtin runtime have none; the builtin message names `docker() (Docker socket bridge)` as unsupported on the builtin runtime. Agents that must build or run containers need the Docker runtime, in a writable folder that is not a Git checkout (writable Git checkouts are refused on every runtime at present, and a read-only workspace refuses `docker()`). As defense in depth, every mount the builtin runtime creates (including overlays) is checked before the VM starts: only regular files and directories can be shared into a guest, so a socket, FIFO, or device node can never be bridged by mistake.
+**Refusals.** `docker()` is refused with a read-only workspace (`--read-only-workspace`, or `--plan` in a named project) (`docker() gives the agent the host Docker daemon, which can write to the workspace`), and on runtimes with no Docker bridge, whichever source declared it. Apple Containers, Docker Sandboxes and the builtin runtime have none; the builtin message names `docker() (Docker socket bridge)` as unsupported on the builtin runtime. Agents that must build or run containers need the Docker runtime, with a writable workspace. As defense in depth, every mount the builtin runtime creates (including overlays) is checked before the VM starts: only regular files and directories can be shared into a guest, so a socket, FIFO, or device node can never be bridged by mistake.
 
 ---
 

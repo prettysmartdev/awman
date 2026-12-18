@@ -116,6 +116,9 @@ pub enum GitMountRole {
     Registry,
     /// Linked: the checkout's `.git` pointer file, read-only.
     CheckoutPointer,
+    /// The same pointer at its verified host path so Git sees a live checkout
+    /// when it follows the registration's backlink during worktree pruning.
+    BacklinkTarget,
     /// Linked: the common directory, read-only, at its host path.
     CommonView,
     SharedObjects,
@@ -708,12 +711,31 @@ impl ProtectedGitLayout {
                 // Linked mounts other than the pointer live at their
                 // host-absolute path, where the pointer and `commondir` lead.
                 let same = |p: PathBuf| (p.clone(), p);
+                let pointer = self.checkout_root.join(".git");
+                let guest_pointer = crate::data::project::paths::guest_path_join(
+                    workspace_guest,
+                    Path::new(".git"),
+                );
+                if pointer != guest_pointer {
+                    // Derive this from the authorized checkout, never the contents
+                    // of gitdir. Only the pointer file is visible at the second path.
+                    if overlaps(&pointer, workspace_guest) {
+                        return Err(unsupported(
+                            &pointer,
+                            "Git backlink would shadow the workspace",
+                        ));
+                    }
+                    add(
+                        pointer.clone(),
+                        pointer.clone(),
+                        false,
+                        GitMountRole::BacklinkTarget,
+                        GitMountKind::File,
+                    );
+                }
                 add(
-                    self.checkout_root.join(".git"),
-                    crate::data::project::paths::guest_path_join(
-                        workspace_guest,
-                        Path::new(".git"),
-                    ),
+                    pointer,
+                    guest_pointer,
                     false,
                     GitMountRole::CheckoutPointer,
                     GitMountKind::File,
@@ -957,6 +979,18 @@ impl ProtectedGitMounts {
             .iter()
             .find(|p| p.as_ref() == m)
             .map(|p| Some(p.role))
+    }
+
+    /// The backlink target shares a source with the workspace's read-only
+    /// pointer. Only these exact plan members may overlap on the host.
+    pub fn allows_pair(&self, a: MountRef<'_>, b: MountRef<'_>) -> bool {
+        use GitMountRole::{BacklinkTarget, CheckoutPointer};
+        let backlink = Some(Some(BacklinkTarget));
+        let workspace_or_pointer = |role| matches!(role, Some(None | Some(CheckoutPointer)));
+        let (left, right) = (self.role_of(a), self.role_of(b));
+        (left == backlink && workspace_or_pointer(right))
+            || (right == backlink && workspace_or_pointer(left))
+            || self.allows_nested(a, b)
     }
 
     /// The narrow nested-mount exception: `a` and `b` (in either order) are

@@ -1,9 +1,6 @@
-//! WI 0148 on the builtin microVM runtime. Builtin does not advertise the
-//! protected Git view (Docker results do not transfer), so through the
-//! production Default-workspace plan it must refuse writable main and
-//! linked launches before any VM exists, and the final create boundary must
-//! refuse a plain mount of a checkout. Read-only main and linked views do
-//! run: the in-guest attacks (raw writes, truncation, unlink, rename,
+//! The builtin guest publishes the selected index by lock and rename on main
+//! and linked checkouts. Plain mounts without a Git plan remain refused.
+//! In read-only sessions, the in-guest attacks (raw writes, truncation, unlink, rename,
 //! replacement, absent names, `rm -rf`, hard links, unmount/remount as guest
 //! root) must leave every Git byte and directory entry unchanged, and a
 //! running guest must see host lock-and-rename replacement of a branch ref
@@ -39,9 +36,9 @@ fn git_ok(s: &TestSandbox, dir: &Path, args: &[&str]) -> String {
 }
 
 #[test]
-fn builtin_refuses_writable_git_views_and_read_only_views_keep_git_metadata_intact() {
+fn builtin_updates_selected_indexes_and_preserves_read_only_git_views() {
     let s = support::sandbox(
-        "exec::protected_git::builtin_refuses_writable_git_views_and_read_only_views_keep_git_metadata_intact",
+        "exec::protected_git::builtin_updates_selected_indexes_and_preserves_read_only_git_views",
     );
     s.require::<Hypervisor>();
     s.require::<LocalGit>();
@@ -127,15 +124,7 @@ fn builtin_refuses_writable_git_views_and_read_only_views_keep_git_metadata_inta
         std::fs::read_to_string(s.work().join(format!("protected-{name}.tail"))).unwrap_or_default()
     };
     for kind in ["main", "linked"] {
-        assert!(
-            !out.contains(&format!("ACCEPTED\t{kind}")),
-            "builtin accepted a writable {kind} Git view it cannot protect: {out}"
-        );
-        let refused = out
-            .lines()
-            .find(|l| l.starts_with(&format!("REFUSED\t{kind}\t")))
-            .unwrap_or_else(|| panic!("no refusal reported for {kind}: {out}"));
-        assert!(refused.contains("read-only workspace"), "{refused}");
+        assert!(out.contains(&format!("INDEX_UPDATED\t{kind}")), "{out}");
     }
     assert!(out.contains("LEGACY_REFUSED\ttrue"), "{out}");
     for name in ["ro-main", "ro-linked"] {

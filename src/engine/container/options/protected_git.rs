@@ -80,7 +80,7 @@ fn is_member(plans: &[&ProtectedGitMounts], o: &OverlaySpec) -> bool {
 pub fn admitted_pair(plans: &[&ProtectedGitMounts], a: &OverlaySpec, b: &OverlaySpec) -> bool {
     plans
         .iter()
-        .any(|p| p.allows_nested(mount_ref(a), mount_ref(b)))
+        .any(|p| p.allows_pair(mount_ref(a), mount_ref(b)))
 }
 
 /// Check the final union `mounts` (with guest-only `tmpfs`) against

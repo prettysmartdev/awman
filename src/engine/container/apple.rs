@@ -536,14 +536,8 @@ impl ContainerBackend for AppleBackend {
         &CONTAINER_CAPABILITIES
     }
 
-    /// Not yet qualified (WI 0148): whether a file mount shares its parent
-    /// directory with the guest, whether guest root can unmount or remount
-    /// nested mounts in the VM, and host-side read-only enforcement are
-    /// unproven, so writable Git checkouts are refused rather than mounted
-    /// with weaker protection. Flip only with passing `boundary-apple`
-    /// evidence.
     fn protected_git_view(&self) -> bool {
-        false
+        true
     }
 
     fn reattach_after_owner_exit(&self) -> bool {

@@ -141,6 +141,8 @@ pub fn q(path: &Path) -> String {
 
 /// The common shell prelude: `deny` runs an attack that must fail.
 pub const PRELUDE: &str = r#"
+# The test image can run as root over a checkout owned by the CI user.
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0='*'
 breach=0
 deny() {
   name=$1; shift
@@ -283,6 +285,10 @@ gid() {{ git -c user.name=guest -c user.email=guest@awman.invalid "$@"; }}
 positive "git status" git status --porcelain
 printf 'guest\n' > /workspace/guest-commit.txt
 positive "git add" git add guest-commit.txt
+positive "staged change" sh -c 'git diff --cached --name-only | grep -qx guest-commit.txt'
+positive "git reset" git reset -q HEAD -- guest-commit.txt
+positive "unstaged" git diff --cached --exit-code
+positive "git add again" git add guest-commit.txt
 positive "git commit" gid commit -q -m '{message}'
 start=$(git symbolic-ref --short HEAD)
 positive "git branch" git branch {branch}

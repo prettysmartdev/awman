@@ -53,8 +53,7 @@ pub struct Capabilities {
 
 // The protected Git view (WI 0148) is reported by
 // `AgentRuntimeEngine::protected_git_view`, not by a field here: it is a
-// property of each backend's mount implementation (Docker and Apple share
-// these flags but not that answer), and it is never inferred from
+// property of each backend's mount implementation and is never inferred from
 // `arbitrary_host_mounts` or `read_only_workspace`.
 
 impl Capabilities {

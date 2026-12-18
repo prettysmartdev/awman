@@ -12,16 +12,11 @@
 //! every sibling are still registered and usable. Ordinary host Git writes
 //! and worktree maintenance run as positive controls, so the protection is
 //! never achieved by changing host permissions.
-//!
-//! A backend that does not advertise the protected view
-//! (`protected_git_view() == false`) must refuse every writable Git launch
-//! before a container exists; its read-only views are still attacked.
 
 use super::protected_git_probe::{self as probe, q, Snapshot};
 use awman::data::config::env::EnvSnapshot;
 use awman::data::workspace::WorkspaceAccess;
 use awman::engine::agent_runtime::AgentRuntimeEngine;
-use awman::engine::error::EngineError;
 use awman_test_support::fixtures::RepoBuilder;
 use awman_test_support::{wait_for_with, TestSandbox};
 use std::path::{Path, PathBuf};
@@ -342,7 +337,6 @@ pub fn prove_linked_session(proof: &Proof<'_>) {
         script.push_str(&probe::file_attacks(&file));
     }
     script.push_str(&probe::dir_attacks(&sibling));
-    script.push_str(&probe::dir_attacks(&registry));
     // The own administrative directory is the session's to use, but its
     // entry, and the common root's entries, are not.
     script.push_str(&format!(
@@ -408,6 +402,23 @@ pub fn prove_linked_session(proof: &Proof<'_>) {
         assert!(selected.join("guest-commit.txt").is_file());
     }
     assert_host_maintenance(s, &w, "linked");
+
+    // Recursive removal traverses the selected checkout's *writable* admin
+    // directory. Exercise it separately after verifying the live Git session.
+    // Its own HEAD and index are disposable here, sibling state is not.
+    let script = format!(
+        "{}{}{}",
+        probe::PRELUDE,
+        probe::dir_attacks(&registry),
+        probe::epilogue(&[])
+    );
+    let options = writable_options(proof, &session, &script);
+    let before = probe::protected_snapshot(common, &w.worktrees, Some(&own));
+    assert_probe("linked registry", run_probe(proof, options));
+    assert_unchanged("linked registry", &before);
+    for other in [&w.main, &w.worktrees[1]] {
+        git_ok(s, other, &["status", "--porcelain"]);
+    }
 }
 
 /// A writable main-checkout session launched with **no** registry directory
@@ -607,42 +618,11 @@ pub fn prove_read_only_views(proof: &Proof<'_>) {
     assert_host_maintenance(s, &w, "read-only");
 }
 
-/// A backend without the protected view refuses writable main and linked
-/// launches while the options are built, before any container exists, and
-/// its final `build` refuses a legacy plain mount of the checkout.
-pub fn prove_unqualified_refusal(proof: &Proof<'_>) {
-    assert!(
-        !proof.runtime.protected_git_view(),
-        "this proof is for a backend without the protected view"
-    );
-    let s = proof.sandbox;
-    let w = world(s, "unqualified", 1);
-    let main = probe::main_session(&proof.env, &w.main);
-    let linked = probe::linked_session(&main, &w.worktrees[0]);
-    let before = {
-        let mut snap = Snapshot::default();
-        snap.add(&w.common, true);
-        snap
-    };
-    for (what, session) in [("main", &main), ("linked", &linked)] {
-        let refused = probe::launch_options(
-            &proof.runtime,
-            session,
-            proof.image,
-            WorkspaceAccess::ReadWrite,
-            "exit 0",
-            proof.builtin,
-        );
-        assert!(
-            matches!(
-                refused,
-                Err(EngineError::ProtectedGitViewUnsupported { .. })
-            ),
-            "a writable {what} launch on {} must be refused: {:?}",
-            proof.runtime.display_name(),
-            refused.err()
-        );
-    }
+/// Even a backend that supports the layout must reject a plain writable bind.
+pub fn prove_legacy_refusal(proof: &Proof<'_>) {
+    let w = world(proof.sandbox, "legacy", 1);
+    let mut before = Snapshot::default();
+    before.add(&w.common, true);
     let legacy = awman::engine::container::options::ResolvedContainerOptions::resolve_in(
         [
             awman::engine::container::options::ContainerOption::Image(
@@ -663,8 +643,7 @@ pub fn prove_unqualified_refusal(proof: &Proof<'_>) {
         probe::start(&proof.runtime, legacy).is_err(),
         "a plain writable mount of a Git checkout reached the runtime"
     );
-    assert_unchanged("unqualified refusals", &before);
-    prove_read_only_views(proof);
+    assert_unchanged("legacy refusal", &before);
 }
 
 /// Host atomic replacement (lock + rename of the branch ref and the index,

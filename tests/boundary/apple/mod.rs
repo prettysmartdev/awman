@@ -246,35 +246,33 @@ fn a_custom_agent_without_project_declarations_reads_both_repositories_and_its_c
     s.finish();
 }
 
-/// WI 0148: Apple Containers does not advertise the protected Git view
-/// until it is proven against unmount/remount and alias attacks, so a
-/// writable main checkout or linked worktree is refused before any
-/// container exists and a plain mount of a checkout never reaches the
-/// service. Read-only main and linked views run and are attacked; every
-/// Git byte and entry is unchanged and host Git keeps every sibling.
+/// Exercise both writable and read-only views on the real Apple runtime.
 #[test]
 #[cfg_attr(
     not(target_os = "macos"),
     ignore = "not-applicable: Apple Containers exist only on macOS"
 )]
-fn writable_git_views_are_refused_and_read_only_views_cannot_change_git_metadata() {
+fn writable_and_read_only_git_views_preserve_worktree_registration() {
     use awman_test_support::capability::GuestFixtures;
-    let mut s = support::sandbox(
-        "apple::writable_git_views_are_refused_and_read_only_views_cannot_change_git_metadata",
-    );
+    let mut s =
+        support::sandbox("apple::writable_and_read_only_git_views_preserve_worktree_registration");
     let apple = s.require::<AppleContainers>();
     s.grant(&apple);
     let fixture = s.require::<GuestFixtures>();
     let runtime = ContainerRuntime::apple_in(support::env_snapshot(&s));
     let image = OwnedFixture::load(&s, &fixture.paths["guest-oci-base"]);
-    support::protected_git::prove_unqualified_refusal(&support::protected_git::Proof {
+    let proof = support::protected_git::Proof {
         sandbox: &s,
         runtime: std::sync::Arc::new(runtime),
         env: support::env_snapshot(&s),
         image: &image.tag,
         git_in_image: false,
         builtin: false,
-    });
+    };
+    support::protected_git::prove_main_session(&proof);
+    support::protected_git::prove_linked_session(&proof);
+    support::protected_git::prove_legacy_refusal(&proof);
+    support::protected_git::prove_read_only_views(&proof);
     drop(image);
     s.finish();
 }

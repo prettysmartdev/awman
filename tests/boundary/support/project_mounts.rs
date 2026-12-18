@@ -328,9 +328,7 @@ pub async fn prove_async(proof: &Proof<'_>) {
         "FROM scratch\n# original agent Dockerfile\n"
     );
 
-    // WI 0148: a runtime that cannot enforce the protected Git view (Apple
-    // Containers, builtin) refuses every writable launch of these Git
-    // repositories while the plan is resolved, before any container.
+    // A runtime without nested mounts must reject writable checkouts.
     if !proof.runtime.protected_git_view() {
         assert_writable_project_refused(proof, &world);
         return;

@@ -2336,8 +2336,22 @@ fn protected_git_plans_share_real_state_and_keep_linkage_read_only() {
             Path::new("/workspace"),
             WorkspaceAccess::ReadWrite,
         )
-        .unwrap()
         .unwrap();
+    if !cfg!(unix) {
+        assert!(plan.is_none());
+        assert!(git
+            .protected_git_mounts(
+                repo.path(),
+                &linked,
+                Path::new("/workspace"),
+                WorkspaceAccess::ReadOnly,
+            )
+            .unwrap()
+            .is_none());
+        s.finish();
+        return;
+    }
+    let plan = plan.unwrap();
     assert_eq!(plan.layout().kind(), CheckoutKind::Linked);
     assert_eq!(
         plan.layout().common_dir(),

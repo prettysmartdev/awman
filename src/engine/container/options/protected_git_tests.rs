@@ -359,7 +359,7 @@ fn read_only_git_view_refuses_a_writable_side_mount_with_a_shared_inode() {
 }
 
 #[test]
-fn docker_refuses_main_and_linked_writable_views_before_create() {
+fn docker_and_apple_build_main_and_linked_writable_views() {
     use crate::engine::container::ContainerRuntime;
     let f = fixture();
     for plan in [
@@ -370,11 +370,11 @@ fn docker_refuses_main_and_linked_writable_views_before_create() {
             WorkspaceAccess::ReadWrite,
         ),
     ] {
-        let opts = resolve(plan, Vec::new()).unwrap();
-        assert!(matches!(
-            ContainerRuntime::docker().build(opts),
-            Err(EngineError::ProtectedGitViewUnsupported { .. })
-        ));
+        let mut opts = resolve(plan, Vec::new()).unwrap();
+        opts.image = Some(crate::engine::container::options::ImageRef::new("fixture"));
+        for runtime in [ContainerRuntime::docker(), ContainerRuntime::apple()] {
+            runtime.build(opts.clone()).unwrap();
+        }
     }
 }
 

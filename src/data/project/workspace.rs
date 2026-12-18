@@ -385,7 +385,7 @@ impl ResolvedProjectWorkspace {
             (Some(i), Some(j)) if i == j => self.repos[i]
                 .git
                 .as_ref()
-                .is_some_and(|g| g.allows_nested(a.as_ref(), b.as_ref())),
+                .is_some_and(|g| g.allows_pair(a.as_ref(), b.as_ref())),
             _ => false,
         };
         for (i, entry) in mounts.iter().enumerate() {

@@ -55,6 +55,15 @@ async fn linked_prompt_uses_verified_own_admin_and_read_only_common_root() {
     let (_, events) = run_prompt(&f, WorkspaceAccess::ReadWrite, false, None).await;
     let launches = f.launches();
     assert_eq!(launches.len(), 1, "{events}");
+    if !cfg!(unix) {
+        assert!(launches[0].git.is_empty());
+        let (_, events) = run_prompt(&f, WorkspaceAccess::ReadOnly, false, None).await;
+        let launches = f.launches();
+        assert_eq!(launches.len(), 2, "{events}");
+        assert!(launches[1].git.is_empty());
+        s.finish();
+        return;
+    }
     let plan = &launches[0].git[0];
     assert_eq!(plan.layout().kind(), CheckoutKind::Linked);
     assert_eq!(
@@ -63,6 +72,7 @@ async fn linked_prompt_uses_verified_own_admin_and_read_only_common_root() {
     );
     for role in [
         GitMountRole::CheckoutPointer,
+        GitMountRole::BacklinkTarget,
         GitMountRole::OwnGitdirLink,
         GitMountRole::OwnCommondirLink,
     ] {
@@ -158,10 +168,9 @@ fn phase_shell_and_reuse_use_the_same_plan_and_reject_old_identity() {
         f.session.env(),
     )
     .unwrap();
-    assert!(matches!(
-        awman::engine::container::ContainerRuntime::docker().build(resolved.clone()),
-        Err(EngineError::ProtectedGitViewUnsupported { .. })
-    ));
+    awman::engine::container::ContainerRuntime::docker()
+        .build(resolved.clone())
+        .unwrap();
     let mut apple_grant = resolved.clone();
     apple_grant.allow_docker = true;
     let refused = awman::engine::container::ContainerRuntime::apple()
@@ -206,7 +215,12 @@ fn phase_shell_and_reuse_use_the_same_plan_and_reject_old_identity() {
         .to_string()
         .contains("requires a protected Git mount plan"));
     let plan = &resolved.protected_git[0];
-    assert_eq!(plan.workspace_guest(), f.session.git_root());
+    let guest = if cfg!(windows) {
+        std::path::Path::new("/workspace")
+    } else {
+        f.session.git_root()
+    };
+    assert_eq!(plan.workspace_guest(), guest);
     plan.verify_reuse().unwrap();
     // Attach uses /workspace for agents; construct that same production view.
     let opts = f
@@ -228,7 +242,21 @@ fn phase_shell_and_reuse_use_the_same_plan_and_reject_old_identity() {
     let mounts: Vec<_> = agent.overlays.iter().map(|o| json!({"Type":"bind", "Source":o.host_path, "Destination":o.container_path, "RW":o.permission == OverlayPermission::ReadWrite})).collect();
     let mut inspect = json!({"Mounts": mounts, "Config":{"Labels":{"awman.git-protection":agent.git_protection_identity()}}});
     awman::engine::container::validate_attach_git_protection(&inspect, "fixture", f.session.env())
-        .unwrap_err();
+        .unwrap();
+    let mut writable_registry = inspect.clone();
+    let registry = writable_registry["Mounts"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|m| m["Destination"] == "/workspace/.git/worktrees")
+        .unwrap();
+    registry["RW"] = json!(true);
+    awman::engine::container::validate_attach_git_protection(
+        &writable_registry,
+        "fixture",
+        f.session.env(),
+    )
+    .unwrap_err();
     inspect["Config"]["Labels"] = json!({});
     let error = awman::engine::container::validate_attach_git_protection(
         &inspect,
