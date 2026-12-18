@@ -417,18 +417,22 @@ Before launch awman prints the worktree path and branch. The session's container
 
 If there is no `origin` remote, awman warns and treats the branch as absent from the remote. A network or authentication failure while checking `origin` stops the command rather than quietly creating a new branch. awman never waits for a password or SSH prompt: SSH runs in batch mode (unless you set `GIT_SSH_COMMAND`, `GIT_SSH` or a global `core.sshCommand`), so connect to a new SSH host once outside awman to accept its host key, and use an SSH agent for keys with a passphrase. A remote that does not answer within five minutes is reported as an error. A remote-only branch in a single-branch clone gets a fetch mapping for that branch added to the remote, so its upstream works.
 
-**`--pr <number|URL|owner/repo#N>`** runs in a worktree for a GitHub pull request. For a pull request from the same repository, the worktree uses the PR's head branch just like `--branch`. A pull request from a fork, or whose head branch was deleted, gets a local `pr/<N>` branch created from GitHub's pull ref; pushes from it do not update the PR. A closed or merged PR still works, with a warning. See [GitHub Integration](10-github-integration.md#pull-requests-for---pr) for accepted formats, authentication and fork details.
+**`--pr <number|URL|owner/repo#N>`** runs in a worktree for a GitHub pull request. For a pull request from the same repository, the worktree uses the PR's head branch just like `--branch`. A pull request from a fork, or whose head branch was deleted, gets a suggested local branch such as `awman/pr-482-fix-login-timeout`, created from GitHub's pull ref; pushes from it do not update the PR. A closed or merged PR still works, with a warning. See [GitHub Integration](10-github-integration.md#pull-requests-for---pr) for accepted formats, authentication and fork details.
 
-**`--worktree <name|path>`** reuses a worktree that already exists. A bare name is looked up under `~/.awman/worktrees/`; a value containing a path separator or starting with `.` is a path, and a relative path is resolved from the directory you ran the command in. A numeric name is also tried zero-padded to four digits (`7` also tries `0007`). The worktree must belong to this repository. Nothing is fetched, checked out or merged, and a worktree with a detached HEAD runs with a warning. If the name isn't found, the error lists the directories searched and the worktrees available.
+**`--worktree <name|path>`** reuses a worktree that already exists. A bare name is the exact folder name inside this repository's directory under `~/.awman/worktrees/`; no other spelling is tried (a number is not zero-padded, and there is no search by branch or work item). A value containing a path separator or starting with `.` is a path, and a relative path is resolved from the directory you ran the command in. The worktree must belong to this repository. Nothing is fetched, checked out or merged, and a worktree with a detached HEAD runs with a warning. If the name isn't found, the error lists the directories searched and the worktrees available.
 
-Worktrees created by `--branch` and `--pr` live under `~/.awman/worktrees/<repo-name>-<hash>/`, in a directory named `br-<branch>` or `pr-<N>`. Characters in a branch name other than letters, digits, `.`, `_` and `-` become `-`, with a short hash appended so `a/b` and `a-b` never collide. Because of that hash, `--branch feature/login` creates a directory such as `br-feature-login-1a2b3c4d`, while `--branch fix-123` creates plain `br-fix-123`. Reopen one later with the directory name awman printed, for example `--worktree br-feature-login-1a2b3c4d` or `--worktree pr-482`; if you get the name wrong, the error lists the worktrees that exist.
+Worktrees created by `--branch` and `--pr` live under `~/.awman/worktrees/<repo-name>-<hash>/`. The parent folder keeps its hash so two checkouts with the same name never collide; the folder inside it is the branch's readable form, with each `/` and any other character outside letters, digits, `.`, `_` and `-` replaced by your [part separator](07-configuration.md#branch-and-worktree-names) (`-` by default). `--branch feature/login` is checked out in `feature-login`, and `--branch connor/ENG-123-fix` in `connor-ENG-123-fix`. awman prints the path and branch before launch and when the session ends, so you can reopen one with `--worktree feature-login`, the full path, or `--branch feature/login`.
+
+**Names are suggested, and you can edit them.** In the TUI and an interactive CLI, `chat` and `exec prompt` show a **Branch and worktree names** review before awman fetches, creates or builds anything: Enter accepts the names as shown, **n** opens the [names editor](05-workflows.md#branch-and-worktree-names), and Esc cancels. A branch you gave with `--branch` and a pull request's own head branch are used exactly as given and are not editable; the worktree folder can be edited, and a generated name (a fork pull request's `awman/pr-<N>-<title>` branch, or a new branch in a named project's other repositories) can be edited too. A name that is already taken is warned about and offered with a numeric suffix; awman never reuses or overwrites an existing branch or folder. With `--headless` or `--json`, no review is shown and the next free name is used.
+
+**Work created by earlier versions.** Branches and worktrees created under earlier naming (such as `br-<branch>-<hash>` or `pr-<N>` folders) are left as they are and are not found, migrated or resumed automatically. Open them with `--branch <branch>` (when the branch exists) or `--worktree <name-or-path>`, using the folder name shown by `git worktree list`.
 
 Details that apply to all three:
 
 - **Worktrees are kept.** awman never merges, discards or deletes these worktrees, and there is no prompt afterwards. When the session ends it prints `Worktree kept at <path> (<branch>).` Remove one yourself with `git worktree remove`.
 - **Already checked out is reused.** If the branch is already checked out in another worktree of this repository, awman uses that one. awman records privately that this launch is using it, so a launch that created it and then failed never removes it; if that record cannot be written, the launch is refused. If it is checked out in your main checkout, the command stops and tells you to switch that checkout to another branch or run without the flag.
 - **Reused worktrees are refreshed carefully.** awman fast-forwards a reused worktree only if it is clean and strictly behind its remote; one with uncommitted changes, local commits or diverged history is left as it is, with a warning. This also applies when another session is already running in that worktree: if its tree is clean and behind, the second launch fast-forwards it underneath the first. Use `--worktree <name>` for the second session if you want to join it without any fetch or fast-forward.
-- **A taken path is never overwritten.** If the default `br-`/`pr-` directory already exists for something else, the command stops and names it. A stale worktree registration also stops the command; run `git worktree prune` yourself after inspecting it.
+- **A taken name is never overwritten.** If the suggested folder or branch is already used by something else, awman warns and offers the next free name with a numeric suffix (`feature-login-2`) instead; it never reuses, resets or removes the other branch or folder. A stale worktree registration still stops the command; run `git worktree prune` yourself after inspecting it.
 - **Your checkout's configuration applies.** Agent, trust, repo config and overlays come from the checkout you ran the command in, not from the worktree. See [Security & Isolation](04-security-and-isolation.md#session-worktrees).
 - The repository must have at least one commit.
 
@@ -772,6 +776,9 @@ Keep custom helper files within the supported customization directories, or
 provide them with an explicit directory overlay. Unsafe or oversized selected
 configuration fails the launch with the affected settings path; awman does not
 drop that configuration or fall back to mounting the live host directory.
+Each agent's settings directory is copied up to a limit of **128 MiB and
+5,000 files and folders** by default. A directory over the limit is never
+partly copied; see [When host settings are too large](#when-host-settings-are-too-large).
 Secure host-settings copying currently requires Unix. On Windows, an existing
 host settings directory is refused; missing settings start empty. Cursor's
 no-host-seed behavior is unchanged.
@@ -1273,9 +1280,55 @@ The token value is never shown in displayed container commands; the mounted `~/.
 
 `env()` overlays pass named host variables into the agent container. Automatically delivered host settings use private copies; changes inside the container are discarded when the execution ends. Account credentials in those copies remain secrets. Explicit directory overlays have their own mount permissions.
 
-awman never follows or copies links when it makes these copies. If a selected entry in an agent's host settings directory is a symbolic link, a special file or a hard link, or the directory has too many entries or is too large, the launch is refused before the container starts. The error names the entry and the fix: replace a link with a regular file (for example, copy the link target in its place) or remove it, or remove unneeded files from an oversized directory, then retry. A settings file that the host agent rewrites while awman copies it, such as `~/.claude.json`, is read again a few times before awman gives up and asks you to retry once that program is idle.
+awman never follows or copies links when it makes these copies. If a selected entry in an agent's host settings directory is a symbolic link, a special file or a hard link, the launch is refused before the container starts. The error names the entry and the fix: replace a link with a regular file (for example, copy the link target in its place) or remove it, then retry. A directory over the copy limits is handled separately; see [When host settings are too large](#when-host-settings-are-too-large). A settings file that the host agent rewrites while awman copies it, such as `~/.claude.json`, is read again a few times before awman gives up and asks you to retry once that program is idle.
 
 For Codex container launches, awman sets `CODEX_SQLITE_HOME` and a `sqlite_home` CLI override to the private directory, so a host `config.toml` setting cannot redirect the database outside that directory. The directory is removed after the container or microVM exits. File-backed `auth.json` is also copied separately for each execution; session changes do not update host credentials.
+
+### When host settings are too large
+
+awman copies an agent's selected host settings into every session and never copies part of them. Each settings directory (for example `~/.codex` or `~/.claude`) has a **byte limit, 128 MiB by default**, and an **entry limit, 5,000 files and folders by default**. The same limits, refusal and recovery apply to every built-in and [custom agent](15-custom-agents.md#host-settings-copy-limits-and-exclusions). Plugin caches and other large folders count when the agent's selection includes them, so a directory that grows over time can eventually cross a limit.
+
+A launch over a limit stops before any agent starts. The message names the agent, the settings directory, which limit was crossed, the key and layer that set it, and the commands that fix it. The path where counting stopped is context only; it is not necessarily the cause. In the TUI, in the interactive CLI and in a CLI relayed through the daemon, awman instead opens a recovery question and continues your command from the same point once you choose. Your task, flags and options are kept.
+
+| Key | Choice |
+|---|---|
+| `s` | Show what uses the space, one folder level at a time, largest first |
+| `l` | Change the byte and entry limits (a complete measurement adds 25% headroom before rounding, a partial measurement suggests doubling the exceeded limit, both capped at the allowed maximum) |
+| `x` | Choose paths to leave out of the copy |
+| `o` | Retry once with these changes, writing nothing (offered when there are changes) |
+| `v` | Save for this agent and retry (offered when there are changes and a file you may write) |
+| `r` | Retry without changes |
+| Esc | Cancel the launch (exit 130); nothing is written |
+
+Nothing is chosen for you: no path is preselected, and awman never raises a limit by itself. A second failure after a retry returns to the overview, says the retry was refused too, and shows the new figures with your changes kept.
+
+During a slow size check, Esc stops measuring and returns to the overview with the counts so far. Ctrl-C cancels the launch.
+
+An empty answer to a limit question keeps the current value, also after a mistyped one. A path to leave out can be typed as the views show it, such as `~/.codex/plugins/cache/`. On the save review, Enter saves and `n` or Esc goes back without writing.
+
+**One launch or saved.** `o` applies your changes to this launch, and to later steps of the same command, and writes nothing. `v` asks where to save: the global file, this repository, or the named project, each with its file path, and shows the exact keys before writing. Only that agent's `agents.hostSettings.overrides.<agent>` keys are written. A scope a higher layer overrides is offered as `overridden by <layer>`, and the retry uses your chosen values. The higher layer still wins on future commands. A project with project-owned setup has no repository choice. A saved value applies to every later launch in its scope, so choose the narrowest one that fits. See [Host settings limits](07-configuration.md#host-settings-limits) for keys and precedence.
+
+**Leaving paths out.** An excluded path is not copied into the session. Only paths you exclude are omitted, and nothing is deleted from your computer. Excluded paths may hold plugins, credentials or permission rules, and awman cannot tell which: leaving them out can remove plugins or sign-in from the session, or restrictions your host agent normally enforces there. An exclusion never removes awman's own launch-policy checks. Prefer excluding what you know is a regenerable cache.
+
+**Cost of raising a limit.** Selected settings are copied for each launch of that agent, for each settings directory, and removed when the session ends. Larger copies take longer to start and need temporary disk space for each running session. For agents with multiple settings roots, recovery shows their combined file-byte budget and the sum of observed sizes; observations remain lower bounds when other roots are unmeasured. Generated files and temporary overhead need additional space. Excluding a cache is usually cheaper than a bigger limit.
+
+```sh
+# One launch, built-in agent: raise the limit
+awman exec prompt "update the changelog" --agent codex \
+  --set agents.hostSettings.overrides.codex.maxBytes=256MiB
+
+# One launch: leave a cache out (this list replaces any saved list)
+awman chat --agent claude \
+  --set agents.hostSettings.overrides.claude.exclude=.claude/plugins/cache
+
+# Save the same choices
+awman config set agents.hostSettings.overrides.codex.maxBytes 256MiB
+awman config set agents.hostSettings.overrides.claude.exclude .claude/plugins/cache
+```
+
+Some users reported getting past this error by deleting a plugin cache directory on the host. That is a reported workaround, not a guaranteed safe repair: the directory may hold plugins your agent expects, and awman does not recommend deleting host files. Excluding the path leaves your host files untouched.
+
+In unattended runs (`--headless`, `--json`, the API, workers, squad runs and queued jobs) awman never asks: the launch fails with exit code 2 and the commands to fix it. See [Host settings copy limits in automation](09-api-and-remote-mode.md#host-settings-copy-limits-in-automation). `--yes`, yolo and auto-approval never raise a limit or exclude a path.
 
 ### Host settings injection
 

@@ -348,9 +348,9 @@ impl WorkflowPrerequisiteFrontend for Recorder {
         &mut self,
         report: &awman::data::workflow_prerequisites::WorkflowPrerequisiteReport,
         _: awman::command::commands::workflow_prerequisites::PrerequisiteReportNext,
-    ) -> Result<(), CommandError> {
+    ) -> Result<awman::data::naming_review::PrerequisiteReviewDecision, CommandError> {
         self.reports.push(report.clone());
-        Ok(())
+        Ok(awman::data::naming_review::PrerequisiteReviewDecision::Continue)
     }
     fn ask_prerequisite_identity(
         &mut self,
@@ -482,7 +482,7 @@ impl WorkflowPrerequisiteFrontend for SharedRecorder {
         &mut self,
         report: &awman::data::workflow_prerequisites::WorkflowPrerequisiteReport,
         next: awman::command::commands::workflow_prerequisites::PrerequisiteReportNext,
-    ) -> Result<(), CommandError> {
+    ) -> Result<awman::data::naming_review::PrerequisiteReviewDecision, CommandError> {
         self.0
             .lock()
             .unwrap()

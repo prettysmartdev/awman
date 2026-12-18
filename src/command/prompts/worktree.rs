@@ -13,6 +13,9 @@ use crate::command::commands::worktree_lifecycle::{
     PostWorkflowWorktreePrompt, PreWorktreeChoice, WorktreeMergeMode,
     MERGE_FIX_PROMPT_OUTPUT_LINES,
 };
+use crate::data::naming_review::{
+    NamingEditorCursor, NamingEditorRequest, NamingReview, PrerequisiteReviewDecision,
+};
 use crate::data::prompt::{Choice, Prompt, TextPrompt};
 
 /// At most ten files, then a count of the rest.
@@ -198,6 +201,80 @@ pub fn worktree_cleanup(branch: &str, path: &Path) -> Prompt<bool> {
         ],
         Some(false),
     )
+}
+
+/// The key that opens the unified branch/worktree name editor from a review.
+pub const EDIT_NAMES_KEY: char = 'n';
+
+/// How that key is spelled in every review body and hint.
+pub const EDIT_NAMES_HINT: &str = "n to edit branch/worktree names";
+
+/// The standalone naming review for hosts with no prerequisite report (a
+/// session or worker launch that will create a new worktree). `action` names
+/// what Enter starts ("Create the worktree", "Start the session"). Esc and
+/// `q` cancel without side effects.
+pub fn naming_review(review: &NamingReview, action: &str) -> Prompt<PrerequisiteReviewDecision> {
+    let mut body = vec![format!(
+        "Enter accepts the branch and worktree name{} shown.",
+        if review.rows.len() > 1 {
+            "s for every repository"
+        } else {
+            "s"
+        }
+    )];
+    let mut choices = vec![Choice::new(
+        '\n',
+        action,
+        PrerequisiteReviewDecision::Continue,
+    )];
+    if review.editable {
+        body.push(format!("Press {EDIT_NAMES_HINT}."));
+        choices.push(Choice::new(
+            EDIT_NAMES_KEY,
+            "Edit branch/worktree names",
+            PrerequisiteReviewDecision::EditNames,
+        ));
+    }
+    if review.has_errors {
+        body.push(
+            "A branch or worktree name needs attention before continuing; press n to correct it."
+                .into(),
+        );
+    }
+    choices.push(Choice::new(
+        'q',
+        "Cancel",
+        PrerequisiteReviewDecision::Cancel,
+    ));
+    Prompt::new(
+        "Branch and worktree names",
+        body.join("\n\n"),
+        choices,
+        Some(PrerequisiteReviewDecision::Cancel),
+    )
+}
+
+/// One round of the unified editor over the complete current draft.
+/// `cursor` is clamped to the draft so a frontend can always restore it.
+pub fn naming_editor(review: &NamingReview, cursor: NamingEditorCursor) -> NamingEditorRequest {
+    let mut cursor = cursor;
+    cursor.row = cursor.row.min(review.rows.len().saturating_sub(1));
+    NamingEditorRequest {
+        title: if review.rows.len() > 1 {
+            format!(
+                "Edit branch and worktree names ({} repositories)",
+                review.rows.len()
+            )
+        } else {
+            "Edit branch and worktree names".into()
+        },
+        review: review.clone(),
+        cursor,
+        hints: "↑/↓ select · Enter edit · Enter save field · Esc discard field edit · \
+                d Done · Esc back to review · Ctrl-C cancel"
+            .into(),
+        done_label: "Done".into(),
+    }
 }
 
 #[cfg(test)]

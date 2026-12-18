@@ -632,7 +632,13 @@ impl WorkflowPrerequisiteFlow {
             self.engines.container_runtime.clone(),
             cache,
         );
-        PrerequisitePreflight::new(options, sources)
+        let mut preflight = PrerequisitePreflight::new(options, sources);
+        // Check-only has no acceptance or remediation stage: even a disposable
+        // tool probe would create a container and write its cache receipt.
+        if self.options.flags.check_only {
+            preflight.defer_phase_tools();
+        }
+        preflight
     }
 
     /// Probe `needs` and return the report. Never asks anything.
@@ -652,8 +658,11 @@ impl WorkflowPrerequisiteFlow {
         frontend: &mut dyn WorkflowPrerequisiteFrontend,
     ) -> WorkflowPrerequisiteReport {
         Self::announce_preflight(self.applicable(needs).needs.len(), frontend);
-        let preflight =
+        let mut preflight =
             self.build_preflight(needs.clone(), PrerequisitePhase::Start, can_ask, None);
+        if can_ask && self.options.worktree_planned {
+            preflight.defer_phase_tools();
+        }
         Self::run_preflight_with_messages(&preflight, frontend)
     }
 

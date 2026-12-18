@@ -37,6 +37,9 @@ use crate::command::headless::HeadlessDefaults;
 /// in `src/frontend/cli/per_command/`.
 pub struct CliFrontend {
     pub(crate) worker_json: bool,
+    /// Kept open across validated field commits in the unified editor.
+    pub(crate) naming_editor:
+        Option<super::per_command::workflow_prerequisites::naming_editor::Screen>,
     pub(crate) agent_stuck_timeout: std::time::Duration,
     pub(crate) worker_events: Option<crate::command::worker::events::ForegroundRecorder>,
     pub(crate) matches: ArgMatches,
@@ -369,26 +372,17 @@ impl CliFrontend {
         }
     }
 
-    /// Ask a `TextPrompt` on one line. The resolved answer (an empty one is
-    /// the default), or `None` when it was dismissed, the input ended, or it
-    /// was left empty with no default; `Aborted` on Ctrl-C.
+    /// Ask with genuinely prefilled input, using TextPrompt's default
+    /// semantics. Esc dismisses and Ctrl-C aborts.
     pub(crate) fn ask_text_prompt(
         &self,
         prompt: &TextPrompt,
     ) -> Result<Option<String>, CommandError> {
-        // The title once, the body, the default an empty line takes, and the
-        // CLI's own dismissal key.
-        let mut question = prompt.title.clone();
-        if !prompt.body.is_empty() {
-            question.push_str(": ");
-            question.push_str(&prompt.body);
-        }
-        if let Some(default) = &prompt.default {
-            question.push_str(&format!(" [{default}]"));
-        }
-        question.push_str(" (Esc dismisses)");
-        Ok(super::per_command::helpers::read_line(&question)?
-            .and_then(|typed| prompt.resolve(&typed)))
+        super::per_command::helpers::read_text_prompt(
+            &prompt.title,
+            &prompt.body,
+            prompt.default.as_deref(),
+        )
     }
 
     /// A yes/no interview step that no profile answers.
@@ -419,6 +413,7 @@ impl CliFrontend {
             command_path,
             worker_events: None,
             worker_json: false,
+            naming_editor: None,
             agent_stuck_timeout: crate::engine::container::timing::DEFAULT_STUCK_TIMEOUT,
             messages: CliUserMessageQueue::new(),
             non_interactive,

@@ -31,6 +31,23 @@ async fn config_round_trip(kind: BackendKind, id: &'static str) -> String {
         .run();
     unchanged.assert_success();
     assert_eq!(get.stdout_text(), unchanged.stdout_text());
+    for (key, value) in [
+        ("worktree.naming.prefix", "connor"),
+        ("worktree.naming.prefixSeparator", "."),
+        ("worktree.naming.partSeparator", "_"),
+    ] {
+        support::awman(&s)
+            .envs(&backend.env())
+            .args(["config", "set", key, value])
+            .run()
+            .assert_success();
+        let named = support::awman(&s)
+            .envs(&backend.env())
+            .args(["config", "get", key])
+            .run();
+        named.assert_success();
+        assert!(named.stdout_text().contains(value));
+    }
     let result = get.stdout_text();
     backend.shutdown().await;
     s.finish();

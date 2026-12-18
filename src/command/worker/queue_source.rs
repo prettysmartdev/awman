@@ -37,6 +37,15 @@ pub trait QueueSource: Send + Sync {
             "checkout selection is unavailable".into(),
         ))
     }
+    fn reviewed_checkout(
+        &self,
+        _lease_id: &str,
+        _frontend: &mut dyn crate::command::commands::workflow_prerequisites::NamingReviewFrontend,
+    ) -> Result<PickRun, crate::command::error::CommandError> {
+        Err(crate::command::error::CommandError::Other(
+            "interactive checkout is unavailable".into(),
+        ))
+    }
     /// `Release` or `Cancel` for the lease a closing tab holds.
     fn finish_lease(&self, lease_id: &str, choice: LeaseCloseChoice) -> Result<(), String>;
     /// The prepared Layer 0 session, including its private inline source.

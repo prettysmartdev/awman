@@ -4,6 +4,17 @@ use crate::data::execution_event::EventPayload;
 use crate::data::fs::api_command_log::CommandStateWriter;
 use crate::data::workflow_state::WorkflowState;
 
+pub(super) struct WorkerMessageSink(pub EventBusSender);
+impl crate::data::message::UserMessageSink for WorkerMessageSink {
+    fn write_message(&mut self, message: crate::data::message::UserMessage) {
+        self.0.emit(EventPayload::StatusMessage {
+            phase: "worktree".into(),
+            message: message.text,
+        });
+    }
+    fn replay_queued(&mut self) {}
+}
+
 pub fn persist_workflow_snapshot(
     writer: &CommandStateWriter,
     events: &EventBusSender,
@@ -153,6 +164,7 @@ impl ForegroundRecorder {
                     code: failure_codes::CANCELLED.into(),
                     message: "cancelled".into(),
                     step: None,
+                    details: None,
                 }),
             ),
             Outcome::CompletedTeardownFailed => (
@@ -162,6 +174,7 @@ impl ForegroundRecorder {
                     code: failure_codes::TEARDOWN_FAILED.into(),
                     message: "Teardown failed".into(),
                     step: None,
+                    details: None,
                 }),
             ),
             Outcome::Failed { last_step, .. } => (
@@ -171,6 +184,7 @@ impl ForegroundRecorder {
                     code: failure_codes::STEP_FAILED.into(),
                     message: format!("Step '{last_step}' failed"),
                     step: Some(last_step.clone()),
+                    details: None,
                 }),
             ),
         };

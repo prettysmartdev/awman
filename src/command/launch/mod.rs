@@ -33,6 +33,7 @@ pub(crate) mod audit;
 mod build;
 pub(crate) mod credentials;
 mod flags;
+pub mod host_settings_recovery;
 mod prepare;
 mod run;
 mod tail;
@@ -43,6 +44,7 @@ pub(crate) use build::{
 };
 pub use build::{LaunchReportFrontend, LaunchReports};
 pub use flags::SessionLaunchFlags;
+pub use host_settings_recovery::{HostSettingsDecisions, RecoveryAuthority, RecoveryContext};
 pub(crate) use prepare::ensure_image;
 pub(crate) use tail::{NativeTurn, RunEnd};
 
@@ -61,7 +63,11 @@ use crate::data::session::Session;
 /// implementation per surface serves both `chat` and `exec prompt`, so the
 /// two commands present identically everywhere.
 pub trait SessionLaunchFrontend:
-    LaunchReportFrontend + crate::engine::acp::AcpFrontend + Send + Sync
+    LaunchReportFrontend
+    + crate::command::commands::workflow_prerequisites::NamingReviewFrontend
+    + crate::engine::acp::AcpFrontend
+    + Send
+    + Sync
 {
     /// The linked worktree the launch runs in.
     fn report_session_worktree(&mut self, _path: &std::path::Path, _branch: Option<&str>) {}
@@ -123,6 +129,9 @@ pub async fn launch_session(
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<SessionLaunchOutcome, CommandError> {
     let cancel = intent.flags.cancel.clone();
+    // Admission can now inspect host settings. A cancelled invocation must
+    // report its cancellation before any preflight reader gets a turn.
+    check_cancelled(&cancel, &intent.label(), frontend)?;
     let admitted = admit::admit(engines, &invoker, &intent, frontend)
         .await
         .inspect_err(|e| report(frontend, &intent.label(), e))?;
@@ -327,6 +336,8 @@ async fn start(
             step: None,
             facts: build::launch_facts(engines, &admitted.agent, &run_opts),
             squad: None,
+            host_settings: admitted.host_settings.clone(),
+            recovery: admitted.recovery,
         },
         // A queued project job never mounts more than it was admitted with.
         move |_, resolved| match &job {
@@ -336,7 +347,15 @@ async fn start(
         cancel,
         frontend,
     )
-    .await?;
+    .await
+    // A cancel that stopped the host-settings copy is the launch's one
+    // cancellation, like any other cancel before the agent started.
+    .map_err(|error| match error {
+        CommandError::Engine(crate::engine::error::EngineError::HostSettingsCopyCancelled) => {
+            cancelled(&intent.label(), frontend)
+        }
+        error => error,
+    })?;
     // Cancelled while the build ran: the build was not interrupted (its
     // result was owned here until it settled); nothing starts.
     let instance = gated(gate, &intent.label(), frontend)?;

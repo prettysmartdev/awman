@@ -19,12 +19,22 @@ use crate::data::workflow_prerequisites::{
 use crate::engine::overlay::prerequisite_grants::{GrantOverlays, GrantTarget};
 use crate::engine::workflow::step_commands::StepCommandOptions;
 
-/// What the start-of-run prerequisite step decided.
-pub(crate) enum PrerequisiteStart {
-    /// Carry on; the grants travel with the run.
-    Run(Box<PreparedPrerequisites>),
+pub(crate) use crate::command::commands::checkout_naming::NamingDraft;
+
+/// What the start-of-run review (stage C) decided.
+pub(crate) enum PrerequisiteReview {
+    /// Accepted: the names (if any) are final in the caller's draft and
+    /// remediation may start.
+    Accepted(Box<AcceptedReview>),
     /// `--check-prerequisites`: nothing else runs.
     CheckOnly(ExecWorkflowOutcome),
+}
+
+/// The accepted review, carried into remediation (stage D).
+pub(crate) struct AcceptedReview {
+    flow: WorkflowPrerequisiteFlow,
+    report: WorkflowPrerequisiteReport,
+    can_ask: bool,
 }
 
 pub(crate) use crate::command::work_item::FrozenWorkItem;
@@ -34,7 +44,38 @@ pub(super) struct ReviewedPrerequisites {
     report: WorkflowPrerequisiteReport,
 }
 
+use crate::command::commands::agent_trust::{check_agent_trust, TrustCheck};
+
 impl ExecWorkflowCommand {
+    /// A check-only run must never ask to persist a definition approval.
+    pub(super) fn workflow_trust_checks(
+        &self,
+        plan: &WorkflowPreflightPlan,
+    ) -> Result<Vec<TrustCheck>, CommandError> {
+        let mut pending = vec![];
+        for agent in plan.image_agents()? {
+            let check = check_agent_trust(&self.session, &agent)?;
+            if let TrustCheck::Pending(ref approval) = check {
+                if self.flags.prerequisites.check_only {
+                    return Err(approval.untrusted_error());
+                }
+                pending.push(check);
+            }
+        }
+        Ok(pending)
+    }
+
+    pub(super) fn approve_workflow_agents(
+        &self,
+        checks: Vec<TrustCheck>,
+        frontend: &SharedWorkflowFrontend,
+    ) -> Result<(), CommandError> {
+        for check in checks {
+            frontend.with(|f| check.ask(f))?;
+        }
+        Ok(())
+    }
+
     /// Read-only work-item stage of the existing prerequisite review. Complete
     /// this before template expansion, worktree planning or image preparation.
     /// An ambiguous item's choice is summarized by `plan`, the run's
@@ -67,7 +108,9 @@ impl ExecWorkflowCommand {
                 needed_by: vec![],
                 remediations: vec![],
             });
-            frontend.show_workflow_prerequisites(
+            // No names exist before the item is chosen; `n` is offered by
+            // the review that follows the choice.
+            let decision = frontend.show_workflow_prerequisites(
                 &report,
                 if can_ask {
                     PrerequisiteReportNext::Questions {
@@ -80,6 +123,9 @@ impl ExecWorkflowCommand {
                     PrerequisiteReportNext::CheckOnly
                 },
             )?;
+            if decision == crate::data::naming_review::PrerequisiteReviewDecision::Cancel {
+                return Err(CommandError::Aborted);
+            }
             reviewed = Some(ReviewedPrerequisites {
                 needs: plan.needs.clone(),
                 report,
@@ -141,20 +187,26 @@ impl ExecWorkflowCommand {
         WorkflowPrerequisiteFlow::new(&self.engines, &self.session, options)
     }
 
-    /// Probe, show, ask and decide, before the worktree, the image or any
-    /// container exists, so every question is asked while the person is
-    /// still at the keyboard. `--check-prerequisites` stops here.
-    /// `images_prepared`: the caller already made every image ready (a squad
-    /// run), so they are only reported, never refreshed or built again.
-    pub(super) async fn start_prerequisites(
+    /// Stage C of the start-of-run order (WI 0172): probe read-only, then
+    /// show the initial review with every repository's branch/worktree
+    /// names and loop on its typed decision (Enter continues, `n` edits the
+    /// names, Cancel aborts) until the whole draft validates. Nothing here
+    /// writes configuration, credentials, images, repositories, leases,
+    /// allocation records or workflow state. `--check-prerequisites` stops
+    /// here.
+    ///
+    /// `naming` is the run's draft when an interactive run will create
+    /// checkouts; the review is then shown even when no check needs
+    /// attention and when a work-item review already showed the report.
+    pub(super) async fn review_prerequisites(
         &self,
         plan: &WorkflowPreflightPlan,
         work_item: Option<&FrozenWorkItem>,
         reviewed: Option<ReviewedPrerequisites>,
+        naming: Option<&mut NamingDraft>,
         workflow_name: String,
-        images_prepared: bool,
         frontend: &SharedWorkflowFrontend,
-    ) -> Result<PrerequisiteStart, CommandError> {
+    ) -> Result<PrerequisiteReview, CommandError> {
         let flow = self.prerequisite_flow(plan.needs.origin);
         let can_ask =
             !self.flags.prerequisites.check_only && frontend.with(|f| f.can_ask_prerequisites());
@@ -170,29 +222,122 @@ impl ExecWorkflowCommand {
             }
         }
         if self.flags.prerequisites.check_only {
+            report.naming = naming.map(|draft| draft.plan.review().read_only());
             frontend.with(|f| {
                 f.show_workflow_prerequisites(&report, PrerequisiteReportNext::CheckOnly)
             })?;
             self.record_prerequisite_report(&report).await;
-            return Ok(PrerequisiteStart::CheckOnly(ExecWorkflowOutcome {
+            return Ok(PrerequisiteReview::CheckOnly(ExecWorkflowOutcome {
                 prerequisites: Some(report.clone()),
                 workflow: workflow_name,
                 exit_code: Some(WorkflowPrerequisiteFlow::check_only_exit_code(&report)),
                 worktree_used: false,
             }));
         }
-        if can_ask && !already_shown {
-            frontend.with(|f| {
-                f.show_workflow_prerequisites(
-                    &report,
-                    PrerequisiteReportNext::Questions {
-                        unresolved: flow
-                            .options()
-                            .policy
-                            .unresolved_or(crate::data::config::workflows::UnresolvedMode::Warn),
-                    },
+        let naming = naming.filter(|_| can_ask);
+        if can_ask && (!already_shown || naming.is_some()) {
+            let next = PrerequisiteReportNext::Questions {
+                unresolved: flow
+                    .options()
+                    .policy
+                    .unresolved_or(crate::data::config::workflows::UnresolvedMode::Warn),
+            };
+            frontend.with(|f| self.review_loop(&mut report, next, naming, f))?;
+        }
+        Ok(PrerequisiteReview::Accepted(Box::new(AcceptedReview {
+            flow,
+            report,
+            can_ask,
+        })))
+    }
+
+    /// Show `report` and act on its decision until Continue is accepted.
+    /// With a naming draft, Continue validates the whole draft first and a
+    /// refused draft shows the review again with each problem on its field.
+    pub(super) fn review_loop(
+        &self,
+        report: &mut WorkflowPrerequisiteReport,
+        next: PrerequisiteReportNext,
+        mut naming: Option<&mut NamingDraft>,
+        f: &mut dyn ExecWorkflowCommandFrontend,
+    ) -> Result<(), CommandError> {
+        use crate::data::naming_review::PrerequisiteReviewDecision as Decision;
+        let git = Arc::clone(&self.engines.git_engine);
+        loop {
+            if let Some(draft) = naming.as_deref() {
+                report.naming = Some(draft.plan.review());
+            }
+            match f.show_workflow_prerequisites(report, next)? {
+                Decision::Cancel => return Err(CommandError::Aborted),
+                Decision::EditNames => {
+                    if let Some(draft) = naming.as_deref_mut().filter(|d| d.plan.review().editable)
+                    {
+                        let NamingDraft { plan, cursor } = draft;
+                        crate::command::commands::checkout_naming::run_naming_editor(
+                            plan,
+                            &git,
+                            cursor,
+                            &mut |request| f.edit_checkout_names(request),
+                        )?;
+                    }
+                }
+                Decision::Continue => match naming.as_deref_mut() {
+                    None => return Ok(()),
+                    Some(draft) => {
+                        if crate::command::commands::checkout_naming::accept_draft_or_explain(
+                            &mut draft.plan,
+                            &git,
+                            f,
+                        )? {
+                            report.naming = Some(draft.plan.review());
+                            return Ok(());
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    /// Stage D: the existing remediation after the review was accepted —
+    /// questions, grants and image preparation. `images_prepared`: the caller
+    /// already made every image ready (a squad run), so they are only
+    /// reported, never refreshed or built again.
+    pub(super) async fn remediate_prerequisites(
+        &self,
+        plan: &WorkflowPreflightPlan,
+        accepted: AcceptedReview,
+        images_prepared: bool,
+        frontend: &SharedWorkflowFrontend,
+    ) -> Result<Box<PreparedPrerequisites>, CommandError> {
+        let AcceptedReview {
+            flow,
+            report,
+            can_ask,
+        } = accepted;
+        let mut report = report;
+        // Only rerun checks that can require a probe container. Keep the
+        // original report's work-item selection, notes and accepted draft.
+        use crate::data::workflow_prerequisites::WorkflowPrerequisite as Need;
+        if can_ask && flow.options().worktree_planned {
+            let mut deferred = plan.needs.clone();
+            deferred.needs.retain(|n| {
+                matches!(
+                    n.prerequisite,
+                    Need::ContainerTool { .. } | Need::PushAuth { .. } | Need::PushAuthSsh { .. }
                 )
-            })?;
+            });
+            if !deferred.needs.is_empty() {
+                let checked = flow.preflight(&deferred, can_ask);
+                for current in &mut report.checks {
+                    if let Some(check) = checked
+                        .checks
+                        .iter()
+                        .find(|c| c.prerequisite == current.prerequisite)
+                    {
+                        *current = check.clone();
+                    }
+                }
+            }
         }
         let prepared = frontend.with(|f| flow.prepare_report(report, f, false));
         let mut prepared = match prepared {
@@ -246,7 +391,21 @@ impl ExecWorkflowCommand {
         }
         self.record_prerequisite_report(&prepared.report).await;
         image_result?;
-        Ok(PrerequisiteStart::Run(Box::new(prepared)))
+        Ok(Box::new(prepared))
+    }
+
+    /// An interactively accepted name was claimed between the review and
+    /// exclusive creation (stage E). Show the same review again with the
+    /// draft, the field error and an available alternative; remediation
+    /// already done is kept and not repeated.
+    pub(super) fn review_names_after_conflict(
+        &self,
+        report: &mut WorkflowPrerequisiteReport,
+        draft: &mut NamingDraft,
+        frontend: &SharedWorkflowFrontend,
+    ) -> Result<(), CommandError> {
+        let next = PrerequisiteReportNext::RetryCheckout;
+        frontend.with(|f| self.review_loop(report, next, Some(draft), f))
     }
 
     /// Mirror the (secret-free) report into the shared session for viewers.

@@ -72,7 +72,7 @@ pub struct WorktreeChanges {
 }
 
 /// Run hardened host git in `cwd` with a null stdin and captured output.
-fn run_git<S: AsRef<OsStr>>(
+pub(super) fn run_git<S: AsRef<OsStr>>(
     snapshot: &crate::data::config::env::EnvSnapshot,
     cwd: &Path,
     args: &[S],
@@ -133,7 +133,7 @@ fn stderr_text(output: &Output) -> String {
         .join("\n")
 }
 
-fn failed<S: AsRef<OsStr>>(args: &[S], output: &Output) -> EngineError {
+pub(super) fn failed<S: AsRef<OsStr>>(args: &[S], output: &Output) -> EngineError {
     EngineError::Git(format!(
         "`git {}` failed: {}",
         describe(args),
@@ -164,7 +164,7 @@ fn fetch_ok(
 }
 
 /// Run git and require success; returns trimmed stdout.
-fn git_ok<S: AsRef<OsStr>>(
+pub(super) fn git_ok<S: AsRef<OsStr>>(
     snapshot: &crate::data::config::env::EnvSnapshot,
     cwd: &Path,
     args: &[S],
@@ -240,7 +240,7 @@ fn require_vacant_path(path: &Path) -> Result<(), EngineError> {
 }
 
 /// Whether `value` is a full lowercase hex object id (SHA-1 or SHA-256).
-fn is_full_oid(value: &str) -> bool {
+pub(super) fn is_full_oid(value: &str) -> bool {
     matches!(value.len(), 40 | 64)
         && value
             .bytes()
@@ -620,6 +620,18 @@ impl GitEngine {
         let start = self.resolve_commit(repo, &tracking)?;
         require_vacant_path(path)?;
         self.worktree_add_new_branch(repo, path, branch, &start)?;
+        self.configure_branch_tracking(repo, branch, remote)
+    }
+
+    pub fn configure_branch_tracking(
+        &self,
+        repo: &Path,
+        branch: &str,
+        remote: &str,
+    ) -> Result<(), EngineError> {
+        self.validate_branch_name(repo, branch)?;
+        validate_remote_name(remote)?;
+        let tracking = format!("refs/remotes/{remote}/{branch}");
         git_ok(
             self.env(),
             repo,
@@ -738,7 +750,7 @@ impl GitEngine {
         self.worktree_add_new_branch(repo, path, branch, commit)
     }
 
-    fn worktree_add_new_branch(
+    pub(super) fn worktree_add_new_branch(
         &self,
         repo: &Path,
         path: &Path,
@@ -839,7 +851,7 @@ impl GitEngine {
     }
 
     /// `git rev-parse --verify --quiet <rev>^{commit}` → full OID.
-    fn resolve_commit(&self, repo: &Path, rev: &str) -> Result<String, EngineError> {
+    pub(super) fn resolve_commit(&self, repo: &Path, rev: &str) -> Result<String, EngineError> {
         if rev.starts_with('-') {
             return Err(EngineError::Git(format!("invalid revision '{rev}'")));
         }

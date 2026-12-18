@@ -244,6 +244,7 @@ impl From<RemoteConnectError> for CommandError {
                 code,
                 message,
                 exit_code: exit_code.unwrap_or(1),
+                details: None,
             }
             .into(),
             other => CommandError::Other(other.to_string()),
@@ -2074,6 +2075,7 @@ fn result_from_wire(result: &CommandResultWire) -> Result<CommandOutcome, Comman
             code: error.code.clone(),
             message: error.message.clone(),
             exit_code: result.exit_code,
+            details: error.details.clone(),
         }
         .into()),
         None if result.exit_code == 0 && result.outcome.is_none() => Ok(CommandOutcome::Empty),

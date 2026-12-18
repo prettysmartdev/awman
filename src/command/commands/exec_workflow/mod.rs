@@ -358,6 +358,8 @@ pub(crate) struct CallerAdmission {
 }
 
 pub struct ExecWorkflowCommand {
+    /// Shared by the leader, every repair, admission and every step of this invocation.
+    host_settings: crate::command::launch::HostSettingsDecisions,
     profile_owner: bool,
     publication_owner: bool,
     settings_profile: Option<crate::data::settings_profile::SettingsProfileName>,
@@ -421,6 +423,7 @@ pub struct ExecWorkflowCommand {
 impl ExecWorkflowCommand {
     pub fn new(flags: ExecWorkflowCommandFlags, engines: Engines, session: Session) -> Self {
         Self {
+            host_settings: Default::default(),
             profile_owner: true,
             publication_owner: false,
             settings_profile: None,

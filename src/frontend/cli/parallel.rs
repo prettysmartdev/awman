@@ -431,7 +431,26 @@ impl crate::command::commands::agent_setup::HasAgentFrontend for CliParallelFron
     }
 }
 
-impl crate::command::launch::LaunchReports for CliParallelFrontend {}
+impl crate::command::launch::LaunchReports for CliParallelFrontend {
+    fn ask_host_settings_recovery(
+        &mut self,
+        prompt: &crate::data::host_settings_recovery::HostSettingsRecoveryPrompt,
+    ) -> Result<crate::data::host_settings_recovery::HostSettingsRecoveryAnswer, CommandError> {
+        // Terminal availability only: do not compete with a running step's
+        // input reader or the chrome watcher. Sequential prelaunch questions
+        // have the same terminal and renderer as the plain CLI.
+        if self.chrome_active
+            || self.watcher.is_some()
+            || self.inner.container_stdin_tx.is_some()
+            || !self.state.lock().unwrap().running.is_empty()
+        {
+            return Ok(
+                crate::data::host_settings_recovery::HostSettingsRecoveryAnswer::Unavailable,
+            );
+        }
+        crate::command::launch::LaunchReports::ask_host_settings_recovery(&mut self.inner, prompt)
+    }
+}
 
 impl ExecWorkflowCommandFrontend for CliParallelFrontend {
     fn report_workflow_summary(&mut self, summary: &WorkflowSummary) {
@@ -704,8 +723,15 @@ impl crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFront
         &mut self,
         report: &crate::data::workflow_prerequisites::WorkflowPrerequisiteReport,
         next: crate::command::commands::workflow_prerequisites::PrerequisiteReportNext,
-    ) -> Result<(), CommandError> {
+    ) -> Result<crate::data::naming_review::PrerequisiteReviewDecision, CommandError> {
         self.inner.show_workflow_prerequisites(report, next)
+    }
+
+    fn edit_checkout_names(
+        &mut self,
+        request: &crate::data::naming_review::NamingEditorRequest,
+    ) -> Result<crate::data::naming_review::NamingEditorAction, CommandError> {
+        self.inner.edit_checkout_names(request)
     }
 
     fn report_workflow_prerequisites_recheck(
@@ -826,5 +852,50 @@ impl crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFront
         crate::engine::auth::host_secret_command::HostSecretCommandError,
     > {
         self.inner.with_terminal_released(title, f)
+    }
+}
+
+#[cfg(test)]
+mod host_settings_contracts {
+    use super::*;
+    use crate::command::launch::LaunchReports;
+    use crate::data::host_settings_recovery::{
+        HostSettingsRecoveryAnswer as A, HostSettingsRecoveryPrompt as S, OverviewAction,
+    };
+    use crate::frontend::cli::per_command::{
+        helpers::script::{line, ScriptedKeys},
+        prompt_contracts::interactive_cli,
+    };
+
+    #[test]
+    fn workflow_recovery_uses_the_local_adapter_only_while_the_terminal_is_free() {
+        let mut cli = CliParallelFrontend::new(interactive_cli());
+        let stage = crate::frontend::host_settings::fixtures::stages().remove(0);
+        let keys = ScriptedKeys::install(line("s"));
+        assert_eq!(
+            cli.ask_host_settings_recovery(&stage).unwrap(),
+            A::Overview(OverviewAction::ShowSizes)
+        );
+        drop(keys);
+        cli.add_running("owns-terminal");
+        assert_eq!(
+            cli.ask_host_settings_recovery(&stage).unwrap(),
+            A::Unavailable
+        );
+        cli.remove_running("owns-terminal");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        cli.inner.container_stdin_tx = Some(tx);
+        assert_eq!(
+            cli.ask_host_settings_recovery(&stage).unwrap(),
+            A::Unavailable
+        );
+        cli.inner.container_stdin_tx = None;
+        let keys = ScriptedKeys::install(line(""));
+        let stage = S::Sizes(crate::frontend::host_settings::fixtures::sizes());
+        assert_eq!(
+            cli.ask_host_settings_recovery(&stage).unwrap(),
+            A::Sizes(crate::data::host_settings_recovery::SizesAction::Done)
+        );
+        drop(keys);
     }
 }

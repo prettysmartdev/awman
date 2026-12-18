@@ -47,118 +47,379 @@ impl HostSettingsSpec {
             let selected = Path::new(selected);
             selected.starts_with(path) || path.starts_with(selected)
         }) || self.file_suffixes.iter().any(|(directory, suffix)| {
-            path.parent() == Some(Path::new(directory))
-                && path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.ends_with(suffix))
+            Path::new(directory).starts_with(path)
+                || (path.parent() == Some(Path::new(directory))
+                    && path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(suffix)))
         })
     }
 }
 
-/// Shared by ordinary overlays and private session storage. Selection happens
-/// before any entry is opened; accepted inputs retain all secure copy checks.
-/// Returns whether `~/<relative>` existed.
-pub(crate) fn seed(
-    definition: &AgentDefinition,
-    home: Option<&TrustedBase>,
-    data_home: Option<&Path>,
-    relative: &str,
-    destination: Option<&Path>,
-    project: bool,
-) -> Result<bool, EngineError> {
-    if definition
-        .host_settings
-        .as_ref()
-        .is_some_and(|spec| spec.paths.is_empty() && spec.file_suffixes.is_empty())
-    {
-        return Ok(false);
-    }
-    session_seed::seed_selected(home, data_home, relative, destination, &|path| {
-        selection(definition, relative, project, path)
-    })
-    .map_err(|error| named(definition, relative, error))
+use crate::data::config::host_settings::HostCopyPolicy;
+use crate::data::host_settings_report::{InventoryBounds, InventoryStop, SizeInventory};
+#[cfg(unix)]
+use crate::data::host_settings_report::{SizeRow, SizeRowKind};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(crate) struct SeedRequest<'a> {
+    pub definition: &'a AgentDefinition,
+    pub policy: &'a HostCopyPolicy,
+    pub home: Option<&'a TrustedBase>,
+    pub data_home: Option<&'a Path>,
+    pub relative: &'a str,
+    pub project: bool,
+    pub cancelled: &'a AtomicBool,
 }
 
-/// Whether [`seed`] would copy any entry of `~/<relative>`, without staging
-/// anything.
-pub(crate) fn selects_any(
-    definition: &AgentDefinition,
-    home: Option<&TrustedBase>,
-    data_home: Option<&Path>,
-    relative: &str,
-    project: bool,
-) -> Result<bool, EngineError> {
-    if definition
-        .host_settings
-        .as_ref()
-        .is_some_and(|spec| spec.paths.is_empty() && spec.file_suffixes.is_empty())
-    {
-        return Ok(false);
+impl SeedRequest<'_> {
+    fn select(&self, path: &Path) -> session_seed::Selection {
+        selection(
+            self.definition,
+            self.policy,
+            self.relative,
+            self.project,
+            path,
+        )
     }
-    session_seed::any_selected(home, data_home, relative, &|path| {
-        selected(definition, relative, project, path)
-    })
-    .map_err(|error| named(definition, relative, error))
+
+    /// Selection precedes source opening, including a wholly excluded root.
+    pub(crate) fn seed(&self, destination: Option<&Path>) -> Result<bool, EngineError> {
+        if self.select(Path::new("")) == session_seed::Selection::Skip {
+            return Ok(false);
+        }
+        session_seed::seed_selected(
+            self.home,
+            self.data_home,
+            self.relative,
+            destination,
+            &session_seed::SeedLimits {
+                policy: self.policy,
+                root: self.relative,
+            },
+            &|path| self.select(path),
+            self.cancelled,
+        )
+        .map_err(|error| named(self.definition, self.relative, error))
+    }
+
+    /// Uses the same inventory selection/accounting as staging. A bounded query
+    /// refuses uncertainty rather than admitting host input as absent.
+    pub(crate) fn selects_any(&self) -> Result<bool, EngineError> {
+        #[cfg(not(unix))]
+        {
+            if self.select(Path::new("")) == session_seed::Selection::Skip {
+                return Ok(false);
+            }
+            // Preserve the existing absence check on unsupported copy platforms.
+            // An existing root still cannot be securely copied there.
+            return session_seed::seed_source_exists(self.home, self.data_home, self.relative)
+                .map_err(|error| named(self.definition, self.relative, error));
+        }
+        #[cfg(unix)]
+        {
+            let inventory =
+                self.inventory(Path::new(self.relative), &InventoryBounds::INTERACTIVE)?;
+            if inventory.stopped == Some(InventoryStop::Cancelled) {
+                return Err(EngineError::HostSettingsCopyCancelled);
+            }
+            if inventory.total_entries != 0 {
+                return Ok(true);
+            }
+            if !inventory.complete {
+                return Err(EngineError::Config("could not determine whether selected host settings remain; inspect the settings source and retry".into()));
+            }
+            Ok(false)
+        }
+    }
+
+    pub(crate) fn inventory(
+        &self,
+        level: &Path,
+        bounds: &InventoryBounds,
+    ) -> Result<SizeInventory, EngineError> {
+        use std::path::Component;
+        if !level.starts_with(self.relative)
+            || !level
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(EngineError::Config(
+                "inventory level must be a literal HOME-relative path inside the settings root"
+                    .into(),
+            ));
+        }
+        let mut result = SizeInventory {
+            path: level.to_string_lossy().into_owned(),
+            rows: vec![],
+            rows_omitted: 0,
+            largest_files: vec![],
+            total_bytes: 0,
+            total_entries: 0,
+            complete: true,
+            stopped: None,
+        };
+        let select = |path: &Path| self.select(path);
+        if select(Path::new("")) == session_seed::Selection::Skip {
+            return Ok(result);
+        }
+        if self.cancelled.load(Ordering::Relaxed) {
+            result.complete = false;
+            result.stopped = Some(InventoryStop::Cancelled);
+            return Ok(result);
+        }
+        #[cfg(unix)]
+        {
+            use crate::data::fs::safe_tree::{self, MetaKind, MetaWalkLimits, MetaWalkStop, Visit};
+            use std::collections::{BTreeMap, HashMap, HashSet};
+            let Some((dir, _)) =
+                session_seed::open_seed_source(self.home, self.data_home, self.relative)?
+            else {
+                return Ok(result);
+            };
+            let level_relative = level.strip_prefix(self.relative).expect("validated level");
+            let choose = |path: &Path| {
+                if !(path.starts_with(level_relative) || level_relative.starts_with(path)) {
+                    return Visit::Skip;
+                }
+                if path != level_relative && level_relative.starts_with(path) {
+                    return if select(path) == session_seed::Selection::Skip {
+                        Visit::Skip
+                    } else {
+                        Visit::Enter
+                    };
+                }
+                match select(path) {
+                    session_seed::Selection::Skip => Visit::Skip,
+                    _ => Visit::Include,
+                }
+            };
+            let mut rows = BTreeMap::<std::path::PathBuf, SizeRow>::new();
+            let mut pending = HashSet::<std::path::PathBuf>::new();
+            let mut counted = HashSet::<std::path::PathBuf>::new();
+            let mut kinds = HashMap::<std::path::PathBuf, SizeRowKind>::new();
+            let mut unreadable = false;
+            let max_files = bounds.max_files.min(InventoryBounds::INTERACTIVE.max_files);
+            let limits = MetaWalkLimits {
+                max_entries: bounds
+                    .max_entries
+                    .min(InventoryBounds::INTERACTIVE.max_entries),
+                max_depth: bounds.max_depth.min(InventoryBounds::INTERACTIVE.max_depth),
+                deadline: std::time::Instant::now()
+                    + bounds.deadline.min(InventoryBounds::INTERACTIVE.deadline),
+            };
+            let stop =
+                safe_tree::walk_metadata_at(&dir, &choose, &limits, self.cancelled, &mut |entry| {
+                    let full = Path::new(self.relative).join(entry.relative);
+                    let _depth = entry.depth;
+                    if entry.kind == MetaKind::Other {
+                        unreadable = true;
+                    }
+                    if full == level && entry.kind != MetaKind::Directory {
+                        unreadable = true;
+                    }
+                    if full == level || !full.starts_with(level) {
+                        return;
+                    }
+                    let kind = match entry.kind {
+                        MetaKind::File => SizeRowKind::File,
+                        MetaKind::Directory => SizeRowKind::Directory,
+                        MetaKind::Other => SizeRowKind::Other,
+                    };
+                    kinds.insert(full.clone(), kind);
+                    let selected = select(entry.relative);
+                    if kind == SizeRowKind::Directory
+                        && matches!(
+                            selected,
+                            session_seed::Selection::Directory | session_seed::Selection::Prune
+                        )
+                    {
+                        pending.insert(full);
+                        return;
+                    }
+                    if selected == session_seed::Selection::Directory
+                        && kind != SizeRowKind::Directory
+                    {
+                        unreadable = true;
+                    }
+                    let mut additions = vec![(full.clone(), entry.bytes)];
+                    let mut parent = full.parent();
+                    while let Some(path) =
+                        parent.filter(|path| *path != level && path.starts_with(level))
+                    {
+                        if pending.remove(path) {
+                            additions.push((path.to_path_buf(), 0));
+                        }
+                        parent = path.parent();
+                    }
+                    for (path, bytes) in additions {
+                        if !counted.insert(path.clone()) {
+                            continue;
+                        }
+                        let sub = path.strip_prefix(level).expect("inside level");
+                        let row_path =
+                            level.join(sub.components().next().expect("child").as_os_str());
+                        let row = rows.entry(row_path.clone()).or_insert_with(|| SizeRow {
+                            path: row_path.to_string_lossy().into_owned(),
+                            kind: *kinds.get(&row_path).unwrap_or(&SizeRowKind::Directory),
+                            bytes: 0,
+                            entries: 0,
+                            complete: true,
+                        });
+                        // At most the bounded number of i64 st_size values are added;
+                        // saturation is explicitly an incomplete lower bound.
+                        if result.total_bytes.checked_add(bytes).is_none() {
+                            unreadable = true;
+                        }
+                        result.total_bytes = result.total_bytes.saturating_add(bytes);
+                        result.total_entries = result.total_entries.saturating_add(1);
+                        row.bytes = row.bytes.saturating_add(bytes);
+                        row.entries = row.entries.saturating_add(1);
+                    }
+                    if kind == SizeRowKind::File && max_files != 0 {
+                        result.largest_files.push(SizeRow {
+                            path: full.to_string_lossy().into_owned(),
+                            kind,
+                            bytes: entry.bytes,
+                            entries: 1,
+                            complete: true,
+                        });
+                        result.largest_files.sort_by(|a, b| {
+                            b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path))
+                        });
+                        result.largest_files.truncate(max_files);
+                    }
+                })
+                .map_err(|e| EngineError::io(level, e))?;
+            result.stopped = match stop {
+                Some(MetaWalkStop::Entries) => Some(InventoryStop::Entries),
+                Some(MetaWalkStop::Depth) => Some(InventoryStop::Depth),
+                Some(MetaWalkStop::Deadline) => Some(InventoryStop::Deadline),
+                Some(MetaWalkStop::Cancelled) => Some(InventoryStop::Cancelled),
+                None if unreadable => Some(InventoryStop::Unreadable),
+                None => None,
+            };
+            result.complete = result.stopped.is_none();
+            result.rows = rows.into_values().collect();
+            result
+                .rows
+                .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
+            let max_rows = bounds.max_rows.min(InventoryBounds::INTERACTIVE.max_rows);
+            result.rows_omitted = result.rows.len().saturating_sub(max_rows) as u64;
+            result.rows.truncate(max_rows);
+            if !result.complete {
+                for row in &mut result.rows {
+                    row.complete = false;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = bounds;
+            result.complete = false;
+            result.stopped = Some(InventoryStop::Unsupported);
+        }
+        Ok(result)
+    }
 }
 
-/// Whether `path` (relative to `~/<relative>`) is a selected input. A named
-/// project replaces native skill directories with its own selected skills.
-fn selected(definition: &AgentDefinition, relative: &str, project: bool, path: &Path) -> bool {
-    let path = Path::new(relative).join(path);
+/// Pure HOME-relative selection. Exclusions intersect the approved paths;
+/// they cannot grant a new path or override a mandatory filename exclusion.
+fn selection(
+    definition: &AgentDefinition,
+    policy: &HostCopyPolicy,
+    relative: &str,
+    project: bool,
+    path: &Path,
+) -> session_seed::Selection {
+    use session_seed::Selection;
+    let full = Path::new(relative).join(path);
+    if policy.excludes(&full) {
+        return Selection::Skip;
+    }
+    if path
+        .components()
+        .any(|part| part.as_os_str() == "node_modules" || part.as_os_str() == ".git")
+    {
+        return Selection::Skip;
+    }
     if project
         && (definition.skills_mount.as_deref().is_some_and(|skills| {
             let skills = Path::new(skills);
             skills != Path::new(relative)
                 && skills.starts_with(relative)
-                && path.starts_with(skills)
+                && full.starts_with(skills)
         }) || definition.host_settings.as_ref().is_some_and(|spec| {
             spec.skill_paths
                 .iter()
-                .any(|skills| path.starts_with(skills))
+                .any(|skills| full.starts_with(skills))
         }))
     {
-        return false;
+        return Selection::Skip;
     }
-    definition
-        .host_settings
-        .as_ref()
-        .is_none_or(|spec| spec.includes(&path))
-}
-
-fn selection(
-    definition: &AgentDefinition,
-    relative: &str,
-    project: bool,
-    path: &Path,
-) -> session_seed::Selection {
-    if !selected(definition, relative, project, path) {
-        return session_seed::Selection::Skip;
+    let Some(spec) = &definition.host_settings else {
+        return if policy.has_exclusion_below(&full) {
+            Selection::Prune
+        } else {
+            Selection::Include
+        };
+    };
+    if !spec.includes(&full) {
+        return Selection::Skip;
     }
-    let full = Path::new(relative).join(path);
-    if definition.host_settings.as_ref().is_some_and(|spec| {
-        !spec.paths.iter().any(|selected| full.starts_with(selected))
-            && !spec.file_suffixes.iter().any(|(dir, suffix)| {
-                full.parent() == Some(Path::new(dir))
-                    && full
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.ends_with(suffix))
-            })
-    }) {
-        session_seed::Selection::Directory
+    if spec.paths.iter().any(|selected| full.starts_with(selected))
+        || spec.file_suffixes.iter().any(|(dir, suffix)| {
+            full.parent() == Some(Path::new(dir))
+                && full
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(suffix))
+        })
+    {
+        return if policy.has_exclusion_below(&full) {
+            Selection::Prune
+        } else {
+            Selection::Include
+        };
+    }
+    // This is only a structural ancestor. Do not open it if every approved
+    // descendant was excluded or replaced by project skills.
+    if spec.paths.iter().any(|selected| {
+        Path::new(selected).starts_with(&full)
+            && selection(
+                definition,
+                policy,
+                relative,
+                project,
+                Path::new(selected)
+                    .strip_prefix(relative)
+                    .unwrap_or(Path::new(selected)),
+            ) != Selection::Skip
+    }) || spec
+        .file_suffixes
+        .iter()
+        .any(|(dir, _)| Path::new(dir).starts_with(&full) && !policy.excludes(Path::new(dir)))
+    {
+        Selection::Directory
     } else {
-        session_seed::Selection::Include
+        Selection::Skip
     }
 }
 
 fn named(definition: &AgentDefinition, relative: &str, error: EngineError) -> EngineError {
+    // These variants must cross the shared prelaunch boundary unchanged.
+    if matches!(
+        error,
+        EngineError::HostSettingsBudget(_) | EngineError::HostSettingsCopyCancelled
+    ) {
+        return error;
+    }
     let error = if matches!(
         definition.origin,
         super::definition::AgentOrigin::Custom { .. }
     ) && definition.host_settings.is_none()
-        && (matches!(&error, EngineError::Config(message) if message.contains("partial copy"))
-            || is_refused_entry(&error))
+        && is_refused_entry(&error)
     {
         EngineError::Config(format!(
             "{error}; or list only the files the agent needs in settings.host_paths"
@@ -172,7 +433,6 @@ fn named(definition: &AgentDefinition, relative: &str, error: EngineError) -> En
         source: Box::new(error),
     }
 }
-
 fn is_refused_entry(error: &EngineError) -> bool {
     #[cfg(unix)]
     {
@@ -184,10 +444,75 @@ fn is_refused_entry(error: &EngineError) -> bool {
         false
     }
 }
-
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    #[test]
+    fn exclusions_prune_approved_ancestors_without_granting_paths_or_credentials() {
+        use crate::data::config::host_settings::HostExcludePath;
+        use session_seed::Selection;
+        let mut def = definition();
+        def.host_settings = Some(HostSettingsSpec {
+            paths: vec![".pi/agent/rules/deny".into(), ".pi/agent/plugins".into()],
+            excluded_names: vec!["secret.json".into()],
+            ..Default::default()
+        });
+        let policy = HostCopyPolicy::with_limits(
+            "future",
+            1024,
+            10,
+            vec![HostExcludePath::parse(".pi/agent/rules/deny").unwrap()],
+        );
+        assert!(matches!(
+            selection(&def, &policy, ".pi/agent", false, Path::new("rules")),
+            Selection::Skip
+        ));
+        assert!(matches!(
+            selection(
+                &def,
+                &policy,
+                ".pi/agent",
+                false,
+                Path::new("plugins/future-name")
+            ),
+            Selection::Include
+        ));
+        assert!(matches!(
+            selection(&def, &policy, ".pi/agent", false, Path::new("unapproved")),
+            Selection::Skip
+        ));
+        assert!(matches!(
+            selection(
+                &def,
+                &policy,
+                ".pi/agent",
+                false,
+                Path::new("plugins/SECRET.JSON")
+            ),
+            Selection::Skip
+        ));
+        let policy = HostCopyPolicy::with_limits(
+            "future",
+            1024,
+            10,
+            vec![HostExcludePath::parse(".pi/agent").unwrap()],
+        );
+        assert!(matches!(
+            selection(&def, &policy, ".pi/agent", false, Path::new("")),
+            Selection::Skip
+        ));
+    }
+
+    fn selected(definition: &AgentDefinition, relative: &str, project: bool, path: &Path) -> bool {
+        selection(
+            definition,
+            &HostCopyPolicy::builtin_default(definition.name.as_str()),
+            relative,
+            project,
+            path,
+        ) != session_seed::Selection::Skip
+    }
 
     fn definition() -> AgentDefinition {
         let mut def = crate::engine::agent::first_party::first_party("codex").unwrap();

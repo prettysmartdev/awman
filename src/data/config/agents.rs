@@ -13,6 +13,8 @@ use crate::data::error::DataError;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_settings: Option<super::host_settings::HostSettingsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stuck_timeout: Option<DurationStr>,
@@ -220,6 +222,9 @@ impl AgentsConfig {
     pub fn validate(&self) -> Result<(), DataError> {
         for (agent, values) in self.flags.iter().flatten() {
             validate_agent_flag_values(&format!("agents.flags.{agent}"), values)?;
+        }
+        if let Some(settings) = &self.host_settings {
+            settings.validate()?;
         }
         let refresh = self.auth.as_ref().and_then(|a| a.refresh.as_ref());
         for (name, value) in [

@@ -70,6 +70,10 @@ items, `{{work_item_number}}` expands to the human identifier, such as
 
 Dynamic workflows check all prerequisites in one pass before starting the leader: its image, the images of every agent available to it, workflow credentials, Git requirements and container tools. A resumed run checks the saved workflow’s concrete requirements instead. The checks appear together in one prerequisite review; continuing prepares the approved requirements before any agent starts. `--check-prerequisites` displays that report and exits without starting the leader.
 
+An interactive dynamic run also shows the **Branch and worktree names** block at the top of that review, whether or not any check needs attention. The work item supplies the name, for example `awman/0042-tend-the-orchard` in the folder `awman-0042-tend-the-orchard`, built with your [naming settings](07-configuration.md#branch-and-worktree-names). Press **Enter** to accept every name as shown, **n** to edit branch/worktree names in one editor for all repositories, or **Esc** to cancel before anything is created. The editor, warnings for names already in use and the correction flow are the same as for a static workflow; see [Branch and worktree names](05-workflows.md#branch-and-worktree-names). Runs without a person at the keyboard take the suggested name, or the next free numeric suffix, and report what they used.
+
+A name belongs to the run once it is created. When you re-run a failed dynamic workflow, the saved run keeps its branch and worktree even if the work item's title or your naming settings have changed since, and the existing names are shown rather than rebuilt.
+
 The leader receives a summary of the available workflow credentials and tools, so it can plan around them. After awman validates the generated workflow, it narrows the grants to the needs that workflow actually uses: unused grants are dropped, and any newly introduced requirement remains unavailable. No further prerequisite or image-setup dialog opens after the leader, and generation cannot authorize new credentials or image builds. When unresolved requirements use `--prerequisite-unresolved fail`, awman stops before executing the generated workflow. See [Workflow prerequisite checks](05-workflows.md#workflow-prerequisite-checks) for the available choices and credential behavior.
 
 Before launching the leader, awman checks that the project has a Dockerfile
@@ -102,8 +106,8 @@ When you run `exec workflow --dynamic`, awman follows these steps:
 
 1. **Validate flags** — checks for conflicts before doing any work (see [Flag rules](#flag-rules))
 2. **Read the work item** — loads the work item file; fails immediately if it cannot be found or read
-3. **Check and prepare prerequisites** — review all workflow requirements and prepare agent images before the leader starts
-4. **Set up the worktree** — creates an isolated Git worktree (the same path as `--yolo --worktree`); all subsequent agent work runs inside it
+3. **Review names and prerequisites** — the review shows the branch and worktree names for the run, then all workflow requirements; agent images are prepared before the leader starts
+4. **Set up the worktree** — creates an isolated Git worktree with the branch and folder you reviewed (the same path as `--yolo --worktree`); all subsequent agent work runs inside it
 5. **Seed the context directory** — writes `workflow-usage.md`, including several inline examples, into the `context(workflow)` directory so the leader has reference material
 6. **Launch the leader agent** — starts a container with a pre-built prompt describing the work item, available agents, and path conventions; the agent's job is to write a `workflow.toml` to the context directory
 7. **Wait for the leader to finish** — stuck detection runs normally; after 30 seconds of silence the 60-second yolo countdown starts; when it expires (or you press `[n]`), the container is killed and awman reads the file
@@ -371,7 +375,7 @@ awman exec workflow --dynamic --work-item 42
 │ A previous dynamic run left resumable state on disk.       │
 │                                                            │
 │ Work item: 0042                                            │
-│ Worktree: ~/.awman/worktrees/myproj-3fa91c2e/0042                   │
+│ Worktree: awman-0042-tend-the-orchard                      │
 │ Progress: 2/5 step(s) completed.                           │
 │                                                            │
 │ Resume it from one of these steps, or start over?          │

@@ -10,9 +10,7 @@ use super::{SessionLaunch, SessionLaunchFrontend};
 use crate::command::commands::launch_policy::{
     apply_collected_overlays, settings_profile, LaunchPolicy,
 };
-use crate::command::commands::session_worktree::{
-    prepare_project_session_worktrees, resolve_session_worktree,
-};
+use crate::command::commands::session_worktree::PreparedSession;
 use crate::command::commands::workspace_access;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
@@ -76,27 +74,22 @@ pub(crate) async fn prepare(
     // Worktrees. A named project's are held by the tail until a container
     // owns them; a Default session's linked worktree is always kept.
     let mut checkouts = Vec::new();
-    if let Some(target) = &intent.flags.session_worktree {
-        if invoker.project_membership().is_some() {
-            let prepared = prepare_project_session_worktrees(
-                target,
-                invoker,
-                engines.git_engine.clone(),
-                uuid::Uuid::new_v4(),
-                frontend,
-            )
-            .await?;
-            checkouts = prepared.checkouts;
-            tail.hold_prelaunch(prepared.guard);
-        } else {
-            let worktree =
-                resolve_session_worktree(target, invoker, engines.git_engine.clone(), frontend)
-                    .await?;
-            frontend.report_session_worktree(&worktree.path, worktree.branch.as_deref());
-            tail.keep_worktree(worktree);
+    if let Some(plan) = &admitted.checkout {
+        match plan
+            .clone()
+            .prepare(invoker, engines.git_engine.clone(), frontend)
+            .await?
+        {
+            PreparedSession::Project(prepared) => {
+                checkouts = prepared.checkouts;
+                tail.hold_prelaunch(prepared.guard);
+            }
+            PreparedSession::Default(worktree) => {
+                frontend.report_session_worktree(&worktree.path, worktree.branch.as_deref());
+                tail.keep_worktree(worktree);
+            }
         }
     }
-
     super::check_cancelled(cancel, &label, frontend)?;
 
     // The workspace session the agent runs in, and the session whose
@@ -233,6 +226,7 @@ pub(crate) async fn prepare(
     let mut run_opts = AgentRunOptions {
         native_session: intent.flags.profile.agent_session.clone(),
         profile_state: tail.profile_run_state(),
+        host_copy: admitted.retry_policy.clone(),
         command_secrets: engines.command_secrets(),
         yolo_authorized: intent.flags.yolo.explicit,
         plan: intent.flags.plan.then_some(PlanMode::Enabled),

@@ -19,26 +19,19 @@ pub(crate) fn render_dialog(
     interrupted: &CancellationToken,
 ) -> DialogResponse {
     if interrupted.is_cancelled() {
+        frontend.naming_editor = None;
         return DialogResponse::Interrupted;
     }
-    render(frontend, request).unwrap_or(DialogResponse::Interrupted)
-}
-
-/// The local CLI's text-prompt line (`CliFrontend::ask_text_prompt`): the
-/// title, the body, the default an empty line takes and the dismissal key.
-fn text_question(title: &str, body: &str, default: Option<&str>) -> String {
-    let mut question = title.to_string();
-    if !body.is_empty() {
-        if !question.is_empty() {
-            question.push_str(": ");
-        }
-        question.push_str(body);
+    if !matches!(&request, DialogRequest::NamingEditor(_)) {
+        frontend.naming_editor = None;
     }
-    if let Some(default) = default {
-        question.push_str(&format!(" [{default}]"));
+    let _input = super::helpers::InputInterruptGuard::new(interrupted);
+    let response = render(frontend, request).unwrap_or(DialogResponse::Interrupted);
+    if interrupted.is_cancelled() || matches!(response, DialogResponse::Interrupted) {
+        frontend.naming_editor = None;
+        return DialogResponse::Interrupted;
     }
-    question.push_str(" (Esc dismisses)");
-    question
+    response
 }
 
 fn render(
@@ -57,6 +50,7 @@ fn render(
         }),
         DialogRequest::TerminalRestore => R::Dismissed,
         DialogRequest::TerminalRelease { .. } => R::Yes,
+        DialogRequest::NamingEditor(_) if frontend.non_interactive => R::Interrupted,
         // Headless answers are resolved by Layer 2 from the CLI profile.
         // A generic dialog renderer never invents an affirmative answer.
         _ if frontend.non_interactive => R::Dismissed,
@@ -71,19 +65,9 @@ fn render(
             title,
             prompt,
             default_text,
-        } => helpers::read_line(&safe_line(&text_question(
-            &title,
-            &prompt,
-            default_text.as_deref(),
-        )))?
-        .map(|text| {
-            R::Text(if text.is_empty() {
-                default_text.unwrap_or_default()
-            } else {
-                text
-            })
-        })
-        .unwrap_or(R::Dismissed),
+        } => helpers::read_text_prompt(&title, &prompt, default_text.as_deref())?
+            .map(R::Text)
+            .unwrap_or(R::Dismissed),
         DialogRequest::MultilineInput {
             prompt,
             default_text,
@@ -121,17 +105,36 @@ fn render(
             eprintln!("awman: {}", safe_line(&title));
             keyed(&safe_text(&body), &keys, &dismiss_label)?
         }
+        DialogRequest::Review(review) if review.auto_close => {
+            // The relay interrupts the read on DialogClosed.
+            super::host_settings_recovery::progress(&review, || false)?;
+            R::Dismissed
+        }
         DialogRequest::Review(review) => {
             use crate::data::dialog::ReviewBody;
             let body = match &review.body {
                 ReviewBody::Exact(text) | ReviewBody::Prose(text) => text.clone(),
                 ReviewBody::Prerequisites(report) => report.render_lines().join("\n"),
             };
-            eprintln!("awman: {}", safe_line(&review.title));
-            if !review.note.is_empty() {
-                eprintln!("awman: {}", safe_line(&review.note));
+            if !matches!(review.body, ReviewBody::Prerequisites(_))
+                && body.lines().next() != Some(&review.title)
+            {
+                eprintln!("awman: {}", safe_line(&review.title));
             }
-            keyed(&safe_text(&body), &review.keys, &review.dismiss_label)?
+            eprintln!("{}", safe_text(&body));
+            if !review.note.is_empty() {
+                eprintln!("{}", safe_text(&review.note));
+            }
+            let keys = review
+                .keys
+                .iter()
+                .map(|(key, label)| (*key, safe_line(label)))
+                .collect::<Vec<_>>();
+            match helpers::press_key_choice(&keys, &safe_line(&review.dismiss_label))? {
+                helpers::KeyAnswer::Key(key) => R::Char(key),
+                helpers::KeyAnswer::Dismissed => R::Dismissed,
+                helpers::KeyAnswer::Eof => R::Interrupted,
+            }
         }
         DialogRequest::WorkflowStepConfirm(state) => {
             eprintln!("awman: {}", safe_line(&state.question));
@@ -153,11 +156,20 @@ fn render(
             .0
         }
         DialogRequest::ConfigShow { .. } => R::Dismissed,
+        DialogRequest::NamingEditor(request) => R::NamingEditor(
+            super::workflow_prerequisites::naming_editor::edit(frontend, &request)?,
+        ),
+        DialogRequest::HostSettingsSizes(view) => {
+            R::HostSettingsSizes(super::host_settings_recovery::sizes(&view)?)
+        }
+        DialogRequest::HostSettingsExclusions(view) => {
+            R::HostSettingsExclusions(super::host_settings_recovery::exclusions(&view)?)
+        }
     })
 }
 
 /// A relayed prompt with its text made safe for the terminal.
-fn safe_prompt<D: Clone>(
+pub(crate) fn safe_prompt<D: Clone>(
     prompt: &crate::data::prompt::Prompt<D>,
 ) -> crate::data::prompt::Prompt<D> {
     let mut safe = prompt.clone();
@@ -202,9 +214,17 @@ pub(crate) fn render_result(
     if let Some(error) = result.error {
         let message = super::super::format_error_text(&error.code, &error.message);
         if json {
-            println!("{}", serde_json::json!({"error": message}));
+            println!(
+                "{}",
+                super::super::error_json(&message, &error.code, error.details.as_ref())
+            );
         } else {
             eprintln!("{message}");
+            if let Some(observed) =
+                crate::frontend::host_settings::observations(&error.code, error.details.as_ref())
+            {
+                eprintln!("{observed}");
+            }
         }
     } else if let Some(outcome) = result.outcome {
         match decode_outcome(outcome, json) {
@@ -340,23 +360,4 @@ pub(crate) fn decode_outcome(
             ))
         }
     })
-}
-
-#[cfg(test)]
-mod text_question_tests {
-    /// A relayed text question reads exactly as the local CLI asks it
-    /// (`CliFrontend::ask_text_prompt`): title, body, default and the
-    /// dismissal key — not the body alone.
-    #[test]
-    fn relayed_text_prompts_read_like_the_local_cli() {
-        let prompt = crate::command::prompts::work_items_dir();
-        assert_eq!(
-            super::text_question(&prompt.title, &prompt.body, None),
-            format!("{}: {} (Esc dismisses)", prompt.title, prompt.body)
-        );
-        assert_eq!(
-            super::text_question("Name", "Pick one", Some("main")),
-            "Name: Pick one [main] (Esc dismisses)"
-        );
-    }
 }

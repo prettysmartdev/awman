@@ -351,6 +351,10 @@ pub enum AutoMode {
 /// Options governing how an agent container is invoked.
 #[derive(Debug, Default, Clone)]
 pub struct AgentRunOptions {
+    /// One policy for every host-settings input of this launch. Profiles keep
+    /// their separate contract and never consult it.
+    pub host_copy: Option<Arc<crate::data::config::host_settings::HostCopyPolicy>>,
+    pub staging_cancel: Arc<std::sync::atomic::AtomicBool>,
     pub workspace_plan: Option<Arc<crate::data::project::ResolvedProjectWorkspace>>,
     pub working_dir_override: Option<std::path::PathBuf>,
     pub native_session: Option<crate::data::settings_profile::NativeSessionId>,
@@ -1970,6 +1974,18 @@ impl AgentEngine {
         // option owns each tempdir through the execution's guest-exit guard;
         // an OverlayEngine-wide TempDir would be shared across launches.
         let mut private_dirs: Vec<(String, std::path::PathBuf)> = Vec::new();
+        let host_copy = if run.profile_state.is_none() {
+            Some(match &run.host_copy {
+                Some(policy) => policy.clone(),
+                None => self.overlay_engine.host_copy_policy(
+                    &session.effective_config(),
+                    agent,
+                    &def,
+                )?,
+            })
+        } else {
+            None
+        };
         if let Some(profile) = &run.profile_state {
             let spec = def
                 .profile_state
@@ -2044,14 +2060,16 @@ impl AgentEngine {
             // One-way private copy of host state (opencode-v2's config). Never
             // copied back; the host files are never written.
             if let Some(seed) = &storage.seed_from_home {
-                host_settings::seed(
-                    &def,
-                    session.env().home_dir().as_ref(),
-                    Some(&*crate::data::fs::data_paths::data_home(session.env())?),
-                    seed,
-                    Some(dir.path()),
-                    session.project_membership().is_some(),
-                )?;
+                host_settings::SeedRequest {
+                    definition: &def,
+                    policy: host_copy.as_deref().expect("unprofiled seed"),
+                    home: session.env().home_dir().as_ref(),
+                    data_home: Some(&crate::data::fs::data_paths::data_home(session.env())?),
+                    relative: seed,
+                    project: session.project_membership().is_some(),
+                    cancelled: &run.staging_cancel,
+                }
+                .seed(Some(dir.path()))?;
             }
             private_dirs.push((storage.home_relative_path.clone(), dir.path().to_path_buf()));
             options.push(ContainerOption::TemporaryDirectoryMount {
@@ -2081,6 +2099,8 @@ impl AgentEngine {
             )?;
         }
         let request = OverlayRequest {
+            host_copy,
+            cancelled: run.staging_cancel.clone(),
             directories: run.directory_overlays.clone(),
             ssh_directories: run.ssh_directories.clone(),
             include_all_skills: run.include_all_skills,

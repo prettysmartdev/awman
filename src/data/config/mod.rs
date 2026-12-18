@@ -16,6 +16,7 @@ pub mod env;
 pub mod fields;
 pub mod file;
 pub mod flags;
+pub mod host_settings;
 pub mod image_source;
 pub mod image_source_prompt;
 pub mod image_source_setup;

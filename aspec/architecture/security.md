@@ -649,6 +649,57 @@ proof, at startup and before a project mutation or deletion:
 - A caller-supplied count, a stale label on its own, an elapsed time or a frontend's view of open
   tabs never authorizes removal. Normal recovery needs no manual file deletion.
 
+### Generated and edited checkout names
+
+Readable, configurable and user-editable names (see `aspec/architecture/design.md`,
+"Repository checkout naming") change what a branch or worktree is called, never what awman is
+authorized to mount, publish or delete.
+
+- **A name is not authority.** Ownership, resume, publication, merge-back and deletion are decided
+  from recorded allocations, run leases and the existing ownership checks (registered linked
+  worktree of the authorized repository, recorded branch, creation commit). No code path treats a
+  prefix such as `awman/`, a matching readable name or a matching folder name as proof that awman
+  or this run owns a branch or directory. The naming configuration can therefore never widen
+  deletion, recreation or publication authority.
+- **Leaf containment.** A generated or edited worktree name is exactly one normal path component
+  joined to the repository-key parent `~/.awman/worktrees/<dirname>-<hash8>/` of an authorized
+  repository. Separators, `.`/`..`, absolute paths, drive or UNC prefixes, control characters,
+  leading `-` or `.`, trailing `.` or space, `.lock` endings and reserved device names are refused.
+  The configured prefix separator `/` is encoded, never turned into directory nesting. Before
+  creation the engine resolves the parent, refuses a symlinked or reparse-point leaf, and verifies
+  that the destination is a direct child of that parent. Editing a name cannot change the parent,
+  the mount scope or the set of authorized roots.
+- **Refs.** Generated and edited branches must pass the production branch validator (literal branch
+  name, no option-like or checkout-shorthand spelling, unchanged by `git check-ref-format
+  --branch`) before any Git command receives them. They are always passed as arguments after the
+  options they belong to, never interpolated into a shell command.
+- **Explicit values are validated, not rewritten.** A user-edited name, an explicit branch, a
+  pull-request head name and a configured prefix are either accepted as written or refused with the
+  field, repository or configuration key and layer. awman does not silently repair, slugify,
+  re-prefix or replace them, so what the user reviewed is what is created and later published.
+- **Collisions never grant reuse.** A candidate that matches an existing ref (including
+  directory/file conflicts and names differing only in case), a registered worktree or an existing
+  path is unavailable. Allocation never attaches to, resets, force-updates or deletes the existing
+  branch and never writes into the existing directory; creation is exclusive and serialized per
+  repository. A failed availability query fails the operation instead of being read as "free".
+- **No ambient discovery.** awman does not search for, adopt, migrate or resume branches or
+  worktrees by historical or alternative spellings. Work from earlier versions is opened only by
+  the explicit `--branch` and `--worktree` selectors, which keep their repository-ownership
+  verification.
+- **Review before side effects.** The naming review and editor run on read-only planning data.
+  Opening, using or leaving them writes no configuration, credential, image, repository or lease
+  state and starts no container; the host-agent rule and its single `HostAgentPinger` exception are
+  unaffected. A dismissed dialog or a dropped relay is a cancellation, never an acceptance.
+- **Private records.** Allocation records live in `<data home>/worktree-allocations/` (directories
+  0700, files 0600, written atomically, one lock per repository key). They hold repository paths,
+  branch names and internal owner identities, never credentials or work-item content, and are not
+  mounted into any container. Internal IDs remain in these records, state keys, lease directories,
+  the repository-key parent and private refs (`refs/awman/pull-heads/…`); they do not appear in a
+  generated branch name or worktree leaf.
+- **Metadata is untrusted input.** Titles and identifiers come from issue providers and work
+  servers. Only ASCII letters and digits of a title, and an identifier that passes the
+  human-identifier rule, can reach a name; everything is length-bounded before validation.
+
 ### Prelaunch worktree cleanup and project skills (WI 0118)
 
 - Session-worktree preparation records every worktree a launch attempt creates. Until the run or
@@ -755,8 +806,8 @@ proof, at startup and before a project mutation or deletion:
   credential files. Unknown host entries are not settings: exclude them before inspection
   or traversal, rather than maintaining runtime filename exclusions. Never mount live
   host settings as a fallback or silently replace unreadable policy with empty settings.
-  Selected symlinks, special files, hard links, entries another user owns and over-budget
-  files refuse the launch. Files a container can write (a repository's selected skills) are
+  Selected symlinks, special files, hard links, entries another user owns and a selection
+  over its copy budget refuse the launch. Files a container can write (a repository's selected skills) are
   pinned only in an awman-owned directory, never beside the source; where pinning needs one
   filesystem (macOS `linkat` into `<data home>/tmp`), a repository on another volume is
   refused with the fix rather than read unpinned.
@@ -776,12 +827,60 @@ proof, at startup and before a project mutation or deletion:
   without reading it. Custom-agent admission validates selected input before image
   preparation without staging it, and staging rechecks the mutable source.
   Selection is shared by staging, session-storage seeding and queued admission.
-  Everything selected keeps the entry
-  and byte limits and every file check; a selected link, special file, hard link, foreign-owned
+  Everything selected keeps the copy
+  budgets and every file check; a selected link, special file, hard link, foreign-owned
   entry or over-budget tree still refuses the launch, naming the entry and the remedy (remove
   it, or select a narrower path). awman never guesses a provider's layout, never truncates a
   selected tree, and unknown content inside a selected subtree must fail validation, not be
   guessed to be runtime state. Copies never write back to the host.
+- Host settings copy budgets and exclusions are explicit, finite configuration
+  (`agents.hostSettings.*`, `design.md` "Host settings delivery"), never a way around the copy
+  contract:
+  - **Budgets are ceilings, not approvals.** The byte budget defaults to 128 MiB and the entry
+    budget to 5,000, per settings root; both are always finite (at most 64 GiB and 1,000,000
+    entries) and there is no unlimited value. Raising one changes only how much may be copied.
+    Link, special-file, hard-link, ownership, credential, deny-list, protected-directory and
+    platform refusals are unchanged at any budget, and a budget failure is never used to report
+    or recover from one of them. Each attempt validates the source again; a budget approved
+    after an inventory authorizes nothing that a later check refuses.
+  - **Exclusions only narrow.** An exclusion is a literal, validated HOME-relative path at or
+    below one of the launched agent's declared settings roots. It is applied as selection,
+    before the entry is opened, inspected, counted or traversed, so an excluded link, socket or
+    oversized tree cannot affect the launch and is never read. It cannot select anything the
+    definition (or an approved `settings.host_paths` list) did not, cannot undo a mandatory
+    credential or deny-list exclusion, and does not suppress generated credential or trust
+    material, delivered project skills or launch-policy validation of the resulting settings.
+    An exclusion may remove plugins, credentials or restrictive rules (including `deny` rules)
+    from the copy: it is the user's explicit choice, every surface that proposes one says so,
+    and awman never proposes, preselects or applies one because of a name or a size.
+  - **Complete or refused.** Every entry that remains selected is copied in full or the launch
+    is refused. There is no truncation, no omission of oversized files, no automatic deletion
+    of host data and no live host mount, on any path including recovery. A failed, unstable,
+    cancelled or out-of-space copy leaves no partial settings tree: staging is private, owned
+    by a guard and removed, and bytes from a failed attempt never remain in an accepted copy.
+  - **Streaming keeps the stable-file contract.** A large file is copied with a fixed working
+    buffer and the same checks as the buffered reader: no-follow open relative to a held
+    directory, regular file, same device and inode, owned by the host user, singly linked,
+    and unchanged size and times after the transfer, with the same bounded rereads. The bytes
+    written are verified against the size checked.
+  - **Diagnostics read metadata only.** The size inventory uses the same selection and
+    no-follow traversal as the copy, never opens file contents, never visits an excluded entry,
+    is bounded in entries, depth, output and time, and reports lower bounds as such. Paths are
+    shown with control characters replaced. Reports and suggested commands never contain file
+    contents, credentials, environment values or prompt text.
+  - **Decisions need authority.** Only an explicit answer or explicit effective configuration
+    raises a budget or excludes a path. `--yes`, yolo, agent auto-approval and unattended
+    defaults do not; without a decision the launch fails with `host_settings_budget_exceeded`
+    (exit 2) and does not wait for input. Configuration is written only by the local owner,
+    only to the file they chose, and only the per-agent host-settings keys. A remote, pushed or
+    queued caller cannot supply `agents.hostSettings.*` overrides, cannot save configuration
+    through recovery, and cannot use an exclusion or a budget to gain host-settings delivery
+    that frozen-input admission refuses: admission and revalidation use the policy resolved
+    from the owner's frozen effective configuration. The host that performs the copy evaluates
+    the policy; an interactive choice never creates a second read of host files elsewhere.
+  - **Repository trust.** These keys have repository-level trust, like `agents.flags`: a repo
+    or project file may raise a budget or exclude a host path for launches in that repository.
+    Effective configuration output shows the value and the layer that set it.
 - Agent settings remain writable directory mounts so atomic config replacement
   works. A selected read-only skills directory may nest inside an owned private
   settings directory through a typed, exact mount-pair exception; arbitrary

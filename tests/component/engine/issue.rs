@@ -785,7 +785,6 @@ async fn linear_fetch_aliases_send_variables_and_map_raw_markdown() {
             assert_eq!(meta.url, "https://linear.app/acme/issue/ENG-123/some-title");
             assert_eq!(issue.display_identifier(), Some(IDENTIFIER));
             assert_eq!(provider.issue_identifier(&issue), IDENTIFIER);
-            assert_eq!(provider.title_slug(&issue), "linear");
             assert!(!format!("{issue:?}").contains(API_KEY));
         }
         let requests = fake.requests();

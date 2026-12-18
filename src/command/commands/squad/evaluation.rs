@@ -783,6 +783,7 @@ impl LocalTaskEvaluator {
             &mut definitions,
             &mut sink,
         )?;
+        admission.check_host_settings(&admit).await?;
         let collected = admission.collected_overlays()?;
         // The leader's admitted definition (WI 0142): its policy, project
         // preflight and every build come from this one snapshot.
@@ -1042,6 +1043,9 @@ impl LocalTaskEvaluator {
                     policy: leader_policy.policy,
                     step: None,
                     squad: Some(identity.clone()),
+                    // A squad leader never asks and never saves.
+                    host_settings: Default::default(),
+                    recovery: Default::default(),
                 },
                 &mut sink,
             )
@@ -1180,6 +1184,9 @@ impl LocalTaskEvaluator {
                     admitted_agents = agents;
                     workflow
                 });
+            if validation.is_ok() {
+                admission.check_host_settings(&admitted_agents).await?;
+            }
             match repair.record(validation) {
                 RepairDecision::Accepted(workflow) => break *workflow,
                 RepairDecision::Exhausted(error) => {
@@ -1300,7 +1307,8 @@ impl LocalTaskEvaluator {
         let workflow_name = crate::engine::workflow::workflow_name_for(&workflow);
         let uses_worktree = task.uses_worktree();
         let state_path = self.workflow_state_path(
-            &git_root,
+            &session,
+            &generated_path,
             &workflow_name,
             uses_worktree,
             &request.run_log_dir,
@@ -1513,7 +1521,8 @@ impl LocalTaskEvaluator {
     /// its workflow wrote.
     fn workflow_state_path(
         &self,
-        git_root: &Path,
+        session: &Session,
+        workflow_path: &Path,
         workflow_name: &str,
         uses_worktree: bool,
         run_log_dir: &Path,
@@ -1521,12 +1530,20 @@ impl LocalTaskEvaluator {
         if !uses_worktree {
             return Ok(directory_workspace_state_path(run_log_dir, workflow_name));
         }
-        let lifecycle =
-            crate::command::commands::worktree_lifecycle::WorktreeLifecycle::for_workflow(
-                Arc::clone(&self.engines.git_engine),
-                git_root.to_path_buf(),
-                workflow_name,
-            )?;
+        let mut inputs = crate::command::commands::checkout_naming::CheckoutNameInputs::workflow(
+            None,
+            workflow_path,
+            session
+                .effective_config()
+                .worktree_naming_policy()
+                .map_err(|e| CommandError::Other(e.to_string()))?,
+        )
+        .single_repository(session.git_root().to_path_buf());
+        inputs.owner.project = session.project().map(|p| p.project_id.to_string());
+        let lifecycle = crate::command::commands::worktree_lifecycle::WorktreeLifecycle::plan(
+            Arc::clone(&self.engines.git_engine),
+            inputs,
+        )?;
         let worktree = lifecycle.worktree_path().to_path_buf();
         // A linked worktree is its own git root; before it exists `resolve_root`
         // cannot say so, and the worktree path is the answer either way.

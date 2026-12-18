@@ -125,16 +125,12 @@ awman exec workflow path/to/workflow.toml --worktree
 
 ### How it works
 
-1. awman creates a branch from your current `HEAD`: `awman/work-item-NNNN` for a local work item, `awman/<number>-<title>` for a GitHub issue, or `awman/workflow-<name>` for a named workflow
-2. A worktree is checked out under `~/.awman/worktrees/<repo-name>-<hash>/` (`<NNNN>/`, `<number>-<title>/`, or `wf-<name>/`; `<hash>` is 8 hex characters derived from the repository's full path, so two checkouts with the same folder name never share a worktree)
-3. The agent container mounts the worktree instead of your repo root, with the repository's shared Git directory laid out so that [worktree linkage is protected](#git-in-agent-containers)
+1. awman creates a branch from your current `HEAD`, named after the work: `awman/ENG-123-fix-login` for a work item (the identifier and title), `awman/plan` for a workflow file, or a plain word such as `awman/work-item`. You see the name, and can edit it, before anything is created; the prefix and separators are [configurable](07-configuration.md#branch-and-worktree-names)
+2. A worktree is checked out under `~/.awman/worktrees/<repo-name>-<hash>/`, in a folder with the same readable name (`awman-ENG-123-fix-login`; a `/` in the branch becomes the part separator, never a nested folder). `<hash>` is 8 hex characters derived from the repository's full path, so two checkouts with the same folder name never share a worktree, and it is never part of the branch or folder name
+3. The agent container mounts the worktree instead of your repo root, with the shared Git directory laid out so that [worktree linkage is protected](#git-in-agent-containers)
 4. When the run ends, you choose what to do with the branch
 
-Workflow names that contain unsafe characters or are too long are shortened
-or escaped with a hash suffix. The branch and directory use the same encoded
-name. Creation, resume and recreation use only the canonical path and branch.
-Older naming schemes are no longer searched or migrated. Existing files and
-branches remain on disk; see the [v0.14.0 upgrade notes](releases/v0.14.0.md#upgrade-notes).
+Names are shortened at a word boundary when long. Values you type in the editor are used exactly as typed and refused if Git or the file system cannot accept them. A name that is already in use is never reused or overwritten: awman picks the next free numeric suffix. Resume and recreation use the branch and worktree the run recorded. Branches and worktrees from earlier naming schemes remain on disk and are not searched, migrated or resumed automatically; open them with `--branch` or `--worktree`, and see the [v0.14.0 upgrade notes](releases/v0.14.0.md#upgrade-notes).
 
 ### After the run
 

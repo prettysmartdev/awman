@@ -373,6 +373,12 @@ pub fn check_agent_trust(session: &Session, agent: &AgentName) -> Result<TrustCh
     })))
 }
 
+impl PendingTrust {
+    pub(crate) fn untrusted_error(&self) -> CommandError {
+        untrusted_error(&self.review)
+    }
+}
+
 impl TrustCheck {
     /// Ask about a pending definition; an approval is recorded.
     pub fn ask(self, frontend: &mut dyn AgentTrustFrontend) -> Result<TrustOutcome, CommandError> {

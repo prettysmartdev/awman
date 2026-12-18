@@ -537,6 +537,26 @@ This makes results easy to integrate: check the exit code and act on it. All out
 awman exec workflow workflow.toml --yolo > workflow.log 2>&1
 ```
 
+### Host settings copy limits in automation
+
+An agent's host settings are copied into each session up to 128 MiB and 5,000 entries per settings directory by default. Unattended runs (`--headless`, `--json`, the HTTP API, workers, squad runs and queued jobs) never ask what to do about a directory over the limit and never raise a limit or exclude a path themselves, whatever `--yes`, yolo or auto-approval says. The launch fails before any agent starts with **exit code 2** and code `host_settings_budget_exceeded` (HTTP 409 over the API). The `--json` CLI prints `error`, `code` and `details`; an API command's `result.failure` carries the same `code` and `details`.
+
+`details` names the agent and settings root, the exceeded `dimension` (`bytes` or `entries`), the `limit` with its `limit_key` and `limit_source` layer, what was observed (`observations_complete` says whether that is exact or a lower bound), the effective `policy`, a bounded `inventory` when available, and a `remediation` object of argument arrays you can run:
+
+```json
+"remediation": {
+  "raise_limit": ["awman", "exec", "prompt", "--agent", "codex", "--set", "agents.hostSettings.overrides.codex.maxBytes=256MiB"],
+  "exclude": ["awman", "exec", "prompt", "--agent", "codex", "--set", "agents.hostSettings.overrides.codex.exclude=<path>"],
+  "save": ["awman", "config", "set", "agents.hostSettings.overrides.codex.maxBytes", "256MiB"]
+}
+```
+
+At the maximum limit, `raise_limit` is empty and `save` shows how to save exclusions. If you already have 64 exclusions, replace `<reviewed-list>` with the complete list you want to keep, up to 64 paths. Review it before running the command.
+
+Remediation repeats only the command path, `--agent` and the `--set` assignment; it never contains your task, other values or file contents. Replace `<path>` with a HOME-relative path you have decided to leave out, and keep any entries already in the list, since a list replaces lower ones. Excluded paths are not copied, which can remove plugins, policy or credentials from the session. You can instead set the keys in config for the scope you want; see [Host settings limits](07-configuration.md#host-settings-limits).
+
+Only the host owner's CLI/TUI invocation or local frontend relay can supply these `--set` values. Remote, API and queued callers, including workers on the local listener, receive `invalid_request` if they supply `agents.hostSettings*` overrides. The host owner configures the policy before admitting a job. Other copy failures keep their own class: a refused entry or an I/O failure exits 1, a cancel exits 130.
+
 ### Terminal-dependent agents
 
 An agent that needs full-screen terminal control (e.g. an interactive editor) requires a real TTY and cannot run headlessly. Either refactor the workflow to avoid full-screen features, run it on a machine with a terminal, or provide a virtual TTY (tmux/screen) inside the container — rarely needed.
@@ -2145,6 +2165,7 @@ Match on `code`, not on the `error` text. Existing messages are preserved for co
 | `agent_untrusted` | 403 | The agent definition has not been trusted |
 | `agent_mode_unsupported` | 400 | The agent cannot honour the requested permission mode (stage `preflight`, exit code 2) |
 | `agent_projects_disabled` | 409 | A custom agent whose definition sets `workspace.projects = false` was launched in a named project (stage `preflight`, exit code 2); the message names the definition file |
+| `host_settings_budget_exceeded` | 409 | An agent's host settings are over the copy limit (stage `preflight`, exit code 2); the failure carries `details`, see [Host settings copy limits in automation](#host-settings-copy-limits-in-automation) |
 | `capacity_saved_not_applied` | 409 | A capacity setting was saved but the running daemon could not apply it (stage `preflight`, exit code 1); see [Capacity saved but not applied](#capacity-saved-but-not-applied) |
 | `terminal_not_found` | 404 | The terminal ID is malformed or does not name an available terminal |
 | `terminal_gone` | 410 | A well-formed terminal ID is unknown, forgotten, or expired |

@@ -335,6 +335,12 @@ pub enum EngineError {
     #[error("invalid configuration: {0}")]
     Config(String),
 
+    #[error("{0}")]
+    HostSettingsBudget(Box<crate::data::host_settings_report::HostSettingsBudgetExceeded>),
+
+    #[error("host settings copy was cancelled")]
+    HostSettingsCopyCancelled,
+
     /// An agent's host settings could not be delivered.
     #[error("{agent} host settings (~/{relative}): {source}")]
     HostSettings {
@@ -1047,6 +1053,10 @@ impl EngineError {
     /// Stable classification retained when a worker or command wraps this cause.
     pub fn code(&self) -> &str {
         match self {
+            Self::HostSettingsBudget(_) => {
+                crate::data::host_settings_report::HOST_SETTINGS_BUDGET_EXCEEDED
+            }
+            Self::HostSettingsCopyCancelled => "cancelled",
             Self::ImageAcquisitionCancelled => "cancelled",
             Self::ImageUnverifiable { .. } => "image_unverifiable",
             Self::ImageBuildFailed { .. }
@@ -1088,7 +1098,8 @@ impl EngineError {
         } else if self.is_native_capability_unavailable()
             || matches!(
                 self,
-                Self::UnknownAgent { .. }
+                Self::HostSettingsBudget(_)
+                    | Self::UnknownAgent { .. }
                     | Self::AgentDefinitionUntrusted { .. }
                     | Self::AgentModeConflict { .. }
                     | Self::AgentModeUnsupported { .. }
@@ -1117,7 +1128,8 @@ impl EngineError {
         match self {
             // A referenced agent that does not exist is "resource missing",
             // the same class as a vanished agent container.
-            EngineError::ImageAcquisitionCancelled => 130,
+            EngineError::ImageAcquisitionCancelled | EngineError::HostSettingsCopyCancelled => 130,
+            EngineError::HostSettingsBudget(_) => 2,
             EngineError::AgentNotFound { .. } | EngineError::UnknownAgent { .. } => 4,
             EngineError::Container(_) | EngineError::ContainerRuntimeUnavailable { .. } => 3,
             EngineError::UnknownRuntime { .. }

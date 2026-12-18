@@ -35,6 +35,7 @@ fn error(e: HostError) -> Response {
         _ => axum::http::StatusCode::BAD_REQUEST,
     };
     ApiError {
+        details: None,
         status,
         code: e.code().into(),
         message: e.to_string(),

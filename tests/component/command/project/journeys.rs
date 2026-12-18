@@ -202,8 +202,10 @@ impl World {
                 .deferring_done();
         let mark = self.docker.calls().len();
         let path: Vec<&str> = command.split(' ').collect();
-        let result = Dispatch::new(frontend, session.clone(), engines)
-            .run_command(&path)
+        // Match the instance executor: command futures can contain a whole
+        // workflow, so keep that state off the journey's test-thread stack.
+        let dispatch = Dispatch::new(frontend, session.clone(), engines);
+        let result = Box::pin(dispatch.run_command(&path))
             .await
             .map(|outcome| outcome.exit_code());
         let mut output = String::new();

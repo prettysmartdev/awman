@@ -134,6 +134,7 @@ pub fn command_result_wire(result: &Result<CommandOutcome, CommandError>) -> Com
             error: Some(ErrorWire {
                 code: error.code().to_string(),
                 message: error.to_string(),
+                details: error.details(),
             }),
         },
     }
