@@ -1150,6 +1150,7 @@ fn command_result_wire_retains_known_and_unfamiliar_error_codes() {
             error: Some(ErrorWire {
                 code: code.into(),
                 message: "remote reason".into(),
+                details: None,
             }),
         };
         let decoded: CommandResultWire =

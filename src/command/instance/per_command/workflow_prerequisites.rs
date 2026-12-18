@@ -70,7 +70,7 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
         report: &WorkflowPrerequisiteReport,
         next: PrerequisiteReportNext,
     ) -> Result<(), CommandError> {
-        if self.is_headless_cli() {
+        if self.is_headless_invocation() {
             for text in report.render_lines() {
                 self.write_message(crate::data::message::UserMessage {
                     level: crate::data::message::MessageLevel::Info,
@@ -100,7 +100,7 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
     }
 
     fn can_ask_prerequisites(&self) -> bool {
-        !self.is_headless_cli()
+        !self.is_headless_invocation()
     }
 
     fn ask_prerequisite_identity(
@@ -180,6 +180,7 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
         prompt: &crate::data::prompt::Prompt<usize>,
     ) -> Result<usize, CommandError> {
         let state = ReviewRequest {
+            auto_close: false,
             candidates: true,
             ..crate::command::prompts::review_request(
                 prompt,

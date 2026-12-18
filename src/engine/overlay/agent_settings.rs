@@ -4,19 +4,87 @@
 //! `overlay`, so it reaches `OverlayEngine`'s private items unchanged.
 
 use super::*;
+use crate::data::config::host_settings::HostCopyPolicy;
+use crate::data::host_settings_report::{InventoryBounds, SizeInventory};
+use crate::engine::agent::definition::SettingsSource;
+use crate::engine::agent::host_settings::SeedRequest;
+use std::sync::atomic::AtomicBool;
 
 /// How one launch's private settings are delivered.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct SettingsDelivery {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SettingsDelivery<'a> {
     /// Claude's copy gets the bypass-permissions setting.
     pub yolo: bool,
     /// Plant the agent's refreshable credential file in its copy.
     pub materialize_credentials: bool,
     /// A named-project session (stricter host-settings selection).
     pub project: bool,
+    pub policy: &'a HostCopyPolicy,
+    pub cancelled: &'a AtomicBool,
+}
+
+/// A single bounded inspection of the same selection used by staging.
+pub struct HostSettingsInventory<'a> {
+    pub env: &'a crate::data::config::env::EnvSnapshot,
+    pub definition: &'a AgentDefinition,
+    pub project: bool,
+    pub policy: &'a HostCopyPolicy,
+    pub level: &'a Path,
+    pub bounds: InventoryBounds,
+    pub cancelled: &'a AtomicBool,
 }
 
 impl OverlayEngine {
+    /// The only policy resolver used by command launches and engine fallbacks.
+    pub fn host_copy_policy(
+        &self,
+        config: &crate::data::config::effective::EffectiveConfig,
+        agent: &AgentName,
+        definition: &AgentDefinition,
+    ) -> Result<std::sync::Arc<HostCopyPolicy>, EngineError> {
+        Ok(std::sync::Arc::new(HostCopyPolicy::resolve(
+            config,
+            agent.as_str(),
+            &definition.host_settings_roots(),
+        )?))
+    }
+
+    /// Metadata-only estimate of one selected directory level. The copy remains
+    /// the authority for stable bytes and all source safety checks.
+    pub fn host_settings_inventory(
+        &self,
+        request: HostSettingsInventory<'_>,
+    ) -> Result<SizeInventory, EngineError> {
+        let HostSettingsInventory {
+            env,
+            definition,
+            project,
+            policy,
+            level,
+            bounds,
+            cancelled,
+        } = request;
+        let roots = definition.host_settings_roots();
+        let relative = roots
+            .iter()
+            .filter(|root| level.starts_with(root))
+            .max_by_key(|root| Path::new(root).components().count())
+            .ok_or_else(|| {
+                EngineError::Config("inventory path is outside this agent's settings roots".into())
+            })?;
+        let data_home = crate::data::fs::data_paths::data_home(env)?;
+        SeedRequest {
+            definition,
+            policy,
+            home: Some(self.auth_resolver.home()),
+            data_home: Some(&data_home),
+            relative,
+            project,
+            cancelled,
+        }
+        .inventory(level, &bounds)
+    }
+
     /// Per-agent private settings copies, mounted under `container_home` so
     /// settings paths agree with every other overlay. Missing host settings
     /// start empty; agents with no settings delivery return an empty list.
@@ -28,7 +96,7 @@ impl OverlayEngine {
         definition: &AgentDefinition,
         container_home: &Path,
         data_home: &Path,
-        delivery: SettingsDelivery,
+        delivery: SettingsDelivery<'_>,
     ) -> Result<(Vec<StagedSettings>, Vec<StagedCredentialFile>), EngineError> {
         let home = self.auth_resolver.home();
         let mut out = Vec::new();
@@ -54,17 +122,19 @@ impl OverlayEngine {
             let tmp = builder
                 .tempdir_in(&parent)
                 .map_err(|e| EngineError::io(parent.as_path(), e))?;
-            let existed = crate::engine::agent::host_settings::seed(
+            let existed = SeedRequest {
                 definition,
-                Some(home),
-                Some(data_home),
+                policy: delivery.policy,
+                home: Some(home),
+                data_home: Some(data_home),
                 relative,
-                Some(tmp.path()),
-                delivery.project,
-            )?;
+                project: delivery.project,
+                cancelled: delivery.cancelled,
+            }
+            .seed(Some(tmp.path()))?;
             Ok((tmp, existed))
         };
-        for source in settings_sources(definition) {
+        for source in definition.settings_sources() {
             let relative = source.relative();
             let (tmp, existed) = stage(relative)?;
             match source {
@@ -111,6 +181,8 @@ impl OverlayEngine {
         env: &crate::data::config::env::EnvSnapshot,
         definition: &AgentDefinition,
         project: bool,
+        policy: &HostCopyPolicy,
+        cancelled: &AtomicBool,
     ) -> Result<(), EngineError> {
         if !matches!(
             definition.origin,
@@ -119,15 +191,17 @@ impl OverlayEngine {
             return Ok(());
         }
         let data_home = crate::data::fs::data_paths::data_home(env)?;
-        for relative in settings_relatives(definition) {
-            crate::engine::agent::host_settings::seed(
+        for relative in definition.host_settings_roots() {
+            SeedRequest {
                 definition,
-                Some(self.auth_resolver.home()),
-                Some(&*data_home),
-                relative,
-                None,
+                policy,
+                home: Some(self.auth_resolver.home()),
+                data_home: Some(&data_home),
+                relative: &relative,
                 project,
-            )?;
+                cancelled,
+            }
+            .seed(None)?;
         }
         Ok(())
     }
@@ -141,25 +215,35 @@ impl OverlayEngine {
         &self,
         agent: &AgentName,
         definition: &AgentDefinition,
+        policy: &HostCopyPolicy,
+        cancelled: &AtomicBool,
     ) -> Result<bool, EngineError> {
         let home = self.auth_resolver.home();
         let data_home = crate::data::fs::data_paths::data_home(&self.snapshot())?;
         let selects = |relative: &str| {
-            crate::engine::agent::host_settings::selects_any(
+            SeedRequest {
                 definition,
-                Some(home),
-                Some(&*data_home),
+                policy,
+                home: Some(home),
+                data_home: Some(&data_home),
                 relative,
-                true,
-            )
+                project: true,
+                cancelled,
+            }
+            .selects_any()
         };
-        for source in settings_sources(definition) {
+        for source in definition.settings_sources() {
             let generated = match source {
                 SettingsSource::Claude => true,
                 SettingsSource::Antigravity => !(self.secret_files_provider)(agent).is_empty(),
                 SettingsSource::Direct { .. } => false,
             };
-            if generated || selects(source.relative())? {
+            if generated {
+                return Ok(true);
+            }
+        }
+        for relative in definition.host_settings_roots() {
+            if selects(&relative)? {
                 return Ok(true);
             }
         }
@@ -192,64 +276,6 @@ impl OverlayEngine {
             fingerprint,
         });
         Ok(())
-    }
-}
-
-/// One private settings directory a definition's settings delivery stages,
-/// below HOME.
-#[derive(Debug, Clone, Copy)]
-enum SettingsSource<'a> {
-    /// `.claude`, with a generated global config and settings.
-    Claude,
-    /// A plain copy; an optional (extra) source is mounted only when it
-    /// exists on the host.
-    Direct { relative: &'a str, required: bool },
-    /// `.gemini`, with the agent's secret files planted.
-    Antigravity,
-}
-
-impl SettingsSource<'_> {
-    fn relative(&self) -> &str {
-        match self {
-            Self::Claude => ".claude",
-            Self::Direct { relative, .. } => relative,
-            Self::Antigravity => ".gemini",
-        }
-    }
-}
-
-/// The settings directories `definition` delivers, in mount order: the one
-/// reading of [`SettingsMount`] staging and inspection share.
-pub(crate) fn settings_relatives(definition: &AgentDefinition) -> Vec<&str> {
-    settings_sources(definition)
-        .into_iter()
-        .map(|source| match source {
-            SettingsSource::Claude => ".claude",
-            SettingsSource::Antigravity => ".gemini",
-            SettingsSource::Direct { relative, .. } => relative,
-        })
-        .collect()
-}
-
-fn settings_sources(definition: &AgentDefinition) -> Vec<SettingsSource<'_>> {
-    match &definition.settings_mount {
-        SettingsMount::None => Vec::new(),
-        SettingsMount::Claude => vec![SettingsSource::Claude],
-        SettingsMount::Antigravity => vec![SettingsSource::Antigravity],
-        SettingsMount::Direct(root) => std::iter::once(SettingsSource::Direct {
-            relative: root,
-            required: true,
-        })
-        .chain(
-            definition
-                .extra_settings_mounts
-                .iter()
-                .map(|relative| SettingsSource::Direct {
-                    relative,
-                    required: false,
-                }),
-        )
-        .collect(),
     }
 }
 
@@ -338,7 +364,9 @@ pub(crate) fn apply_native_settings_patch(
         .cloned();
     let mut root = match &target {
         Some(path) => {
-            let text = std::fs::read_to_string(path).map_err(|e| EngineError::io(path, e))?;
+            let text = crate::data::fs::config_file::read_config_file_within(private_dir, path)
+                .map_err(|e| EngineError::Config(format!("native settings transformation requires a stable regular config of at most 4 MiB (independent of the copy budget): {e}")))?
+                .ok_or_else(|| EngineError::Config("private native settings disappeared before transformation".into()))?;
             crate::data::jsonc::parse_tolerant(&text).map_err(|e| {
                 EngineError::Config(format!(
                     "{} in the private settings copy cannot be parsed ({e}); --plan cannot \

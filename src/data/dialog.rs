@@ -74,6 +74,13 @@ pub enum DialogRequest {
     /// has been read in full, and for every question whose body can outgrow
     /// the terminal (workflow prerequisites, `config migrate`).
     Review(ReviewRequest),
+    /// Host-settings budget recovery (WI 0165): one directory level of the
+    /// selected settings, with Layer 2's row actions. Answered
+    /// `HostSettingsSizes`; `Dismissed` means done.
+    HostSettingsSizes(crate::data::host_settings_recovery::SizesView),
+    /// Host-settings budget recovery: the whole resulting exclusion list.
+    /// Answered `HostSettingsExclusions`; `Dismissed` means done.
+    HostSettingsExclusions(crate::data::host_settings_recovery::ExclusionsView),
 }
 
 /// A dialog response returned from the event loop to the command thread.
@@ -105,6 +112,10 @@ pub enum DialogResponse {
     Workflow(WorkflowChoice),
     /// The answer to a `MountScope` question: one of its prompt's values.
     MountScope(MountScopeDecision),
+    /// The answer to a `HostSettingsSizes` view: one of its typed actions.
+    HostSettingsSizes(crate::data::host_settings_recovery::SizesAction),
+    /// The answer to a `HostSettingsExclusions` view.
+    HostSettingsExclusions(crate::data::host_settings_recovery::ExclusionsAction),
 }
 
 /// How much of the repository a launch below the Git root mounts.
@@ -338,8 +349,18 @@ impl DialogRequest {
             Self::ConfigShow { .. } => "config_show",
             Self::Custom { .. } => "custom",
             Self::Review(_) => "review",
+            Self::HostSettingsSizes(_) => "host_settings_sizes",
+            Self::HostSettingsExclusions(_) => "host_settings_exclusions",
         }
     }
+    /// A presenter can close these once their underlying report is stale.
+    pub fn auto_closes(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkflowControlBoard(_) | Self::WorkflowStepConfirm(_)
+        ) || matches!(self, Self::Review(review) if review.auto_close)
+    }
+
     /// Validates the answer shape and the set of choices offered by this request.
     pub fn accepts(&self, response: &DialogResponse) -> bool {
         use DialogResponse as R;
@@ -383,6 +404,25 @@ impl DialogRequest {
                 matches!(response, R::MountScope(d) if state.prompt.choices.iter().any(|c| c.value == *d))
                     || matches!(response, R::Cancel | R::Dismissed)
             }
+            Self::HostSettingsSizes(view) => {
+                use crate::data::host_settings_recovery::SizesAction as A;
+                let rows = view.inventory.rows.len();
+                matches!(response, R::HostSettingsSizes(A::Open(i)) if view.open_rows.contains(i))
+                    || matches!(response, R::HostSettingsSizes(A::ToggleExclude(i)) if *i < rows)
+                    || matches!(response, R::HostSettingsSizes(A::Up) if view.can_go_up)
+                    || matches!(
+                        response,
+                        R::HostSettingsSizes(A::Done) | R::Cancel | R::Dismissed
+                    )
+            }
+            Self::HostSettingsExclusions(view) => {
+                use crate::data::host_settings_recovery::ExclusionsAction as A;
+                matches!(response, R::HostSettingsExclusions(A::Remove(i)) if *i < view.entries.len())
+                    || matches!(
+                        response,
+                        R::HostSettingsExclusions(A::Add | A::Done) | R::Cancel | R::Dismissed
+                    )
+            }
         }
     }
 }
@@ -399,6 +439,9 @@ pub struct ReviewRequest {
     /// body instead.
     #[serde(default)]
     pub candidates: bool,
+    /// Progress that the command closes when the reported work finishes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_close: bool,
     /// What Esc (`Dismissed`) is called; always named by Layer 2
     /// (`prompts::dismiss_label`).
     pub dismiss_label: String,
@@ -418,6 +461,7 @@ impl ReviewRequest {
             keys,
             gated_keys,
             candidates: false,
+            auto_close: false,
             dismiss_label,
         }
     }
@@ -449,6 +493,8 @@ impl DialogResponse {
             Self::ConfigEdit(_) => "config_edit",
             Self::Workflow(_) => "workflow",
             Self::MountScope(_) => "mount_scope",
+            Self::HostSettingsSizes(_) => "host_settings_sizes",
+            Self::HostSettingsExclusions(_) => "host_settings_exclusions",
         }
     }
 }
@@ -475,6 +521,8 @@ mod fixture_tests {
         "config_show",
         "custom",
         "review",
+        "host_settings_sizes",
+        "host_settings_exclusions",
     ];
 
     /// Every answer kind; see [`REQUEST_KINDS`].
@@ -491,6 +539,8 @@ mod fixture_tests {
         "config_edit",
         "workflow",
         "mount_scope",
+        "host_settings_sizes",
+        "host_settings_exclusions",
     ];
 
     /// A new variant breaks this match until it is added to the lists.
@@ -509,7 +559,9 @@ mod fixture_tests {
             | DialogRequest::MountScope(_)
             | DialogRequest::ConfigShow { .. }
             | DialogRequest::Custom { .. }
-            | DialogRequest::Review(_) => {}
+            | DialogRequest::Review(_)
+            | DialogRequest::HostSettingsSizes(_)
+            | DialogRequest::HostSettingsExclusions(_) => {}
         }
         match response {
             DialogResponse::Interrupted
@@ -523,7 +575,9 @@ mod fixture_tests {
             | DialogResponse::Dismissed
             | DialogResponse::ConfigEdit(_)
             | DialogResponse::Workflow(_)
-            | DialogResponse::MountScope(_) => {}
+            | DialogResponse::MountScope(_)
+            | DialogResponse::HostSettingsSizes(_)
+            | DialogResponse::HostSettingsExclusions(_) => {}
         }
     }
 

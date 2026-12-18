@@ -75,6 +75,22 @@ pub struct Size {
 }
 
 impl Size {
+    pub fn from_bytes_exact(bytes: u64) -> Option<Self> {
+        for (unit, factor) in [
+            ("TiB", 1u64 << 40),
+            ("GiB", 1u64 << 30),
+            ("MiB", 1u64 << 20),
+            ("KiB", 1u64 << 10),
+        ] {
+            if bytes != 0 && bytes.is_multiple_of(factor) {
+                return Some(Self {
+                    raw: format!("{}{unit}", bytes / factor),
+                    bytes,
+                });
+            }
+        }
+        None
+    }
     /// Build from a whole number of MiB, spelled `"<n>MiB"`.
     pub fn from_mib(mib: u64) -> Self {
         Self {

@@ -387,7 +387,7 @@ async fn host_paths_select_settings_before_the_copy_reads_anything() {
     let sessions = host.join("sessions");
     std::fs::create_dir_all(&sessions).unwrap();
     let big = std::fs::File::create(sessions.join("history.jsonl")).unwrap();
-    big.set_len(33 * 1024 * 1024).unwrap();
+    big.set_len(129 * 1024 * 1024).unwrap();
     let many = host.join("cache");
     std::fs::create_dir_all(&many).unwrap();
     for i in 0..5_001 {
@@ -443,16 +443,26 @@ async fn host_paths_select_settings_before_the_copy_reads_anything() {
         .as_ref()
         .expect_err("whole directory refused");
     let text = error.to_string();
-    assert!(
-        matches!(error, awman::command::error::CommandError::Engine(
-            awman::engine::error::EngineError::HostSettings { agent, relative, .. }
-        ) if agent == "pi" && relative == ".pi/agent"),
-        "{text}"
-    );
-    assert!(
-        text.contains("settings.host_paths"),
-        "names the remedy: {text}"
-    );
+    match error {
+        awman::command::error::CommandError::HostSettingsBudget(failure) => {
+            let report = &failure.report;
+            assert_eq!(report.agent, "pi");
+            assert_eq!(report.root, ".pi/agent");
+            assert_eq!(error.code(), "host_settings_budget_exceeded");
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.details().is_some());
+        }
+        awman::command::error::CommandError::Engine(
+            awman::engine::error::EngineError::HostSettings {
+                agent, relative, ..
+            },
+        ) => {
+            assert_eq!(agent, "pi");
+            assert_eq!(relative, ".pi/agent");
+            assert!(text.contains("settings.host_paths"), "{text}");
+        }
+        _ => panic!("unexpected refusal: {text}"),
+    }
     assert!(out.ran.launches.is_empty());
 
     // Selecting the oversized subtree, and each unsafe entry, refuses with
@@ -529,7 +539,7 @@ async fn unsafe_selected_settings_refuse_before_any_build_on_every_route() {
         let host = w.s.home().join(".pi/agent");
         std::fs::File::create(host.join("large"))
             .unwrap()
-            .set_len(33 * 1024 * 1024)
+            .set_len(129 * 1024 * 1024)
             .unwrap();
         std::fs::create_dir_all(host.join("many")).unwrap();
         for i in 0..5_001 {

@@ -104,6 +104,15 @@ fn build_request(
         step: None,
         facts: crate::command::launch::launch_facts(engines, agent, run_opts),
         squad: None,
+        host_settings: Default::default(),
+        recovery: crate::command::launch::RecoveryContext {
+            command: &[],
+            named_agent: false,
+            authority: crate::command::launch::RecoveryAuthority::for_session(
+                session,
+                run_opts.non_interactive,
+            ),
+        },
     }
 }
 

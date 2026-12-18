@@ -208,6 +208,22 @@ pub(crate) fn read_keys<T>(
     }
 }
 
+/// Esc dismisses progress. A closed dialog or Ctrl-C interrupts the read.
+pub(crate) fn wait_for_progress(finished: impl Fn() -> bool) -> Result<(), CommandError> {
+    let token = input_interrupt().unwrap_or_default();
+    let mut keys = open_keys().map_err(|_| CommandError::Aborted)?;
+    while !finished() {
+        match next_key(keys.as_mut(), &token, KEY_POLL) {
+            Ok(Next::Key(KeyEvent {
+                code: KeyCode::Esc, ..
+            })) => break,
+            Ok(Next::Interrupted) | Err(_) => return Err(CommandError::Aborted),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 fn is_ctrl(key: &KeyEvent, ch: char) -> bool {
     key.code == KeyCode::Char(ch) && key.modifiers.contains(KeyModifiers::CONTROL)
 }

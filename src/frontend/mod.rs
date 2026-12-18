@@ -15,6 +15,7 @@ pub mod api;
 pub mod cli;
 pub mod daemon;
 
+pub(crate) mod host_settings;
 pub mod osc7501;
 pub mod program_status_text;
 pub mod render_helpers;

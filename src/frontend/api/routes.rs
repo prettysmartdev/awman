@@ -311,6 +311,7 @@ fn admission_error(error: AdmissionError, session_id: &str) -> Response {
         | AdmissionError::CommandValidation(e)
         | AdmissionError::CommandAdmission(e) => ApiError::from_command_error(&e).into_response(),
         AdmissionError::MountAuthorityRevalidationRequired { reason } => ApiError {
+            details: None,
             status: StatusCode::CONFLICT,
             code: "mount_authority_revalidation_required".into(),
             message: format!(
@@ -2871,6 +2872,7 @@ fn credential_api_error(code: &'static str) -> ApiError {
         _ => StatusCode::CONFLICT,
     };
     ApiError {
+        details: None,
         status,
         code: code.into(),
         message: code.into(),

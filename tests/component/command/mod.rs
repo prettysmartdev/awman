@@ -14,6 +14,7 @@ mod differential;
 mod draft_sync;
 mod edit_artifacts;
 mod failures;
+mod host_settings_recovery;
 mod launch_metadata;
 mod misplaced_flags;
 mod models;

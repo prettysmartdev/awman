@@ -403,7 +403,9 @@ A command that introduces a new failure mode maps it to the class it
 belongs to rather than inventing a new code. Every error type's exit-code
 mapping is an exhaustive match, so a new variant must pick its class.
 A workflow the user must fix before anything runs (a step that resolves to no
-agent, two concurrent steps sharing a settings profile) is class 2.
+agent, two concurrent steps sharing a settings profile) is class 2. A host
+settings copy over its budget with no decision available
+(`host_settings_budget_exceeded`) is class 2; cancelling its recovery is 130.
 
 The CLI prints an error as `awman: ` followed by the error's own text, which
 names every fix as an `awman` command, and then any CLI-only next step it keys
@@ -481,6 +483,10 @@ code-keyed table to the relayed code and message.
   step and writes no file; a headless run still answers `CreateNew`.
   Dismissing any image-source question leaves the source unconfigured and
   writes nothing.
+- The host-settings recovery questions ("Host settings copy budgets and
+  recovery") are keyed prompts, text questions and one row list, all from
+  Layer 2. Dismissing the overview cancels the launch; dismissing any later
+  question returns to the overview without applying or writing anything.
 - A relayed list of data rows (`ListPicker`, the queue's work-item picker)
   is numbered with no default: an empty line or Esc dismisses and a typo is
   asked again.
@@ -954,8 +960,10 @@ skills"). This section fixes the names users see.
   bytes with no absolute or drive-qualified path, `.`, `..`, empty components, backslashes or
   control characters, and `<host_dir>/<entry>` must not be on the host directory deny-list. An
   entry may not repeat or lie inside another entry. Entries are literal paths, not patterns.
-  Size and entry limits and the file checks still apply to what is listed; an unsafe listed
-  entry refuses the launch and names the entry. Editing the list invalidates existing
+  The copy budgets and the file checks still apply to what is listed; an unsafe listed
+  entry refuses the launch and names the entry. `agents.hostSettings.overrides.<agent>.exclude`
+  can leave listed content out for a launch but can never add to the list ("Host settings copy
+  budgets and recovery"). Editing the list invalidates existing
   approval, and the approval review shows it.
 - **Settings and skills destinations.** The settings directory is writable and delivered
   skills are read-only. With nothing to deliver no skill mount is made, whatever
@@ -983,6 +991,161 @@ skills"). This section fixes the names users see.
   removed with the runtime's image command (`docker image rm <reference>`).
 - **Project names.** Every project name that can be created (up to 64 characters, any
   script) is delivered in the project context; a long non-ASCII name never fails a launch.
+
+### Host settings copy budgets and recovery
+
+awman copies an agent's selected host settings into every session and never copies part of
+them. The copy has a byte budget and an entry budget per settings root, and a per-agent list of
+excluded paths. The same keys, the same refusal and the same recovery apply to every built-in
+and custom agent.
+
+**Configuration.**
+
+| Key | Default | Notes |
+|---|---|---|
+| `agents.hostSettings.maxBytes` | `128MiB` | Size with a binary unit, `1KiB` to `64GiB`. |
+| `agents.hostSettings.maxEntries` | `5000` | Whole number, 1 to 1,000,000. |
+| `agents.hostSettings.overrides.<agent>.maxBytes` | unset | Replaces the common value for that agent. |
+| `agents.hostSettings.overrides.<agent>.maxEntries` | unset | Replaces the common value for that agent. |
+| `agents.hostSettings.overrides.<agent>.exclude` | `[]` | HOME-relative literal paths, comma-separated on `--set`, the environment and `config set`. |
+
+- The keys are valid in the global, project and repo files, as environment overrides and as
+  `--set`. Normal precedence applies; a default session has no project level and project-owned
+  setup has no repo level. A squad task file does not accept them.
+- `<agent>` is the agent's name as used with `--agent`. Setting one agent's value never changes
+  another agent's, or that agent's other values, at any layer. Custom names use the definition's
+  full 1–64 character stem grammar, including in environment and invocation overrides.
+- `exclude` is replaced as a whole by the highest layer that sets it; it is never merged with a
+  lower list. An empty list (`exclude=` on `--set`, `[]` in a file) clears lower lists.
+  `config unset` at a layer makes that layer inherit again.
+- An exclusion names a file or a folder (the folder and everything in it), for example
+  `.codex/plugins/cache`. It is a literal path: no patterns, no `.` or `..`, no absolute path,
+  backslash, control character or comma; no entry may repeat or contain another; at most 64
+  entries. It must be at or below one of the launched agent's settings directories; a launch
+  whose list names anything else is refused (exit 2) naming the entry, the key and its layer. A
+  path that does not exist is accepted and has no effect until it does.
+- `config show` and `config get` report each value with its layer. Launch output never lists
+  excluded paths; a launch that applies exclusions says so once, as an `Info` message naming
+  the agent, the number of excluded paths and the key.
+
+**The refusal.** A selection over a budget stops the launch before any agent starts, with code
+`host_settings_budget_exceeded`. The message is the same text in every frontend, names no key
+of a particular frontend, and states: the agent and the settings root; which budget was exceeded
+(size or entries); the limit, its key and the layer it came from; that awman refuses a partial
+copy; and the two remedies as `awman` commands. The path at which counting stopped may be shown
+as context and is never described as the cause.
+
+```
+host_settings_budget_exceeded: codex host settings (~/.codex) are larger than the 128MiB copy limit (agents.hostSettings.maxBytes, default). awman copies the selected settings into each session and refuses a partial copy. Raise the limit for this agent with `--set agents.hostSettings.overrides.codex.maxBytes=256MiB`, or leave a path out with `--set agents.hostSettings.overrides.codex.exclude=<path>`; `awman config set` saves either.
+```
+
+**Interactive recovery.** In the TUI, the interactive CLI and a CLI relayed through the daemon,
+the refusal opens a recovery question instead of ending the command. Layer 2 supplies every
+title, body, key, label, availability and validation message; the frontends lay them out. The
+question keeps the original command, task and options, and the launch continues from the same
+point when a retry succeeds.
+
+- **Overview.** Shows the refusal facts, each settings root with what was observed (marked
+  `at least` when the observation is partial), the effective limits and exclusions with their
+  layers, and the pending changes, if any. For multiple roots, show the aggregate observed
+  lower bound (including how many roots have observations) and the proposed aggregate byte
+  bound for disk planning; generated files and temporary overhead are additional. Choices,
+  in this order and with these keys:
+
+  | Key | Choice | Offered |
+  |---|---|---|
+  | `s` | Show what uses the space | always |
+  | `l` | Change the limits | always |
+  | `x` | Choose paths to leave out | always |
+  | `o` | Retry once with these changes | when there are pending changes |
+  | `v` | Save for `<agent>` and retry | when changes are pending and the caller can save to a session scope |
+  | `r` | Retry without changes | always |
+  | Esc | Cancel | always |
+
+  Unavailable choices are shown with the reason. Esc and Ctrl-C cancel the launch (exit 130);
+  nothing is written and staging is removed.
+- **Sizes.** One directory level at a time: a row per file or folder with its logical size and
+  entry count, largest first, then the largest files seen below this level. Sizes use binary
+  units with one decimal; counts use thousands separators. Rows already proposed for exclusion
+  are marked. A partial inventory is headed `Partial: sizes are lower bounds` and gives no
+  total. Actions on a row: open a folder (`o`, or Enter in the TUI), toggle it in the proposed
+  exclusions (`x`), go up (`u`), finish (Enter in the CLI, Esc in the TUI). In the CLI a row
+  action is its key followed by the row number (`x3`). During a slow measurement Esc stops inspection
+  and returns to the overview with the counts gathered so far. Ctrl-C cancels the launch.
+- **Limits.** Two text questions, size then entries. Each shows the current value and its
+  layer and a suggestion: from a complete inventory, the observed amount plus at least 25%
+  headroom rounded up to a multiple of 64 MiB (or 1,000 entries); from a partial one, twice the
+  current limit, labelled `provisional`. A limit that was not the one exceeded is suggested as
+  kept (`keep <value>`) unless a complete inventory shows it would be exceeded next. An empty
+  answer keeps the current value, also after an invalid answer. An invalid answer is asked
+  again quoting the typed text with the reason; the TUI box opens on the typed text so it can be
+  corrected in place, and Enter in the CLI keeps the current value instead of resubmitting it. The overview then states the
+  consequence: up to the new size is copied for each settings root on every launch of this
+  agent, with the estimated copy size where it is known.
+- **Exclusions.** Selecting a row or typing a path (`a`) adds it to a proposed list; nothing is
+  left out until a retry. A typed path may be written as the views show it, with a leading `~/`
+  and a trailing `/`; an empty answer returns to the list, and a rejected path is asked again
+  with a plain reason (for example that it is not inside the agent's settings directories). The list shown is the whole resulting list: the effective entries
+  with their layer and the proposed ones. Entries can be removed (`d` and the entry number).
+  The question always carries this warning: `Excluded paths are not copied into the session.
+  They may hold plugins, credentials or permission rules; awman cannot tell. Nothing is deleted
+  from your computer.` Where the inventory covers an entry, the remaining size is shown. No
+  entry is ever preselected.
+- **Retry once.** Applies the pending changes to this launch and to later launches of the same
+  agent in the same command (a workflow's later steps); nothing is written.
+- **Save and retry.** Asks where to save: `g` global, `r` this repository, `p` the named
+  project, each with its file path, listing only scopes available to the caller in
+  this session. Saving can create a missing config file. A filesystem permission
+  error is reported at save time. A scope where a higher layer already sets a key is offered with
+  `overridden by <layer>` and saving there is followed by a notice that the retry uses the reviewed
+  values for this invocation. The higher layer still wins on subsequent invocations. Then a review shows the exact keys and values to be written and the file;
+  Enter saves; `n` or Esc returns without writing, and the overview then says that nothing was
+  saved. Only `agents.hostSettings.overrides.<agent>` keys
+  are written. On success one `Success` message names the file. On failure an `Error` message
+  gives the reason, says that nothing was saved, and the overview returns with `o` still
+  available.
+- **After a retry.** Success prints one `Info` line (`<agent> host settings copied with <what
+  changed>`) and the launch proceeds. A second budget failure returns to the overview, which
+  first says that the retry was refused too, with the new figures and the pending changes kept; awman never raises a limit by itself. Any other
+  failure ends the launch with its own error.
+
+**Unattended.** `--headless`, `--json`, the HTTP API, workers, squad runs and queued jobs never
+ask. The launch fails immediately with exit code 2 and the refusal above. The structured
+failure carries `code: "host_settings_budget_exceeded"` and a `details` object:
+
+```json
+{
+  "agent": "codex",
+  "root": ".codex",
+  "dimension": "bytes",
+  "limit": 134217728,
+  "limit_key": "agents.hostSettings.maxBytes",
+  "limit_source": "default",
+  "observed_bytes": 134912000,
+  "observed_entries": 2210,
+  "observations_complete": false,
+  "crossing_path": ".codex/skills/.system/example.md",
+  "policy": {"max_bytes": 134217728, "max_bytes_source": "default", "max_entries": 5000, "max_entries_source": "default", "exclude": [], "exclude_source": "default"},
+  "inventory": {"complete": true, "path": ".codex", "rows": [{"path": ".codex/plugins", "kind": "directory", "bytes": 33554432, "entries": 812}], "largest_files": []},
+  "remediation": {
+    "raise_limit": ["awman", "chat", "--set", "agents.hostSettings.overrides.codex.maxBytes=256MiB"],
+    "exclude": ["awman", "chat", "--set", "agents.hostSettings.overrides.codex.exclude=<path>"],
+    "save": ["awman", "config", "set", "agents.hostSettings.overrides.codex.maxBytes", "256MiB"]
+  }
+}
+```
+
+Sizes are bytes; `limit_source` and `exclude_source` are layer names. `inventory` is bounded
+and may be absent or `complete: false`. At the maximum for the exceeded limit, the
+question states the maximum, `raise_limit` is empty, and `save` names the exclusion
+list. If the list already contains 64 paths, `<reviewed-list>` represents the whole
+replacement list. Remediation commands repeat the active command path and
+the agent, and only arguments that are safe to repeat: never a prompt, a secret, an environment
+value or a file's content. The `--json` CLI prints `error`, `code` and `details`; the API result
+carries the same `code` and `details` in its failure. Explicit configuration is sufficient: a
+launch whose effective limits and exclusions fit proceeds without any question in every mode.
+`--yes`, yolo and agent auto-approval never raise a limit or exclude a path. Other failures of
+the copy keep their own class (a refused entry or an I/O failure is exit 1; a cancel is 130).
 
 ## Runtime and image-source configuration
 

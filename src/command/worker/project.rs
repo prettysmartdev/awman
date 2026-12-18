@@ -267,7 +267,12 @@ impl AdmittedProjectJob {
         }
         Ok(())
     }
-    pub fn recheck_launch(&self, engines: &Engines, agent: &AgentName) -> Result<(), CommandError> {
+    pub fn recheck_launch(
+        &self,
+        engines: &Engines,
+        agent: &AgentName,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<(), CommandError> {
         self.snapshot.reverify_sources()?;
         let store = ProjectStore::from_env(self.session.env())?;
         let reference = self
@@ -313,7 +318,12 @@ impl AdmittedProjectJob {
             return Err(refused("immutable image changed before launch"));
         }
         if let Some(binding) = &self.admission {
-            crate::command::project::admission::check_launch(&self.session, engines, binding)?;
+            crate::command::project::admission::check_launch(
+                &self.session,
+                engines,
+                binding,
+                cancelled,
+            )?;
         }
         Ok(())
     }

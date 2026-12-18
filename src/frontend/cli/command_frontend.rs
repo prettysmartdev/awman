@@ -387,8 +387,10 @@ impl CliFrontend {
             question.push_str(&format!(" [{default}]"));
         }
         question.push_str(" (Esc dismisses)");
-        Ok(super::per_command::helpers::read_line(&question)?
-            .and_then(|typed| prompt.resolve(&typed)))
+        Ok(super::per_command::helpers::read_line(
+            &crate::frontend::render_helpers::terminal_safe_text(&question),
+        )?
+        .and_then(|typed| prompt.resolve(&typed)))
     }
 
     /// A yes/no interview step that no profile answers.

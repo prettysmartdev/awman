@@ -551,16 +551,17 @@ fn check_codex_settings_exclude_runtime_state(test_name: &'static str, setup_sou
     std::fs::remove_file(settings.join("config.toml")).unwrap();
     std::fs::File::create(settings.join("config.toml"))
         .unwrap()
-        .set_len(64 * 1024 * 1024)
+        .set_len(129 * 1024 * 1024)
         .unwrap();
     let error = engine
         .build_scoped_profile_overlays(&session, &request, None, &[], None)
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("host settings") && error.contains("larger than"),
-        "{error}"
-    );
+        .unwrap_err();
+    assert_eq!(error.code(), "host_settings_budget_exceeded");
+    let awman::engine::error::EngineError::HostSettingsBudget(report) = error else {
+        panic!("typed budget report required");
+    };
+    assert_eq!(report.agent, "codex");
+    assert_eq!(report.root, ".codex");
 
     // Explicit profiles own their history; host-state exclusions must not
     // discard it, or consult the oversized host config while using a profile.
@@ -738,7 +739,9 @@ fn empty_selected_setup_still_replaces_host_native_skills() {
 fn overlapping_pi_destinations_keep_settings_until_there_are_skills_to_deliver() {
     use awman::command::project::session::{BindingAuthorizer, ProjectSessionBinder};
     use awman::engine::{agent::definition::SettingsMount, error::EngineError};
-    let world = World::new("engine::project::skills::overlapping_pi_destinations_keep_settings_until_there_are_skills_to_deliver");
+    let world = World::new(
+        "engine::project::skills::overlapping_pi_destinations_keep_settings_until_there_are_skills_to_deliver",
+    );
     let source = world.s.home().join(".pi/agent");
     std::fs::create_dir_all(source.join("skills/native")).unwrap();
     std::fs::write(source.join("settings.json"), "SEEDED-SETTINGS").unwrap();

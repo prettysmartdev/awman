@@ -159,7 +159,8 @@ pub struct ConfigKey {
     pub doc: &'static str,
 }
 
-/// `[a-z0-9][a-z0-9_-]{0,62}` — the only shape a `*` segment may take.
+/// `[a-z0-9][a-z0-9_-]{0,62}` — the default shape a `*` segment may take.
+/// Host-settings agent slots use the agent definition's name contract instead.
 pub const MAP_NAME: &str = "[a-z0-9][a-z0-9_-]{0,62}";
 
 /// Process variables the derived names may never collide with.
@@ -192,6 +193,25 @@ pub fn fold_map_name(name: &str) -> String {
     name.replace('-', "_")
 }
 
+/// Map-specific name contracts live here so files, merged maps and overrides agree.
+fn validate_map_member(pattern: &str, path: &str, name: &str) -> Result<(), KeyError> {
+    if pattern == "agents.hostSettings.overrides" {
+        return super::agent_definition::validate_agent_file_stem(name).map_err(|reason| {
+            KeyError::Value {
+                path: path.into(),
+                reason,
+            }
+        });
+    }
+    if !is_valid_map_name(name) {
+        return Err(KeyError::Name {
+            path: path.into(),
+            name: name.into(),
+        });
+    }
+    Ok(())
+}
+
 const fn row(
     path: &'static str,
     kind: ValueKind,
@@ -216,6 +236,10 @@ const fn int(min: Option<i64>, max: Option<i64>) -> ValueKind {
     ValueKind::Int { min, max }
 }
 
+const HOST_COPY_ENTRIES: ValueKind = int(
+    Some(super::host_settings::HostCopyPolicy::MIN_ENTRIES as i64),
+    Some(super::host_settings::HostCopyPolicy::MAX_ENTRIES as i64),
+);
 const POSITIVE: ValueKind = int(Some(1), None);
 const CREDENTIAL_USE: ValueKind = ValueKind::Enum(&["ask", "allow", "deny"]);
 const INTERACTION: ValueKind = ValueKind::Enum(&["interactive", "headless"]);
@@ -321,6 +345,16 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         false,
         "Collect program status from agents.",
     ),
+    row("agents.hostSettings.maxBytes", Size, "\"128MiB\"", Repo, false,
+        "Most bytes of one agent settings directory copied into a session (1KiB to 64GiB)."),
+    row("agents.hostSettings.maxEntries", HOST_COPY_ENTRIES, "5000", Repo, false,
+        "Most files and folders of one agent settings directory copied into a session."),
+    row("agents.hostSettings.overrides.*.maxBytes", Size, "null", Repo, false,
+        "Byte limit for the named agent's settings copy."),
+    row("agents.hostSettings.overrides.*.maxEntries", HOST_COPY_ENTRIES, "null", Repo, false,
+        "Entry limit for the named agent's settings copy."),
+    row("agents.hostSettings.overrides.*.exclude", StringList, "[]", Repo, false,
+        "HOME-relative files or folders of the named agent's settings that are not copied."),
     // Snapshotted at launch (`live: false`): an active execution keeps the
     // budgets it started with. `1s..1h`; drain must not exceed cancel.
     row(
@@ -1537,6 +1571,8 @@ pub fn resolve(path: &str) -> Result<ResolvedKey, KeyError> {
                             .unwrap_or_default(),
                     });
                 }
+            } else if key.path.starts_with("agents.hostSettings.overrides.*.") {
+                validate_map_member("agents.hostSettings.overrides", path, &names[0])?;
             } else if !key.free_form_names() {
                 if let Some(bad) = names.iter().find(|n| !is_valid_map_name(n)) {
                     return Err(KeyError::Name {
@@ -1780,6 +1816,24 @@ pub fn validate_value(key: &ConfigKey, value: &Value) -> Result<(), KeyError> {
     if value.is_null() {
         return Ok(());
     }
+    if key.path.starts_with("agents.hostSettings.") {
+        use super::host_settings::{HostCopyPolicy, HostExcludePath};
+        if key.path.ends_with(".maxBytes") {
+            let size = value
+                .as_str()
+                .ok_or_else(|| invalid("expected a size string".into()))?
+                .parse::<super::units::Size>()
+                .map_err(invalid)?;
+            if !(HostCopyPolicy::MIN_BYTES..=HostCopyPolicy::MAX_BYTES).contains(&size.bytes()) {
+                return Err(invalid("expected a size between 1KiB and 64GiB".into()));
+            }
+        }
+        if key.path.ends_with(".exclude") {
+            let paths: Vec<String> = serde_json::from_value(value.clone())
+                .map_err(|_| invalid("expected a list of literal HOME-relative paths".into()))?;
+            HostExcludePath::parse_list(&paths).map_err(|e| invalid(e.to_string()))?;
+        }
+    }
     // Project bindings are opaque typed JSON, never scalar override input.
     if key.path == "project.repos" {
         return serde_json::from_value::<Vec<crate::data::project::RepoBinding>>(value.clone())
@@ -1990,12 +2044,7 @@ fn walk(
                     });
                 }
             } else {
-                if !is_valid_map_name(name) {
-                    return Err(KeyError::Name {
-                        path,
-                        name: name.clone(),
-                    });
-                }
+                validate_map_member(pattern, &path, name)?;
                 if let Some(previous) = folded.insert(fold_map_name(name), name) {
                     return Err(KeyError::DuplicateName {
                         a: join(concrete, previous),
@@ -2101,12 +2150,7 @@ fn check_names(
         let mut folded: BTreeMap<String, &str> = BTreeMap::new();
         for name in object.keys() {
             let path = join(concrete, name);
-            if !is_valid_map_name(name) {
-                return Err(KeyError::Name {
-                    path,
-                    name: name.clone(),
-                });
-            }
+            validate_map_member(pattern, &path, name)?;
             if let Some(previous) = folded.insert(fold_map_name(name), name) {
                 return Err(KeyError::DuplicateName {
                     a: join(concrete, previous),
