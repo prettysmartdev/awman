@@ -94,6 +94,21 @@ impl std::fmt::Debug for ResolvedWorkItem {
 }
 
 impl ResolvedWorkItem {
+    /// Public display identity, independent of stable state keys and provider UUIDs.
+    pub fn naming_identifier(&self) -> Option<String> {
+        if let Some(id) = self.issue.as_ref().and_then(Issue::display_identifier) {
+            return Some(id.to_string());
+        }
+        if let Some(number) = self.number {
+            return Some(if self.is_local() {
+                format!("{number:04}")
+            } else {
+                number.to_string()
+            });
+        }
+        self.issue.as_ref().map(|issue| issue.id.clone())
+    }
+
     /// `true` for a file in the checkout.
     pub fn is_local(&self) -> bool {
         matches!(self.origin, WorkItemOrigin::Local { .. })
@@ -1079,7 +1094,7 @@ fn remote_item(issue: Issue, source: &dyn IssueSource) -> Result<ResolvedWorkIte
         }
     }
     let source_id = canonical_source_id(&issue.provider, &issue.source_id);
-    let slug = Some(slugify(&source.title_slug(&issue), MAX_SLUG_LEN)).filter(|s| !s.is_empty());
+    let slug = Some(slugify(&issue.title, MAX_SLUG_LEN)).filter(|s| !s.is_empty());
     let content = source.format_as_markdown(&issue);
     if content.len() as u64 > MAX_WORK_ITEM_BYTES {
         return Err(IssueSourceError::ResponseTooLarge {

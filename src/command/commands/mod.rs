@@ -63,4 +63,5 @@ pub use crate::data::config::overlays::{
     ContextOverlaySpec, ContextScope, SkillSpec, TypedOverlay,
 };
 
+pub mod checkout_naming;
 pub mod link;

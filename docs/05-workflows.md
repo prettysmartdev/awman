@@ -277,6 +277,38 @@ Under the checks, the report says what happens if you continue:
 
 If you leave items unresolved after the questions, by declining or picking "continue without", the run still starts by default. You get a warning for each item, and the steps that need it fail when they run. With `--prerequisite-unresolved fail` (or `workflows.prerequisites.unresolved: "fail"`), the run stops before any agent starts. The report says which of these applies. When every check is satisfied, **Enter** starts the workflow. With `--check-prerequisites`, the report is the whole result and the only choice is **Close**.
 
+#### Branch and worktree names
+
+When an interactive run is about to create a branch and worktree (`--worktree`, or a mode that implies one such as `--yolo`, `--auto` or `--dynamic`, and every repository of a [named project](#project-worktrees)), the report always opens with a **Branch and worktree names** block, even when every check is satisfied. For each repository it lists the branch, the worktree folder and the full destination path:
+
+```text
+Branch and worktree names
+  api (primary)
+    branch    awman/ENG-123-fix-login-timeout
+    worktree  awman-ENG-123-fix-login-timeout
+    path      ~/.awman/worktrees/api-3fa91c2e/awman-ENG-123-fix-login-timeout
+  web
+    branch    awman/ENG-123-fix-login-timeout
+    worktree  awman-ENG-123-fix-login-timeout
+    path      ~/.awman/worktrees/web-9be04d17/awman-ENG-123-fix-login-timeout
+```
+
+The names are built from the work item's identifier and title, else the workflow file's name, using your [naming settings](07-configuration.md#branch-and-worktree-names). In a project, every repository is suggested the same name; the project's name is not part of it. Under the checks the choices are:
+
+- **Enter** accepts every name as shown and continues: it configures the missing prerequisites, or starts the workflow when none is missing. You are never asked about names one by one, so accepting the defaults takes no editing.
+- **n to edit branch/worktree names** opens one editor for all repositories.
+- **Esc** or **q** cancels. Nothing is written, built, committed or created until you accept the review.
+
+**The editor** is a single scrollable list. Each repository has a **Branch** and a **Worktree** field, followed by its read-only parent folder and destination path. ↑/↓ (or `j`/`k`) move between fields, **PgUp/PgDn** scroll long values and paths without changing the selection, and **Home/End** jump to the first or last field. **Enter** edits the selected field with its text already filled in, **Enter** again saves it, and **Esc** drops that edit. **d** (or **Esc** when not editing) returns to the review, which now marks the changed values `(edited)`. Pressing **n** again reopens the editor where you left it, with your edits kept. The TUI, the CLI and a CLI relayed through a daemon offer the same editor.
+
+- **Typed values are used exactly as typed.** awman does not slugify them or add your prefix. A value Git or the file system cannot accept (a branch containing `..`, a leading `-` or a space, a folder name with `/`) is refused with a message for that field and repository; fix it or press Esc.
+- **Editing a branch updates the suggested worktree folder** for that repository until you edit the folder yourself. The folder is the branch with `/` replaced by the part separator, so it is never a nested directory.
+- **Fixed names are read-only.** A branch you gave with `--branch`, a pull request's own head branch, and a worktree that already exists are shown as given, labelled `explicit`, `pull request head` or `reused`. A workflow's `checkout_create_branch` value is used as written.
+- **Taken names are warned about.** If a branch, worktree or folder already uses a suggested name, the review shows a warning that names what it conflicts with, and the field already holds the next free name with a numeric suffix (`…-2`, `…-3`). awman never reuses, resets or overwrites the other branch or folder.
+- **A name claimed late** (for example another process creates the branch while you answer prerequisite questions) returns you to the same review with your draft kept, an error on that field and the available alternative to accept or change. awman never swaps in a different name silently, and prerequisite questions you already answered are not asked again; the action reads **Retry checkout creation**.
+
+Runs with nobody at the keyboard (`--headless`, `--json`, the API, queues, squad and worker runs) never show the review. They take the suggested name, or the next free numeric suffix when it is taken, and report the branch and path they used. `--check-prerequisites` lists the planned names and changes nothing.
+
 Repo-local Git identity is preferred: it follows the repository/worktree and avoids exposing your global identity to a container. Host identity use requires an explicit choice. For SSH, a key mount is read-only; the private key itself is not copied into the workflow configuration.
 
 A fixed identity granted by the prerequisite policy is supplied to each
@@ -1106,15 +1138,25 @@ The main `exec workflow` flags (see the [Command Reference](14-command-reference
 
 `--worktree` runs the workflow on its own branch in a worktree under
 `~/.awman/worktrees/<repo-name>-<hash>/`, where `<hash>` is 8 hex characters
-derived from the repository's full path. A work item uses `<NNNN>/` inside that
-folder and a named workflow uses `wf-<name>/`. GitHub issue workflows use
-`<number>-<title-slug>/` and branch `awman/<number>-<title-slug>`, for example
-`84-fix-login-timeout`, with no workflow prefix or trailing issue hash.
-The hash in the parent directory keeps two checkouts that
-share a folder name (for example two clones both called `app`) apart. Creation,
-resume and recreation use only these canonical names. Unhashed repository
-directories, old GitHub issue names and unencoded workflow names are no longer
-searched or migrated; see the [v0.14.0 upgrade notes](releases/v0.14.0.md#upgrade-notes).
+derived from the repository's full path. The hash in this parent directory
+keeps two checkouts that share a folder name (for example two clones both
+called `app`) apart; it is never part of the readable name.
+
+The branch and the worktree folder inside that parent are named after the work,
+using your [naming settings](07-configuration.md#branch-and-worktree-names).
+With the defaults:
+
+| Run | Branch | Worktree folder |
+|---|---|---|
+| Work item `ENG-123` "Fix login timeout" | `awman/ENG-123-fix-login-timeout` | `awman-ENG-123-fix-login-timeout` |
+| GitHub issue 84 | `awman/84-fix-login-timeout` | `awman-84-fix-login-timeout` |
+| Local work item `0042` "Tend the orchard" | `awman/0042-tend-the-orchard` | `awman-0042-tend-the-orchard` |
+| Workflow file `plan.toml`, no work item | `awman/plan` | `awman-plan` |
+| Nothing to name it after | `awman/work-item` or `awman/workflow` | `awman-work-item` or `awman-workflow` |
+
+Titles become lowercase words, and names are shortened at a word boundary (about 100 characters in all). A name never contains a UUID, run ID, hash or the project's name. You review and can edit the names before anything is created; see [Branch and worktree names](#branch-and-worktree-names). If a name is already taken, awman suggests the same name with `-2`, `-3` and so on.
+
+A run resumes the branch and worktree it was created with, whatever the work item's title, the project name or your naming settings are now. Branches and worktrees created by earlier versions are left where they are and are not found, migrated or resumed automatically; open that work yourself with `--branch <branch>` or `--worktree <name-or-path>` on [`chat` or `exec prompt`](03-agent-sessions.md#--branch---pr-and---worktree), or see the [v0.14.0 upgrade notes](releases/v0.14.0.md#upgrade-notes) for the older layouts.
 
 If the worktree for a run already exists (for example after an interrupted run),
 choose what happens with `--on-existing-worktree`:
@@ -1457,11 +1499,11 @@ With `--worktree` (or the worktree implied by `--yolo`, `--auto` or `--dynamic`)
 - A writable run is refused, before anything is created, if the project includes a plain directory.
 - Before creating worktrees, awman checks every bound repository, including the primary. For each repository with tracked or untracked changes, choose **Commit first**, **Use last commit**, or **Abort**. Each prompt names the repository. Use last commit leaves its changes in the source checkout; abort stops before worktree creation. Existing resumed worktrees keep their own contents.
 - The primary repository's worktree behaves as described under [Worktrees](#worktrees), including the questions and [merge-back](#worktree-merge-back).
-- Worktree branches and directories of a project workflow include the project's folder name, so two projects that share a repository never use the same worktree. Automatic cleanup never deletes a branch that already existed before the run, even when its unused worktree is removed.
+- Every repository is suggested the same branch and worktree folder name, and the project's name is not part of it. Two projects that share a repository, or two runs with the same suggestion, never share a worktree: a name already taken gets the next free numeric suffix in **every** repository, so the names stay in step. You can review and edit the name for each repository in the single [names editor](#branch-and-worktree-names). Automatic cleanup never deletes a branch that already existed before the run, even when its unused worktree is removed.
 - Every bound repository gets its own worktree for the run, even when a step's `repos` list omits that repository. Each worktree starts from that repository's last commit, so uncommitted files in the original checkout are not copied into it. Repository-specific teardown actions operate on the selected repository's worktree; ordinary automatic final merge and publication still apply only to the primary. Awman removes an unused, unchanged secondary worktree, and keeps one that has changes, commits, or a safety reason that prevents removal. A kept checkout is reported for manual review with its repository, path, branch and whether it has uncommitted changes or new commits; the final status also calls out retained secondary checkouts. Use the [explicit secondary publication](#explicitly-publishing-a-secondary-repository) request when the workflow should push or open a pull request for one. A published checkout is also retained and its location is reported.
-- Resuming reuses the worktrees, provided each is still on the run's branch; a worktree switched to another branch stops the resume (`project_worktree_branch_mismatch`). A fresh run stops if another repository still has a worktree of that name; resume the earlier run, or remove it with `git worktree remove`. If a repository already has a branch with the run's name, awman warns that its worktree starts from that branch instead of `HEAD`.
+- Resuming reuses the worktrees, provided each is still on the run's branch; a worktree switched to another branch stops the resume (`project_worktree_branch_mismatch`). A fresh run never takes over a name that is in use: awman suggests a free one instead, and an existing branch is never reused, reset or overwritten. To continue earlier work, resume that run.
 - Only one invocation at a time can use a run's worktrees. A second `exec workflow` for the same run while the first is still running stops before preparing anything (`workflow_run_in_progress`). The claim ends with the process, so a crashed run never blocks a later resume.
-- Recreating (`--on-existing-worktree recreate` or the Recreate answer) discards the run's existing worktrees and branches in **every bound repository**, including their uncommitted changes and branch commits, then starts fresh from each source repository's `HEAD`. awman checks all existing worktrees before deleting any; a locked worktree, one that no longer belongs to its repository, or one that has switched branches blocks the operation (`project_worktree_recreate_blocked`). Missing secondary worktrees are created normally; if their branch was kept, it is reused with the warning described above. Explicit `--on-existing-worktree recreate` also handles remaining secondary worktrees when the primary was already removed.
+- Recreating (`--on-existing-worktree recreate` or the Recreate answer) discards the run's existing worktrees and branches in **every bound repository**, including their uncommitted changes and branch commits, then starts fresh from each source repository's `HEAD`. awman checks all existing worktrees before deleting any; a locked worktree, one that no longer belongs to its repository, or one that has switched branches blocks the operation (`project_worktree_recreate_blocked`). Missing secondary worktrees are created normally. Explicit `--on-existing-worktree recreate` also handles remaining secondary worktrees when the primary was already removed.
 - If a merge fails, no merge-fix agent runs in a project, even if you or `--on-merge-failure agent` ask for one; awman says so and keeps the worktree for you to resolve.
 
 Cancellation never publishes any repository. Awman lists the checkouts it kept
@@ -1806,6 +1848,8 @@ The first start point is named after what actually stopped the run: *the step th
 **`f` is the only way to discard the saved run**, and it is not undoable — the state file goes, and in `--dynamic` mode the generated workflow goes with it. **Esc (or `q`) cancels the command instead**: nothing runs, nothing is created, nothing is deleted, and the same prompt is waiting the next time you run it. In command mode a blank line or the end of input cancels too, a typo is asked again, and Ctrl-C stops the command (exit 130); none of them discards.
 
 The question is asked before the worktree is prepared, so cancelling really does leave the disk untouched.
+
+**Resuming after names or settings change.** A saved run remembers the branch and worktree it was given. Resuming, recreating and cleaning up use those recorded names, not new ones built from the work item's current title, the project's name or your `worktree.naming.*` settings, so editing an issue title or changing the prefix between attempts never orphans the run. Names a run already has are shown as existing and cannot be edited. Work created by an earlier version is not found automatically: a saved project run that did not record its branch stops with guidance to open that work with `--branch` or `--worktree`.
 
 When the previous run completed every step there is nothing to resume, so awman says so and starts fresh rather than offering a choice with one sane answer.
 

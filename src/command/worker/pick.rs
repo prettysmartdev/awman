@@ -5,7 +5,11 @@ use crate::command::{
 };
 use crate::data::{prompt::Prompt, session::Session};
 
+use crate::command::commands::workflow_prerequisites::NamingReviewFrontend;
 pub trait QueueFrontend: Send + Sync {
+    fn naming_frontend(&mut self) -> Option<&mut dyn NamingReviewFrontend> {
+        None
+    }
     fn pick_item(&mut self, items: &[QueueRow]) -> Result<Option<String>, CommandError>;
     fn confirm_checkout(
         &mut self,
@@ -159,13 +163,11 @@ impl QueuePickCommand {
         frontend: &mut dyn QueueFrontend,
     ) -> Result<(SharedQueueSource, PickRun), CommandError> {
         if let Some((source, run)) = &self.prepared {
-            let mut run = run.clone();
-            if let Some(prompt) = source.checkout_offer(&run.lease_id) {
-                if confirm_or_release(frontend, source, &run, &prompt)? == CheckoutChoice::Worktree
-                {
-                    run = checkout_or_release(source, &run.lease_id, CheckoutChoice::Worktree)?;
-                }
-            }
+            let choice = match source.checkout_offer(&run.lease_id) {
+                Some(prompt) => confirm_or_release(frontend, source, run, &prompt)?,
+                None => CheckoutChoice::FreshClone,
+            };
+            let run = checkout_or_release(frontend, source, &run.lease_id, choice)?;
             return Ok((source.clone(), run));
         }
         if self.item_id.is_none() && (!frontend.input_available() || self.queue.json) {
@@ -194,31 +196,39 @@ impl QueuePickCommand {
                     "queue item {id:?} is no longer eligible; refresh the queue"
                 ))
             })?;
-        let mut run = source
+        let run = source
             .pick(&row.server, &id)
             .map_err(CommandError::QueuePick)?;
-        if let Some(prompt) = source.checkout_offer(&run.lease_id) {
-            let choice = if self.queue.json {
+        let choice = if let Some(prompt) = source.checkout_offer(&run.lease_id) {
+            if self.queue.json {
                 crate::command::headless::HeadlessDefaults::cli().queue_checkout()
             } else {
                 confirm_or_release(frontend, &source, &run, &prompt)?
-            };
-            if choice == CheckoutChoice::Worktree {
-                run = checkout_or_release(&source, &run.lease_id, choice)?;
             }
-        }
+        } else {
+            CheckoutChoice::FreshClone
+        };
+        let run = checkout_or_release(frontend, &source, &run.lease_id, choice)?;
         Ok((source, run))
     }
 }
 
 fn checkout_or_release(
+    frontend: &mut dyn QueueFrontend,
     source: &SharedQueueSource,
     lease_id: &str,
     choice: CheckoutChoice,
 ) -> Result<PickRun, CommandError> {
-    source.choose_checkout(lease_id, choice).map_err(|error| {
+    let result = match frontend.naming_frontend() {
+        Some(f) if choice == CheckoutChoice::Worktree && f.can_review_names() => {
+            source.reviewed_checkout(lease_id, f)
+        }
+        _ => source
+            .choose_checkout(lease_id, choice)
+            .map_err(CommandError::QueueCheckout),
+    };
+    result.inspect_err(|_| {
         let _ = source.finish_lease(lease_id, super::queue_source::LeaseCloseChoice::Release);
-        CommandError::QueueCheckout(error)
     })
 }
 
@@ -272,6 +282,9 @@ impl<F> DispatchQueueFrontend<F> {
     }
 }
 impl<F: crate::command::dispatch::DispatchFrontend> QueueFrontend for DispatchQueueFrontend<F> {
+    fn naming_frontend(&mut self) -> Option<&mut dyn NamingReviewFrontend> {
+        self.0.as_mut().map(|f| f as &mut dyn NamingReviewFrontend)
+    }
     fn pick_item(&mut self, items: &[QueueRow]) -> Result<Option<String>, CommandError> {
         self.0.as_mut().unwrap().pick_queue_item(items)
     }
@@ -545,7 +558,9 @@ mod tests {
     fn failed_checkout_keeps_a_typed_display_error_and_releases_the_lease() {
         let source = Arc::new(Source::default());
         let shared: SharedQueueSource = source.clone();
-        let error = checkout_or_release(&shared, "lease-1", CheckoutChoice::Worktree).unwrap_err();
+        let error =
+            checkout_or_release(&mut Aborting, &shared, "lease-1", CheckoutChoice::Worktree)
+                .unwrap_err();
         assert!(matches!(
             &error,
             CommandError::QueueCheckout(PickError::Failed(_))

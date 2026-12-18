@@ -863,7 +863,7 @@ fn a_commit_immediately_after_worktree_add_is_never_claimed_as_the_creation_base
     let f = fixture(&s, false, false);
     let plain = GitEngine::with_env(f.env.clone());
     let web = &f.pin.bindings[1].host_root;
-    let tree = plain.worktree_path_named(web, "demo").unwrap();
+    let tree = plain.worktree_path_by_name(web, "awman-demo").unwrap();
     let original = plain.head_sha(web).unwrap();
     let real = s
         .command("sh")
@@ -873,7 +873,8 @@ fn a_commit_immediately_after_worktree_add_is_never_claimed_as_the_creation_base
     let bin = s.work().join("concurrent-bin");
     std::fs::create_dir_all(&bin).unwrap();
     // Commit after Git allocated the checkout but before awman observes it.
-    // The creation base must be captured before this writer can run.
+    // Exclusive allocation must refuse this moved checkout without deleting
+    // the other writer's commit or claiming it as this run's creation base.
     std::fs::write(bin.join("git"), format!(
         "#!/bin/sh\n'{real}' \"$@\"\nrc=$?\ncase \" $* \" in\n *\" worktree add \"*'{tree}'*) if [ $rc -eq 0 ]; then '{real}' -C '{tree}' -c user.name=Concurrent -c user.email=concurrent@example.test commit --allow-empty -m concurrent >/dev/null || exit 1; fi;;\nesac\nexit $rc\n",
         real = real.trim(), tree = tree.display(),
@@ -907,19 +908,26 @@ fn a_commit_immediately_after_worktree_add_is_never_claimed_as_the_creation_base
     .and_then(ProjectWorktreePlan::lease)
     .unwrap();
     let mut sink = Sink::default();
-    let c = prepare_all(
+    let error = prepare_all(
         &mut set,
         &plain,
         &f.pin.primary_binding().host_root,
         &mut sink,
     )
-    .unwrap();
-    assert_eq!(c[1].base.as_deref(), Some(original.as_str()));
-    assert_ne!(plain.head_sha(&c[1].run_checkout).unwrap(), original);
-    let out = set.finalize_secondaries(&mut sink);
-    assert!(out.removed.is_empty());
-    assert!(out.retained[0].ahead && !out.retained[0].dirty);
-    assert!(tree.exists());
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("did not check out branch"),
+        "{error}"
+    );
+    assert!(plain.branch_exists(web, "awman/demo"));
+    let retained_head = s
+        .command("git")
+        .args(["rev-parse", "awman/demo"])
+        .current_dir(web)
+        .run()
+        .stdout_text();
+    assert_ne!(retained_head.trim(), original);
+    assert!(!tree.exists());
 }
 
 #[test]
@@ -1185,13 +1193,10 @@ fn resume_refuses_a_secondary_on_another_branch_and_a_stale_branch_is_announced(
         &mut sink,
     )
     .unwrap();
-    assert!(
-        sink.0
-            .iter()
-            .any(|m| m.contains("repository 'web': branch") && m.contains("already exists")),
-        "{:?}",
-        sink.0
-    );
+    assert_eq!(c[1].branch, "awman/demo-2");
+    assert_eq!(c[0].branch, c[1].branch);
+    assert_eq!(c[1].run_checkout.file_name().unwrap(), "awman-demo-2");
+    assert!(git.branch_exists(&f.pin.bindings[1].host_root, &branch));
     // The user switches the web checkout to another branch, then resumes.
     s.command("git")
         .args(["switch", "-q", "-c", "hotfix"])

@@ -33,8 +33,8 @@ pub use flow::{
     WorkflowPrerequisiteFlowOptions, ACQUIRE_TRUST_NAME,
 };
 pub use frontend::{
-    GapChoice, IdentityChoice, IdentityPersist, PrerequisiteReportNext, SshChoice, TokenConsent,
-    TokenSourceChoice, ToolChoice, WorkflowPrerequisiteFrontend,
+    GapChoice, IdentityChoice, IdentityPersist, NamingReviewFrontend, PrerequisiteReportNext,
+    SshChoice, TokenConsent, TokenSourceChoice, ToolChoice, WorkflowPrerequisiteFrontend,
 };
 pub use scope::{DirectoryIdentity, PrerequisiteScope};
 pub use task_policy::{

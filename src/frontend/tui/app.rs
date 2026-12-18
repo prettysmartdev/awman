@@ -1079,6 +1079,12 @@ impl App {
                     self.terminal_op = Some(TerminalOp::Restore);
                     return;
                 }
+                // Every round (first open, after a commit, reopen from the
+                // review) restores Layer 2's echoed cursor; a round that
+                // follows a commit replaces the modal still on screen.
+                DialogRequest::NamingEditor(request) => Dialog::NamingEditor(
+                    crate::frontend::tui::dialogs::NamingEditorState::new(request),
+                ),
                 DialogRequest::MultilineInput {
                     title,
                     prompt,

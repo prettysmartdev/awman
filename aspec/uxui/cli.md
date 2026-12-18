@@ -315,6 +315,79 @@ An omitted creation team does not affect reads. A configured invalid team UUID
 is a configuration error for every command, consistently with validation of
 other configured values; it must be removed or corrected before use.
 
+## Generated branch and worktree names
+
+Normative rules are in `aspec/architecture/design.md`, "Repository checkout
+naming" and "Workflow prerequisite lifecycle"; this is their user-visible
+surface.
+
+- **Readable by default.** Every branch and worktree folder awman generates is
+  named after the work: the public identifier and title of the work item
+  (`awman/ENG-123-some-issue-name`), else the workflow file's name, else a
+  plain word (`work-item`, `workflow`, `session`). Names never contain a UUID,
+  run ID, internal key or hash, and never the project's name. All repositories
+  of a named project are suggested the same name.
+- **Leaf, not path.** Worktrees stay under
+  `~/.awman/worktrees/<repo-key>/<name>`. Only the final folder follows the
+  naming rule; `<repo-key>` keeps its internal hash, and output may show the
+  full path. A `/` in the branch is never a nested folder: `connor/ENG-123-fix`
+  is checked out in `connor-ENG-123-fix`.
+- **Settings.** Three ordinary settings, valid in global, project and repo
+  configuration with the usual precedence, provenance, `config set`/`unset`
+  and project-editor behavior; there are no dedicated flags.
+
+  | Key | Default | Values |
+  |---|---|---|
+  | `worktree.naming.prefix` | `awman` | text; empty means no prefix and no prefix separator |
+  | `worktree.naming.prefixSeparator` | `/` | `/`, `.`, `-`, `_` |
+  | `worktree.naming.partSeparator` | `-` | `-`, `_`, `.` |
+
+  | Prefix | Prefix separator | Part separator | Name |
+  |---|---|---|---|
+  | `connor` | `.` | `-` | `connor.ENG-123-some-issue-name` |
+  | `connor` | `/` | `_` | `connor/ENG-123_some_issue_name` |
+
+  Enter the prefix and its separator separately (`connor` and `/`, not
+  `connor/`). A prefix ending in a separator, or any other invalid value, fails
+  before anything is created with a message naming the key and the layer that
+  supplied it; awman never repairs the value or falls back to `awman`. Unsetting
+  a key inherits the next layer; an empty prefix is a value.
+- **Review before anything happens.** When an interactive workflow will create
+  branches or worktrees, the initial prerequisite review always appears, also
+  with no unmet prerequisite, and lists the branch and worktree name for every
+  repository. Its actions are Enter (satisfy the prerequisites, or start, with
+  the names as shown), `n to edit branch/worktree names`, and cancel. Nothing
+  is written, built, committed or created until the review is accepted.
+- **One editor.** `n` opens a single scrollable list of every repository with
+  its branch field, worktree field and read-only destination. Up/Down move
+  between fields, Enter edits the selected field with its text prefilled, Enter
+  again commits it, Esc cancels that edit, and Done/Back (or Esc) returns to
+  the review, which shows the changed names. Reopening keeps the edits and the
+  position. Editing a branch updates that repository's suggested worktree name
+  until the worktree name is edited itself. Typed values are used exactly as
+  entered or refused with a message for that field and repository; they are not
+  slugified or prefixed. The TUI, the local CLI and the relayed CLI provide the
+  same editor; none asks one question per name.
+- **Labels.** A branch given with `--branch` and a pull request's own head
+  branch are shown as given and are not editable; a reused worktree is labelled
+  as existing. A workflow's `checkout_create_branch` value is likewise used as
+  written.
+- **Collisions.** A name already used by another branch, worktree or folder is
+  shown as a warning naming what it conflicts with, and the field already holds
+  a free alternative with a numeric suffix (`…-2`, `…-3`). A conflict that
+  appears later returns to the same review with the draft kept. awman never
+  reuses, resets or overwrites the other branch or folder.
+- **Unattended runs.** `--headless`, `--json`, the API, queue, squad and worker
+  routes never show the review. They take the name, or the next free numeric
+  suffix, and report the branch and path they used. `--check-prerequisites`
+  lists the planned names and changes nothing.
+- **Resume.** A run resumes the branch and worktree it was given, whatever the
+  work item's title, the project's name or the naming settings are now.
+- **Earlier versions.** Branches and worktrees created under earlier naming
+  are left as they are and are not found, migrated or resumed automatically.
+  Open them with the session selectors below (`--branch <branch>` or
+  `--worktree <name-or-path>`).
+
 ## Session worktree selectors
 
 The two single-agent session commands (interactive chat and the one-shot
@@ -333,10 +406,14 @@ checkout:
 - The pull-request selector (a number, a github.com pull-request URL, or
   `owner/repo#N`) picks a worktree for a GitHub pull request. A
   same-repository PR uses its head branch like the branch selector; a fork or
-  deleted-head PR uses a local `pr/<N>` branch from `refs/pull/<N>/head` and
-  warns that pushes to `origin` will not update the PR.
+  deleted-head PR uses a generated local branch from `refs/pull/<N>/head`
+  (`awman/pr-<N>-<title>` with the default naming settings) and warns that
+  pushes to `origin` will not update the PR.
 - The existing-worktree selector (a name or a path) reuses an existing linked
   worktree of this repository. It never fetches, checks out, merges or creates.
+  A name is the exact folder name under the repository's worktree directory;
+  no alternative or historical spelling is tried. Together with the branch
+  selector it is the way to open work created under earlier naming.
 
 The selectors are catalogued for the CLI and TUI only; every other frontend
 refuses them with the standard "not available" error. The workflow command's
@@ -363,8 +440,16 @@ the user chose an SSH command in their environment or global config); and is
 bounded by a timeout. The pull-request lookup always names the `github.com`
 host explicitly.
 
-Created worktrees live under `~/.awman/worktrees/<repo-key>/` as `br-<branch>`
-(with a hash suffix when the branch name had to be sanitised) or `pr-<N>`.
+Created worktrees live under `~/.awman/worktrees/<repo-key>/` in a folder named by
+[Generated branch and worktree names](#generated-branch-and-worktree-names): the
+branch's readable form for the branch selector, and the pull request's number and
+title for the pull-request selector, with a numeric suffix when that folder name is
+taken. A branch already checked out in a worktree is found through Git's worktree
+registration, not through the folder name. When an interactive session will create
+a worktree, a synthesized pull-request branch or auxiliary project worktrees, the
+same naming review and editor are shown first; a requested branch and a
+same-repository pull-request head stay as given. Reusing an existing worktree asks
+nothing.
 They are retained: the commands report `Worktree kept at <path> (<branch>).`
 on exit and never merge, delete or prune. In a named project, a launch that fails
 or is cancelled before a container starts removes the clean, unused worktrees it
@@ -380,7 +465,8 @@ approval or automatic progression. Interactive frontends share the same command
 prompts and safe dismissal defaults; unattended frontends use policy and explicit
 inputs. Remote clients cannot widen the operator's credential ceiling without a
 global opt-in. Check-only output exits 0 only when every check is satisfied,
-otherwise 1 (including unknown checks). Summary Enter continues to the questions
+otherwise 1 (including unknown checks). Summary Enter continues to the questions,
+`n` opens the branch/worktree name editor when the run will create checkouts,
 and Esc or Ctrl-C cancels. Prerequisite answers use ordered numeric keys, then
 letters for longer lists. Invalid credential inputs, refused widening and unresolved fail policies
 use exit 2; explicit abort uses 130. Per-command syntax belongs in the generated
@@ -807,6 +893,15 @@ body. Source failures are shown once above the candidates. Before an isolated
 project workflow creates worktrees, every bound repository receives its own Git
 status decision, with the repository path shown in the prompt.
 
+The review's names overview has one entry per repository, in binding order with
+the primary first: repository label, branch, worktree folder name and, on
+request or where width allows, the full destination path. It is always visible,
+never folded into the satisfied checks. In the editor the selected field is
+marked, long values scroll horizontally while edited and are shown in full for
+the selected field, warnings and errors stay attached to their field, and the
+key hints (move, edit, Done/Back, cancel) stay pinned below the scrolling list
+in narrow and short terminals.
+
 ### Workflows in a named project
 
 Normative behaviour is in `aspec/architecture/design.md`, "Workflows in a named
@@ -856,6 +951,11 @@ project"; this is its user-visible surface.
   any secondary checkout says so in its final status line as well.
 - **Cancellation** never publishes any repository and lists the checkouts it
   kept, including when an interrupted cancellation is finished later.
+- **Names.** Every bound repository is suggested the same readable name; the
+  project's name is never part of it. Each repository's branch and worktree
+  name can be changed independently in the initial review, and a conflict in
+  any repository, including a secondary only, is shown with a suffixed
+  suggestion that is free in all of them.
 - **One invocation per run.** A second invocation for a run whose worktrees
   are in use fails with `workflow_run_in_progress` before preparing anything.
   Recreate discards the run's existing worktrees and branches in every bound

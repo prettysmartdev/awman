@@ -141,6 +141,24 @@ This window shows command progress, build output, and awman's messages. It is se
 
 Awman's own messages appear in a collapsed line at the bottom of the execution window. Press **l** while the window is focused to expand or collapse the full log. Agent output appears in the container window. If a command crashes, the status log points to `~/.awman/panic.log` for the backtrace.
 
+### Reviewing branch and worktree names
+
+When a command is about to create a branch and worktree, the TUI opens a review dialog before anything is written, built or created. A **Branch and worktree names** block comes first, ahead of any prerequisite checks, even when every check is satisfied. It lists each repository (the primary one is marked) with its branch, worktree folder and destination path; long values wrap rather than being cut off. Values you changed are tagged `edited`, and names that are fixed show why: `explicit` (given with `--branch`), `pull request head`, or `reused`. A taken name shows a yellow `!` warning that says what it conflicts with, with the free alternative already filled in.
+
+Press **Enter** to accept every name as shown, **n** to edit branch/worktree names, or **Esc** to cancel. The editor is a single list over all repositories:
+
+| Key | Action |
+|---|---|
+| **↑ / ↓**, **j / k** | Move between Branch and Worktree fields, across repositories |
+| **PgUp / PgDn** | Move ten fields |
+| **Home / End** | First or last field |
+| **Enter** | Edit the selected field (its text is filled in); **Enter** again saves it |
+| **Esc** (while editing) | Discard that edit |
+| **d** or **Esc** (not editing) | Return to the review, which shows the changes |
+| **Ctrl+C** | Cancel the command |
+
+Read-only fields can be selected and say why they cannot be edited. A value awman refuses is marked with an error on that field, and the editor stays open for you to correct it. The editor works down to small terminals; a footer says how many names need attention. See [Branch and worktree names](05-workflows.md#branch-and-worktree-names) for the rules, and [Configuration](07-configuration.md#branch-and-worktree-names) for the prefix and separator settings.
+
 ---
 
 ## The container window
@@ -781,6 +799,8 @@ Closing a project's last tab keeps the project in an empty state, which lists th
 
 awman remembers the selected project for the next time you start it in the same place, but it does not reopen tabs.
 
+When a workflow or session in a project creates worktrees, one [names review](#reviewing-branch-and-worktree-names) covers every repository, and one editor edits any of them. Each repository gets the same suggested name, and the project's name is never part of it. The prefix and separators come from the primary repository's config (or the project's own with project-owned setup); sibling repositories' settings are not consulted. See [Precedence in a named project](07-configuration.md#precedence-in-a-named-project).
+
 A project that [needs approval](07-configuration.md#editing-and-approving-a-project), or whose `config.json` is missing or unreadable, is marked `!` and cannot run until you fix it. If one of its repositories has moved or disappeared, new tabs and commands fail with an error naming it. awman never falls back to Default for a broken project.
 
 The TUI can create, select, review, edit, approve and delete projects. See
@@ -929,6 +949,8 @@ An action that isn't available is greyed out with the reason, and its arrow does
 | Lightweight step-confirm | **Enter** | Advance to next step |
 | Lightweight step-confirm | **Esc** | Pause workflow |
 | Lightweight step-confirm | **Ctrl+W** | Open full control board |
+| Names review | **Enter** / **n** / **Esc** | Accept the names / open the names editor / cancel |
+| Names editor | **↑ ↓**, **Enter**, **d**, **Esc** | Move, edit and save a field, return to the review, discard an edit |
 
 ---
 

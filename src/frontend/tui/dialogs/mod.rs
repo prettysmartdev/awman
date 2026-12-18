@@ -104,6 +104,9 @@ pub enum Dialog {
         dismiss_label: String,
     },
     Review(ReviewState),
+    /// The unified branch/worktree name editor (WI 0172): every repository's
+    /// fields in one scrollable list, one field edited inline at a time.
+    NamingEditor(NamingEditorState),
     /// Unrecoverable startup error (e.g. an invalid `runtime:` value in the
     /// global config). The only action is quitting: Enter, Esc, and Ctrl-C
     /// all exit the TUI.
@@ -442,5 +445,122 @@ impl std::ops::Deref for ReviewState {
 impl std::ops::DerefMut for ReviewState {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.request
+    }
+}
+
+/// State for [`Dialog::NamingEditor`]. The draft, its validity and every
+/// suggestion are Layer 2's (`request`); this holds only where the user is:
+/// the selected field, the first visible list row and the in-progress text
+/// of the one field being edited.
+///
+/// `scroll` is a `Cell` because only the renderer knows how many rows each
+/// repository takes: it moves the window to keep the selection on screen,
+/// and the position is echoed back to Layer 2 with every answer so that
+/// reopening the editor restores it.
+pub struct NamingEditorState {
+    pub request: NamingEditorRequest,
+    pub row: usize,
+    pub field: NamingFieldKind,
+    pub scroll: std::cell::Cell<usize>,
+    pub page_rows: std::cell::Cell<usize>,
+    pub inspecting: bool,
+    /// The field being edited, prefilled from the draft. `None` while
+    /// browsing.
+    pub editor: Option<TextEdit>,
+    /// A field was committed and Layer 2 has not re-issued the editor yet:
+    /// the modal stays on screen (no close/reopen flicker) but takes no
+    /// input, and Esc only closes it locally.
+    pub awaiting: bool,
+}
+
+use crate::data::naming_review::{
+    NamingEdit, NamingEditorAction, NamingEditorCursor, NamingEditorRequest, NamingField,
+    NamingFieldKind,
+};
+
+impl NamingEditorState {
+    pub fn new(request: NamingEditorRequest) -> Self {
+        let row = request
+            .cursor
+            .row
+            .min(request.review.rows.len().saturating_sub(1));
+        Self {
+            row,
+            field: request.cursor.field,
+            scroll: std::cell::Cell::new(request.cursor.scroll),
+            page_rows: std::cell::Cell::new(1),
+            inspecting: request.cursor.inspecting,
+            editor: None,
+            awaiting: false,
+            request,
+        }
+    }
+
+    /// The cursor to echo back: the selection and the visible window.
+    pub fn cursor(&self) -> NamingEditorCursor {
+        NamingEditorCursor {
+            row: self.row,
+            field: self.field,
+            scroll: self.scroll.get(),
+            inspecting: self.inspecting,
+        }
+    }
+
+    pub fn selected(&self) -> Option<&NamingField> {
+        self.request.field_at(&self.cursor())
+    }
+
+    /// Move the selection `steps` fields through every repository's branch
+    /// then worktree, stopping at either end.
+    pub fn move_selection(&mut self, steps: i32) {
+        let count = self.request.review.rows.len() * 2;
+        if count == 0 {
+            return;
+        }
+        let index = self.row * 2 + usize::from(self.field == NamingFieldKind::Worktree);
+        let target = if steps < 0 {
+            index.saturating_sub(steps.unsigned_abs() as usize)
+        } else {
+            (index + steps as usize).min(count - 1)
+        };
+        self.inspecting = false;
+        self.row = target / 2;
+        self.field = if target % 2 == 0 {
+            NamingFieldKind::Branch
+        } else {
+            NamingFieldKind::Worktree
+        };
+    }
+
+    /// Start editing the selected field when it is editable: prefilled with
+    /// Layer 2's available alternative when the value has an error and one
+    /// was offered, otherwise with the value; the text cursor at the end.
+    pub fn begin_edit(&mut self) -> bool {
+        let Some(field) = self.selected().filter(|field| field.editable) else {
+            return false;
+        };
+        let text = match (&field.error, &field.suggestion) {
+            (Some(_), Some(suggestion)) => suggestion.clone(),
+            _ => field.value.clone(),
+        };
+        let mut editor = TextEdit::new(false);
+        editor.set_text(&text);
+        self.inspecting = false;
+        self.editor = Some(editor);
+        true
+    }
+
+    /// The answer for Enter while editing: the typed text, verbatim.
+    pub fn commit(&self) -> Option<NamingEditorAction> {
+        let editor = self.editor.as_ref()?;
+        let row = self.request.review.rows.get(self.row)?;
+        Some(NamingEditorAction::Commit {
+            edit: NamingEdit {
+                row: row.id.clone(),
+                field: self.field,
+                value: editor.text.clone(),
+            },
+            cursor: self.cursor(),
+        })
     }
 }

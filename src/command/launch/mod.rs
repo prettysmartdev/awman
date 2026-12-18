@@ -61,7 +61,11 @@ use crate::data::session::Session;
 /// implementation per surface serves both `chat` and `exec prompt`, so the
 /// two commands present identically everywhere.
 pub trait SessionLaunchFrontend:
-    LaunchReportFrontend + crate::engine::acp::AcpFrontend + Send + Sync
+    LaunchReportFrontend
+    + crate::command::commands::workflow_prerequisites::NamingReviewFrontend
+    + crate::engine::acp::AcpFrontend
+    + Send
+    + Sync
 {
     /// The linked worktree the launch runs in.
     fn report_session_worktree(&mut self, _path: &std::path::Path, _branch: Option<&str>) {}

@@ -7,13 +7,13 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
-use crate::data::checkout_paths::WorktreePaths;
 use crate::data::error::DataError;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::session::GitRootResolver;
 use crate::engine::error::{EngineError, MergeFailedDetail};
 
 pub mod auth_classify;
+pub mod checkout_allocation;
 mod command_result;
 pub mod credential_socket;
 pub mod frontend;
@@ -26,6 +26,10 @@ pub mod remote_push;
 mod session_worktree;
 pub mod transport;
 
+pub use checkout_allocation::{
+    BranchMode, CheckoutCreateError, CheckoutNameProbe, CreatedCheckout, NameConflict,
+    ALLOCATION_RACE_RETRIES,
+};
 pub use frontend::{GitCommand, GitFrontend};
 pub use session_worktree::{FetchLocalOutcome, WorktreeChanges, WorktreeEntry, WorktreeUpdate};
 
@@ -645,18 +649,6 @@ impl GitEngine {
         let mut summary = build_summary(&porcelain, &numstat, &untracked_lines);
         summary.branch = branch;
         Ok(summary)
-    }
-
-    /// Canonical work-item directory under the hashed repository key.
-    pub fn worktree_path(&self, git_root: &Path, work_item: u32) -> Result<PathBuf, EngineError> {
-        let paths = WorktreePaths::from_env(self.env()).map_err(EngineError::Data)?;
-        Ok(paths.for_work_item(&canonical_or_given(git_root), work_item))
-    }
-
-    /// Canonical named-workflow directory under the hashed repository key.
-    pub fn worktree_path_named(&self, git_root: &Path, name: &str) -> Result<PathBuf, EngineError> {
-        let paths = WorktreePaths::from_env(self.env()).map_err(EngineError::Data)?;
-        Ok(paths.for_workflow(&canonical_or_given(git_root), name))
     }
 
     /// Paths of every worktree of `git_root` (including the main checkout,

@@ -45,5 +45,21 @@
   {
     "kind": "mount_scope",
     "value": "mount_current_dir_only"
+  },
+  {
+    "kind": "naming_editor",
+    "value": {
+      "action": "commit",
+      "edit": {
+        "row": "b-2",
+        "field": "branch",
+        "value": "my-branch-2"
+      },
+      "cursor": {
+        "row": 1,
+        "field": "branch",
+        "scroll": 0
+      }
+    }
   }
 ]

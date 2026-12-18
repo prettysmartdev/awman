@@ -1942,6 +1942,10 @@ impl AcpFrontend for ApiDispatchFrontend {
 }
 
 /// One prompted-session surface for `chat` and `exec prompt` over the API.
+impl crate::command::commands::workflow_prerequisites::NamingReviewFrontend
+    for ApiDispatchFrontend
+{
+}
 impl crate::command::launch::SessionLaunchFrontend for ApiDispatchFrontend {}
 
 /// Launch reports for every API command that starts an agent.
@@ -2039,13 +2043,13 @@ impl crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFront
         &mut self,
         report: &crate::data::workflow_prerequisites::WorkflowPrerequisiteReport,
         _next: crate::command::commands::workflow_prerequisites::PrerequisiteReportNext,
-    ) -> Result<(), CommandError> {
+    ) -> Result<crate::data::naming_review::PrerequisiteReviewDecision, CommandError> {
         self.event_bus.emit(EventPayload::WorkflowPrerequisites {
             phase: report.phase,
             report: report.clone(),
         });
         self.flush_prerequisite_messages();
-        Ok(())
+        Ok(crate::data::naming_review::PrerequisiteReviewDecision::Continue)
     }
 
     fn report_workflow_prerequisites_recheck(

@@ -297,5 +297,59 @@
     "gated_keys": [],
     "candidates": false,
     "dismiss_label": "Continue"
+  },
+  {
+    "kind": "naming_editor",
+    "title": "Edit branch and worktree names",
+    "review": {
+      "rows": [
+        {
+          "id": "b-1",
+          "repository": "bar",
+          "is_primary": true,
+          "branch": {
+            "value": "awman/ENV-123-some-issue-name-2",
+            "origin": "generated",
+            "editable": true,
+            "warning": "branch awman/ENV-123-some-issue-name already exists in bar; suggesting awman/ENV-123-some-issue-name-2"
+          },
+          "worktree": {
+            "value": "ENV-123-some-issue-name-2",
+            "origin": "generated",
+            "editable": true
+          },
+          "parent": "/home/u/.awman/worktrees/bar-1a2b3c4d",
+          "destination": "/home/u/.awman/worktrees/bar-1a2b3c4d/ENV-123-some-issue-name-2"
+        },
+        {
+          "id": "b-2",
+          "repository": "baz",
+          "is_primary": false,
+          "branch": {
+            "value": "my-branch",
+            "origin": "edited",
+            "editable": true,
+            "error": "branch my-branch already exists in baz",
+            "suggestion": "my-branch-2"
+          },
+          "worktree": {
+            "value": "my-branch",
+            "origin": "edited",
+            "editable": true
+          },
+          "parent": "/home/u/.awman/worktrees/baz-5e6f7a8b",
+          "destination": "/home/u/.awman/worktrees/baz-5e6f7a8b/my-branch"
+        }
+      ],
+      "editable": true,
+      "has_errors": true
+    },
+    "cursor": {
+      "row": 1,
+      "field": "worktree",
+      "scroll": 3
+    },
+    "hints": "↑/↓ move · Enter edit · d Done · Esc back to review",
+    "done_label": "Done"
   }
 ]

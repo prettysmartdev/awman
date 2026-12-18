@@ -79,6 +79,7 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
             dismiss_label,
         } => misc::render_custom(title, body, keys, dismiss_label, area, frame),
         dialogs::Dialog::Review(state) => review::render_review(state, area, frame),
+        dialogs::Dialog::NamingEditor(state) => naming::render_naming_editor(state, area, frame),
         dialogs::Dialog::FatalError { title, body } => {
             misc::render_fatal_error(title, body, area, frame)
         }
@@ -88,6 +89,7 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
 
 pub(super) mod input;
 mod misc;
+mod naming;
 mod queue;
 mod review;
 mod squad;

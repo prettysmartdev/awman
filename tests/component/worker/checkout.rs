@@ -144,3 +144,46 @@ fn lease_clone_auth_failure_keeps_operation_remote_and_stable_auth_class() {
     assert!(!format!("{:?}", sink.all()).contains(secret));
     workspace.remove().unwrap();
 }
+
+#[test]
+fn worker_rehome_uses_public_item_facts_and_records_the_suffix_for_retry() {
+    use awman::command::commands::checkout_naming::{
+        allocate_unattended, worker_rehome_inputs, CheckoutStarts,
+    };
+    use awman::data::naming_review::NamingRowId;
+    use awman::data::session::{Session, SessionOpenOptions};
+    let s = support::sandbox(
+        "worker::checkout::worker_rehome_uses_public_item_facts_and_records_the_suffix_for_retry",
+    );
+    let repo = RepoBuilder::new(&s, "app").file("README", "hello").init();
+    let env = support::env_snapshot(&s);
+    let session = Session::open_at_git_root(
+        repo.path().into(),
+        repo.path().into(),
+        SessionOpenOptions {
+            env: Some(env.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let git = GitEngine::with_env(env.clone());
+    let mut item = awman_wsp::conformance::work_item("ENV-123");
+    item.title = "Some issue name".into();
+    repo.git(&["branch", "awman/ENV-123-some-issue-name"]);
+    let head = git.head_sha(repo.path()).unwrap();
+    let starts = CheckoutStarts(vec![(NamingRowId("default".into()), head)]);
+    let input =
+        worker_rehome_inputs(&session, &item, "cmd_0123456789abcdef0123456789abcdef").unwrap();
+    let first = allocate_unattended(&git, &env, input, &starts, &mut RecordingMessageSink::new())
+        .unwrap()
+        .remove(0);
+    assert_eq!(first.branch, "awman/ENV-123-some-issue-name-2");
+    assert_eq!(first.leaf, "awman-ENV-123-some-issue-name-2");
+    item.title = "Renamed title".into();
+    let retry =
+        worker_rehome_inputs(&session, &item, "cmd_0123456789abcdef0123456789abcdef").unwrap();
+    let resumed = allocate_unattended(&git, &env, retry, &starts, &mut RecordingMessageSink::new())
+        .unwrap()
+        .remove(0);
+    assert_eq!(resumed, first);
+}

@@ -74,6 +74,12 @@ pub enum DialogRequest {
     /// has been read in full, and for every question whose body can outgrow
     /// the terminal (workflow prerequisites, `config migrate`).
     Review(ReviewRequest),
+    /// The unified branch/worktree name editor (WI 0172): every
+    /// repository's branch and worktree leaf in one arrow-navigable,
+    /// scrollable list. Answered `NamingEditor(action)`, `Dismissed`
+    /// (= Done at the request's cursor) or `Interrupted` (Ctrl-C cancels the
+    /// command). Esc while editing a field is handled by the frontend.
+    NamingEditor(crate::data::naming_review::NamingEditorRequest),
 }
 
 /// A dialog response returned from the event loop to the command thread.
@@ -105,6 +111,8 @@ pub enum DialogResponse {
     Workflow(WorkflowChoice),
     /// The answer to a `MountScope` question: one of its prompt's values.
     MountScope(MountScopeDecision),
+    /// The answer to a `NamingEditor` request.
+    NamingEditor(crate::data::naming_review::NamingEditorAction),
 }
 
 /// How much of the repository a launch below the Git root mounts.
@@ -338,6 +346,7 @@ impl DialogRequest {
             Self::ConfigShow { .. } => "config_show",
             Self::Custom { .. } => "custom",
             Self::Review(_) => "review",
+            Self::NamingEditor(_) => "naming_editor",
         }
     }
     /// Validates the answer shape and the set of choices offered by this request.
@@ -382,6 +391,10 @@ impl DialogRequest {
             Self::MountScope(state) => {
                 matches!(response, R::MountScope(d) if state.prompt.choices.iter().any(|c| c.value == *d))
                     || matches!(response, R::Cancel | R::Dismissed)
+            }
+            Self::NamingEditor(editor) => {
+                matches!(response, R::NamingEditor(action) if editor.accepts(action))
+                    || matches!(response, R::Dismissed)
             }
         }
     }
@@ -449,6 +462,7 @@ impl DialogResponse {
             Self::ConfigEdit(_) => "config_edit",
             Self::Workflow(_) => "workflow",
             Self::MountScope(_) => "mount_scope",
+            Self::NamingEditor(_) => "naming_editor",
         }
     }
 }
@@ -475,6 +489,7 @@ mod fixture_tests {
         "config_show",
         "custom",
         "review",
+        "naming_editor",
     ];
 
     /// Every answer kind; see [`REQUEST_KINDS`].
@@ -491,6 +506,7 @@ mod fixture_tests {
         "config_edit",
         "workflow",
         "mount_scope",
+        "naming_editor",
     ];
 
     /// A new variant breaks this match until it is added to the lists.
@@ -509,7 +525,8 @@ mod fixture_tests {
             | DialogRequest::MountScope(_)
             | DialogRequest::ConfigShow { .. }
             | DialogRequest::Custom { .. }
-            | DialogRequest::Review(_) => {}
+            | DialogRequest::Review(_)
+            | DialogRequest::NamingEditor(_) => {}
         }
         match response {
             DialogResponse::Interrupted
@@ -523,7 +540,8 @@ mod fixture_tests {
             | DialogResponse::Dismissed
             | DialogResponse::ConfigEdit(_)
             | DialogResponse::Workflow(_)
-            | DialogResponse::MountScope(_) => {}
+            | DialogResponse::MountScope(_)
+            | DialogResponse::NamingEditor(_) => {}
         }
     }
 

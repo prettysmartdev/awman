@@ -326,6 +326,7 @@ impl WorkflowPrerequisiteReport {
             checks,
             advisories: needs.advisories.clone(),
             notes: self.notes.clone(),
+            naming: self.naming.clone(),
         }
     }
 
@@ -373,6 +374,10 @@ impl WorkflowPrerequisiteReport {
                 .map(|a| format!("Advisory ({}): {}", a.step.kind.label(), a.message)),
         );
         lines.extend(self.notes.iter().cloned());
+        // The names this run will create, never folded into the checks.
+        if let Some(naming) = &self.naming {
+            lines.extend(naming.render_lines());
+        }
         lines.push(self.summary_line());
         lines
     }

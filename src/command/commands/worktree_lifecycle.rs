@@ -14,7 +14,7 @@ use crate::command::error::CommandError;
 use crate::command::project::worktree_guard::{CreatedWorktree, PrelaunchWorktreeGuard};
 use crate::data::config::worktree::{OnDirtyMergeTarget, OnMergeFailure};
 use crate::data::merge_fix_prompt::has_conflict_markers;
-use crate::data::message::{MessageLevel, UserMessage};
+use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::project::worktree_guard::{PrelaunchWorktree, WorktreeAdoptions, WorktreeOrigin};
 use crate::engine::error::{EngineError, MergeFailedDetail};
 use crate::engine::git::{squash_commit_message, GitEngine, GitFrontend};
@@ -332,6 +332,9 @@ pub struct WorktreeLifecycle {
     git_root: PathBuf,
     worktree_path: PathBuf,
     branch: String,
+    naming: super::checkout_naming::CheckoutNamePlan,
+    /// Unattended unless a person reviewed the names (WI 0172).
+    allocation_mode: super::checkout_naming::AllocationMode,
     /// Set when the last preparation added the worktree (it did not reuse one).
     created: Option<CreatedWorktree>,
     /// The source checkout's uncommitted files were already reviewed for
@@ -379,125 +382,134 @@ impl WorktreeLifecycle {
         self.created.as_ref()
     }
 
-    /// What an `exec workflow` run names its worktree and branch after.
-    ///
-    /// The three cases used to be a four-armed `if`/`else` in
-    /// `exec_workflow`, with `for_workflow`/`for_work_item` called from each
-    /// arm and the same error message written out three times
-    /// (WI 0114 F-51). Naming is a property of the run, so it is decided here,
-    /// once, and `open` is called once.
-    pub fn name_for(
-        work_item: Option<&crate::command::work_item::ResolvedWorkItem>,
-        workflow_path: &Path,
-    ) -> WorktreeName {
-        if let Some(item) = work_item {
-            if item.is_local() {
-                return match item.number {
-                    Some(number)
-                        if item.key == crate::command::work_item::local_work_item_key(number) =>
-                    {
-                        WorktreeName::WorkItem(number)
-                    }
-                    Some(_) => {
-                        WorktreeName::Workflow(crate::data::checkout_paths::remote_worktree_name(
-                            item.slug.as_deref(),
-                            &item.key,
-                        ))
-                    }
-                    None => WorktreeName::Workflow(item.key.clone()),
-                };
-            }
-            if let crate::command::work_item::WorkItemOrigin::Remote { provider, .. } = &item.origin
-            {
-                if provider == "github" {
-                    if let Some(number) = item.number {
-                        let name =
-                            crate::data::checkout_paths::github_worktree_name(number, &item.title);
-                        return WorktreeName::GithubIssue(name);
-                    }
-                }
-            }
-            return WorktreeName::Workflow(crate::data::checkout_paths::remote_worktree_name(
-                item.slug.as_deref(),
-                &item.key,
+    /// Plan a checkout without creating or adopting any repository resources.
+    pub fn plan(
+        git_engine: Arc<GitEngine>,
+        inputs: super::checkout_naming::CheckoutNameInputs,
+    ) -> Result<Self, CommandError> {
+        let plan =
+            super::checkout_naming::CheckoutNamePlan::plan(&git_engine, git_engine.env(), inputs)?;
+        Self::from_plan(git_engine, plan)
+    }
+
+    fn from_plan(
+        git_engine: Arc<GitEngine>,
+        naming: super::checkout_naming::CheckoutNamePlan,
+    ) -> Result<Self, CommandError> {
+        let row = naming
+            .rows
+            .first()
+            .ok_or_else(|| CommandError::Other("checkout plan has no repository".into()))?;
+        let leaf = crate::data::checkout_paths::WorktreeLeaf::parse(&row.leaf.value)
+            .map_err(|e| CommandError::Other(e.to_string()))?;
+        Ok(Self {
+            git_root: row.repository.root.clone(),
+            worktree_path: git_engine.worktree_leaf_path(&row.repository.root, &leaf)?,
+            branch: row.branch.value.clone(),
+            naming,
+            git_engine,
+            created: None,
+            source_status_resolved: false,
+            project_recreation: Vec::new(),
+            allocation_mode: super::checkout_naming::AllocationMode::Unattended,
+            finalization: Default::default(),
+        })
+    }
+
+    pub fn from_allocation(
+        git: Arc<GitEngine>,
+        allocation: &crate::data::checkout_allocation::CheckoutAllocation,
+    ) -> Result<Self, CommandError> {
+        let mut inputs = super::checkout_naming::CheckoutNameInputs::workflow(
+            None,
+            Path::new("workflow"),
+            allocation.policy.clone(),
+        )
+        .single_repository(allocation.repo_root.clone());
+        inputs.owner = allocation.owner.clone();
+        inputs.repositories[0].binding = allocation.binding.clone();
+        inputs.repositories[0].row = crate::data::naming_review::NamingRowId(
+            allocation
+                .binding
+                .clone()
+                .unwrap_or_else(|| "default".into()),
+        );
+        let lifecycle = Self::plan(git, inputs)?;
+        if lifecycle.naming.rows[0].existing.as_ref() != Some(allocation) {
+            return Err(CommandError::Other("checkout allocation is missing or changed; use --branch or --worktree to open existing work".into()));
+        }
+        Ok(lifecycle)
+    }
+
+    pub fn naming_plan(&self) -> &super::checkout_naming::CheckoutNamePlan {
+        &self.naming
+    }
+
+    /// Install a reviewed draft before preparation. The repository and owner
+    /// are fixed by the invocation, never by an editor response.
+    pub fn apply_naming_plan(
+        &mut self,
+        plan: super::checkout_naming::CheckoutNamePlan,
+    ) -> Result<(), CommandError> {
+        if plan.inputs.owner != self.naming.inputs.owner
+            || plan.rows.len() != 1
+            || plan.rows[0].repository.root != self.git_root
+            || plan.inputs.policy != self.naming.inputs.policy
+        {
+            return Err(CommandError::Other(
+                "naming review changed its owner, policy or repository".into(),
             ));
         }
-        WorktreeName::Workflow(crate::data::checkout_paths::workflow_name_from_path(
-            workflow_path,
-        ))
+        plan.accept()?;
+        let recreation = self.project_recreation.clone();
+        let mode = self.allocation_mode;
+        *self = Self::from_plan(Arc::clone(&self.git_engine), plan)?;
+        self.project_recreation = recreation;
+        self.allocation_mode = mode;
+        Ok(())
     }
 
-    /// Open the lifecycle for a [`WorktreeName`].
-    pub fn open(
-        git_engine: Arc<GitEngine>,
-        git_root: PathBuf,
-        name: &WorktreeName,
-    ) -> Result<Self, CommandError> {
-        match name {
-            WorktreeName::Workflow(name) => Self::for_workflow(git_engine, git_root, name),
-            WorktreeName::WorkItem(number) => Self::for_work_item(git_engine, git_root, *number),
-            WorktreeName::GithubIssue(name) => {
-                let path = crate::data::checkout_paths::WorktreePaths::from_env(git_engine.env())?
-                    .named(
-                        &git_root
-                            .canonicalize()
-                            .map_err(|e| CommandError::Other(e.to_string()))?,
-                        name,
-                    );
-                Ok(Self {
-                    git_engine,
-                    git_root,
-                    worktree_path: path,
-                    branch: crate::data::checkout_paths::awman_branch_name(name),
-                    created: None,
-                    source_status_resolved: false,
-                    project_recreation: Vec::new(),
-                    finalization: Default::default(),
-                })
+    /// The names were reviewed by a person (WI 0172): allocate exactly the
+    /// accepted values, and return a collision as
+    /// [`CommandError::CheckoutNameConflict`] for correction instead of
+    /// choosing a suffix.
+    pub fn set_interactive_allocation(&mut self) {
+        self.allocation_mode = super::checkout_naming::AllocationMode::Interactive;
+    }
+
+    pub fn allocate(
+        &mut self,
+        sink: &mut dyn UserMessageSink,
+    ) -> Result<crate::data::checkout_allocation::CheckoutAllocation, CommandError> {
+        let mode = self.allocation_mode;
+        if mode == super::checkout_naming::AllocationMode::Unattended {
+            for row in &self.naming.rows {
+                if row.branch.conflict.is_some() || row.leaf.conflict.is_some() {
+                    sink.write_message(UserMessage {
+                        level: MessageLevel::Info,
+                        text: format!("Name is already in use; allocated {}", row.branch.value),
+                    });
+                }
             }
         }
-    }
-
-    pub fn for_workflow(
-        git_engine: Arc<GitEngine>,
-        git_root: PathBuf,
-        workflow_name: &str,
-    ) -> Result<Self, CommandError> {
-        let worktree_path = git_engine
-            .worktree_path_named(&git_root, workflow_name)
-            .map_err(CommandError::from)?;
-        let branch = crate::data::checkout_paths::worktree_branch_name_for_workflow(workflow_name);
-        Ok(Self {
-            git_engine,
-            git_root,
-            worktree_path,
-            branch,
-            created: None,
-            source_status_resolved: false,
-            project_recreation: Vec::new(),
-            finalization: Default::default(),
-        })
-    }
-
-    pub fn for_work_item(
-        git_engine: Arc<GitEngine>,
-        git_root: PathBuf,
-        work_item: u32,
-    ) -> Result<Self, CommandError> {
-        let worktree_path = git_engine
-            .worktree_path(&git_root, work_item)
-            .map_err(CommandError::from)?;
-        let branch = crate::data::checkout_paths::worktree_branch_name(work_item);
-        Ok(Self {
-            git_engine,
-            git_root,
-            worktree_path,
-            branch,
-            created: None,
-            source_status_resolved: false,
-            project_recreation: Vec::new(),
-            finalization: Default::default(),
-        })
+        let records = super::checkout_naming::allocate_checkouts_tracked(
+            &self.git_engine,
+            self.git_engine.env(),
+            self.naming.accept()?,
+            &Default::default(),
+            mode,
+            sink,
+        )
+        .map_err(|failure| failure.into_error_for(mode, &self.naming))?;
+        let receipt = records.into_iter().next().expect("one planned checkout");
+        self.created = receipt.created;
+        let allocation = receipt.allocation;
+        self.worktree_path = allocation.worktree_path.clone();
+        self.branch = allocation.branch.clone();
+        self.naming.rows[0].existing = Some(allocation.clone());
+        self.naming.rows[0].branch.value = allocation.branch.clone();
+        self.naming.rows[0].leaf.value = allocation.leaf.clone();
+        Ok(allocation)
     }
 
     pub(crate) fn finalization_summary(&self) -> Option<String> {
@@ -509,6 +521,30 @@ impl WorktreeLifecycle {
 
     pub fn worktree_path(&self) -> &Path {
         &self.worktree_path
+    }
+
+    fn validate_recorded(&self) -> Result<(), CommandError> {
+        let allocation = self.naming.rows[0].existing.as_ref().ok_or_else(|| CommandError::Other("checkout has no allocation record; use --branch or --worktree to open existing work".into()))?;
+        super::checkout_naming::validate_recorded_checkout(&self.git_engine, allocation)
+    }
+
+    fn remove_allocation(&self) -> Result<(), CommandError> {
+        let store = crate::data::checkout_allocation::CheckoutAllocationStore::from_env(
+            self.git_engine.env(),
+        )?;
+        // Prove absence under the allocation lock so a concurrent allocation
+        // of the same names cannot lose its new record.
+        let root = self
+            .git_root
+            .canonicalize()
+            .map_err(|e| CommandError::Other(e.to_string()))?;
+        let _lock = store.lock(&root)?;
+        if !super::checkout_naming::present(&self.worktree_path)
+            && !self.git_engine.try_branch_exists(&root, &self.branch)?
+        {
+            store.remove(&root, &self.naming.inputs.owner)?;
+        }
+        Ok(())
     }
 
     pub fn branch(&self) -> &str {
@@ -555,7 +591,11 @@ impl WorktreeLifecycle {
         frontend: &mut dyn WorktreeLifecycleFrontend,
         explicit: Option<ExistingWorktreeDecision>,
     ) -> Result<bool, CommandError> {
+        if self.naming.rows[0].existing.is_none() {
+            return Ok(false);
+        }
         if self.worktree_path.exists() {
+            self.validate_recorded()?;
             let decision = match explicit {
                 Some(d) => d,
                 None => {
@@ -609,7 +649,7 @@ impl WorktreeLifecycle {
         }
         // Explicit recreation can also recover a partially removed run whose
         // primary is gone but whose secondary checkouts still exist.
-        if self.worktree_path.exists()
+        if (self.worktree_path.exists() && self.naming.rows[0].existing.is_some())
             || (choice == ExistingWorktreeChoice::Explicit(ExistingWorktreeDecision::Recreate)
                 && self
                     .project_recreation
@@ -627,6 +667,7 @@ impl WorktreeLifecycle {
             };
             match decision {
                 ExistingWorktreeDecision::Resume => {
+                    self.validate_recorded()?;
                     adopt_existing_worktree(&self.git_engine, &self.worktree_path)?;
                     self.git_engine
                         .validate_worktree_owner(&self.git_root, &self.worktree_path)?;
@@ -667,24 +708,7 @@ impl WorktreeLifecycle {
             }
         }
         self.resolve_source_status(frontend)?;
-        let mut branch_created = false;
-        let mut creation_commit = None;
-        add_unadopted_worktree(&self.git_engine, &self.worktree_path, || {
-            let (created, base) = self.git_engine.create_worktree_tracked_logged(
-                &self.git_root,
-                &self.worktree_path,
-                &self.branch,
-                frontend,
-            )?;
-            branch_created = created;
-            creation_commit = Some(base);
-            Ok::<(), EngineError>(())
-        })?;
-        self.created = Some(CreatedWorktree {
-            branch: self.branch.clone(),
-            commit: creation_commit,
-            branch_created,
-        });
+        self.allocate(frontend)?;
         frontend.report_worktree_created(&self.worktree_path, &self.branch);
         Ok(self.worktree_path.clone())
     }
@@ -878,6 +902,7 @@ impl WorktreeLifecycle {
                 )?;
                 self.git_engine
                     .delete_branch_logged(&self.git_root, &self.branch, frontend)?;
+                self.remove_allocation()?;
                 frontend.report_worktree_discarded(&self.branch);
                 *self.finalization.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some("discarded branch and worktree".into());
@@ -905,6 +930,7 @@ impl WorktreeLifecycle {
             )?;
             self.git_engine
                 .delete_branch_logged(&self.git_root, &self.branch, frontend)?;
+            self.remove_allocation()?;
             frontend.report_worktree_discarded(&self.branch);
         } else {
             frontend.report_worktree_kept(&self.worktree_path, &self.branch);
@@ -1155,34 +1181,6 @@ impl WorktreeLifecycle {
     }
 }
 
-/// What a worktree and its branch are named after.
-///
-/// Carries the choice so it can be made in one place and acted on in another
-/// (WI 0114 F-51).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WorktreeName {
-    /// A workflow file's stem, or an issue's slug.
-    Workflow(String),
-    /// A work item number.
-    WorkItem(u32),
-    /// GitHub issue number and sanitized title.
-    GithubIssue(String),
-}
-
-impl WorktreeName {
-    /// The same name namespaced by a named project's directory name, so two
-    /// projects that share repositories and run identically named workflows
-    /// never address the same worktree paths or branches (behaviour review
-    /// F05). Project directory names are stable across renames.
-    pub fn in_project(&self, project: &crate::data::project::ProjectDirName) -> WorktreeName {
-        let base = match self {
-            WorktreeName::Workflow(name) | WorktreeName::GithubIssue(name) => name.clone(),
-            WorktreeName::WorkItem(number) => format!("wi-{number:04}"),
-        };
-        WorktreeName::Workflow(format!("{}-{base}", project.as_str()))
-    }
-}
-
 // ─── Named-project worktree isolation (WI 0045 §12.2) ────────────────────────
 
 /// One writable Git binding's isolated checkout within a project run.
@@ -1240,8 +1238,8 @@ pub struct PrimaryWorktree {
 
 /// Exclusive ownership of one project run's checkouts for a whole invocation.
 ///
-/// Keyed by the primary worktree path, which names the run's whole checkout
-/// set. It is an OS file lock in awman's private data home (never in a
+/// Keyed by the allocation owner, independent of branch names and suffixes.
+/// It is an OS file lock in awman's private data home (never in a
 /// mounted repository), so it is released when the process ends and a crash
 /// never leaves a run locked. A second invocation of the same run is refused
 /// before it prepares, resumes or adopts anything.
@@ -1251,7 +1249,11 @@ pub struct ProjectRunLease {
 }
 
 impl ProjectRunLease {
-    pub fn acquire(git: &GitEngine, primary_worktree: &Path) -> Result<Self, CommandError> {
+    pub fn acquire(
+        git: &GitEngine,
+        primary_worktree: &Path,
+        owner: &crate::data::checkout_allocation::AllocationOwner,
+    ) -> Result<Self, CommandError> {
         let busy = || CommandError::ProjectUnavailable {
             name: primary_worktree.display().to_string(),
             code: ProjectErrorCode::WorkflowRunInProgress,
@@ -1273,11 +1275,9 @@ impl ProjectRunLease {
             builder.mode(0o700);
         }
         builder.create(&dir).map_err(io)?;
-        let key = crate::data::fs::hash::sha256_hex(
-            crate::data::fs::path_guard::canonicalize_lenient(primary_worktree)
-                .to_string_lossy()
-                .as_bytes(),
-        );
+        // Names can advance after an allocation race. Ownership is stable
+        // across those suffixes, title changes and naming-policy changes.
+        let key = crate::data::checkout_allocation::owner_digest(owner);
         let path = dir.join(format!("{}.lock", &key[..32]));
         let mut options = std::fs::OpenOptions::new();
         options.create(true).write(true).truncate(false);
@@ -1317,6 +1317,7 @@ pub struct ProjectWorktreeSet {
 /// agents first (a dynamic run decides whether it resumes before admission)
 /// plans, reads the primary lifecycle, and takes the lease with
 /// [`Self::lease`] only once the run is admitted.
+#[derive(Clone)]
 pub struct ProjectWorktreePlan {
     git: Arc<GitEngine>,
     run_id: uuid::Uuid,
@@ -1324,6 +1325,58 @@ pub struct ProjectWorktreePlan {
 }
 
 impl ProjectWorktreePlan {
+    /// All binding suggestions for one review; no leases or resources are created.
+    pub fn naming_plan(&self) -> Option<super::checkout_naming::CheckoutNamePlan> {
+        let mut plan = self.entries.first()?.lifecycle.naming.clone();
+        plan.rows = self
+            .entries
+            .iter()
+            .flat_map(|e| e.lifecycle.naming.rows.clone())
+            .collect();
+        plan.rows.sort_by_key(|row| !row.repository.is_primary);
+        Some(plan)
+    }
+
+    pub fn apply_naming_plan(
+        &mut self,
+        plan: super::checkout_naming::CheckoutNamePlan,
+    ) -> Result<(), CommandError> {
+        plan.accept()?;
+        if plan.rows.len() != self.entries.len() {
+            return Err(CommandError::Other(
+                "naming review changed the binding set".into(),
+            ));
+        }
+        for entry in &mut self.entries {
+            let mut row = plan.clone();
+            row.rows
+                .retain(|r| r.repository.binding.as_deref() == Some(&entry.binding.to_string()));
+            entry.lifecycle.apply_naming_plan(row)?;
+        }
+        let recreation = self
+            .entries
+            .iter()
+            .map(|entry| RecreateCheckout {
+                slug: entry.slug.clone(),
+                root: entry.original_root.clone(),
+                path: entry.lifecycle.worktree_path.clone(),
+                branch: entry.lifecycle.branch.clone(),
+            })
+            .collect();
+        if let Some(primary) = self.entries.iter_mut().find(|e| e.is_primary) {
+            primary.lifecycle.project_recreation = recreation;
+        }
+        Ok(())
+    }
+
+    /// Every binding's names were reviewed by a person (WI 0172); see
+    /// [`WorktreeLifecycle::set_interactive_allocation`].
+    pub fn set_interactive_allocation(&mut self) {
+        for entry in &mut self.entries {
+            entry.lifecycle.set_interactive_allocation();
+        }
+    }
+
     /// Decide the worktree for every binding. Nothing is created or locked.
     ///
     /// A read-only run mounts the direct checkouts (no entries). A writable
@@ -1333,7 +1386,7 @@ impl ProjectWorktreePlan {
         git: Arc<GitEngine>,
         pin: &crate::data::project::ProjectPin,
         run_id: uuid::Uuid,
-        name: &WorktreeName,
+        inputs: &super::checkout_naming::CheckoutNameInputs,
         access: crate::data::workspace::WorkspaceAccess,
     ) -> Result<Self, CommandError> {
         let mut entries = Vec::new();
@@ -1343,13 +1396,30 @@ impl ProjectWorktreePlan {
                     slug: plain.slug.to_string(),
                 });
             }
+            let mut inputs = inputs.clone();
+            inputs.owner.project = Some(pin.project_id.to_string());
+            inputs.repositories = pin
+                .bindings
+                .iter()
+                .map(|b| super::checkout_naming::CheckoutRepository {
+                    row: crate::data::naming_review::NamingRowId(b.id.to_string()),
+                    label: b.slug.to_string(),
+                    binding: Some(b.id.to_string()),
+                    root: b.host_root.clone(),
+                    is_primary: b.id == pin.primary,
+                })
+                .collect();
+            let planned = super::checkout_naming::CheckoutNamePlan::plan(&git, git.env(), inputs)?;
             for binding in &pin.bindings {
-                let lifecycle =
-                    WorktreeLifecycle::open(Arc::clone(&git), binding.host_root.clone(), name)?;
-                // A failed query is an error: reading it as "new" would let cleanup
-                // delete a branch the user already had.
-                let branch_preexisted =
-                    git.try_branch_exists(&binding.host_root, lifecycle.branch())?;
+                let mut row_plan = planned.clone();
+                row_plan
+                    .rows
+                    .retain(|r| r.repository.binding.as_deref() == Some(&binding.id.to_string()));
+                let branch_preexisted = row_plan.rows[0]
+                    .existing
+                    .as_ref()
+                    .is_some_and(|a| !a.branch_created);
+                let lifecycle = WorktreeLifecycle::from_plan(Arc::clone(&git), row_plan)?;
                 entries.push(ProjectWorktreeEntry {
                     binding: binding.id,
                     slug: binding.slug.to_string(),
@@ -1396,6 +1466,7 @@ impl ProjectWorktreePlan {
             Some(primary) => Some(ProjectRunLease::acquire(
                 &self.git,
                 primary.lifecycle.worktree_path(),
+                &primary.lifecycle.naming.inputs.owner,
             )?),
             None => None,
         };
@@ -1410,6 +1481,22 @@ impl ProjectWorktreePlan {
 }
 
 impl ProjectWorktreeSet {
+    fn refresh_recreation(&mut self) {
+        let recreation = self
+            .entries
+            .iter()
+            .map(|entry| RecreateCheckout {
+                slug: entry.slug.clone(),
+                root: entry.original_root.clone(),
+                path: entry.lifecycle.worktree_path.clone(),
+                branch: entry.lifecycle.branch.clone(),
+            })
+            .collect();
+        if let Some(primary) = self.entries.iter_mut().find(|entry| entry.is_primary) {
+            primary.lifecycle.project_recreation = recreation;
+        }
+    }
+
     pub fn run_id(&self) -> uuid::Uuid {
         self.run_id
     }
@@ -1467,6 +1554,13 @@ impl ProjectWorktreeSet {
             return Ok(None);
         };
         self.resolve_source_statuses(frontend)?;
+        if self
+            .entries
+            .iter()
+            .all(|entry| entry.lifecycle.naming.rows[0].existing.is_none())
+        {
+            return self.prepare_fresh(frontend).map(Some);
+        }
         let path = self.entries[index]
             .lifecycle
             .prepare_with_existing(frontend, choice)?;
@@ -1482,6 +1576,91 @@ impl ProjectWorktreeSet {
             frontend,
         )?;
         Ok(Some((path, guard)))
+    }
+
+    /// Allocate a fresh invocation as one accepted binding list, so a race in
+    /// a secondary rolls back the attempt and advances every generated name.
+    fn prepare_fresh(
+        &mut self,
+        frontend: &mut dyn WorktreeLifecycleFrontend,
+    ) -> Result<(PathBuf, PrelaunchWorktreeGuard), CommandError> {
+        let mut plan = self.entries[0].lifecycle.naming.clone();
+        plan.rows = self
+            .entries
+            .iter()
+            .flat_map(|entry| entry.lifecycle.naming.rows.clone())
+            .collect();
+        plan.rows.sort_by_key(|row| !row.repository.is_primary);
+        // Reviewed names are allocated exactly; a collision returns to the
+        // review (WI 0172). Unreviewed names take the next free suffix.
+        let mode = self.entries[0].lifecycle.allocation_mode;
+        let allocations = super::checkout_naming::allocate_checkouts_tracked(
+            &self.git,
+            self.git.env(),
+            plan.accept()?,
+            &Default::default(),
+            mode,
+            frontend,
+        )
+        .map_err(|failure| failure.into_error_for(mode, &plan))?;
+        let mut guard = PrelaunchWorktreeGuard::new(Arc::clone(&self.git), self.run_id);
+        for receipt in &allocations {
+            let allocation = &receipt.allocation;
+            let entry = self
+                .entries
+                .iter_mut()
+                .find(|entry| allocation.binding.as_deref() == Some(&entry.binding.to_string()))
+                .expect("accepted binding allocated");
+            guard.track(PrelaunchWorktree {
+                binding: Some(entry.binding),
+                repo_root: allocation.repo_root.clone(),
+                path: allocation.worktree_path.clone(),
+                branch: allocation.branch.clone(),
+                origin: WorktreeOrigin::CreatedByAttempt,
+                created_at_commit: allocation.base_commit.clone(),
+                branch_created: receipt.created.as_ref().is_some_and(|c| c.branch_created),
+            });
+            entry.branch_preexisted = !receipt.created.as_ref().is_some_and(|c| c.branch_created);
+            entry.lifecycle.worktree_path = allocation.worktree_path.clone();
+            entry.lifecycle.branch = allocation.branch.clone();
+            entry.lifecycle.created = receipt.created.clone();
+            let row = &mut entry.lifecycle.naming.rows[0];
+            row.existing = Some(allocation.clone());
+            row.branch.value = allocation.branch.clone();
+            row.leaf.value = allocation.leaf.clone();
+        }
+        let checkouts = self
+            .entries
+            .iter()
+            .map(|entry| {
+                let mut checkout =
+                    self.checkout_for(entry, entry.lifecycle.worktree_path(), true, frontend)?;
+                checkout.base = entry
+                    .lifecycle
+                    .created
+                    .as_ref()
+                    .and_then(|created| created.commit.clone());
+                Ok::<_, CommandError>(checkout)
+            })
+            .collect::<Result<Vec<_>, _>>();
+        self.checkouts = match checkouts {
+            Ok(checkouts) => checkouts,
+            Err(error) => {
+                guard.cleanup(frontend);
+                return Err(error);
+            }
+        };
+        self.refresh_recreation();
+        let primary = self
+            .entries
+            .iter()
+            .find(|entry| entry.is_primary)
+            .expect("writable primary");
+        frontend.report_worktree_created(
+            primary.lifecycle.worktree_path(),
+            primary.lifecycle.branch(),
+        );
+        Ok((primary.lifecycle.worktree_path.clone(), guard))
     }
 
     /// Record a primary worktree that the caller prepared through its own
@@ -1602,11 +1781,12 @@ impl ProjectWorktreeSet {
             .collect();
         for entry in secondaries {
             match self.prepare_secondary(&entry, primary.reused, sink) {
-                Ok((checkout, branch_created)) => {
+                Ok((checkout, branch_created, lifecycle)) => {
                     if let Some(planned) =
                         self.entries.iter_mut().find(|e| e.binding == entry.binding)
                     {
                         planned.branch_preexisted = !branch_created;
+                        planned.lifecycle = lifecycle;
                     }
                     let created = checkout.created_by_run;
                     guard.track(PrelaunchWorktree {
@@ -1622,7 +1802,8 @@ impl ProjectWorktreeSet {
                 }
                 Err(error) => {
                     return Err(match error {
-                        CommandError::WorktreeExists { .. } => error,
+                        CommandError::WorktreeExists { .. }
+                        | CommandError::CheckoutNameConflict { .. } => error,
                         CommandError::ProjectUnavailable {
                             code: ProjectErrorCode::ProjectWorktreeBranchMismatch,
                             ..
@@ -1647,6 +1828,7 @@ impl ProjectWorktreeSet {
             }
         }
         self.checkouts = ordered.clone();
+        self.refresh_recreation();
         Ok(ordered)
     }
 
@@ -1660,7 +1842,11 @@ impl ProjectWorktreeSet {
         let git_common_dir = self
             .git
             .validate_worktree_owner(&entry.original_root, path)?;
-        let base = self.git.head_commit_logged(path, sink).ok();
+        let base = entry.lifecycle.naming.rows[0]
+            .existing
+            .as_ref()
+            .and_then(|allocation| allocation.base_commit.clone())
+            .or_else(|| self.git.head_commit_logged(path, sink).ok());
         Ok(crate::data::project::RepoCheckout {
             binding: entry.binding,
             original_root: entry.original_root.clone(),
@@ -1681,9 +1867,9 @@ impl ProjectWorktreeSet {
         entry: &ProjectWorktreeEntry,
         primary_reused: bool,
         sink: &mut dyn GitFrontend,
-    ) -> Result<(crate::data::project::RepoCheckout, bool), CommandError> {
+    ) -> Result<(crate::data::project::RepoCheckout, bool, WorktreeLifecycle), CommandError> {
         let path = entry.lifecycle.worktree_path().to_path_buf();
-        if path.exists() {
+        if path.exists() && entry.lifecycle.naming.rows[0].existing.is_some() {
             if !primary_reused {
                 return Err(CommandError::WorktreeExists {
                     path,
@@ -1718,7 +1904,7 @@ impl ProjectWorktreeSet {
             adopt_existing_worktree(&self.git, &path)?;
             return self
                 .checkout_for(entry, &path, false, sink)
-                .map(|c| (c, false));
+                .map(|c| (c, false, entry.lifecycle.clone()));
         }
         let dirty = self
             .git
@@ -1733,36 +1919,17 @@ impl ProjectWorktreeSet {
                 ),
             });
         }
-        if self
-            .git
-            .branch_exists(&entry.original_root, entry.lifecycle.branch())
-        {
-            sink.write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: format!(
-                    "repository '{}': branch {} already exists, so its worktree starts from that branch, not from the repository's HEAD; commits already on it are not reported as this run's",
-                    entry.slug,
-                    entry.lifecycle.branch()
-                ),
-            });
-        }
-        let mut branch_created = false;
-        let mut creation_commit = None;
-        add_unadopted_worktree(&self.git, &path, || {
-            let (created, base) = self.git.create_worktree_tracked_logged(
-                &entry.original_root,
-                &path,
-                entry.lifecycle.branch(),
-                sink,
-            )?;
-            branch_created = created;
-            creation_commit = Some(base);
-            Ok::<(), EngineError>(())
-        })?;
-        match self.checkout_for(entry, &path, true, sink) {
+        let mut lifecycle = entry.lifecycle.clone();
+        let allocation = lifecycle.allocate(sink)?;
+        let branch_created = lifecycle.created.as_ref().is_some_and(|c| c.branch_created);
+        let creation_commit = allocation.base_commit.clone();
+        let mut entry = entry.clone();
+        entry.lifecycle = lifecycle;
+        let path = allocation.worktree_path;
+        match self.checkout_for(&entry, &path, true, sink) {
             Ok(mut checkout) => {
                 checkout.base = creation_commit;
-                Ok((checkout, branch_created))
+                Ok((checkout, branch_created, entry.lifecycle.clone()))
             }
             Err(error) => {
                 // Created but unverifiable: its ownership or creation commit

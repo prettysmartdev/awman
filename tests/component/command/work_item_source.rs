@@ -1852,18 +1852,19 @@ mod linear_execution {
             saved.work_item_snapshot.is_none(),
             "Default state must not persist the work-item body"
         );
-        let first_tree = WorktreeLifecycle::open(
+        let mut first_tree = WorktreeLifecycle::plan(
             git.clone(),
-            first_session.git_root().into(),
-            &WorktreeLifecycle::name_for(Some(&first), Path::new("workflow.toml")),
+            awman::command::commands::checkout_naming::CheckoutNameInputs::workflow(
+                Some(&first),
+                std::path::Path::new("workflow.toml"),
+                Default::default(),
+            )
+            .single_repository(first_session.git_root().into()),
         )
         .unwrap();
-        git.create_worktree(
-            first_session.git_root(),
-            first_tree.worktree_path(),
-            first_tree.branch(),
-        )
-        .unwrap();
+        first_tree
+            .allocate(&mut awman::data::message::RecordingMessageSink::new())
+            .unwrap();
         let marker = first_tree.worktree_path().join("workspace-a-progress");
         std::fs::write(&marker, "keep A").unwrap();
 
@@ -1903,10 +1904,14 @@ mod linear_execution {
             .context
             .validate_saved_identity(&saved)
             .is_err());
-        let second_tree = WorktreeLifecycle::open(
+        let second_tree = WorktreeLifecycle::plan(
             git,
-            second_session.git_root().into(),
-            &WorktreeLifecycle::name_for(Some(&second), Path::new("workflow.toml")),
+            awman::command::commands::checkout_naming::CheckoutNameInputs::workflow(
+                Some(&second),
+                Path::new("workflow.toml"),
+                Default::default(),
+            )
+            .single_repository(second_session.git_root().into()),
         )
         .unwrap();
         assert_ne!(first_tree.worktree_path(), second_tree.worktree_path());
@@ -1972,22 +1977,20 @@ mod linear_execution {
         let saved_path = store
             .state_path_for_key(Some(&first.key), "Linear fixture")
             .unwrap();
-        let lifecycle = WorktreeLifecycle::open(
+        let mut lifecycle = WorktreeLifecycle::plan(
             git.clone(),
-            session.git_root().into(),
-            &WorktreeLifecycle::name_for(Some(&first), std::path::Path::new("workflow.toml")),
+            awman::command::commands::checkout_naming::CheckoutNameInputs::workflow(
+                Some(&first),
+                std::path::Path::new("workflow.toml"),
+                Default::default(),
+            )
+            .single_repository(session.git_root().into()),
         )
         .unwrap();
-        assert_eq!(
-            lifecycle.branch(),
-            format!("awman/workflow-linear-{}", first.key)
-        );
-        git.create_worktree(
-            session.git_root(),
-            lifecycle.worktree_path(),
-            lifecycle.branch(),
-        )
-        .unwrap();
+        assert_eq!(lifecycle.branch(), "awman/ENG-123-old-title");
+        lifecycle
+            .allocate(&mut awman::data::message::RecordingMessageSink::new())
+            .unwrap();
         let marker = lifecycle.worktree_path().join("owned-progress");
         std::fs::write(&marker, "retain me").unwrap();
         for reference in [
@@ -2030,10 +2033,14 @@ mod linear_execution {
                 saved_path
             );
             prepared.context.validate_saved_identity(&saved).unwrap();
-            let mut resumed = WorktreeLifecycle::open(
+            let mut resumed = WorktreeLifecycle::plan(
                 git.clone(),
-                session.git_root().into(),
-                &WorktreeLifecycle::name_for(Some(&item), std::path::Path::new("workflow.toml")),
+                awman::command::commands::checkout_naming::CheckoutNameInputs::workflow(
+                    Some(&item),
+                    std::path::Path::new("workflow.toml"),
+                    Default::default(),
+                )
+                .single_repository(session.git_root().into()),
             )
             .unwrap();
             assert_eq!(resumed.branch(), lifecycle.branch());

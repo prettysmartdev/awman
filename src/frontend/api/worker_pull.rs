@@ -130,7 +130,9 @@ async fn handle(
                 if host != "foreground" {
                     return ApiError::invalid_request("host must be foreground").into_response();
                 }
-                return match worker_pull::queue_prepare_foreground(&api, &params["item_id"], query.server.as_deref()).await {
+                let defer = serde_json::from_slice::<serde_json::Value>(&body)
+                    .is_ok_and(|v| v["defer_checkout"] == true);
+                return match worker_pull::prepare_foreground(&api, &params["item_id"], query.server.as_deref(),defer).await {
                     Ok(pick) => (StatusCode::CREATED, Json(serde_json::json!({
                         "lease": pick.lease, "command": pick.command, "args": pick.args,
                         "cwd": pick.cwd, "inline_source": pick.inline_source, "output_dir": pick.output_dir,
@@ -200,22 +202,33 @@ async fn handle(
                 .map(|()| StatusCode::NO_CONTENT.into_response())
         }
         Operation::WorkerLeasesCheckout => {
-            let workdir = serde_json::from_slice::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|body| {
-                    body.get("workdir")
-                        .and_then(|p| p.as_str())
-                        .map(std::path::PathBuf::from)
-                });
-            let Some(workdir) = workdir else {
-                return ApiError::invalid_request("checkout requires workdir").into_response();
+            #[derive(serde::Deserialize)]
+            struct CheckoutRequest {
+                choice: Option<crate::data::worker::queue::CheckoutChoice>,
+                workdir: std::path::PathBuf,
+                names: Option<crate::data::worker::queue::ReviewedCheckout>,
+            }
+            let Ok(request) = serde_json::from_slice::<CheckoutRequest>(&body) else {
+                return ApiError::invalid_request("checkout requires workdir and valid names")
+                    .into_response();
             };
-            worker_pull::foreground_checkout(&api, &lease_id(&params), workdir)
-                .await
-                .map(|pick| {
-                    Json(serde_json::json!({"cwd": pick.cwd, "lease_images": pick.lease_images}))
-                        .into_response()
-                })
+            worker_pull::foreground_checkout(
+                &api,
+                &lease_id(&params),
+                request.workdir,
+                request
+                    .choice
+                    .unwrap_or(crate::data::worker::queue::CheckoutChoice::Worktree),
+                request.names,
+            )
+            .await
+            .map(|pick| {
+                let Some(pick) = pick else {
+                    return Json(serde_json::json!({"name_conflict":true})).into_response();
+                };
+                Json(serde_json::json!({"cwd": pick.cwd, "lease_images": pick.lease_images}))
+                    .into_response()
+            })
         }
         Operation::WorkerLeasesResult => {
             let result = match serde_json::from_slice::<crate::data::worker::wire::ForegroundResult>(

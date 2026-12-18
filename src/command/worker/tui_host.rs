@@ -4,12 +4,17 @@
 //! trait never enters a caller's Tokio runtime or performs worker policy.
 use super::queue_source::*;
 use super::*;
+use crate::command::commands::checkout_naming::{
+    self, AllocationFailure, AllocationMode, CheckoutNamePlan, NamingDraft,
+};
+use crate::command::error::CommandError;
 use crate::command::{commands::api_server::event_bus::EventBus, dispatch::Engines};
 use crate::data::{
     fs::api_db::{CommandResult, SqliteSessionStore},
     session::{Session, SessionOpenOptions, SessionType},
     worker::{job_store::JobStore, JobSpec, JobWorkspace},
 };
+use crate::engine::git::GitEngine;
 use crate::engine::{
     git::lease_transport::LeaseTransport,
     worker::{
@@ -28,7 +33,13 @@ enum Request {
     Pick(String, String, Reply<PickRun>),
     Finish(String, LeaseCloseChoice, Reply<()>),
     Complete(String, Box<CommandResult>, Reply<CommandResult>),
-    Checkout(String, CheckoutChoice, Reply<PickRun>),
+    PlanCheckout(String, Reply<(CheckoutNamePlan, Arc<GitEngine>)>),
+    Checkout(
+        String,
+        CheckoutChoice,
+        Option<ReviewedCheckout>,
+        Reply<Option<PickRun>>,
+    ),
 }
 #[derive(Default)]
 struct View {
@@ -111,10 +122,72 @@ impl QueueSource for Source {
     fn checkout_offer(&self, id: &str) -> Option<crate::data::prompt::Prompt<CheckoutChoice>> {
         self.view.lock().unwrap().offers.get(id).cloned()
     }
+    fn reviewed_checkout(
+        &self,
+        id: &str,
+        frontend: &mut dyn crate::command::commands::workflow_prerequisites::NamingReviewFrontend,
+    ) -> Result<PickRun, CommandError> {
+        // Never hold the host actor or the view lock while awaiting user input.
+        let (plan, git) = self
+            .call(|reply| Request::PlanCheckout(id.into(), reply))
+            .map_err(CommandError::Other)?;
+        let mut draft = NamingDraft::new(plan);
+        loop {
+            let editable = draft.plan.review().editable;
+            let accepted = if editable {
+                checkout_naming::review_checkout_names(
+                    &mut draft,
+                    &git,
+                    frontend,
+                    "Create the worker worktree",
+                )?
+            } else {
+                draft.plan.accept()?
+            };
+            let row = &accepted.rows[0];
+            let names = ReviewedCheckout {
+                branch: crate::data::checkout_paths::BranchCandidate::parse(&row.branch)
+                    .map_err(|e| CommandError::Other(e.to_string()))?,
+                leaf: row.leaf.clone(),
+                policy: accepted.policy,
+            };
+            if let Some(picked) = self
+                .call(|reply| {
+                    Request::Checkout(id.into(), CheckoutChoice::Worktree, Some(names), reply)
+                })
+                .map_err(CommandError::Other)?
+            {
+                self.view
+                    .lock()
+                    .unwrap()
+                    .picks
+                    .insert(id.into(), picked.clone());
+                return Ok(picked);
+            }
+            // Nothing here can be corrected by the user: fail rather than
+            // re-sending the same checkout forever.
+            if !editable {
+                return Err(CommandError::Other(
+                    "the recorded worker checkout cannot be recreated because its name is taken; inspect it (e.g. `git worktree prune`) and pick the item again".into(),
+                ));
+            }
+            draft.plan.refresh(&git)?;
+            draft.cursor.field = if draft.plan.rows[0].branch.error.is_some() {
+                crate::data::naming_review::NamingFieldKind::Branch
+            } else {
+                crate::data::naming_review::NamingFieldKind::Worktree
+            };
+            frontend.write_message(crate::data::message::UserMessage {
+                level: crate::data::message::MessageLevel::Warning,
+                text: "The worker checkout name was taken. Review the names again.".into(),
+            });
+        }
+    }
     fn choose_checkout(&self, id: &str, choice: CheckoutChoice) -> Result<PickRun, PickError> {
         let picked = self
-            .call(|reply| Request::Checkout(id.into(), choice, reply))
-            .map_err(PickError::Failed)?;
+            .call(|reply| Request::Checkout(id.into(), choice, None, reply))
+            .map_err(PickError::Failed)?
+            .ok_or_else(|| PickError::Failed("worker checkout conflict".into()))?;
         self.view
             .lock()
             .unwrap()
@@ -593,7 +666,8 @@ impl Host {
                     Some(Request::Pick(server, id, reply)) => { let result = self.pick(&server, &id).await; let _ = reply.send(result); }
                     Some(Request::Finish(id, choice, reply)) => { let result = self.finish(&id, choice).await; self.forget_ended(&id); let _ = reply.send(result); }
                     Some(Request::Complete(id, result, reply)) => { let result = self.complete(&id, *result).await; self.forget_ended(&id); let _ = reply.send(result); }
-                    Some(Request::Checkout(id, choice, reply)) => { let result = self.checkout(&id, choice).await; let _ = reply.send(result); }
+                    Some(Request::PlanCheckout(id,reply)) => {let _=reply.send(self.plan_checkout(&id));}
+                    Some(Request::Checkout(id, choice, names,reply)) => { let result = self.checkout(&id, choice,names).await; let _ = reply.send(result); }
                 },
                 _ = tick.tick() => { let _ = self.refresh_policy().await; let _ = self.refresh().await; let _ = self.cleanup_retired(); }
             }
@@ -719,6 +793,7 @@ impl Host {
             &self.engines,
             server_handle.session.clone(),
             ManualClaim {
+                defer_images: true,
                 server,
                 lease,
                 plan,
@@ -888,13 +963,46 @@ impl Host {
         }
         run.complete(&self.engines, result).await
     }
-    async fn checkout(&mut self, id: &str, choice: CheckoutChoice) -> Result<PickRun, String> {
+    fn plan_checkout(&self, id: &str) -> Result<(CheckoutNamePlan, Arc<GitEngine>), String> {
+        let inputs = if let Some(run) = self.proxy_runs.get(id) {
+            // The daemon rehomes in a session opened at the selected checkout
+            // without a project pin (`foreground_checkout`), so its owner has
+            // no project or binding. Plan under that same owner, so the
+            // review's recorded/stale state is the one allocation sees.
+            checkout_naming::worker_names(&self.session, &run.item_id, &run.picked.title, id).map(
+                |mut inputs| {
+                    inputs.owner.project = None;
+                    inputs.repositories[0].row =
+                        crate::data::naming_review::NamingRowId("default".into());
+                    inputs.repositories[0].binding = None;
+                    inputs
+                },
+            )
+        } else {
+            let run = self.runs.get(id).ok_or("lease ended")?;
+            checkout_naming::worker_rehome_inputs(&self.session, &run.lease.item, id)
+        }
+        .map_err(|e| e.to_string())?;
+        let git = self.engines.git_engine.clone();
+        let plan =
+            CheckoutNamePlan::plan(&git, self.session.env(), inputs).map_err(|e| e.to_string())?;
+        Ok((plan, git))
+    }
+
+    async fn checkout(
+        &mut self,
+        id: &str,
+        choice: CheckoutChoice,
+        names: Option<ReviewedCheckout>,
+    ) -> Result<Option<PickRun>, String> {
         if let Some(run) = self.proxy_runs.get_mut(id) {
-            return run.checkout(&self.session, choice, &self.view).await;
+            return run.checkout(&self.session, choice, names, &self.view).await;
         }
         let run = self.runs.get_mut(id).ok_or("lease ended")?;
-        if choice == CheckoutChoice::Worktree {
-            run.rehome(&self.session, &self.engines).await?;
+        if choice == CheckoutChoice::FreshClone {
+            run.prepare_clone(&self.engines).await?;
+        } else if !run.rehome(&self.session, &self.engines, names).await? {
+            return Ok(None);
         }
         let picked = run.pick();
         let mut view = self.view.lock().unwrap();
@@ -906,7 +1014,7 @@ impl Host {
                     .with_lease_workspace_scope(run.session.git_root().into()),
             );
         }
-        Ok(picked)
+        Ok(Some(picked))
     }
     async fn refresh_policy(&mut self) -> Result<(), String> {
         self.session.reload_config().map_err(|e| e.to_string())?;
@@ -1005,6 +1113,7 @@ pub(super) struct ManualRun {
 }
 /// A manually claimed lease and how to run it.
 pub(super) struct ManualClaim<'a> {
+    pub(super) defer_images: bool,
     pub(super) server: &'a str,
     pub(super) lease: Lease,
     pub(super) plan: policy::LeasePlan,
@@ -1027,15 +1136,67 @@ impl ManualRun {
     pub(super) fn record_outputs_mounted(&self, mounted: bool) {
         self.writer.record_outputs_mounted(mounted);
     }
+    pub(super) async fn prepare_clone(&mut self, engines: &Engines) -> Result<(), String> {
+        if self.session.lease_images().is_none() {
+            super::provision::agents_for_lease(
+                engines,
+                &mut self.session,
+                &self.lease.item,
+                self.workspace.private_dir(),
+                self.store.clone(),
+                &self.record,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
     pub(super) async fn rehome(
         &mut self,
         invoker: &Session,
         engines: &Engines,
-    ) -> Result<(), String> {
+        reviewed: Option<ReviewedCheckout>,
+    ) -> Result<bool, String> {
         if super::pick::checkout_offer(invoker, engines, &self.lease.item).is_none() {
             return Err("the selected checkout has a different origin".into());
         }
+        let mut inputs = crate::command::commands::checkout_naming::worker_rehome_inputs(
+            invoker,
+            &self.lease.item,
+            self.record.id.as_str(),
+        )
+        .map_err(|e| e.to_string())?;
         let git = &engines.git_engine;
+        let mode = if let Some(names) = &reviewed {
+            inputs.policy = names.policy.clone();
+            AllocationMode::Interactive
+        } else {
+            AllocationMode::Unattended
+        };
+        let mut plan =
+            CheckoutNamePlan::plan(git, invoker.env(), inputs).map_err(|e| e.to_string())?;
+        if let Some(names) = reviewed {
+            let row = &mut plan.rows[0];
+            if row.existing.is_some()
+                && (row.branch.value != names.branch.as_str()
+                    || row.leaf.value != names.leaf.as_str())
+            {
+                return Err("worker allocation changed during review".into());
+            }
+            for (field, value) in [
+                (&mut row.branch, names.branch.as_str()),
+                (&mut row.leaf, names.leaf.as_str()),
+            ] {
+                if field.value != value {
+                    field.value = value.into();
+                    field.origin = crate::data::naming_review::NamingFieldOrigin::Edited;
+                }
+            }
+            plan.refresh(git).map_err(|e| e.to_string())?;
+            if !plan.is_acceptable() {
+                return Ok(false);
+            }
+        }
         let head = git
             .head_sha(self.workspace.clone_dir())
             .map_err(|e| e.to_string())?;
@@ -1047,16 +1208,66 @@ impl ManualRun {
             &common.join("objects"),
         )
         .map_err(|e| e.to_string())?;
-        let path = git
-            .worktree_path_named(invoker.git_root(), self.record.id.as_str())
-            .map_err(|e| e.to_string())?;
-        git.create_worktree_from_commit(
-            invoker.git_root(),
-            &path,
-            &crate::data::checkout_paths::awman_branch_name(self.record.id.as_str()),
-            &head,
-        )
-        .map_err(|e| e.to_string())?;
+        let mut sink = super::events::WorkerMessageSink(self.bus.sender());
+        let row_id = plan.rows[0].repository.row.clone();
+        let receipts = match checkout_naming::allocate_checkouts_tracked(
+            git,
+            invoker.env(),
+            plan.accept().map_err(|e| e.to_string())?,
+            &checkout_naming::CheckoutStarts(vec![(row_id, head)]),
+            mode,
+            &mut sink,
+        ) {
+            Ok(records) => records,
+            Err(AllocationFailure::Conflict { retained, .. })
+                if mode == AllocationMode::Interactive && retained.is_empty() =>
+            {
+                return Ok(false)
+            }
+            Err(error) => return Err(error.into_command_error().to_string()),
+        };
+        let receipt = &receipts[0];
+        // Until the run is handed off, a later failure (image provisioning,
+        // source capture, job store) must not leave this attempt's checkout,
+        // branch and allocation record behind.
+        let mut guard = crate::command::project::worktree_guard::PrelaunchWorktreeGuard::new(
+            Arc::clone(git),
+            uuid::Uuid::new_v4(),
+        );
+        if let Some(created) = &receipt.created {
+            guard.track(crate::data::project::worktree_guard::PrelaunchWorktree {
+                binding: None,
+                repo_root: receipt.allocation.repo_root.clone(),
+                path: receipt.allocation.worktree_path.clone(),
+                branch: receipt.allocation.branch.clone(),
+                origin: crate::data::project::worktree_guard::WorktreeOrigin::CreatedByAttempt,
+                created_at_commit: receipt.allocation.base_commit.clone(),
+                branch_created: created.branch_created,
+            });
+        }
+        let path = receipt.allocation.worktree_path.clone();
+        let previous = self.session.clone();
+        match self.finish_rehome(invoker, engines, path).await {
+            Ok(()) => {
+                guard.transfer();
+                Ok(true)
+            }
+            Err(error) => {
+                self.session = previous;
+                guard.cleanup(&mut sink);
+                Err(error)
+            }
+        }
+    }
+
+    /// The part of [`Self::rehome`] after the checkout exists.
+    async fn finish_rehome(
+        &mut self,
+        invoker: &Session,
+        engines: &Engines,
+        path: PathBuf,
+    ) -> Result<(), String> {
+        let git = &engines.git_engine;
         self.session =
             Session::open_worktree_for(path.clone(), path, invoker).map_err(|e| e.to_string())?;
         self.session
@@ -1148,6 +1359,7 @@ impl ManualRun {
         on_claim: &(dyn Fn(&LeaseRecord, Arc<Active>) + Sync),
     ) -> Result<Self, String> {
         let ManualClaim {
+            defer_images,
             server,
             lease,
             mut plan,
@@ -1254,16 +1466,20 @@ impl ManualRun {
                 branch: lease.item.repo.branch.clone(),
                 cloned_path: cwd,
             });
-            super::provision::agents_for_lease(
-                engines,
-                &mut session,
-                &lease.item,
-                workspace.private_dir(),
-                store.clone(),
-                &record,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+            // A foreground host may still choose a local worktree. Do
+            // not build images or write recipes until that decision.
+            if !defer_images {
+                super::provision::agents_for_lease(
+                    engines,
+                    &mut session,
+                    &lease.item,
+                    workspace.private_dir(),
+                    store.clone(),
+                    &record,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            }
             let job_id = crate::data::ids::CommandId::new().to_string();
             record.job_id = Some(job_id.clone());
             record.state = LeaseState::Running;
@@ -1666,6 +1882,7 @@ fn proxy_request(
     }
 }
 struct ProxyRun {
+    item_id: String,
     terminal: Option<super::terminal::Relay>,
     _terminal_stop: tokio_util::sync::DropGuard,
     client: crate::command::commands::daemon::client::DaemonClient,
@@ -1679,20 +1896,23 @@ impl ProxyRun {
         &mut self,
         invoker: &Session,
         choice: CheckoutChoice,
+        names: Option<ReviewedCheckout>,
         view: &Arc<Mutex<View>>,
-    ) -> Result<PickRun, String> {
-        if choice == CheckoutChoice::FreshClone {
-            return Ok(self.picked.clone());
-        }
+    ) -> Result<Option<PickRun>, String> {
         let response = self
             .client
             .call(&proxy_request(
                 &self.picked.lease_id,
                 "checkout",
-                Some(serde_json::json!({"workdir":invoker.git_root()})),
+                Some(
+                    serde_json::json!({"workdir":invoker.git_root(),"names":names,"choice":choice}),
+                ),
             ))
             .await
             .map_err(|e| e.to_string())?;
+        if response["name_conflict"] == true {
+            return Ok(None);
+        }
         let cwd: PathBuf =
             serde_json::from_value(response["cwd"].clone()).map_err(|e| e.to_string())?;
         let mut view = view.lock().unwrap();
@@ -1700,8 +1920,12 @@ impl ProxyRun {
             .sessions
             .get(&self.picked.lease_id)
             .ok_or("lease session missing")?;
-        let mut session = Session::open_worktree_for(cwd.clone(), cwd.clone(), invoker)
-            .map_err(|e| e.to_string())?;
+        let mut session = if choice == CheckoutChoice::FreshClone {
+            old.clone()
+        } else {
+            Session::open_worktree_for(cwd.clone(), cwd.clone(), invoker)
+                .map_err(|e| e.to_string())?
+        };
         if let Some(images) = response.get("lease_images").filter(|v| !v.is_null()) {
             session.set_lease_images(
                 serde_json::from_value(images.clone()).map_err(|e| e.to_string())?,
@@ -1729,7 +1953,7 @@ impl ProxyRun {
             );
         }
         self.picked.cwd = cwd;
-        Ok(self.picked.clone())
+        Ok(Some(self.picked.clone()))
     }
     async fn prepare(
         client: crate::command::commands::daemon::client::DaemonClient,
@@ -1747,7 +1971,7 @@ impl ProxyRun {
                     ("server".into(), server.into()),
                     ("host".into(), "foreground".into()),
                 ],
-                body: None,
+                body: Some(serde_json::json!({"defer_checkout":true})),
             })
             .await
             .map_err(|e| match &e {
@@ -1960,6 +2184,7 @@ impl ProxyRun {
             }
         });
         Ok(Self {
+            item_id: lease.item_id,
             terminal,
             _terminal_stop: terminal_stop.drop_guard(),
             client,

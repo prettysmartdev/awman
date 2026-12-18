@@ -784,7 +784,7 @@ impl crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFront
         &mut self,
         report: &crate::data::workflow_prerequisites::WorkflowPrerequisiteReport,
         _next: crate::command::commands::workflow_prerequisites::PrerequisiteReportNext,
-    ) -> Result<(), CommandError> {
+    ) -> Result<crate::data::naming_review::PrerequisiteReviewDecision, CommandError> {
         let summary = report.summary_line();
         match self.logs.open_step_log("workflow", 0, "prerequisites") {
             Ok(mut log) => {
@@ -809,6 +809,6 @@ impl crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFront
                 "squad failed to open workflow prerequisite log"
             ),
         }
-        Ok(())
+        Ok(crate::data::naming_review::PrerequisiteReviewDecision::Continue)
     }
 }

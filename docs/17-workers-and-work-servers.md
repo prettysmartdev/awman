@@ -225,9 +225,15 @@ When the invoking checkout's origin matches the work item's repository,
 foreground CLI and TUI runs offer a worktree in that checkout (`w`) or a fresh
 clone (`f`, also what Esc answers). Ctrl-C at that question releases the lease
 back to the queue and stops the command (exit 130).
-The worktree uses the lease branch and keeps the private inline body and Git
+The worktree keeps the private inline body and Git
 credentials outside the checkout. JSON mode selects a fresh clone without
 prompting. Automatic daemon jobs always use isolated lease workspaces.
+
+In the worktree case awman proposes a branch and worktree folder named after the item (for example `awman/ENV-123-tend-the-orchard` in the folder `awman-ENV-123-tend-the-orchard`), using the naming settings that apply to the checkout you ran the command in; see [Branch and worktree names](07-configuration.md#branch-and-worktree-names). Before it copies any objects or creates anything, you see a **Branch and worktree names** review: Enter accepts the names, **n** opens the [names editor](05-workflows.md#branch-and-worktree-names), and cancelling releases the lease back to the queue. If a name is already taken, the review shows a warning and a free alternative with a numeric suffix. The names you accept are the ones the run uses; a worker run's ID or the lease key is never part of them. Choosing a fresh clone needs no public name and shows no review.
+
+Runs that have nobody to ask, such as automatic daemon jobs, `--json` runs and unattended queues, never show the review. They use the suggested name, or the next free numeric suffix when it is taken, and report the branch and path they used. Isolated lease workspaces are private to the worker and are not named by these settings.
+
+In a named project, every bound repository is suggested the same name, and the project's name is not part of it. A checkout that awman keeps is reported with its path and branch; reopen it with `awman chat --worktree <folder>` or `--branch <branch>`.
 
 ## Running pulled work
 

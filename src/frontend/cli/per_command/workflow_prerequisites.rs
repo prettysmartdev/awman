@@ -6,14 +6,17 @@
 //! with echo off and is never printed or logged. The terminal is not given
 //! up for a host command: the CLI already owns it, so the closure just runs.
 
-use std::io::IsTerminal as _;
+pub(crate) mod naming_editor;
 
 use crate::command::commands::agent_trust::TrustDecision;
 use crate::command::commands::workflow_prerequisites::{
-    GapChoice, IdentityChoice, IdentityPersist, PrerequisiteReportNext, SshChoice, TokenConsent,
-    TokenSourceChoice, ToolChoice, WorkflowPrerequisiteFrontend,
+    GapChoice, IdentityChoice, IdentityPersist, NamingReviewFrontend, PrerequisiteReportNext,
+    SshChoice, TokenConsent, TokenSourceChoice, ToolChoice, WorkflowPrerequisiteFrontend,
 };
 use crate::command::error::CommandError;
+use crate::data::naming_review::{
+    NamingEditorAction, NamingEditorRequest, NamingReview, PrerequisiteReviewDecision,
+};
 use crate::data::prompt::{Prompt, TextPrompt};
 use crate::data::workflow_prerequisites::WorkflowPrerequisiteReport;
 use crate::engine::auth::credential::SecretString;
@@ -24,7 +27,10 @@ use crate::frontend::cli::per_command::helpers;
 /// Print a report's text rendering to stderr (the summary line is its last line).
 pub(crate) fn print_report(report: &WorkflowPrerequisiteReport) {
     for line in report.render_lines() {
-        eprintln!("{line}");
+        eprintln!(
+            "{}",
+            crate::frontend::render_helpers::terminal_safe_line(&line)
+        );
     }
 }
 
@@ -32,32 +38,36 @@ impl WorkflowPrerequisiteFrontend for CliFrontend {
     fn ask_prerequisite_image(&mut self, prompt: &Prompt<bool>) -> Result<bool, CommandError> {
         self.pick_from_prompt(prompt)
     }
-    /// `--json` prints nothing here: the outcome carries the report. Only a
-    /// report that questions follow asks Continue/Abort, after saying what
-    /// continuing leads to; a check-only or headless report is just printed.
+    /// `--json` prints nothing here: the outcome carries the report. An
+    /// interactive review waits for the command layer's decision, including
+    /// a report with no missing checks. Names are already in render_lines.
     fn show_workflow_prerequisites(
         &mut self,
         report: &WorkflowPrerequisiteReport,
         next: PrerequisiteReportNext,
-    ) -> Result<(), CommandError> {
+    ) -> Result<PrerequisiteReviewDecision, CommandError> {
+        self.naming_editor = None;
         if !self.is_json_mode() {
             print_report(report);
-            if matches!(next, PrerequisiteReportNext::Questions { .. })
-                && self.can_ask_prerequisites()
-            {
+            if self.can_ask_prerequisites() {
                 let prompt = crate::command::prompts::prerequisite_report(report, next);
                 eprintln!();
                 eprintln!("{}", prompt.body);
-                if !helpers::press_key(&prompt)? {
-                    return Err(CommandError::Aborted);
-                }
+                return helpers::press_key(&prompt);
             }
         }
-        Ok(())
+        Ok(PrerequisiteReviewDecision::Continue)
     }
 
     fn can_ask_prerequisites(&self) -> bool {
-        !self.non_interactive && !self.is_json_mode() && std::io::stdin().is_terminal()
+        !self.non_interactive && !self.is_json_mode() && helpers::terminal_input_available()
+    }
+
+    fn edit_checkout_names(
+        &mut self,
+        request: &NamingEditorRequest,
+    ) -> Result<NamingEditorAction, CommandError> {
+        naming_editor::edit(self, request)
     }
 
     fn ask_prerequisite_identity(
@@ -161,5 +171,42 @@ impl WorkflowPrerequisiteFrontend for CliFrontend {
             return Ok(TrustDecision::Decline);
         }
         self.pick_from_prompt(prompt)
+    }
+}
+
+impl NamingReviewFrontend for CliFrontend {
+    fn can_review_names(&self) -> bool {
+        self.can_ask_prerequisites()
+    }
+
+    fn review_checkout_names(
+        &mut self,
+        review: &NamingReview,
+        prompt: &Prompt<PrerequisiteReviewDecision>,
+    ) -> Result<PrerequisiteReviewDecision, CommandError> {
+        self.naming_editor = None;
+        if !self.can_review_names() {
+            return Err(CommandError::InteractiveInputUnavailable {
+                prompt: prompt.title.clone(),
+            });
+        }
+        for line in review.render_lines() {
+            eprintln!(
+                "{}",
+                crate::frontend::render_helpers::terminal_safe_line(&line)
+            );
+        }
+        eprintln!(
+            "{}",
+            crate::frontend::render_helpers::terminal_safe_text(&prompt.body)
+        );
+        helpers::press_key(prompt)
+    }
+
+    fn edit_checkout_names(
+        &mut self,
+        request: &NamingEditorRequest,
+    ) -> Result<NamingEditorAction, CommandError> {
+        naming_editor::edit(self, request)
     }
 }

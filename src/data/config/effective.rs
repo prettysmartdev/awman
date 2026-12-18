@@ -31,6 +31,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::data::checkout_paths::{
+    NamingPolicy, NamingPolicyError, PartSeparator, PrefixSeparator,
+};
+
 use crate::data::config::agents::{AcpFallback, AgentAuthMode, LaunchMode};
 use crate::data::config::builtin_launch::BuiltinLaunchSettings;
 use crate::data::config::builtin_network::{BuiltinNetworkConfig, BuiltinNetworkSettings};
@@ -341,6 +345,16 @@ pub type DynamicWorkflowsSource = Layer;
 pub struct Sourced<T> {
     pub value: T,
     pub source: Layer,
+}
+
+/// Invalid effective naming setting and its supplying layer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{key} (set in {layer:?} config): {source}")]
+pub struct WorktreeNamingConfigError {
+    pub key: &'static str,
+    pub layer: Layer,
+    #[source]
+    pub source: NamingPolicyError,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1187,6 +1201,62 @@ impl EffectiveConfig {
             .workflows
             .as_ref()
             .and_then(|w| w.max_concurrent_steps)
+    }
+
+    /// Assemble and validate the independently resolved naming settings.
+    pub fn worktree_naming_policy(&self) -> Result<NamingPolicy, WorktreeNamingConfigError> {
+        let naming = self
+            .merged
+            .worktree
+            .as_ref()
+            .and_then(|w| w.naming.as_ref())
+            .expect("naming defaults are present");
+        let error = |key, source| WorktreeNamingConfigError {
+            key,
+            layer: self.source_of(key),
+            source,
+        };
+        let prefix_separator: PrefixSeparator = naming
+            .prefix_separator
+            .as_deref()
+            .expect("prefix separator default")
+            .parse()
+            .map_err(|e| error("worktree.naming.prefixSeparator", e))?;
+        let part_separator: PartSeparator = naming
+            .part_separator
+            .as_deref()
+            .expect("part separator default")
+            .parse()
+            .map_err(|e| error("worktree.naming.partSeparator", e))?;
+        let prefix = naming.prefix.as_deref().expect("prefix default");
+        NamingPolicy::new(prefix, prefix_separator, part_separator).map_err(|e| {
+            // Name the setting that makes this combination invalid. When a
+            // separator set in another layer than the prefix is what breaks
+            // an otherwise usable prefix (global `refs` + `.`, repo `/`),
+            // point at that separator and its file, not at the prefix's.
+            let prefix_layer = self.source_of("worktree.naming.prefix");
+            let blame = |key: &str| {
+                let layer = self.source_of(key);
+                layer != Layer::Default && layer != prefix_layer
+            };
+            let key = if blame("worktree.naming.prefixSeparator")
+                && PrefixSeparator::ALL.iter().any(|s| {
+                    s.parse()
+                        .is_ok_and(|s| NamingPolicy::new(prefix, s, part_separator).is_ok())
+                }) {
+                "worktree.naming.prefixSeparator"
+            } else if blame("worktree.naming.partSeparator")
+                && PartSeparator::ALL.iter().any(|s| {
+                    s.parse()
+                        .is_ok_and(|s| NamingPolicy::new(prefix, prefix_separator, s).is_ok())
+                })
+            {
+                "worktree.naming.partSeparator"
+            } else {
+                "worktree.naming.prefix"
+            };
+            error(key, e)
+        })
     }
 
     /// `worktree.onDirtyMergeTarget`, when a layer sets it. `None` otherwise,

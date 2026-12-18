@@ -72,6 +72,15 @@ pub enum CheckoutChoice {
     FreshClone,
 }
 
+/// Only the reviewed names cross the foreground handoff. The lease holder
+/// resolves the repository, owner and starting commit itself.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewedCheckout {
+    pub branch: crate::data::checkout_paths::BranchCandidate,
+    pub leaf: crate::data::checkout_paths::WorktreeLeaf,
+    pub policy: crate::data::checkout_paths::NamingPolicy,
+}
+
 /// Instance-local operations. The engine retains the source and every lease;
 /// a presenter can only name the instance's existing work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

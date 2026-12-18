@@ -296,6 +296,12 @@ pub struct WorkflowPrerequisiteReport {
     /// Free-text notes: policy summary ("identity from repo config"), the global acquire argv shown once,
     /// "repo config mounts ~/.ssh into every step", "granted but unused: SSH key (not mounted)".
     pub notes: Vec<String>,
+    /// Branch and worktree names this run will create, one row per bound
+    /// repository (WI 0172). Present whenever an interactive run plans new
+    /// checkouts; frontends show it as an always-visible block, never inside
+    /// collapsed satisfied checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub naming: Option<crate::data::naming_review::NamingReview>,
 }
 
 impl WorkflowPrerequisiteReport {
@@ -326,7 +332,16 @@ impl WorkflowPrerequisiteReport {
                 )
             })
             .count();
-        if count == 0 {
+        if count == 0
+            && self
+                .checks
+                .iter()
+                .any(|check| check.status == PrerequisiteStatus::Unknown)
+        {
+            "some workflow prerequisites could not be checked".into()
+        } else if count == 0 && self.checks.len() == 1 {
+            "1 workflow prerequisite is satisfied".into()
+        } else if count == 0 {
             format!(
                 "all {} workflow prerequisites are satisfied",
                 self.checks.len()

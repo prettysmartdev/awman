@@ -875,9 +875,12 @@ message = "Done"
                 &mut self,
                 _: &WorkflowPrerequisiteReport,
                 _: PrerequisiteReportNext,
-            ) -> Result<(), awman::command::error::CommandError> {
+            ) -> Result<
+                awman::data::naming_review::PrerequisiteReviewDecision,
+                awman::command::error::CommandError,
+            > {
                 self.reports += 1;
-                Ok(())
+                Ok(awman::data::naming_review::PrerequisiteReviewDecision::Continue)
             }
             // Any credential question uses the trait's error default, so a
             // second consent round fails this test even without a report.
@@ -1065,4 +1068,6 @@ type = "poll_ci"
         drop(server);
         s.finish();
     }
+
+    mod naming_review;
 }

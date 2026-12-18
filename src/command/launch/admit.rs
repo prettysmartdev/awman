@@ -15,6 +15,7 @@ use crate::command::commands::launch_policy::{
     LaunchModeDecision, LaunchPolicy,
 };
 use crate::command::commands::mount_scope::MountScope;
+use crate::command::commands::session_worktree::SessionCheckoutPlan;
 use crate::command::commands::workspace_access;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
@@ -49,6 +50,7 @@ impl Transport {
 
 /// Everything admission decided. Nothing here owns a resource.
 pub(crate) struct Admitted {
+    pub checkout: Option<SessionCheckoutPlan>,
     pub agent: AgentName,
     pub definition: ResolvedAgent,
     pub transport: Transport,
@@ -179,6 +181,16 @@ pub(crate) async fn admit(
         None
     };
 
+    // Even granting trust can write a file. Resolve the selector and review
+    // all generated names first, without fetching, adopting or taking leases.
+    let checkout = match &intent.flags.session_worktree {
+        Some(target) => Some(
+            SessionCheckoutPlan::review(target, invoker, engines.git_engine.clone(), frontend)
+                .await?,
+        ),
+        None => None,
+    };
+
     // Agent, then its trust review before anything resolves its definition.
     // Definitions and trust records are read off the executor; the review
     // itself is asked here, through the frontend.
@@ -244,6 +256,7 @@ pub(crate) async fn admit(
     // here, before any side effect; otherwise the plan is resolved and the
     // agent checked against it.
     let mut admitted = Admitted {
+        checkout,
         agent,
         definition,
         transport,

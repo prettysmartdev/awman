@@ -379,6 +379,19 @@ pub enum CommandError {
     #[error("command aborted by user")]
     Aborted,
 
+    /// An interactively accepted branch/worktree name was claimed by
+    /// someone else between review and exclusive creation (WI 0172). The
+    /// workflow returns to the same review with the draft retained; nothing
+    /// of this attempt remains except `retained`.
+    #[error("{conflict} (repository {repository}); choose another name")]
+    CheckoutNameConflict {
+        row: crate::data::naming_review::NamingRowId,
+        repository: String,
+        field: crate::data::naming_review::NamingFieldKind,
+        conflict: Box<crate::engine::git::NameConflict>,
+        retained: Vec<String>,
+    },
+
     /// A failed worktree merge-back that is still unresolved after the
     /// merge-fix agent ran. The merge state is left in `git_root`.
     #[error(
@@ -904,6 +917,7 @@ impl CommandError {
             | CommandError::ProjectWorktreePlainDirectory { .. }
             | CommandError::Project(_) => 2,
         CommandError::Aborted => 130,
+        CommandError::CheckoutNameConflict { .. } => 1,
         CommandError::Edit(_) => 1,
         CommandError::WorkItem(e) => e.exit_code(),
         CommandError::DraftSync(_) => 1,
@@ -1321,6 +1335,7 @@ impl CommandError {
 
             CommandError::AutomationFailed { .. } => STEP,
             CommandError::WorktreeGitMountUnsupported { .. } => PREFLIGHT,
+            CommandError::CheckoutNameConflict { .. } => PREFLIGHT,
             CommandError::Engine(source) => source.stage(),
             CommandError::RuntimeWaitFailed(_)
             | CommandError::ProfileOutputIncomplete
@@ -1500,6 +1515,7 @@ impl CommandError {
             CommandError::CommandBoxParse(_) => "command_box_parse_failed",
 
             CommandError::Aborted => outcome_codes::ABORTED,
+            CommandError::CheckoutNameConflict { .. } => "checkout_name_conflict",
             CommandError::MergeConflict { .. } => failure_codes::MERGE_CONFLICT,
             CommandError::MergeTargetDirty { .. } => failure_codes::MERGE_TARGET_DIRTY,
             CommandError::WorktreeExists { .. } => failure_codes::WORKTREE_EXISTS,

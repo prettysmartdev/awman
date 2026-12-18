@@ -14,13 +14,16 @@
 
 use crate::command::commands::agent_trust::TrustDecision;
 use crate::command::commands::workflow_prerequisites::{
-    GapChoice, IdentityChoice, IdentityPersist, PrerequisiteReportNext, SshChoice, TokenConsent,
-    TokenSourceChoice, ToolChoice, WorkflowPrerequisiteFrontend,
+    GapChoice, IdentityChoice, IdentityPersist, NamingReviewFrontend, PrerequisiteReportNext,
+    SshChoice, TokenConsent, TokenSourceChoice, ToolChoice, WorkflowPrerequisiteFrontend,
 };
 use crate::command::error::CommandError;
 use crate::command::instance::frontend::InstanceCommandFrontend;
 use crate::data::dialog::{DialogRequest, DialogResponse, ReviewBody, ReviewRequest};
 use crate::data::message::UserMessageSink;
+use crate::data::naming_review::{
+    NamingEditorAction, NamingEditorRequest, NamingReview, PrerequisiteReviewDecision,
+};
 use crate::data::prompt::{Prompt, TextPrompt};
 use crate::data::workflow_prerequisites::WorkflowPrerequisiteReport;
 use crate::engine::auth::credential::SecretString;
@@ -64,20 +67,23 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
         self.ask_prerequisite_prompt(prompt)
     }
     /// One entry per check, with what continuing leads to pinned above the
-    /// choices. A check-only report offers only Close.
+    /// choices, and the branch/worktree names block when the run will create
+    /// checkouts. A check-only report offers only Close. Enter is Continue,
+    /// `n` EditNames (when offered), `q`/Esc on a question Cancel; an
+    /// interrupt (Ctrl-C, a lost relay) is `Aborted`, never Continue.
     fn show_workflow_prerequisites(
         &mut self,
         report: &WorkflowPrerequisiteReport,
         next: PrerequisiteReportNext,
-    ) -> Result<(), CommandError> {
-        if self.is_headless_cli() {
+    ) -> Result<PrerequisiteReviewDecision, CommandError> {
+        if !self.can_ask_prerequisites() {
             for text in report.render_lines() {
                 self.write_message(crate::data::message::UserMessage {
                     level: crate::data::message::MessageLevel::Info,
                     text,
                 });
             }
-            return Ok(());
+            return Ok(PrerequisiteReviewDecision::Continue);
         }
         let prompt = crate::command::prompts::prerequisite_report(report, next);
         let state = crate::command::prompts::review_request(
@@ -86,21 +92,28 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
             Vec::new(),
         )
         .with_note(prompt.body.clone());
-        match self.ask_dialog(DialogRequest::Review(state))? {
-            DialogResponse::Dismissed
-                if matches!(next, PrerequisiteReportNext::Questions { .. }) =>
-            {
-                Err(CommandError::Aborted)
-            }
-            DialogResponse::Char(key) if prompt.answer_for_key(key) == Some(false) => {
-                Err(CommandError::Aborted)
-            }
-            _ => Ok(()),
-        }
+        let answer = match self.ask_dialog(DialogRequest::Review(state))? {
+            DialogResponse::Char(key) => prompt.answer_for_key(key),
+            _ => None,
+        };
+        answer
+            .or(prompt.default_on_dismiss)
+            .ok_or(CommandError::Aborted)
+    }
+
+    /// The unified editor as one `NamingEditor` dialog per round. A dismissal
+    /// is Done at the request's cursor; an interrupt aborts.
+    fn edit_checkout_names(
+        &mut self,
+        request: &NamingEditorRequest,
+    ) -> Result<NamingEditorAction, CommandError> {
+        self.ask_naming_editor(request)
     }
 
     fn can_ask_prerequisites(&self) -> bool {
         !self.is_headless_cli()
+            && self.parsed.args.flag_bool("headless") != Some(true)
+            && self.parsed.args.flag_bool("json") != Some(true)
     }
 
     fn ask_prerequisite_identity(
@@ -317,5 +330,55 @@ impl InstanceCommandFrontend {
         };
         handle.exit(if result.is_ok() { 0 } else { 1 });
         result
+    }
+}
+
+impl InstanceCommandFrontend {
+    /// One round of the unified name editor. The TUI and a relayed CLI
+    /// render the same `NamingEditor` request; an answer that does not fit
+    /// the request is treated as Done at the request's cursor.
+    fn ask_naming_editor(
+        &self,
+        request: &NamingEditorRequest,
+    ) -> Result<NamingEditorAction, CommandError> {
+        let done = NamingEditorAction::Done {
+            cursor: request.cursor.clone(),
+        };
+        Ok(
+            match self.ask_dialog(DialogRequest::NamingEditor(request.clone()))? {
+                DialogResponse::NamingEditor(action) if request.accepts(&action) => action,
+                DialogResponse::Interrupted => return Err(CommandError::Aborted),
+                _ => done,
+            },
+        )
+    }
+}
+
+/// Session and worker hosts review generated names through the same review
+/// dialog and editor as a workflow.
+impl NamingReviewFrontend for InstanceCommandFrontend {
+    fn can_review_names(&self) -> bool {
+        self.can_ask_prerequisites()
+    }
+
+    fn review_checkout_names(
+        &mut self,
+        review: &NamingReview,
+        prompt: &Prompt<PrerequisiteReviewDecision>,
+    ) -> Result<PrerequisiteReviewDecision, CommandError> {
+        let state = crate::command::prompts::review_request(
+            prompt,
+            ReviewBody::Prose(review.render_lines().join("\n")),
+            Vec::new(),
+        )
+        .with_note(prompt.body.clone());
+        self.ask_prerequisite_review(prompt, state)
+    }
+
+    fn edit_checkout_names(
+        &mut self,
+        request: &NamingEditorRequest,
+    ) -> Result<NamingEditorAction, CommandError> {
+        self.ask_naming_editor(request)
     }
 }
