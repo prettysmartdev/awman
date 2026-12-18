@@ -13,13 +13,17 @@
 //!   ([`safe_tree::read_stable_at`]);
 //! - nothing is ever copied back;
 //! - a missing host directory starts the private directory empty;
-//! - at most [`SEED_MAX_ENTRIES`] entries and [`SEED_MAX_BYTES`] bytes. A
+//! - the immutable launch policy caps entries and bytes per root. A
 //!   partial copy could drop a `deny` rule, so exceeding a cap fails the
 //!   launch instead of truncating;
 //! - files are private (`0600`, or `0700` for executable helpers), directories
 //!   `0700` (Unix).
 
+use crate::data::config::host_settings::HostCopyPolicy;
+#[cfg(unix)]
+use crate::data::host_settings_report::{BudgetDimension, HostSettingsBudgetExceeded};
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::data::fs::path_guard::TrustedBase;
 #[cfg(unix)]
@@ -28,10 +32,11 @@ use crate::engine::error::EngineError;
 
 type FileTransform<'a> = dyn Fn(&Path, Vec<u8>) -> Result<Vec<u8>, EngineError> + 'a;
 
-/// Most entries (files plus directories) one seed may copy.
-pub const SEED_MAX_ENTRIES: usize = 5_000;
-/// Most file bytes one seed may copy.
-pub const SEED_MAX_BYTES: u64 = 32 * 1024 * 1024;
+#[derive(Clone, Copy)]
+pub(crate) struct SeedLimits<'a> {
+    pub policy: &'a HostCopyPolicy,
+    pub root: &'a str,
+}
 
 #[cfg(unix)]
 const SKIPPED_NAMES: &[&str] = &["node_modules", ".git"];
@@ -46,6 +51,8 @@ const PROFILE_FILE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub(crate) enum Selection {
     Skip,
     Directory,
+    /// Include a file, or a directory only when retained descendants remain.
+    Prune,
     Include,
 }
 
@@ -68,28 +75,13 @@ pub(crate) fn seed_selected(
     data_home: Option<&Path>,
     relative: &str,
     dest: Option<&Path>,
+    limits: &SeedLimits<'_>,
     include: &dyn Fn(&Path) -> Selection,
+    cancelled: &AtomicBool,
 ) -> Result<bool, EngineError> {
-    seed_selected_capped(
-        home,
-        data_home,
-        relative,
-        dest,
-        SEED_MAX_ENTRIES,
-        SEED_MAX_BYTES,
-        include,
-    )
-}
-
-fn seed_selected_capped(
-    home: Option<&TrustedBase>,
-    data_home: Option<&Path>,
-    relative: &str,
-    dest: Option<&Path>,
-    max_entries: usize,
-    max_bytes: u64,
-    include: &dyn Fn(&Path) -> Selection,
-) -> Result<bool, EngineError> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(EngineError::HostSettingsCopyCancelled);
+    }
     #[cfg(unix)]
     {
         let Some((source_dir, source)) = open_seed_source(home, data_home, relative)? else {
@@ -98,11 +90,13 @@ fn seed_selected_capped(
         let mut budget = Budget {
             entries: 0,
             bytes: 0,
-            max_entries,
-            max_bytes,
-            max_file_bytes: max_bytes,
+            max_entries: limits.policy.max_entries().value,
+            max_bytes: limits.policy.max_bytes().value,
+            max_file_bytes: limits.policy.max_bytes().value,
             root: format!("~/{relative}"),
             trust: TreeTrust::HostOwned,
+            host: Some(*limits),
+            cancelled,
         };
         copy_selected_dir(
             &source_dir,
@@ -111,56 +105,19 @@ fn seed_selected_capped(
             &mut budget,
             Path::new(""),
             include,
-            &|_, bytes| Ok(bytes),
+            None,
         )?;
         Ok(true)
     }
     #[cfg(not(unix))]
     {
-        let _ = (dest, max_entries, max_bytes, include);
+        let _ = (dest, limits.policy, limits.root, include);
         if seed_source_exists(home, data_home, relative)? {
             return Err(EngineError::Config(
                 "secure session config copying is unavailable on this platform".into(),
             ));
         }
         Ok(false)
-    }
-}
-
-/// Whether [`seed_selected`] would copy anything from `<home>/<relative>`:
-/// the same validation and selection, inspecting the directory's entries
-/// without opening or copying any of them.
-pub(crate) fn any_selected(
-    home: Option<&TrustedBase>,
-    data_home: Option<&Path>,
-    relative: &str,
-    include: &dyn Fn(&Path) -> bool,
-) -> Result<bool, EngineError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let Some((source_dir, source)) = open_seed_source(home, data_home, relative)? else {
-            return Ok(false);
-        };
-        let listing =
-            nix::dir::Dir::from_fd(source_dir).map_err(|e| EngineError::io(&source, e.into()))?;
-        for entry in listing {
-            let entry = entry.map_err(|e| EngineError::io(&source, e.into()))?;
-            let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
-            if name != "."
-                && name != ".."
-                && !SKIPPED_NAMES.iter().any(|skip| name == *skip)
-                && include(Path::new(name))
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = include;
-        seed_source_exists(home, data_home, relative)
     }
 }
 
@@ -200,7 +157,7 @@ fn seed_source(
 /// Open the validated seed source with no-follow beneath HOME's trusted
 /// base. `None` when there is no HOME or the directory does not exist.
 #[cfg(unix)]
-fn open_seed_source(
+pub(crate) fn open_seed_source(
     home: Option<&TrustedBase>,
     data_home: Option<&Path>,
     relative: &str,
@@ -219,7 +176,7 @@ fn open_seed_source(
 }
 
 #[cfg(not(unix))]
-fn seed_source_exists(
+pub(crate) fn seed_source_exists(
     home: Option<&TrustedBase>,
     data_home: Option<&Path>,
     relative: &str,
@@ -235,23 +192,29 @@ fn seed_source_exists(
 }
 
 #[cfg(unix)]
-struct Budget {
-    entries: usize,
+struct Budget<'a> {
+    entries: u64,
     bytes: u64,
-    max_entries: usize,
+    max_entries: u64,
     max_bytes: u64,
     max_file_bytes: u64,
     root: String,
     trust: TreeTrust,
+    host: Option<SeedLimits<'a>>,
+    cancelled: &'a AtomicBool,
 }
 
 #[cfg(unix)]
-impl Budget {
+impl Budget<'_> {
     /// Count one entry, refusing once a cap is exceeded. A partial copy could
     /// drop a restrictive rule.
-    fn take_entry(&mut self, path: &Path) -> Result<(), EngineError> {
-        self.entries += 1;
-        if self.entries > self.max_entries {
+    fn take_entry(&mut self, path: &Path, relative: &Path) -> Result<(), EngineError> {
+        let next = self.entries.checked_add(1);
+        self.entries = next.unwrap_or(u64::MAX);
+        if next.is_none() || self.entries > self.max_entries {
+            if self.host.is_some() {
+                return Err(self.exceeded(BudgetDimension::Entries, relative, self.bytes));
+            }
             return Err(EngineError::Config(format!(
                 "{} has more than {} entries; awman copies it into the session and refuses a \
                  partial copy. Remove unneeded files from it and retry (at {})",
@@ -263,7 +226,14 @@ impl Budget {
         Ok(())
     }
 
-    fn over_bytes(&self, path: &Path) -> EngineError {
+    fn over_bytes(&self, path: &Path, relative: &Path, size: u64) -> EngineError {
+        if self.host.is_some() {
+            return self.exceeded(
+                BudgetDimension::Bytes,
+                relative,
+                self.bytes.saturating_add(size),
+            );
+        }
         EngineError::Config(format!(
             "{} is larger than {} MiB; awman copies it into the session and refuses a \
              partial copy. Remove unneeded files from it and retry (at {})",
@@ -271,6 +241,35 @@ impl Budget {
             self.max_bytes / (1024 * 1024),
             path.display()
         ))
+    }
+
+    fn exceeded(
+        &self,
+        dimension: BudgetDimension,
+        relative: &Path,
+        observed_bytes: u64,
+    ) -> EngineError {
+        let host = self.host.expect("host budget context");
+        let limit = match dimension {
+            BudgetDimension::Bytes => host.policy.max_bytes(),
+            BudgetDimension::Entries => host.policy.max_entries(),
+        };
+        EngineError::HostSettingsBudget(Box::new(HostSettingsBudgetExceeded {
+            agent: host.policy.agent().into(),
+            root: host.root.into(),
+            dimension,
+            limit: limit.value,
+            limit_key: limit.key.clone(),
+            limit_source: limit.source,
+            observed_bytes,
+            observed_entries: self.entries,
+            observations_complete: false,
+            crossing_path: Path::new(host.root)
+                .join(relative)
+                .to_string_lossy()
+                .into_owned(),
+            policy: host.policy.clone(),
+        }))
     }
 
     /// The most bytes the next file may hold.
@@ -333,6 +332,8 @@ fn copy_tree(
         max_file_bytes: PROFILE_FILE_MAX_BYTES,
         root: "profile state".into(),
         trust,
+        host: None,
+        cancelled: &AtomicBool::new(false),
     };
     copy_selected_dir(
         &dir,
@@ -341,8 +342,9 @@ fn copy_tree(
         &mut budget,
         Path::new(""),
         &|path| include(path).into(),
-        transform,
+        Some(transform),
     )
+    .map(|_| ())
 }
 #[cfg(not(unix))]
 pub fn copy_profile_tree(
@@ -372,20 +374,27 @@ fn copy_selected_dir(
     dir: &std::os::fd::OwnedFd,
     source: &Path,
     dest: Option<&Path>,
-    budget: &mut Budget,
+    budget: &mut Budget<'_>,
     relative: &Path,
     include: &dyn Fn(&Path) -> Selection,
-    transform: &FileTransform<'_>,
-) -> Result<(), EngineError> {
+    transform: Option<&FileTransform<'_>>,
+) -> Result<bool, EngineError> {
     use nix::fcntl::{openat, AtFlags, OFlag};
     use nix::sys::stat::{fstatat, Mode, SFlag};
     use safe_tree::StableReadError;
     use std::os::unix::ffi::OsStrExt;
+    if budget.cancelled.load(Ordering::Relaxed) {
+        return Err(EngineError::HostSettingsCopyCancelled);
+    }
     let listing = nix::dir::Dir::from_fd(
         nix::unistd::dup(dir).map_err(|e| EngineError::io(source, e.into()))?,
     )
     .map_err(|e| EngineError::io(source, e.into()))?;
+    let mut retained = false;
     for entry in listing {
+        if budget.cancelled.load(Ordering::Relaxed) {
+            return Err(EngineError::HostSettingsCopyCancelled);
+        }
         let entry = entry.map_err(|e| EngineError::io(source, e.into()))?;
         let name = std::ffi::OsStr::from_bytes(entry.file_name().to_bytes());
         if name == "." || name == ".." || SKIPPED_NAMES.iter().any(|skip| name == *skip) {
@@ -397,6 +406,15 @@ fn copy_selected_dir(
             continue;
         }
         let from = source.join(name);
+        if budget.host.is_some() && rel.components().count() > 256 {
+            return Err(refused(
+                &from,
+                StableReadError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "settings tree exceeds the traversal depth of 256",
+                )),
+            ));
+        }
         let to = dest.map(|dest| dest.join(name));
         let stat = fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)
             .map_err(|e| EngineError::io(&from, e.into()))?;
@@ -408,22 +426,78 @@ fn copy_selected_dir(
                     from.display()
                 )));
             }
-            budget.take_entry(&from)?;
+            budget.take_entry(&from, &rel)?;
             let limit = budget.file_limit();
+            if transform.is_none() {
+                let copied = match &to {
+                    Some(to) => safe_tree::copy_stable_at(
+                        dir,
+                        name,
+                        &budget.trust,
+                        limit,
+                        to,
+                        budget.cancelled,
+                    ),
+                    None => safe_tree::check_stable_at(
+                        dir,
+                        name,
+                        &budget.trust,
+                        limit,
+                        budget.cancelled,
+                    ),
+                };
+                let copied = match copied {
+                    Ok(copied) => copied,
+                    Err(safe_tree::StableCopyError::Source(StableReadError::TooLarge(size)))
+                        if budget
+                            .bytes
+                            .checked_add(size)
+                            .is_none_or(|bytes| bytes > budget.max_bytes) =>
+                    {
+                        return Err(budget.over_bytes(&from, &rel, size))
+                    }
+                    Err(safe_tree::StableCopyError::Source(reason)) => {
+                        return Err(refused(&from, reason))
+                    }
+                    Err(safe_tree::StableCopyError::Write(error)) => {
+                        return Err(EngineError::io(to.as_deref().unwrap_or(&from), error))
+                    }
+                    Err(safe_tree::StableCopyError::Cancelled) => {
+                        return Err(EngineError::HostSettingsCopyCancelled)
+                    }
+                };
+                // The primitive sets the private mode, including executable helpers.
+                debug_assert!(copied.mode != 0);
+                budget.bytes = budget
+                    .bytes
+                    .checked_add(copied.bytes)
+                    .filter(|bytes| *bytes <= budget.max_bytes)
+                    .ok_or_else(|| budget.over_bytes(&from, &rel, copied.bytes))?;
+                retained = true;
+                continue;
+            }
             let file = match safe_tree::read_stable_at(dir, name, &budget.trust, limit) {
                 Ok(file) => file,
                 Err(StableReadError::TooLarge(size))
-                    if budget.bytes.saturating_add(size) > budget.max_bytes =>
+                    if budget
+                        .bytes
+                        .checked_add(size)
+                        .is_none_or(|bytes| bytes > budget.max_bytes) =>
                 {
-                    return Err(budget.over_bytes(&from))
+                    return Err(budget.over_bytes(&from, &rel, size))
                 }
                 Err(e) => return Err(refused(&from, e)),
             };
-            budget.bytes = budget.bytes.saturating_add(file.bytes.len() as u64);
+            budget.bytes = budget
+                .bytes
+                .checked_add(file.bytes.len() as u64)
+                .filter(|bytes| *bytes <= budget.max_bytes)
+                .ok_or_else(|| budget.over_bytes(&from, &rel, file.bytes.len() as u64))?;
             if let Some(to) = &to {
-                let bytes = transform(&rel, file.bytes)?;
+                let bytes = transform.expect("buffered transform")(&rel, file.bytes)?;
                 copy_private_file(&mut bytes.as_slice(), to, file.mode & 0o111 != 0)?;
             }
+            retained = true;
             continue;
         }
         if kind != SFlag::S_IFDIR {
@@ -444,11 +518,10 @@ fn copy_selected_dir(
             Err(e) => return Err(EngineError::io(&from, e.into())),
         };
         check_dir(&input, &stat, &from, &budget.trust)?;
-        budget.take_entry(&from)?;
         if let Some(to) = &to {
             create_private_dir(to)?;
         }
-        copy_selected_dir(
+        let children = copy_selected_dir(
             &input,
             &from,
             to.as_deref(),
@@ -457,8 +530,16 @@ fn copy_selected_dir(
             include,
             transform,
         )?;
+        if !children && matches!(selection, Selection::Directory | Selection::Prune) {
+            if let Some(to) = &to {
+                std::fs::remove_dir(to).map_err(|e| EngineError::io(to, e))?;
+            }
+            continue;
+        }
+        budget.take_entry(&from, &rel)?;
+        retained = true;
     }
-    Ok(())
+    Ok(retained)
 }
 
 /// The opened directory is the one enumerated, and a host-owned tree belongs
@@ -540,12 +621,18 @@ mod tests {
     /// Seed `relative` from `home` (resolved as a trusted base, as the
     /// environment produces it) with every entry selected.
     fn seed(home: &Path, relative: &str, dest: &Path) -> Result<bool, EngineError> {
+        let policy = HostCopyPolicy::builtin_default("fixture");
         seed_selected(
             Some(&TrustedBase::resolve(home)),
             None,
             relative,
             Some(dest),
+            &SeedLimits {
+                policy: &policy,
+                root: relative,
+            },
             &|_| Selection::Include,
+            &AtomicBool::new(false),
         )
     }
 
@@ -557,15 +644,66 @@ mod tests {
         max_entries: usize,
         max_bytes: u64,
     ) -> Result<bool, EngineError> {
-        seed_selected_capped(
+        let policy = HostCopyPolicy::with_limits("fixture", max_bytes, max_entries as u64, vec![]);
+        seed_selected(
             Some(&TrustedBase::resolve(home)),
             None,
             relative,
             Some(dest),
-            max_entries,
-            max_bytes,
+            &SeedLimits {
+                policy: &policy,
+                root: relative,
+            },
             &|_| Selection::Include,
+            &AtomicBool::new(false),
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_default_byte_boundary_and_one_byte_over_are_typed() {
+        let home = tempdir();
+        let root = home.path().join(".future");
+        std::fs::create_dir(&root).unwrap();
+        let file = std::fs::File::create(root.join("large")).unwrap();
+        let policy = HostCopyPolicy::builtin_default("future");
+        assert_eq!(policy.max_bytes().value, 134_217_728);
+        let limits = SeedLimits {
+            policy: &policy,
+            root: ".future",
+        };
+        file.set_len(policy.max_bytes().value).unwrap();
+        assert!(seed_selected(
+            Some(&TrustedBase::resolve(home.path())),
+            None,
+            ".future",
+            None,
+            &limits,
+            &|_| Selection::Include,
+            &AtomicBool::new(false)
+        )
+        .unwrap());
+        file.set_len(policy.max_bytes().value + 1).unwrap();
+        let error = seed_selected(
+            Some(&TrustedBase::resolve(home.path())),
+            None,
+            ".future",
+            None,
+            &limits,
+            &|_| Selection::Include,
+            &AtomicBool::new(false),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), "host_settings_budget_exceeded");
+        assert_eq!(error.exit_code(), 2);
+        let EngineError::HostSettingsBudget(report) = error else {
+            panic!("typed report required");
+        };
+        assert_eq!(report.dimension, BudgetDimension::Bytes);
+        assert_eq!(report.observed_bytes, policy.max_bytes().value + 1);
+        assert_eq!(report.observed_entries, 1);
+        assert_eq!(report.crossing_path, ".future/large");
+        assert!(!report.observations_complete);
     }
 
     /// A HOME whose parent the user cannot write (macOS `/Users` is root
@@ -770,12 +908,19 @@ mod tests {
         let home = tempdir();
         let dest = tempdir();
         assert!(!seed(home.path(), ".config/opencode", dest.path()).unwrap());
-        assert!(
-            !seed_selected(None, None, ".config/opencode", Some(dest.path()), &|_| {
-                Selection::Include
-            })
-            .unwrap()
-        );
+        assert!(!seed_selected(
+            None,
+            None,
+            ".config/opencode",
+            Some(dest.path()),
+            &SeedLimits {
+                policy: &HostCopyPolicy::builtin_default("fixture"),
+                root: ".config/opencode"
+            },
+            &|_| { Selection::Include },
+            &AtomicBool::new(false)
+        )
+        .unwrap());
         assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
     }
 
@@ -814,7 +959,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("~/.config/opencode") && err.contains("MiB"),
+            err.contains("~/.config/opencode") && err.contains("25 bytes"),
             "{err}"
         );
     }
@@ -877,14 +1022,17 @@ mod tests {
         let cfg = home.path().join(".config/opencode");
         std::fs::create_dir_all(&cfg).unwrap();
         let dest = tempdir();
-        assert!(seed_selected_capped(
+        assert!(seed_selected(
             Some(&TrustedBase::resolve(home.path())),
             Some(&cfg),
             ".config/opencode",
             Some(dest.path()),
-            100,
-            1000,
+            &SeedLimits {
+                policy: &HostCopyPolicy::with_limits("fixture", 1000, 100, vec![]),
+                root: ".config/opencode"
+            },
             &|_| Selection::Include,
+            &AtomicBool::new(false),
         )
         .is_err());
     }
@@ -912,6 +1060,8 @@ mod tests {
             max_file_bytes: 1000,
             root: "fixture".into(),
             trust: TreeTrust::HostOwned,
+            host: None,
+            cancelled: &AtomicBool::new(false),
         };
         assert!(copy_selected_dir(
             &pinned,
@@ -920,7 +1070,7 @@ mod tests {
             &mut budget,
             Path::new(""),
             &|_| Selection::Include,
-            &|_, b| Ok(b),
+            None,
         )
         .is_err());
         assert!(!dest.path().join("policy").exists());

@@ -305,19 +305,35 @@ impl InstanceCommandFrontend {
         step_name: &str,
         request: DialogRequest,
     ) -> Result<DialogResponse, CommandError> {
-        // A request left over from an earlier board must not close this one.
-        self.signals.take_report_dialog_dismiss();
         let opened = std::time::Instant::now();
+        let mut seen_report = !self.agent_resumed(step_name);
+        self.ask_until_closed(request, || {
+            if !self.agent_resumed(step_name) {
+                seen_report = true;
+                return false;
+            }
+            let touched = self.signals.last_user_input().is_some_and(|t| t >= opened)
+                && (!self.parallel_group_active
+                    || self.signals.last_user_step().as_deref() == Some(step_name));
+            seen_report && !touched
+        })
+    }
 
+    /// Close a transient question through the presenter and drain its
+    /// response before asking the next one, including on the daemon relay.
+    pub(crate) fn ask_until_closed(
+        &self,
+        request: DialogRequest,
+        mut finished: impl FnMut() -> bool,
+    ) -> Result<DialogResponse, CommandError> {
+        self.signals.take_report_dialog_dismiss();
         let _ = self.dialog_tx.send(request);
         if let Some(wake) = &self.wake {
             wake.notify_one();
         }
         let rx = self.dialog_rx.lock().map_err(|_| CommandError::Aborted)?;
         let mut dismiss_requested = false;
-        // The tab learns of reports asynchronously: only a resume seen
-        // after the reported problem/done itself reached the tab counts.
-        let mut seen_report = !self.agent_resumed(step_name);
+
         loop {
             if self.command_cancel.is_cancelled() {
                 return Err(CommandError::Aborted);
@@ -340,18 +356,7 @@ impl InstanceCommandFrontend {
             if dismiss_requested {
                 continue;
             }
-            let resumed = self.agent_resumed(step_name);
-            if !resumed {
-                seen_report = true;
-                continue;
-            }
-            let touched = self.signals.last_user_input().is_some_and(|t| t >= opened)
-                && if self.parallel_group_active {
-                    self.signals.last_user_step().as_deref() == Some(step_name)
-                } else {
-                    true
-                };
-            if seen_report && !touched {
+            if finished() {
                 self.signals.request_report_dialog_dismiss();
                 dismiss_requested = true;
             }
@@ -434,13 +439,21 @@ impl InstanceCommandFrontend {
         )
     }
     pub(crate) fn is_headless_cli(&self) -> bool {
-        self.is_cli()
-            && (!self.input_available
-                || self.parsed.args.flag_bool("headless") == Some(true)
-                || self.parsed.args.flag_bool("json") == Some(true))
+        self.is_cli() && self.is_headless_invocation()
     }
+    /// Command mode, independently of the frontend that renders it. JSON
+    /// requests headless mode through the catalogue's implication rule.
+    pub(crate) fn is_headless_invocation(&self) -> bool {
+        crate::command::dispatch::ResolvedFlags::is_headless(
+            self.parsed.args.flag_bool("headless") == Some(true)
+                || self.parsed.args.flag_bool("json") == Some(true),
+            self.input_available,
+        )
+    }
+    /// The owner-local unattended answer profile. It also applies when a
+    /// TUI command explicitly requests headless/JSON mode.
     pub(crate) fn cli_defaults(&self) -> Option<crate::command::headless::HeadlessDefaults> {
-        self.is_headless_cli()
+        self.is_headless_invocation()
             .then(crate::command::headless::HeadlessDefaults::cli)
     }
     pub fn with_wake(mut self, wake: Arc<tokio::sync::Notify>) -> Self {

@@ -4,6 +4,7 @@
 //! terminal, and returns a typed Layer 2 enum value when the user responds.
 //! Cancellable with Esc.
 
+pub(crate) mod host_settings;
 pub(crate) mod project_editor;
 pub(crate) mod project_wizard;
 pub use crate::data::config::show::{ConfigShowRejectedEdit, ConfigShowRow};
@@ -107,6 +108,9 @@ pub enum Dialog {
     /// The unified branch/worktree name editor (WI 0172): every repository's
     /// fields in one scrollable list, one field edited inline at a time.
     NamingEditor(NamingEditorState),
+    HostSettings(host_settings::HostSettingsState),
+    /// A scrolling keyed prompt; retains Custom's single-key Enter convention.
+    Keyed(ReviewState),
     /// Unrecoverable startup error (e.g. an invalid `runtime:` value in the
     /// global config). The only action is quitting: Enter, Esc, and Ctrl-C
     /// all exit the TUI.

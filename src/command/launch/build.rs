@@ -8,11 +8,17 @@
 
 use std::sync::Arc;
 
+use super::host_settings_recovery::{
+    describe_adjustment, CancelFlag, HostSettingsDecisions, HostSettingsRecovery, RecoveryContext,
+};
 use crate::command::commands::launch_policy::LaunchPolicy;
 use crate::command::dispatch::Engines;
+use crate::command::error::CommandError;
 use crate::data::agent_policy::ResolvedAgentPolicy;
+use crate::data::host_settings_recovery::{HostSettingsRecoveryAnswer, HostSettingsRecoveryPrompt};
+use crate::data::host_settings_report::HostSettingsBudgetExceeded;
 use crate::data::launch_metadata::LaunchFacts;
-use crate::data::message::{UserMessage, UserMessageSink};
+use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::{AgentName, Session};
 use crate::data::skill_warning::SkillReport;
 use crate::data::workspace::WorkspaceAccess;
@@ -44,6 +50,19 @@ pub trait LaunchReports: UserMessageSink {
     /// with agent windows pairs the facts with the launch's I/O; frontends
     /// without windows keep the no-op default.
     fn report_launch(&mut self, _facts: LaunchFacts) {}
+
+    /// Ask one stage of host-settings budget recovery (WI 0165). Layer 2
+    /// (`host_settings_recovery`) words every stage, validates every answer
+    /// and loops; a frontend only renders the stage and returns the typed
+    /// answer. The default cannot ask: every unattended launcher (the API,
+    /// squad logs, audits, buffered reports) refuses without code of its own.
+    /// Only a frontend with a person at it overrides this.
+    fn ask_host_settings_recovery(
+        &mut self,
+        _prompt: &HostSettingsRecoveryPrompt,
+    ) -> Result<HostSettingsRecoveryAnswer, CommandError> {
+        Ok(HostSettingsRecoveryAnswer::Unavailable)
+    }
 }
 
 /// A frontend that reports a launch and also hosts the agent's terminal.
@@ -59,6 +78,9 @@ impl<T> LaunchReportFrontend for T where
 
 /// One resolved launch, ready to build. It owns its inputs, so the build can
 /// run on the blocking pool.
+/// It is cloned for each attempt, so a host-settings budget recovery can
+/// retry preparation without losing anything.
+#[derive(Clone)]
 pub(crate) struct BuildRequest {
     pub agent: AgentName,
     /// The definition admission judged (WI 0142): options resolve from it,
@@ -80,6 +102,13 @@ pub(crate) struct BuildRequest {
     pub facts: LaunchFacts,
     /// A squad-generated run stamps its task's container identity.
     pub squad: Option<SquadContainerIdentity>,
+    /// The invocation's host-settings decisions (WI 0165): the copy policy
+    /// is resolved through them for every attempt. Shared by admission and
+    /// every launch of the invocation (a workflow's steps).
+    pub host_settings: HostSettingsDecisions,
+    /// Who may be asked, what may be saved, and the command path remediation
+    /// repeats when a copy exceeds its budget.
+    pub recovery: RecoveryContext,
 }
 
 /// The facts of an ordinary (non-step) launch of `agent` with `run_opts` on
@@ -101,7 +130,7 @@ pub(crate) async fn build_agent(
     frontend: &mut dyn LaunchReports,
 ) -> Result<Box<dyn AgentInstance>, EngineError> {
     let (instance, facts) =
-        build_unreported::<EngineError>(engines, request, |_, _| Ok(()), frontend).await?;
+        build_unreported::<EngineError, _>(engines, request, |_, _| Ok(()), None, frontend).await?;
     frontend.report_launch(facts);
     Ok(instance)
 }
@@ -122,18 +151,19 @@ pub(crate) async fn build_agent_gated(
 
 /// [`build_agent_gated`] with a last check of the resolved options before
 /// anything is reported or built (a queued project job re-verifies its
-/// admission).
+/// admission). The check runs once per attempt.
 pub(crate) async fn build_agent_checked<E>(
     engines: &Engines,
     request: BuildRequest,
-    check: impl FnOnce(&Engines, &ResolvedAgentOptions) -> Result<(), E> + Send + 'static,
+    check: impl Fn(&Engines, &ResolvedAgentOptions) -> Result<(), E> + Send + Sync + 'static,
     cancel: &CancellationToken,
     frontend: &mut dyn LaunchReports,
 ) -> Result<StartGate, E>
 where
-    E: From<EngineError> + Send + 'static,
+    E: From<EngineError> + From<CommandError> + Send + 'static,
 {
-    let (instance, facts) = build_unreported(engines, request, check, frontend).await?;
+    let (instance, facts) =
+        build_unreported(engines, request, check, Some(cancel), frontend).await?;
     let gate = super::start_gate(instance, cancel).await;
     if matches!(gate, StartGate::Start(_)) {
         frontend.report_launch(facts);
@@ -148,29 +178,136 @@ where
 /// raced against cancellation and its result is always awaited here, so a
 /// built instance is never dropped unobserved on the blocking pool. The
 /// facts come back for the caller to report once it decided to start.
-async fn build_unreported<E>(
+///
+/// This is the shared prelaunch boundary of host-settings budget recovery
+/// (WI 0165). Each attempt resolves the copy policy through the
+/// invocation's [`HostSettingsDecisions`] and stages under it, with the
+/// invocation's cancellation reaching the copy. An attempt over its budget
+/// has already dropped (and so removed) everything it staged; only that
+/// typed failure goes to [`HostSettingsRecovery`], and a decision to retry
+/// runs this step again. Admission and preparation are never repeated, and
+/// nothing has been built, so no agent starts and no task is delivered
+/// twice.
+async fn build_unreported<E, C>(
     engines: &Engines,
     request: BuildRequest,
-    check: impl FnOnce(&Engines, &ResolvedAgentOptions) -> Result<(), E> + Send + 'static,
+    check: C,
+    cancel: Option<&CancellationToken>,
     frontend: &mut dyn LaunchReports,
 ) -> Result<(Box<dyn AgentInstance>, LaunchFacts), E>
 where
-    E: From<EngineError> + Send + 'static,
+    E: From<EngineError> + From<CommandError> + Send + 'static,
+    C: Fn(&Engines, &ResolvedAgentOptions) -> Result<(), E> + Send + Sync + 'static,
 {
-    let engines = engines.clone();
-    let (reports, built) = tokio::task::spawn_blocking(move || {
-        let mut reports = BufferedLaunchReports::default();
-        let built = resolve_and_build(&engines, request, check, &mut reports);
-        (reports, built)
-    })
-    .await
-    .map_err(|e| {
-        E::from(EngineError::Other(format!(
-            "building the agent failed: {e}"
-        )))
-    })?;
-    reports.replay(frontend);
-    built
+    let check = Arc::new(check);
+    let definition = request.definition.definition();
+    // A settings profile carries its own copy contract; host settings are
+    // never resolved or seeded for it.
+    let profiled = request.run_opts.profile_state.is_some();
+    let mut recovered = request.run_opts.host_copy.is_some();
+    let mut policy = if profiled {
+        None
+    } else if recovered {
+        request.run_opts.host_copy.clone()
+    } else {
+        Some(
+            request
+                .host_settings
+                .policy_for(engines, &request.session, &request.agent, &definition)
+                .map_err(E::from)?,
+        )
+    };
+    loop {
+        let mut attempt = request.clone();
+        let staging = CancelFlag::linked(cancel);
+        attempt.run_opts.host_copy = policy.clone();
+        attempt.run_opts.staging_cancel = staging.flag.clone();
+        let (engines_for, check_for) = (engines.clone(), check.clone());
+        let (reports, built) = tokio::task::spawn_blocking(move || {
+            let mut reports = BufferedLaunchReports::default();
+            let built = resolve_and_build(&engines_for, attempt, check_for.as_ref(), &mut reports);
+            (reports, built)
+        })
+        .await
+        .map_err(|e| {
+            E::from(EngineError::Other(format!(
+                "building the agent failed: {e}"
+            )))
+        })?;
+        drop(staging);
+        reports.replay(frontend);
+        match built {
+            Attempt::Built(instance, facts) => {
+                if let Some(policy) = policy {
+                    report_copy_policy(frontend, &request, &policy, recovered);
+                }
+                return Ok((instance, facts));
+            }
+            Attempt::Failed(error) => return Err(error),
+            Attempt::OverBudget(report) => {
+                let recovery = HostSettingsRecovery {
+                    engines,
+                    session: &request.session,
+                    agent: &request.agent,
+                    definition: definition.clone(),
+                    decisions: &request.host_settings,
+                    context: request.recovery,
+                    cancel,
+                    after_retry: recovered,
+                };
+                // Boxed: the recovery flow is rare and large; inlining it would
+                // grow every launcher's future (and stack) by its size.
+                policy = Some(
+                    Box::pin(recovery.resolve(*report, frontend))
+                        .await
+                        .map_err(E::from)?,
+                );
+                recovered = true;
+            }
+        }
+    }
+}
+
+/// The one line a launch shows about its copy policy: after a recovery,
+/// what the retry changed; otherwise, when paths are left out, how many and
+/// by which key (cli.md: launch output never lists excluded paths).
+fn report_copy_policy(
+    frontend: &mut dyn LaunchReports,
+    request: &BuildRequest,
+    policy: &crate::data::config::host_settings::HostCopyPolicy,
+    recovered: bool,
+) {
+    let agent = request.agent.as_str();
+    let text = if recovered {
+        format!(
+            "{agent} host settings copied with {}",
+            describe_adjustment(policy)
+        )
+    } else if !policy.exclude().value.is_empty() {
+        format!(
+            "{agent} host settings: {} left out ({}, {})",
+            crate::command::prompts::paths_text(policy.exclude().value.len()),
+            policy.exclude().key,
+            policy.exclude().source
+        )
+    } else {
+        return;
+    };
+    frontend.write_message(UserMessage {
+        level: MessageLevel::Info,
+        text: match request.step.as_deref() {
+            Some(step) => format!("workflow step '{step}': {text}"),
+            None => text,
+        },
+    });
+}
+
+/// One attempt's result. A budget failure is split out before conversion to
+/// the caller's error type, by its type: it alone may be recovered.
+enum Attempt<E> {
+    Built(Box<dyn AgentInstance>, LaunchFacts),
+    OverBudget(Box<HostSettingsBudgetExceeded>),
+    Failed(E),
 }
 
 /// The blocking part of [`build_unreported`], up to the built instance.
@@ -178,29 +315,44 @@ where
 fn resolve_and_build<E: From<EngineError>>(
     engines: &Engines,
     request: BuildRequest,
-    check: impl FnOnce(&Engines, &ResolvedAgentOptions) -> Result<(), E>,
+    check: &dyn Fn(&Engines, &ResolvedAgentOptions) -> Result<(), E>,
     reports: &mut dyn LaunchReports,
-) -> Result<(Box<dyn AgentInstance>, LaunchFacts), E> {
+) -> Attempt<E> {
+    let resolved = match request.launch_engine.resolve_agent_options_for(
+        &request.session,
+        &request.agent,
+        &request.definition,
+        &request.run_opts,
+        &request.credentials,
+    ) {
+        Ok(resolved) => resolved,
+        Err(EngineError::HostSettingsBudget(report)) => return Attempt::OverBudget(report),
+        Err(error) => return Attempt::Failed(error.into()),
+    };
+    let facts = request.facts.clone();
+    match build_resolved(engines, request, resolved, check, reports) {
+        Ok(instance) => Attempt::Built(instance, facts),
+        Err(error) => Attempt::Failed(error),
+    }
+}
+
+/// Stamp, check, report and build resolved options.
+fn build_resolved<E: From<EngineError>>(
+    engines: &Engines,
+    request: BuildRequest,
+    resolved: ResolvedAgentOptions,
+    check: &dyn Fn(&Engines, &ResolvedAgentOptions) -> Result<(), E>,
+    reports: &mut dyn LaunchReports,
+) -> Result<Box<dyn AgentInstance>, E> {
     let BuildRequest {
         agent,
-        definition,
         run_opts,
-        session,
-        launch_engine,
-        credentials,
         policy,
         step,
-        facts,
         squad,
+        ..
     } = request;
     let step = step.as_deref();
-    let resolved = launch_engine.resolve_agent_options_for(
-        &session,
-        &agent,
-        &definition,
-        &run_opts,
-        &credentials,
-    )?;
     let resolved = match squad {
         Some(identity) => identity.stamp(resolved)?,
         None => resolved,
@@ -231,8 +383,7 @@ fn resolve_and_build<E: From<EngineError>>(
         reports.write_message(message);
     }
     reports.report_agent_policy(policy, step);
-    let instance = engines.runtime.build(resolved)?;
-    Ok((instance, facts))
+    Ok(engines.runtime.build(resolved)?)
 }
 
 /// A launch's reports, held while it builds and replayed afterwards. The

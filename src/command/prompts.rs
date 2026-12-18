@@ -34,6 +34,7 @@ use crate::engine::workflow::actions::{
 use std::path::{Path, PathBuf};
 
 mod confirm;
+mod host_settings;
 mod image_source;
 mod workflow;
 mod worktree;
@@ -41,6 +42,15 @@ mod worktree;
 pub use confirm::{
     clean_confirm, delete_task_dir, squad_non_git_workspace, squad_parent_directory_workspace,
     squad_replace_agent_pool, squad_replace_overlays, squad_use_global_config,
+};
+pub use host_settings::{
+    entries_text, exclusion_input_problem, host_settings_disk_budget, host_settings_exclude_path,
+    host_settings_exclusions, host_settings_failure_sentence, host_settings_limit,
+    host_settings_measuring, host_settings_overview, host_settings_overview_text,
+    host_settings_save_confirm, host_settings_save_scope, host_settings_sizes, limit_spelling,
+    paths_text, thousands, usage_text, OverviewInput, HOST_SETTINGS_DONE_LABEL,
+    HOST_SETTINGS_EXCLUSION_WARNING, NOTHING_SAVED, NO_PENDING_CHANGES, NO_SAVE_SCOPE,
+    RETRY_REFUSED, SAVE_NOT_PERMITTED,
 };
 pub use image_source::{
     image_source_builder, image_source_field, image_source_kind, image_source_save,
@@ -96,6 +106,26 @@ pub fn review_request<D: PartialEq>(
         dismiss_label(prompt),
     )
     .with_body(body)
+}
+
+/// Both the local CLI and the instance wire use this scrollable save review.
+pub(crate) fn host_settings_save_review(prompt: &Prompt<bool>) -> ReviewRequest {
+    review_request(prompt, ReviewBody::Exact(prompt.body.clone()), vec![])
+}
+
+pub(crate) fn host_settings_save_answer(
+    prompt: &Prompt<bool>,
+    response: crate::data::dialog::DialogResponse,
+) -> Result<bool, crate::command::error::CommandError> {
+    use crate::data::dialog::DialogResponse;
+    let answer = match response {
+        DialogResponse::Interrupted => return Err(crate::command::error::CommandError::Aborted),
+        DialogResponse::Char(key) => prompt.answer_for_key(key),
+        _ => None,
+    };
+    answer
+        .or(prompt.default_on_dismiss)
+        .ok_or(crate::command::error::CommandError::Aborted)
 }
 
 /// Which kind of work item `awman new spec` is creating.

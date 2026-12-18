@@ -226,6 +226,7 @@ pub(crate) async fn prepare(
     let mut run_opts = AgentRunOptions {
         native_session: intent.flags.profile.agent_session.clone(),
         profile_state: tail.profile_run_state(),
+        host_copy: admitted.retry_policy.clone(),
         command_secrets: engines.command_secrets(),
         yolo_authorized: intent.flags.yolo.explicit,
         plan: intent.flags.plan.then_some(PlanMode::Enabled),

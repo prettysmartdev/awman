@@ -11,6 +11,7 @@ use super::super::*;
 use crate::data::workflow_prerequisites::{
     PrerequisiteCheck, PrerequisiteStatus, WorkflowPrerequisiteReport,
 };
+use crate::frontend::render_helpers::{terminal_safe_line, terminal_safe_text};
 use crate::frontend::tui::dialogs::{self, ReviewBody, ReviewState};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -314,12 +315,13 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
     };
     match &state.body {
         ReviewBody::Exact(text) => body.extend(
-            text.lines()
+            terminal_safe_text(text)
+                .lines()
                 .flat_map(|line| hard_wrap(line, text_w))
                 .map(Line::from),
         ),
         ReviewBody::Prose(text) => body.extend(
-            prose_rows(&format!("{text}{candidates}"), text_w)
+            prose_rows(&terminal_safe_text(&format!("{text}{candidates}")), text_w)
                 .into_iter()
                 .map(Line::from),
         ),
@@ -431,6 +433,27 @@ pub(crate) fn render_review(state: &ReviewState, area: Rect, frame: &mut Frame) 
             Line::from(format!("[Enter] {enter} [n] {edit}")),
             Line::from("[Esc] Cancel  ↑/↓ Scroll"),
         ];
+    } else if keys.len() > usize::from(max_inner / 2) && !state.keys.is_empty() {
+        // When full labels would consume the screen, keep them in the scrollable
+        // body and pin a compact key legend. The refusal always gets reading space.
+        body.push(Line::default());
+        body.extend(keys.iter().cloned());
+        let legend = state
+            .keys
+            .iter()
+            .map(|(key, _)| dialogs::key_hint(*key))
+            .collect::<Vec<_>>()
+            .join(" ");
+        keys = prose_rows(
+            &format!(
+                "{legend} [Esc] {}",
+                terminal_safe_line(&state.dismiss_label)
+            ),
+            text_w,
+        )
+        .into_iter()
+        .map(Line::from)
+        .collect();
     }
     let note_rows = if note.is_empty() {
         0
@@ -547,6 +570,7 @@ mod selection_tests {
         );
         for (width, height) in [(100, 32), (80, 24), (48, 16)] {
             let mut state: ReviewState = ReviewRequest {
+                auto_close: false,
                 candidates: true,
                 ..crate::command::prompts::review_request(
                     &prompt,

@@ -105,6 +105,11 @@ fn render(
             eprintln!("awman: {}", safe_line(&title));
             keyed(&safe_text(&body), &keys, &dismiss_label)?
         }
+        DialogRequest::Review(review) if review.auto_close => {
+            // The relay interrupts the read on DialogClosed.
+            super::host_settings_recovery::progress(&review, || false)?;
+            R::Dismissed
+        }
         DialogRequest::Review(review) => {
             use crate::data::dialog::ReviewBody;
             let body = match &review.body {
@@ -154,11 +159,17 @@ fn render(
         DialogRequest::NamingEditor(request) => R::NamingEditor(
             super::workflow_prerequisites::naming_editor::edit(frontend, &request)?,
         ),
+        DialogRequest::HostSettingsSizes(view) => {
+            R::HostSettingsSizes(super::host_settings_recovery::sizes(&view)?)
+        }
+        DialogRequest::HostSettingsExclusions(view) => {
+            R::HostSettingsExclusions(super::host_settings_recovery::exclusions(&view)?)
+        }
     })
 }
 
 /// A relayed prompt with its text made safe for the terminal.
-fn safe_prompt<D: Clone>(
+pub(crate) fn safe_prompt<D: Clone>(
     prompt: &crate::data::prompt::Prompt<D>,
 ) -> crate::data::prompt::Prompt<D> {
     let mut safe = prompt.clone();
@@ -203,9 +214,17 @@ pub(crate) fn render_result(
     if let Some(error) = result.error {
         let message = super::super::format_error_text(&error.code, &error.message);
         if json {
-            println!("{}", serde_json::json!({"error": message}));
+            println!(
+                "{}",
+                super::super::error_json(&message, &error.code, error.details.as_ref())
+            );
         } else {
             eprintln!("{message}");
+            if let Some(observed) =
+                crate::frontend::host_settings::observations(&error.code, error.details.as_ref())
+            {
+                eprintln!("{observed}");
+            }
         }
     } else if let Some(outcome) = result.outcome {
         match decode_outcome(outcome, json) {

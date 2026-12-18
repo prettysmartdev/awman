@@ -37,6 +37,7 @@ pub(super) fn failed(stage: &str, code: &str, message: String) -> CommandResult 
             code: code.into(),
             message,
             step: None,
+            details: None,
         }),
         ..Default::default()
     }
@@ -58,6 +59,7 @@ fn cancelled(mut result: CommandResult) -> CommandResult {
         code: "cancelled".into(),
         message: "lease execution cancelled".into(),
         step: None,
+        details: None,
     });
     result
 }
@@ -503,6 +505,7 @@ impl LeasePostProcess for PushStage {
                     code: error.code().into(),
                     message: error.message,
                     step: None,
+                    details: None,
                 });
             }
         }

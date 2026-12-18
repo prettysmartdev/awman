@@ -775,8 +775,9 @@ fn profile_spec(name: &str) -> Option<super::profile_state::ProfileStateSpec> {
     })
 }
 
-/// Only provider configuration is seeded from HOME. Runtime state is unknown
-/// by default, so new caches, databases and daemon sockets cannot enter a copy.
+/// Only approved paths are seeded from HOME; unknown siblings are not selected.
+/// Selected directories (including plugins and their caches) are copied in full
+/// under the host-copy policy. File names do not identify dispensable content.
 fn host_settings_spec(name: &str) -> super::host_settings::HostSettingsSpec {
     use super::host_settings::HostSettingsSpec;
     let paths: &[&str] = match name {

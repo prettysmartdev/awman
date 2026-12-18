@@ -883,6 +883,46 @@ complete validation rules.
 
 A repo-scope write accepts custom agents defined in the repo or globally; a `--global` write accepts only globally defined ones. Anything else is rejected at write time with the list of valid agents.
 
+### Host settings limits
+
+awman copies an agent's selected host settings into each session, up to a byte limit and an entry limit per settings directory, and refuses a partial copy. Defaults are `128MiB` and `5000`. See [When host settings are too large](03-agent-sessions.md#when-host-settings-are-too-large) for the launch-time recovery.
+
+```json
+{
+  "agents": {
+    "hostSettings": {
+      "maxBytes": "256MiB",
+      "maxEntries": 8000,
+      "overrides": {
+        "claude": { "exclude": [".claude/plugins/cache"] },
+        "codex":  { "maxBytes": "512MiB" },
+        "pi":     { "exclude": [".pi/agent/cache"] }
+      }
+    }
+  }
+}
+```
+
+- **Units.** `maxBytes` is a size with a binary unit, from `1KiB` to `64GiB`. `maxEntries` is a whole number from 1 to 1,000,000. The common values apply to every agent; `overrides.<agent>.maxBytes` and `.maxEntries` replace them for that agent only, where `<agent>` is the name used with `--agent`, built-in or custom. Setting one agent never changes another, or that agent's other values.
+- **Where they can live.** The global file, the project file, the repo file, the environment (`AWMAN_AGENTS_HOST_SETTINGS_OVERRIDES_CLAUDE_EXCLUDE`) and `--set` all work, with the normal [precedence](#precedence-and-merge-rules). A squad task file refuses them. In a [named project with project-owned setup](#precedence-in-a-named-project) the repo file is left out, so a limit or exclusion written in the repository does not apply there; save it in the project or global file instead. A default session has no project level.
+- **Exclusions.** `exclude` lists HOME-relative literal paths such as `.claude/plugins/cache`. An entry names a file, or a folder and everything in it. No patterns, `.` or `..`, absolute paths, backslashes, control characters or commas are accepted; no entry may repeat or contain another; at most 64. Every entry must be inside one of the launched agent's settings directories, or the launch is refused naming the entry, the key and its layer. A path that does not exist has no effect until it does. On `--set`, in the environment and in `config set`, separate entries with commas.
+- **A list replaces; it never merges.** The highest layer that sets `exclude` supplies the whole list. An empty list clears lower lists: `--set agents.hostSettings.overrides.claude.exclude=` on the command line, or `"exclude": []` in a file. `config unset` makes that layer inherit again.
+- **Only listed paths are left out.** An exclusion never deletes host files and never removes a required launch-policy check. Excluding plugins, policy or auth files can change what the agent can do and which restrictions apply inside the session.
+- `awman config show` and `awman config get` report each value with its layer. A launch that applies exclusions prints one `Info` line naming the agent and the number of paths.
+
+Larger limits cost launch time and temporary disk space on every launch of the agent, and a saved value applies to every launch in its scope: global to all repositories, repo to that repository, project to that project.
+
+```sh
+# One launch only
+awman chat --agent claude --set agents.hostSettings.overrides.claude.exclude=.claude/plugins/cache
+
+# Save for this repository
+awman config set agents.hostSettings.overrides.claude.exclude .claude/plugins/cache
+
+# Clear lower exclusions for one agent
+awman config set agents.hostSettings.overrides.claude.exclude ''
+```
+
 ### Show status in the terminal tab bar
 
 To control status in your terminal's tab bar, use `tui.programStatus.emit`
@@ -1308,6 +1348,11 @@ the obsolete entries are dropped the next time awman writes the global config.
 | `agents.auth.refresh.threshold` | duration | `"20m"` | global | no | no | `AWMAN_AGENTS_AUTH_REFRESH_THRESHOLD` | Refresh a credential when it expires sooner than this. |
 | `agents.auth.refresh.tick` | duration | `"60s"` | global | no | no | `AWMAN_AGENTS_AUTH_REFRESH_TICK` | How often credential expiry is checked. |
 | `agents.programStatus.enabled` | bool | `true` | repo | no | no | `AWMAN_AGENTS_PROGRAM_STATUS_ENABLED` | Collect program status from agents. |
+| `agents.hostSettings.maxBytes` | size | `"128MiB"` | repo | no | no | `AWMAN_AGENTS_HOST_SETTINGS_MAX_BYTES` | Most bytes of one agent settings directory copied into a session (1KiB to 64GiB). |
+| `agents.hostSettings.maxEntries` | int 1..1000000 | `5000` | repo | no | no | `AWMAN_AGENTS_HOST_SETTINGS_MAX_ENTRIES` | Most files and folders of one agent settings directory copied into a session. |
+| `agents.hostSettings.overrides.*.maxBytes` | size | `null` | repo | no | no | `AWMAN_AGENTS_HOST_SETTINGS_OVERRIDES_<NAME>_MAX_BYTES` | Byte limit for the named agent's settings copy. |
+| `agents.hostSettings.overrides.*.maxEntries` | int 1..1000000 | `null` | repo | no | no | `AWMAN_AGENTS_HOST_SETTINGS_OVERRIDES_<NAME>_MAX_ENTRIES` | Entry limit for the named agent's settings copy. |
+| `agents.hostSettings.overrides.*.exclude` | list<string> | `[]` | repo | no | no | `AWMAN_AGENTS_HOST_SETTINGS_OVERRIDES_<NAME>_EXCLUDE` | HOME-relative files or folders of the named agent's settings that are not copied. |
 | `agents.automation.startupTimeout` | duration | `"120s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_STARTUP_TIMEOUT` | How long an automation launch may take to become ready for a task (1s to 1h). |
 | `agents.automation.cancelTimeout` | duration | `"10s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_CANCEL_TIMEOUT` | Total time to stop an owned agent after cancellation is accepted (1s to 1h). |
 | `agents.automation.outputDrainTimeout` | duration | `"5s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_OUTPUT_DRAIN_TIMEOUT` | How long to collect remaining output after an agent exits; at most the cancel timeout. |

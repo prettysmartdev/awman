@@ -191,6 +191,10 @@ pub(crate) struct CommandLayerFactory {
     >,
 
     pub(crate) shared: SharedWorkflowFrontend,
+    /// The invocation's host-settings decisions (WI 0165): a recovery answer
+    /// for one step's agent applies to its later steps, retries and
+    /// remediation agents too.
+    pub(crate) host_settings: crate::command::launch::HostSettingsDecisions,
     pub(crate) engines: Engines,
     pub(crate) flags: Arc<ExecWorkflowCommandFlags>,
     pub(crate) cli_typed_overlays: Vec<TypedOverlay>,
@@ -594,6 +598,8 @@ impl CommandLayerFactory {
             }
         }
         let mut run_opts = AgentRunOptions {
+            host_copy: None,
+            staging_cancel: Default::default(),
             workspace_plan: step_plan,
             working_dir_override: step_cwd,
             native_session: None,
@@ -704,7 +710,7 @@ impl CommandLayerFactory {
         };
         // Buffered, then replayed under one lock, so parallel steps' output
         // is never blocked behind this step's build.
-        let mut reports = crate::command::launch::BufferedLaunchReports::default();
+        let mut reports = self.shared.launch_reports();
         let instance = crate::command::launch::build_agent_gated(
             &self.engines,
             crate::command::launch::BuildRequest {
@@ -718,12 +724,17 @@ impl CommandLayerFactory {
                 step: Some(step.name.clone()),
                 facts,
                 squad: self.squad_identity.clone(),
+                host_settings: self.host_settings.clone(),
+                recovery: crate::command::launch::RecoveryContext::workflow(
+                    session,
+                    self.squad_identity.is_some() || self.flags.non_interactive,
+                ),
             },
             &self.cancel,
             &mut reports,
         )
         .await;
-        self.shared.with(|frontend| reports.replay(frontend));
+        reports.replay();
         let instance = self.gated(instance?, &step.name)?;
         let proxy =
             AgentFrontendProxy::new(self.shared.clone()).with_source(runtime.source.clone());

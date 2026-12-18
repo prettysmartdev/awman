@@ -92,6 +92,7 @@ fn fail(mut result: CommandResult, code: &str, message: String) -> CommandResult
             code: code.into(),
             message,
             step: None,
+            details: None,
         });
     }
     result
@@ -163,6 +164,7 @@ mod tests {
                 code: "cancelled".into(),
                 message: "x".into(),
                 step: None,
+                details: None,
             }),
             ..Default::default()
         };

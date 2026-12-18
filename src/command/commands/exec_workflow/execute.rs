@@ -16,7 +16,7 @@ impl Command for ExecWorkflowCommand {
     type Outcome = ExecWorkflowOutcome;
 
     async fn run_with_frontend(
-        mut self,
+        self,
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
         if self.output_dir.is_some() && !self.engines.runtime.capabilities().arbitrary_host_mounts {
@@ -72,12 +72,23 @@ impl Command for ExecWorkflowCommand {
             discovery => discovery,
         };
 
-        // Dynamic mode: a leader agent designs the workflow, then it executes.
+        // Keep the two large preparation futures separate. A dynamic leader
+        // and its generated run must never carry the static run's frame too.
         if self.flags.dynamic {
-            // Keep the dynamic planner and its generated-run state off this
-            // already large command future's stack.
-            return Box::pin(self.run_dynamic(frontend, discovery)).await;
+            Box::pin(self.run_dynamic(frontend, discovery)).await
+        } else {
+            Box::pin(self.run_static(frontend, discovery, command_access)).await
         }
+    }
+}
+
+impl ExecWorkflowCommand {
+    async fn run_static(
+        mut self,
+        frontend: Box<dyn ExecWorkflowCommandFrontend>,
+        discovery: crate::command::work_item::WorkItemDiscovery,
+        command_access: crate::data::workspace::WorkspaceAccess,
+    ) -> Result<ExecWorkflowOutcome, CommandError> {
         let mut frontend = SharedWorkflowFrontend::new(frontend);
 
         // Non-dynamic: the positional path is required.
@@ -177,6 +188,10 @@ impl Command for ExecWorkflowCommand {
                         .with(|frontend| {
                             admission.check(&workflow, &launched, &mut definitions, frontend)
                         })
+                        .or_report(frontend, "")?;
+                    admission
+                        .check_host_settings(&admitted)
+                        .await
                         .or_report(frontend, "")?;
                     (admitted, false)
                 }
@@ -432,7 +447,7 @@ impl Command for ExecWorkflowCommand {
             prerequisites,
             project: run.project,
         };
-        self.execute_prepared(&self.flags, prepared, frontend).await
+        Box::pin(self.execute_prepared(&self.flags, prepared, frontend)).await
     }
 }
 
@@ -489,6 +504,13 @@ impl ExecWorkflowCommand {
             )?,
             access,
         )
+        .map(|admission| {
+            admission.with_host_settings(
+                &self.host_settings,
+                &self.cancel,
+                self.squad_identity.is_some(),
+            )
+        })
     }
 
     /// A named project's worktree plan, decided without side effects: every

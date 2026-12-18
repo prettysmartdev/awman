@@ -648,8 +648,9 @@ impl ExecWorkflowCommand {
             if let Some(plan) = &resume_plan {
                 let launched = admission.launched(&plan.workflow)?;
                 let mut definitions = admission.launched_definitions(&launched).await?;
-                admission_frontend
+                let admitted = admission_frontend
                     .with(|f| admission.check(&plan.workflow, &launched, &mut definitions, f))?;
+                admission.check_host_settings(&admitted).await?;
             } else if let Some((leader, offered)) = &leader_plan {
                 // A fresh run: admit the leader and every agent it may choose
                 // before the worktree, images or leader exist.
@@ -669,6 +670,9 @@ impl ExecWorkflowCommand {
                         f,
                     )
                 })?;
+                let mut admitted = vec![leader.admitted.clone()];
+                admitted.extend(offered.iter().cloned());
+                admission.check_host_settings(&admitted).await?;
             }
             Ok::<_, CommandError>(())
         };
@@ -1100,9 +1104,16 @@ impl ExecWorkflowCommand {
             // Validate: file present → parse → agent validation. The file
             // and definitions are read off the executor, then admitted.
             let result = match load_generated_workflow(&generated_path, &admission).await {
-                Ok(generated) => frontend
-                    .with(|f| admit_generated_workflow(generated, &admission, f))
-                    .map(|(workflow, _)| workflow),
+                Ok(generated) => {
+                    match frontend.with(|f| admit_generated_workflow(generated, &admission, f)) {
+                        Ok((workflow, agents)) => {
+                            // Host configuration never belongs in a leader repair prompt.
+                            admission.check_host_settings(&agents).await?;
+                            Ok(workflow)
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
                 Err(error) => Err(error),
             };
 
@@ -1546,7 +1557,7 @@ impl ExecWorkflowCommand {
         .await?;
         // The leader's modes come from the policy step above, which the
         // build step reports. `label` names the role.
-        let mut reports = crate::command::launch::BufferedLaunchReports::default();
+        let mut reports = shared.launch_reports();
         let gate = crate::command::launch::build_agent_gated(
             &self.engines,
             crate::command::launch::BuildRequest {
@@ -1566,12 +1577,17 @@ impl ExecWorkflowCommand {
                 policy: prepared.policy,
                 step: None,
                 squad: self.squad_identity.clone(),
+                host_settings: self.host_settings.clone(),
+                recovery: crate::command::launch::RecoveryContext::workflow(
+                    session,
+                    self.squad_identity.is_some() || self.flags.non_interactive,
+                ),
             },
             &self.cancel,
             &mut reports,
         )
         .await;
-        shared.with(|frontend| reports.replay(frontend));
+        reports.replay();
         // The shared start gate: a cancel during the build starts nothing.
         let instance = match gate? {
             crate::command::launch::StartGate::Start(instance) => instance,

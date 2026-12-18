@@ -78,6 +78,9 @@ pub struct Prompt<D> {
     /// | `prompts::queue_checkout` | `FreshClone` | A fresh clone never touches the user's checkout. |
     /// | `prompts::engine_capacity` | `Cancel` | Walking away starts nothing and changes no setting. |
     /// | `prompts::yolo_countdown` | `Continue` | Typing nothing lets the countdown run on. |
+    /// | `prompts::host_settings_overview` | `Cancel` | Walking away from a host-settings budget failure cancels the launch; nothing is written and no limit is raised. |
+    /// | `prompts::host_settings_save_scope` | `None` | Walking away returns to the overview without choosing a file. |
+    /// | `prompts::host_settings_save_confirm` | `false` | Walking away from the review writes nothing. |
     ///
     /// | `prompts::prerequisite_identity`, `_identity_persist` | `Continue`, `RunOnly` | Dismissal grants or persists nothing. |
     /// | `prompts::prerequisite_ssh`, `_token_consent`, `_token_source`, `_acquire_approval` | Decline | Credentials and host commands require explicit consent. |

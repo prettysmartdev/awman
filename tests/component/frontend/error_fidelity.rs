@@ -15,6 +15,7 @@ async fn remote_codes_and_context_statuses_survive_http_serialization() {
             code: code.into(),
             message: "retained reason".into(),
             exit_code: exit,
+            details: None,
         });
         let response = ApiError::from_command_error(&error).into_response();
         assert_eq!(response.status().as_u16(), status);
@@ -94,6 +95,7 @@ fn squad_reverse_conversion_keeps_remote_classification() {
             code: code.into(),
             exit_code: 2,
             message: "reason".into(),
+            details: None,
         });
         let expected = error.http_status();
         let source =
@@ -104,4 +106,169 @@ fn squad_reverse_conversion_keeps_remote_classification() {
         assert_eq!(error.http_status(), expected);
         assert_eq!(error.to_string(), "reason");
     }
+}
+
+#[tokio::test]
+async fn host_settings_structured_report_survives_http_and_relay_completion() {
+    let details = serde_json::json!({
+        "agent":"codex", "root":".codex", "dimension":"bytes", "limit":4096,
+        "observed_bytes":6000, "observed_entries":3, "observations_complete":false,
+        "limit_key":"agents.hostSettings.maxBytes", "limit_source":"global",
+        "remediation":{"raise_limit":["awman","exec","prompt","--set","agents.hostSettings.overrides.codex.maxBytes=64MiB"]}
+    });
+    let source = RelayedError {
+        code: "host_settings_budget_exceeded".into(),
+        message: "copy refused".into(),
+        exit_code: 2,
+        details: Some(details.clone()),
+    };
+    let wire = awman::command::instance::relay::command_result_wire(&Err(CommandError::Relayed(
+        source.clone(),
+    )));
+    let wire: awman::data::frontend_protocol::CommandResultWire =
+        serde_json::from_value(serde_json::to_value(wire).unwrap()).unwrap();
+    assert_eq!(wire.exit_code, 2);
+    assert_eq!(wire.error.unwrap().details, Some(details.clone()));
+    let response = ApiError::from_command_error(&CommandError::Relayed(source)).into_response();
+    assert_eq!(response.status().as_u16(), 409);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["code"], "host_settings_budget_exceeded");
+    assert_eq!(body["details"], details);
+}
+
+/// Exercise the real executable and owner socket in addition to adapter/wire parity.
+/// Secure copying reaches budget recovery on Unix; unsupported platforms must
+/// preserve their earlier refusal, including when a larger budget is supplied.
+#[tokio::test(flavor = "multi_thread")]
+async fn host_settings_refusal_and_remedy_match_builtin_and_daemon() {
+    use crate::{
+        command::project::journeys::World,
+        support::{
+            self,
+            backend::{Backend, BackendKind},
+        },
+    };
+    use awman_test_support::{fixtures::ConfigTree, Exit};
+    use serde_json::json;
+    let mut bodies = Vec::new();
+    for (kind, id) in [
+        (
+            BackendKind::Builtin,
+            "frontend::error_fidelity::host_settings_builtin",
+        ),
+        (
+            BackendKind::Daemon,
+            "frontend::error_fidelity::host_settings_daemon",
+        ),
+    ] {
+        let w = World::new(id);
+        ConfigTree::new().global(json!({"runtime":{"kind":"docker"},"agents":{"auth":{"refresh":{"enabled":false}},"hostSettings":{"maxBytes":"4KiB"}}})).write(&w.s, None);
+        let root = w.s.home().join(".codex/plugins/cache");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("blob"), vec![b'x'; 6000]).unwrap();
+        let backend = Backend::start(kind, &w.s).await;
+        let mut env = backend.env();
+        for key in ["TMPDIR", "TMP", "TEMP"] {
+            env.set(key, w.s.root());
+        }
+        let before = w.docker.calls().len();
+        let result = support::awman(&w.s)
+            .envs(&env)
+            .current_dir(&w.api)
+            .args([
+                "exec",
+                "prompt",
+                "--agent",
+                "codex",
+                "--headless",
+                "private-task",
+            ])
+            .run();
+        assert_eq!(
+            result.exit,
+            Exit::Code(if cfg!(unix) { 2 } else { 1 }),
+            "{}{}",
+            result.stdout_text(),
+            result.stderr_text()
+        );
+        let diagnostics: Vec<String> = result
+            .stderr_text()
+            .lines()
+            .filter(|line| {
+                line.starts_with("awman: codex host settings") || line.starts_with("Observed (")
+            })
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            diagnostics.len(),
+            if cfg!(unix) { 2 } else { 1 },
+            "{}{}",
+            result.stdout_text(),
+            result.stderr_text()
+        );
+        let body = diagnostics.join("\n");
+        if cfg!(unix) {
+            assert!(body.contains("4KiB copy limit (agents.hostSettings.maxBytes, global)"));
+            assert!(body.contains("Observed (partial; lower bounds): ~/.codex"));
+            assert!(body.contains("at least 5.9 KiB"));
+        } else {
+            assert!(
+                body.contains("secure session config copying is unavailable on this platform"),
+                "{body}"
+            );
+            assert!(!body.contains("host_settings_budget_exceeded"));
+            assert!(
+                !body.contains("--set"),
+                "no budget remedy for a platform refusal"
+            );
+        }
+        assert!(!body.contains("private-task"));
+        assert!(
+            !w.docker.calls().iter().skip(before).any(|call| call
+                .argv
+                .first()
+                .is_some_and(|arg| arg == "run")
+                && call.argv.iter().any(|arg| arg == "codex")
+                && !call.argv.iter().any(|arg| arg == "--version")),
+            "no task may launch before recovery"
+        );
+        bodies.push(body);
+        let fixed = support::awman(&w.s)
+            .envs(&env)
+            .current_dir(&w.api)
+            .args([
+                "exec",
+                "prompt",
+                "--agent",
+                "codex",
+                "--headless",
+                "--set",
+                "agents.hostSettings.overrides.codex.maxBytes=64KiB",
+                "private-task",
+            ])
+            .run();
+        if cfg!(unix) {
+            fixed.assert_success();
+        } else {
+            assert_eq!(fixed.exit, Exit::Code(1), "{}", fixed.stderr_text());
+            assert!(fixed
+                .stderr_text()
+                .contains("secure session config copying is unavailable on this platform"));
+            assert!(
+                !w.docker.calls().iter().skip(before).any(|call| call
+                    .argv
+                    .first()
+                    .is_some_and(|arg| arg == "run")
+                    && call.argv.iter().any(|arg| arg == "codex")
+                    && !call.argv.iter().any(|arg| arg == "--version")),
+                "a larger budget must not bypass the platform refusal"
+            );
+        }
+        backend.shutdown().await;
+        w.s.finish();
+    }
+    assert_eq!(bodies[0], bodies[1]);
 }

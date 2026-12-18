@@ -269,7 +269,7 @@ fn sanitize(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn is_format_or_line_separator(ch: char) -> bool {
+pub(crate) fn is_format_or_line_separator(ch: char) -> bool {
     matches!(ch as u32,
         0x00ad | 0x0600..=0x0605 | 0x061c | 0x06dd | 0x070f | 0x0890..=0x0891 |
         0x08e2 | 0x180e | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f |

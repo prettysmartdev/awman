@@ -111,9 +111,7 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
     }
 
     fn can_ask_prerequisites(&self) -> bool {
-        !self.is_headless_cli()
-            && self.parsed.args.flag_bool("headless") != Some(true)
-            && self.parsed.args.flag_bool("json") != Some(true)
+        !self.is_headless_invocation()
     }
 
     fn ask_prerequisite_identity(
@@ -193,6 +191,7 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
         prompt: &crate::data::prompt::Prompt<usize>,
     ) -> Result<usize, CommandError> {
         let state = ReviewRequest {
+            auto_close: false,
             candidates: true,
             ..crate::command::prompts::review_request(
                 prompt,

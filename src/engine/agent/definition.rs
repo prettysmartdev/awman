@@ -612,7 +612,73 @@ fn normalise_config_assignment(text: &str) -> String {
     }
 }
 
+/// One private settings directory a definition's settings delivery stages,
+/// below HOME.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SettingsSource<'a> {
+    /// `.claude`, with a generated global config and settings.
+    Claude,
+    /// A plain copy; an optional (extra) source is mounted only when it
+    /// exists on the host.
+    Direct { relative: &'a str, required: bool },
+    /// `.gemini`, with the agent's secret files planted.
+    Antigravity,
+}
+
+impl<'a> SettingsSource<'a> {
+    pub(crate) fn relative(self) -> &'a str {
+        match self {
+            Self::Claude => ".claude",
+            Self::Direct { relative, .. } => relative,
+            Self::Antigravity => ".gemini",
+        }
+    }
+}
+
 impl AgentDefinition {
+    /// The one declaration used for staging, admission, skill overlap
+    /// checks and host-settings policy validation.
+    pub(crate) fn settings_sources(&self) -> Vec<SettingsSource<'_>> {
+        match &self.settings_mount {
+            SettingsMount::None => Vec::new(),
+            SettingsMount::Claude => vec![SettingsSource::Claude],
+            SettingsMount::Antigravity => vec![SettingsSource::Antigravity],
+            SettingsMount::Direct(root) => std::iter::once(SettingsSource::Direct {
+                relative: root,
+                required: true,
+            })
+            .chain(
+                self.extra_settings_mounts
+                    .iter()
+                    .map(|relative| SettingsSource::Direct {
+                        relative,
+                        required: false,
+                    }),
+            )
+            .collect(),
+        }
+    }
+
+    /// All possible host-settings seed roots, deduplicated in declaration order.
+    pub fn host_settings_roots(&self) -> Vec<String> {
+        let mut roots = Vec::new();
+        for root in self
+            .settings_sources()
+            .into_iter()
+            .map(SettingsSource::relative)
+            .chain(
+                self.session_storage_dirs
+                    .iter()
+                    .filter_map(|storage| storage.seed_from_home.as_deref()),
+            )
+        {
+            if !roots.iter().any(|existing| existing == root) {
+                roots.push(root.to_owned());
+            }
+        }
+        roots
+    }
+
     /// Reviewed first-party SBX route, including explicit refused dispositions.
     pub fn sbx_route(&self) -> Option<super::sbx_contract::SbxRoute> {
         if self.is_custom() {

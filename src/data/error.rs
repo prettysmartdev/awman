@@ -10,6 +10,8 @@ use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum DataError {
+    #[error(transparent)]
+    HostSettingsExclusion(#[from] crate::data::config::host_settings::HostExcludeError),
     #[error("config revision conflict at {path}: expected {expected}, found {actual}")]
     RevisionConflict {
         path: PathBuf,
@@ -164,6 +166,7 @@ impl DataError {
     /// Layer 0 failure, which is internal.
     pub fn refusal_code(&self) -> Option<&'static str> {
         match self {
+            DataError::HostSettingsExclusion(_) => Some("host_settings_policy_invalid"),
             DataError::WorkflowStepWithoutAgent { .. } => Some("workflow_step_without_agent"),
             DataError::ConcurrentSettingsProfile(_) => Some("concurrent_settings_profile"),
             _ => None,

@@ -61,5 +61,15 @@
         "scroll": 0
       }
     }
+  },
+  {
+    "kind": "host_settings_sizes",
+    "value": {
+      "ToggleExclude": 0
+    }
+  },
+  {
+    "kind": "host_settings_exclusions",
+    "value": "Add"
   }
 ]

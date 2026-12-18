@@ -229,6 +229,31 @@ separate skills destination. With skills to deliver in a named project, a
 skills directory can also be nested below the writable settings directory, as
 in this example. If no skills are delivered, awman makes no skill mount.
 
+### Host settings copy limits and exclusions
+
+A custom agent's `host_dir` is copied under the same limits as a built-in agent's settings: **128 MiB and 5,000 entries by default**, configured with `agents.hostSettings.maxBytes`, `maxEntries` and `overrides.<name>.maxBytes|maxEntries|exclude`, where `<name>` is the definition's name. Over a limit, the launch stops with the same message and offers the same recovery. See [When host settings are too large](03-agent-sessions.md#when-host-settings-are-too-large) and [Host settings limits](07-configuration.md#host-settings-limits).
+
+Per-agent settings accept the full custom definition name, including names of 64 characters.
+
+```sh
+# One launch
+awman exec prompt "review" --agent pi \
+  --set agents.hostSettings.overrides.pi.exclude=.pi/agent/cache
+
+# Saved
+awman config set agents.hostSettings.overrides.pi.maxBytes 256MiB
+```
+
+Two controls shape the copy, and they are different:
+
+| | `settings.host_paths` | `agents.hostSettings.overrides.<name>.exclude` |
+|---|---|---|
+| Who sets it | The definition author, as part of the [approved](#security-and-approval) definition | You, in your config or on one launch |
+| Meaning | An allow-list: only these paths are copied | A deny-list: these paths are left out of what would be copied |
+| Changing it | Needs review and approval again | No approval needed; it never widens what the definition selects |
+
+An exclusion applies to what `host_paths` selects: it can remove paths but cannot add any. A selection that is itself over a limit is refused the same way. Excluded paths are left out of the copy only; nothing is deleted from your computer, and a definition that depends on an excluded file may not work as written.
+
 `repo_skill_discovery` tells awman where the agent looks for skills in your repositories. awman uses it to [choose a project's setup skill folder](03-agent-sessions.md#which-repository-folder-is-used) and to find [skill name overlaps](03-agent-sessions.md#skill-collisions-and-warnings): a warning is given only when a skill awman delivers shares a name with one in these folders. It never hides a folder or refuses a launch. Without it, awman checks a list of well-known skill folders for overlaps only; for setup skills it falls back to `skills.setupDir` and `.agents/skills`. Changing the field invalidates any existing [approval](#security-and-approval); definitions that require approval must be reviewed again.
 
 `host_dir` is checked against a deny-list of sensitive directories — see [Security](#security-and-approval).

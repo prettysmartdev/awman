@@ -64,6 +64,13 @@ pub(crate) struct Admitted {
     pub scoped_dir: Option<PathBuf>,
     /// A queued project job's immutable image for this agent.
     pub job_image_tag: Option<String>,
+    /// The invocation's host-settings decisions (WI 0165): custom-agent
+    /// preflight and the build resolve the copy policy through the same one.
+    pub host_settings: super::HostSettingsDecisions,
+    /// Exact policy accepted by a successful preflight retry, if any.
+    pub retry_policy: Option<Arc<crate::data::config::host_settings::HostCopyPolicy>>,
+    /// Who may be asked and may save when a copy exceeds its budget.
+    pub recovery: super::RecoveryContext,
 }
 
 impl Admitted {
@@ -266,6 +273,18 @@ pub(crate) async fn admit(
         plan: None,
         scoped_dir,
         job_image_tag: None,
+        host_settings: super::HostSettingsDecisions::default(),
+        retry_policy: None,
+        recovery: super::RecoveryContext {
+            command: intent.command,
+            named_agent: intent.flags.agent.is_some(),
+            // A queued job never asks and never writes the owner's config.
+            authority: if intent.admitted_project.is_some() {
+                super::RecoveryAuthority::UNATTENDED
+            } else {
+                super::RecoveryAuthority::for_session(invoker, intent.flags.non_interactive)
+            },
+        },
     };
     match &intent.admitted_project {
         Some(job) => {
@@ -276,7 +295,15 @@ pub(crate) async fn admit(
             }
             let (checked, engines_for, agent) =
                 (job.clone(), engines.clone(), admitted.agent.clone());
-            super::off_executor(move || checked.recheck_launch(&engines_for, &agent)).await?;
+            {
+                let guard =
+                    super::host_settings_recovery::CancelFlag::linked(Some(&intent.flags.cancel));
+                let cancelled = guard.flag.clone();
+                super::off_executor(move || {
+                    checked.recheck_launch(&engines_for, &agent, &cancelled)
+                })
+                .await?;
+            }
             // The definition this launch admitted (and will build from) must
             // be the one the job froze: a definition changed after the job
             // was admitted is refused, never combined with its old policy.
@@ -303,8 +330,6 @@ pub(crate) async fn admit(
         admitted.definition.clone(),
         admitted.collected.clone(),
     );
-    let overlay_engine = engines.overlay_engine.clone();
-    let uses_profile = intent.flags.profile.name.is_some();
     super::off_executor(move || {
         crate::command::project::skills::preflight_delivery(
             &session,
@@ -312,17 +337,22 @@ pub(crate) async fn admit(
             &definition,
             collected.include_all_skills,
             &collected.named_skills,
-        )?;
-        if !uses_profile {
-            overlay_engine.preflight_custom_host_settings(
-                session.env(),
-                &definition,
-                session.project_membership().is_some(),
-            )?;
-        }
-        Ok(())
+        )
     })
     .await?;
+    // A custom agent's host settings are validated here, before anything
+    // exists, under the policy the build will use; a budget failure gets the
+    // same recovery as the build's, and its decision carries into the build.
+    if intent.flags.profile.name.is_none() {
+        preflight_host_settings(
+            engines,
+            invoker,
+            &mut admitted,
+            &intent.flags.cancel,
+            frontend,
+        )
+        .await?;
+    }
 
     // The settings profile's refusals that need nothing on disk.
     settings_profile::admit(
@@ -349,4 +379,36 @@ pub(crate) async fn admit(
         ),
     });
     Ok(admitted)
+}
+
+/// Custom-agent host-settings preflight (validate-only, nothing staged),
+/// repeated after a recovery decision until it passes or is refused.
+async fn preflight_host_settings(
+    engines: &Engines,
+    invoker: &Session,
+    admitted: &mut Admitted,
+    cancel: &tokio_util::sync::CancellationToken,
+    frontend: &mut dyn SessionLaunchFrontend,
+) -> Result<(), CommandError> {
+    let definition = admitted.definition.definition();
+    let mut policy =
+        admitted
+            .host_settings
+            .policy_for(engines, invoker, &admitted.agent, &definition)?;
+    let mut recovery = super::host_settings_recovery::HostSettingsRecovery {
+        engines,
+        session: invoker,
+        agent: &admitted.agent,
+        definition,
+        decisions: &admitted.host_settings,
+        context: admitted.recovery,
+        cancel: Some(cancel),
+        after_retry: false,
+    };
+    while let Some(report) = recovery.preflight(policy.clone()).await? {
+        policy = Box::pin(recovery.resolve(*report, frontend)).await?;
+        recovery.after_retry = true;
+    }
+    admitted.retry_policy = recovery.after_retry.then_some(policy);
+    Ok(())
 }

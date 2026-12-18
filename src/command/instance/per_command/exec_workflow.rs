@@ -12,6 +12,14 @@ impl crate::command::launch::LaunchReports for InstanceCommandFrontend {
     fn report_launch(&mut self, facts: crate::data::launch_metadata::LaunchFacts) {
         self.publish_launch(facts);
     }
+
+    /// WI 0165: each recovery stage is a dialog (`host_settings_recovery`).
+    fn ask_host_settings_recovery(
+        &mut self,
+        prompt: &crate::data::host_settings_recovery::HostSettingsRecoveryPrompt,
+    ) -> Result<crate::data::host_settings_recovery::HostSettingsRecoveryAnswer, CommandError> {
+        self.ask_host_settings_stage(prompt)
+    }
 }
 
 impl ExecWorkflowCommandFrontend for InstanceCommandFrontend {

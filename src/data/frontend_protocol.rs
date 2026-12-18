@@ -231,6 +231,9 @@ pub enum AnsweredBy {
 pub struct ErrorWire {
     pub code: String,
     pub message: String,
+    /// `CommandError::details` of the failure, when it has structured detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CommandResultWire {

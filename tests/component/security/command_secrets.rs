@@ -48,6 +48,7 @@ async fn agent_events_are_redacted_in_both_logs_while_output_files_remain_untouc
                 code: "step_failed".into(),
                 message: secret.into(),
                 step: None,
+                details: None,
             }),
             ..Default::default()
         })),

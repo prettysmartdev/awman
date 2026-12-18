@@ -1075,6 +1075,23 @@ mod linear_sync {
                 other => panic!("{other:?}"),
             }
         }
+        async fn provider_warning(&mut self) -> String {
+            // The poller can meet an in-place fixture edit before the provider
+            // responds. Retain that read warning, then wait for the response
+            // this journey asserts, within one bounded deadline.
+            tokio::time::timeout(LIMIT, async {
+                loop {
+                    let warning = self.warning().await;
+                    if warning.starts_with("Skipping draft read:") {
+                        self.sandbox.note("transient draft read", &warning);
+                        continue;
+                    }
+                    break warning;
+                }
+            })
+            .await
+            .expect("provider response after a stable draft read")
+        }
         async fn finish(self) {
             assert!(self.running.is_none(), "settle sync before closing tracker");
             drop(self.api);
@@ -1181,20 +1198,7 @@ mod linear_sync {
         f.api
             .script("AwmanIssueUpdate", Reply::Json(503, json!({})));
         f.edit("First version");
-        // A poll can meet the fixture's in-place edit. Its recoverable read
-        // warning is not the provider response this boundary waits for.
-        let warning = tokio::time::timeout(LIMIT, async {
-            loop {
-                let warning = f.warning().await;
-                if warning.starts_with("Skipping draft read:") {
-                    f.sandbox.note("transient draft read", &warning);
-                    continue;
-                }
-                break warning;
-            }
-        })
-        .await
-        .expect("provider response after a stable draft read");
+        let warning = f.provider_warning().await;
         assert!(warning.contains("rate limit"), "{warning}");
         let limited_at = tokio::time::Instant::now();
         f.edit("Newest version");
@@ -1236,7 +1240,8 @@ mod linear_sync {
         f.api
             .script("AwmanIssueUpdate", Reply::Json(503, json!({})));
         f.edit("Retry me");
-        assert!(f.warning().await.contains("Draft upload failed"));
+        let warning = f.provider_warning().await;
+        assert!(warning.contains("Draft upload failed"), "{warning}");
         f.wait_updates(2).await;
         let outcome = f
             .running
@@ -1311,7 +1316,8 @@ mod linear_sync {
             ),
         );
         f.edit("Rate limited live edit");
-        assert!(f.warning().await.contains("Draft upload failed"));
+        let warning = f.provider_warning().await;
+        assert!(warning.contains("Draft upload failed"), "{warning}");
         let stopped = f.running.take().unwrap().stop().await.unwrap();
         f.edit("Latest final version");
         let before = f.api.requests().len();

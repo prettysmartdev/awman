@@ -1414,6 +1414,7 @@ impl WorkflowFrontend for ApiDispatchFrontend {
                     code: crate::data::fs::api_db::failure_codes::TEARDOWN_FAILED.into(),
                     message: "Teardown failed".into(),
                     step: Some(description.into()),
+                    details: None,
                 }));
                 self.phase_sender(EventSourcePhase::Main).emit(
                     EventPayload::WorkflowPhaseTransition {
@@ -1485,6 +1486,7 @@ impl WorkflowFrontend for ApiDispatchFrontend {
                         code: crate::data::fs::api_db::failure_codes::STEP_FAILED.into(),
                         message: format!("Step '{last_step}' failed"),
                         step: Some(last_step.clone()),
+                        details: None,
                     })
                 }
                 WorkflowOutcome::CompletedTeardownFailed => {
@@ -1493,6 +1495,7 @@ impl WorkflowFrontend for ApiDispatchFrontend {
                         code: crate::data::fs::api_db::failure_codes::TEARDOWN_FAILED.into(),
                         message: "Teardown failed".into(),
                         step: None,
+                        details: None,
                     })
                 }
                 WorkflowOutcome::Cancelled => Some(crate::data::fs::api_db::CommandFailure {
@@ -1505,6 +1508,7 @@ impl WorkflowFrontend for ApiDispatchFrontend {
                     code: crate::data::fs::api_db::failure_codes::CANCELLED.into(),
                     message: "cancelled".into(),
                     step: None,
+                    details: None,
                 }),
                 _ => None,
             });

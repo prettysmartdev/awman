@@ -37,6 +37,19 @@ pub(super) fn handle_dialog_submit(app: &mut App) {
     let is_command = app.command_dialog_active;
 
     match &app.active_dialog {
+        Some(Dialog::HostSettings(state)) if is_command => {
+            if let Some(response) = state.submit() {
+                app.send_dialog_response(response);
+                app.active_dialog = None;
+                app.command_dialog_active = false;
+            }
+        }
+        Some(Dialog::Keyed(state)) if is_command && state.keys.len() == 1 => {
+            let ch = state.keys[0].0;
+            app.send_dialog_response(DialogResponse::Char(ch));
+            app.active_dialog = None;
+            app.command_dialog_active = false;
+        }
         Some(Dialog::QuitConfirm) => {}
         Some(Dialog::CloseTabConfirm) => {}
         Some(Dialog::FatalError { .. }) => {
@@ -473,7 +486,7 @@ pub(super) fn handle_dialog_scroll(app: &mut App, direction: i32) {
                 }
             }
         }
-        Some(Dialog::Review(state)) => {
+        Some(Dialog::Review(state)) | Some(Dialog::Keyed(state)) => {
             if direction < 0 {
                 state.scroll = state.scroll.saturating_sub(step);
             } else {
@@ -491,6 +504,13 @@ pub(super) fn handle_dialog_scroll(app: &mut App, direction: i32) {
                 *selected = selected.saturating_sub(step);
             } else {
                 *selected = (*selected + step).min(len - 1);
+            }
+        }
+        Some(Dialog::HostSettings(state)) => {
+            if step > 1 {
+                state.page(direction);
+            } else {
+                state.move_selection(direction);
             }
         }
         Some(Dialog::SquadTaskHistory(state)) => {
@@ -632,6 +652,20 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
         }
         // A gated choice (approve) is ignored until the whole review has
         // been on screen; the others (decline) are always accepted.
+        Some(Dialog::HostSettings(state)) => {
+            if let Some(response) = state.answer(c) {
+                app.send_dialog_response(response);
+                app.active_dialog = None;
+                app.command_dialog_active = false;
+            }
+        }
+        Some(Dialog::Keyed(state)) => {
+            if state.accepts(c) {
+                app.send_dialog_response(DialogResponse::Char(c));
+                app.active_dialog = None;
+                app.command_dialog_active = false;
+            }
+        }
         Some(Dialog::Review(ref state)) => {
             if c == 's'
                 && matches!(

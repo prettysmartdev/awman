@@ -695,6 +695,11 @@ impl EffectiveConfig {
         self.merged.agents.clone().unwrap_or_default()
     }
 
+    /// Host-settings policy inputs after the normal catalogue merge.
+    pub fn host_settings(&self) -> super::host_settings::HostSettingsConfig {
+        self.agents().host_settings.unwrap_or_default()
+    }
+
     /// The model override (flag only).
     pub fn model(&self) -> Option<String> {
         self.flags.model.clone()
@@ -1662,7 +1667,7 @@ fn is_map_level(pattern: &str) -> bool {
 /// `tui.integrations.<name>` block merges by name, and inside a block each
 /// top-level setting (`enabled` and the integration's own keys) takes the
 /// highest layer that sets it.
-const PER_ENTRY_MAPS: &[&str] = &["tui.integrations"];
+const PER_ENTRY_MAPS: &[&str] = &["tui.integrations", "agents.hostSettings.overrides"];
 
 /// Merge one layer's [`PER_ENTRY_MAPS`] map into `target`, entry by entry and
 /// within an entry setting by setting, recording provenance per setting.

@@ -78,6 +78,7 @@ pub struct App {
     /// One queued request per tab, retained until that tab is focused. This
     /// also lets the host terminal show a background tab waiting on input.
     pub(super) pending_dialog_requests: std::collections::HashMap<SessionId, DialogRequest>,
+    host_settings_focus: std::collections::HashMap<(SessionId, String), usize>,
     pub focus: Focus,
     pub catalogue: &'static CommandCatalogue,
     /// The instance this TUI presents (builtin: in-process).
@@ -175,6 +176,7 @@ impl App {
             active_tab: 0,
             active_dialog: None,
             pending_dialog_requests: std::collections::HashMap::new(),
+            host_settings_focus: std::collections::HashMap::new(),
             focus: Focus::CommandBox,
             catalogue: backend.catalogue(),
             backend,
@@ -1023,6 +1025,8 @@ impl App {
     /// Check the active tab's dialog_request_rx and open the corresponding
     /// dialog in the App.
     pub fn poll_dialog_requests(&mut self) {
+        self.host_settings_focus
+            .retain(|(id, _), _| self.tabs.iter().any(|tab| tab.session_id == *id));
         self.pending_dialog_requests
             .retain(|id, _| self.tabs.iter().any(|tab| tab.session_id == *id));
         for tab in &self.tabs {
@@ -1168,13 +1172,25 @@ impl App {
                     body,
                     keys,
                     dismiss_label,
-                } => Dialog::Custom {
-                    title,
-                    body,
-                    keys,
-                    dismiss_label,
-                },
+                } => Dialog::Keyed(
+                    crate::data::dialog::ReviewRequest::new(
+                        title,
+                        String::new(),
+                        keys,
+                        vec![],
+                        dismiss_label,
+                    )
+                    // Prose: Layer 2 bodies are sentences; word-wrap them.
+                    .with_body(crate::data::dialog::ReviewBody::Prose(body))
+                    .into(),
+                ),
                 DialogRequest::Review(state) => Dialog::Review(state.into()),
+                DialogRequest::HostSettingsSizes(view) => self.host_settings_dialog(
+                    super::dialogs::host_settings::HostSettingsView::Sizes(view),
+                ),
+                DialogRequest::HostSettingsExclusions(view) => self.host_settings_dialog(
+                    super::dialogs::host_settings::HostSettingsView::Exclusions(view),
+                ),
             };
             self.active_dialog = Some(dialog);
             self.command_dialog_active = true;
@@ -1192,32 +1208,26 @@ impl App {
         }
     }
 
-    /// WI 0141: close a workflow board the agent's own report opened once
+    /// Close completed progress dialogs and any workflow board the agent's own report opened once
     /// the command says the agent resumed before the user touched it (see
     /// `TuiCommandFrontend::ask_report_dialog`). A visible board is closed;
     /// one still queued for a background tab is dropped. Either way the
     /// command gets `Dismissed`, and the step keeps running.
     fn dismiss_stale_report_boards(&mut self) {
-        fn is_board(request: &DialogRequest) -> bool {
-            matches!(
-                request,
-                DialogRequest::WorkflowControlBoard(_) | DialogRequest::WorkflowStepConfirm(_)
-            )
-        }
         for index in 0..self.tabs.len() {
             if !self.tabs[index].shared.signals.take_report_dialog_dismiss() {
                 continue;
             }
             let session = self.tabs[index].session_id;
             let visible = index == self.active_tab
-                && matches!(
+                && (matches!(
                     self.active_dialog,
                     Some(Dialog::WorkflowControlBoard(_) | Dialog::WorkflowStepConfirm(_))
-                );
+                ) || matches!(&self.active_dialog, Some(Dialog::Review(review)) if review.auto_close));
             let queued = self
                 .pending_dialog_requests
                 .get(&session)
-                .is_some_and(is_board);
+                .is_some_and(DialogRequest::auto_closes);
             if visible {
                 self.active_dialog = None;
                 self.command_dialog_active = false;
@@ -1250,11 +1260,31 @@ impl App {
 
     /// Send a dialog response through the active tab's dialog_response_tx.
     pub fn send_dialog_response(&mut self, response: DialogResponse) {
+        if let Some(Dialog::HostSettings(state)) = &self.active_dialog {
+            self.host_settings_focus.insert(
+                (self.tabs[self.active_tab].session_id, state.key()),
+                state.selected,
+            );
+        }
         let tab = &self.tabs[self.active_tab];
         tab.shared.signals.take_report_dialog_dismiss();
         if let Some(ref tx) = tab.dialog_response_tx {
             let _ = tx.send(response);
         }
+    }
+
+    fn host_settings_dialog(
+        &self,
+        view: super::dialogs::host_settings::HostSettingsView,
+    ) -> Dialog {
+        let mut state = super::dialogs::host_settings::HostSettingsState::new(view, 0);
+        if let Some(selected) = self
+            .host_settings_focus
+            .get(&(self.tabs[self.active_tab].session_id, state.key()))
+        {
+            state.selected = (*selected).min(state.len().saturating_sub(1));
+        }
+        Dialog::HostSettings(state)
     }
 
     pub fn update_suggestions(&mut self) {

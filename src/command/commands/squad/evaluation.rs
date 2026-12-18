@@ -783,6 +783,7 @@ impl LocalTaskEvaluator {
             &mut definitions,
             &mut sink,
         )?;
+        admission.check_host_settings(&admit).await?;
         let collected = admission.collected_overlays()?;
         // The leader's admitted definition (WI 0142): its policy, project
         // preflight and every build come from this one snapshot.
@@ -1042,6 +1043,9 @@ impl LocalTaskEvaluator {
                     policy: leader_policy.policy,
                     step: None,
                     squad: Some(identity.clone()),
+                    // A squad leader never asks and never saves.
+                    host_settings: Default::default(),
+                    recovery: Default::default(),
                 },
                 &mut sink,
             )
@@ -1180,6 +1184,9 @@ impl LocalTaskEvaluator {
                     admitted_agents = agents;
                     workflow
                 });
+            if validation.is_ok() {
+                admission.check_host_settings(&admitted_agents).await?;
+            }
             match repair.record(validation) {
                 RepairDecision::Accepted(workflow) => break *workflow,
                 RepairDecision::Exhausted(error) => {
