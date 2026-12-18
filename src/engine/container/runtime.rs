@@ -604,7 +604,7 @@ impl ContainerRuntime {
         let private_git = options.private_git.clone();
         let container_id = self.backend.start_project_background(options, request)?;
 
-        let workdir_str = request.workdir.display().to_string();
+        let workdir_str = spec.guest_workdir().display().to_string();
         Ok(BackgroundContainer::new(
             container_id,
             Arc::clone(&self.backend),

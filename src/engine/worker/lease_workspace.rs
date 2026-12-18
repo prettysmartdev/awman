@@ -502,6 +502,8 @@ mod workspace_access_tests {
 
     #[test]
     fn linked_worktree_git_sidecars_are_read_only_and_external_writes_stay_writable() {
+        #[cfg(windows)]
+        crate::engine::git::transport::install_windows_spawn(awman_host_shims::spawn_git);
         let sandbox = TestSandbox::for_test(TestCase::component("engine::worker::lease_workspace::workspace_access_tests::linked_worktree_git_sidecars_are_read_only_and_external_writes_stay_writable"));
         let repo = awman_test_support::fixtures::RepoBuilder::new(&sandbox, "main")
             .file("README.md", "fixture\n")

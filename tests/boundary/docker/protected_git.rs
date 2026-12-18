@@ -142,6 +142,7 @@ fn the_docker_grant_reaches_the_daemon_only_when_granted_and_never_read_only() {
         .enable_all()
         .build()
         .unwrap();
+    let _guard = rt.enter();
     let launch = |script: &str, grant: bool, access: WorkspaceAccess| {
         let mut options =
             probe::launch_options(&runtime, &session, &image, access, script, false).unwrap();

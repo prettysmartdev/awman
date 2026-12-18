@@ -389,9 +389,9 @@ pub(super) fn default_stop_and_remove(cli: ContainerCli, container_id: &str) {
 /// Shared Docker/Apple translation with the exact same validator and mount argv as agents.
 pub(super) fn default_start_project_background(
     cli: ContainerCli,
-    options: super::options::ResolvedContainerOptions,
+    mut options: super::options::ResolvedContainerOptions,
 ) -> Result<String, EngineError> {
-    use super::options::ContainerName;
+    use super::options::{ContainerName, Entrypoint};
     if let Some(view) = &options.project_workspace {
         options.validate_project_workspace(view)?;
     }
@@ -404,8 +404,12 @@ pub(super) fn default_start_project_background(
         .image
         .as_ref()
         .ok_or_else(|| EngineError::MissingRequiredOption("Image".into()))?;
+    // A background phase must stay alive for exec even when the image has
+    // its own ENTRYPOINT (e.g. alpine/git). The run builder places command
+    // arguments after the image, so override the executable explicitly.
+    options.entrypoint = Some(Entrypoint::new(["infinity"]));
     let mut argv = super::docker::build_run_argv(&name, image, &options)?;
-    argv.insert(1, "-d".into());
+    argv.splice(1..1, ["-d".into(), "--entrypoint".into(), "sleep".into()]);
     let cli = options
         .host_env
         .as_ref()
@@ -421,19 +425,35 @@ pub(super) fn default_start_project_background(
         command.env(key, value.expose());
     }
     super::process::verify_mount_sources(&options)?;
-    let output = command
-        .output()
-        .map_err(|e| EngineError::Container(format!("spawn project background: {e}")))?;
+    let output = command.output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            EngineError::ContainerRuntimeUnavailable {
+                binary: cli.bin.into(),
+            }
+        } else {
+            EngineError::Container(format!("spawn {} run -d: {e}", cli.bin))
+        }
+    })?;
     if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if stderr.contains("No such image")
+            || stderr.contains("not found")
+            || stderr.contains("pull access denied")
+            || stderr.contains("manifest unknown")
+        {
+            return Err(EngineError::ContainerImageNotFound {
+                image: image.0.clone(),
+            });
+        }
         return Err(EngineError::Container(format!(
-            "project background launch: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "failed to start background container: {}",
+            stderr.trim()
         )));
     }
     let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if id.is_empty() {
         return Err(EngineError::Container(
-            "project background launch returned no container id".into(),
+            "background launch returned no container id".into(),
         ));
     }
     Ok(id)

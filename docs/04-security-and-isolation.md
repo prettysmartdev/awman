@@ -226,7 +226,7 @@ Launches stop before any agent starts, with a message naming the cause:
 
 | Message | What to do |
 |---|---|
-| ``runtime `<runtime>` cannot protect Git worktree metadata for <path>; select a read-only workspace or a non-Git directory`` | Change the workspace access or directory |
+| ``runtime `<runtime>` cannot protect Git worktree metadata for <path>. Select a runtime with nested mounts or a non-Git directory.`` | Use Docker, Apple Containers or the builtin microVM for Git checkouts |
 | `unsupported Git layout for <path>: <reason>` | The repository layout is not one awman can protect; the reason says why |
 | `overlay <host path> exposes protected Git metadata of <repository>` | A `dir()` overlay points at a repository's Git directory; remove or move it |
 | `<container or run> was created without the current Git metadata protection; stop and recreate it (the checkout at <path> is kept)` | See below |

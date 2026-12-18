@@ -59,9 +59,8 @@ pub enum EngineError {
         path: std::path::PathBuf,
         reason: String,
     },
-    /// A runtime that cannot enforce the protected Git view (nested
-    /// read-only directory and file mounts the guest cannot undo).
-    #[error("runtime `{runtime}` cannot protect Git worktree metadata for {path}; select a read-only workspace or a non-Git directory")]
+    /// A runtime without the nested mounts needed for writable Git checkouts.
+    #[error("runtime `{runtime}` cannot protect Git worktree metadata for {path}. Select a runtime with nested mounts or a non-Git directory.")]
     ProtectedGitViewUnsupported {
         runtime: String,
         path: std::path::PathBuf,

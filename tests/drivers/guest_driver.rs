@@ -671,7 +671,7 @@ mod driver {
                 for line in plan.lines().filter(|line| !line.is_empty()) {
                     let fields: Vec<&str> = line.split('\t').collect();
                     match fields.as_slice() {
-                        ["checkout", host] => checkout = Some(Path::new(host)),
+                        ["checkout", host] => checkout = Some(Path::new(*host)),
                         ["vm", id, cwd] => vms.push((id.to_string(), cwd.to_string())),
                         _ => return Err(format!("git-index plan line: {line:?}")),
                     }

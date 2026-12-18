@@ -978,10 +978,11 @@ archive bytes are shared.
 
 ## Worktree Git metadata protection (WI 0148)
 
-An agent container must not be able to delete, rewrite or replace the links
-and administrative paths that connect the selected checkout to the main
-checkout and to sibling worktrees, through Git commands or raw filesystem
-operations. The boundary is the mount layout. awman installs no command
+awman uses read-only mounts to guard the links and administrative paths
+that connect the selected checkout to the main checkout and to sibling
+worktrees. This is best-effort protection for both Git commands and raw
+filesystem operations. The table below describes the intended permissions
+while the mounts remain in place. awman installs no command
 wrapper, filters no Git subcommand, changes no host permission or ownership,
 locks no host worktree, rewrites no host back-pointer, and runs no metadata
 health check, repair or reconstruction, at launch, between steps or at
@@ -1031,9 +1032,12 @@ Keep the read-only policy and refuse missing or invalid mount plans.
   the selected checkout's own administrative directory. Inside that
   writable directory the `gitdir` and `commondir` entries, and in the
   workspace the checkout's `.git` pointer, are separate read-only mounts,
-  so the names cannot be unlinked, renamed or replaced. Everything not
-  listed, including names that do not exist yet, inherits the read-only
-  root. If a nested mount is ever lost, what shows through is read-only.
+  so the names cannot be unlinked, renamed or replaced through those mounts.
+  If the guest workspace path differs from the verified host checkout path,
+  mount the same pointer file read-only at the verified path too. This lets
+  Git follow the registration's backlink during pruning without exposing
+  another working directory. A lost read-only mount can expose its writable
+  parent, so protection depends on the mounts staying in place.
 - **Main checkout.** `.git` lies inside the writable workspace mount. Its
   directory entry is pinned by a mount of its own, and the registry is a
   read-only live directory mount on top of it. When the registry directory
@@ -1058,8 +1062,8 @@ Keep the read-only policy and refuse missing or invalid mount plans.
   every mount source of the plan immediately before each runtime create.
 - **No fallback to the old mount.** A runtime or layout that cannot express
   the plan refuses before any agent starts, with an error naming the
-  runtime or layout. No launch path mounts the common directory read-write
-  as a whole. Docker Sandboxes cannot nest mounts and therefore refuses a
+  runtime or layout. A linked checkout never receives a writable mount of
+  the whole common directory. Docker Sandboxes cannot nest mounts and refuses a
   checkout whose Git common directory would be writable in the guest. A
   Windows host cannot spell a linked worktree's host-absolute Git path in a
   Linux guest: Default workflow agents there keep running without Git

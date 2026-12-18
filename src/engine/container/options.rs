@@ -722,7 +722,9 @@ fn runtime_endpoints(env: Option<&crate::data::config::env::EnvSnapshot>) -> Vec
         if let Some(path) = env
             .get(key)
             .and_then(|value| value.trim().strip_prefix("unix://"))
-            .filter(|path| path.starts_with('/'))
+            // Protect both guest-style paths and absolute host paths,
+            // including drive-qualified endpoints on Windows.
+            .filter(|path| path.starts_with('/') || Path::new(path).is_absolute())
         {
             paths.push(PathBuf::from(path));
         }

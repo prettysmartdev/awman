@@ -182,6 +182,7 @@ fn run_probe(
         .enable_all()
         .build()
         .unwrap();
+    let _guard = rt.enter();
     let execution = probe::start(&proof.runtime, options)
         .unwrap_or_else(|e| panic!("the runtime refused the probe launch: {e}"));
     rt.block_on(probe::finish(execution, PROBE_LIMIT))
@@ -470,6 +471,7 @@ pub fn prove_late_sibling(proof: &Proof<'_>) {
         .enable_all()
         .build()
         .unwrap();
+    let _guard = rt.enter();
     let execution = probe::start(&proof.runtime, options)
         .unwrap_or_else(|e| panic!("the runtime refused the probe launch: {e}"));
     let running = rt.spawn(probe::finish(execution, PROBE_LIMIT));
@@ -521,6 +523,7 @@ pub fn prove_concurrent_sessions(proof: &Proof<'_>) {
         .enable_all()
         .build()
         .unwrap();
+    let _guard = rt.enter();
     let mut running = Vec::new();
     for (n, selected) in w.worktrees.iter().enumerate() {
         let other = 1 - n;
@@ -670,6 +673,7 @@ pub fn prove_host_replacement_coherence(proof: &Proof<'_>) {
         .enable_all()
         .build()
         .unwrap();
+    let _guard = rt.enter();
     let execution = probe::start(&proof.runtime, options)
         .unwrap_or_else(|e| panic!("the runtime refused the probe launch: {e}"));
     let running = rt.spawn(probe::finish(execution, PROBE_LIMIT));

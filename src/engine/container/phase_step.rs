@@ -58,7 +58,7 @@ impl std::fmt::Debug for PhaseStepContainerSpec<'_> {
 }
 
 impl PhaseStepContainerSpec<'_> {
-    fn guest_workdir(&self) -> &Path {
+    pub(super) fn guest_workdir(&self) -> &Path {
         // A Linux guest cannot use a Windows drive path as a mount target.
         if cfg!(windows) && self.workdir.is_absolute() {
             Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH)
