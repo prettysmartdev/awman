@@ -2472,8 +2472,10 @@ pub fn check_map_member<S: AsRef<str>>(
         return Err(invalid());
     }
     let key = format!("{header}.{name}");
+    // CONFIG_KEYS is const, so separate resolutions can refer to distinct
+    // allocations of the same catalogue row. Compare the row's value.
     match resolve(&key) {
-        Ok(found) if std::ptr::eq(found.key, resolved.key) => {}
+        Ok(found) if found.key == resolved.key => {}
         Ok(_) => return Err(invalid()),
         Err(error) => return Err(error),
     }
@@ -2646,14 +2648,14 @@ mod editor_contract_tests {
                 }
                 KeyShape::List => {
                     let header = resolve_header(row.path).unwrap();
-                    assert!(std::ptr::eq(header.key, row));
+                    assert_eq!(header.key, row);
                     assert!(header.admits_new_entry() && !header.admits_new_member());
                     assert_eq!(header.child_prefix, None);
                 }
                 KeyShape::MapMember | KeyShape::ObjectMember => {
                     let path = header_path(row).unwrap();
                     let header = resolve_header(path).unwrap();
-                    assert!(std::ptr::eq(header.key, row), "{path}");
+                    assert_eq!(header.key, row, "{path}");
                     assert_eq!(header.shape, shape);
                     assert_eq!(header.child_prefix.as_deref(), Some(&*format!("{path}.")));
                     // The add route exists for maps of leaves and only them.
