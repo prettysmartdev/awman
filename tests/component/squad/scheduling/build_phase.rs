@@ -30,7 +30,7 @@ use awman::engine::squad::evaluator::{ImagePreparationEvent, RunProgress};
 use awman::engine::squad::{EvaluationOutcome, EvaluationRequest, SquadScheduler, TaskEvaluator};
 use awman_test_support::fakes::FakeCli;
 use awman_test_support::TestSandbox;
-use chrono::{TimeZone, Utc};
+use awman_time::{TimeZone, Utc};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -447,11 +447,11 @@ async fn historical_workflow_lookup_is_pinned_to_the_task_and_run_row() {
 
     let second = f
         .store
-        .start_run(&task.id, None, at + chrono::Duration::minutes(2))
+        .start_run(&task.id, None, at + awman_time::Duration::minutes(2))
         .unwrap();
     let second_path = f.sandbox.work().join("second/.awman/workflows/state.json");
     std::fs::create_dir_all(second_path.parent().unwrap()).unwrap();
-    let second_at = at + chrono::Duration::minutes(2);
+    let second_at = at + awman_time::Duration::minutes(2);
     std::fs::write(
         &second_path,
         serde_json::json!({
@@ -478,7 +478,7 @@ async fn historical_workflow_lookup_is_pinned_to_the_task_and_run_row() {
 
     let no_workflow = f
         .store
-        .start_run(&task.id, None, at + chrono::Duration::minutes(4))
+        .start_run(&task.id, None, at + awman_time::Duration::minutes(4))
         .unwrap();
     assert_eq!(
         gateway.run_workflow(NAME, &no_workflow).await.unwrap(),
@@ -486,7 +486,7 @@ async fn historical_workflow_lookup_is_pinned_to_the_task_and_run_row() {
     );
     let missing = f
         .store
-        .start_run(&task.id, None, at + chrono::Duration::minutes(6))
+        .start_run(&task.id, None, at + awman_time::Duration::minutes(6))
         .unwrap();
     let missing_path = f.sandbox.work().join("pruned/.awman/workflows/state.json");
     f.store

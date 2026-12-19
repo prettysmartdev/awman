@@ -28,8 +28,8 @@ impl ExecutionBackend for Exit {
         Ok(AgentExitInfo {
             exit_code: self.0.map_err(|error| EngineError::Other(error.into()))?,
             signal: None,
-            started_at: chrono::Utc::now(),
-            ended_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
+            ended_at: awman_time::Utc::now(),
         })
     }
     fn cancel(&self) -> Result<(), EngineError> {
@@ -97,7 +97,7 @@ impl AgentInstance for Agent {
                 id: "audit".into(),
                 name: "audit".into(),
                 image_tag: "audit".into(),
-                started_at: chrono::Utc::now(),
+                started_at: awman_time::Utc::now(),
             },
             match &self.cancel_wait {
                 Some(wait) => Box::new(wait.clone()),

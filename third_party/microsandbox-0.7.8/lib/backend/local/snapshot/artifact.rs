@@ -108,7 +108,7 @@ pub struct SnapshotHandle {
     pub(crate) availability: String,
     pub(crate) migration_state: String,
     pub(crate) migration_error_code: Option<String>,
-    pub(crate) created_at: chrono::NaiveDateTime,
+    pub(crate) created_at: awman_time::NaiveDateTime,
     pub(crate) artifact_path: PathBuf,
 }
 

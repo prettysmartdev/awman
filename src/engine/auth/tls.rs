@@ -27,7 +27,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use chrono::Datelike;
+use awman_time::Datelike;
 use ring::digest;
 use serde::{Deserialize, Serialize};
 
@@ -114,7 +114,7 @@ impl AuthEngine {
         };
         if record
             .renew_after_unix
-            .is_none_or(|deadline| deadline <= chrono::Utc::now().timestamp())
+            .is_none_or(|deadline| deadline <= awman_time::Utc::now().timestamp())
         {
             return Ok(None);
         }
@@ -195,9 +195,9 @@ fn generate_network_tls(
     );
     // Apple requires serverAuth EKU and a lifetime of at most 825 days for
     // locally trusted TLS server certificates. Keep ours within one year.
-    let today = chrono::Utc::now().date_naive();
+    let today = awman_time::Utc::now().date_naive();
     let expires = today
-        .checked_add_signed(chrono::Duration::days(365))
+        .checked_add_signed(awman_time::Duration::days(365))
         .ok_or_else(|| EngineError::Auth("TLS certificate date overflow".into()))?;
     params.not_before = rcgen::date_time_ymd(today.year(), today.month() as u8, today.day() as u8);
     params.not_after =
@@ -226,7 +226,7 @@ fn generate_network_tls(
         &paths.tls_sans_file(),
         &SansRecord {
             sans: sans.clone(),
-            renew_after_unix: Some(chrono::Utc::now().timestamp() + 300 * 86_400),
+            renew_after_unix: Some(awman_time::Utc::now().timestamp() + 300 * 86_400),
         },
         || Ok(()),
     )?;

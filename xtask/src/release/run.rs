@@ -37,7 +37,7 @@ pub struct Options {
     /// accepts the forge's repository (fault world).
     pub canonical_repo: Option<String>,
     /// When release preparation began (`DECIDED_AT`), for the hour target.
-    pub decided_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub decided_at: Option<awman_time::DateTime<awman_time::Utc>>,
     pub decided_at_raw: Option<String>,
     /// `REHEARSAL_REPO`: complete publication rehearsal in a disposable,
     /// allowlisted repository under the `rehearsal-*` tag namespace.
@@ -271,9 +271,9 @@ fn parse_claim(c: &super::forge::Claim) -> Step<ClaimDoc> {
         )
     })?;
     if let Some(raw) = &doc.decided_at_raw {
-        let parsed = chrono::DateTime::parse_from_rfc3339(raw)
+        let parsed = awman_time::DateTime::parse_from_rfc3339(raw)
             .map_err(|_| Stop::new("state-foreign", "claim has an invalid decision timestamp"))?
-            .with_timezone(&chrono::Utc);
+            .with_timezone(&awman_time::Utc);
         if doc.decided_at != Some(parsed) {
             return Err(Stop::new(
                 "state-foreign",
@@ -304,7 +304,7 @@ fn rebuild(
     doc: &ClaimDoc,
     store: &Store,
     repo: &RepoInfo,
-    now: chrono::DateTime<chrono::Utc>,
+    now: awman_time::DateTime<awman_time::Utc>,
 ) -> Step<Journal> {
     let plan = claim
         .files
@@ -1555,7 +1555,7 @@ pub fn drive(ctx: &mut Ctx) -> Step {
     let started = recorder
         .as_ref()
         .map(Recorder::invocation_started)
-        .unwrap_or_else(|| now - chrono::Duration::milliseconds((seconds * 1000.0) as i64));
+        .unwrap_or_else(|| now - awman_time::Duration::milliseconds((seconds * 1000.0) as i64));
     if let (Some(r), Some(m)) = (&recorder, ctx.j.timing.as_mut()) {
         let id = r.identity().invocation_id;
         if !m.invocation_ids.contains(&id) {

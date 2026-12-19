@@ -1,3 +1,12 @@
+# Current patch and carried provenance
+
+The final compatibility-migration section records the current complete patch
+hash and reproduction instructions. The original carried-patch provenance
+below is historical: its scope and patch hashes describe the baseline before
+this dependency migration. Its runtime and security fixes remain included.
+
+## Original carried patch
+
 Published crate: `microsandbox-filesystem 0.7.8`, archive SHA-256
 `e890749fd6c87b7966865a4f7a0add888926adce222fdd4525eb64e047fee30b`.
 Upstream revision: `7b7b9dc89e9a1c77801918f7833c3381d1754579` (`crates/filesystem`).
@@ -174,3 +183,17 @@ Archive fidelity: the unused published `Cargo.toml.orig` is omitted from the
 vendored tree; `upstream.diff` records that deletion as well as every source
 change. Applying the patch reproduces all files other than these patch notes,
 the patch itself, and the separately recorded LICENSE addition.
+
+## December 2026 compatibility migration
+
+Replace abandoned dependency boundaries with maintained `awman-time` (time and
+jiff), `bincode-next`, and `tar` where used by this crate. Preserve existing
+runtime versions, persisted formats, and carried patches. Timestamp JSON/SQL,
+historical snapshot bytes, bounded codec failures and tar streaming contracts
+are covered by the workspace compatibility suites. Existing runtime and Git
+index integrity changes remain in this complete patch.
+
+Published crate SHA-256 (unchanged): `e890749fd6c87b7966865a4f7a0add888926adce222fdd4525eb64e047fee30b`.
+Current complete `upstream.diff` SHA-256: `8c8fef3bafc2450fc01d71a11ad5894a2de0785f11f44aee0162a316498f6fc4`.
+Removal: adopt equivalent maintained upstream dependencies with historical-byte,
+database, archive and carried-patch regression coverage.

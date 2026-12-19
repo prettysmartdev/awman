@@ -1,0 +1,20 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index b6fd4f4..03bf38b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -141 +141,2 @@ version = "~2.0.4"
+-features = ["schema-sync"]
++default-features = false
++features = ["schema-sync", "macros", "with-json", "with-rust_decimal", "with-uuid", "with-time", "sqlite-use-returning-for-3_35", "stream"]
+diff --git a/README.md b/README.md
+index fa811ea..cbb6642 100644
+--- a/README.md
++++ b/README.md
+@@ -3 +3 @@
+-Install and Usage: 
++Install and Usage:
+@@ -6 +6 @@ Install and Usage:
+-> cargo install sea-orm-cli 
++> cargo install sea-orm-cli
+@@ -70 +69,0 @@ cargo run -- generate entity -u postgres://sea:sea@localhost/bakery -s public -o
+-

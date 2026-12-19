@@ -110,7 +110,7 @@ async fn failed_execution(stop_succeeds: bool, failure: Failure) -> EngineError 
             id: "step".into(),
             name: "step".into(),
             image_tag: "fixture".into(),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         },
         session: ExecSession {
             events,
@@ -233,7 +233,7 @@ async fn resolved_phase_options_preserve_quiet_start_and_ordered_redacted_failur
             id: "step".into(),
             name: "step".into(),
             image_tag: "fixture".into(),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         },
         session: ExecSession {
             events,
@@ -328,7 +328,7 @@ async fn quiet_phase_deadline_cancels_with_startup_grace_disabled() {
             id: "step".into(),
             name: "step".into(),
             image_tag: "fixture".into(),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         },
         session: ExecSession {
             events,
@@ -386,7 +386,7 @@ async fn dropped_wait_releases_warning_sender_before_guest_shutdown() {
             id: "step".into(),
             name: "step".into(),
             image_tag: "fixture".into(),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         },
         session: ExecSession {
             events,

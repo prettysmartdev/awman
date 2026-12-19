@@ -273,7 +273,7 @@ impl SquadRunLogs {
         let _ = writeln!(
             file,
             "# {phase} step {index}: {description}\n# started {}",
-            chrono::Utc::now().to_rfc3339()
+            awman_time::Utc::now().to_rfc3339()
         );
         let _ = file.flush();
         Ok(SquadRunLog { path, file })

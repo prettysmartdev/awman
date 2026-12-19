@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -840,7 +840,7 @@ async fn evaluate_task(args: EvaluateArgs) {
             *entry
         };
         let until = finished_at
-            + chrono::Duration::seconds(backoff_secs(task.interval_secs, attempt) as i64);
+            + awman_time::Duration::seconds(backoff_secs(task.interval_secs, attempt) as i64);
         if let Err(error) = store.set_backoff(&task.name, Some(until)) {
             tracing::warn!("squad: failed to set backoff for {:?}: {error}", task.name);
         }

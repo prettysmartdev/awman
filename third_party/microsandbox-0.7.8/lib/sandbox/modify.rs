@@ -1608,7 +1608,7 @@ async fn persist_config(
                     .col_expr(sandbox_entity::Column::Config, Expr::value(config_json))
                     .col_expr(
                         sandbox_entity::Column::UpdatedAt,
-                        Expr::value(chrono::Utc::now().naive_utc()),
+                        Expr::value(awman_time::Utc::now().naive_utc()),
                     )
                     .filter(sandbox_entity::Column::Id.eq(local.db_id))
                     .exec(&txn)

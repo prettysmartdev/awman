@@ -212,6 +212,20 @@ fn leader_exit_with_running_descendants_is_a_leak() {
     );
 }
 
+#[test]
+fn joined_descendants_do_not_become_process_leaks() {
+    let sandbox = sandbox("process::joined_descendants_do_not_become_process_leaks");
+    for _ in 0..4 {
+        let out = sandbox
+            .command(fake_cli_exe())
+            .arg("--fake-joined-child")
+            .run();
+        out.assert_success();
+        assert!(out.stdout_text().starts_with("joined "));
+    }
+    sandbox.finish();
+}
+
 /// Guards: e6a2d429, e6322996, f5b724fc fork-inherited private-file and build locks.
 #[cfg(unix)]
 #[test]

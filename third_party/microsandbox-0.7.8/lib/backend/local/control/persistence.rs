@@ -44,7 +44,7 @@ impl ControlSession {
                                AND status = 'Running')",
                 [
                     json.clone().into(),
-                    chrono::Utc::now().naive_utc().into(),
+                    awman_time::Utc::now().naive_utc().into(),
                     key.sandbox_id.into(),
                     expected.map(str::to_owned).into(),
                     key.run_id.into(),

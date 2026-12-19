@@ -4,6 +4,7 @@ use crate::{
     manifest::{self, Manifest},
 };
 use anyhow::{ensure, Result};
+use awman_time::NaiveDateTimeExt as _;
 use std::collections::BTreeSet;
 
 /// Reconstruct from independently acquired event/diff metadata. Downloaded plan
@@ -69,8 +70,8 @@ pub fn aggregate(
         }
     }
     let mut seen_artifacts = BTreeSet::new();
-    let mut execution_start: Option<chrono::DateTime<chrono::Utc>> = None;
-    let mut execution_end: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut execution_start: Option<awman_time::DateTime<awman_time::Utc>> = None;
+    let mut execution_end: Option<awman_time::DateTime<awman_time::Utc>> = None;
     // Every pin the gate's cells depend on; a pending one always blocks.
     gate.errors
         .extend(manifest::validate::pins_for_gate(m, &authoritative.gate));
@@ -161,7 +162,7 @@ pub fn aggregate(
                 || r.finished_at > ctx.now
                 || r.expires_at <= ctx.now
                 || r.expires_at
-                    > r.finished_at + chrono::Duration::days(m.release.evidence_valid_days)
+                    > r.finished_at + awman_time::Duration::days(m.release.evidence_valid_days)
             {
                 cell_errors.push("expired or invalid evidence timestamps".into());
             }
@@ -316,14 +317,14 @@ pub fn aggregate(
         }
     }
     for q in &m.quarantine {
-        let deadline = chrono::NaiveDate::parse_from_str(&q.expires, "%Y-%m-%d")?
+        let deadline = awman_time::NaiveDate::parse_from_str(&q.expires, "%Y-%m-%d")?
             .and_hms_opt(0, 0, 0)
             .unwrap()
             .and_utc();
         gate.expires_at = Some(gate.expires_at.map_or(deadline, |old| old.min(deadline)));
     }
     for o in &m.overrides {
-        let deadline = chrono::NaiveDate::parse_from_str(&o.expires, "%Y-%m-%d")?
+        let deadline = awman_time::NaiveDate::parse_from_str(&o.expires, "%Y-%m-%d")?
             .and_hms_opt(0, 0, 0)
             .unwrap()
             .and_utc();

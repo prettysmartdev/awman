@@ -41,7 +41,7 @@ impl SquadRunPaths {
             .last()
             .map_or(0, |event| event.sequence + 1);
         let event = crate::data::execution_event::ExecutionEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: awman_time::Utc::now(),
             attempt: 1,
             sequence,
             source,

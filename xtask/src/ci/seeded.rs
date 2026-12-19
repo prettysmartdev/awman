@@ -490,7 +490,7 @@ pub struct Fault {
 
 /// The three pipeline faults of design 11.4.
 pub fn pipeline_faults(m: &Manifest) -> Result<Vec<Fault>> {
-    let today = chrono::Utc::now().date_naive();
+    let today = awman_time::Utc::now().date_naive();
     let mut faults = Vec::new();
 
     // 1. A required target disappears from the manifest.

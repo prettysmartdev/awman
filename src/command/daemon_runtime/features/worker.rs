@@ -159,7 +159,7 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
             )?;
             shared
                 .lifecycle_store
-                .finalize_interrupted_cancellations(&chrono::Utc::now().to_rfc3339())?;
+                .finalize_interrupted_cancellations(&awman_time::Utc::now().to_rfc3339())?;
             for id in shared.store.recover_stale_commands(0)? {
                 shared.command_cancels.unregister(&id);
                 crate::command::commands::api_server::owned_runtime::stop_command_containers(
@@ -343,11 +343,11 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
                 .filter_map(|r| {
                     r.queued_at
                         .as_deref()
-                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                        .and_then(|t| awman_time::DateTime::parse_from_rfc3339(t).ok())
                 })
                 .min()
                 .and_then(|t| {
-                    (chrono::Utc::now() - t.with_timezone(&chrono::Utc))
+                    (awman_time::Utc::now() - t.with_timezone(&awman_time::Utc))
                         .to_std()
                         .ok()
                 }),

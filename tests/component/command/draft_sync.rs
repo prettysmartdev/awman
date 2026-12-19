@@ -1239,6 +1239,16 @@ mod linear_sync {
         let mut f = LinearDraft::start("command::draft_sync::linear_sync::a_temporary_linear_failure_retries_and_finalizes_successfully").await;
         f.api
             .script("AwmanIssueUpdate", Reply::Json(503, json!({})));
+        // A safe-read warning may precede the provider response while an
+        // editor saves the draft. Queue one deterministically: the provider
+        // retry contract must still observe its own upload-failure warning.
+        std::fs::remove_file(&f.path).unwrap();
+        std::fs::create_dir(&f.path).unwrap();
+        awman_test_support::wait_for_async("draft read warning queued", LIMIT, || async {
+            (!f.events.is_empty()).then_some(())
+        })
+        .await;
+        std::fs::remove_dir(&f.path).unwrap();
         f.edit("Retry me");
         let warning = f.provider_warning().await;
         assert!(warning.contains("Draft upload failed"), "{warning}");
@@ -1315,6 +1325,16 @@ mod linear_sync {
                 json!({"errors":[{"extensions":{"code":"RATELIMITED"}}]}),
             ),
         );
+        // A live editor can queue a recoverable read warning before the
+        // provider's 429 response. The retry clock starts at that response,
+        // so this contract must wait for the provider warning specifically.
+        std::fs::remove_file(&f.path).unwrap();
+        std::fs::create_dir(&f.path).unwrap();
+        awman_test_support::wait_for_async("draft read warning queued", LIMIT, || async {
+            (!f.events.is_empty()).then_some(())
+        })
+        .await;
+        std::fs::remove_dir(&f.path).unwrap();
         f.edit("Rate limited live edit");
         let warning = f.provider_warning().await;
         assert!(warning.contains("Draft upload failed"), "{warning}");

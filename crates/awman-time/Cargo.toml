@@ -1,0 +1,14 @@
+[package]
+name = "awman-time"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+time = { version = "0.3", features = ["formatting", "parsing", "serde", "macros"] }
+jiff = "1.1"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+bincode-next = { version = "=3.2.1", features = ["serde"] }

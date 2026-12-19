@@ -551,18 +551,35 @@ fn actual_clone_fetch_ls_remote_and_push_launches_share_transport_policy() {
     }
 }
 
-#[cfg(unix)]
 #[test]
-fn active_clone_outlives_inactivity_limit_and_ignores_parent_repository_config() {
-    use std::os::unix::fs::PermissionsExt;
-    let s = sandbox(
-        "engine::git_transport::active_clone_outlives_inactivity_limit_and_ignores_parent_repository_config",
-    );
+fn clone_ignores_parent_repository_config() {
+    let s = sandbox("engine::git_transport::clone_ignores_parent_repository_config");
     let seed = RepoBuilder::new(&s, "seed").file("a", "a").init();
     seed.bare_remote("origin");
     let http = FakeGitHttp::start(&s, &s.root().join("remotes"));
     let parent = RepoBuilder::new(&s, "parent").file("a", "a").init();
     parent.git(&["config", "credential.helper", "!false"]);
+    parent.git(&["config", "http.proxy", "http://127.0.0.1:1"]);
+    let g = GitEngine::with_env(support::env_snapshot(&s));
+    g.clone_with_transport(
+        &http.url("origin.git"),
+        None,
+        &parent.path().join("clone"),
+        &HostGitTransport::user(CredentialSource::Ambient),
+        &mut RecordingMessageSink::new(),
+        &guard(),
+    )
+    .unwrap();
+    assert!(parent.path().join("clone/.git/config").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn active_clone_outlives_inactivity_limit_and_silent_clone_times_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = sandbox(
+        "engine::git_transport::active_clone_outlives_inactivity_limit_and_silent_clone_times_out",
+    );
     let bin = s.root().join("slow-git");
     std::fs::create_dir(&bin).unwrap();
     let real = s
@@ -571,9 +588,20 @@ fn active_clone_outlives_inactivity_limit_and_ignores_parent_repository_config()
         .run()
         .stdout_text();
     let script = bin.join("git");
-    // An owned slow Git fixture emits progress throughout the transfer.
-    std::fs::write(&script,format!("#!/bin/sh\ncase \" $* \" in *\" clone \"*) for i in 1 2 3 4 5 6 7 8 9 10; do echo progress >&2; sleep 0.1; done;; esac\nexec '{}' \"$@\"\n",real.trim())).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Model only transport activity here. A real HTTP backend can take more
+    // than 400 ms to launch on macOS; its startup is not transfer progress.
+    // The separate real clone above retains the repository/config assertions.
+    let write_fixture = |transfer: &str| {
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in *\" clone \"*) {transfer}; exit 0;; esac\nexec '{}' \"$@\"\n",
+                real.trim()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
     let mut env: std::collections::BTreeMap<String, String> = s
         .env()
         .iter()
@@ -591,18 +619,33 @@ fn active_clone_outlives_inactivity_limit_and_ignores_parent_repository_config()
     let g = GitEngine::with_env(EnvSnapshot::from_full_env(env));
     let mut bound = guard();
     bound.timeout = std::time::Duration::from_millis(400);
+    let transport = HostGitTransport::user(CredentialSource::Ambient);
+    write_fixture("for i in 1 2 3 4 5 6 7 8 9 10; do echo progress >&2; sleep 0.1; done");
     let start = std::time::Instant::now();
     g.clone_with_transport(
-        &http.url("origin.git"),
+        "https://example.invalid/progress.git",
         None,
-        &parent.path().join("clone"),
-        &HostGitTransport::user(CredentialSource::Ambient),
+        &s.work().join("active-clone"),
+        &transport,
         &mut RecordingMessageSink::new(),
         &bound,
     )
     .unwrap();
     assert!(start.elapsed() > bound.timeout);
-    assert!(parent.path().join("clone/.git/config").exists());
+
+    write_fixture("sleep 10");
+    let error = g
+        .clone_with_transport(
+            "https://example.invalid/silent.git",
+            None,
+            &s.work().join("silent-clone"),
+            &transport,
+            &mut RecordingMessageSink::new(),
+            &bound,
+        )
+        .unwrap_err();
+    assert!(matches!(error, EngineError::GitTransport { .. }), "{error}");
+    assert!(error.to_string().contains("timeout"), "{error}");
 }
 
 #[test]

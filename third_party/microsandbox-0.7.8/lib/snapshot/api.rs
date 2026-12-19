@@ -91,7 +91,7 @@ pub struct SnapshotHandle {
     pub(crate) availability: String,
     pub(crate) migration_state: String,
     pub(crate) migration_error_code: Option<String>,
-    pub(crate) created_at: chrono::NaiveDateTime,
+    pub(crate) created_at: awman_time::NaiveDateTime,
 }
 
 /// Result of direct sandbox-to-archive capture.
@@ -487,7 +487,7 @@ impl SnapshotHandle {
     }
 
     /// Snapshot creation time (from manifest).
-    pub fn created_at(&self) -> chrono::NaiveDateTime {
+    pub fn created_at(&self) -> awman_time::NaiveDateTime {
         self.created_at
     }
 
