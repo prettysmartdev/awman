@@ -949,7 +949,26 @@ unsupported-attachment error; named sessions are never relabeled Default.
   a compact fallback on very small screens. Contextual key hints and draft status remain visible.
   Project settings reuse the TUI config-show table and schema parser, limited to project-level
   keys, with format help, a marked draft column and explicitly labelled saved effective values.
-  Invalid input stays in the editor for correction; global-only keys are omitted. A final
+  Both editable maps (`workflows.dynamic.agentsToModels`, `agents.flags`) show a header row even
+  when every layer is empty. Ctrl+N on a map header or member asks for a name (validated against
+  the shared schema; an existing name edits that member, a name from another layer creates an
+  explicit project override, collisions are refused with the input kept) and then a value. Member
+  values are a comma list or a JSON array of strings; `null` removes the override. Additive lists
+  (`workflows.dynamic.guidance`, `overlays`) show a header plus one row per project entry. Enter/e
+  edits one entry, Ctrl+N appends, u/Delete removes. An entry is one string kept verbatim, typed
+  on one line with `\n` for a line break and `\\` for a backslash, and is never split on commas.
+  Removing the last entry stores an explicit `[]`; u on the header removes the override. u on a
+  map header removes the project's whole map; u on a member removes that member's override.
+  Object-valued settings have no inline add and show the project `config.json` and JSON key.
+  Applicability is projected by the command layer and only displayed: `tui.backend` and
+  `tui.integrations.*` are process settings (not settable, stored values removable);
+  `skills.setupDir` is ignored under project-owned setup; `runtime.dockerfile` is validated
+  against the candidate setup root; `workItems.*` always override the primary repository's; a
+  value overridden by a higher layer is marked shadowed, additive lists never. Rows that depend
+  on a staged setup source or primary are marked pending until v. Key hints list only the actions
+  allowed for the selected row; Alt+PgUp/PgDn pages the inspector. Esc cancels only the current
+  input and keeps the draft. A settings resolution error is shown with recovery instead of an
+  empty table. Invalid input stays in the editor for correction; global-only keys are omitted. A final
   review shows every pending metadata and config change, validation issues and affected bindings
   from the Layer 2 preview, and one Save commits the whole candidate. Esc backs out one screen;
   leaving with unsaved changes asks whether to discard or keep editing. On a stale revision or a

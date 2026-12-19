@@ -6,6 +6,7 @@ use crate::data::project::{
     BindingChange, BindingDiffEntry, BindingEffect, BindingMountScope, PendingChange,
     ProjectEditorField, ProjectManagementAction, SetupSource, LEGACY_BASELINE_NOTICE,
 };
+use crate::frontend::tui::dialogs::config_edit;
 use crate::frontend::tui::dialogs::project_editor::{
     display_value, DetailRow, ProjectDeleteConfirm, ProjectEditor, Screen, TextTarget,
 };
@@ -153,38 +154,71 @@ fn body(editor: &ProjectEditor) -> (Vec<String>, usize) {
             }
         }
         Screen::Settings => {
-            for (i, entry) in editor.baseline.config.iter().enumerate() {
-                let selected = i == editor.settings_cursor;
+            settings_error_lines(editor, &mut lines);
+            let pending = editor.settings_pending();
+            let rows = editor.settings_rows();
+            if rows.is_empty() && editor.settings_error().is_none() {
+                lines.push("No project settings are available.".into());
+            }
+            let selected_at = editor.settings_cursor.min(rows.len().saturating_sub(1));
+            if !rows.is_empty() {
+                lines.push(format!("Setting {} of {}", selected_at + 1, rows.len()));
+            }
+            // The compact layout inspects the selected setting. Rendering
+            // every row's full values made long lists hide the selected help.
+            for (i, row) in rows.iter().enumerate().filter(|(i, _)| *i == selected_at) {
+                let selected = i == selected_at;
                 if selected {
                     cursor_line = lines.len();
                 }
-                let staged = editor.staged_config(&entry.key);
-                let project = match staged {
-                    Some(Some(v)) => format!("{} (changed)", display_value(v)),
-                    Some(None) => "unset (changed)".into(),
-                    None => entry
-                        .project_value
-                        .as_ref()
-                        .map_or_else(|| "not set".into(), display_value),
-                };
+                let actionable =
+                    editor.can_set(row) || editor.can_add(row) || editor.can_remove(row);
                 lines.push(format!(
                     "{}{}{}",
                     marker(selected),
-                    entry.key,
-                    if entry.settable { "" } else { " (read-only)" }
+                    row.key,
+                    if actionable { "" } else { " (read-only)" }
                 ));
+                if editor.text.is_some() {
+                    let format = match editor.text.as_ref().map(|(target, _)| target) {
+                        Some(TextTarget::ListEntry { .. }) => {
+                            Some(config_edit::ENTRY_FORMAT.into())
+                        }
+                        Some(TextTarget::NewMember { .. }) => {
+                            Some(config_edit::member_name_format())
+                        }
+                        _ => row.meta.format_help.clone(),
+                    };
+                    if let Some(format) = format {
+                        lines.push(format);
+                    }
+                }
+                let project = match (&row.draft, row.changed) {
+                    (Some(v), true) => format!("{} (changed)", display_value(v)),
+                    (None, true) => "unset (changed)".into(),
+                    (Some(v), false) => display_value(v),
+                    (None, false) => "not set".into(),
+                };
                 lines.push(format!("    project draft: {project}"));
-                lines.push(format!(
-                    "    effective (saved): {} (from {})",
-                    entry
-                        .effective_value
-                        .as_ref()
-                        .map_or_else(|| "none".into(), display_value),
-                    entry.provenance
-                ));
+                if row.added {
+                    lines.push("    effective (saved): none yet (added in this draft)".into());
+                } else {
+                    lines.push(format!(
+                        "    effective (saved): {} (from {})",
+                        row.effective
+                            .as_ref()
+                            .map_or_else(|| "none".into(), display_value),
+                        row.provenance
+                    ));
+                }
+                if selected {
+                    for line in config_edit::meta_lines(&row.meta, pending) {
+                        lines.push(format!("    {line}"));
+                    }
+                }
                 issues(
                     editor,
-                    &ProjectEditorField::Config(entry.key.clone()),
+                    &ProjectEditorField::Config(row.key.clone()),
                     &mut lines,
                 );
             }
@@ -197,6 +231,20 @@ fn body(editor: &ProjectEditor) -> (Vec<String>, usize) {
         Screen::Approval => approval_lines(editor, &mut lines),
     }
     (lines, cursor_line)
+}
+
+/// A configuration-resolution failure, with its recovery, in place of an
+/// empty catalogue.
+fn settings_error_lines(editor: &ProjectEditor, lines: &mut Vec<String>) {
+    if let Some(error) = editor.settings_error() {
+        lines.push(format!(
+            "! Project settings could not be loaded: {}",
+            error.message
+        ));
+        lines.push(format!("  {}", error.recovery));
+        lines.push("  Project details can still be edited and saved.".into());
+        lines.push(String::new());
+    }
 }
 
 fn hint(editor: &ProjectEditor, action: ProjectManagementAction) -> String {
@@ -235,14 +283,13 @@ fn section_summary(
             },
             setup_label(editor.draft.metadata.setup_source)
         ),
+        Section::Settings if editor.settings_error().is_some() => {
+            "! Settings could not be loaded; open for recovery steps".into()
+        }
         Section::Settings => format!(
             "{} setting{} · {} staged change{}",
-            editor.baseline.config.len(),
-            if editor.baseline.config.len() == 1 {
-                ""
-            } else {
-                "s"
-            },
+            settings_count(editor),
+            if settings_count(editor) == 1 { "" } else { "s" },
             editor.draft.config.len(),
             if editor.draft.config.len() == 1 {
                 ""
@@ -423,10 +470,8 @@ fn footer(editor: &ProjectEditor) -> String {
         Screen::Details if editor.may_edit_metadata() => {
             "[Enter] edit/primary  [m] mount scope  [p] primary  [r] remove  [Esc] back".into()
         }
-        Screen::Settings if editor.may_edit_config() => {
-            "[↑/↓] setting  [Enter] change  [u] unset  [Esc] back".into()
-        }
-        Screen::Details | Screen::Settings => "[↑/↓] move  [Esc] back".into(),
+        Screen::Settings => editor.settings_keys(),
+        Screen::Details => "[↑/↓] move  [Esc] back".into(),
         Screen::Review if editor.stale => "[r] review against latest  [Esc] back".into(),
         Screen::Review if editor.save_offered() => {
             "[Enter/s] save all  [v] check again  [Esc] back".into()
@@ -506,6 +551,24 @@ fn input_line(edit: &TextEdit, input: Rect, frame: &mut Frame) {
     ));
 }
 
+/// What the open input is for, as its label.
+fn input_label(target: &TextTarget, short: bool) -> String {
+    match target {
+        TextTarget::Name if short => "Name".into(),
+        TextTarget::Name => "Project name".into(),
+        TextTarget::AddRepository if short => "Path".into(),
+        TextTarget::AddRepository => "Absolute path of the repository to add".into(),
+        TextTarget::Config(key) => key.clone(),
+        TextTarget::NewMember { header } => format!("New {header} name"),
+        TextTarget::MemberValue { key, .. } => key.clone(),
+        TextTarget::ListEntry { list, index: None } => format!("New {list} entry"),
+        TextTarget::ListEntry {
+            list,
+            index: Some(n),
+        } => format!("{list} entry {n}"),
+    }
+}
+
 fn dialog_area(area: Rect, max_height: u16) -> Rect {
     let width = area.width.saturating_sub(4).clamp(1, 116);
     let height = area.height.saturating_sub(2).clamp(1, max_height);
@@ -522,12 +585,14 @@ pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, fram
     }
     if editor.screen == Screen::Settings
         && !editor.confirm_discard
+        && editor.settings_error().is_none()
         && area.width >= 65
         && area.height >= 16
     {
         super::dialog::input::render_config_table(
             &editor.config_table(),
             Some(&editor.draft.metadata.name),
+            &editor.settings_inspector,
             area,
             frame,
         );
@@ -553,15 +618,32 @@ pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, fram
         ),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
-    let footer_y = inner.bottom().saturating_sub(1);
+    let footer_text = if busy {
+        "Working…".to_string()
+    } else {
+        footer(editor)
+    };
+    let footer_rows = if editor.screen == Screen::Settings && editor.text.is_none() {
+        Paragraph::new(footer_text.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(inner.width.max(1))
+            .min(3)
+            .min(inner.height.saturating_sub(3).max(1) as usize) as u16
+    } else {
+        1
+    };
+    let footer_y = inner.bottom().saturating_sub(footer_rows);
     let mut top = inner.y.saturating_add(2).min(footer_y);
     if let Some(notice) = &editor.notice {
         if top < footer_y {
-            frame.render_widget(
-                Paragraph::new(notice.clone()).style(Style::default().fg(Color::Yellow)),
-                Rect::new(inner.x, top, inner.width, 1),
-            );
-            top += 1;
+            let notice = Paragraph::new(notice.clone())
+                .style(Style::default().fg(Color::Yellow))
+                .wrap(Wrap { trim: false });
+            let height = (notice.line_count(inner.width.max(1)) as u16)
+                // Keep space for the input and its controls on compact screens.
+                .min(footer_y.saturating_sub(top).saturating_sub(4).max(1));
+            frame.render_widget(notice, Rect::new(inner.x, top, inner.width, height));
+            top += height;
         }
     }
     let input_height = if editor.text.is_some() && footer_y >= top + 4 {
@@ -600,8 +682,20 @@ pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, fram
     let cursor_rows = wrapped_rows(&text[..cursor_line.min(text.len())], body_area.width);
     let mut scroll = editor.scroll as usize;
     // Keep the selected row visible without storing render state.
-    if cursor_rows + 2 > scroll + body_area.height as usize {
+    if editor.screen != Screen::Settings && cursor_rows + 2 > scroll + body_area.height as usize {
         scroll = (cursor_rows + 2).saturating_sub(body_area.height as usize);
+    }
+    if editor.screen == Screen::Settings {
+        let inspector = &editor.settings_inspector;
+        let max = rows.saturating_sub(body_area.height as usize);
+        inspector.max_offset.set(max);
+        inspector.page_rows.set(body_area.height as usize);
+        scroll = if editor.text.is_some() {
+            0
+        } else {
+            inspector.offset.get().min(max)
+        };
+        inspector.offset.set(scroll);
     }
     let scroll = scroll.min(rows.saturating_sub(body_area.height as usize)) as u16;
     frame.render_widget(
@@ -611,11 +705,7 @@ pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, fram
         body_area,
     );
     if let Some((target, edit)) = editor.text.as_ref().filter(|_| input_height > 0) {
-        let label = match target {
-            TextTarget::Name => "Project name".to_string(),
-            TextTarget::AddRepository => "Absolute path of the repository to add".to_string(),
-            TextTarget::Config(key) => key.clone(),
-        };
+        let label = input_label(target, false);
         let area = Rect::new(inner.x, footer_y - 3, inner.width, 3);
         input_box(edit, area, frame);
         frame.render_widget(
@@ -626,11 +716,7 @@ pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, fram
         // Too short for the boxed input: never accept keys into a hidden
         // field. Show a compact one-row input (over the body, or over the
         // heading when even that has no room) with its label and cursor.
-        let label = match target {
-            TextTarget::Name => "Name".to_string(),
-            TextTarget::AddRepository => "Path".to_string(),
-            TextTarget::Config(key) => key.clone(),
-        };
+        let label = input_label(target, true);
         let y = if footer_y > top {
             footer_y - 1
         } else {
@@ -656,13 +742,10 @@ pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, fram
         input_height == 0 && editor.text.is_some() && footer_y <= top && inner.y == footer_y;
     if !input_on_footer {
         frame.render_widget(
-            Paragraph::new(if busy {
-                "Working…".to_string()
-            } else {
-                footer(editor)
-            })
-            .style(Style::default().fg(Color::DarkGray)),
-            Rect::new(inner.x, footer_y, inner.width, 1),
+            Paragraph::new(footer_text)
+                .wrap(Wrap { trim: false })
+                .style(Style::default().fg(Color::DarkGray)),
+            Rect::new(inner.x, footer_y, inner.width, footer_rows),
         );
     }
 }
@@ -731,4 +814,13 @@ pub(super) fn render_delete(
         Paragraph::new(footer),
         Rect::new(inner.x, footer_y, inner.width, 1),
     );
+}
+
+/// Settings rows that are leaves (headers are not counted as settings).
+fn settings_count(editor: &ProjectEditor) -> usize {
+    editor
+        .settings_rows()
+        .iter()
+        .filter(|row| !row.shape.is_header())
+        .count()
 }

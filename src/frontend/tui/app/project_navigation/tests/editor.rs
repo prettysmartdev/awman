@@ -363,6 +363,26 @@ async fn a_revision_conflict_keeps_the_whole_draft_and_writes_nothing() {
     open_editor(&mut app, billing);
     stage_rename(&mut app, " Ops");
     stage_agent(&mut app, "codex");
+    open_section(&mut app, "Project settings");
+    let position = app
+        .projects
+        .editor
+        .as_ref()
+        .unwrap()
+        .settings_rows()
+        .iter()
+        .position(|row| row.key == "agents.flags")
+        .unwrap();
+    bare(&mut app, KeyCode::Home);
+    for _ in 0..position {
+        bare(&mut app, KeyCode::Down);
+    }
+    ctrl(&mut app, 'n');
+    type_text(&mut app, "draft-agent");
+    bare(&mut app, KeyCode::Enter);
+    type_text(&mut app, r#"["--dir", "a,b"]"#);
+    bare(&mut app, KeyCode::Enter);
+    bare(&mut app, KeyCode::Esc);
     open_section(&mut app, "Review and save");
     settled(&mut app);
     assert!(app.projects.editor.as_ref().unwrap().save_offered());
@@ -394,7 +414,11 @@ async fn a_revision_conflict_keeps_the_whole_draft_and_writes_nothing() {
         .iter()
         .any(|i| i.field == ProjectEditorField::Revision));
     assert_eq!(editor.draft.metadata.name, "Billing Ops");
-    assert_eq!(editor.draft.config.len(), 1);
+    assert_eq!(editor.draft.config.len(), 2);
+    assert!(editor
+        .settings_rows()
+        .iter()
+        .any(|row| row.key == "agents.flags.draft-agent"));
     assert_eq!(editor.baseline.name, "Invoices", "baseline refreshed");
     assert!(!editor.save_offered());
     assert_eq!(config_bytes(&app, billing), between);
@@ -414,6 +438,15 @@ async fn a_revision_conflict_keeps_the_whole_draft_and_writes_nothing() {
     assert!(app.projects.editor.is_none());
     let saved = baseline(&app, billing);
     assert_eq!(saved.name, "Billing Ops");
+    assert_eq!(
+        saved
+            .config
+            .iter()
+            .find(|row| row.key == "agents.flags.draft-agent")
+            .unwrap()
+            .project_value,
+        Some(serde_json::json!(["--dir", "a,b"]))
+    );
     drop(app);
     drop(backend);
     s.finish();
@@ -823,30 +856,57 @@ async fn settings_use_scoped_table_and_shared_value_parser() {
     assert!(frame.contains("Project draft"));
     assert!(frame.contains("Effective (saved)"));
 
-    for (field, value) in [
-        ("runtime.dockerfile", "123"),
-        ("agents.yolo.disallowedTools", "Write,Edit"),
-    ] {
+    // Rows are addressed by key among the visible rows, never by baseline
+    // position.
+    let goto = |app: &mut App, field: &str| {
         let editor = app.projects.editor.as_mut().unwrap();
         editor.settings_cursor = editor
-            .baseline
-            .config
+            .settings_rows()
             .iter()
-            .position(|e| e.key == field)
+            .position(|r| r.key == field)
             .unwrap();
+    };
+    // A Dockerfile path that resolves outside the selected setup root is
+    // reported against runtime.dockerfile before anything is saved.
+    goto(&mut app, "runtime.dockerfile");
+    bare(&mut app, KeyCode::Enter);
+    type_text(&mut app, "123");
+    bare(&mut app, KeyCode::Enter);
+    bare(&mut app, KeyCode::Esc);
+    open_section(&mut app, "Review and save");
+    settled(&mut app);
+    let editor = app.projects.editor.as_ref().unwrap();
+    assert!(!editor.save_offered());
+    assert!(
+        editor
+            .issues_for(&ProjectEditorField::Config("runtime.dockerfile".into()))
+            .iter()
+            .any(|i| i.code == ProjectErrorCode::ProjectConfigValueInvalid),
+        "{:?}",
+        editor.issues
+    );
+    bare(&mut app, KeyCode::Esc);
+    open_section(&mut app, "Project settings");
+    // A valid absolute path inside the primary repository is accepted.
+    let dockerfile = s.work().join("Billing").join("Dockerfile.dev");
+    let dockerfile = dockerfile.to_string_lossy().into_owned();
+    for (field, value) in [
+        ("runtime.dockerfile", dockerfile.as_str()),
+        ("agents.yolo.disallowedTools", "Write,Edit"),
+    ] {
+        goto(&mut app, field);
         bare(&mut app, KeyCode::Enter);
+        if field == "runtime.dockerfile" {
+            for _ in 0..3 {
+                bare(&mut app, KeyCode::Backspace);
+            }
+        }
         type_text(&mut app, value);
         bare(&mut app, KeyCode::Enter);
         assert!(app.projects.editor.as_ref().unwrap().text.is_none());
     }
     // Invalid typed values stay in the input and can be corrected or cancelled.
-    let editor = app.projects.editor.as_mut().unwrap();
-    editor.settings_cursor = editor
-        .baseline
-        .config
-        .iter()
-        .position(|e| e.key == "agents.stuckTimeout")
-        .unwrap();
+    goto(&mut app, "agents.stuckTimeout");
     bare(&mut app, KeyCode::Enter);
     type_text(&mut app, "wrong");
     bare(&mut app, KeyCode::Enter);
@@ -857,12 +917,16 @@ async fn settings_use_scoped_table_and_shared_value_parser() {
     bare(&mut app, KeyCode::Esc);
     open_section(&mut app, "Review and save");
     settled(&mut app);
-    assert!(app.projects.editor.as_ref().unwrap().save_offered());
+    assert!(
+        app.projects.editor.as_ref().unwrap().save_offered(),
+        "{:?}",
+        app.projects.editor.as_ref().unwrap().issues
+    );
     bare(&mut app, KeyCode::Enter);
     settled(&mut app);
     assert!(app.projects.editor.is_none());
     let saved: serde_json::Value = serde_json::from_str(&config_bytes(&app, billing)).unwrap();
-    assert_eq!(saved["runtime"]["dockerfile"], "123");
+    assert_eq!(saved["runtime"]["dockerfile"], dockerfile.as_str());
     assert_eq!(
         saved["agents"]["yolo"]["disallowedTools"],
         serde_json::json!(["Write", "Edit"])
@@ -1029,3 +1093,5 @@ async fn settings_remain_editable_while_setup_is_busy_and_save_after_it_closes()
     drop(backend);
     s.finish();
 }
+
+mod settings;

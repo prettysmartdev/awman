@@ -288,6 +288,17 @@ In `awman config show` and the TUI config dialog, the list appears as a summary 
 
 See [Using the TUI](02-using-the-tui.md#developer-guidance-list-workflowsdynamicguidance) for the walkthrough and [Configuration](07-configuration.md#reference-all-keys) for the full field reference.
 
+#### In a named project
+
+A [named project](07-configuration.md#editing-project-settings-in-the-tui) has its own layer between global and repo settings, edited in the TUI project editor (**Ctrl-E** on the project, then **Project settings**). Its `workflows.dynamic.agentsToModels` and `workflows.dynamic.guidance` rows exist even when nothing is configured yet:
+
+- To map an agent to models, select `agentsToModels`, press **Ctrl+N**, type the agent name and press **Enter**, then type the models and press **Enter**. Write models as a comma-separated list or as a JSON array of strings: `claude-opus-4-8, claude-sonnet-4-6` and `["claude-opus-4-8", "claude-sonnet-4-6"]` are equivalent. The agent name may be one that has no Dockerfile yet. As in a file, the project's map replaces the global map as a whole, so a project that maps one agent offers the leader only that agent. Press **u** on an agent to remove its mapping, or on `agentsToModels` to remove the project's map and inherit again.
+- To add guidance, select `guidance` and press **Ctrl+N**, then type one instruction and press **Enter**. An entry is stored exactly as typed, so commas, quotes and non-ASCII text stay in one entry; it is never split at commas. Type `\n` for a line break inside an entry (the leader prompt still flattens line breaks to spaces) and `\\` for a literal backslash. Edit an entry with **Enter**, remove it with **u**.
+- Guidance from the global, project and repo layers is combined in that order with duplicates dropped, at most 50 entries in all and 1,000 characters per entry. A violation is reported on the setting when you check or save, and the save is withheld.
+- Removing the project's last guidance entry stores an empty list, which adds nothing and does not hide global guidance. Press **u** on the `guidance` header to remove the project's list entirely.
+
+Nothing is written until you save the whole project draft from **Review and save**. See [Editing project settings in the TUI](07-configuration.md#editing-project-settings-in-the-tui) for all controls.
+
 ### Global and repo settings
 
 Both the global config and repo config can set `workflows.dynamic`. For `agentsToModels`, a repo map replaces the global map. If the repo map is `{}`, it falls through to the global map; a repo that wants Dockerfile discovery must set an explicit non-empty map of its own agents. A global map can list agents for many projects: entries whose agent has no Dockerfile in the current repo are skipped with a warning. If every global entry is skipped, awman falls back to Dockerfile discovery.

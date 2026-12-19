@@ -766,7 +766,7 @@ until you return to **Review and save**.
 | Section | Keys |
 |---|---|
 | Project details | **Enter** edits the name, adds a repository, toggles setup source, or opens repository settings. In repository settings, choose an action with **Up/Down** and **Enter**: make primary, change mount scope, or remove from the project. **m** changes mount scope; **p** makes primary; **r** or **Delete** removes a repository. **Esc** returns to overview. |
-| Project settings | The config table shows only project-level settings, with the project draft, saved effective value, and source. **Enter** or **e** edits a value using the same formats as `config show`; the detail pane explains the setting and expected format. **u** or **Delete** removes the project override so it inherits again. An asterisk marks a pending change. **Esc** returns to overview. |
+| Project settings | The config table shows only project-level settings, with the project draft, saved effective value, and source. **Enter** or **e** edits a value using the same formats as `config show`; the detail pane explains the setting, why it may not apply, and the expected format (**Alt+PgUp/PgDn** pages a long pane). **Ctrl+N** adds a member to a map such as `agentsToModels` or `agents.flags` (name, then value) or an entry to a list such as `guidance`; model and flag values take a comma list or a JSON array. **u** or **Delete** removes the entry or the project override so it inherits again. An asterisk marks a pending change. **Esc** cancels the input you are typing, or returns to overview. See [Editing project settings in the TUI](07-configuration.md#editing-project-settings-in-the-tui). |
 | Review and save | Review pending changes, validation problems, and affected repositories. **Enter** or **s** saves when checks pass; **v** checks again; **r** reviews the kept draft against the latest revision after a conflict. **Esc** returns to overview. |
 | Approval review | A project needing approval shows changes since approval, or explains that previous binding details are unavailable and lists all current repositories. Press **a** to approve. |
 | Unsaved changes | **Esc** from the overview asks what to do. **d** discards and closes; **Esc**, **k**, or **Enter** keeps editing. |
@@ -779,8 +779,13 @@ running (`project_in_use`). Your draft is kept: when the session finishes, use
 Builtin checks its sandbox catalog for previous project VMs. If cleanup cannot be
 verified, the review shows the recovery reason rather than assuming a chat is active.
 
+Pressing **Esc** while typing in Project settings cancels only that input; the
+rest of the draft stays staged. One **Save** in **Review and save** writes every
+staged detail and setting together, or none of them.
+
 On a stale revision or validation problem, the editor keeps the entire draft,
-shows the issues, and refreshes the displayed baseline, including when another
+including staged map members and list entries, shows the issues, and refreshes
+the displayed baseline, including when another
 save lands before your first check in **Review and save**; press **r** to
 review the kept draft against it. Removing the primary repository leaves the
 project with no primary until you choose another with **p**; awman never picks

@@ -25,8 +25,8 @@ pub fn config_field_value(json: &serde_json::Value, field: &str) -> Option<Strin
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::Null => return None,
-        // Arrays of strings display comma-separated — the same shape the
-        // user types when setting a list field, so edits round-trip.
+        // Arrays of strings are joined for display only; editors use the
+        // typed value because commas can also occur within an entry.
         serde_json::Value::Array(arr) if arr.iter().all(|x| x.is_string()) => arr
             .iter()
             .filter_map(|x| x.as_str())
@@ -34,6 +34,27 @@ pub fn config_field_value(json: &serde_json::Value, field: &str) -> Option<Strin
             .join(", "),
         other => other.to_string(),
     })
+}
+
+/// The typed JSON value at a dotted path, exactly as the document holds it
+/// (WI 0166). Unlike [`config_field_value`] this is not display text: arrays
+/// keep their item boundaries and nothing is joined, so an editor can send
+/// the value back unchanged. `null` and a missing path are both `None`.
+///
+/// The caller decides whether the value may be shown: never call this for a
+/// sensitive key (see `show::ConfigScopeValues::for_key`).
+pub fn config_field_json<'a>(
+    json: &'a serde_json::Value,
+    field: &str,
+) -> Option<&'a serde_json::Value> {
+    let mut current = json;
+    for part in crate::data::config::fields::path_segments(field) {
+        current = match current {
+            serde_json::Value::Array(arr) => arr.get(part.parse::<usize>().ok()?)?,
+            _ => current.get(&part)?,
+        };
+    }
+    (!current.is_null()).then_some(current)
 }
 
 /// Write a coerced value into the config JSON: `Null` removes the field
@@ -99,8 +120,13 @@ pub fn set_config_field(json: &mut serde_json::Value, field: &str, value: serde_
     // adds a new entry (WI-0099). Intermediate objects and the array itself
     // are created on demand so guidance can be added to a config that has no
     // `workflows.dynamic` block yet.
+    //
+    // A path the key table resolves is a key, not an array position: an
+    // all-digit map member (`agents.flags.42`) is an object key, and treating
+    // it as an index would replace the whole map with an array (WI 0166).
+    let is_catalogue_key = crate::data::config::fields::resolve(field).is_ok();
     if let Some(index) = parts.last().and_then(|p| p.parse::<usize>().ok()) {
-        if parts.len() >= 2 {
+        if parts.len() >= 2 && !is_catalogue_key {
             set_array_element(json, &parts[..parts.len() - 1], index, value);
             return;
         }
@@ -186,5 +212,93 @@ pub fn set_array_element(
         } else {
             arr.push(value);
         }
+    }
+}
+
+#[cfg(test)]
+mod typed_value_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn typed_lookup_keeps_item_boundaries_that_display_text_loses() {
+        let doc = json!({
+            "workflows": {"dynamic": {"guidance": ["Plan first, then implement", "null"]}},
+            "agents": {"flags": {"codex": ["--add-dir", "a,b"]}, "default": null},
+            "runtime": {"builtin": {"registries": {"ghcr.io": {"insecure": false}}}},
+        });
+        assert_eq!(
+            config_field_json(&doc, "workflows.dynamic.guidance"),
+            Some(&json!(["Plan first, then implement", "null"]))
+        );
+        assert_eq!(
+            config_field_value(&doc, "workflows.dynamic.guidance").as_deref(),
+            Some("Plan first, then implement, null")
+        );
+        assert_eq!(
+            config_field_json(&doc, "workflows.dynamic.guidance.1"),
+            Some(&json!("null"))
+        );
+        assert_eq!(
+            config_field_json(&doc, "agents.flags.codex"),
+            Some(&json!(["--add-dir", "a,b"]))
+        );
+        assert_eq!(
+            config_field_json(&doc, "runtime.builtin.registries.ghcr.io"),
+            Some(&json!({"insecure": false}))
+        );
+        assert_eq!(config_field_json(&doc, "agents.default"), None);
+        assert_eq!(config_field_json(&doc, "agents.flags.claude"), None);
+        assert_eq!(
+            config_field_json(&doc, "workflows.dynamic.guidance.9"),
+            None
+        );
+    }
+
+    #[test]
+    fn an_all_digit_map_member_is_an_object_key_and_never_an_array_index() {
+        let mut doc = json!({"agents": {"flags": {"codex": ["--x"]}}});
+        set_config_field(&mut doc, "agents.flags.42", json!(["--y"]));
+        assert_eq!(
+            doc,
+            json!({"agents": {"flags": {"codex": ["--x"], "42": ["--y"]}}})
+        );
+        let mut empty = json!({});
+        set_config_field(
+            &mut empty,
+            "workflows.dynamic.agentsToModels.7",
+            json!(["m"]),
+        );
+        assert_eq!(
+            empty,
+            json!({"workflows": {"dynamic": {"agentsToModels": {"7": ["m"]}}}})
+        );
+        remove_config_field(&mut doc, "agents.flags.42");
+        assert_eq!(doc, json!({"agents": {"flags": {"codex": ["--x"]}}}));
+        // The positional list form is unchanged.
+        let mut list = json!({});
+        set_config_field(&mut list, "workflows.dynamic.guidance.0", json!("a, b"));
+        assert_eq!(
+            list,
+            json!({"workflows": {"dynamic": {"guidance": ["a, b"]}}})
+        );
+    }
+
+    #[test]
+    fn a_typed_array_is_written_at_the_parent_list_key_unchanged() {
+        let mut doc = json!({"workflows": {"dynamic": {"guidance": ["old"]}}});
+        let entries = json!(["Plan first, then implement", "null", "a\nb", "\\ \" é"]);
+        set_config_field(&mut doc, "workflows.dynamic.guidance", entries.clone());
+        assert_eq!(
+            config_field_json(&doc, "workflows.dynamic.guidance"),
+            Some(&entries)
+        );
+        set_config_field(&mut doc, "workflows.dynamic.guidance", json!([]));
+        assert_eq!(
+            config_field_json(&doc, "workflows.dynamic.guidance"),
+            Some(&json!([]))
+        );
+        remove_config_field(&mut doc, "workflows.dynamic.guidance");
+        assert_eq!(config_field_json(&doc, "workflows.dynamic.guidance"), None);
     }
 }

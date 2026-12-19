@@ -580,12 +580,17 @@ impl EffectiveConfig {
                 .any(|c| matches!(c, std::path::Component::ParentDir))
         {
             return Err(DataError::Other(format!(
-                "runtime.dockerfile {} is outside selected setup root {}",
+                "runtime.dockerfile supplied by the {} layer resolves to {}, outside selected setup root {}; correct runtime.dockerfile in that layer (use a relative path from its base or an absolute path inside the allowed root), or remove that override to inherit",
+                self.source_of("runtime.dockerfile").as_str(),
                 path.display(),
                 setup_root.display()
             )));
         }
         crate::data::fs::config_file::refuse_symlinks_below(setup_root, &path)
+            .map_err(|e| DataError::Other(format!(
+                "runtime.dockerfile supplied by the {} layer resolves to {}; allowed setup root {}: {e}; replace linked path components with an in-root path, or remove the supplying override",
+                self.source_of("runtime.dockerfile").as_str(), path.display(), setup_root.display()
+            )))
     }
     /// All untrusted policy sources, primary exactly once.
     fn policy_files(&self) -> Vec<(&str, &ConfigFile)> {

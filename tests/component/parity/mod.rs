@@ -1,5 +1,6 @@
 //! Frontend parity over both real backend entry points.
 mod agents;
+mod project_editor;
 use crate::support::{
     self,
     backend::{Backend, BackendKind},
@@ -54,6 +55,14 @@ async fn config_round_trip(kind: BackendKind, id: &'static str) -> String {
     result
 }
 mod builtin {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn project_editor_structured_journey() {
+        super::project_editor::journey(
+            super::BackendKind::Builtin,
+            "parity::builtin::project_editor_structured_journey",
+        )
+        .await;
+    }
     #[tokio::test(flavor = "multi_thread")]
     async fn plan_and_mount_access_reach_the_final_launch_independently() {
         super::agents::plan_and_mount_access_reach_the_final_launch_independently(
@@ -119,6 +128,14 @@ mod builtin {
     }
 }
 mod daemon {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn project_editor_structured_journey() {
+        super::project_editor::journey(
+            super::BackendKind::Daemon,
+            "parity::daemon::project_editor_structured_journey",
+        )
+        .await;
+    }
     #[tokio::test(flavor = "multi_thread")]
     async fn opencode_selects_its_own_definition() {
         super::agents::agent_selects_its_own_definition(

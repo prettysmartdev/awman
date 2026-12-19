@@ -174,6 +174,10 @@ fn open_squad_run_detail(app: &mut App) {
 /// the active inline edit, or begin editing the selected row.
 fn config_show_submit(app: &mut App) {
     use crate::command::commands::config::{ConfigEditRequest, ConfigRowKind};
+    use crate::data::config::fields::{self, MapMemberName, ParsedEdit};
+    use crate::data::config::show::{ConfigEditValue, ConfigListEdit};
+    use crate::frontend::tui::dialogs::config_edit;
+    use crate::frontend::tui::text_edit::TextEdit;
     use dialogs::NewMapEntryPhase;
 
     let mut toast: Option<String> = None;
@@ -181,111 +185,172 @@ fn config_show_submit(app: &mut App) {
     let mut begin_edit = false;
 
     if let Some(Dialog::ConfigShow(state)) = &mut app.active_dialog {
+        let global = state.global_column();
+        // A failed check keeps the input and shows why (WI 0166).
+        let refuse = |state: &mut dialogs::ConfigShowState, message: String| {
+            state.error = Some(message);
+        };
         match state.new_entry.clone() {
-            // Phase 1 of Ctrl+N: confirm the agent name.
+            // Phase 1 of Ctrl+N: the member name, checked by the config
+            // schema's map-name and collision rules (not an agent list).
             Some(NewMapEntryPhase::Key) => {
-                let key = state.editor.text.trim().to_string();
-                // The agent-name rule is `AgentName`'s, in Layer 0. This used
-                // to be a hand-copied `is_valid_map_key` (F-20), which could
-                // — and would — drift from the rule the config writer applies.
-                if key.is_empty() {
-                    toast = Some("Type an agent name, or press Esc to cancel".to_string());
-                } else if let Err(error) = crate::data::session::AgentName::new(key.clone()) {
-                    toast = Some(error.to_string());
-                } else {
-                    let field = state
-                        .selected_header()
-                        .map(|(_, row)| &row.shape)
-                        .and_then(|header| {
-                            ConfigEditRequest::new_member(
-                                header,
-                                &key,
-                                String::new(),
-                                state.edit_column == 0,
-                            )
-                        })
-                        .map(|request| request.field)
-                        .unwrap_or_default();
-                    if let Some(idx) = state.rows.iter().position(|r| r.field == field) {
-                        // Already mapped: jump to the existing row and edit it
-                        // instead of silently overwriting.
-                        let current = if state.edit_column == 0 {
-                            state.rows[idx].global.clone()
-                        } else {
-                            state.rows[idx].repo.clone()
-                        };
-                        state.selected = idx;
-                        state.new_entry = None;
-                        state.editing = true;
-                        state.editor = crate::frontend::tui::text_edit::TextEdit::new(false);
-                        state.editor.set_text(&current);
-                        toast = Some(format!("'{key}' is already mapped — editing its models"));
-                    } else {
-                        state.new_entry = Some(NewMapEntryPhase::Value { key });
-                        state.editor = crate::frontend::tui::text_edit::TextEdit::new(false);
+                let name = state.editor.text.trim().to_string();
+                let header = state.selected_header().map(|(index, row)| {
+                    let path = row
+                        .meta
+                        .collection
+                        .clone()
+                        .unwrap_or_else(|| row.field.trim_end_matches('.').to_string());
+                    let prefix = row.shape.child_prefix().unwrap_or_default().to_string();
+                    let existing: Vec<String> = state.rows[index + 1..]
+                        .iter()
+                        .take_while(|r| r.shape == ConfigRowKind::MapEntry)
+                        .filter_map(|r| r.field.strip_prefix(prefix.as_str()).map(str::to_owned))
+                        .collect();
+                    (path, existing)
+                });
+                match header {
+                    _ if name.is_empty() => refuse(
+                        state,
+                        "Type a name for the new entry, or press Esc to cancel".into(),
+                    ),
+                    None => refuse(state, "Select a map row first".into()),
+                    Some((path, existing)) => {
+                        match fields::check_map_member(&path, &name, &existing) {
+                            Err(error) => refuse(
+                                state,
+                                format!(
+                                    "{error}. Choose another name ({}), or press Esc",
+                                    config_edit::member_name_format()
+                                ),
+                            ),
+                            Ok(MapMemberName::Existing { key }) => {
+                                // Already present: edit it instead of replacing it.
+                                if let Some(idx) = state.rows.iter().position(|r| r.field == key) {
+                                    state.selected = idx;
+                                    state.new_entry = None;
+                                    state.editing = false;
+                                    state.error = None;
+                                    begin_edit = true;
+                                    toast = Some(format!(
+                                        "'{name}' already exists \u{2014} editing its value"
+                                    ));
+                                }
+                            }
+                            Ok(MapMemberName::New { .. }) => {
+                                state.new_entry = Some(NewMapEntryPhase::Value { key: name });
+                                state.editor = TextEdit::new(false);
+                                state.error = None;
+                            }
+                        }
                     }
                 }
             }
-            // Phase 2 of Ctrl+N: save the model list for the new key.
+            // Phase 2 of Ctrl+N: the value, typed so item boundaries survive.
             Some(NewMapEntryPhase::Value { key }) => {
-                let value = state.editor.text.trim().to_string();
-                if value.is_empty() {
-                    toast = Some("Enter a value, or press Esc to cancel".to_string());
+                let text = state.editor.text.clone();
+                let field = state
+                    .selected_header()
+                    .and_then(|(_, row)| row.shape.child_prefix().map(|p| format!("{p}{key}")))
+                    .unwrap_or_default();
+                if text.trim().is_empty() {
+                    refuse(state, "Enter a value, or press Esc to cancel".into());
                 } else {
-                    response = state.selected_header().and_then(|(_, row)| {
-                        ConfigEditRequest::new_member(
-                            &row.shape,
-                            &key,
-                            value.clone(),
-                            state.edit_column == 0,
-                        )
-                    });
+                    match config_edit::parse_value(&field, &text) {
+                        Ok(ParsedEdit::Set(serde_json::Value::Array(items))) => {
+                            let items: Vec<String> = items
+                                .into_iter()
+                                .filter_map(|item| item.as_str().map(str::to_owned))
+                                .collect();
+                            response = state.selected_header().and_then(|(_, row)| {
+                                ConfigEditRequest::new_member(
+                                    &row.shape,
+                                    &key,
+                                    ConfigEditValue::List(ConfigListEdit::whole(items)),
+                                    global,
+                                )
+                            });
+                        }
+                        Ok(ParsedEdit::Set(_)) => {
+                            response = state.selected_header().and_then(|(_, row)| {
+                                ConfigEditRequest::new_member(&row.shape, &key, text.trim(), global)
+                            });
+                        }
+                        Ok(ParsedEdit::Unset) => refuse(
+                            state,
+                            "`null` would leave nothing to add; to store the text null, type [\"null\"]"
+                                .into(),
+                        ),
+                        Err(error) => refuse(state, format!("{error}. Correct it, or press Esc")),
+                    }
                 }
             }
-            // Append at this list's entry count in the selected scope,
-            // independent of the other scope's length.
+            // Append one entry to the selected scope's own list. Only that
+            // scope's typed array is used: never the merged list.
             Some(NewMapEntryPhase::ListEntry) => {
-                let value = state.editor.text.trim().to_string();
-                if value.is_empty() {
-                    toast = Some("Enter a value, or press Esc to cancel".to_string());
-                } else {
-                    let next_index = state
-                        .selected_header()
-                        .map(|(index, _)| {
-                            state.rows[index + 1..]
-                                .iter()
-                                .take_while(|row| matches!(row.shape, ConfigRowKind::ListEntry))
-                                .filter(|row| {
-                                    let value = if state.edit_column == 0 {
-                                        &row.global
-                                    } else {
-                                        &row.repo
-                                    };
-                                    !value.is_empty()
-                                })
-                                .count()
-                        })
-                        .unwrap_or(0);
-                    response = state.selected_header().and_then(|(_, row)| {
-                        ConfigEditRequest::new_member(
-                            &row.shape,
-                            &next_index.to_string(),
-                            value.clone(),
-                            state.edit_column == 0,
-                        )
-                    });
+                let entry = config_edit::unescape_entry(&state.editor.text);
+                match list_scope_edit(state, |current| ConfigListEdit::append(current, &entry)) {
+                    Ok((list, edit)) => match config_edit::check_list(&list, &edit.items) {
+                        Ok(()) => response = Some(ConfigEditRequest::list(list, edit, global)),
+                        Err(error) => {
+                            refuse(state, format!("{error}. Correct the entry, or press Esc"))
+                        }
+                    },
+                    Err(error) => refuse(state, error),
                 }
             }
             None if state.editing => {
-                // Save the edited value. The value is trimmed — stray
-                // whitespace would otherwise fail validation for numbers and
-                // agent::model specs.
-                let row = &state.rows[state.selected];
-                response = Some(ConfigEditRequest::to_field(
-                    row.field.clone(),
-                    state.editor.text.trim(),
-                    state.edit_column == 0,
-                ));
+                let row = state.rows[state.selected].clone();
+                if row.shape == ConfigRowKind::ListEntry {
+                    let entry = config_edit::unescape_entry(&state.editor.text);
+                    let index = row.meta.list_index.unwrap_or_default();
+                    match list_scope_edit(state, |current| {
+                        ConfigListEdit::replace(current, index, &entry)
+                    }) {
+                        Ok((list, edit)) => match config_edit::check_list(&list, &edit.items) {
+                            Ok(()) => response = Some(ConfigEditRequest::list(list, edit, global)),
+                            Err(error) => {
+                                refuse(state, format!("{error}. Correct the entry, or press Esc"))
+                            }
+                        },
+                        Err(error) => refuse(state, error),
+                    }
+                } else {
+                    // A string list is sent typed (a JSON array keeps commas
+                    // inside items); other values go as text, parsed by the
+                    // command exactly like `config set`. Trimmed: stray
+                    // whitespace would fail validation for numbers.
+                    let text = state.editor.text.clone();
+                    let string_list = fields::resolve(&row.field)
+                        .is_ok_and(|r| r.key.kind == fields::ValueKind::StringList);
+                    response =
+                        match string_list.then(|| config_edit::parse_value(&row.field, &text)) {
+                            Some(Ok(ParsedEdit::Set(serde_json::Value::Array(items)))) => {
+                                Some(ConfigEditRequest::list(
+                                    row.field.clone(),
+                                    ConfigListEdit::whole(
+                                        items
+                                            .into_iter()
+                                            .filter_map(|item| item.as_str().map(str::to_owned))
+                                            .collect(),
+                                    ),
+                                    global,
+                                ))
+                            }
+                            Some(Ok(ParsedEdit::Unset)) => {
+                                Some(ConfigEditRequest::unset(row.field.clone(), global))
+                            }
+                            Some(Err(error)) => {
+                                refuse(state, format!("{error}. Correct it, or press Esc"));
+                                None
+                            }
+                            _ => Some(ConfigEditRequest::to_field(
+                                row.field.clone(),
+                                text.trim(),
+                                global,
+                            )),
+                        };
+                }
             }
             None => begin_edit = true,
         }
@@ -298,46 +363,163 @@ fn config_show_submit(app: &mut App) {
         app.status_bar.text = text;
     }
     if let Some(edit) = response {
-        app.send_dialog_response(DialogResponse::ConfigEdit(edit));
-        app.active_dialog = None;
-        app.command_dialog_active = false;
+        send_config_edit(app, edit);
+    }
+}
+
+/// Send one edit; the command writes it and re-presents the table.
+fn send_config_edit(app: &mut App, edit: crate::command::commands::config::ConfigEditRequest) {
+    app.send_dialog_response(DialogResponse::ConfigEdit(edit));
+    app.active_dialog = None;
+    app.command_dialog_active = false;
+}
+
+/// Build a list edit of the selected list in the selected scope from that
+/// scope's own typed array (the header row's). Refuses when the typed array
+/// is missing while the scope displays entries: never rebuild a list from
+/// display text.
+fn list_scope_edit(
+    state: &dialogs::ConfigShowState,
+    build: impl FnOnce(
+        Option<&serde_json::Value>,
+    ) -> Result<
+        crate::data::config::show::ConfigListEdit,
+        crate::data::config::show::ListEditError,
+    >,
+) -> Result<(String, crate::data::config::show::ConfigListEdit), String> {
+    let Some((_, header)) = state.selected_header() else {
+        return Err("Select a list row first".into());
+    };
+    let list = header
+        .meta
+        .collection
+        .clone()
+        .unwrap_or_else(|| header.field.clone());
+    let current = state.typed_in_scope(header);
+    if current.is_none() && !state.display_in_scope(header).is_empty() {
+        return Err(format!(
+            "{list} has no editable values in this view; reopen the config dialog"
+        ));
+    }
+    build(current)
+        .map(|edit| (list, edit))
+        .map_err(|error| error.to_string())
+}
+
+/// `d` on a list entry: remove it from the selected scope's own list. The
+/// last entry leaves an explicit empty list (`u` on the header inherits).
+fn config_show_remove_entry(app: &mut App) {
+    use crate::command::commands::config::ConfigEditRequest;
+    use crate::data::config::show::ConfigListEdit;
+    let mut response = None;
+    if let Some(Dialog::ConfigShow(state)) = &mut app.active_dialog {
+        if !state.entry_remove_allowed() {
+            app.status_bar.text = "This entry cannot be removed from this scope".into();
+            return;
+        }
+        let index = state.rows[state.selected]
+            .meta
+            .list_index
+            .unwrap_or_default();
+        match list_scope_edit(state, |current| ConfigListEdit::remove(current, index)) {
+            Ok((list, edit)) => {
+                response = Some(ConfigEditRequest::list(list, edit, state.global_column()))
+            }
+            Err(error) => state.error = Some(error),
+        }
+    }
+    if let Some(edit) = response {
+        send_config_edit(app, edit);
+    }
+}
+
+/// `u` on a list header or map member: remove the selected scope's override
+/// (the list key or member key) so the value is inherited again.
+fn config_show_unset(app: &mut App) {
+    use crate::command::commands::config::ConfigEditRequest;
+    let mut response = None;
+    if let Some(Dialog::ConfigShow(state)) = &mut app.active_dialog {
+        if !state.unset_allowed() {
+            app.status_bar.text = "Nothing to remove in this scope".into();
+            return;
+        }
+        let row = &state.rows[state.selected];
+        let field = row
+            .meta
+            .collection
+            .clone()
+            .filter(|_| row.shape.is_header());
+        response = Some(ConfigEditRequest::unset(
+            field.unwrap_or_else(|| row.field.clone()),
+            state.global_column(),
+        ));
+    }
+    if let Some(edit) = response {
+        send_config_edit(app, edit);
     }
 }
 
 /// Begin inline editing of the selected ConfigShow row (Enter or `e` in
 /// browse mode). Snaps the edit column to a writable scope for scope-
 /// restricted fields, and refuses read-only rows with a status-bar hint.
+/// A collection header starts an add instead; a list entry opens that
+/// scope's own entry, escaped so it fits one line without loss.
 fn config_show_begin_edit(app: &mut App) {
+    use crate::command::commands::config::ConfigRowKind;
+    use crate::frontend::tui::dialogs::config_edit;
     let mut toast: Option<String> = None;
 
     if let Some(Dialog::ConfigShow(state)) = &mut app.active_dialog {
         if state.editing || state.new_entry.is_some() {
             return;
         }
-        let Some(row) = state.rows.get(state.selected) else {
+        let Some(row) = state.rows.get(state.selected).cloned() else {
             return;
         };
-        let (field, read_only, global_writable, repo_writable, global_val, repo_val) = (
-            row.field.clone(),
-            row.read_only,
-            row.global_writable,
-            row.repo_writable,
-            row.global.clone(),
-            row.repo.clone(),
-        );
-
-        if read_only {
-            toast = Some(if row.shape.is_header() {
-                row.value_hint
-                    .clone()
-                    .unwrap_or_else(|| "This field is read-only".to_string())
+        if row.shape.is_header() {
+            if state.add_allowed() {
+                state.new_entry = Some(match row.shape {
+                    ConfigRowKind::ListHeader { .. } => dialogs::NewMapEntryPhase::ListEntry,
+                    _ => dialogs::NewMapEntryPhase::Key,
+                });
+                state.editing = true;
+                state.error = None;
+                state.editor = crate::frontend::tui::text_edit::TextEdit::new(false);
             } else {
-                "This field is read-only".to_string()
-            });
+                toast = Some(
+                    config_edit::meta_lines(&row.meta, false)
+                        .into_iter()
+                        .next()
+                        .or(row.value_hint.clone())
+                        .unwrap_or_else(|| "This field is read-only".to_string()),
+                );
+            }
+        } else if row.shape == ConfigRowKind::ListEntry {
+            let value = state.typed_in_scope(&row).and_then(|v| v.as_str());
+            if !row.meta.capabilities.set {
+                toast = Some("This entry is read-only".to_string());
+            } else if let Some(text) = value {
+                state.error = None;
+                state.editing = true;
+                state.editor = crate::frontend::tui::text_edit::TextEdit::new(false);
+                state.editor.set_text(&config_edit::escape_entry(text));
+            } else {
+                toast = Some(format!(
+                    "This scope has no entry {} \u{2014} Ctrl+N adds one",
+                    row.meta.list_index.unwrap_or_default()
+                ));
+            }
+        } else if row.read_only || row.shape == ConfigRowKind::ObjectHeader {
+            toast = Some(
+                config_edit::meta_lines(&row.meta, false)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "This field is read-only".to_string()),
+            );
         } else {
             // Snap to a writable column so a repo-only field is never
             // written into the global config (and vice versa).
-            let column = match (state.edit_column, global_writable, repo_writable) {
+            let column = match (state.edit_column, row.global_writable, row.repo_writable) {
                 (0, true, _) | (1, true, false) => Some(0),
                 (1, _, true) | (0, false, true) => Some(1),
                 _ => None,
@@ -345,6 +527,7 @@ fn config_show_begin_edit(app: &mut App) {
             match column {
                 None => toast = Some("This field is read-only".to_string()),
                 Some(column) => {
+                    let field = &row.field;
                     if column != state.edit_column {
                         toast = Some(if column == 1 {
                             format!("'{field}' is repo-only — editing the Repo value")
@@ -354,15 +537,9 @@ fn config_show_begin_edit(app: &mut App) {
                     }
                     state.edit_column = column;
                     state.error = None;
-                    // Sensitive values are masked in the table; start the
-                    // editor empty rather than seeding it with the mask.
-                    let initial = if field == "remote.defaultAPIKey" {
-                        String::new()
-                    } else if column == 0 {
-                        global_val
-                    } else {
-                        repo_val
-                    };
+                    // Display cells may join lists or mask secrets; only the
+                    // typed projection is safe to use as an editing source.
+                    let initial = config_edit::seed_text(field, state.typed_in_scope(&row));
                     state.editing = true;
                     state.editor = crate::frontend::tui::text_edit::TextEdit::new(false);
                     state.editor.set_text(&initial);
@@ -416,6 +593,7 @@ pub(super) fn handle_dialog_cursor(app: &mut App, dir: CursorDir) {
                     CursorDir::End => state.editor.move_end(),
                 }
             } else {
+                state.inspector.offset.set(0);
                 match dir {
                     CursorDir::Left | CursorDir::Home => state.edit_column = 0,
                     CursorDir::Right | CursorDir::End => state.edit_column = 1,
@@ -534,6 +712,7 @@ pub(super) fn handle_dialog_scroll(app: &mut App, direction: i32) {
             if state.editing || state.new_entry.is_some() {
                 return;
             }
+            state.inspector.offset.set(0);
             let len = state.rows.len();
             if len == 0 {
                 return;
@@ -731,10 +910,14 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
             }
         }
         Some(Dialog::ConfigShow(_)) => {
-            // Browse mode: `e` starts editing the selected row (same as
-            // Enter); other char keys are ignored.
-            if c == 'e' {
-                config_show_begin_edit(app);
+            // Browse mode: `e` edits the selected row (same as Enter), `d`
+            // removes a list entry and `u` removes the selected scope's
+            // override of a list or map member; other keys are ignored.
+            match c {
+                'e' => config_show_begin_edit(app),
+                'd' => config_show_remove_entry(app),
+                'u' => config_show_unset(app),
+                _ => {}
             }
         }
 
