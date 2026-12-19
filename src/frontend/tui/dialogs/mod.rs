@@ -4,6 +4,7 @@
 //! terminal, and returns a typed Layer 2 enum value when the user responds.
 //! Cancellable with Esc.
 
+pub(crate) mod config_edit;
 pub(crate) mod host_settings;
 pub(crate) mod project_editor;
 pub(crate) mod project_wizard;
@@ -233,6 +234,28 @@ pub enum RunWorkflowLoad {
     Failed(String),
 }
 
+/// Render-measured inspector viewport.
+#[derive(Default)]
+pub struct ConfigInspector {
+    pub offset: std::cell::Cell<usize>,
+    pub max_offset: std::cell::Cell<usize>,
+    pub page_rows: std::cell::Cell<usize>,
+}
+
+impl ConfigInspector {
+    pub fn page(&self, down: bool) {
+        let step = self.page_rows.get().saturating_sub(1).max(1);
+        self.offset.set(if down {
+            self.offset
+                .get()
+                .saturating_add(step)
+                .min(self.max_offset.get())
+        } else {
+            self.offset.get().saturating_sub(step)
+        });
+    }
+}
+
 pub struct ConfigShowState {
     pub rows: Vec<ConfigShowRow>,
     pub selected: usize,
@@ -245,6 +268,14 @@ pub struct ConfigShowState {
     /// Why the last save attempt was rejected. Rendered in the dialog until
     /// the user cancels the edit or starts a new one.
     pub error: Option<String>,
+    /// The project draft changed its setup source or primary since the rows
+    /// were computed: rows whose `meta.context_dependent` is set show their
+    /// help as pending validation (WI 0166).
+    pub context_pending: bool,
+    /// The key line, when the owner names the keys itself (the project
+    /// editor names only what the selected row allows).
+    pub key_hints: Option<String>,
+    pub inspector: ConfigInspector,
 }
 
 impl ConfigShowState {
@@ -257,6 +288,105 @@ impl ConfigShowState {
             .enumerate()
             .rev()
             .find(|(_, row)| row.shape.is_header())
+    }
+
+    /// The selected scope is the global column.
+    pub(crate) fn global_column(&self) -> bool {
+        self.edit_column == 0
+    }
+
+    /// A row's typed value in the selected scope (`None` when the scope does
+    /// not set it, or for a sensitive key, which carries no typed values).
+    pub(crate) fn typed_in_scope<'a>(
+        &self,
+        row: &'a ConfigShowRow,
+    ) -> Option<&'a serde_json::Value> {
+        if self.global_column() {
+            row.typed.global.as_ref()
+        } else {
+            row.typed.repo.as_ref()
+        }
+    }
+
+    /// The display cell of a row in the selected scope.
+    pub(crate) fn display_in_scope<'a>(&self, row: &'a ConfigShowRow) -> &'a str {
+        if self.global_column() {
+            &row.global
+        } else {
+            &row.repo
+        }
+    }
+
+    /// Whether the selected scope's file may hold the selected collection,
+    /// by the config schema's file admission (the command rechecks on save).
+    fn scope_admits_collection(&self) -> bool {
+        use crate::data::config::fields::{self, FileKind};
+        let Some(path) = self.selected_header().and_then(|(_, header)| {
+            header
+                .meta
+                .collection
+                .clone()
+                .or(Some(header.field.clone()))
+        }) else {
+            return false;
+        };
+        let kind = if self.global_column() {
+            FileKind::Global
+        } else {
+            FileKind::Repo
+        };
+        fields::resolve_header(&path).is_some_and(|header| kind.admits(header.key.scope))
+    }
+
+    /// Whether Ctrl+N adds a member or entry from the selected row. Map rows
+    /// from a producer that sends no capabilities keep their old add flow;
+    /// list edits need Layer 2's typed values and capabilities.
+    pub(crate) fn add_allowed(&self) -> bool {
+        use crate::data::config::show::ConfigRowKind;
+        let (Some(row), Some((_, header))) = (self.rows.get(self.selected), self.selected_header())
+        else {
+            return false;
+        };
+        match row.shape {
+            ConfigRowKind::MapHeader { .. } | ConfigRowKind::MapEntry => {
+                header.meta == Default::default() || header.meta.capabilities.add_member
+            }
+            ConfigRowKind::ListHeader { .. } | ConfigRowKind::ListEntry => {
+                header.meta.capabilities.add_member && self.scope_admits_collection()
+            }
+            ConfigRowKind::Scalar | ConfigRowKind::ObjectHeader => false,
+        }
+    }
+
+    /// Whether `d` removes the selected list entry from the selected scope.
+    pub(crate) fn entry_remove_allowed(&self) -> bool {
+        use crate::data::config::show::ConfigRowKind;
+        self.rows.get(self.selected).is_some_and(|row| {
+            row.shape == ConfigRowKind::ListEntry
+                && (row.meta.capabilities.remove_override || row.meta.capabilities.set)
+                && self.typed_in_scope(row).is_some()
+                && self.scope_admits_collection()
+        })
+    }
+
+    /// Whether `u` removes the selected scope's override of a list or map
+    /// member (the whole list key or member key), so it inherits again.
+    pub(crate) fn unset_allowed(&self) -> bool {
+        use crate::data::config::show::ConfigRowKind;
+        self.rows.get(self.selected).is_some_and(|row| {
+            matches!(
+                row.shape,
+                ConfigRowKind::ListHeader { .. } | ConfigRowKind::MapEntry
+            ) && row.meta.capabilities.remove_override
+                && self.typed_in_scope(row).is_some()
+                && (row.shape != ConfigRowKind::MapEntry
+                    || if self.global_column() {
+                        row.global_writable
+                    } else {
+                        row.repo_writable
+                    })
+                && (row.shape == ConfigRowKind::MapEntry || self.scope_admits_collection())
+        })
     }
 }
 
@@ -566,5 +696,100 @@ impl NamingEditorState {
             },
             cursor: self.cursor(),
         })
+    }
+}
+
+/// Reopen the config dialog on an edit the command rejected, with the typed
+/// input preserved and the reason displayed, so the user corrects it instead
+/// of retyping. A structured list edit reopens the same entry input in the
+/// same scope (WI 0166); nothing is rebuilt from display text.
+pub(crate) fn reopen_rejected_config_edit(
+    state: &mut ConfigShowState,
+    rej: ConfigShowRejectedEdit,
+) {
+    use crate::data::config::show::{ConfigEditValue, ConfigListOp, ConfigRowKind};
+    let edit = rej.edit_value();
+    let in_list = |row: &ConfigShowRow| {
+        row.meta.collection.as_deref() == Some(rej.field.as_str())
+            || (row.shape.is_header() && row.field == rej.field)
+    };
+    let header = state
+        .rows
+        .iter()
+        .position(|row| matches!(row.shape, ConfigRowKind::ListHeader { .. }) && in_list(row));
+    state.edit_column = if rej.global { 0 } else { 1 };
+    match edit {
+        ConfigEditValue::List(list) if list.pending.is_some() && header.is_some() => {
+            let pending = list.pending.unwrap_or_else(|| unreachable!());
+            let entry = state.rows.iter().position(|row| {
+                row.shape == ConfigRowKind::ListEntry
+                    && in_list(row)
+                    && row.meta.list_index == Some(pending.index)
+            });
+            let text = config_edit::escape_entry(&pending.input);
+            match pending.op {
+                ConfigListOp::Append => {
+                    state.selected = header.unwrap_or_default();
+                    state.new_entry = Some(NewMapEntryPhase::ListEntry);
+                    state.editing = true;
+                    state.editor.set_text(&text);
+                }
+                ConfigListOp::Replace if entry.is_some() => {
+                    state.selected = entry.unwrap_or_default();
+                    state.editing = true;
+                    state.editor.set_text(&text);
+                }
+                _ => state.selected = entry.or(header).unwrap_or_default(),
+            }
+            state.error = Some(rej.reason);
+        }
+        ConfigEditValue::Unset => {
+            if let Some(index) = state
+                .rows
+                .iter()
+                .position(|row| row.field == rej.field)
+                .or(header)
+            {
+                state.selected = index;
+            }
+            state.error = Some(rej.reason);
+        }
+        edit => {
+            // A raw value, or a whole typed list (a map member's models or
+            // flags): reopen the value input with round-trippable text.
+            let text = match &edit {
+                ConfigEditValue::List(list) => crate::data::config::fields::resolve(&rej.field)
+                    .map_or_else(
+                        |_| list.to_value().to_string(),
+                        |r| crate::data::config::fields::editor_text(r.key, &list.to_value()),
+                    ),
+                other => other.pending_input().to_string(),
+            };
+            let existing = state.rows.iter().position(|r| r.field == rej.field);
+            let new_member = state.rows.iter().enumerate().find_map(|(index, row)| {
+                let ConfigRowKind::MapHeader { child_prefix } = &row.shape else {
+                    return None;
+                };
+                let member = rej.field.strip_prefix(child_prefix.as_str())?;
+                (!member.is_empty()).then(|| {
+                    (
+                        index,
+                        NewMapEntryPhase::Value {
+                            key: member.to_string(),
+                        },
+                    )
+                })
+            });
+            if let Some(index) = existing.or_else(|| new_member.as_ref().map(|(i, _)| *i)) {
+                state.selected = index;
+                state.error = Some(rej.reason);
+                state.editing = true;
+                state.editor.set_text(&text);
+                // A rejected Ctrl+N member has no row yet.
+                if existing.is_none() {
+                    state.new_entry = new_member.map(|(_, phase)| phase);
+                }
+            }
+        }
     }
 }

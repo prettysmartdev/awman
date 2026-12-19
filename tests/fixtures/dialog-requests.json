@@ -142,6 +142,121 @@
     }
   },
   {
+    "kind": "config_show",
+    "rows": [
+      {
+        "field": "workflows.dynamic.guidance",
+        "global": "Plan first, then implement",
+        "repo": "",
+        "effective": "Plan first, then implement",
+        "read_only": true,
+        "global_writable": true,
+        "repo_writable": true,
+        "project": "",
+        "project_writable": false,
+        "value_hint": null,
+        "shape": {
+          "list_header": {
+            "child_prefix": "workflows.dynamic.guidance."
+          }
+        },
+        "typed": {
+          "global": [
+            "Plan first, then implement"
+          ],
+          "effective": [
+            "Plan first, then implement"
+          ]
+        },
+        "meta": {
+          "collection": "workflows.dynamic.guidance",
+          "member_noun": "instruction",
+          "capabilities": {
+            "set": false,
+            "add_member": true,
+            "remove_override": true
+          },
+          "disposition": "collection",
+          "context_dependent": false
+        }
+      },
+      {
+        "field": "workflows.dynamic.guidance.0",
+        "global": "Plan first, then implement",
+        "repo": "",
+        "effective": "",
+        "read_only": false,
+        "global_writable": true,
+        "repo_writable": true,
+        "project": "",
+        "project_writable": false,
+        "value_hint": null,
+        "shape": "list_entry",
+        "typed": {
+          "global": "Plan first, then implement"
+        },
+        "meta": {
+          "collection": "workflows.dynamic.guidance",
+          "list_index": 0,
+          "member_noun": "instruction",
+          "capabilities": {
+            "set": true,
+            "add_member": true,
+            "remove_override": true
+          },
+          "disposition": "collection",
+          "context_dependent": false
+        }
+      },
+      {
+        "field": "runtime.builtin.imageSource",
+        "global": "",
+        "repo": "",
+        "effective": "",
+        "read_only": true,
+        "global_writable": false,
+        "repo_writable": false,
+        "project": "",
+        "project_writable": false,
+        "value_hint": "edit in the config file",
+        "shape": "object_header",
+        "meta": {
+          "capabilities": {
+            "set": false,
+            "add_member": false,
+            "remove_override": false
+          },
+          "disposition": "file_only",
+          "reason": "Edit this object in the config file.",
+          "file_target": {
+            "path": "/repo/.awman/config.json",
+            "json_key": "runtime.builtin.imageSource"
+          },
+          "context_dependent": false
+        }
+      }
+    ],
+    "selected": 1,
+    "rejected": {
+      "field": "workflows.dynamic.guidance",
+      "value": "[\"Plan first, then implement\",\"null\"]",
+      "global": true,
+      "reason": "too many entries",
+      "edit": {
+        "kind": "list",
+        "items": [
+          "Plan first, then implement",
+          "null"
+        ],
+        "pending": {
+          "op": "append",
+          "index": 1,
+          "input": "null"
+        }
+      }
+    }
+  },
+  {
     "kind": "custom",
     "title": "Merge worktree?",
     "body": "Choose a merge mode.",

@@ -99,30 +99,38 @@ pub(super) fn handle(app: &mut App, action: Action) {
             dialog_router::dismiss_dialog(app);
         }
         Action::NewMapEntry => {
-            // Maps collect a key then a value; lists collect one value.
-            // Keep the selected scope and ignore scalar rows.
+            // Maps collect a name then a value; lists collect one entry.
+            // Keep the selected scope; offer only what the row allows.
             use crate::command::commands::config::ConfigRowKind;
+            let mut toast = None;
             if let Some(Dialog::ConfigShow(state)) = &mut app.active_dialog {
                 if !state.editing && state.new_entry.is_none() {
-                    let phase = state
-                        .rows
-                        .get(state.selected)
-                        .and_then(|row| match row.shape {
-                            ConfigRowKind::MapHeader { .. } | ConfigRowKind::MapEntry => {
-                                Some(dialogs::NewMapEntryPhase::Key)
-                            }
-                            ConfigRowKind::ListHeader { .. } | ConfigRowKind::ListEntry => {
-                                Some(dialogs::NewMapEntryPhase::ListEntry)
-                            }
-                            ConfigRowKind::Scalar => None,
-                        });
-                    if let Some(phase) = phase {
-                        state.new_entry = Some(phase);
-                        state.editing = true;
-                        state.error = None;
-                        state.editor = crate::frontend::tui::text_edit::TextEdit::new(false);
+                    let shape = state.rows.get(state.selected).map(|row| row.shape.clone());
+                    let phase = match shape {
+                        Some(ConfigRowKind::MapHeader { .. } | ConfigRowKind::MapEntry) => {
+                            Some(dialogs::NewMapEntryPhase::Key)
+                        }
+                        Some(ConfigRowKind::ListHeader { .. } | ConfigRowKind::ListEntry) => {
+                            Some(dialogs::NewMapEntryPhase::ListEntry)
+                        }
+                        _ => None,
+                    };
+                    match phase {
+                        Some(phase) if state.add_allowed() => {
+                            state.new_entry = Some(phase);
+                            state.editing = true;
+                            state.error = None;
+                            state.editor = crate::frontend::tui::text_edit::TextEdit::new(false);
+                        }
+                        Some(_) => {
+                            toast = Some("Nothing can be added here in this scope".to_string())
+                        }
+                        None => {}
                     }
                 }
+            }
+            if let Some(text) = toast {
+                app.status_bar.text = text;
             }
         }
 

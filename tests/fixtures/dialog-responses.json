@@ -39,6 +39,36 @@
     }
   },
   {
+    "kind": "config_edit",
+    "value": {
+      "field": "workflows.dynamic.guidance",
+      "value": {
+        "kind": "list",
+        "items": [
+          "Plan first, then implement",
+          "say \"hi\" \\ back\nnext line",
+          "null"
+        ],
+        "pending": {
+          "op": "replace",
+          "index": 1,
+          "input": "say \"hi\" \\ back\nnext line"
+        }
+      },
+      "global": true
+    }
+  },
+  {
+    "kind": "config_edit",
+    "value": {
+      "field": "workflows.dynamic.guidance",
+      "value": {
+        "kind": "unset"
+      },
+      "global": false
+    }
+  },
+  {
     "kind": "workflow",
     "value": "launch_next"
   },

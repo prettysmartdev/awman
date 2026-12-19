@@ -400,9 +400,45 @@ awman config set agents.default codex --project Payments
 awman config unset agents.default --project Payments
 ```
 
-A value that comes from the project file shows `project` as its source; `--json` also includes each project value and the setup source. Inside a project tab, name the project when you want to change it. With project-owned setup, `config set` and `config unset` without `--project` or `--global` refuse, because the repository file they would write is ignored; with primary-repository setup they write the primary repository's file. The TUI config dialog edits only global and repository files.
+A value that comes from the project file shows `project` as its source; `--json` also includes each project value and the setup source. Inside a project tab, name the project when you want to change it. With project-owned setup, `config set` and `config unset` without `--project` or `--global` refuse, because the repository file they would write is ignored; with primary-repository setup they write the primary repository's file. The TUI config dialog edits only global and repository files; edit a project's settings in its [project editor](#editing-project-settings-in-the-tui).
 
 `--project` is for the local owner: it is refused for a session admitted through an API key. `config show --project` and `config get --project` need an approved project, because they read each bound repository's settings.
+
+#### Editing project settings in the TUI
+
+**Ctrl-E** on a project in the project strip opens its overview; **Project settings** lists the project-level settings in the config table. Every change, in any section, is staged in one draft and nothing is written until you save from **Review and save** (see [Project overview and editor](02-using-the-tui.md#project-overview-and-editor)). The table shows the project draft, the saved effective value and the layer it came from; an asterisk marks a pending change. Press **v** to check the draft and re-resolve the saved settings for the setup source and primary repository you have staged.
+
+| Key | Action |
+|---|---|
+| **Up/Down**, **Home/End**, **PgUp/PgDn** | Move through the visible rows |
+| **Enter** or **e** | Edit the selected setting, map member or list entry. On a map or list header it starts adding instead |
+| **Ctrl+N** | On a map: add a member (name, then value). On a list: add an entry |
+| **u** or **Delete** | Remove the entry, cancel a pending change, or remove the project override so the setting inherits again |
+| **Alt+PgUp/PgDn** | Page through a long inspector panel |
+| **v** | Check the draft |
+| **Esc** | Cancel the input you are typing; with no input open, return to the overview. Staged changes are kept |
+
+The key hints show only the actions that apply to the selected row.
+
+**Maps** such as `workflows.dynamic.agentsToModels` and `agents.flags` appear as a header row even when no layer defines any members. Select the header and press **Ctrl+N**: type the member name and press **Enter**, then type its value and press **Enter**. Names use lowercase letters, digits, `-` and `_`, and start with a letter or digit; a custom agent name is fine even when its Dockerfile is not installed yet. Typing the name of a member the project already has edits that member. Typing a name that exists only in another layer creates an explicit project override of it. A name that collides with an existing one (names that differ only by `-` versus `_` count as the same) is refused with the reason, and the input is kept so you can correct it. Press **u** on a member to remove the project's value for it, or on the header to remove the project's whole map so it inherits again. A map the project sets replaces the inherited map as a whole, so an empty project map is still an override. Inherited members you have not overridden are shown but cannot be removed from the project.
+
+**Model and flag values** take either a comma-separated list (`claude-opus-4-8, claude-sonnet-4-6`) or a JSON array of strings. Use the array form when an item contains a comma or begins with `-`: `["--dir", "a,b"]`. Typing `null` removes the override (as a new member's value it is refused; type `["null"]` for an item literally named `null`).
+
+**Lists** such as `workflows.dynamic.guidance` and `overlays` appear as a header with one row per entry the project stores. Each entry is one string kept exactly as typed: commas, quotes, backslashes and Unicode are not split or altered. Edit an entry with **Enter** or **e**, append with **Ctrl+N**, and remove one with **u**. An entry that needs a line break is typed on one line with `\n`, and a literal backslash is typed `\\`; any other backslash is kept as typed, so `C:\work` needs no escaping. A blank entry is refused. Entries appear in the order the project file stores them. Lists are additive: an entry the project repeats from another layer is dropped when the layers are combined, but it keeps its place in the project's own list. Guidance is limited to 50 entries after the layers are combined and 1,000 characters per entry; a violation is reported on the setting when you check or save.
+
+**Empty versus inherited.** For a list, an explicit empty list (`[]`) and no list at all are different stored states. Removing the last entry leaves an explicit `[]`, which does not hide inherited entries because lists are additive. To remove the project's list altogether, press **u** on the list's header. For a map, an empty project map hides inherited members; remove the header's override to inherit again.
+
+**Object settings** (`runtime.builtin.imageSource`, `runtime.builtin.images.*`, `runtime.builtin.registries.*`, `tui.integrations.*` and other groups of nested keys) cannot be added inline. The inspector shows the file to edit, the project's `config.json`, and the JSON key inside it. Nested values that already exist remain editable one at a time. Editing the file by hand leaves the project needing approval, as described below.
+
+**Settings that depend on setup or the process.**
+
+- `runtime.dockerfile`: a relative path set in the project resolves from the project folder. The effective Dockerfile must be inside the setup root: the primary repository with primary-repository setup, or the project folder with project-owned setup. An absolute path inside that root is accepted, and a file that does not exist yet is allowed. A path outside the root, or through a link, is reported on the setting with the root and a suggested repair, and the save is withheld. With primary-repository setup, the primary repository's `.awman/config.json` is the better home for this setting.
+- `skills.setupDir`: with primary-repository setup, a relative path uses the primary repository root. With project-owned setup the setting is ignored; a value already stored is kept and shown as ignored until you remove it.
+- `tui.backend` and `tui.integrations.*`: awman reads these when it starts or the TUI connects, so selecting a project cannot switch them. They are shown with that explanation and cannot be set from the project editor, but a value already stored can be removed. Set the backend in global configuration, an environment variable or a flag.
+- `workItems.*`: in both setup modes the project's work-item settings override the primary repository's. Task, environment and `--set` values stay higher. Relative `workItems.dir` and `workItems.template` paths use the primary repository root.
+- A project value that a higher layer overrides (the repository file, a task, the environment or `--set`) is marked as shadowed. Additive lists are never called shadowed, because every layer contributes.
+
+If you change the setup source or primary repository in **Project details**, the setting rows that depend on them are marked pending until you press **v**; the help beneath the table describes the saved project until then. When the settings cannot be resolved, the editor shows the problem and how to recover instead of an empty table.
 
 #### Editing and approving a project
 
@@ -457,7 +493,7 @@ again. In the editor, **Esc** returns to the sections; fix the field and reopen
 | Missing or inaccessible repository | Check that the checkout exists on the machine running awman and that your account can access it. Restore it or correct the binding. |
 | Overlapping repositories | Keep one binding for a directory and its children. Separate worktrees of the same Git repository also cannot be bound together. |
 | Invalid project setting | Follow the field's format help, or unset its project override to inherit a value. Global-only settings must be changed in global configuration. |
-| Project changed while editing | Your draft is kept. Review the latest project, then press **r** in **Review and save** to recheck the draft against it. |
+| Project changed while editing | Your draft, including staged map members and list entries, is kept and the table shows the latest saved values. Press **r** in **Review and save** to recheck the draft against it, then save again. |
 | Approval required | The local owner reviews the bindings and setup source before approving. Missing or changed paths must be repaired before approval. |
 | Previous container or VM remains | Finish or cancel its run. For stopped resources, review `awman clean --dry-run`, then run `awman clean` and confirm only after checking the list. Then retry the save. |
 | Runtime cannot be inspected | Restore access to the runtime that started the run, including its Docker daemon or builtin state directory. An idle tab alone is not evidence that an old VM is gone. |
@@ -678,7 +714,7 @@ awman config unset <key> [--global|--repo|--task <name>|--project <name>]
 - Values are parsed by the key's type: lists are comma-separated (`a,b,c`), maps are `k=v,k2=v2`, durations look like `500ms`, `30s`, `15m`, `2h`, and sizes look like `512MiB` or `4GiB`. A value that doesn't parse is rejected before anything is written.
 - Registry hosts and image tags are map names that may contain dots (`runtime.builtin.registries.ghcr.io`): everything after the map's prefix is one name, so `get`, `set` and `unset` address it as written. Once a named entry such as `workServers.prod` exists, `show` and `get` report the table default for each of its missing settings (source `default`).
 - Map entries are addressed by name: `awman config set workServers.ci.url https://…`, `awman config set remote.targets.prod.apiKey …`. `config unset workServers.ci` removes the whole entry; `config unset workServers.ci.url` removes one field.
-- Object-valued keys (`runtime.builtin.imageSource`, `runtime.builtin.images.*`, `runtime.builtin.registries.*`, `tui.integrations.*`) and per-agent `agents.flags.*` lists that begin with `-` are edited in the JSON file; `config set` says so.
+- Object-valued keys (`runtime.builtin.imageSource`, `runtime.builtin.images.*`, `runtime.builtin.registries.*`, `tui.integrations.*`) and per-agent `agents.flags.*` lists that begin with `-` are edited in the JSON file; `config set` says so. The [TUI project editor](#editing-project-settings-in-the-tui) accepts a JSON array for `agents.flags.*`, including items that begin with `-`.
 - Sensitive values (`remote.targets.*.apiKey`) are masked in `show`, `get` and `set` output as `••••` plus the last four characters; the stored value is unchanged.
 - Unknown keys list their siblings, and an old key name suggests its replacement.
 

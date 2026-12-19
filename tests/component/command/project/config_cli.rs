@@ -376,3 +376,325 @@ fn naming_project_resolution_uses_only_the_selected_setup_source_and_primary() {
     }
     s.finish();
 }
+
+#[test]
+fn collection_projection_keeps_scope_local_positions_and_masks_edit_sources() {
+    use awman::data::config::{fields, show::ConfigRowKind};
+    let global = json!({"workflows":{"dynamic":{"guidance":["shared", "global, second", "global third"]}}, "overlays":["env(A,B)"], "remote":{"targets":{"server":{"url":"https://target.invalid", "apiKey":"a-secret"}}}});
+    let project = json!({"workflows":{"dynamic":{"guidance":["project only"]}}});
+    let repo = json!({"workflows":{"dynamic":{"guidance":["repo first", "shared"]}}});
+    let effective = json!({"workflows":{"dynamic":{"guidance":["shared", "global, second", "global third", "project only", "repo first"]}}});
+    let rows = collect_config_rows(&ConfigDocs {
+        global: &global,
+        project: Some(&project),
+        repo: &repo,
+        effective: &effective,
+        source: &|_| Layer::Repo,
+    });
+    for key in ["agents.flags", "workflows.dynamic.agentsToModels"] {
+        let row = rows.iter().find(|r| r.field == key).unwrap();
+        assert!(matches!(row.shape, ConfigRowKind::MapHeader { .. }));
+        assert!(row.meta.capabilities.add_member);
+        assert!(!row.meta.capabilities.set);
+    }
+    let parent = rows
+        .iter()
+        .find(|r| r.field == "workflows.dynamic.guidance")
+        .unwrap();
+    assert!(matches!(parent.shape, ConfigRowKind::ListHeader { .. }));
+    assert_eq!(
+        parent.typed.global,
+        Some(json!(["shared", "global, second", "global third"]))
+    );
+    let entry = rows
+        .iter()
+        .find(|r| r.field == "workflows.dynamic.guidance.1")
+        .unwrap();
+    assert_eq!(entry.meta.list_index, Some(1));
+    assert_eq!(entry.typed.global, Some(json!("global, second")));
+    assert_eq!(entry.typed.repo, Some(json!("shared")));
+    assert_eq!(entry.typed.project, None);
+    assert_eq!(entry.typed.effective, None);
+    assert!(entry.effective_value.is_none());
+    assert!(
+        fields::resolve(&entry.field).is_err(),
+        "positional identity must not become an edit target"
+    );
+    let secret = rows
+        .iter()
+        .find(|r| r.field == "remote.targets.server.apiKey")
+        .unwrap();
+    assert!(secret.sensitive);
+    assert_eq!(secret.global_value.as_deref(), Some("••••"));
+    assert_eq!(secret.typed, Default::default());
+    assert!(!serde_json::to_string(secret).unwrap().contains("a-secret"));
+    for key in [
+        "runtime.builtin.images",
+        "runtime.builtin.registries",
+        "tui.integrations",
+    ] {
+        let row = rows.iter().find(|r| r.field == key).unwrap();
+        assert!(matches!(row.shape, ConfigRowKind::ObjectHeader));
+        assert!(!row.meta.capabilities.any());
+    }
+}
+
+#[tokio::test]
+async fn structured_dialog_writes_only_the_selected_scope_and_echoes_rejected_input() {
+    use awman::command::commands::config::{
+        ConfigCommand, ConfigCommandFrontend, ConfigEditRejection, ConfigEditRequest,
+        ConfigFieldRow, ConfigShowFlags, ConfigSubcommand,
+    };
+    use awman::command::commands::Command;
+    use awman::command::error::CommandError;
+    use awman::data::config::{config_json::config_field_json, show::ConfigListEdit};
+    use awman::data::message::{UserMessage, UserMessageSink};
+    use awman::data::session::{Session, SessionOpenOptions};
+    use awman_test_support::fixtures::{ConfigTree, RepoBuilder};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    type Presented = Vec<(Vec<ConfigFieldRow>, Option<ConfigEditRejection>)>;
+    struct Dialog {
+        edits: VecDeque<ConfigEditRequest>,
+        seen: Arc<Mutex<Presented>>,
+    }
+    impl UserMessageSink for Dialog {
+        fn write_message(&mut self, _: UserMessage) {}
+        fn replay_queued(&mut self) {}
+    }
+    impl ConfigCommandFrontend for Dialog {
+        fn present_config_table(
+            &mut self,
+            rows: &[ConfigFieldRow],
+            rejected: Option<&ConfigEditRejection>,
+        ) -> Result<Option<ConfigEditRequest>, CommandError> {
+            self.seen
+                .lock()
+                .unwrap()
+                .push((rows.to_vec(), rejected.cloned()));
+            Ok(self.edits.pop_front())
+        }
+    }
+    let s = crate::support::sandbox("command::project::config_cli::structured_dialog_writes_only_the_selected_scope_and_echoes_rejected_input");
+    let repo = RepoBuilder::new(&s, "repo").init();
+    let initial_repo = json!(["repo first", "shared", "repo third"]);
+    ConfigTree::new()
+        .global(json!({"tui":{"backend":"builtin"}, "workflows":{"dynamic":{"guidance":["shared", "global, only"]}}}))
+        .repo(json!({"workflows":{"dynamic":{"guidance":initial_repo}}}))
+        .write(&s, Some(repo.path()));
+    let env = crate::support::env_snapshot(&s);
+    let global = awman::data::config::file::global_config_path(&env).unwrap();
+    let global_before = std::fs::read(&global).unwrap();
+    let session = Session::open_at_git_root(
+        repo.path().to_path_buf(),
+        repo.path().to_path_buf(),
+        SessionOpenOptions {
+            env: Some(env),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let field = "workflows.dynamic.guidance";
+    let invalid = ConfigListEdit::append(Some(&initial_repo), "   ").unwrap();
+    let valid = ConfigListEdit::append(
+        Some(&initial_repo),
+        "commas, quotes \"λ\", backslash\\\nnext line",
+    )
+    .unwrap();
+    let seen = Arc::new(Mutex::new(vec![]));
+    let edits = VecDeque::from([
+        ConfigEditRequest::list(field, invalid.clone(), false),
+        ConfigEditRequest::list(field, valid.clone(), false),
+        ConfigEditRequest::list(
+            field,
+            ConfigListEdit::remove(Some(&valid.to_value()), 1).unwrap(),
+            false,
+        ),
+        ConfigEditRequest::list(field, ConfigListEdit::whole(vec![]), false),
+        ConfigEditRequest::unset(field, false),
+        ConfigEditRequest::list(
+            "agents.flags.42",
+            ConfigListEdit::whole(vec!["--arg=a,b".into(), "two words".into()]),
+            false,
+        ),
+        ConfigEditRequest::list(
+            "agents.yolo.disallowedTools",
+            ConfigListEdit::whole(vec!["one,two".into(), "three words".into()]),
+            false,
+        ),
+        // Review round 1: display text is never comma-split into the list.
+        ConfigEditRequest::to_field(field, "split, me", false),
+    ]);
+    ConfigCommand::new(
+        ConfigSubcommand::Show(ConfigShowFlags { json: false }),
+        session,
+    )
+    .run_with_frontend(Box::new(Dialog {
+        edits,
+        seen: seen.clone(),
+    }))
+    .await
+    .unwrap();
+    let snapshots = seen.lock().unwrap();
+    assert_eq!(snapshots.len(), 9);
+    let raw = snapshots[8].1.as_ref().expect("raw list text is refused");
+    assert_eq!(
+        raw.edit,
+        awman::data::config::show::ConfigEditValue::Raw("split, me".into())
+    );
+    let rejection = snapshots[1].1.as_ref().unwrap();
+    assert_eq!(
+        rejection.edit,
+        awman::data::config::show::ConfigEditValue::List(invalid)
+    );
+    assert!(
+        snapshots[1]
+            .0
+            .iter()
+            .find(|r| r.field == field)
+            .unwrap()
+            .typed
+            .repo
+            .as_ref()
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+            == 3
+    );
+    let parent = |i: usize| snapshots[i].0.iter().find(|r| r.field == field).unwrap();
+    assert_eq!(parent(2).typed.repo, Some(valid.to_value()));
+    assert_eq!(
+        parent(3).typed.repo.as_ref().unwrap()[1],
+        json!("repo third")
+    );
+    assert_eq!(parent(4).typed.repo, Some(json!([])));
+    assert_eq!(
+        parent(4).typed.effective,
+        Some(json!(["shared", "global, only"]))
+    );
+    assert_eq!(parent(5).typed.repo, None);
+    assert_eq!(std::fs::read(&global).unwrap(), global_before);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(repo.path().join(".awman/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(config_field_json(&saved, field), None);
+    assert_eq!(
+        config_field_json(&saved, "agents.flags.42"),
+        Some(&json!(["--arg=a,b", "two words"]))
+    );
+    assert_eq!(
+        config_field_json(&saved, "agents.yolo.disallowedTools"),
+        Some(&json!(["one,two", "three words"]))
+    );
+    let object = snapshots[0]
+        .0
+        .iter()
+        .find(|r| r.field == "runtime.builtin.images")
+        .unwrap();
+    assert_eq!(
+        object.meta.file_target.as_ref().unwrap().path,
+        repo.path()
+            .join(".awman")
+            .join("config.json")
+            .display()
+            .to_string()
+    );
+    assert!(object
+        .meta
+        .help
+        .as_ref()
+        .unwrap()
+        .contains(&global.display().to_string()));
+}
+
+#[test]
+fn project_cli_config_set_retains_its_existing_comma_list_encoding() {
+    use super::journeys::World;
+    use awman::data::config::config_json::config_field_json;
+    use awman::data::project::SetupSource;
+    let w = World::new("command::project::config_cli::project_cli_config_set_retains_its_existing_comma_list_encoding");
+    let record = w.create("Shop", SetupSource::Project);
+    let result = crate::support::awman(&w.s)
+        .args([
+            "project",
+            "edit",
+            "Shop",
+            "--config-set",
+            "workflows.dynamic.guidance=first, second",
+            "--config-set",
+            "overlays=one,two",
+            "--json",
+        ])
+        .run();
+    assert!(
+        result.exit.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let doc = w.record(record.metadata.id).settings.to_value();
+    assert_eq!(
+        config_field_json(&doc, "workflows.dynamic.guidance"),
+        Some(&json!(["first", "second"]))
+    );
+    assert_eq!(
+        config_field_json(&doc, "overlays"),
+        Some(&json!(["one", "two"]))
+    );
+}
+
+/// Review round 1: `config set` keeps working when spelling variants already
+/// coexist in different layers; a write that introduces one is refused.
+#[test]
+fn config_set_checks_only_names_the_write_introduces() {
+    use crate::support;
+    use awman_test_support::fixtures::RepoBuilder;
+    let s = support::sandbox(
+        "command::project::config_cli::config_set_checks_only_names_the_write_introduces",
+    );
+    let repo = RepoBuilder::new(&s, "api")
+        .file(
+            ".awman/config.json",
+            json!({"agents":{"flags":{"my_agent":["--repo"]}}}).to_string(),
+        )
+        .init();
+    let run = |args: &[&str]| {
+        support::awman(&s)
+            .current_dir(repo.path())
+            .args(args.iter().copied())
+            .run()
+    };
+    let seeded = run(&["config", "set", "agents.flags.my-agent", "x", "--global"]);
+    assert!(
+        !seeded.exit.success(),
+        "a new global spelling variant of a repo name is refused"
+    );
+    // Seed the variant directly, as a hand-edited file would.
+    let global = awman::data::config::file::global_config_path(&support::env_snapshot(&s)).unwrap();
+    let mut doc: serde_json::Value = std::fs::read(&global)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_else(|| json!({}));
+    doc["agents"]["flags"] = json!({"my-agent": ["--global"]});
+    std::fs::create_dir_all(global.parent().unwrap()).unwrap();
+    std::fs::write(&global, doc.to_string()).unwrap();
+    for args in [
+        [
+            "config",
+            "set",
+            "worktree.naming.prefix",
+            "connor",
+            "--global",
+        ],
+        ["config", "set", "worktree.naming.prefix", "repo", "--repo"],
+    ] {
+        let result = run(&args);
+        assert!(
+            result.exit.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    s.finish();
+}
