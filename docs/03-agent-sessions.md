@@ -1525,6 +1525,8 @@ On the builtin runtime, `ready` imports the selected image from its configured s
 
 ### Refreshing the Dockerfile (`ready --refresh`)
 
+In Default on Docker, use `awman ready --refresh --overlay 'docker()'` only if the audit agent needs [host Docker access](04-security-and-isolation.md#docker-socket-access). This lets the agent modify files outside the workspace. `ready` accepts no other overlay on the command line. In a named project, `ready --refresh` refuses this grant.
+
 `ready --refresh` opens an interactive session like `exec prompt`, with a setup
 review prompt already supplied. You can type, resize the terminal, and cancel
 the agent in the same way. In a project tab, it opens the full container

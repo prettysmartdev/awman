@@ -38,14 +38,7 @@ awman ready
 
 This checks the runtime, images, and agent authentication. If you need images before logging in, use `awman ready --prepare-only`; it reports authentication as **not checked**. See [Agent sessions](03-agent-sessions.md#preparing-images-without-authentication-ready---prepare-only).
 
-Docker is the default runtime. If you use Docker Sandboxes on Apple Silicon macOS or Linux x86_64, select the experimental `sbx` runtime globally, then check readiness again:
-
-```sh
-awman config set runtime.kind sbx --global
-awman ready --agent claude
-```
-
-See [Docker Sandboxes](11-runtimes.md#docker-sandboxes-experimental) for its prerequisites and supported agents.
+For a writable Git checkout, use Docker, Apple Containers or the builtin microVM. Experimental Docker Sandboxes (`sbx`) cannot mount the checkout with the required [Git protections](11-runtimes.md#git-protection-by-runtime).
 
 ## Start an agent
 
@@ -54,6 +47,8 @@ awman
 ```
 
 In the TUI command box, type `chat` and press **Enter**. Talk to the agent in the terminal window. **Ctrl-M** cycles the window through maximized, minimized, and hidden without stopping the session. To start directly from your shell, run `awman chat`.
+
+If your agent's [host settings are too large](03-agent-sessions.md#when-host-settings-are-too-large), press **s** at the prompt to see which folders take up space. Use **x** to exclude a cache you recognize or **l** to adjust the limits, then **o** to retry once. Excluding a folder leaves the original files on your computer.
 
 To try a custom agent, start with the [Pi example](15-custom-agents.md#awman-new-agent) after setting up your first agent. Your configured agent writes the definition. Review the settings, credentials and host check before approving it.
 
@@ -76,6 +71,8 @@ awman exec workflow --dynamic --work-item 0042
 
 `new spec` asks for a title and summary, then an agent writes the work item. Use the number it creates in the workflow command. You can also use a GitHub issue with `--work-item github:84`, a Linear issue with `--work-item linear:ENG-123`, or a Markdown file path. Linear access needs `LINEAR_API_KEY` in the environment of the awman process that resolves the reference. Before starting, awman checks the workflow's image, Git and credential prerequisites. See [GitHub and Linear work items](10-github-integration.md), [Dynamic workflows](06-dynamic-workflows.md) for options and [Workflows](05-workflows.md) for writing your own steps.
 
+When the [branch and worktree review](05-workflows.md#branch-and-worktree-names) opens, check the proposed branch and folder. Press **Enter** to accept them or **n** to edit them. For names like `team/42-fix-login` on future runs, set the prefix with `awman config set worktree.naming.prefix team`.
+
 ## Work across several repositories
 
 Everything above runs in the **Default** project, which needs no setup: the repository you start awman in is mounted at `/workspace`. When one task spans several repositories, create a named [project](01-concepts.md#projects):
@@ -83,6 +80,8 @@ Everything above runs in the **Default** project, which needs no setup: the repo
 1. Run `awman` and press **Ctrl-P**.
 2. Follow the wizard: name the project, add each repository, pick the primary one, and choose where the project's setup comes from.
 3. In the first tab, which opens automatically, run `ready --refresh` if you chose project-owned setup and want an agent to adapt its Dockerfile to all the repositories. Then type `chat`.
+
+With project-owned setup, type `new skill --project` in the project tab to [create a skill](03-agent-sessions.md#project-skills) for future sessions. To add model choices, flags or guidance, select the project with **Ctrl-P**, press **Ctrl-E**, then use **Ctrl-N** on the relevant row in [Project settings](07-configuration.md#editing-project-settings-in-the-tui).
 
 Every repository in the project is mounted in the agent's container, under `/workspace/repos/<slug>`. You can return to the same project from your shell with `awman chat --project <name>`. Named projects work on Docker, Apple Containers and builtin runtimes, and agent support varies. Check [which agents work in a project](03-agent-sessions.md#which-agents-work-in-a-project) before you start. See [Projects in the TUI](02-using-the-tui.md#projects) for the full walkthrough.
 

@@ -66,7 +66,7 @@ Available via: CLI, TUI, API
 | `--json` | bool | false | `--headless` | — | CLI, TUI, API | Suppress human output and print structured JSON. Implies --headless. |
 | `--agent` | string (optional) | — | — | — | CLI, TUI, API | Agent to check and build (overrides .awman/config.json). Reviews and approves a custom agent definition that needs approval. |
 | `--prepare-only` | bool | false | — | `--refresh` | CLI, TUI, API | Prepare images only: skip the host agent check, credential refresh and agent audit. Authentication is reported as not checked. |
-| `-o, --overlay` | string (repeatable) | [] | — | — | CLI, TUI, API | Mount a directory or context(repo@<key>[:ro\|rw]) into the agent container. Repeatable. |
+| `-o, --overlay` | string (repeatable) | [] | — | — | CLI, TUI, API | Only 'docker()' is accepted. It grants the audit agent host Docker access in Default. |
 | `--project` | string | — | — | — | CLI | Run in this named project (name or ID), as a session opened in that project would. Local owner only; an unknown or unapproved project is an error. |
 
 ---

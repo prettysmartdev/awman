@@ -6,18 +6,23 @@
 
 pub const TIPS: &[&str] = &[
     // ── Tabs and windows ─────────────────────────────────────────────────────
-    "Press Ctrl+T to open a tab; named projects use their primary repository without a picker.",
+    "In a named project, Ctrl+T opens a tab in the primary repository without a picker.",
     "Use Ctrl+A and Ctrl+D to switch between tabs in the TUI.",
     "In the New Tab dialog (Ctrl+T), press Ctrl+S to open a squad tab.",
     "Press Ctrl+M to cycle the container window through maximized, minimized and hidden.",
     "Press Ctrl+\\ to detach from a container view without sending anything to the agent.",
     "Press Ctrl+S to move focus to the next running container when several are running.",
-    "A yellow tab warns of a stuck agent; container colours follow reported agent status.",
+    "Look for a yellow tab to spot a stuck agent.",
     "Press Ctrl+Q to open the work queue panel when `tui.worker.enabled` is on.",
     "Press Ctrl+G to toggle the Git sidebar with live staged and unstaged changes.",
     "Press Ctrl+, anywhere in the TUI to open the config editor.",
     "Press Ctrl+P to create your first project or select an existing one.",
     "While selecting a project, press Ctrl+E to review its repositories and settings.",
+    "In Project settings, press Ctrl+N to add an agent to `agents.flags` or append guidance.",
+    "Use Alt+PgUp and Alt+PgDn to read long explanations in Project settings.",
+    "In a tab with project-owned setup, run `new skill --project` to create a project skill.",
+    "When host settings exceed a limit, press `s` to inspect sizes or `x` to exclude paths.",
+    "After adjusting host settings, press `o` to retry once or `v` to save and retry.",
     // ── Command box and output ───────────────────────────────────────────────
     "Click and drag to select output, then press Ctrl+Y to copy it.",
     "Press the Up arrow in the command box to focus the execution window.",
@@ -27,6 +32,7 @@ pub const TIPS: &[&str] = &[
     "Press `q` in an empty command box on an idle tab to open the quit dialog.",
     // ── Workflows and squad ──────────────────────────────────────────────────
     "Press Ctrl+W during a workflow to open the workflow control board.",
+    "At the names review, press `n` to edit branch and worktree names or Enter to accept them.",
     "Press Esc to cancel the on-screen agent's yolo countdown and leave it running.",
     "Press Ctrl+O to minimize or maximize the workflow overview.",
     "Use Shift+← / Shift+→ to scroll workflow stages that don't fit on screen.",
