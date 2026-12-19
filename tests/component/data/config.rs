@@ -9,6 +9,88 @@ use awman::data::config::overrides::ConfigOverrides;
 use awman::data::fs::data_paths::{config_home, data_home, AWMAN_HOME};
 use serde_json::{json, Value};
 
+#[test]
+fn setup_dockerfile_paths_accept_ordinary_and_canonical_root_spellings() {
+    let s = crate::support::sandbox(
+        "data::config::setup_dockerfile_paths_accept_ordinary_and_canonical_root_spellings",
+    );
+    let root = s.work().join("setup");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("Dockerfile.dev"), "FROM scratch\n").unwrap();
+    let canonical = root.canonicalize().unwrap();
+    for setup_root in [&root, &canonical] {
+        for path_root in [&root, &canonical] {
+            for relative in ["Dockerfile.dev", "future/Dockerfile"] {
+                let path = path_root.join(relative);
+                let config = EffectiveConfig::from_files(
+                    ConfigFile::from_value(
+                        json!({"runtime":{"dockerfile":path}}),
+                        FileKind::Global,
+                    )
+                    .unwrap(),
+                    ConfigFile::default(),
+                    FlagConfig::default(),
+                    EnvSnapshot::empty(),
+                )
+                .unwrap();
+                config
+                    .validate_setup_paths(setup_root, setup_root)
+                    .unwrap_or_else(|e| {
+                        panic!("{} within {}: {e}", path.display(), setup_root.display())
+                    });
+            }
+        }
+        for path in [
+            s.work().join("setup-sibling/Dockerfile.dev"),
+            root.join("../Dockerfile.dev"),
+            root.join("future/../Dockerfile.dev"),
+        ] {
+            let config = EffectiveConfig::from_files(
+                ConfigFile::from_value(json!({"runtime":{"dockerfile":path}}), FileKind::Global)
+                    .unwrap(),
+                ConfigFile::default(),
+                FlagConfig::default(),
+                EnvSnapshot::empty(),
+            )
+            .unwrap();
+            let error = config
+                .validate_setup_paths(setup_root, setup_root)
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("outside selected setup root"),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn setup_dockerfile_validation_keeps_links_visible_below_the_root() {
+    let s = crate::support::sandbox(
+        "data::config::setup_dockerfile_validation_keeps_links_visible_below_the_root",
+    );
+    let root = s.work().join("setup");
+    let recipes = root.join("recipes");
+    std::fs::create_dir_all(&recipes).unwrap();
+    std::fs::write(recipes.join("Dockerfile.dev"), "FROM scratch\n").unwrap();
+    std::os::unix::fs::symlink(&recipes, root.join("linked-dir")).unwrap();
+    std::os::unix::fs::symlink(recipes.join("Dockerfile.dev"), root.join("linked-file")).unwrap();
+    for relative in ["linked-dir/Dockerfile.dev", "linked-file"] {
+        let path = root.join(relative);
+        let config = EffectiveConfig::from_files(
+            ConfigFile::from_value(json!({"runtime":{"dockerfile":path}}), FileKind::Global)
+                .unwrap(),
+            ConfigFile::default(),
+            FlagConfig::default(),
+            EnvSnapshot::empty(),
+        )
+        .unwrap();
+        let error = config.validate_setup_paths(&root, &root).unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn sessions_resolve_admitted_root_aliases_before_reading_configuration() {

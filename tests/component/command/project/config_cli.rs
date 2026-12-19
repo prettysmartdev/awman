@@ -595,7 +595,11 @@ async fn structured_dialog_writes_only_the_selected_scope_and_echoes_rejected_in
         .unwrap();
     assert_eq!(
         object.meta.file_target.as_ref().unwrap().path,
-        repo.path().join(".awman/config.json").display().to_string()
+        repo.path()
+            .join(".awman")
+            .join("config.json")
+            .display()
+            .to_string()
     );
     assert!(object
         .meta

@@ -574,19 +574,23 @@ impl EffectiveConfig {
         setup_root: &Path,
     ) -> Result<(), DataError> {
         let path = self.dockerfile_path(repo_root);
-        if !path.starts_with(setup_root)
-            || path
+        let relative = relative_setup_path(&path, setup_root).filter(|_| {
+            !path
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
+        });
+        let Some(relative) = relative else {
             return Err(DataError::Other(format!(
                 "runtime.dockerfile supplied by the {} layer resolves to {}, outside selected setup root {}; correct runtime.dockerfile in that layer (use a relative path from its base or an absolute path inside the allowed root), or remove that override to inherit",
                 self.source_of("runtime.dockerfile").as_str(),
                 path.display(),
                 setup_root.display()
             )));
-        }
-        crate::data::fs::config_file::refuse_symlinks_below(setup_root, &path)
+        };
+        // Use the admitted root's spelling for the no-follow walk. Resolving
+        // the full path here would hide links in setup-controlled components.
+        let checked_path = setup_root.join(relative);
+        crate::data::fs::config_file::refuse_symlinks_below(setup_root, &checked_path)
             .map_err(|e| DataError::Other(format!(
                 "runtime.dockerfile supplied by the {} layer resolves to {}; allowed setup root {}: {e}; replace linked path components with an in-root path, or remove the supplying override",
                 self.source_of("runtime.dockerfile").as_str(), path.display(), setup_root.display()
@@ -1581,6 +1585,88 @@ impl EffectiveConfig {
             guidance,
             guidance_counts: counts,
         })
+    }
+}
+
+/// Compare setup paths lexically, accepting Windows' ordinary and canonical
+/// drive/UNC prefixes without resolving any component beneath the root.
+fn relative_setup_path<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Some(relative);
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let mut path_parts = path.components();
+        let mut root_parts = root.components();
+        let same_prefix = match (path_parts.next(), root_parts.next()) {
+            (Some(Component::Prefix(a)), Some(Component::Prefix(b))) => {
+                match (a.kind(), b.kind()) {
+                    (
+                        Prefix::Disk(a) | Prefix::VerbatimDisk(a),
+                        Prefix::Disk(b) | Prefix::VerbatimDisk(b),
+                    ) => a == b,
+                    (
+                        Prefix::UNC(a, b) | Prefix::VerbatimUNC(a, b),
+                        Prefix::UNC(c, d) | Prefix::VerbatimUNC(c, d),
+                    ) => a == c && b == d,
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if !same_prefix || !root_parts.all(|part| path_parts.next() == Some(part)) {
+            return None;
+        }
+        Some(path_parts.as_path())
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+#[cfg(all(test, windows))]
+mod setup_path_tests {
+    use super::relative_setup_path;
+    use std::path::Path;
+
+    #[test]
+    fn ordinary_and_verbatim_setup_prefixes_preserve_the_relative_tail() {
+        for (ordinary, verbatim) in [
+            (r"C:\setup", r"\\?\C:\setup"),
+            (r"\\server\share\setup", r"\\?\UNC\server\share\setup"),
+        ] {
+            for root in [ordinary, verbatim] {
+                for path_root in [ordinary, verbatim] {
+                    let path = Path::new(path_root).join(r"future\Dockerfile.dev");
+                    assert_eq!(
+                        relative_setup_path(&path, Path::new(root)),
+                        Some(Path::new(r"future\Dockerfile.dev")),
+                        "{} within {root}",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prefix_equivalence_does_not_admit_other_roots_or_devices() {
+        for (path, root) in [
+            (r"C:\setup-sibling\Dockerfile.dev", r"\\?\C:\setup"),
+            (r"D:\setup\Dockerfile.dev", r"\\?\C:\setup"),
+            (
+                r"\\server\other\setup\Dockerfile.dev",
+                r"\\?\UNC\server\share\setup",
+            ),
+            (
+                r"\\other\share\setup\Dockerfile.dev",
+                r"\\?\UNC\server\share\setup",
+            ),
+            (r"\\.\C:\setup\Dockerfile.dev", r"\\?\C:\setup"),
+        ] {
+            assert_eq!(relative_setup_path(Path::new(path), Path::new(root)), None);
+            assert_eq!(relative_setup_path(Path::new(root), Path::new(path)), None);
+        }
     }
 }
 
