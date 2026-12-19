@@ -763,10 +763,13 @@ fn apply_deadline_includes_descendant_pipes_after_the_cli_exits() {
             .with_stdin(b"input".to_vec())
             .with_deadline(Duration::from_millis(40))
             .run_quiet()
-            .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("remote apply completion is unknown"));
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("remote apply completion is unknown"));
+        assert!(
+            !error.contains("local I/O cleanup did not complete"),
+            "{error}"
+        );
         assert!(start.elapsed() < Duration::from_secs(1));
         fx.finish();
     }

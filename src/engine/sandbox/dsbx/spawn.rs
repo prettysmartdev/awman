@@ -273,15 +273,31 @@ impl SbxCommand {
                 .take()
                 .map(|p| Box::new(p) as Box<dyn Read + Send>),
         );
+        let io_finished = || {
+            writer.as_ref().is_none_or(|w| w.is_finished())
+                && stdout.is_finished()
+                && stderr.is_finished()
+        };
+        let wait_for_io_cleanup = || {
+            // SIGKILL and reaping the leader do not wait for descendants to
+            // close their inherited pipes. Keep local cleanup inside this
+            // operation instead of racing the caller's resource teardown.
+            // An escaped pipe owner must still not make an apply unbounded.
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while !io_finished() {
+                if std::time::Instant::now() >= until {
+                    return "; local I/O cleanup did not complete";
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            ""
+        };
         let started = std::time::Instant::now();
         let status = loop {
             // Do not reap the group leader while a descendant holds our pipes.
             // Keeping its PID reserved prevents group-ID reuse before timeout
             // cleanup. Reap only when every I/O worker has completed.
-            if writer.as_ref().is_none_or(|w| w.is_finished())
-                && stdout.is_finished()
-                && stderr.is_finished()
-            {
+            if io_finished() {
                 match child.try_wait() {
                     Ok(Some(status)) => break status,
                     Ok(None) => {}
@@ -293,7 +309,8 @@ impl SbxCommand {
                         );
                         let _ = child.kill();
                         let _ = child.wait();
-                        return Err(EngineError::Sandbox(format!("wait sbx: {error}")));
+                        let cleanup = wait_for_io_cleanup();
+                        return Err(EngineError::Sandbox(format!("wait sbx: {error}{cleanup}")));
                     }
                 }
             }
@@ -305,8 +322,9 @@ impl SbxCommand {
                 );
                 let _ = child.kill();
                 let _ = child.wait();
+                let cleanup = wait_for_io_cleanup();
                 return Err(EngineError::Sandbox(format!(
-                    "{} did not finish within {} s; local client group stopped; remote apply completion is unknown",
+                    "{} did not finish within {} s; local client group termination requested{cleanup}; remote apply completion is unknown",
                     self.display_line(), deadline.as_secs()
                 )));
             }
