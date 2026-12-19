@@ -1,6 +1,6 @@
 # Unreleased
 
-No changes have been documented since v0.15.2.
+No changes have been documented since v0.15.3.
 
 ---
 

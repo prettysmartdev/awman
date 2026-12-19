@@ -188,7 +188,10 @@ pub(super) const READY: CommandSpec = CommandSpec {
             implies: &[],
             optional: true,
         },
-        AGENT_RUN_FLAGS_NO_WORKTREE[6],
+        FlagSpec {
+            help: "Only 'docker()' is accepted. It grants the audit agent host Docker access in Default.",
+            ..AGENT_RUN_FLAGS_NO_WORKTREE[6]
+        },
         PROJECT_SELECTOR_FLAG_SPEC[0],
     ],
     // Worker push clients can run ready and receive typed results/events.

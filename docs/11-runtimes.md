@@ -1,6 +1,6 @@
 # Runtimes
 
-awman v0.14.1 supports Docker, Apple Containers, Docker Sandboxes and the builtin microVM runtime. The runtime controls how agent processes are isolated from your host machine. These use the same `awman` commands, workflow files, and agent names. Docker Sandboxes (`sbx`) and `builtin` are experimental.
+awman supports Docker, Apple Containers, Docker Sandboxes and the builtin microVM runtime. The runtime controls how agent processes are isolated from your host machine. These use the same `awman` commands, workflow files, and agent names. Docker Sandboxes (`sbx`) and `builtin` are experimental.
 
 Preparation output follows the same rules on every runtime: reusing a ready
 image is quiet, and progress describes work that is needed. Docker and Apple
@@ -615,10 +615,14 @@ These messages apply to configured sources. A stopped or inaccessible source doe
 ## Docker Sandboxes (experimental)
 
 **Status: enabled, experimental.** Docker Sandboxes is available on Apple
-silicon macOS and Linux x86_64. Select it in your global configuration:
+silicon macOS and Linux x86_64. For work in a Git checkout, use Docker, Apple
+Containers or the builtin microVM. Docker Sandboxes cannot provide the nested
+mounts needed for [Git protection](#git-protection-by-runtime).
+
+These commands select Docker Sandboxes globally and check readiness for Claude.
 
 ```sh
-awman config set runtime.kind sbx
+awman config set runtime.kind sbx --global
 awman ready --agent claude
 ```
 
@@ -671,8 +675,8 @@ One sandbox is kept per workspace and agent (named `awman-<hash>-<agent>`).
 Later launches refuse both running and stopped sandboxes: SBX cannot yet
 exclude sessions started by other clients during policy apply and startup.
 Save guest files and conversations, explicitly remove the sandbox with
-`sbx rm <name>`, then launch again to create a fresh one. Only the Git repository root is
-mounted; awman rechecks its approved path and file identity immediately before
+`sbx rm <name>`, then launch again to create a fresh one. awman rechecks
+the approved workspace path and file identity immediately before
 creation. Before every launch awman applies the session's mode, model, tool
 rules and system prompt inside the sandbox and starts the agent only after that
 succeeded; it writes nothing into your workspace. If another awman session is
@@ -722,8 +726,7 @@ authentication.
 - A mode, tool rule, model or agent flag that an agent's route cannot deliver
   is refused before any `sbx` call rather than ignored (see the agent matrix).
 - `--read-only-workspace`, ACP launch mode, a prompt that starts with `-`,
-  directory overlays, command mounts and a writable Git checkout are refused. `docker()` is
-  refused on `opencode`, `cline` and `antigravity`.
+  directory overlays, command mounts, `docker()` and a writable Git checkout are refused.
 - `cursor` and `opencode-v2` are refused (no per-execution isolation).
 - Named [projects](#projects-and-runtimes) are refused.
 - `exec workflow` refuses a workflow with `setup` or `teardown` steps, and
