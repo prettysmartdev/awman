@@ -28,6 +28,8 @@ impl ConfigCommandFrontend for InstanceCommandFrontend {
                 repo_writable: r.repo_writable,
                 value_hint: r.value_hint.clone(),
                 shape: r.shape.clone(),
+                typed: r.typed.clone(),
+                meta: r.meta.clone(),
             })
             .collect();
 
@@ -48,6 +50,7 @@ impl ConfigCommandFrontend for InstanceCommandFrontend {
                 value: r.value.clone(),
                 global: r.global,
                 reason: r.reason.clone(),
+                edit: Some(r.edit.clone()),
             }),
         })?;
 

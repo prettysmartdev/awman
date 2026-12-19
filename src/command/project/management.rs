@@ -275,9 +275,19 @@ impl ProjectManageRequest {
                                 format!("--config-set takes KEY=VALUE, got {raw:?}"),
                             )
                         })?;
+                        // CLI comma-list syntax stays at the CLI boundary.
+                        // Editor candidates carry concat lists as typed arrays
+                        // and never reinterpret an editor's display text.
+                        use crate::data::config::fields;
+                        let value = match fields::resolve(key.trim()) {
+                            Ok(resolved) if fields::key_shape(resolved.key) == fields::KeyShape::List => {
+                                fields::parse_input(resolved.key, value).map_err(|e| invalid(ProjectErrorCode::ProjectConfigValueInvalid, e.to_string()))?
+                            }
+                            _ => serde_json::Value::String(value.to_string()),
+                        };
                         Ok(CandidateConfigChange::Set {
                             key: key.trim().to_string(),
-                            value: serde_json::Value::String(value.to_string()),
+                            value,
                         })
                     })
                     .chain(ctx.flags.strs("config-unset").iter().map(|key| {

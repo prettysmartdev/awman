@@ -17,7 +17,7 @@ use super::ops::{revision_from_wire, ProjectOpError, ProjectOperations, RepoDraf
 use crate::command::commands::mount_scope::MountScope;
 use crate::command::error::CommandError;
 use crate::data::config::{
-    config_json::config_field_value,
+    config_json::config_field_json,
     file::{ConfigFile, FileKind},
 };
 use crate::data::project::ProjectErrorCode;
@@ -25,9 +25,9 @@ use crate::data::project::{
     lease::ProjectUseOwner, paths::repo_guest_path, reconcile::ReconcileReport, AffectedBinding,
     BindingEffect, BindingSource, CandidatePrimary, CandidateRepo, EditorRepo, PendingChange,
     ProjectBatchSave, ProjectEditorBaseline, ProjectEditorCandidate, ProjectEditorField,
-    ProjectEditorIssue, ProjectEditorPreview, ProjectId, ProjectMetadata, ProjectName,
-    ProjectRecord, ProjectStatus, ProjectStoreError, RepoBinding, RepoBindingId,
-    PROJECT_SCHEMA_VERSION,
+    ProjectEditorIssue, ProjectEditorPreview, ProjectId, ProjectManagementAction, ProjectMetadata,
+    ProjectName, ProjectRecord, ProjectSettingsContext, ProjectSettingsError, ProjectSettingsView,
+    ProjectStatus, ProjectStoreError, RepoBinding, RepoBindingId, PROJECT_SCHEMA_VERSION,
 };
 use crate::data::session::GitRootResolver;
 use std::collections::BTreeSet;
@@ -41,6 +41,7 @@ pub struct ProjectEditor<'a, 'o> {
 
 /// The result of validating one candidate against one current record.
 struct Evaluation {
+    settings: Option<ProjectSettingsView>,
     issues: Vec<ProjectEditorIssue>,
     /// The complete file a save would write (only when there are no issues).
     file: Option<ConfigFile>,
@@ -122,15 +123,17 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
         // Project configuration is the local owner's alone (like
         // `config --project`); an unapproved record's bindings are never
         // read for configuration.
-        let config = if owner && approved {
-            crate::command::commands::config::project_config_entries(self.ops.env(), record)
-                .unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "project configuration could not be resolved; repair the reported source configuration, then load the project's settings again");
-                    vec![]
-                })
-        } else {
-            vec![]
-        };
+        let actions = ProjectActions::for_authorizer(authorizer)
+            .observer(self.ops.is_observer())
+            .with_leases(self.ops.store().leases())
+            .project(record);
+        let settings = (owner && approved).then(|| {
+            self.settings_view(
+                record,
+                CandidatePrimary::Existing(record.metadata.primary_repo_id),
+                actions.is_available(ProjectManagementAction::EditConfig),
+            )
+        });
         let approval_review = if owner && !approved {
             ApprovalReview::new(self.ops).review_record(record).ok()
         } else {
@@ -148,13 +151,43 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
             repos,
             primary: record.metadata.primary_repo_id,
             setup_source: record.metadata.setup_source,
-            config,
-            actions: ProjectActions::for_authorizer(authorizer)
-                .observer(self.ops.is_observer())
-                .with_leases(self.ops.store().leases())
-                .project(record),
+            config: settings
+                .as_ref()
+                .map(|v| v.entries.clone())
+                .unwrap_or_default(),
+            settings_context: settings.as_ref().map(|v| v.context.clone()),
+            settings_error: settings.and_then(|v| v.error),
+            actions,
             approval_review,
             read_only: !approved || self.ops.is_observer(),
+        }
+    }
+
+    fn settings_view(
+        &self,
+        record: &ProjectRecord,
+        primary: CandidatePrimary,
+        writable: bool,
+    ) -> ProjectSettingsView {
+        let context = ProjectSettingsContext {
+            setup_source: record.metadata.setup_source,
+            primary,
+            project_file: Some(record.config_path.display().to_string()),
+        };
+        match crate::command::commands::config::project_config_entries(self.ops.env(), record) {
+            Ok(mut entries) => {
+                if !writable {
+                    for entry in &mut entries {
+                        entry.settable = false;
+                        entry.meta.capabilities = Default::default();
+                    }
+                }
+                ProjectSettingsView { context, entries, error: None }
+            }
+            Err(error) => ProjectSettingsView { context, entries: vec![], error: Some(ProjectSettingsError {
+                message: error.to_string(),
+                recovery: "Repair the reported configuration in its source file or remove the conflicting project override, then reload settings. Your metadata draft is preserved.".into(),
+            }) },
         }
     }
 
@@ -173,6 +206,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
             metadata_changes: eval.metadata_changes,
             config_changes: eval.config_changes,
             affected_bindings: eval.affected,
+            settings: eval.settings,
         })
     }
 
@@ -227,6 +261,7 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
         report: &ReconcileReport,
     ) -> Evaluation {
         let mut eval = Evaluation {
+            settings: None,
             issues: vec![],
             file: None,
             metadata_changes: vec![],
@@ -485,12 +520,51 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
         };
         // The whole resulting binding set must be within this caller's
         // authority, exactly as at creation.
-        if let Err(e) = self
+        let authorized = match self
             .ops
             .binder()
             .authorize_bindings(&metadata, self.ops.authorizer())
         {
-            eval.issues.push(authority_issue(&e, &metadata, candidate));
+            Ok(_) => true,
+            Err(e) => {
+                eval.issues.push(authority_issue(&e, &metadata, candidate));
+                false
+            }
+        };
+
+        // Refresh applicability from authorized candidate metadata, but keep
+        // saved values/effective provenance separate from the staged settings.
+        if owner
+            && record.status == ProjectStatus::Ready
+            && metadata_valid
+            && authorized
+            && same_revision(&candidate.opening_revision, record)
+        {
+            let mut context_record = record.clone();
+            context_record.metadata = metadata.clone();
+            context_record.settings.project = Some(metadata.clone());
+            let writable = ProjectActions::for_authorizer(self.ops.authorizer())
+                .observer(self.ops.is_observer())
+                .with_leases(self.ops.store().leases())
+                .project(&context_record)
+                .is_available(ProjectManagementAction::EditConfig);
+            let mut settings = self.settings_view(
+                &context_record,
+                candidate.metadata.primary.clone(),
+                writable,
+            );
+            if metadata.primary_repo_id != base.primary_repo_id
+                || metadata.setup_source != base.setup_source
+            {
+                for entry in &mut settings.entries {
+                    let label = "This effective view resolves saved settings with the previewed setup source and primary; staged settings are not applied to this view.";
+                    entry.meta.help = Some(match entry.meta.help.take() {
+                        Some(help) => format!("{help} {label}"),
+                        None => label.into(),
+                    });
+                }
+            }
+            eval.settings = Some(settings);
         }
 
         let file = match ConfigFile::from_value(document, FileKind::Project) {
@@ -529,15 +603,58 @@ impl<'a, 'o> ProjectEditor<'a, 'o> {
                 let mut would_be = record.clone();
                 would_be.metadata = metadata.clone();
                 would_be.settings = file.clone();
-                if let Err(e) = crate::command::commands::config::project_config_entries(
+                match crate::command::commands::config::resolve_project_config(
                     self.ops.env(),
                     &would_be,
                 ) {
-                    eval.issues.push(issue(
-                        ProjectErrorCode::ProjectConfigInvalid,
-                        ProjectEditorField::General,
-                        format!("{e}; correct the reported configuration in its source file or remove the conflicting project override, then retry"),
-                    ));
+                    Ok(config) => {
+                        // Only names this candidate introduces are checked
+                        // against other layers; variants that already coexist
+                        // under whole-map replacement remain valid.
+                        if let Err(e) =
+                            crate::command::commands::config::validate_introduced_map_names(
+                                config.layers(),
+                                &record.settings.to_value(),
+                                &file.to_value(),
+                            )
+                        {
+                            eval.issues.push(issue(
+                                ProjectErrorCode::ProjectConfigValueInvalid,
+                                ProjectEditorField::General,
+                                format!("{e}; choose a name that differs by more than '-' versus '_', or edit the existing member"),
+                            ));
+                        }
+                        if let Some(RepoBinding {
+                            source: BindingSource::Local { root },
+                            ..
+                        }) = metadata.binding(metadata.primary_repo_id)
+                        {
+                            let setup_root = match metadata.setup_source {
+                                crate::data::project::SetupSource::Project => &record.dir,
+                                crate::data::project::SetupSource::PrimaryRepo => root,
+                            };
+                            if let Err(e) = config.validate_setup_paths(root, setup_root) {
+                                eval.issues.push(issue(
+                                    ProjectErrorCode::ProjectConfigValueInvalid,
+                                    ProjectEditorField::Config("runtime.dockerfile".into()),
+                                    if owner { e.to_string() } else {
+                                        "The effective runtime.dockerfile is invalid for the selected setup root; ask the local owner to correct or remove its supplying override, then retry.".into()
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let message = e.to_string();
+                        let field = if message.contains("workflows.dynamic.guidance") {
+                            ProjectEditorField::Config("workflows.dynamic.guidance".into())
+                        } else {
+                            ProjectEditorField::General
+                        };
+                        eval.issues.push(issue(ProjectErrorCode::ProjectConfigInvalid, field,
+                            if owner { format!("{e}; correct the reported configuration in its source file or remove the conflicting project override, then retry") }
+                            else { "The effective project configuration could not be resolved; ask the local owner to repair the source configuration, then retry.".into() }));
+                    }
                 }
             }
         }
@@ -730,7 +847,12 @@ fn config_changes(
         .map(|change| PendingChange {
             field: ProjectEditorField::Config(change.key().to_string()),
             label: change.key().to_string(),
-            from: config_field_value(&current, change.key()),
+            // Typed, like `to`: a joined display string would hide entry
+            // boundaries (an instruction containing a comma) in the review.
+            from: config_field_json(&current, change.key()).map(|value| match value {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }),
             to: match change {
                 CandidateConfigChange::Set { value, .. } => Some(match value {
                     serde_json::Value::String(s) => s.clone(),
@@ -929,6 +1051,8 @@ mod tests {
             primary: m.primary_repo_id,
             setup_source: m.setup_source,
             config: vec![],
+            settings_context: None,
+            settings_error: None,
             actions: Default::default(),
             approval_review: None,
             read_only: false,

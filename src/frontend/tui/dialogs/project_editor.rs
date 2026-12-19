@@ -8,15 +8,24 @@
 //! change that draft. Nothing here validates, authorizes, diffs or decides
 //! availability — the review screen shows what `EditorPreview` returns and
 //! Save is offered only when that preview admits the candidate.
+use super::config_edit;
+use crate::data::config::fields::{self, MapMemberName, ParsedEdit};
+use crate::data::config::show::{
+    list_items, ConfigDisposition, ConfigListEdit, ConfigRowCapabilities, ConfigRowKind,
+    ConfigRowMeta,
+};
 use crate::data::frontend_protocol::{RepoDraftSourceWire, RepoDraftWire};
 use crate::data::project::ProjectErrorCode;
 use crate::data::project::{
-    BindingMountScope, CandidateConfigChange, CandidatePrimary, CandidateRepo,
-    ProjectActionProjection, ProjectEditorBaseline, ProjectEditorCandidate, ProjectEditorField,
-    ProjectEditorIssue, ProjectEditorPreview, ProjectId, ProjectManagementAction, SetupSource,
+    stage_config_change, BindingMountScope, CandidateConfigChange, CandidatePrimary, CandidateRepo,
+    ProjectActionProjection, ProjectConfigEntry, ProjectEditorBaseline, ProjectEditorCandidate,
+    ProjectEditorField, ProjectEditorIssue, ProjectEditorPreview, ProjectId,
+    ProjectManagementAction, ProjectSettingsContext, ProjectSettingsError, ProjectSettingsView,
+    SetupSource,
 };
 use crate::frontend::tui::text_edit::TextEdit;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::Value;
 
 /// One screen of the editor. Esc always backs out exactly one screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +75,76 @@ impl Section {
 pub enum TextTarget {
     Name,
     AddRepository,
+    /// The whole value of a leaf or map member, at its canonical key.
     Config(String),
+    /// Ctrl+N, first step: the name of a new member of map `header`.
+    NewMember {
+        header: String,
+    },
+    /// Ctrl+N, second step: the value of new member `key` of map `header`.
+    MemberValue {
+        header: String,
+        key: String,
+    },
+    /// One entry of list `list`: `None` appends, `Some(n)` replaces the
+    /// draft's own (project-scope) entry `n`.
+    ListEntry {
+        list: String,
+        index: Option<usize>,
+    },
+}
+
+/// One visible row of the settings screen, derived from the command's rows
+/// plus the draft's staged changes (WI 0166). Navigation, selection and
+/// paging use these rows, never the number of baseline entries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SettingsRow {
+    /// Identity for selection: a config key, a collection header path, or
+    /// `<list>.<n>` for a list entry (a label, never a write path).
+    pub key: String,
+    pub shape: ConfigRowKind,
+    /// The project file's typed value when the editor opened.
+    pub saved: Option<Value>,
+    /// The draft's typed project value (the staged value when changed).
+    pub draft: Option<Value>,
+    /// The draft changes this row (it carries the change marker).
+    pub changed: bool,
+    /// The project file sets nothing here yet: a member added in this draft.
+    pub added: bool,
+    /// Saved effective value and its provenance — never a live merge.
+    pub effective: Option<Value>,
+    pub provenance: String,
+    pub settable: bool,
+    pub meta: ConfigRowMeta,
+}
+
+impl SettingsRow {
+    /// The map header path or list key this row belongs to.
+    pub fn collection(&self) -> Option<&str> {
+        self.meta.collection.as_deref().or(match self.shape {
+            ConfigRowKind::MapHeader { .. } | ConfigRowKind::ListHeader { .. } => Some(&self.key),
+            _ => None,
+        })
+    }
+}
+
+/// Capabilities of a member or entry the command has not listed yet (one the
+/// draft added): whatever adding allowed on its header.
+fn member_meta(header: &ConfigRowMeta, list_index: Option<usize>) -> ConfigRowMeta {
+    let add = header.capabilities.add_member;
+    ConfigRowMeta {
+        collection: header.collection.clone(),
+        list_index,
+        member_noun: header.member_noun.clone(),
+        capabilities: ConfigRowCapabilities {
+            set: add,
+            add_member: add,
+            remove_override: add,
+        },
+        disposition: ConfigDisposition::Collection,
+        format_help: header.format_help.clone(),
+        ..Default::default()
+    }
 }
 
 /// What the app must do after a key. The app sends the matching Layer 2
@@ -110,6 +188,7 @@ pub struct ProjectEditor {
     /// Render-owned viewport; focus changes do not reset the list to its top.
     pub details_offset: std::cell::Cell<usize>,
     pub settings_cursor: usize,
+    pub settings_inspector: super::ConfigInspector,
     /// Focused repository action menu.
     pub repository: Option<usize>,
     pub repository_action: usize,
@@ -125,6 +204,10 @@ pub struct ProjectEditor {
     pub notice: Option<String>,
     pub confirm_discard: bool,
     pub scroll: u16,
+    /// Settings rows a preview recomputed for the candidate's setup source
+    /// and primary (WI 0166). Kept across draft edits (it is keyed by config
+    /// key, like the draft) and dropped when the baseline is replaced.
+    pub settings_view: Option<ProjectSettingsView>,
 }
 
 impl ProjectEditor {
@@ -142,6 +225,7 @@ impl ProjectEditor {
             details_cursor: 0,
             details_offset: std::cell::Cell::new(0),
             settings_cursor: 0,
+            settings_inspector: Default::default(),
             repository: None,
             repository_action: 0,
             text: None,
@@ -151,6 +235,7 @@ impl ProjectEditor {
             notice: None,
             confirm_discard: false,
             scroll: 0,
+            settings_view: None,
         }
     }
 
@@ -176,7 +261,7 @@ impl ProjectEditor {
             sections.push(Section::Approval);
         }
         sections.push(Section::Details);
-        if !self.baseline.config.is_empty() {
+        if !self.settings_entries().is_empty() || self.settings_error().is_some() {
             sections.push(Section::Settings);
         }
         if !self.read_only() {
@@ -203,35 +288,46 @@ impl ProjectEditor {
         issues: Vec<ProjectEditorIssue>,
         baseline: Option<ProjectEditorBaseline>,
     ) {
+        let selected = self.selected_setting().map(|row| row.key);
         if let Some(baseline) = baseline {
             self.stale = baseline.revision != self.draft.opening_revision;
             self.baseline = Self::new(baseline).baseline;
+            self.settings_view = None;
         }
         self.preview = None;
         self.issues = issues;
         self.screen = Screen::Review;
         self.scroll = 0;
+        self.restore_setting_focus(selected.as_deref());
     }
 
     /// Show a preview. Returns `true` when it found that another save landed
     /// after this draft was opened: the caller then fetches the newer
     /// baseline (see [`Self::baseline_refreshed`]) and the draft is kept.
     pub fn previewed(&mut self, preview: ProjectEditorPreview) -> bool {
+        let selected = self.selected_setting().map(|row| row.key);
         let conflict = preview.baseline_revision != self.draft.opening_revision
             || preview
                 .issues
                 .iter()
                 .any(|i| i.code == ProjectErrorCode::ProjectRevisionConflict);
         self.issues = preview.issues.clone();
+        if let Some(view) = preview.settings.clone() {
+            self.settings_view = Some(view);
+        }
         self.preview = Some(preview);
+        self.restore_setting_focus(selected.as_deref());
         conflict
     }
 
     /// A newer baseline arrived for a stale preview: keep the whole draft,
     /// display the new baseline and offer an explicit review (`r`).
     pub fn baseline_refreshed(&mut self, baseline: ProjectEditorBaseline) {
+        let selected = self.selected_setting().map(|row| row.key);
         self.stale = baseline.revision != self.draft.opening_revision;
         self.baseline = Self::new(baseline).baseline;
+        self.settings_view = None;
+        self.restore_setting_focus(selected.as_deref());
     }
 
     /// The draft changed: any preview no longer describes it.
@@ -311,73 +407,760 @@ impl ProjectEditor {
             })
     }
 
+    // ── Settings rows (WI 0166) ─────────────────────────────────────────
+
+    /// The command's settings rows for the latest context: a preview's
+    /// refresh for the candidate when there is one, else the baseline's.
+    pub fn settings_entries(&self) -> &[ProjectConfigEntry] {
+        match &self.settings_view {
+            Some(view) => &view.entries,
+            None => &self.baseline.config,
+        }
+    }
+
+    /// The context the settings rows were computed for.
+    pub fn settings_context(&self) -> Option<&ProjectSettingsContext> {
+        match &self.settings_view {
+            Some(view) => Some(&view.context),
+            None => self.baseline.settings_context.as_ref(),
+        }
+    }
+
+    /// Why configuration could not be resolved, when it could not. The
+    /// catalogue is then empty because of the error, not because there is
+    /// nothing to configure.
+    pub fn settings_error(&self) -> Option<&ProjectSettingsError> {
+        match &self.settings_view {
+            Some(view) => view.error.as_ref(),
+            None => self.baseline.settings_error.as_ref(),
+        }
+    }
+
+    /// The draft changed the setup source or primary since the rows were
+    /// computed: context-dependent help and capabilities await a preview.
+    pub fn settings_pending(&self) -> bool {
+        self.settings_context()
+            .is_some_and(|context| !context.matches(&self.draft.metadata))
+    }
+
+    fn row_of(&self, entry: &ProjectConfigEntry) -> SettingsRow {
+        let staged = self.staged_config(&entry.key);
+        let map_removed = entry.shape == ConfigRowKind::MapEntry
+            && entry
+                .meta
+                .collection
+                .as_ref()
+                .is_some_and(|parent| matches!(self.staged_config(parent), Some(None)));
+        let mut meta = entry.meta.clone();
+        if entry.shape.is_header() && meta.collection.is_none() {
+            meta.collection = Some(entry.key.clone());
+        }
+        SettingsRow {
+            key: entry.key.clone(),
+            shape: entry.shape.clone(),
+            saved: entry.project_value.clone(),
+            draft: match staged {
+                Some(value) => value.cloned(),
+                None if map_removed => None,
+                None => entry.project_value.clone(),
+            },
+            changed: staged.is_some() || (map_removed && entry.project_value.is_some()),
+            added: false,
+            effective: entry.effective_value.clone(),
+            provenance: entry.provenance.clone(),
+            settable: entry.settable,
+            meta,
+        }
+    }
+
+    /// The visible settings rows: the command's rows with the draft applied.
+    /// A staged member with no row yet follows its map's last member; a
+    /// staged list is shown entry by entry from the staged array.
+    pub fn settings_rows(&self) -> Vec<SettingsRow> {
+        let entries = self.settings_entries();
+        let mut rows = Vec::with_capacity(entries.len());
+        let mut i = 0;
+        while i < entries.len() {
+            let mut header = self.row_of(&entries[i]);
+            i += 1;
+            match header.shape.clone() {
+                ConfigRowKind::MapHeader { child_prefix } => {
+                    let header_index = rows.len();
+                    rows.push(header.clone());
+                    let mut members = vec![];
+                    while let Some(member) = entries.get(i).filter(|e| {
+                        e.shape == ConfigRowKind::MapEntry && e.key.starts_with(&child_prefix)
+                    }) {
+                        members.push(member.key.as_str());
+                        rows.push(self.row_of(member));
+                        i += 1;
+                    }
+                    // Non-settable headers may omit the whole map. The
+                    // command's removal capability confirms stored presence;
+                    // its native project members supply the saved contents.
+                    // Never reconstruct a sensitive value or use display text.
+                    if header.saved.is_none()
+                        && header.meta.capabilities.remove_override
+                        && fields::resolve_header(&header.key).is_some_and(|h| !h.key.sensitive)
+                    {
+                        let saved: serde_json::Map<String, Value> = rows[header_index + 1..]
+                            .iter()
+                            .filter_map(|member| {
+                                Some((
+                                    member.key.strip_prefix(&child_prefix)?.to_owned(),
+                                    member.saved.clone()?,
+                                ))
+                            })
+                            .collect();
+                        header.saved = Some(Value::Object(saved));
+                        if self.staged_config(&header.key).is_none() {
+                            header.draft = header.saved.clone();
+                        }
+                        rows[header_index] = header.clone();
+                    }
+                    for change in &self.draft.config {
+                        let CandidateConfigChange::Set { key, value } = change else {
+                            continue;
+                        };
+                        let name = key.strip_prefix(child_prefix.as_str()).unwrap_or_default();
+                        if name.is_empty() || name.contains('.') || members.contains(&key.as_str())
+                        {
+                            continue;
+                        }
+                        rows.push(SettingsRow {
+                            key: key.clone(),
+                            shape: ConfigRowKind::MapEntry,
+                            saved: None,
+                            draft: Some(value.clone()),
+                            changed: true,
+                            added: true,
+                            effective: None,
+                            provenance: "project draft".into(),
+                            settable: header.meta.capabilities.add_member,
+                            meta: member_meta(&header.meta, None),
+                        });
+                    }
+                    if self.draft.config.iter().any(|change| {
+                        change.key() == header.key || change.key().starts_with(&child_prefix)
+                    }) {
+                        let local: serde_json::Map<String, Value> = rows[header_index + 1..]
+                            .iter()
+                            .filter_map(|member| {
+                                Some((
+                                    member.key.strip_prefix(&child_prefix)?.to_owned(),
+                                    member.draft.clone()?,
+                                ))
+                            })
+                            .collect();
+                        let removed = matches!(self.staged_config(&header.key), Some(None));
+                        let draft = if local.is_empty() && (removed || header.saved.is_none()) {
+                            None
+                        } else {
+                            Some(Value::Object(local))
+                        };
+                        rows[header_index].changed = draft != header.saved;
+                        rows[header_index].draft = draft;
+                    }
+                }
+                ConfigRowKind::ListHeader { child_prefix } => {
+                    let mut stored = vec![];
+                    while let Some(entry) = entries.get(i).filter(|e| {
+                        e.shape == ConfigRowKind::ListEntry && e.key.starts_with(&child_prefix)
+                    }) {
+                        stored.push(entry);
+                        i += 1;
+                    }
+                    rows.push(header.clone());
+                    let saved = list_items(header.saved.as_ref()).unwrap_or_default();
+                    let Ok(items) = list_items(header.draft.as_ref()) else {
+                        // Not a list of strings: show the command's rows as
+                        // they are; edits are refused with the file hint.
+                        rows.extend(stored.into_iter().map(|e| self.row_of(e)));
+                        continue;
+                    };
+                    for (n, item) in items.into_iter().enumerate() {
+                        let base = stored
+                            .iter()
+                            .find(|e| e.meta.list_index == Some(n))
+                            .or(stored.get(n));
+                        let saved = saved.get(n).cloned().map(Value::String);
+                        let draft = Some(Value::String(item));
+                        let mut meta = base
+                            .map_or_else(|| member_meta(&header.meta, Some(n)), |e| e.meta.clone());
+                        meta.list_index = Some(n);
+                        if meta.collection.is_none() {
+                            meta.collection = header.collection().map(str::to_owned);
+                        }
+                        rows.push(SettingsRow {
+                            key: format!("{child_prefix}{n}"),
+                            shape: ConfigRowKind::ListEntry,
+                            changed: header.changed && saved != draft,
+                            added: header.changed && saved.is_none(),
+                            saved,
+                            draft,
+                            effective: None,
+                            provenance: "project".into(),
+                            settable: base.map_or(header.meta.capabilities.add_member, |e| {
+                                e.settable || e.meta.capabilities.set
+                            }),
+                            meta,
+                        });
+                    }
+                }
+                _ => rows.push(header),
+            }
+        }
+        rows
+    }
+
+    /// The selected row, with the cursor clamped to the visible rows.
+    pub fn selected_setting(&self) -> Option<SettingsRow> {
+        let rows = self.settings_rows();
+        let at = self.settings_cursor.min(rows.len().saturating_sub(1));
+        rows.into_iter().nth(at)
+    }
+
+    /// Whether the row's value may be set or edited here.
+    pub fn can_set(&self, row: &SettingsRow) -> bool {
+        self.may_edit_config() && (row.settable || row.meta.capabilities.set)
+    }
+
+    /// Whether a member or entry may be added from this row.
+    pub fn can_add(&self, row: &SettingsRow) -> bool {
+        self.may_edit_config() && row.meta.capabilities.add_member
+    }
+
+    /// Whether `u` does something on this row: cancel a staged change,
+    /// remove a list entry, or remove the project's own override. An
+    /// inherited-only value can never be erased from here.
+    pub fn can_remove(&self, row: &SettingsRow) -> bool {
+        if !self.may_edit_config() {
+            return false;
+        }
+        match row.shape {
+            ConfigRowKind::ListEntry => row.meta.capabilities.remove_override || self.can_set(row),
+            ConfigRowKind::ListHeader { .. } => {
+                row.meta.capabilities.remove_override || (row.changed && row.saved.is_none())
+            }
+            ConfigRowKind::MapHeader { .. } => {
+                row.meta.capabilities.remove_override
+                    || (row.saved.is_none() && row.changed && row.meta.capabilities.add_member)
+            }
+            ConfigRowKind::ObjectHeader => false,
+            ConfigRowKind::Scalar | ConfigRowKind::MapEntry => {
+                if row.shape == ConfigRowKind::MapEntry
+                    && row
+                        .collection()
+                        .is_some_and(|parent| matches!(self.staged_config(parent), Some(None)))
+                {
+                    return matches!(self.staged_config(&row.key), Some(Some(_)));
+                }
+                row.changed
+                    || (row.saved.is_some()
+                        && (row.meta.capabilities.remove_override || row.settable))
+            }
+        }
+    }
+
+    fn focus_setting(&mut self, key: &str) {
+        if let Some(at) = self.settings_rows().iter().position(|r| r.key == key) {
+            self.settings_cursor = at;
+        }
+    }
+
+    fn restore_setting_focus(&mut self, key: Option<&str>) {
+        let rows = self.settings_rows();
+        self.settings_cursor = key
+            .and_then(|key| rows.iter().position(|row| row.key == key))
+            .unwrap_or(self.settings_cursor.min(rows.len().saturating_sub(1)));
+        self.settings_inspector.offset.set(0);
+    }
+
+    /// Why the row offers nothing for the key just pressed, in Layer 2's
+    /// words where it gave them.
+    fn explain(&mut self, row: &SettingsRow) {
+        let file = row
+            .meta
+            .file_target
+            .as_ref()
+            .map(|t| format!("Edit `{}` in {}.", t.json_key, t.path));
+        self.notice = Some(match (&row.meta.reason, file) {
+            (Some(reason), Some(file)) => format!("{reason} {file}"),
+            (Some(reason), None) => reason.clone(),
+            (None, Some(file)) => file,
+            (None, None) if !self.may_edit_config() => {
+                "Project settings are read-only here.".to_string()
+            }
+            (None, None) if row.saved.is_none() && !row.changed => format!(
+                "{} is inherited from {}; there is no project value to change or remove.",
+                row.key, row.provenance
+            ),
+            (None, None) => format!("{} cannot be changed from this editor.", row.key),
+        });
+    }
+
+    /// The header row of collection `collection`.
+    fn header_row(rows: &[SettingsRow], collection: &str) -> Option<SettingsRow> {
+        rows.iter()
+            .find(|r| r.shape.is_header() && r.collection() == Some(collection))
+            .cloned()
+    }
+
+    /// Stage the complete project array. Removing the last entry keeps an
+    /// explicit empty list; only the header's inherit action unsets it.
+    fn stage_list(&mut self, list: &str, items: Vec<String>, saved: Option<&Value>) {
+        let change = CandidateConfigChange::set_list(list, &ConfigListEdit::whole(items));
+        stage_config_change(&mut self.draft.config, change, saved);
+        self.touched();
+    }
+
+    /// Coalesce a leaf/header edit against the current draft. A removed map
+    /// starts with no local members, so recreating an original member is a
+    /// real Set until the entire original map has been restored.
+    fn stage_setting_change(&mut self, change: CandidateConfigChange) {
+        let rows = self.settings_rows();
+        let parent = rows.iter().find(|row| match &row.shape {
+            ConfigRowKind::MapHeader { child_prefix } => change.key().starts_with(child_prefix),
+            _ => false,
+        });
+        let parent_removed =
+            parent.is_some_and(|row| matches!(self.staged_config(&row.key), Some(None)));
+        let saved = if parent_removed {
+            None
+        } else {
+            rows.iter()
+                .find(|row| row.key == change.key())
+                .and_then(|row| row.saved.as_ref())
+        };
+        stage_config_change(&mut self.draft.config, change, saved);
+        if let Some(parent) = parent.filter(|_| parent_removed) {
+            if self
+                .settings_rows()
+                .iter()
+                .any(|row| row.key == parent.key && row.draft == row.saved)
+            {
+                let prefix = format!("{}.", parent.key);
+                self.draft.config.retain(|change| {
+                    change.key() != parent.key && !change.key().starts_with(&prefix)
+                });
+            }
+        }
+        self.touched();
+    }
+
+    /// Ctrl+N: add a member to a map, or append an entry to a list.
+    fn start_add(&mut self, row: &SettingsRow) {
+        let rows = self.settings_rows();
+        let header = row
+            .collection()
+            .and_then(|c| Self::header_row(&rows, c))
+            .unwrap_or_else(|| row.clone());
+        if !self.can_add(&header) {
+            return self.explain(&header);
+        }
+        let Some(collection) = header.collection().map(str::to_owned) else {
+            return self.explain(&header);
+        };
+        self.notice = None;
+        self.text = match header.shape {
+            ConfigRowKind::MapHeader { .. } => Some((
+                TextTarget::NewMember { header: collection },
+                TextEdit::new(false),
+            )),
+            ConfigRowKind::ListHeader { .. } => Some((
+                TextTarget::ListEntry {
+                    list: collection,
+                    index: None,
+                },
+                TextEdit::new(false),
+            )),
+            _ => return self.explain(&header),
+        };
+    }
+
+    /// Enter/e: edit the selected row, or add where the row is a header.
+    fn start_edit(&mut self, row: &SettingsRow) {
+        match row.shape {
+            ConfigRowKind::MapHeader { .. } | ConfigRowKind::ListHeader { .. } => {
+                self.start_add(row)
+            }
+            ConfigRowKind::ObjectHeader => self.explain(row),
+            ConfigRowKind::ListEntry => {
+                let (Some(list), Some(index)) = (row.collection(), row.meta.list_index) else {
+                    return self.explain(row);
+                };
+                if !self.can_set(row) {
+                    return self.explain(row);
+                }
+                let mut edit = TextEdit::new(false);
+                edit.set_text(&config_edit::escape_entry(
+                    row.draft
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                ));
+                edit.move_end();
+                self.notice = None;
+                self.text = Some((
+                    TextTarget::ListEntry {
+                        list: list.to_owned(),
+                        index: Some(index),
+                    },
+                    edit,
+                ));
+            }
+            ConfigRowKind::Scalar | ConfigRowKind::MapEntry => {
+                if !self.can_set(row) {
+                    return self.explain(row);
+                }
+                // An inherited-only member starts its explicit project
+                // override from the value it inherits.
+                let seed = match (
+                    &row.draft,
+                    row.shape == ConfigRowKind::MapEntry && !row.changed,
+                ) {
+                    (None, true) => row.effective.as_ref(),
+                    _ => row.draft.as_ref(),
+                };
+                let mut edit = TextEdit::new(false);
+                edit.set_text(&config_edit::seed_text(&row.key, seed));
+                edit.move_end();
+                self.notice = None;
+                self.text = Some((TextTarget::Config(row.key.clone()), edit));
+            }
+        }
+    }
+
+    /// u/Delete: cancel a staged change, remove a list entry, or remove the
+    /// project's override of the row.
+    fn remove_setting(&mut self, row: &SettingsRow) {
+        if !self.can_remove(row) {
+            return self.explain(row);
+        }
+        match row.shape {
+            ConfigRowKind::ListEntry => {
+                let rows = self.settings_rows();
+                let (Some(list), Some(index)) = (row.collection(), row.meta.list_index) else {
+                    return self.explain(row);
+                };
+                let Some(header) = Self::header_row(&rows, list) else {
+                    return self.explain(row);
+                };
+                match ConfigListEdit::remove(header.draft.as_ref(), index) {
+                    Ok(edit) => self.stage_list(list, edit.items, header.saved.as_ref()),
+                    Err(error) => self.notice = Some(error.to_string()),
+                }
+            }
+            _ => {
+                let key = row
+                    .collection()
+                    .filter(|_| row.shape.is_header())
+                    .unwrap_or(&row.key);
+                if let ConfigRowKind::MapHeader { child_prefix } = &row.shape {
+                    // Removing the map override also cancels its pending
+                    // member edits; other settings remain in the draft.
+                    self.draft
+                        .config
+                        .retain(|change| !change.key().starts_with(child_prefix));
+                }
+                self.stage_setting_change(CandidateConfigChange::Unset {
+                    key: key.to_owned(),
+                });
+            }
+        }
+        let last = self.settings_rows().len().saturating_sub(1);
+        self.settings_cursor = self.settings_cursor.min(last);
+    }
+
+    /// Commit a settings input. `Ok(next)` closes the input or moves to the
+    /// next step; `Err` keeps the input with a corrective message.
+    fn commit_setting(
+        &mut self,
+        target: &TextTarget,
+        text: &str,
+    ) -> Result<Option<(TextTarget, TextEdit)>, String> {
+        let rows = self.settings_rows();
+        match target {
+            TextTarget::Config(key) => {
+                let change = match config_edit::parse_value(key, text) {
+                    Ok(ParsedEdit::Set(value)) => CandidateConfigChange::Set {
+                        key: key.clone(),
+                        value,
+                    },
+                    Ok(ParsedEdit::Unset) => CandidateConfigChange::Unset { key: key.clone() },
+                    Err(error) => {
+                        return Err(format!(
+                            "{error}. Correct the value using the format help, then press Enter; Esc cancels this edit."
+                        ))
+                    }
+                };
+                self.stage_setting_change(change);
+                Ok(None)
+            }
+            TextTarget::NewMember { header } => {
+                let noun = Self::header_row(&rows, header)
+                    .map(|h| config_edit::noun(&h.meta).to_owned())
+                    .unwrap_or_else(|| "value".into());
+                let name = text.trim();
+                if name.is_empty() {
+                    return Err(format!(
+                        "Type a name for the new entry under {header}, or press Esc to cancel."
+                    ));
+                }
+                let prefix = format!("{header}.");
+                let existing: Vec<&str> = rows
+                    .iter()
+                    .filter(|r| r.shape == ConfigRowKind::MapEntry)
+                    .filter_map(|r| r.key.strip_prefix(prefix.as_str()))
+                    .collect();
+                match fields::check_map_member(header, name, &existing) {
+                    Err(error) => Err(format!(
+                        "{error}. Choose another name ({}), or press Esc to cancel.",
+                        config_edit::member_name_format()
+                    )),
+                    Ok(MapMemberName::Existing { key }) => {
+                        let row = rows.iter().find(|r| r.key == key).cloned();
+                        self.focus_setting(&key);
+                        let Some(row) = row.filter(|r| self.can_set(r)) else {
+                            return Err(format!(
+                                "`{name}` already exists and cannot be changed here; press Esc to cancel."
+                            ));
+                        };
+                        self.start_edit(&row);
+                        self.notice = Some(format!(
+                            "`{name}` already exists{} — editing its {noun} instead of replacing it.",
+                            if row.saved.is_some() || row.added {
+                                String::new()
+                            } else {
+                                format!(" (inherited from {})", row.provenance)
+                            }
+                        ));
+                        Ok(self.text.take())
+                    }
+                    Ok(MapMemberName::New { key }) => Ok(Some((
+                        TextTarget::MemberValue {
+                            header: header.clone(),
+                            key,
+                        },
+                        TextEdit::new(false),
+                    ))),
+                }
+            }
+            TextTarget::MemberValue { key, .. } => {
+                if text.trim().is_empty() {
+                    return Err(format!("Type the value for {key}, or press Esc to cancel."));
+                }
+                let value = match config_edit::parse_value(key, text) {
+                    Ok(ParsedEdit::Set(value)) => value,
+                    Ok(ParsedEdit::Unset) => {
+                        return Err(
+                            "`null` would leave nothing to add; to store the text null, type [\"null\"]."
+                                .into(),
+                        )
+                    }
+                    Err(error) => {
+                        return Err(format!(
+                            "{error}. Correct the value, then press Enter; Esc cancels this addition."
+                        ))
+                    }
+                };
+                self.stage_setting_change(CandidateConfigChange::Set {
+                    key: key.clone(),
+                    value,
+                });
+                self.focus_setting(key);
+                Ok(None)
+            }
+            TextTarget::ListEntry { list, index } => {
+                let Some(header) = Self::header_row(&rows, list) else {
+                    return Err(format!("{list} is no longer listed; press Esc to cancel."));
+                };
+                let entry = config_edit::unescape_entry(text);
+                let edit = match index {
+                    None => ConfigListEdit::append(header.draft.as_ref(), &entry),
+                    Some(n) => ConfigListEdit::replace(header.draft.as_ref(), *n, &entry),
+                }
+                .map_err(|error| format!("{error}; press Esc to cancel."))?;
+                config_edit::check_list(list, &edit.items).map_err(|error| {
+                    format!("{error}. Correct the entry, then press Enter; Esc cancels this edit.")
+                })?;
+                let at = edit.pending.as_ref().map_or(0, |p| p.index);
+                self.stage_list(list, edit.items, header.saved.as_ref());
+                self.focus_setting(&format!("{list}.{at}"));
+                Ok(None)
+            }
+            TextTarget::Name | TextTarget::AddRepository => Ok(None),
+        }
+    }
+
+    /// The key line of the settings table for the current state, naming
+    /// only what the selected row allows.
+    pub fn settings_keys(&self) -> String {
+        match self.text.as_ref().map(|(target, _)| target) {
+            Some(TextTarget::NewMember { .. }) => {
+                return "Enter: next (value)   Esc: cancel adding".into()
+            }
+            Some(TextTarget::MemberValue { .. }) => {
+                return "Enter: add to draft   Esc: cancel adding".into()
+            }
+            Some(_) => return "Enter: keep in draft   Esc: cancel edit".into(),
+            None => {}
+        }
+        let mut keys = vec!["↑↓: select".to_string(), "Alt+PgUp/PgDn: inspect".into()];
+        if let Some(row) = self.selected_setting() {
+            let noun = config_edit::noun(&row.meta);
+            match row.shape {
+                ConfigRowKind::MapHeader { .. } | ConfigRowKind::ListHeader { .. } => {}
+                _ if self.can_set(&row) => keys.push("Enter/e: edit".into()),
+                _ => {}
+            }
+            if self.can_add(&row) {
+                keys.push(match row.shape {
+                    ConfigRowKind::ListHeader { .. } | ConfigRowKind::ListEntry => {
+                        format!("Ctrl+N: add {noun}")
+                    }
+                    _ => format!("Ctrl+N: add entry ({noun})"),
+                });
+            }
+            if self.can_remove(&row) {
+                keys.push(match row.shape {
+                    ConfigRowKind::ListEntry => "u: remove entry".to_string(),
+                    _ if row.changed && row.saved.is_none() => "u: cancel change".to_string(),
+                    ConfigRowKind::MapHeader { .. } | ConfigRowKind::ListHeader { .. } => {
+                        "u: remove override (inherit)".to_string()
+                    }
+                    _ => "u: inherit".to_string(),
+                });
+            }
+        }
+        if !self.read_only() {
+            keys.push("v: check".into());
+        }
+        keys.push("Esc: back".into());
+        keys.join("   ")
+    }
+
     /// Adapt the draft to the config-show table. Effective values describe
     /// the saved configuration until the whole candidate is committed.
     pub fn config_table(&self) -> super::ConfigShowState {
-        use crate::data::config::{
-            fields,
-            show::{ConfigRowKind, ConfigShowRow},
-        };
+        use crate::data::config::show::ConfigShowRow;
+        let pending = self.settings_pending();
         let rows = self
-            .baseline
-            .config
-            .iter()
-            .map(|entry| {
-                let hint = fields::resolve(&entry.key).ok().map(|r| {
-                    format!(
-                        "{} · {}",
-                        crate::command::commands::config::value_hint(r.key)
-                            .unwrap_or_else(|| r.key.kind.describe()),
-                        r.key.doc
-                    )
+            .settings_rows()
+            .into_iter()
+            .map(|row| {
+                let hint = fields::resolve(&row.key).ok().map(|r| {
+                    let format = crate::command::commands::config::value_hint(r.key)
+                        .unwrap_or_else(|| r.key.kind.describe());
+                    match &row.meta.format_help {
+                        Some(help) => format!("{help} · {}", r.key.doc),
+                        None => format!("{format} · {}", r.key.doc),
+                    }
                 });
-                let draft = match self.staged_config(&entry.key) {
-                    Some(Some(value)) => format!("{} *", display_value(value)),
-                    Some(None) => "(inherit) *".into(),
-                    None => entry
-                        .project_value
-                        .as_ref()
-                        .map(display_value)
-                        .unwrap_or_default(),
+                let mark = if row.changed { " *" } else { "" };
+                let draft = match (&row.shape, row.changed, &row.draft) {
+                    (_, true, None) => "(inherit) *".to_string(),
+                    (ConfigRowKind::ListHeader { .. }, _, None) => "not set (inherits)".into(),
+                    (ConfigRowKind::ListHeader { .. }, _, Some(value)) => {
+                        match value.as_array().map(Vec::len) {
+                            Some(0) => format!("empty list{mark}"),
+                            Some(1) => format!("1 entry{mark}"),
+                            Some(n) => format!("{n} entries{mark}"),
+                            None => format!("{}{mark}", display_value(value)),
+                        }
+                    }
+                    (ConfigRowKind::MapHeader { .. }, _, Some(Value::Object(members))) => {
+                        format!("{} local members{mark}", members.len())
+                    }
+                    (ConfigRowKind::MapHeader { .. }, _, None) => "not set (inherits)".into(),
+                    (_, _, Some(value)) => format!("{}{mark}", display_value(value)),
+                    (_, _, None) => String::new(),
                 };
+                let source = if row.added {
+                    "new".to_string()
+                } else if pending && row.meta.context_dependent {
+                    format!("{} · pending", row.provenance)
+                } else {
+                    row.provenance.clone()
+                };
+                let actionable = self.can_set(&row) || self.can_add(&row) || self.can_remove(&row);
                 ConfigShowRow {
-                    field: entry.key.clone(),
-                    global: entry.provenance.clone(),
+                    field: row.key.clone(),
+                    global: source,
                     repo: draft,
                     project: String::new(),
-                    effective: entry
-                        .effective_value
+                    effective: row
+                        .effective
                         .as_ref()
                         .map(display_value)
                         .unwrap_or_default(),
-                    read_only: !entry.settable || !self.may_edit_config(),
+                    read_only: !actionable,
                     global_writable: false,
-                    repo_writable: entry.settable && self.may_edit_config(),
-                    project_writable: entry.settable && self.may_edit_config(),
+                    repo_writable: self.can_set(&row),
+                    project_writable: self.can_set(&row),
                     value_hint: hint,
-                    shape: ConfigRowKind::Scalar,
+                    shape: row.shape,
+                    typed: Default::default(),
+                    meta: row.meta,
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
         let mut editor = TextEdit::new(false);
-        if let Some((TextTarget::Config(_), edit)) = &self.text {
+        let mut new_entry = None;
+        let mut editing = false;
+        if let Some((target, edit)) = &self.text {
             editor.set_text(&edit.text);
             editor.cursor = edit.cursor;
+            editing = true;
+            new_entry = match target {
+                TextTarget::NewMember { .. } => Some(super::NewMapEntryPhase::Key),
+                TextTarget::MemberValue { header, key } => Some(super::NewMapEntryPhase::Value {
+                    key: key
+                        .strip_prefix(&format!("{header}."))
+                        .unwrap_or(key)
+                        .to_owned(),
+                }),
+                TextTarget::ListEntry { index: None, .. } => {
+                    Some(super::NewMapEntryPhase::ListEntry)
+                }
+                _ => None,
+            };
         }
+        let selected = self.settings_cursor.min(rows.len().saturating_sub(1));
         super::ConfigShowState {
             rows,
-            selected: self.settings_cursor,
-            editing: self.text.is_some(),
+            selected,
+            editing,
             edit_column: 1,
             editor,
-            new_entry: None,
-            error: self.notice.clone(),
+            new_entry,
+            // After a refused save against a newer revision the saved values
+            // shown are the refreshed baseline's, not the draft's opening one.
+            error: self.notice.clone().or_else(|| {
+                self.stale.then(|| {
+                    "This project changed since you opened it: saved values are the latest version's. \
+                     Your draft is kept; review it (r in Review and save) before saving."
+                        .to_string()
+                })
+            }),
+            context_pending: pending,
+            key_hints: Some(self.settings_keys()),
+            inspector: Default::default(),
         }
     }
 
     // ── Keys ────────────────────────────────────────────────────────────
 
     pub fn key(&mut self, key: KeyEvent) -> EditorAction {
+        if self.screen == Screen::Settings
+            && self.text.is_none()
+            && !self.confirm_discard
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+        {
+            self.settings_inspector.page(key.code == KeyCode::PageDown);
+            return EditorAction::None;
+        }
         if self.confirm_discard {
             return match key.code {
                 KeyCode::Char('d') | KeyCode::Char('D') => EditorAction::Close,
@@ -419,12 +1202,14 @@ impl ProjectEditor {
                 return EditorAction::None;
             }
             KeyCode::PageUp if self.screen == Screen::Settings => {
+                self.settings_inspector.offset.set(0);
                 self.settings_cursor = self.settings_cursor.saturating_sub(10);
                 return EditorAction::None;
             }
             KeyCode::PageDown if self.screen == Screen::Settings => {
+                self.settings_inspector.offset.set(0);
                 self.settings_cursor =
-                    (self.settings_cursor + 10).min(self.baseline.config.len().saturating_sub(1));
+                    (self.settings_cursor + 10).min(self.settings_rows().len().saturating_sub(1));
                 return EditorAction::None;
             }
             KeyCode::PageUp => {
@@ -474,7 +1259,13 @@ impl ProjectEditor {
                 let section = sections[self.overview_cursor.min(sections.len() - 1)];
                 self.screen = section.screen();
                 self.scroll = 0;
-                if section == Section::Review {
+                // Opening settings after the draft changed the setup source or
+                // primary asks Layer 2 to recompute their applicability.
+                if section == Section::Review
+                    || (section == Section::Settings
+                        && self.settings_pending()
+                        && !self.read_only())
+                {
                     EditorAction::Preview
                 } else {
                     EditorAction::None
@@ -594,40 +1385,43 @@ impl ProjectEditor {
     }
 
     fn settings_key(&mut self, key: KeyEvent) -> EditorAction {
-        let count = self.baseline.config.len();
+        self.settings_inspector.offset.set(0);
+        let count = self.settings_rows().len();
+        let last = count.saturating_sub(1);
+        self.settings_cursor = self.settings_cursor.min(last);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Esc => self.back(),
             KeyCode::Up => self.settings_cursor = self.settings_cursor.saturating_sub(1),
-            KeyCode::Down => {
-                self.settings_cursor = (self.settings_cursor + 1).min(count.saturating_sub(1))
-            }
-            _ if !self.may_edit_config() => {}
-            KeyCode::Enter | KeyCode::Char('e') => {
-                if let Some(entry) = self.baseline.config.get(self.settings_cursor) {
-                    if entry.settable {
-                        let current = match self.staged_config(&entry.key) {
-                            Some(v) => v.cloned(),
-                            None => entry.project_value.clone(),
-                        };
-                        self.notice = None;
-                        let mut edit = TextEdit::new(false);
-                        edit.set_text(&current.map(|v| display_value(&v)).unwrap_or_default());
-                        edit.move_end();
-                        self.text = Some((TextTarget::Config(entry.key.clone()), edit));
+            KeyCode::Down => self.settings_cursor = (self.settings_cursor + 1).min(last),
+            KeyCode::Home => self.settings_cursor = 0,
+            KeyCode::End => self.settings_cursor = last,
+            // Recompute context-dependent help for the draft's setup source
+            // and primary (the preview writes nothing).
+            KeyCode::Char('v') if !ctrl && !self.read_only() => return EditorAction::Preview,
+            _ if !self.may_edit_config() => {
+                if let Some(row) = self.selected_setting() {
+                    if matches!(
+                        key.code,
+                        KeyCode::Enter | KeyCode::Char('e') | KeyCode::Char('u')
+                    ) {
+                        self.explain(&row);
                     }
                 }
             }
-            KeyCode::Char('u') | KeyCode::Delete => {
-                if let Some(entry) = self.baseline.config.get(self.settings_cursor).cloned() {
-                    if entry.settable {
-                        self.draft.config.retain(|c| c.key() != entry.key);
-                        if entry.project_value.is_some() {
-                            self.draft
-                                .config
-                                .push(CandidateConfigChange::Unset { key: entry.key });
-                        }
-                        self.touched();
-                    }
+            KeyCode::Char('n') if ctrl => {
+                if let Some(row) = self.selected_setting() {
+                    self.start_add(&row);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('e') if !ctrl => {
+                if let Some(row) = self.selected_setting() {
+                    self.start_edit(&row);
+                }
+            }
+            KeyCode::Char('u') | KeyCode::Delete if !ctrl => {
+                if let Some(row) = self.selected_setting() {
+                    self.remove_setting(&row);
                 }
             }
             _ => {}
@@ -700,6 +1494,7 @@ impl ProjectEditor {
     fn text_key(&mut self, key: KeyEvent) -> EditorAction {
         let (target, edit) = self.text.as_mut().unwrap();
         match key.code {
+            // Cancels only this input; the rest of the draft is kept.
             KeyCode::Esc => {
                 self.text = None;
                 self.notice = None;
@@ -707,17 +1502,17 @@ impl ProjectEditor {
             KeyCode::Enter => {
                 let value = edit.text.clone();
                 let target = target.clone();
-                if let TextTarget::Config(ref field) = target {
-                    use crate::data::config::fields;
-                    let result = fields::resolve(field)
-                        .and_then(|r| fields::parse_input(r.key, value.trim()));
-                    if let Err(error) = result {
-                        self.notice = Some(format!("{error}. Correct the value using the format help, then press Enter; Esc cancels this edit."));
-                        return EditorAction::None;
+                match target {
+                    TextTarget::Name | TextTarget::AddRepository => {
+                        self.text = None;
+                        self.commit_text(target, value);
                     }
+                    _ => match self.commit_setting(&target, &value) {
+                        Ok(next) => self.text = next,
+                        // Invalid input keeps its text and says how to fix it.
+                        Err(message) => self.notice = Some(message),
+                    },
                 }
-                self.text = None;
-                self.commit_text(target, value);
             }
             KeyCode::Char(c)
                 if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
@@ -752,22 +1547,8 @@ impl ProjectEditor {
                     },
                 });
             }
-            TextTarget::Config(key) => {
-                self.draft.config.retain(|c| c.key() != key);
-                let base = self
-                    .baseline
-                    .config
-                    .iter()
-                    .find(|e| e.key == key)
-                    .and_then(|e| e.project_value.clone());
-                let value = serde_json::Value::String(value.trim().to_string());
-                // Typing back the stored value stages nothing.
-                if base.as_ref() != Some(&value) {
-                    self.draft
-                        .config
-                        .push(CandidateConfigChange::Set { key, value });
-                }
-            }
+            // Settings inputs are committed by `commit_setting`.
+            _ => return,
         }
         self.touched();
     }

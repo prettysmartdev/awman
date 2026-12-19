@@ -1126,44 +1126,15 @@ impl App {
                         editor: TextEdit::new(false),
                         new_entry: None,
                         error: None,
+                        context_pending: false,
+                        key_hints: None,
+                        inspector: Default::default(),
                     };
                     // A rejected edit reopens in edit mode with the typed
                     // value preserved and the reason displayed, so the user
                     // corrects it instead of retyping from scratch.
                     if let Some(rej) = rejected {
-                        use crate::command::commands::config::ConfigRowKind;
-                        let existing = state.rows.iter().position(|r| r.field == rej.field);
-                        let new_member = state.rows.iter().enumerate().find_map(|(index, row)| {
-                            let member = rej.field.strip_prefix(row.shape.child_prefix()?)?;
-                            if member.is_empty() {
-                                return None;
-                            }
-                            let phase = match row.shape {
-                                ConfigRowKind::MapHeader { .. } => {
-                                    crate::frontend::tui::dialogs::NewMapEntryPhase::Value {
-                                        key: member.to_string(),
-                                    }
-                                }
-                                ConfigRowKind::ListHeader { .. } => {
-                                    crate::frontend::tui::dialogs::NewMapEntryPhase::ListEntry
-                                }
-                                _ => return None,
-                            };
-                            Some((index, phase))
-                        });
-                        if let Some(index) =
-                            existing.or_else(|| new_member.as_ref().map(|(i, _)| *i))
-                        {
-                            state.selected = index;
-                            state.error = Some(rej.reason);
-                            state.editing = true;
-                            state.edit_column = if rej.global { 0 } else { 1 };
-                            state.editor.set_text(&rej.value);
-                            // A rejected Ctrl+N member has no row yet.
-                            if existing.is_none() {
-                                state.new_entry = new_member.map(|(_, phase)| phase);
-                            }
-                        }
+                        crate::frontend::tui::dialogs::reopen_rejected_config_edit(&mut state, rej);
                     }
                     Dialog::ConfigShow(state)
                 }

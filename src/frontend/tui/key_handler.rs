@@ -74,6 +74,15 @@ pub(super) fn focus_context(app: &App) -> FocusContext {
 /// keymap because they depend on *which* dialog is open, which the keymap's
 /// `FocusContext::Dialog` does not distinguish.
 fn intercept_dialog_keys(app: &mut App, key: crossterm::event::KeyEvent) -> bool {
+    if let Some(Dialog::ConfigShow(state)) = &mut app.active_dialog {
+        if !state.editing
+            && key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+        {
+            state.inspector.page(key.code == KeyCode::PageDown);
+            return true;
+        }
+    }
     // Workflow controls have priority over local panels too. The generic
     // keymap routes Ctrl-W to the active command once these panels yield it.
     if key.code == KeyCode::Char('w')

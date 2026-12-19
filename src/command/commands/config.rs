@@ -26,7 +26,9 @@ use crate::command::commands::Command;
 use crate::command::dispatch::BuildContext;
 use crate::command::error::CommandError;
 use crate::command::project::actions::shell_quote;
-use crate::data::config::config_json::{config_field_value, remove_config_field, set_config_field};
+use crate::data::config::config_json::{
+    config_field_json, config_field_value, remove_config_field, set_config_field,
+};
 use crate::data::config::effective::{mask, Layer};
 use crate::data::config::fields::{self, ConfigKey, KeyError, KeyScope, ValueKind, CONFIG_KEYS};
 use crate::data::config::file::{global_config_path, repo_config_path, ConfigFile, FileKind};
@@ -35,6 +37,10 @@ use crate::data::session::Session;
 
 pub use live::{DaemonReloader, LiveApply, LocalDaemons, ReloadReply, RunningDaemon};
 
+use crate::data::config::show::{
+    ConfigDisposition, ConfigEditValue, ConfigFileTarget, ConfigRowCapabilities, ConfigRowMeta,
+    ConfigScopeDocs, ConfigScopeValues,
+};
 pub use crate::data::config::show::{ConfigEditRequest, ConfigRowKind};
 
 /// What kind of value a row holds, for rendering and editing widgets.
@@ -155,6 +161,8 @@ pub struct ConfigFieldRow {
     pub repo_writable: bool,
     pub value_hint: Option<String>,
     pub shape: ConfigRowKind,
+    pub typed: ConfigScopeValues,
+    pub meta: ConfigRowMeta,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -188,6 +196,7 @@ pub struct ConfigSetOutcome {
 /// An edit that failed validation or could not be written.
 #[derive(Debug, Clone)]
 pub struct ConfigEditRejection {
+    pub edit: ConfigEditValue,
     pub field: String,
     pub value: String,
     pub global: bool,
@@ -292,7 +301,10 @@ pub(crate) fn value_hint(key: &ConfigKey) -> Option<String> {
         ValueKind::Bool => "true | false".into(),
         ValueKind::Duration => "e.g. 30s, 15m".into(),
         ValueKind::Size => "e.g. 512MiB, 4GiB".into(),
-        ValueKind::StringList | ValueKind::IntList => "comma-separated list".into(),
+        ValueKind::StringList => {
+            "comma-separated list or JSON array of strings (preserves commas and quotes)".into()
+        }
+        ValueKind::IntList => "comma-separated list".into(),
         ValueKind::StringMap => "k=v,k2=v2".into(),
         ValueKind::Object => "edit in the config file".into(),
         _ => return None,
@@ -316,12 +328,29 @@ fn row(
     docs: &ConfigDocs<'_>,
     shape: ConfigRowKind,
 ) -> ConfigFieldRow {
+    let typed = ConfigScopeValues::for_key(
+        key,
+        &path,
+        &ConfigScopeDocs {
+            global: Some(docs.global),
+            project: docs.project,
+            repo: Some(docs.repo),
+            effective: Some(docs.effective),
+        },
+    );
+    let mut meta = scope_disposition(key, &path, &shape, &typed);
+    if key.sensitive {
+        // Presence can enable explicit removal without projecting the secret
+        // (or a masked placeholder) as editable data.
+        meta.capabilities.remove_override = [Some(docs.global), docs.project, Some(docs.repo)]
+            .into_iter()
+            .flatten()
+            .any(|doc| config_field_json(doc, &path).is_some());
+    }
     let (global_writable, repo_writable) = writability(key);
     ConfigFieldRow {
         project_value: docs.project.and_then(|doc| display(doc, &path, key)),
-        project_writable: key.kind != ValueKind::Object
-            && FileKind::Project.admits(key.scope)
-            && key.scope != KeyScope::ProjectMeta,
+        project_writable: meta.capabilities.set && fields::is_project_setting(key),
         global_value: display(docs.global, &path, key),
         repo_value: display(docs.repo, &path, key),
         task_value: None,
@@ -331,11 +360,13 @@ fn row(
         type_name: key.kind.describe(),
         kind: ConfigFieldKind::of(key.kind),
         sensitive: key.sensitive,
-        read_only: key.kind == ValueKind::Object,
-        global_writable,
-        repo_writable,
+        read_only: !meta.capabilities.set,
+        global_writable: global_writable && meta.capabilities.set,
+        repo_writable: repo_writable && meta.capabilities.set,
         value_hint: value_hint(key),
         shape,
+        typed,
+        meta,
         field: path,
     }
 }
@@ -361,59 +392,199 @@ fn names_at(docs: &[&serde_json::Value], map_path: &str) -> Vec<String> {
     names
 }
 
-/// One row per key, in key-table order. A map whose members are leaves
-/// (`agents.flags.*`) gets a header row and one row per name present in any
-/// file; a map of objects (`workServers.*.url`) gets one row per name and leaf.
+/// Shared schema-based presentation policy; project context refines this below.
+fn scope_disposition(
+    key: &ConfigKey,
+    path: &str,
+    shape: &ConfigRowKind,
+    typed: &ConfigScopeValues,
+) -> ConfigRowMeta {
+    let mut meta = ConfigRowMeta {
+        format_help: value_hint(key),
+        capabilities: ConfigRowCapabilities {
+            set: !shape.is_header() && key.kind != ValueKind::Object,
+            add_member: matches!(
+                shape,
+                ConfigRowKind::MapHeader { .. }
+                    | ConfigRowKind::MapEntry
+                    | ConfigRowKind::ListHeader { .. }
+                    | ConfigRowKind::ListEntry
+            ),
+            remove_override: key.kind != ValueKind::Object
+                && !matches!(shape, ConfigRowKind::MapHeader { .. })
+                && (typed.global.is_some() || typed.repo.is_some() || typed.project.is_some()),
+        },
+        ..Default::default()
+    };
+    if let Some(header) = fields::header_path(key) {
+        meta.collection = Some(header.to_string());
+    }
+    meta.member_noun = match fields::header_path(key) {
+        Some("agents.flags") => Some("flags".into()),
+        Some("workflows.dynamic.agentsToModels") => Some("models".into()),
+        Some("workflows.dynamic.guidance") => Some("instruction".into()),
+        Some("overlays") => Some("overlay".into()),
+        _ => None,
+    };
+    if key.kind == ValueKind::Object {
+        meta.disposition = ConfigDisposition::FileOnly;
+        meta.reason = Some(
+            "Edit this object in the config file; inline object editing is unavailable.".into(),
+        );
+    } else if meta.collection.is_some() {
+        meta.disposition = ConfigDisposition::Collection;
+    }
+    if fields::key_shape(key) == fields::KeyShape::List {
+        meta.format_help = Some("One entry is one string, preserved verbatim; use the entry editor or a JSON array for the whole list.".into());
+        meta.help = Some(format!("Additive list: an empty local list does not suppress inherited entries. Remove override / inherit unsets the local list.{}",
+            if path.starts_with("workflows.dynamic.guidance") { " Guidance permits at most 50 effective instructions, each non-blank and at most 1,000 characters." } else { "" }));
+    } else if fields::key_shape(key) == fields::KeyShape::MapMember {
+        meta.help = Some("Named maps are replaced as a whole by a higher file layer. An empty local map remains an explicit override.".into());
+    }
+    meta
+}
+
+/// Rows in catalogue order. Collections retain an entry point even when empty.
+/// List entry positions belong independently to each scope, never to the merged list.
 pub fn collect_config_rows(docs: &ConfigDocs<'_>) -> Vec<ConfigFieldRow> {
     let mut rows = Vec::new();
+    let mut documents = vec![docs.global];
+    documents.extend(docs.project);
+    documents.extend([docs.repo, docs.effective]);
     for key in CONFIG_KEYS {
-        // The enclosing StringMap row displays these values. The leaf row
-        // gives `config set workServers.x.labels.pool value` a scalar type.
-        if key.scope == KeyScope::ProjectMeta || key.path == "workServers.*.labels.*" {
+        use fields::KeyShape;
+        let shape = fields::key_shape(key);
+        if key.scope == KeyScope::ProjectMeta || shape == KeyShape::Hidden {
             continue;
         }
-        let Some(star) = key.path.find('*') else {
-            rows.push(row(key.path.to_string(), key, docs, ConfigRowKind::Scalar));
-            continue;
-        };
-        let map_path = key.path[..star].trim_end_matches('.');
-        let mut documents = vec![docs.global];
-        documents.extend(docs.project);
-        documents.extend([docs.repo, docs.effective]);
-        let names = names_at(&documents, map_path);
-        if key.path.ends_with(".*") {
-            let prefix: &'static str = &key.path[..key.path.len() - 1];
-            let mut header = row(
-                map_path.to_string(),
-                key,
-                docs,
-                ConfigRowKind::MapHeader {
-                    child_prefix: prefix.to_owned(),
-                },
-            );
-            header.global_value = None;
-            header.project_value = None;
-            header.repo_value = None;
-            header.effective_value = None;
-            header.kind = ConfigFieldKind::String;
-            header.read_only = true;
-            rows.push(header);
-            for name in names {
-                rows.push(row(
-                    format!("{prefix}{name}"),
+        match shape {
+            KeyShape::List => {
+                let header = row(
+                    key.path.into(),
                     key,
                     docs,
-                    ConfigRowKind::MapEntry,
-                ));
+                    ConfigRowKind::ListHeader {
+                        child_prefix: format!("{}.", key.path),
+                    },
+                );
+                let count = header.typed.list_rows();
+                rows.push(header.clone());
+                for index in 0..count {
+                    let mut entry = header.clone();
+                    entry.field = format!("{}.{index}", key.path);
+                    entry.shape = ConfigRowKind::ListEntry;
+                    entry.typed = header.typed.list_entry(index);
+                    let text = |v: &Option<serde_json::Value>| {
+                        v.as_ref().and_then(|v| v.as_str()).map(str::to_owned)
+                    };
+                    entry.global_value = text(&entry.typed.global);
+                    entry.project_value = text(&entry.typed.project);
+                    entry.repo_value = text(&entry.typed.repo);
+                    entry.effective_value = None;
+                    entry.meta.list_index = Some(index);
+                    entry.meta.capabilities.set = true;
+                    entry.meta.capabilities.remove_override = true;
+                    entry.read_only = false;
+                    let (global, repo) = writability(key);
+                    entry.global_writable = global;
+                    entry.repo_writable = repo;
+                    entry.project_writable = fields::is_project_setting(key);
+                    rows.push(entry);
+                }
             }
-        } else {
-            for name in names {
-                let path = key.path.replacen('*', &name, 1);
-                rows.push(row(path, key, docs, ConfigRowKind::Scalar));
+            KeyShape::MapMember | KeyShape::ObjectMember => {
+                let path = fields::header_path(key).expect("collection header");
+                let header = fields::resolve_header(path).expect("schema header");
+                let mut header_row =
+                    row(path.into(), key, docs, ConfigRowKind::for_header(&header));
+                if shape == KeyShape::MapMember {
+                    header_row.global_value = None;
+                    header_row.project_value = None;
+                    header_row.repo_value = None;
+                    header_row.effective_value = None;
+                    header_row.typed = Default::default();
+                }
+                rows.push(header_row);
+                for name in names_at(&documents, path) {
+                    rows.push(row(
+                        format!("{path}.{name}"),
+                        key,
+                        docs,
+                        ConfigRowKind::for_leaf(key),
+                    ));
+                }
             }
+            KeyShape::NestedLeaf => {
+                if let Some(path) = fields::nested_file_header(key) {
+                    if !rows
+                        .iter()
+                        .any(|existing: &ConfigFieldRow| existing.field == path)
+                    {
+                        let mut header = row(path.into(), key, docs, ConfigRowKind::ObjectHeader);
+                        header.typed = Default::default();
+                        header.global_value = None;
+                        header.project_value = None;
+                        header.repo_value = None;
+                        header.effective_value = None;
+                        header.type_name = "object".into();
+                        header.value_hint = None;
+                        header.meta.format_help = None;
+                        header.read_only = true;
+                        header.global_writable = false;
+                        header.repo_writable = false;
+                        header.project_writable = false;
+                        header.meta.disposition = ConfigDisposition::FileOnly;
+                        header.meta.capabilities = Default::default();
+                        header.meta.reason = Some("Add named agent override objects in the config file; existing leaf values can be edited inline.".into());
+                        rows.push(header);
+                    }
+                }
+                fn expand(pattern: &str, docs: &[&serde_json::Value]) -> Vec<String> {
+                    let Some(star) = pattern.find('*') else {
+                        return vec![pattern.into()];
+                    };
+                    let prefix = pattern[..star].trim_end_matches('.');
+                    names_at(docs, prefix)
+                        .into_iter()
+                        .flat_map(|name| expand(&pattern.replacen('*', &name, 1), docs))
+                        .collect()
+                }
+                for path in expand(key.path, &documents) {
+                    rows.push(row(path, key, docs, ConfigRowKind::Scalar));
+                }
+            }
+            _ => rows.push(row(
+                key.path.into(),
+                key,
+                docs,
+                ConfigRowKind::for_leaf(key),
+            )),
         }
     }
     rows
+}
+
+fn scope_file_targets(rows: &mut [ConfigFieldRow], session: &Session) {
+    let global = global_config_path(session.env()).ok();
+    let repo = repo_config_path(session.git_root());
+    for row in rows
+        .iter_mut()
+        .filter(|r| r.meta.disposition == ConfigDisposition::FileOnly)
+    {
+        if !session.is_git_repo() {
+            row.meta.file_target = global.as_ref().map(|p| ConfigFileTarget {
+                path: p.display().to_string(),
+                json_key: row.field.clone(),
+            });
+            row.meta.help = global.as_ref().map(|p| format!("No repository scope is available here. Edit JSON key {} in the global config file {}.", row.field, p.display()));
+            continue;
+        }
+        row.meta.file_target = Some(ConfigFileTarget {
+            path: repo.display().to_string(),
+            json_key: row.field.clone(),
+        });
+        row.meta.help = global.as_ref().map(|p| format!("Repository scope: {}. Global scope: {}. Edit JSON key {} in the selected scope's file.", repo.display(), p.display(), row.field));
+    }
 }
 
 /// The rows of the session's merged config.
@@ -431,6 +602,7 @@ fn session_rows(session: &Session) -> Vec<ConfigFieldRow> {
         effective: &effective,
         source: &source,
     });
+    scope_file_targets(&mut rows, session);
     if let Some(backend) = rows.iter_mut().find(|row| row.field == "tui.backend") {
         backend.effective_value = Some(
             match config.tui_backend() {
@@ -553,6 +725,17 @@ fn write_key(
         Some(raw) => Some(fields::parse_input(key, raw).map_err(key_error)?),
         None => None,
     };
+    write_value(session, path, key, value, target)
+}
+
+/// All editor encodings converge on the normal typed, full-document writer.
+fn write_value(
+    session: &Session,
+    path: &str,
+    key: &'static ConfigKey,
+    value: Option<serde_json::Value>,
+    target: &ConfigTarget,
+) -> Result<(FileKind, PathBuf, &'static ConfigKey), CommandError> {
     let (kind, file) = target_file(session, key, path, target)?;
     if let ConfigTarget::Project(name) = target {
         let store = crate::data::project::ProjectStore::from_env(session.env())?;
@@ -571,6 +754,7 @@ fn write_key(
         return Ok((kind, file, key));
     }
     let mut doc = ConfigFile::load(&file, kind)?.to_value();
+    let before = doc.clone();
     match value {
         Some(value) if !value.is_null() => set_config_field(&mut doc, path, value),
         // `set key null` and `unset key` both remove the key from the file.
@@ -578,8 +762,106 @@ fn write_key(
             remove_config_field(&mut doc, path);
         }
     }
-    ConfigFile::from_value(doc, kind)?.save(&file, kind)?;
+    let candidate = ConfigFile::from_value(doc, kind)?;
+    // Reject merged limits and cross-layer name collisions before publishing,
+    // so a failed edit can reopen with its original structured input.
+    let mut layers = session.effective_config().layers().clone();
+    match kind {
+        FileKind::Global => layers.global = candidate.clone(),
+        FileKind::Repo => layers.repo = candidate.clone(),
+        FileKind::Task => layers.task = Some(candidate.clone()),
+        FileKind::Project => unreachable!("project writes use the store"),
+    }
+    if kind == FileKind::Repo {
+        for policy in &mut layers.mounted_repos {
+            if policy.root == session.git_root() {
+                policy.file = candidate.clone();
+            }
+        }
+    }
+    layers.refresh_env(session.env())?;
+    validate_introduced_map_names(&layers, &before, &candidate.to_value())?;
+    crate::data::config::EffectiveConfig::resolve(
+        layers,
+        session.flags().clone(),
+        session.env().clone(),
+    )?;
+    candidate.save(&file, kind)?;
     Ok((kind, file, key))
+}
+
+fn write_editor_edit(
+    session: &Session,
+    edit: &ConfigEditRequest,
+    target: &ConfigTarget,
+) -> Result<(), CommandError> {
+    match &edit.value {
+        ConfigEditValue::Raw(raw) => {
+            // An editor never reparses text into an additive list: commas can
+            // occur inside one entry. Only an explicit JSON array is lossless.
+            if let Ok(resolved) = fields::resolve(&edit.field) {
+                if fields::key_shape(resolved.key) == fields::KeyShape::List {
+                    return match fields::parse_editor_input(resolved.key, raw) {
+                        Ok(fields::ParsedEdit::Set(value)) if raw.trim_start().starts_with('[') => {
+                            write_value(session, &edit.field, resolved.key, Some(value), target)
+                                .map(|_| ())
+                        }
+                        Err(e) => Err(key_error(e)),
+                        _ => Err(key_error(KeyError::Value {
+                            path: edit.field.clone(),
+                            reason: "edit additive list entries one at a time, or send the whole list as a JSON array of strings; text is never split on commas".into(),
+                        })),
+                    };
+                }
+            }
+            write_key(session, &edit.field, Some(raw), target).map(|_| ())
+        }
+        ConfigEditValue::Unset => write_key(session, &edit.field, None, target).map(|_| ()),
+        ConfigEditValue::List(list) => {
+            let key = resolve_for_edit(&edit.field, false)?;
+            let value = fields::string_list_value(key, &list.items).map_err(key_error)?;
+            write_value(session, &edit.field, key, Some(value), target).map(|_| ())
+        }
+    }
+}
+
+/// Whole-map replacement may keep spelling variants (`my-agent` in one layer,
+/// `my_agent` in another) apart, so existing variants stay valid. A name a
+/// write *introduces* into a layer must not collide with a name in any layer,
+/// using the shared schema rule.
+pub(crate) fn validate_introduced_map_names(
+    layers: &crate::data::config::ConfigLayers,
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+) -> Result<(), CommandError> {
+    let mut docs = vec![layers.global.to_value(), layers.repo.to_value()];
+    docs.extend(layers.project.as_ref().map(|p| p.file.to_value()));
+    docs.extend(layers.task.as_ref().map(ConfigFile::to_value));
+    for overrides in [&layers.env, &layers.set] {
+        let mut doc = serde_json::json!({});
+        for (path, value) in overrides.iter() {
+            set_config_field(&mut doc, path, value.clone());
+        }
+        docs.push(doc);
+    }
+    docs.push(after.clone());
+    let docs: Vec<_> = docs.iter().collect();
+    for key in CONFIG_KEYS
+        .iter()
+        .filter(|k| fields::key_shape(k) == fields::KeyShape::MapMember)
+    {
+        let header = fields::header_path(key).expect("map header");
+        let existing = names_at(&[before], header);
+        let names = names_at(&docs, header);
+        for name in names_at(&[after], header)
+            .iter()
+            .filter(|name| !existing.contains(name))
+        {
+            let others: Vec<_> = names.iter().filter(|other| *other != name).collect();
+            fields::check_map_member(header, name, &others).map_err(key_error)?;
+        }
+    }
+    Ok(())
 }
 
 fn unlinked_work_server(path: &str) -> Option<&str> {
@@ -670,16 +952,13 @@ fn project_view(session: &Session, name: &str) -> Result<Session, CommandError> 
 
 // ─── WI 0118: the project editor's config section ───────────────────────────
 
-/// Every ordinary configuration key a project file may hold, for an approved
-/// project record: the project file's value, the effective value a session
-/// in this project resolves, and the layer that supplies it. `project.*`
-/// metadata and keys the project layer does not admit are never listed.
-/// Reads only the approved record's bindings.
-pub fn project_config_entries(
+/// Resolve against this record's bindings. Callers must authorize any proposed
+/// binding set before calling; this function never consults an active TUI tab.
+pub(crate) fn resolve_project_config(
     env: &crate::data::config::env::EnvSnapshot,
     record: &crate::data::project::ProjectRecord,
-) -> Result<Vec<crate::data::project::ProjectConfigEntry>, CommandError> {
-    use crate::data::project::{BindingSource, ProjectConfigEntry, ProjectStatus};
+) -> Result<crate::data::config::EffectiveConfig, CommandError> {
+    use crate::data::project::{BindingSource, ProjectStatus};
     if record.status != ProjectStatus::Ready {
         return Err(CommandError::ProjectNeedsApproval {
             name: record.metadata.name.to_string(),
@@ -706,38 +985,144 @@ pub fn project_config_entries(
         Default::default(),
     )?;
     layers.refresh_env(env)?;
-    let config =
-        crate::data::config::EffectiveConfig::resolve(layers, Default::default(), env.clone())?;
+    Ok(crate::data::config::EffectiveConfig::resolve(
+        layers,
+        Default::default(),
+        env.clone(),
+    )?)
+}
+
+/// Project applicability is a presentation policy, not a new file-scope rule.
+fn project_disposition(
+    key: &ConfigKey,
+    row: &ConfigFieldRow,
+    record: &crate::data::project::ProjectRecord,
+) -> ConfigRowMeta {
+    use crate::data::project::{BindingSource, SetupSource};
+    let mut meta = row.meta.clone();
+    let stored = config_field_json(&record.settings.to_value(), &row.field).is_some();
+    // A stored map header can be removed as a whole so the project inherits
+    // again; an empty local map is otherwise still a whole-map override.
+    meta.capabilities.remove_override = stored && key.kind != ValueKind::Object;
+    let primary = record
+        .metadata
+        .binding(record.metadata.primary_repo_id)
+        .and_then(|b| match &b.source {
+            BindingSource::Local { root } => Some(root.display().to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "the primary repository root".into());
+    if key.kind == ValueKind::Object || meta.disposition == ConfigDisposition::FileOnly {
+        meta.capabilities = Default::default();
+        meta.file_target = Some(ConfigFileTarget {
+            path: record.config_path.display().to_string(),
+            json_key: row.field.clone(),
+        });
+    }
+    if row.field == "tui.backend"
+        || row.field == "tui.integrations"
+        || row.field.starts_with("tui.integrations.")
+    {
+        meta.disposition = ConfigDisposition::Restricted;
+        meta.capabilities.set = false;
+        meta.capabilities.add_member = false;
+        meta.reason = Some(if row.field == "tui.backend" {
+            "Process/startup configuration: selecting a project does not switch the running backend. Select the backend in launch configuration (global config, environment or flag)."
+        } else {
+            "Process configuration: integrations are detected when the TUI/process connects; selecting a project does not activate integrations per project. There are currently no compiled-in integrations."
+        }.into());
+    }
+    if row.field == "skills.setupDir" {
+        meta.context_dependent = true;
+        if record.metadata.setup_source == SetupSource::Project {
+            meta.disposition = ConfigDisposition::IgnoredForSetup;
+            meta.capabilities.set = false;
+            meta.reason = Some("Ignored with project-owned setup; a stored override is preserved until you remove it.".into());
+        } else {
+            meta.help = Some(format!(
+                "Relative paths use the primary repository root: {primary}."
+            ));
+        }
+    }
+    if row.field == "runtime.dockerfile" {
+        meta.context_dependent = true;
+        meta.help = Some(if record.metadata.setup_source == SetupSource::Project {
+            format!("A project-supplied relative path resolves from the project folder {}. The effective Dockerfile must remain inside that setup root; an absolute path inside it is accepted.", record.dir.display())
+        } else {
+            format!("A project-supplied relative path resolves from the project folder {}. The effective Dockerfile must be inside the primary repository root {primary}; an absolute path inside it is accepted. Prefer the primary repository's .awman/config.json for this setting.", record.dir.display())
+        });
+    }
+    if row.field.starts_with("workItems.") {
+        meta.context_dependent = true;
+        meta.help = Some(format!("In both setup modes the project work-item value overrides the primary repository value; task, environment and explicit overrides remain higher. Relative workItems.dir and workItems.template paths use the primary repository root: {primary}."));
+    } else if stored
+        && key.merge != fields::Merge::Concat
+        && key.kind != ValueKind::Object
+        && matches!(
+            row.source,
+            Layer::Repo | Layer::Task | Layer::Env | Layer::Set
+        )
+    {
+        let shadow = format!(
+            "The saved project override is shadowed by the {} layer in the saved effective view.",
+            row.source.as_str()
+        );
+        meta.help = Some(match meta.help.take() {
+            Some(help) => format!("{help} {shadow}"),
+            None => shadow,
+        });
+    }
+    meta
+}
+
+/// Typed settings for the approved record, including empty collection headers.
+pub fn project_config_entries(
+    env: &crate::data::config::env::EnvSnapshot,
+    record: &crate::data::project::ProjectRecord,
+) -> Result<Vec<crate::data::project::ProjectConfigEntry>, CommandError> {
+    let config = resolve_project_config(env, record)?;
     let layers = config.layers();
     let (global, repo) = (layers.global.to_value(), layers.repo.to_value());
     let project = layers.project.as_ref().map(|p| p.file.to_value());
     let effective = config.masked_value();
-    let source_of = |path: &str| config.source_of(path);
+    let source = |path: &str| config.source_of(path);
     let rows = collect_config_rows(&ConfigDocs {
         project: project.as_ref(),
         global: &global,
         repo: &repo,
         effective: &effective,
-        source: &source_of,
+        source: &source,
     });
-    // Scope comes from the shared catalogue, not a second key allowlist.
-    let project_key = |key: &str| {
-        crate::data::config::fields::resolve(key).is_ok_and(|resolved| {
-            use crate::data::config::fields::{FileKind, KeyScope};
-            resolved.key.scope != KeyScope::ProjectMeta
-                && FileKind::Project.admits(resolved.key.scope)
-        })
-    };
     Ok(rows
         .into_iter()
-        .filter(|row| !matches!(row.shape, ConfigRowKind::MapHeader { .. }))
-        .filter(|row| project_key(&row.field))
-        .map(|row| ProjectConfigEntry {
-            key: row.field,
-            project_value: row.project_value.map(serde_json::Value::String),
-            effective_value: row.effective_value.map(serde_json::Value::String),
-            provenance: row.source.as_str().to_string(),
-            settable: row.project_writable && !row.read_only,
+        .filter_map(|row| {
+            let path = if matches!(row.shape, ConfigRowKind::ListEntry) {
+                row.meta.collection.as_deref()?
+            } else {
+                &row.field
+            };
+            let key = fields::resolve(path)
+                .ok()
+                .map(|r| r.key)
+                .or_else(|| fields::resolve_header(path).map(|r| r.key))?;
+            if !fields::is_project_setting(key) {
+                return None;
+            }
+            // Project lists expose only project-file positions; inherited entries
+            // stay in the header's effective view and cannot be removed here.
+            if matches!(row.shape, ConfigRowKind::ListEntry) && row.typed.project.is_none() {
+                return None;
+            }
+            let meta = project_disposition(key, &row, record);
+            Some(crate::data::project::ProjectConfigEntry {
+                key: row.field,
+                project_value: row.typed.project,
+                effective_value: row.typed.effective,
+                provenance: row.source.as_str().into(),
+                settable: meta.capabilities.set,
+                shape: row.shape,
+                meta,
+            })
         })
         .collect())
 }
@@ -755,7 +1140,19 @@ pub fn apply_project_config_changes(
     use crate::data::project::CandidateConfigChange;
     let quoted = shell_quote(project.as_str());
     let mut refused = vec![];
-    for change in changes {
+    // Whole-map removals apply first, so a draft that removes a project map
+    // override and adds members ends with exactly those members, whatever
+    // order the draft listed them in.
+    let map_removal = |change: &&CandidateConfigChange| {
+        matches!(change, CandidateConfigChange::Unset { .. })
+            && fields::resolve_header(change.key())
+                .is_some_and(|h| h.shape == fields::KeyShape::MapMember)
+    };
+    let ordered = changes
+        .iter()
+        .filter(map_removal)
+        .chain(changes.iter().filter(|c| !map_removal(c)));
+    for change in ordered {
         let path = change.key();
         if path == "project" || path.starts_with("project.") {
             refused.push((
@@ -764,6 +1161,16 @@ pub fn apply_project_config_changes(
                 format!("project metadata cannot be changed as a setting; run `awman project edit {quoted}` to change the name, repositories, primary or setup source"),
             ));
             continue;
+        }
+        // Removing a whole named map (`agents.flags`) returns the project to
+        // inheritance. Headers are never settable leaves, so only `Unset`.
+        if let CandidateConfigChange::Unset { .. } = change {
+            if let Some(header) = fields::resolve_header(path).filter(|h| {
+                h.shape == fields::KeyShape::MapMember && fields::is_project_setting(h.key)
+            }) {
+                remove_config_field(doc, &header.path);
+                continue;
+            }
         }
         let key =
             match resolve_for_edit(path, matches!(change, CandidateConfigChange::Unset { .. })) {
@@ -804,8 +1211,18 @@ pub fn apply_project_config_changes(
             CandidateConfigChange::Unset { .. } => remove_config_field(doc, path),
             CandidateConfigChange::Set { value, .. } => {
                 let parsed = match value {
+                    serde_json::Value::String(_) if fields::key_shape(key) == fields::KeyShape::List => Err(KeyError::Value {
+                        path: path.into(),
+                        reason: "send a typed JSON array at the parent list key; edit one entry as one string, without comma splitting".into(),
+                    }),
                     serde_json::Value::String(raw) => fields::parse_input(key, raw),
-                    other => Ok(other.clone()),
+                    other => fields::validate_value(key, other).and_then(|()| {
+                        if key.kind == ValueKind::StringList && !other.is_null() {
+                            let items = crate::data::config::show::list_items(Some(other))
+                                .expect("validated string list");
+                            fields::string_list_value(key, &items)
+                        } else { Ok(other.clone()) }
+                    }),
                 };
                 match parsed {
                     Ok(value) if value.is_null() => remove_config_field(doc, path),
@@ -900,8 +1317,9 @@ impl Command for ConfigCommand {
                             } else {
                                 ConfigTarget::Auto
                             };
-                            match write_key(&session, &edit.field, Some(&edit.value), &target) {
-                                Ok(_) => session = reopen(&session)?,
+                            let written = write_editor_edit(&session, &edit, &target);
+                            match written {
+                                Ok(()) => session = reopen(&session)?,
                                 Err(error) => {
                                     let reason = error.to_string();
                                     frontend.write_message(UserMessage {
@@ -909,8 +1327,9 @@ impl Command for ConfigCommand {
                                         text: format!("Config edit not saved: {reason}"),
                                     });
                                     rejected = Some(ConfigEditRejection {
+                                        edit: edit.value.clone(),
                                         field: edit.field,
-                                        value: edit.value,
+                                        value: edit.value.describe(),
                                         global: edit.global,
                                         reason,
                                     });
@@ -1058,6 +1477,42 @@ async fn resolved_backend(session: &Session) -> String {
 #[cfg(test)]
 mod project_authority_tests {
     use super::*;
+
+    #[test]
+    fn object_hints_outside_a_repository_name_the_global_file() {
+        let sandbox = awman_test_support::TestSandbox::named(
+            "command::config::object_hints_outside_a_repository_name_the_global_file",
+        );
+        let env = crate::data::config::EnvSnapshot::with_overrides([
+            ("HOME", sandbox.home().to_string_lossy().as_ref()),
+            (
+                "AWMAN_HOME",
+                sandbox.awman_home().to_string_lossy().as_ref(),
+            ),
+        ]);
+        let session = Session::open_at_directory_root(
+            sandbox.work(),
+            crate::data::session::SessionOpenOptions {
+                env: Some(env.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let global = global_config_path(&env).unwrap().display().to_string();
+        let rows = session_rows(&session);
+        let object = rows
+            .iter()
+            .find(|r| r.field == "runtime.builtin.images")
+            .unwrap();
+        assert_eq!(object.meta.file_target.as_ref().unwrap().path, global);
+        assert!(object
+            .meta
+            .help
+            .as_ref()
+            .unwrap()
+            .contains("No repository scope"));
+        assert!(!object.meta.capabilities.any());
+    }
 
     struct NoFrontend;
     impl UserMessageSink for NoFrontend {

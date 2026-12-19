@@ -318,9 +318,10 @@ pub(crate) fn render_list_picker(
 }
 
 /// Render `text` with a visible `|` cursor at byte offset `cursor`, windowed
-/// to at most `max` characters so the cursor never scrolls out of a narrow
+/// to at most `max` terminal columns so the cursor never scrolls out of a narrow
 /// table cell. `…` marks clipped content on either side.
 pub(crate) fn cursor_window(text: &str, cursor: usize, max: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     if max == 0 {
         return String::new();
     }
@@ -329,24 +330,44 @@ pub(crate) fn cursor_window(text: &str, cursor: usize, max: usize) -> String {
     with_cursor.push_str(&text[..cursor]);
     with_cursor.push('|');
     with_cursor.push_str(&text[cursor..]);
-    let chars: Vec<char> = with_cursor.chars().collect();
-    if chars.len() <= max {
+    if UnicodeWidthStr::width(with_cursor.as_str()) <= max {
         return with_cursor;
     }
-    let cursor_idx = text[..cursor].chars().count();
-    // Keep the cursor visible with a char of context to its right.
-    let start = cursor_idx
-        .saturating_sub(max.saturating_sub(2))
-        .min(chars.len() - max);
-    let mut window: Vec<char> = chars[start..start + max].to_vec();
+    if max == 1 {
+        return "|".into();
+    }
+    let mut start = cursor;
+    let mut before_width = 0;
+    for (index, ch) in text[..cursor].char_indices().rev() {
+        let width = ch.width().unwrap_or(0);
+        if before_width + width > max.saturating_sub(3) {
+            break;
+        }
+        start = index;
+        before_width += width;
+    }
+    let mut window = String::new();
     if start > 0 {
-        window[0] = '\u{2026}';
+        window.push('…');
     }
-    if start + max < chars.len() {
-        let last = window.len() - 1;
-        window[last] = '\u{2026}';
+    window.push_str(&text[start..cursor]);
+    window.push('|');
+    let mut used = UnicodeWidthStr::width(window.as_str());
+    let mut end = cursor;
+    for (index, ch) in text[cursor..].char_indices() {
+        let width = ch.width().unwrap_or(0);
+        let next = cursor + index + ch.len_utf8();
+        if used + width + usize::from(next < text.len()) > max {
+            break;
+        }
+        window.push(ch);
+        used += width;
+        end = next;
     }
-    window.into_iter().collect()
+    if end < text.len() && used < max {
+        window.push('…');
+    }
+    window
 }
 
 /// Render the config show dialog using a Ratatui `Table` widget.
@@ -356,13 +377,14 @@ pub(crate) fn cursor_window(text: &str, cursor: usize, max: usize) -> String {
 /// or the Ctrl+N add-mapping prompt — so long values are never lost to cell
 /// truncation.
 pub(crate) fn render_config_show(state: &dialogs::ConfigShowState, area: Rect, frame: &mut Frame) {
-    render_config_table(state, None, area, frame);
+    render_config_table(state, None, &state.inspector, area, frame);
 }
 
 /// Shared config table, optionally scoped to a project draft.
 pub(crate) fn render_config_table(
     state: &dialogs::ConfigShowState,
     project: Option<&str>,
+    inspector: &dialogs::ConfigInspector,
     area: Rect,
     frame: &mut Frame,
 ) {
@@ -381,6 +403,8 @@ pub(crate) fn render_config_table(
     frame.render_widget(block, popup);
 
     // ── Bottom pane content, computed first so its height can flex ──────
+    use crate::data::config::show::ConfigRowKind;
+    use crate::frontend::tui::dialogs::config_edit;
     let editing_value = state.editing && state.new_entry.is_none();
     let edit_buffer = || {
         let text = &state.editor.text;
@@ -397,38 +421,64 @@ pub(crate) fn render_config_table(
     } else {
         "repo"
     };
-    let header_field = state
-        .selected_header()
-        .map(|(_, row)| row.field.as_str())
-        .unwrap_or_default();
-    let (detail_text, format_hint): (String, Option<String>) = match &state.new_entry {
+    let header = state.selected_header().map(|(_, row)| row);
+    let header_field = header.map(|row| row.field.as_str()).unwrap_or_default();
+    let header_meta = header.map(|row| row.meta.clone()).unwrap_or_default();
+    let noun = config_edit::noun(&header_meta);
+    let or = |text: &str, empty: &str| {
+        if text.is_empty() {
+            empty.to_string()
+        } else {
+            text.to_string()
+        }
+    };
+    let (mut detail_text, format_hint): (String, Option<String>) = match &state.new_entry {
         Some(dialogs::NewMapEntryPhase::Key) => (
             format!(
-                "  New {header_field} entry ({scope}) \u{2014} agent name: {}",
+                "  New {header_field} entry ({scope}) \u{2014} name: {}",
                 edit_buffer()
             ),
-            Some("ASCII letters, digits, '-' and '_'".to_string()),
+            Some(config_edit::member_name_format()),
         ),
         Some(dialogs::NewMapEntryPhase::Value { key }) => (
             format!(
                 "  {}{key} ({scope}) = {}",
-                state
-                    .selected_header()
-                    .and_then(|(_, row)| row.shape.child_prefix())
+                header
+                    .and_then(|row| row.shape.child_prefix())
                     .unwrap_or_default(),
                 edit_buffer()
             ),
-            Some("comma-separated model names".to_string()),
+            Some(config_edit::member_value_format(&header_meta)),
         ),
         Some(dialogs::NewMapEntryPhase::ListEntry) => (
-            format!("  New {header_field} entry ({scope}): {}", edit_buffer()),
-            Some("a single instruction the leader must follow".to_string()),
+            format!("  New {header_field} {noun} ({scope}): {}", edit_buffer()),
+            Some(config_edit::ENTRY_FORMAT.to_string()),
         ),
         None => match state.rows.get(state.selected) {
             Some(row) if editing_value => (
                 format!("  {} ({scope}) = {}", row.field, edit_buffer()),
-                row.value_hint.clone(),
+                if row.shape == ConfigRowKind::ListEntry {
+                    Some(config_edit::ENTRY_FORMAT.to_string())
+                } else {
+                    row.meta.format_help.clone().or(row.value_hint.clone())
+                },
             ),
+            // Project settings: the draft, the saved effective value and its
+            // provenance are three different things, labelled as such.
+            Some(row) if project.is_some() => {
+                let mut text = format!(
+                    "  {}\n  draft: {}\n  saved effective: {} (from {})",
+                    row.field,
+                    or(&row.repo, "not set"),
+                    or(&row.effective, "none"),
+                    row.global
+                );
+                for line in config_edit::meta_lines(&row.meta, state.context_pending) {
+                    text.push_str("\n  ");
+                    text.push_str(&line);
+                }
+                (text, row.value_hint.clone())
+            }
             Some(row) => {
                 let full = if state.edit_column == 0 {
                     &row.global
@@ -445,28 +495,50 @@ pub(crate) fn render_config_table(
                 } else {
                     format!("  {} = {full}", row.field)
                 };
-                let text = if row.read_only {
+                let mut text = if row.read_only {
                     format!("{text}  [read-only]")
                 } else {
                     text
                 };
-                (text, row.value_hint.clone())
+                for line in config_edit::meta_lines(&row.meta, false) {
+                    text.push_str("\n  ");
+                    text.push_str(&line);
+                }
+                (
+                    text,
+                    row.meta.format_help.clone().or(row.value_hint.clone()),
+                )
             }
             None => (String::new(), None),
         },
     };
 
+    if state.editing {
+        // All input phases need a cursor viewport, including new members
+        // without a table cell. Include the label so long keys cannot hide it.
+        let label_len = detail_text
+            .len()
+            .saturating_sub(state.editor.text.len() + 1);
+        detail_text = format!(
+            "{}\n{}",
+            &detail_text[..label_len],
+            cursor_window(
+                &state.editor.text,
+                state.editor.cursor,
+                inner.width as usize,
+            )
+        );
+    }
+
     // The detail pane grows with its content (wrapped at the popup width) up
     // to a third of the popup, so long values stay fully readable.
-    let detail_width = inner.width.max(1) as usize;
-    let detail_lines = detail_text.chars().count().div_ceil(detail_width).max(1) as u16;
+    let detail_lines = Paragraph::new(detail_text.clone())
+        .wrap(ratatui::widgets::Wrap { trim: false })
+        .line_count(inner.width.max(1))
+        .min(u16::MAX as usize) as u16;
     let max_detail = (inner.height / 3).max(2);
     let detail_height = detail_lines.clamp(2, max_detail);
-    let hint_height: u16 = if project.is_some() && inner.height >= 12 {
-        4
-    } else {
-        2
-    };
+    let hint_height = (inner.height / 3).clamp(2, 8);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -542,12 +614,12 @@ pub(crate) fn render_config_table(
             let gval = if cell_editing && state.edit_column == 0 {
                 cursor_window(&state.editor.text, state.editor.cursor, col_w)
             } else {
-                sidebar::truncate_path(&row.global, col_w)
+                sidebar::truncate_path(&config_edit::cell_text(&row.global), col_w)
             };
             let rval = if cell_editing && state.edit_column == 1 {
                 cursor_window(&state.editor.text, state.editor.cursor, col_w)
             } else {
-                sidebar::truncate_path(&row.repo, col_w)
+                sidebar::truncate_path(&config_edit::cell_text(&row.repo), col_w)
             };
 
             let (gcell, rcell) = if is_selected && !state.editing {
@@ -569,10 +641,16 @@ pub(crate) fn render_config_table(
             };
 
             let r = Row::new(vec![
-                Cell::from(sidebar::truncate_path(&row.field, field_w)),
+                Cell::from(sidebar::truncate_path(
+                    &config_edit::cell_text(&row.field),
+                    field_w,
+                )),
                 gcell,
                 rcell,
-                Cell::from(sidebar::truncate_path(&row.effective, col_w)),
+                Cell::from(sidebar::truncate_path(
+                    &config_edit::cell_text(&row.effective),
+                    col_w,
+                )),
             ])
             .height(row_height);
             if is_selected {
@@ -599,10 +677,20 @@ pub(crate) fn render_config_table(
     } else {
         Style::default().fg(Color::Gray)
     };
+    let max_offset = (detail_lines as usize).saturating_sub(detail_area.height as usize);
+    inspector.max_offset.set(max_offset);
+    inspector.page_rows.set(detail_area.height as usize);
+    let offset = if state.editing {
+        max_offset
+    } else {
+        inspector.offset.get().min(max_offset)
+    };
+    inspector.offset.set(offset);
     frame.render_widget(
         Paragraph::new(detail_text)
             .style(detail_style)
-            .wrap(ratatui::widgets::Wrap { trim: false }),
+            .wrap(ratatui::widgets::Wrap { trim: false })
+            .scroll((offset as u16, 0)),
         detail_area,
     );
 
@@ -628,18 +716,22 @@ pub(crate) fn render_config_table(
     let key = |k: &str| Span::styled(k.to_string(), Style::default().fg(Color::Yellow));
     hint_lines.push(match &state.new_entry {
         Some(dialogs::NewMapEntryPhase::Key) => Line::from(vec![
-            Span::styled("  New mapping", Style::default().fg(Color::Green)),
+            Span::styled("  New entry name", Style::default().fg(Color::Green)),
             Span::raw("  |  "),
             key("Enter"),
-            Span::raw("=confirm agent  "),
+            Span::raw("=next  "),
             key("Esc"),
             Span::raw("=cancel"),
         ]),
         Some(dialogs::NewMapEntryPhase::Value { .. }) => Line::from(vec![
-            Span::styled("  New mapping", Style::default().fg(Color::Green)),
+            Span::styled("  New entry value", Style::default().fg(Color::Green)),
             Span::raw("  |  "),
             key("Enter"),
-            Span::raw("=save mapping  "),
+            Span::raw(if project.is_some() {
+                "=add to draft  "
+            } else {
+                "=save entry  "
+            }),
             key("Esc"),
             Span::raw("=cancel"),
         ]),
@@ -664,9 +756,9 @@ pub(crate) fn render_config_table(
             Span::raw("=jump"),
         ]),
         None => {
-            // The row shape decides whether Ctrl+N adds a map or list entry.
-            use crate::command::commands::config::ConfigRowKind;
-            let selected_shape = state.rows.get(state.selected).map(|row| row.shape.clone());
+            // The row's shape and Layer 2's capabilities decide what is
+            // offered; nothing is advertised that the row does not allow.
+            let selected = state.rows.get(state.selected);
             let mut spans = vec![
                 key("  \u{2191}\u{2193}"),
                 Span::raw("=row  "),
@@ -674,53 +766,83 @@ pub(crate) fn render_config_table(
                 Span::raw("=page  "),
                 key("\u{2190}\u{2192}"),
                 Span::raw("=col  "),
-                key("Enter/e"),
-                Span::raw("=edit  "),
             ];
-            match selected_shape {
-                Some(ConfigRowKind::MapHeader { .. } | ConfigRowKind::MapEntry) => {
-                    spans.push(key("Ctrl+N"));
-                    spans.push(Span::raw(format!("=add {scope} mapping  ")));
-                }
-                Some(ConfigRowKind::ListHeader { .. } | ConfigRowKind::ListEntry) => {
-                    spans.push(key("Ctrl+N"));
-                    spans.push(Span::raw(format!("=add {scope} entry  ")));
-                }
-                _ => {}
+            let header_shape = selected.is_some_and(|row| row.shape.is_header());
+            if !header_shape && selected.is_some_and(|row| !row.read_only) {
+                spans.push(key("Enter/e"));
+                spans.push(Span::raw("=edit  "));
             }
+            if state.add_allowed() {
+                match selected.map(|row| &row.shape) {
+                    Some(ConfigRowKind::ListHeader { .. } | ConfigRowKind::ListEntry) => {
+                        spans.push(key("Ctrl+N"));
+                        spans.push(Span::raw(format!("=add {scope} {noun}  ")));
+                    }
+                    _ => {
+                        spans.push(key("Ctrl+N"));
+                        spans.push(Span::raw(format!("=add {scope} entry  ")));
+                    }
+                }
+            }
+            if state.entry_remove_allowed() {
+                spans.push(key("d"));
+                spans.push(Span::raw(format!("=remove {scope} entry  ")));
+            }
+            if state.unset_allowed() {
+                spans.push(key("u"));
+                spans.push(Span::raw(format!("=remove {scope} override  ")));
+            }
+            spans.push(key("Alt+PgUp/PgDn"));
+            spans.push(Span::raw("=inspect  "));
             spans.push(key("Esc"));
             spans.push(Span::raw("=close"));
             Line::from(spans)
         }
     });
-    if project.is_some() {
-        hint_lines[1] = Line::from(if state.editing {
-            " Enter: keep in draft   Esc: cancel edit"
-        } else {
-            " ↑↓: select   Enter/e: edit   u: inherit   Esc: back"
-        });
+    if let (Some(keys), true) = (&state.key_hints, project.is_some()) {
+        hint_lines[1] = Line::from(format!(" {keys}"));
     }
-    if project.is_some() {
-        let keys = hint_lines.pop().unwrap_or_default();
-        frame.render_widget(
-            Paragraph::new(hint_lines).wrap(ratatui::widgets::Wrap { trim: false }),
-            Rect::new(
-                hint_area.x,
-                hint_area.y,
-                hint_area.width,
-                hint_area.height.saturating_sub(1),
-            ),
-        );
-        frame.render_widget(
-            Paragraph::new(keys),
-            Rect::new(
-                hint_area.x,
-                hint_area.bottom().saturating_sub(1),
-                hint_area.width,
-                1,
-            ),
-        );
-    } else {
-        frame.render_widget(Paragraph::new(hint_lines), hint_area);
+    let keys = Paragraph::new(hint_lines.pop().unwrap_or_default())
+        .wrap(ratatui::widgets::Wrap { trim: false });
+    let key_rows =
+        (keys.line_count(hint_area.width.max(1)) as u16).min(hint_area.height.saturating_sub(1));
+    frame.render_widget(
+        Paragraph::new(hint_lines).wrap(ratatui::widgets::Wrap { trim: false }),
+        Rect::new(
+            hint_area.x,
+            hint_area.y,
+            hint_area.width,
+            hint_area.height.saturating_sub(key_rows),
+        ),
+    );
+    frame.render_widget(
+        keys,
+        Rect::new(
+            hint_area.x,
+            hint_area.bottom().saturating_sub(key_rows),
+            hint_area.width,
+            key_rows,
+        ),
+    );
+}
+
+#[cfg(test)]
+mod config_viewport_tests {
+    use super::cursor_window;
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn cursor_windows_keep_a_cursor_with_wide_characters_and_tiny_widths() {
+        let text = "日本語abcdef日本語";
+        for cursor in text.char_indices().map(|(n, _)| n).chain([text.len()]) {
+            for width in 1..20 {
+                let window = cursor_window(text, cursor, width);
+                assert!(
+                    window.contains('|'),
+                    "cursor={cursor}, width={width}: {window}"
+                );
+                assert!(window.width() <= width, "{window}");
+            }
+        }
     }
 }

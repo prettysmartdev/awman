@@ -2247,6 +2247,715 @@ pub fn builtin_member_names(prefix: &str) -> &'static [&'static str] {
     }
 }
 
+// ─── Editor shape policy (WI 0166) ──────────────────────────────────────────
+
+/// How the settings editors (the TUI config dialog and the project editor)
+/// present and edit a catalogue row.
+///
+/// [`key_shape`] is the **one** place this is decided. It derives the shape
+/// from the row's value kind, merge behaviour and `*` segments; the explicit
+/// exceptions are listed there and nowhere else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeyShape {
+    /// One leaf edited as one value. Replacing lists
+    /// (`agents.yolo.disallowedTools`) are scalars too: the whole list is one
+    /// value.
+    Scalar,
+    /// An additive (`Merge::Concat`) string list. Edited one entry at a
+    /// time; written as a typed JSON array at the list key itself.
+    List,
+    /// A member of a user-named map of leaves (`agents.flags.*`). The map
+    /// gets a header, and a new member may be added by name.
+    MapMember,
+    /// An opaque object leaf (`runtime.builtin.imageSource`): file-edited.
+    Object,
+    /// A member of a user-named map of opaque objects
+    /// (`runtime.builtin.images.*`, `tui.integrations.*`). The map gets a
+    /// file-edited header and no add-member action.
+    ObjectMember,
+    /// A leaf below a user-named object (`workServers.*.url`,
+    /// `tui.integrations.*.enabled`): one scalar row per name that exists.
+    /// It has no header; a new name is created by editing the file (or by
+    /// `config set` with a full path).
+    NestedLeaf,
+    /// Shown by an enclosing row and never listed by itself.
+    Hidden,
+}
+
+impl KeyShape {
+    /// Whether rows of this shape are grouped under a synthetic header.
+    pub fn has_header(self) -> bool {
+        matches!(self, Self::List | Self::MapMember | Self::ObjectMember)
+    }
+
+    /// Whether a value of this shape can be written by an editor at all
+    /// (objects are file-edited, hidden rows are edited through their
+    /// enclosing row).
+    pub fn is_inline_editable(self) -> bool {
+        matches!(
+            self,
+            Self::Scalar | Self::List | Self::MapMember | Self::NestedLeaf
+        )
+    }
+}
+
+/// The editor shape of a catalogue row. See [`KeyShape`].
+pub fn key_shape(key: &ConfigKey) -> KeyShape {
+    // Explicit exception: the enclosing `workServers.*.labels` StringMap row
+    // displays and edits these; the leaf row only types `config set`.
+    if key.path == "workServers.*.labels.*" {
+        return KeyShape::Hidden;
+    }
+    let stars = key.path.split('.').filter(|s| *s == "*").count();
+    let names_last_segment = key.path.ends_with(".*");
+    if key.kind == ValueKind::Object {
+        return if names_last_segment {
+            KeyShape::ObjectMember
+        } else {
+            KeyShape::Object
+        };
+    }
+    if stars > 0 {
+        return if names_last_segment && stars == 1 {
+            KeyShape::MapMember
+        } else {
+            KeyShape::NestedLeaf
+        };
+    }
+    if key.merge == Merge::Concat && key.kind == ValueKind::StringList {
+        return KeyShape::List;
+    }
+    KeyShape::Scalar
+}
+
+/// A synthetic collection header (`agents.flags`, `runtime.builtin.images`,
+/// `workflows.dynamic.guidance`) bound to the catalogue row that describes
+/// it. A header is never a settable leaf: a map header resolves through its
+/// **child** row (`agents.flags.*`), a list header through the list key
+/// itself (its **parent** list row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedHeader {
+    /// The child row of a map, or the list row of a list.
+    pub key: &'static ConfigKey,
+    /// The header's concrete path, as given.
+    pub path: String,
+    /// `List`, `MapMember` or `ObjectMember`.
+    pub shape: KeyShape,
+    /// `Some("agents.flags.")` for a map of leaves or objects; `None` for a
+    /// list (entries are positions, not keys).
+    pub child_prefix: Option<String>,
+}
+
+impl ResolvedHeader {
+    /// Whether a new member may be added by name (maps of leaves only).
+    pub fn admits_new_member(&self) -> bool {
+        self.shape == KeyShape::MapMember
+    }
+
+    /// Whether a new entry may be appended (additive lists only).
+    pub fn admits_new_entry(&self) -> bool {
+        self.shape == KeyShape::List
+    }
+}
+
+/// The header path of a catalogue row: `agents.flags.*` → `agents.flags`,
+/// a list row → itself. `None` for rows without a header.
+pub fn header_path(key: &ConfigKey) -> Option<&'static str> {
+    match key_shape(key) {
+        KeyShape::List => Some(key.path),
+        KeyShape::MapMember | KeyShape::ObjectMember => key.path.strip_suffix(".*"),
+        _ => None,
+    }
+}
+
+/// Nested agent override members have editable leaves, but adding a named
+/// object requires the configuration file rather than the inline editor.
+pub fn nested_file_header(key: &ConfigKey) -> Option<&'static str> {
+    key.path
+        .starts_with("agents.hostSettings.overrides.*.")
+        .then_some("agents.hostSettings.overrides")
+}
+
+/// Resolve a concrete collection-header path. `None` when `path` is not a
+/// header (an ordinary leaf, an unknown path, or a hidden family).
+pub fn resolve_header(path: &str) -> Option<ResolvedHeader> {
+    if let Some(key) = CONFIG_KEYS
+        .iter()
+        .find(|key| nested_file_header(key) == Some(path))
+    {
+        return Some(ResolvedHeader {
+            key,
+            path: path.to_string(),
+            shape: KeyShape::ObjectMember,
+            child_prefix: Some(format!("{path}.")),
+        });
+    }
+    if let Ok(resolved) = resolve(path) {
+        return (key_shape(resolved.key) == KeyShape::List).then(|| ResolvedHeader {
+            key: resolved.key,
+            path: path.to_string(),
+            shape: KeyShape::List,
+            child_prefix: None,
+        });
+    }
+    let segments: Vec<&str> = path.split('.').collect();
+    CONFIG_KEYS.iter().find_map(|key| {
+        let shape = key_shape(key);
+        if !matches!(shape, KeyShape::MapMember | KeyShape::ObjectMember) {
+            return None;
+        }
+        let names = match_pattern(key.path.strip_suffix(".*")?, &segments)?;
+        names
+            .iter()
+            .all(|name| is_valid_map_name(name))
+            .then(|| ResolvedHeader {
+                key,
+                path: path.to_string(),
+                shape,
+                child_prefix: Some(format!("{path}.")),
+            })
+    })
+}
+
+/// Whether a project config file may hold this row as an ordinary setting
+/// (`project.*` metadata is never an ordinary setting).
+pub fn is_project_setting(key: &ConfigKey) -> bool {
+    key.scope != KeyScope::ProjectMeta && FileKind::Project.admits(key.scope)
+}
+
+/// The outcome of checking a proposed map-member name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MapMemberName {
+    /// No layer or draft binds the name; `key` is the concrete key to set.
+    New { key: String },
+    /// The exact name is already bound; an editor focuses `key` for editing
+    /// instead of replacing it.
+    Existing { key: String },
+}
+
+impl MapMemberName {
+    pub fn key(&self) -> &str {
+        match self {
+            Self::New { key } | Self::Existing { key } => key,
+        }
+    }
+}
+
+/// Check a proposed member `name` of the map whose header is `header`
+/// (`agents.flags`), against the names already bound in any layer or draft.
+///
+/// The rules are the config schema's: the name must be accepted by
+/// [`resolve`] for the concrete key (so [`MAP_NAME`], not an agent
+/// allowlist: a custom agent that is not installed yet is a valid name), and
+/// it may not collide with an existing name once `-`/`_` and case are folded
+/// the way derived environment-variable names fold them.
+pub fn check_map_member<S: AsRef<str>>(
+    header: &str,
+    name: &str,
+    existing: &[S],
+) -> Result<MapMemberName, KeyError> {
+    let Some(resolved) = resolve_header(header) else {
+        return Err(KeyError::unknown(header));
+    };
+    if !resolved.admits_new_member() {
+        return Err(KeyError::ObjectNotSettable {
+            path: header.to_string(),
+        });
+    }
+    let invalid = || KeyError::Name {
+        path: header.to_string(),
+        name: name.to_string(),
+    };
+    // `resolve` splits on dots, so a name it would read as several segments
+    // (or none) is refused here rather than resolving to some other key.
+    if !is_valid_map_name(name) {
+        return Err(invalid());
+    }
+    let key = format!("{header}.{name}");
+    // CONFIG_KEYS is const, so separate resolutions can refer to distinct
+    // allocations of the same catalogue row. Compare the row's value.
+    match resolve(&key) {
+        Ok(found) if found.key == resolved.key => {}
+        Ok(_) => return Err(invalid()),
+        Err(error) => return Err(error),
+    }
+    if existing.iter().any(|other| other.as_ref() == name) {
+        return Ok(MapMemberName::Existing { key });
+    }
+    let folded = fold_map_name(name);
+    if let Some(other) = existing
+        .iter()
+        .map(AsRef::as_ref)
+        .find(|other| fold_map_name(other).eq_ignore_ascii_case(&folded))
+    {
+        return Err(KeyError::DuplicateName {
+            a: format!("{header}.{other}"),
+            b: key,
+        });
+    }
+    Ok(MapMemberName::New { key })
+}
+
+// ─── Editor value encoding (WI 0166) ────────────────────────────────────────
+
+/// A parsed editor input: a typed value to set, or the intent to remove the
+/// override.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedEdit {
+    Set(Value),
+    Unset,
+}
+
+/// Parse text typed into a settings editor for `key`.
+///
+/// This is the **TUI edit encoding**, a superset of [`parse_input`] and not a
+/// change to it: for a string-list key, input that starts with `[` is a JSON
+/// array of strings, so one item may contain commas, spaces or quotes
+/// (`["--add-dir", "a,b"]`). Anything else is parsed exactly like
+/// `config set` (comma-separated lists, `null` to unset). Flag strings are
+/// never shell-split.
+pub fn parse_editor_input(key: &ConfigKey, raw: &str) -> Result<ParsedEdit, KeyError> {
+    let trimmed = raw.trim();
+    if key.kind == ValueKind::StringList && trimmed.starts_with('[') {
+        let items: Vec<String> = serde_json::from_str(trimmed).map_err(|_| KeyError::Value {
+            path: key.path.to_string(),
+            reason: "expected a JSON array of strings such as [\"--flag\", \"a,b\"], or a \
+                     comma-separated list"
+                .into(),
+        })?;
+        return string_list_value(key, &items).map(ParsedEdit::Set);
+    }
+    Ok(match parse_input(key, raw)? {
+        Value::Null => ParsedEdit::Unset,
+        value => ParsedEdit::Set(value),
+    })
+}
+
+/// The typed JSON array for a structured list edit of `key`, checked against
+/// the row's type. Every item is kept verbatim: no trimming, no splitting,
+/// and the literal text `null` stays text. Limits that depend on the merged
+/// configuration (the effective guidance count) are checked when the whole
+/// document is validated, not here.
+pub fn string_list_value(key: &ConfigKey, items: &[String]) -> Result<Value, KeyError> {
+    if key.kind != ValueKind::StringList {
+        return Err(KeyError::Value {
+            path: key.path.to_string(),
+            reason: format!(
+                "a list of strings cannot be stored in a {} setting",
+                key.kind.describe()
+            ),
+        });
+    }
+    let value = Value::Array(items.iter().cloned().map(Value::String).collect());
+    validate_value(key, &value)?;
+    if key.path == "workflows.dynamic.guidance" {
+        super::workflows::validate_guidance("workflows.dynamic", items).map_err(|error| {
+            KeyError::Value {
+                path: key.path.to_string(),
+                reason: error.to_string(),
+            }
+        })?;
+    }
+    Ok(value)
+}
+
+/// The text an editor preloads to edit the whole typed `value` of `key`,
+/// chosen so that [`parse_editor_input`] returns the same value: a string
+/// list whose items all survive comma-splitting is shown comma-separated,
+/// any other string list as a JSON array, and scalars as their plain text.
+/// Sensitive values never reach this function (they are not carried as typed
+/// values).
+pub fn editor_text(key: &ConfigKey, value: &Value) -> String {
+    match (key.kind, value) {
+        (_, Value::String(s)) => s.clone(),
+        (ValueKind::StringList, Value::Array(items)) => {
+            let plain =
+                |s: &str| !s.is_empty() && s == s.trim() && !s.contains(',') && !s.starts_with('[');
+            let strings: Vec<&str> = items.iter().filter_map(Value::as_str).collect();
+            let splittable = strings.len() == items.len()
+                && !strings.is_empty()
+                && strings != ["null"]
+                && strings.iter().all(|s| plain(s));
+            if splittable {
+                strings.join(", ")
+            } else {
+                value.to_string()
+            }
+        }
+        (ValueKind::IntList, Value::Array(items)) => items
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        (ValueKind::StringMap, Value::Object(map)) => map
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join(","),
+        (_, other) => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod editor_contract_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn key(path: &str) -> &'static ConfigKey {
+        CONFIG_KEYS.iter().find(|k| k.path == path).unwrap()
+    }
+
+    /// Every project-admissible catalogue row has exactly one editor shape,
+    /// and every `*` family has an add route or is file-only, nested below an
+    /// existing name, or hidden. Iterates the catalogue: no fixed count.
+    #[test]
+    fn every_project_admissible_family_has_a_shape_and_a_header_when_it_needs_one() {
+        let mut families = 0;
+        for row in CONFIG_KEYS {
+            let shape = key_shape(row);
+            // Shape follows type and merge metadata.
+            assert_eq!(
+                shape == KeyShape::List,
+                row.merge == Merge::Concat,
+                "{}: additive rows, and only they, are entry-edited lists",
+                row.path
+            );
+            if row.merge == Merge::Concat {
+                assert_eq!(row.kind, ValueKind::StringList, "{}", row.path);
+            }
+            assert_eq!(
+                matches!(shape, KeyShape::Object | KeyShape::ObjectMember),
+                row.kind == ValueKind::Object,
+                "{}",
+                row.path
+            );
+            assert_eq!(
+                shape.is_inline_editable(),
+                !matches!(
+                    shape,
+                    KeyShape::Object | KeyShape::ObjectMember | KeyShape::Hidden
+                )
+            );
+            if !is_project_setting(row) {
+                continue;
+            }
+            families += 1;
+            match shape {
+                KeyShape::Scalar | KeyShape::Object => {
+                    assert!(!row.is_map_member(), "{}", row.path);
+                    assert_eq!(header_path(row), None);
+                    assert!(resolve_header(row.path).is_none(), "{}", row.path);
+                }
+                KeyShape::List => {
+                    let header = resolve_header(row.path).unwrap();
+                    assert_eq!(header.key, row);
+                    assert!(header.admits_new_entry() && !header.admits_new_member());
+                    assert_eq!(header.child_prefix, None);
+                }
+                KeyShape::MapMember | KeyShape::ObjectMember => {
+                    let path = header_path(row).unwrap();
+                    let header = resolve_header(path).unwrap();
+                    assert_eq!(header.key, row, "{path}");
+                    assert_eq!(header.shape, shape);
+                    assert_eq!(header.child_prefix.as_deref(), Some(&*format!("{path}.")));
+                    // The add route exists for maps of leaves and only them.
+                    assert_eq!(header.admits_new_member(), shape == KeyShape::MapMember);
+                    // A header is never a settable leaf.
+                    assert!(resolve(path).is_err(), "{path} must not resolve as a key");
+                }
+                KeyShape::NestedLeaf => {
+                    assert!(row.is_map_member(), "{}", row.path);
+                    assert_eq!(header_path(row), None);
+                }
+                KeyShape::Hidden => panic!("{} is hidden but project-admissible", row.path),
+            }
+        }
+        assert!(families > 0);
+    }
+
+    #[test]
+    fn the_named_families_have_their_planned_shapes() {
+        for (path, shape) in [
+            ("workflows.dynamic.guidance", KeyShape::List),
+            ("overlays", KeyShape::List),
+            ("workflows.dynamic.agentsToModels.*", KeyShape::MapMember),
+            ("agents.flags.*", KeyShape::MapMember),
+            ("runtime.builtin.imageSource", KeyShape::Object),
+            ("runtime.builtin.images.*", KeyShape::ObjectMember),
+            ("runtime.builtin.registries.*", KeyShape::ObjectMember),
+            ("tui.integrations.*", KeyShape::ObjectMember),
+            ("tui.integrations.*.enabled", KeyShape::NestedLeaf),
+            (
+                "agents.hostSettings.overrides.*.exclude",
+                KeyShape::NestedLeaf,
+            ),
+            ("agents.yolo.disallowedTools", KeyShape::Scalar),
+            ("runtime.dockerfile", KeyShape::Scalar),
+            ("workServers.*.labels", KeyShape::NestedLeaf),
+            ("workServers.*.labels.*", KeyShape::Hidden),
+        ] {
+            assert_eq!(key_shape(key(path)), shape, "{path}");
+        }
+    }
+
+    #[test]
+    fn global_only_keys_and_project_metadata_are_not_project_settings() {
+        for path in [
+            "project.name",
+            "project.repos",
+            "project.setupSource",
+            "runtime.kind",
+            "workItems.providers.*.baseUrl",
+            "workItems.providers.*.tokenEnv",
+            "agents.auth.refresh.enabled",
+            "daemon.maxConcurrentJobs",
+            "workServers.*.url",
+        ] {
+            assert!(!is_project_setting(key(path)), "{path}");
+        }
+        for path in ["agents.flags.*", "workItems.dir", "tui.backend", "overlays"] {
+            assert!(is_project_setting(key(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn headers_resolve_through_their_child_or_list_row_and_never_as_leaves() {
+        let flags = resolve_header("agents.flags").unwrap();
+        assert_eq!(flags.key.path, "agents.flags.*");
+        assert_eq!(flags.child_prefix.as_deref(), Some("agents.flags."));
+        let models = resolve_header("workflows.dynamic.agentsToModels").unwrap();
+        assert_eq!(models.key.path, "workflows.dynamic.agentsToModels.*");
+        assert!(models.admits_new_member());
+        let guidance = resolve_header("workflows.dynamic.guidance").unwrap();
+        assert_eq!(guidance.key.path, "workflows.dynamic.guidance");
+        assert!(guidance.admits_new_entry());
+        for object_map in [
+            "runtime.builtin.images",
+            "runtime.builtin.registries",
+            "tui.integrations",
+            "agents.hostSettings.overrides",
+        ] {
+            let header = resolve_header(object_map).unwrap();
+            assert_eq!(header.shape, KeyShape::ObjectMember);
+            assert!(!header.admits_new_member() && !header.admits_new_entry());
+        }
+        for not_a_header in [
+            "agents",
+            "agents.default",
+            "agents.flags.codex",
+            "runtime.builtin.imageSource",
+            "workServers",
+            "workServers.x.labels",
+            "workflows.dynamic.guidance.0",
+            "nope",
+            "",
+        ] {
+            assert!(resolve_header(not_a_header).is_none(), "{not_a_header}");
+        }
+    }
+
+    #[test]
+    fn map_member_names_follow_the_schema_not_an_agent_allowlist() {
+        let none: [&str; 0] = [];
+        for header in ["agents.flags", "workflows.dynamic.agentsToModels"] {
+            // A custom agent nobody installed, and an all-digit name.
+            for name in ["my-custom_agent", "42", "a", &"a".repeat(63)] {
+                assert_eq!(
+                    check_map_member(header, name, &none).unwrap(),
+                    MapMemberName::New {
+                        key: format!("{header}.{name}")
+                    }
+                );
+            }
+            for name in [
+                "",
+                " ",
+                "Codex",
+                "-lead",
+                "_lead",
+                "a.b",
+                "a b",
+                "a/b",
+                "a*",
+                "é",
+                &"a".repeat(64),
+            ] {
+                let error = check_map_member(header, name, &none).unwrap_err();
+                assert!(matches!(error, KeyError::Name { .. }), "{name:?}: {error}");
+                assert!(error.to_string().contains(MAP_NAME));
+            }
+        }
+    }
+
+    #[test]
+    fn an_existing_name_is_focused_and_a_folded_collision_is_refused() {
+        let existing = ["my-agent", "codex"];
+        assert_eq!(
+            check_map_member("agents.flags", "codex", &existing).unwrap(),
+            MapMemberName::Existing {
+                key: "agents.flags.codex".into()
+            }
+        );
+        let error = check_map_member("agents.flags", "my_agent", &existing).unwrap_err();
+        assert_eq!(
+            error,
+            KeyError::DuplicateName {
+                a: "agents.flags.my-agent".into(),
+                b: "agents.flags.my_agent".into(),
+            }
+        );
+        // The same fold the derived environment names use.
+        let row = key("agents.flags.*");
+        assert_eq!(row.env_name(&["my-agent"]), row.env_name(&["my_agent"]));
+        assert_eq!(
+            check_map_member("agents.flags", "other", &existing)
+                .unwrap()
+                .key(),
+            "agents.flags.other"
+        );
+    }
+
+    #[test]
+    fn only_maps_of_leaves_admit_a_new_member() {
+        let none: [&str; 0] = [];
+        for header in [
+            "runtime.builtin.images",
+            "runtime.builtin.registries",
+            "tui.integrations",
+            "workflows.dynamic.guidance",
+        ] {
+            assert!(matches!(
+                check_map_member(header, "name", &none).unwrap_err(),
+                KeyError::ObjectNotSettable { .. }
+            ));
+        }
+        assert!(matches!(
+            check_map_member("agents.default", "name", &none).unwrap_err(),
+            KeyError::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn the_json_array_form_keeps_argument_boundaries_and_the_comma_form_is_unchanged() {
+        let flags = key("agents.flags.*");
+        assert_eq!(
+            parse_editor_input(flags, r#"["--add-dir", "a,b", "say \"hi\"", " lead"]"#).unwrap(),
+            ParsedEdit::Set(json!(["--add-dir", "a,b", "say \"hi\"", " lead"]))
+        );
+        assert_eq!(
+            parse_editor_input(flags, "--verbose, --model x").unwrap(),
+            ParsedEdit::Set(json!(["--verbose", "--model x"]))
+        );
+        assert_eq!(
+            parse_editor_input(flags, "--verbose, --model x").unwrap(),
+            ParsedEdit::Set(parse_input(flags, "--verbose, --model x").unwrap())
+        );
+        assert_eq!(
+            parse_editor_input(flags, "null").unwrap(),
+            ParsedEdit::Unset
+        );
+        assert_eq!(
+            parse_editor_input(flags, r#"["null"]"#).unwrap(),
+            ParsedEdit::Set(json!(["null"]))
+        );
+        for malformed in [r#"["a""#, r#"["a", 1]"#, r#"[["a"]]"#, r#"[null]"#] {
+            let error = parse_editor_input(flags, malformed)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("JSON array of strings"),
+                "{malformed}: {error}"
+            );
+        }
+        // Not a list key: `[` is ordinary text.
+        assert_eq!(
+            parse_editor_input(key("runtime.dockerfile"), "[x]").unwrap(),
+            ParsedEdit::Set(json!("[x]"))
+        );
+        assert!(parse_editor_input(key("agents.launchMode"), "bogus").is_err());
+    }
+
+    #[test]
+    fn editor_text_round_trips_whole_values() {
+        let flags = key("agents.flags.*");
+        for value in [
+            json!(["--verbose", "--model x"]),
+            json!(["a,b", "c"]),
+            json!(["null"]),
+            json!(["a", "null"]),
+            json!([" padded "]),
+            json!(["[bracket"]),
+            json!([""]),
+            json!([]),
+            json!(["quote \" and \\ and \n and é"]),
+        ] {
+            let text = editor_text(flags, &value);
+            assert_eq!(
+                parse_editor_input(flags, &text).unwrap(),
+                ParsedEdit::Set(value.clone()),
+                "{value} via {text:?}"
+            );
+        }
+        assert_eq!(
+            editor_text(flags, &json!(["--verbose", "--model x"])),
+            "--verbose, --model x"
+        );
+        let ports = key("runtime.builtin.network.hostPorts");
+        for value in [json!([80, 443]), json!([])] {
+            assert_eq!(
+                parse_editor_input(ports, &editor_text(ports, &value)).unwrap(),
+                ParsedEdit::Set(value)
+            );
+        }
+        let vcpus = key("runtime.builtin.vcpus");
+        assert_eq!(editor_text(vcpus, &json!(4)), "4");
+        assert_eq!(editor_text(key("tui.worker.enabled"), &json!(true)), "true");
+        assert_eq!(
+            editor_text(key("runtime.dockerfile"), &json!("a, b")),
+            "a, b"
+        );
+    }
+
+    #[test]
+    fn structured_list_values_keep_every_entry_verbatim() {
+        let guidance = key("workflows.dynamic.guidance");
+        let entries: Vec<String> = [
+            "Plan first, then implement",
+            "null",
+            "quote \"this\" and \\that\\",
+            "línea única — ünïcödé",
+            "first line\nsecond line",
+            "  leading space kept",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            string_list_value(guidance, &entries).unwrap(),
+            json!(entries)
+        );
+        assert_eq!(
+            string_list_value(key("overlays"), &["env(A,B)".to_string()]).unwrap(),
+            json!(["env(A,B)"])
+        );
+        assert_eq!(string_list_value(guidance, &[]).unwrap(), json!([]));
+        // The existing guidance rules, not new ones.
+        for bad in [
+            vec![" ".to_string()],
+            vec!["x".repeat(crate::data::config::workflows::GUIDANCE_MAX_ENTRY_LEN + 1)],
+            vec!["x".to_string(); crate::data::config::workflows::GUIDANCE_MAX_ENTRIES + 1],
+        ] {
+            let error = string_list_value(guidance, &bad).unwrap_err();
+            assert!(matches!(error, KeyError::Value { .. }), "{error}");
+        }
+        assert!(string_list_value(key("agents.default"), &["x".to_string()]).is_err());
+        assert!(string_list_value(
+            key("runtime.builtin.network.hostPorts"),
+            &["80".to_string()]
+        )
+        .is_err());
+    }
+}
+
 #[cfg(test)]
 mod skills_setup_tests {
     use super::*;
