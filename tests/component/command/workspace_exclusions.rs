@@ -123,7 +123,10 @@ fn linked_checkout_uses_invoking_rules_and_each_retry_observes_fresh_identities(
     let first = engine
         .agent_workspace_exclusions(&selected, &agent, &AgentRunOptions::default())
         .unwrap();
-    assert_eq!(first.plans()[0].host_root(), linked.canonicalize().unwrap());
+    assert_eq!(
+        first.plans()[0].host_root().canonicalize().unwrap(),
+        linked.canonicalize().unwrap()
+    );
     assert_eq!(
         first.plans()[0].targets()[0].guest_target(),
         std::path::Path::new("/workspace/node_modules")
@@ -309,8 +312,12 @@ fn both_overlay_flag_spellings_override_a_configured_duplicate_and_preserve_sibl
         assert!(sink.all()[0].text.contains("for this launch only"));
         assert_eq!(result.directories().len(), 1);
         assert_eq!(
-            result.directories()[0].host(),
-            f.session.git_root().join("node_modules")
+            result.directories()[0].host().canonicalize().unwrap(),
+            f.session
+                .git_root()
+                .join("node_modules")
+                .canonicalize()
+                .unwrap()
         );
         assert_eq!(
             result.directories()[0].guest(),
@@ -432,7 +439,7 @@ fn standalone_and_current_directory_mounts_root_global_targets_independently_of_
             .unwrap();
         assert_eq!(result.plans().len(), 1);
         assert_eq!(
-            result.plans()[0].host_root(),
+            result.plans()[0].host_root().canonicalize().unwrap(),
             selected.canonicalize().unwrap()
         );
         assert_eq!(
