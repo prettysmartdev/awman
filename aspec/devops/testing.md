@@ -206,6 +206,11 @@ anything outside the system tool directories that was not registered. A fake
 installed under an agent's name is allowed: agents are only ever *faked* in
 tests, never run on the host.
 
+Windows job membership queries retain the 4,096-ID bound. Incomplete counts
+that fit the allocated buffer get at most 250 ms to settle; only a complete
+snapshot reaches the retained-handle liveness and PID-reuse checks. Persistent
+inconsistency or query failure stays unverifiable and fails the leak check.
+
 At the end of a test every owned process, port, socket and directory is checked.
 A survivor, an address still accepting connections, or a socket file left in
 `sock_dir` is reported as a `LEAK` and fails the test.

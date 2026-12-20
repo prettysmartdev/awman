@@ -255,49 +255,58 @@ impl Group {
     }
 
     fn member_ids(&self) -> std::io::Result<Vec<u32>> {
-        let mut slots = 16usize;
-        loop {
-            let bytes = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
-                + (slots - 1) * std::mem::size_of::<usize>();
-            let mut storage = vec![0usize; bytes.div_ceil(std::mem::size_of::<usize>())];
-            // SAFETY: storage has the alignment and complete variable-length
-            // capacity required by the queried C struct.
-            let ok = unsafe {
-                QueryInformationJobObject(
-                    self.job,
-                    JobObjectBasicProcessIdList,
-                    storage.as_mut_ptr().cast(),
-                    bytes as u32,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok != 0 {
-                // SAFETY: the query initialized the struct in the aligned buffer.
-                let list =
-                    unsafe { &*(storage.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
-                let count = list.NumberOfProcessIdsInList as usize;
-                if count <= slots && list.NumberOfAssignedProcesses as usize <= count {
-                    // SAFETY: count is bounded by the allocation above.
-                    let ids =
-                        unsafe { std::slice::from_raw_parts(list.ProcessIdList.as_ptr(), count) };
-                    return ids
-                        .iter()
-                        .map(|&id| u32::try_from(id).map_err(std::io::Error::other))
-                        .collect();
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        super::windows_snapshot::read(
+            |slots| {
+                let bytes = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+                    + (slots - 1) * std::mem::size_of::<usize>();
+                let mut storage = vec![0usize; bytes.div_ceil(std::mem::size_of::<usize>())];
+                // SAFETY: storage has the alignment and complete variable-length
+                // capacity required by the queried C struct.
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.job,
+                        JobObjectBasicProcessIdList,
+                        storage.as_mut_ptr().cast(),
+                        bytes as u32,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok != 0 {
+                    // SAFETY: the query initialized the struct in the aligned buffer.
+                    let list =
+                        unsafe { &*(storage.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST) };
+                    let count = list.NumberOfProcessIdsInList as usize;
+                    if count <= slots {
+                        // SAFETY: count is bounded by the allocation above.
+                        let ids = unsafe {
+                            std::slice::from_raw_parts(list.ProcessIdList.as_ptr(), count)
+                        };
+                        let ids = ids
+                            .iter()
+                            .map(|&id| u32::try_from(id).map_err(std::io::Error::other))
+                            .collect::<std::io::Result<Vec<_>>>()?;
+                        return Ok(super::windows_snapshot::Snapshot::List {
+                            assigned: list.NumberOfAssignedProcesses as usize,
+                            ids,
+                        });
+                    }
+                } else {
+                    let error = std::io::Error::last_os_error();
+                    if error.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
+                        return Err(error);
+                    }
                 }
-            } else {
-                let error = std::io::Error::last_os_error();
-                if error.raw_os_error() != Some(ERROR_MORE_DATA as i32) {
-                    return Err(error);
+                Ok(super::windows_snapshot::Snapshot::MoreData)
+            },
+            || {
+                if std::time::Instant::now() >= until {
+                    return false;
                 }
-            }
-            if slots >= 4096 {
-                return Err(std::io::Error::other(
-                    "owned job process list exceeds its bound",
-                ));
-            }
-            slots *= 2;
-        }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                true
+            },
+        )
     }
 }
 
