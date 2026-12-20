@@ -419,7 +419,13 @@ mod tests {
         assert!(ExclusionOwner::default().still_valid());
         // The host directory is replaced (a host reinstall): same name,
         // another object. The old container is no longer reusable.
-        std::fs::remove_dir_all(dir.path().join("app/node_modules")).unwrap();
+        // Keep the old directory alive so the filesystem cannot reuse its
+        // identity for the replacement.
+        std::fs::rename(
+            dir.path().join("app/node_modules"),
+            dir.path().join("app/node_modules-old"),
+        )
+        .unwrap();
         std::fs::create_dir(dir.path().join("app/node_modules")).unwrap();
         assert!(!owner.still_valid());
         verify_sources(&first).unwrap_err();

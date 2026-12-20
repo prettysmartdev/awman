@@ -2,7 +2,7 @@
 //! Shared real filesystem proof. Like project_mounts.rs this uses production
 //! resolution and runtime launches, never hand-written mount flags. Kept free
 //! of dev-dependencies so the builtin worker-host driver can include it.
-use awman::data::config::{effective::ConfigLayers, env::EnvSnapshot, ConfigFile};
+use awman::data::config::{effective::ConfigLayers, env::EnvSnapshot, ConfigFile, FileKind};
 use awman::data::workspace::{
     resolve_workspace_exclusions, WorkspaceAccess, WorkspaceExclusionDeclarations,
     WorkspaceExclusionMount, WorkspaceExclusionPlan, WorkspaceExclusionRequest,
@@ -60,7 +60,7 @@ pub fn plans(
     config: &str,
 ) -> Vec<WorkspaceExclusionPlan> {
     let layers = ConfigLayers {
-        repo: serde_json::from_str::<ConfigFile>(config).unwrap(),
+        repo: ConfigFile::parse(config, FileKind::Repo, &root.join(".awman/config.json")).unwrap(),
         ..Default::default()
     };
     let declarations =

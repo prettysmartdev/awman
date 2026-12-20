@@ -265,7 +265,8 @@ fn duplicates_keep_first_position_and_all_sources_within_and_across_layers() {
     layers.env = ConfigOverrides::new(vec![(EXCLUDED_DIRS_KEY.into(), serde_json::Value::Null)]);
     let decl = WorkspaceExclusionDeclarations::from_layers(&layers, None, Some(&root)).unwrap();
     assert_eq!(decl.global().unwrap().entries(Directory).len(), 1);
-    let mount = WorkspaceExclusionMount::default_mount(&root, &root, WorkspaceAccess::ReadWrite);
+    let mount =
+        WorkspaceExclusionMount::default_mount(&root, "/workspace", WorkspaceAccess::ReadWrite);
     let resolution = resolve(&decl, &[mount], &[], &root).unwrap();
     let plan = &resolution.plans()[0];
     assert_eq!(plan.binding(), None);
@@ -301,7 +302,8 @@ fn empty_lists_resets_and_no_config_leave_the_launch_unchanged() {
         "/mnt/x",
         OverlaySource::GlobalConfig,
     );
-    let mount = WorkspaceExclusionMount::default_mount(&root, &root, WorkspaceAccess::ReadWrite);
+    let mount =
+        WorkspaceExclusionMount::default_mount(&root, "/workspace", WorkspaceAccess::ReadWrite);
     let resolution = resolve(&decl, &[mount], &[overlay], &root).unwrap();
     assert!(resolution.plans().is_empty());
     assert!(resolution.warnings().is_empty());
@@ -418,8 +420,8 @@ fn sourced(host: &Path, guest: &str, source: OverlaySource) -> SourcedOverlay {
     }
 }
 
-/// Default session at host `/foo` (guest spelled the same), `bar` excluded
-/// by the given layer.
+/// Default session mounted at guest `/workspace`, with `bar` excluded by
+/// the given layer. Host paths use the platform's native spelling.
 fn foo_bar(
     base: &Path,
     layer: Layer,
@@ -437,7 +439,8 @@ fn foo_bar(
         _ => unreachable!(),
     }
     let decl = WorkspaceExclusionDeclarations::from_layers(&layers, None, Some(&root)).unwrap();
-    let mount = WorkspaceExclusionMount::default_mount(&root, &root, WorkspaceAccess::ReadWrite);
+    let mount =
+        WorkspaceExclusionMount::default_mount(&root, "/workspace", WorkspaceAccess::ReadWrite);
     (root, decl, mount)
 }
 
@@ -454,7 +457,7 @@ fn one_warning(resolution: &WorkspaceExclusionResolution) -> UserMessage {
 fn an_explicit_overlay_overrides_the_exclusion_for_this_launch_with_one_warning() {
     let base = tempfile::tempdir().unwrap();
     let (root, decl, mount) = foo_bar(base.path(), Layer::Repo);
-    let guest = root.join("bar").display().to_string();
+    let guest = "/workspace/bar".to_string();
     // Also declared in config: the explicit request still wins.
     let mut overlay = sourced(&root.join("bar"), &guest, OverlaySource::RepoConfig);
     overlay.sources.push(origin(OverlaySource::Cli));
@@ -490,7 +493,7 @@ fn an_explicit_overlay_overrides_the_exclusion_for_this_launch_with_one_warning(
 fn a_configured_overlay_in_the_same_file_is_skipped_with_one_warning() {
     let base = tempfile::tempdir().unwrap();
     let (root, decl, mount) = foo_bar(base.path(), Layer::Repo);
-    let guest = root.join("bar").display().to_string();
+    let guest = "/workspace/bar".to_string();
     let mut overlay = sourced(&root.join("bar"), &guest, OverlaySource::RepoConfig);
     overlay.sources[0].file = Some(root.join(".awman/config.json"));
     let resolution = resolve(&decl, &[mount], &[overlay], &root).unwrap();
@@ -559,7 +562,7 @@ fn guest_coverage_and_ancestor_or_descendant_overlaps_conflict() {
     let base = tempfile::tempdir().unwrap();
     let (root, decl, mount) = foo_bar(base.path(), Layer::Repo);
     let outside = checkout(base.path(), "elsewhere", &["deps"], &[]);
-    let bar = root.join("bar").display().to_string();
+    let bar = "/workspace/bar".to_string();
     for (host, guest) in [
         // Covers the guest target from an unrelated host directory.
         (outside.clone(), bar.clone()),
@@ -588,16 +591,8 @@ fn a_mapping_matching_on_both_sides_or_from_duplicate_sources_warns_once() {
     let base = tempfile::tempdir().unwrap();
     let (root, decl, mount) = foo_bar(base.path(), Layer::Repo);
     let bar = root.join("bar");
-    let a = sourced(
-        &bar,
-        &bar.display().to_string(),
-        OverlaySource::GlobalConfig,
-    );
-    let b = sourced(
-        &bar,
-        &format!("{}/", bar.display()),
-        OverlaySource::ProjectConfig,
-    );
+    let a = sourced(&bar, "/workspace/bar", OverlaySource::GlobalConfig);
+    let b = sourced(&bar, "/workspace/bar/", OverlaySource::ProjectConfig);
     let resolution = resolve(&decl, &[mount], &[a.clone(), b, a], &root).unwrap();
     one_warning(&resolution);
     assert_eq!(resolution.warnings()[0].overlay().sources().len(), 2);
@@ -608,7 +603,7 @@ fn an_explicit_partial_grant_keeps_the_shadow_and_records_the_exact_exception() 
     let base = tempfile::tempdir().unwrap();
     let (root, decl, mount) = foo_bar(base.path(), Layer::Global);
     let outside = checkout(base.path(), "elsewhere", &[], &[]);
-    let inside = format!("{}/cache", root.join("bar").display());
+    let inside = "/workspace/bar/cache".to_string();
     let overlay = sourced(&outside, &inside, OverlaySource::Cli);
     let resolution = resolve(&decl, std::slice::from_ref(&mount), &[overlay], &root).unwrap();
     one_warning(&resolution);
@@ -625,11 +620,7 @@ fn an_explicit_partial_grant_keeps_the_shadow_and_records_the_exact_exception() 
     assert_eq!(resolution.plans()[0].targets()[0].exceptions().len(), 1);
 
     // Nothing can be mounted inside an excluded file.
-    let into_file = sourced(
-        &outside,
-        &format!("{}/x", root.join("bar-file").display()),
-        OverlaySource::Cli,
-    );
+    let into_file = sourced(&outside, "/workspace/bar-file/x", OverlaySource::Cli);
     let err = resolve(&decl, &[mount], &[into_file], &root).unwrap_err();
     assert!(
         matches!(err, WorkspaceExclusionPlanError::Overlay { .. }),
