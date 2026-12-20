@@ -551,6 +551,7 @@ pub(super) fn spawn_pty_bridged(
 
     let backend = ContainerExecution {
         mount_guard: instance.options.mount_guard.clone(),
+        exclusions: super::exclusion_mounts::ExclusionOwner::of(&instance.options),
         git_plans: instance.options.git_plans().into_iter().cloned().collect(),
         git_identity: instance
             .options
@@ -622,6 +623,7 @@ pub(super) fn spawn_piped(
 
     let backend = ContainerExecution {
         mount_guard: instance.options.mount_guard.clone(),
+        exclusions: super::exclusion_mounts::ExclusionOwner::of(&instance.options),
         git_plans: instance.options.git_plans().into_iter().cloned().collect(),
         git_identity: instance
             .options
@@ -702,6 +704,7 @@ pub(super) fn spawn_piped_interactive(
     // the container's stdin pipe stays open for the whole JSON-RPC session.
     let backend = ContainerExecution {
         mount_guard: instance.options.mount_guard.clone(),
+        exclusions: super::exclusion_mounts::ExclusionOwner::of(&instance.options),
         git_plans: instance.options.git_plans().into_iter().cloned().collect(),
         git_identity: instance
             .options
@@ -756,6 +759,8 @@ pub(super) fn stop_and_remove(cli: &ContainerCli, name: &str) {
 /// per-backend state is `cli`.
 pub(super) struct ContainerExecution {
     mount_guard: Option<crate::data::mount_authority::MountSourceGuard>,
+    /// The workspace exclusion plans this container was created with.
+    exclusions: super::exclusion_mounts::ExclusionOwner,
     git_plans: Vec<crate::data::git_layout::ProtectedGitMounts>,
     git_identity: Option<String>,
     /// Which CLI owns this container — the binary `cancel` shells out to and
@@ -877,6 +882,12 @@ impl ExecutionBackend for ContainerExecution {
         if self.stdin_injector.is_none() {
             return Ok(false);
         }
+        // A changed excluded host path means the plan would resolve
+        // differently now: this container is not reused, the caller
+        // launches a fresh one against the current host.
+        if !self.exclusions.still_valid() {
+            return Ok(false);
+        }
         let mismatch = || EngineError::GitProtectionMismatch {
             subject: self.container_name.clone(),
             checkout: self
@@ -902,6 +913,10 @@ impl ExecutionBackend for ContainerExecution {
             plan.verify_reuse().map_err(|_| mismatch())?;
         }
         Ok(true)
+    }
+
+    fn workspace_exclusion_identity(&self) -> Option<String> {
+        self.exclusions.identity()
     }
 
     fn try_inject_stdin(&self, bytes: &[u8]) -> Result<bool, EngineError> {
@@ -948,6 +963,8 @@ pub(super) fn verify_mount_sources(options: &ResolvedContainerOptions) -> Result
                 reason: error.to_string(),
             })?;
     }
+    // No-follow recheck of every excluded target, last thing before create.
+    super::exclusion_mounts::verify_sources(&options.workspace_exclusions)?;
     Ok(())
 }
 

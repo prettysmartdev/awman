@@ -562,6 +562,20 @@ impl ContainerRuntime {
         &self,
         request: &BackgroundLaunchRequest<'_>,
     ) -> Result<BackgroundContainer, EngineError> {
+        self.launch_background_with_exclusions(request, &[])
+    }
+
+    /// [`Self::launch_background`] with the Default workspace's exclusion
+    /// plans (WI 0177). An empty slice behaves exactly as before; otherwise
+    /// the plans are checked against this runtime's capability and joined
+    /// to the protected options before they are resolved.
+    pub fn launch_background_with_exclusions(
+        &self,
+        request: &BackgroundLaunchRequest<'_>,
+        plans: &[crate::data::workspace::WorkspaceExclusionPlan],
+    ) -> Result<BackgroundContainer, EngineError> {
+        self.capabilities()
+            .require_workspace_exclusions(plans, self.backend.name())?;
         // All background phases use the resolved option pipeline, including
         // Default workspaces. The legacy raw argv path cannot express a plan.
         let spec = PhaseStepContainerSpec {
@@ -575,8 +589,13 @@ impl ContainerRuntime {
             command: "sleep infinity",
             step_env: None,
         };
-        let mut options =
-            ResolvedContainerOptions::resolve_in(spec.protected_options(&self.env)?, &self.env)?;
+        let mut protected = spec.protected_options(&self.env)?;
+        if !plans.is_empty() {
+            protected.push(super::options::ContainerOption::WorkspaceExclusions(
+                plans.to_vec(),
+            ));
+        }
+        let mut options = ResolvedContainerOptions::resolve_in(protected, &self.env)?;
         options.interactive = false;
         options.remove_on_exit = false;
         options.name = request.name.map(super::options::ContainerName::new);

@@ -606,3 +606,78 @@ fn verified_worktrees_keep_slug_paths_and_pin_git_metadata_read_only() {
         linked
     );
 }
+
+#[test]
+fn exclusion_options_follow_the_selected_binding_and_access_in_both_setup_modes() {
+    use awman::data::workspace::{resolve_workspace_exclusions, WorkspaceExclusionRequest};
+    use awman::engine::container::options::{
+        project_workspace_options, ContainerOption, ResolvedContainerOptions,
+    };
+    for owned in [false, true] {
+        let s = crate::support::sandbox("command::project::launch_plan::exclusion_options_follow_the_selected_binding_and_access_in_both_setup_modes");
+        let mut f = fixture(&s, owned, true);
+        f.session
+            .add_overrides(awman::data::config::ConfigOverrides(vec![(
+                "workspace.excludedDirs".into(),
+                serde_json::json!(["node_modules"]),
+            )]))
+            .unwrap();
+        let full = plan(&f, WorkspaceAccess::ReadWrite);
+        for repo in full.repos() {
+            std::fs::create_dir(repo.host_path.join("node_modules")).unwrap();
+        }
+        let (selected, cwd) = full
+            .step_view(
+                Some("web"),
+                Some(&["web".into()]),
+                WorkspaceAccess::ReadOnly,
+            )
+            .unwrap();
+        let view = ProjectLaunchView::new(
+            Arc::new(selected),
+            "codex",
+            &cwd.unwrap(),
+            WorkspaceAccess::ReadOnly,
+        )
+        .unwrap();
+        assert!(!project_workspace_options(&view)
+            .iter()
+            .any(|o| matches!(o, ContainerOption::WorkspaceExclusions(_))));
+        let declarations = f.session.workspace_exclusion_declarations().unwrap();
+        let mounts = view.exclusion_mounts();
+        let resolution = resolve_workspace_exclusions(WorkspaceExclusionRequest {
+            declarations: &declarations,
+            mounts: &mounts,
+            overlays: &[],
+            invoking_cwd: f.session.working_dir(),
+        })
+        .unwrap();
+        assert_eq!(resolution.plans().len(), 1);
+        let target_plan = &resolution.plans()[0];
+        assert_eq!(target_plan.host_root(), view.plan().repos()[0].host_path);
+        assert_eq!(target_plan.access(), WorkspaceAccess::ReadOnly);
+        assert_eq!(
+            target_plan.targets()[0].guest_target(),
+            std::path::Path::new("/workspace/repos/web/node_modules")
+        );
+        let view = view
+            .with_workspace_exclusions(resolution.into_plans())
+            .unwrap();
+        let options = project_workspace_options(&view);
+        assert_eq!(
+            options
+                .iter()
+                .filter(|o| matches!(o, ContainerOption::WorkspaceExclusions(_)))
+                .count(),
+            1
+        );
+        let resolved = ResolvedContainerOptions::resolve(options).unwrap();
+        assert_eq!(resolved.workspace_exclusions, view.workspace_exclusions());
+        assert!(resolved.read_only_workspace);
+        assert_eq!(
+            resolved.workspace_exclusions[0].binding(),
+            Some(view.plan().repos()[0].binding)
+        );
+        s.finish();
+    }
+}

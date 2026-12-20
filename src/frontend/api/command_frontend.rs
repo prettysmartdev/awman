@@ -2209,6 +2209,7 @@ mod phase_capture_tests {
             },
             "fixture",
             PhaseContainerWorkspace {
+                workspace_exclusions: vec![],
                 private_git: None,
                 workdir: s.work(),
                 host_env: env,

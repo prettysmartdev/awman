@@ -273,6 +273,12 @@ impl BuiltinBackend {
             ContainerBackend::protected_git_view(self),
             ContainerBackend::name(self),
         )?;
+        // No guest-local rendering exists for excluded workspace paths here
+        // (WI 0177): refuse before the image store or a VM is touched.
+        ContainerBackend::capabilities(self).require_workspace_exclusions(
+            &options.workspace_exclusions,
+            ContainerBackend::name(self),
+        )?;
         let output_tail = super::super::process::output_tail_for(&options)?;
         if options.allow_docker {
             return Err(unsupported("docker() (Docker socket bridge)"));

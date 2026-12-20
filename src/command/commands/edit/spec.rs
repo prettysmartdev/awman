@@ -46,10 +46,7 @@ pub(super) async fn run(
             return Err(CommandError::WorkItem(e));
         }
     }
-    let collected =
-        session
-            .effective_config()
-            .collected_overlays(cli_overlays.clone(), None, None)?;
+    let collected = session.collected_overlays(cli_overlays.clone(), None, None)?;
     crate::command::commands::launch_policy::report_docker_requests(&collected.docker, frontend);
     // Agent and named-project admission before any draft. A local spec is
     // edited in the workspace; a remote one through a draft.
@@ -58,7 +55,7 @@ pub(super) async fn run(
         session,
         flags.authoring_request(
             LABEL,
-            crate::command::commands::launch_policy::overlay_guest_paths(&collected),
+            crate::command::commands::launch_policy::overlay_guest_paths(session, &collected)?,
             matches!(&resolved, SpecEditTarget::Local { .. }),
         ),
         frontend,
