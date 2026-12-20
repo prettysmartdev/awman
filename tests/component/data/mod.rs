@@ -22,3 +22,5 @@ mod store_migration;
 mod project;
 
 mod release_fixtures;
+mod workspace_handle_telemetry;
+mod workspace_node_fixture;

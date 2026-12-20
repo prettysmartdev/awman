@@ -18,3 +18,4 @@ mod registry;
 mod sbx;
 mod soak;
 mod templates;
+mod workspace_exclusions;

@@ -320,6 +320,29 @@ When different sources mount the **same host path**:
 
 Different host paths mapped to the **same container path** are both passed to the runtime; one shadows the other, so avoid it.
 
+### Overlays and workspace exclusions
+
+A directory overlay can conflict with a [workspace exclusion](07-configuration.md#workspace-exclusions) when its host source would expose an excluded path, or its container destination overlaps an excluded target. awman prints one warning for each distinct conflict, naming the path, the contributing sources and what it decided.
+
+| Where the overlay came from | Result for this launch |
+|---|---|
+| `-o` / `--overlay`, or the same request made directly in the TUI or API, even if the overlay is also configured | The mapping is honored, with a warning that it overrides only the conflicting part of the exclusion for this launch. |
+| Configuration (any layer, in either order, including the same file as the exclusion) | The exclusion is kept, the conflicting overlay is skipped and a warning names the skipped mapping. |
+
+For a checkout at `/foo` that excludes `bar`, this overrides the exclusion for that mapping on one launch:
+
+```sh
+awman chat -o 'dir(/foo/bar:/foo/bar)'
+```
+
+Only the conflicting part is overridden. The example adds your host `bar` at `/foo/bar` in the container, but `bar` in the workspace (`/workspace/bar`) is still excluded. To use your host copy in place of the excluded directory for one launch, map it onto that location:
+
+```sh
+awman chat -o 'dir(/foo/bar:/workspace/bar)'
+```
+
+The next launch without the flag honors the saved rule again. Neither decision changes your configuration. Other exclusions, read-only restrictions and every independent [mount check](04-security-and-isolation.md#overlay-mounts) still apply.
+
 ### Skills overlays
 
 Skills use **union/additive** semantics:

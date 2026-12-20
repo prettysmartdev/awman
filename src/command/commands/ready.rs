@@ -501,9 +501,7 @@ impl Command for ReadyCommand {
             } else {
                 (None, Vec::new())
             };
-        let collected = session
-            .effective_config()
-            .collected_overlays(Vec::new(), None, None)?;
+        let collected = session.collected_overlays(Vec::new(), None, None)?;
         crate::command::commands::launch_policy::report_docker_requests(
             &collected.docker,
             frontend.as_mut(),

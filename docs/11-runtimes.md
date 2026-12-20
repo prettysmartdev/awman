@@ -736,6 +736,28 @@ authentication.
 
 ---
 
+## Workspace exclusions by runtime
+
+[Workspace exclusions](07-configuration.md#workspace-exclusions) need the runtime to put empty, container-private storage over a directory of the mounted checkout. A runtime is listed as supported only after that behavior has been verified on a real daemon or VM. Where it is not, the launch is refused before any container or VM starts, with a message naming the runtime, the guest path, the reason and the config key; awman never tries another runtime or exposes the host path.
+
+| Runtime | Existing directory, writable | Existing directory, read-only | Missing directory | Files |
+|---|---|---|---|---|
+| Docker | Not yet supported | Not yet supported | Refused | Refused |
+| Apple Containers | Not yet supported | Refused | Refused | Refused |
+| Builtin microVM | Not yet supported | Not yet supported | Refused | Refused |
+| Docker Sandboxes | Refused | Refused | Refused | Refused |
+| Remote runtimes | Refused | Refused | Refused | Refused |
+
+"Not yet supported" means the rendering is not qualified for use, so launches with an applicable rule are refused today. Reasons for the permanent refusals:
+
+- **Missing directory.** The runtime would create the mount point inside your checkout, leaving a new directory on the host. Create the directory on the host first, or remove the rule. (A missing path named only by a global entry is skipped and never reaches the runtime.)
+- **Files.** A file can only be hidden by a placeholder, not true absence, which no backend provides.
+- **Docker Sandboxes.** A sandbox has one persistent workspace, so there is no per-container view.
+
+On a supported runtime the storage is per container and memory-backed (Docker and Apple Containers: tmpfs). It is empty at start, discarded at exit, and counts against the container's memory limit. See [Security and isolation](04-security-and-isolation.md#workspace-exclusions) for what is and is not protected.
+
+---
+
 ## Projects and runtimes
 
 A session in a named [project](01-concepts.md#projects) needs a runtime that can mount several host directories at once.

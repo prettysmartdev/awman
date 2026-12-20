@@ -375,7 +375,13 @@ impl ExecWorkflowCommand {
         prepared: PreparedRun,
         mut frontend: SharedWorkflowFrontend,
     ) -> Result<ExecWorkflowOutcome, CommandError> {
-        let engines = &self.engines;
+        let mut launch_engines = self.engines.clone();
+        launch_engines.agent_engine = Arc::new(
+            (*launch_engines.agent_engine)
+                .clone()
+                .with_workspace_exclusion_session(prepared.original_session.clone()),
+        );
+        let engines = &launch_engines;
         let squad_identity = self.squad_identity.as_ref();
         let task_workspace = self.task_workspace.as_deref();
         let image_root = self.image_root.as_deref();
@@ -623,11 +629,51 @@ impl ExecWorkflowCommand {
                     return Err(e.into());
                 }
             }
+        } else if project_plan.is_none()
+            && mount_path != original_session.git_root()
+            && !original_session
+                .workspace_exclusion_declarations()
+                .map_err(crate::data::error::DataError::from)?
+                .is_empty()
+        {
+            original_session.scoped_to_directory(&mount_path)?
         } else {
             original_session
         };
         session.set_flags(workflow_flag_config(flags));
         session.add_overrides(workflow_flag_overrides(flags))?;
+
+        {
+            let (engines, session, workflow, plan, mount, cli, shared) = (
+                engines.clone(),
+                session.clone(),
+                workflow.clone(),
+                project_plan.clone(),
+                mount_path.clone(),
+                cli_typed.clone(),
+                shared.clone(),
+            );
+            let source = flags.overlay_source;
+            super::factory::buffered_off_executor(
+                move |reports| {
+                    super::exclusions::preflight(
+                        super::exclusions::Preflight {
+                            engines: &engines,
+                            session: &session,
+                            workflow: &workflow,
+                            plan: plan.as_ref(),
+                            default_root: &mount,
+                            access,
+                            cli: &cli,
+                            caller_source: source,
+                        },
+                        reports,
+                    )
+                },
+                |reports| reports.replay(&mut **shared.lock().unwrap()),
+            )
+            .await??;
+        }
 
         // 9. Run the engine with three-phase coordination.
         let yolo = flags.yolo;
@@ -667,7 +713,6 @@ impl ExecWorkflowCommand {
         let engine_work_item_context = work_item_context.clone();
         let workflow_overlays_for_factory = workflow.overlays.clone();
         let active_workflow_context_permission = session
-            .effective_config()
             .collected_overlays_from(
                 cli_typed.clone(),
                 flags.overlay_source,
@@ -703,6 +748,8 @@ impl ExecWorkflowCommand {
             };
             let proxy = shared.clone();
             let factory = CommandLayerFactory {
+                workspace_session: session.clone(),
+                workspaces: Default::default(),
                 host_settings: self.host_settings.clone(),
                 cancel: cancel.clone(),
                 settings_profile: settings_profile.cloned(),
@@ -1929,6 +1976,7 @@ pub(crate) fn resolve_phase_image(
 /// not the union of all phase entries' overlays.
 #[derive(Default)]
 pub(crate) struct PhaseEnvironment {
+    pub(super) exclusion_launch: Option<PhaseExclusionLaunch>,
     /// `env()` overlay values (and the run's fixed identity), passed by name.
     pub(super) env: std::collections::HashMap<String, String>,
     pub(super) secret_env: Vec<(String, crate::data::secret::SecretString)>,
@@ -1938,6 +1986,11 @@ pub(crate) struct PhaseEnvironment {
     /// own environment, which the caller-env deny-list refuses for
     /// `GIT_CONFIG_*`. Set only through [`Self::add_grant_literals`].
     pub(super) literal_env: std::collections::HashMap<String, String>,
+}
+
+pub(super) struct PhaseExclusionLaunch {
+    pub collected: crate::data::config::overlays::CollectedOverlays,
+    pub command_mounts: Vec<crate::engine::overlay::DirectorySpec>,
 }
 
 impl std::ops::Deref for PhaseEnvironment {
@@ -2018,12 +2071,28 @@ pub(crate) fn collect_single_entry_overlays(
     ),
     CommandError,
 > {
-    let collected = session.effective_config().collected_overlays_from(
-        cli_typed.to_vec(),
-        caller_source,
-        None,
-        entry_overlays,
-    )?;
+    let invoker = engines.agent_engine.workspace_overlay_session(session);
+    let collected =
+        invoker.collected_overlays_from(cli_typed.to_vec(), caller_source, None, entry_overlays)?;
+    if !engines
+        .agent_engine
+        .workspace_exclusion_session(session)
+        .workspace_exclusion_declarations()
+        .map_err(crate::data::error::DataError::from)?
+        .is_empty()
+    {
+        // Resolve the actual selected phase roots before scanning directories.
+        let mut env = PhaseEnvironment::resolve(
+            &collected.env_passthrough,
+            engines.command_secrets().as_deref(),
+            crate::data::config::env::host_var,
+        );
+        env.exclusion_launch = Some(PhaseExclusionLaunch {
+            collected,
+            command_mounts: command_mounts.to_vec(),
+        });
+        return Ok((Vec::new(), env));
+    }
 
     // Prefer the running image's baked-in $HOME (the actual runtime
     // authority) over what the local Dockerfile.dev says — the two can
@@ -2111,6 +2180,13 @@ pub(crate) async fn finish_cancelled_cleanup(
     mut cleanup: crate::data::workflow_cleanup::WorkflowCleanup,
     frontend: SharedWorkflowFrontend,
 ) -> Result<(), CommandError> {
+    let mut launch_engines = engines.clone();
+    launch_engines.agent_engine = Arc::new(
+        (*engines.agent_engine)
+            .clone()
+            .with_workspace_exclusion_session(original_session.clone()),
+    );
+    let engines = &launch_engines;
     // Private execution input is recreated after a restart, since the
     // original temp file was owned by the cancelled invocation.
     let recovery_input = cleanup

@@ -333,6 +333,23 @@ awman exec prompt --agent-flag=--config --agent-flag=key=value "fix the build"
 
 `--overlay 'docker()'` (quote it) mounts the host Docker socket into the container, giving the agent the ability to build and run Docker containers. It replaces the removed `--allow-docker` flag, which now stops with a message pointing here. Granting it prints a warning: the agent can then modify files outside its workspace, including other worktrees' Git metadata. See [Security & Isolation](04-security-and-isolation.md#docker-socket-access) for details on when to use this.
 
+### Installing your own `node_modules`
+
+A `node_modules` built on your Mac contains binaries for macOS, which a Linux container cannot run (and the reverse). [Workspace exclusions](07-configuration.md#workspace-exclusions) let the agent install its own copy inside the container while your host copy stays untouched. The steps are the same on Mac and Linux:
+
+```sh
+# 1. Save the rule for this repository
+awman config set workspace.excludedDirs app/node_modules
+
+# 2. Start a session and ask the agent to install and test
+awman chat
+#   > cd app && npm ci && npm test
+```
+
+Inside the session, `app/node_modules` starts empty, so `npm ci` fills a container-private copy and `npm test` uses it. When the container exits the copy is discarded; the next session starts empty again. Edits to `package.json` and the lockfile are ordinary workspace edits and do appear on your host. With `--read-only-workspace` the excluded directory is empty and read-only, so the agent cannot install into it; an install from an earlier session is never carried over. Run the install and the tests in one writable session.
+
+This needs a runtime that can enforce the exclusion; in this release none is yet qualified, and the launch is refused with a message naming the runtime and reason (see [Workspace exclusions by runtime](11-runtimes.md#workspace-exclusions-by-runtime)). In a workflow, run install and tests in the same step ([details](05-workflows.md#workspace-exclusions-and-containers)).
+
 ### `--read-only-workspace`
 
 Use `--read-only-workspace` (on `chat`, `exec prompt` or `exec workflow`) when you want an agent to inspect a

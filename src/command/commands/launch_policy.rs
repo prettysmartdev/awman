@@ -44,7 +44,6 @@ pub fn effective_docker_grant(
 ) -> Result<bool, CommandError> {
     let overlays = LaunchPolicy::parse_overlay_flags(overlay_flags)?;
     Ok(session
-        .effective_config()
         .collected_overlays(overlays, None, None)?
         .docker
         .effective())
@@ -79,13 +78,64 @@ pub fn report_docker_requests(
 /// The container destinations of a launch's directory overlays, which the
 /// project mount layout must leave free.
 pub fn overlay_guest_paths(
+    session: &Session,
     collected: &crate::data::config::overlays::CollectedOverlays,
-) -> Vec<std::path::PathBuf> {
-    collected
-        .directories
+) -> Result<Vec<std::path::PathBuf>, CommandError> {
+    let declarations = session
+        .workspace_exclusion_declarations()
+        .map_err(crate::data::error::DataError::from)?;
+    if declarations.is_empty() {
+        return Ok(collected
+            .directories
+            .iter()
+            .map(|d| d.container.clone().into())
+            .collect());
+    }
+    let mounts = if let Some(pin) = session.project() {
+        pin.bindings
+            .iter()
+            .map(|binding| {
+                binding
+                    .authority
+                    .check_workspace(&binding.host_root)
+                    .map_err(|e| CommandError::Other(e.to_string()))?;
+                Ok(crate::data::workspace::WorkspaceExclusionMount::repository(
+                    binding.id,
+                    &binding.host_root,
+                    crate::data::project::paths::repo_guest_path(&binding.slug),
+                    WorkspaceAccess::ReadWrite,
+                ))
+            })
+            .collect::<Result<Vec<_>, CommandError>>()?
+    } else {
+        vec![
+            crate::data::workspace::WorkspaceExclusionMount::default_mount(
+                session.git_root(),
+                crate::data::workspace::WORKSPACE_GUEST_PATH,
+                WorkspaceAccess::ReadWrite,
+            ),
+        ]
+    };
+    let resolution = crate::data::workspace::resolve_workspace_exclusions(
+        crate::data::workspace::WorkspaceExclusionRequest {
+            declarations: &declarations,
+            mounts: &mounts,
+            overlays: &collected.declarations,
+            invoking_cwd: session.working_dir(),
+        },
+    )
+    .map_err(crate::data::error::DataError::from)?;
+    let mut directories = collected.directories.clone();
+    resolution.retain_surviving(&mut directories, session.working_dir());
+    Ok(directories
         .iter()
+        .filter(|directory| {
+            !resolution.warnings().iter().any(|warning| {
+                warning.overlay().guest() == std::path::Path::new(&directory.container)
+            })
+        })
         .map(|d| std::path::PathBuf::from(&d.container))
-        .collect()
+        .collect())
 }
 
 /// Move collected directory, SSH, skill and env overlays onto a launch's run
@@ -95,6 +145,7 @@ pub fn apply_collected_overlays(
     collected: crate::data::config::overlays::CollectedOverlays,
     run: &mut crate::engine::agent::AgentRunOptions,
 ) {
+    run.overlay_declarations = collected.declarations;
     run.allow_docker = collected.docker.effective();
     run.directory_overlays = collected.directories;
     run.ssh_directories = collected.ssh_directories;

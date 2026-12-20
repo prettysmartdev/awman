@@ -710,6 +710,14 @@ Before teardown starts, awman re-checks the [workflow prerequisites](#workflow-p
 
 When an API client [cancels a running command](09-api-and-remote-mode.md#cancel-a-command), the workflow stops, and teardown still runs so cleanup steps are kept. The publishing steps `push_branch`, `create_pull_request` and `poll_ci` are skipped, and no `on_failure` retry or remediation is started. The command ends `cancelled` with exit code 130.
 
+### Workspace exclusions and containers
+
+With [workspace exclusions](07-configuration.md#workspace-exclusions), an excluded directory such as `app/node_modules` starts empty in every container and is discarded when that container exits. A workflow step that installs dependencies therefore cannot hand them to the next step: separate steps, retries and a fresh container for a later step all start empty. Other edits, including lockfile changes, stay in the shared checkout as usual.
+
+Run the install and the tests in the same container: put them in one step prompt (`run npm ci in app, then npm test`), or use the **↓** [same-container](#next-step-same-container) action, which sends the next prompt to the container that is still running. A setup command step that installs dependencies does not help a later agent step.
+
+If the selected runtime cannot enforce an applicable rule, the workflow is refused before the step starts. The runtime and path are in the message.
+
 ### Container execution model
 
 Every setup and teardown step that runs a command (every step type except `poll_ci`, which awman runs itself) gets its own container from the base image, with the session workdir mounted and only that step's overlays applied. How that container runs depends on where you started the workflow:

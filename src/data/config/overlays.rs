@@ -17,7 +17,9 @@
 
 use crate::data::config::EffectiveConfig;
 use crate::data::error::DataError;
+use crate::data::project::RepoBindingId;
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 /// Read-only or read-write, as a mount is granted to an agent.
 ///
@@ -107,6 +109,7 @@ pub enum TypedOverlay {
 /// Aggregated overlay information after collecting from all sources.
 #[derive(Debug, Clone, Default)]
 pub struct CollectedOverlays {
+    pub declarations: Vec<SourcedOverlay>,
     pub directories: Vec<DirectorySpec>,
     pub docker: DockerOverlay,
     pub ssh_directories: Vec<DirectorySpec>,
@@ -131,6 +134,29 @@ pub enum OverlaySource {
     SquadTask,
     Lease,
     Unknown,
+}
+/// Origin established by collection, never deserialized from a caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayOrigin {
+    pub source: OverlaySource,
+    pub binding: Option<RepoBindingId>,
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourcedOverlay {
+    pub overlay: TypedOverlay,
+    pub sources: Vec<OverlayOrigin>,
+}
+
+impl OverlayOrigin {
+    fn new(source: OverlaySource) -> Self {
+        Self {
+            source,
+            binding: None,
+            file: None,
+        }
+    }
 }
 impl OverlaySource {
     pub fn may_grant_host_control(self) -> bool {
@@ -511,6 +537,126 @@ fn overlay_source(ec: &EffectiveConfig, spec: &str) -> &'static str {
     }
 }
 
+// Mirror the ordinary additive merge, including override resets. Only the
+// primary repository's ordinary config contributes overlays.
+fn config_origins(
+    ec: &EffectiveConfig,
+    root: Option<&Path>,
+    primary: Option<RepoBindingId>,
+) -> Vec<(String, Vec<OverlayOrigin>)> {
+    fn add(
+        entries: &mut Vec<(String, Vec<OverlayOrigin>)>,
+        values: &[String],
+        origin: OverlayOrigin,
+    ) {
+        for value in values {
+            if let Some((_, origins)) = entries.iter_mut().find(|(s, _)| s.trim() == value.trim()) {
+                if !origins.contains(&origin) {
+                    origins.push(origin.clone());
+                }
+            } else {
+                entries.push((value.clone(), vec![origin.clone()]));
+            }
+        }
+    }
+    let layers = ec.layers();
+    let mut entries = Vec::new();
+    if let Some(values) = &layers.global.overlays {
+        add(
+            &mut entries,
+            values,
+            OverlayOrigin {
+                source: OverlaySource::GlobalConfig,
+                binding: None,
+                file: crate::data::config::file::global_config_path(ec.env()).ok(),
+            },
+        );
+    }
+    if let Some(project) = &layers.project {
+        if let Some(values) = &project.file.overlays {
+            add(
+                &mut entries,
+                values,
+                OverlayOrigin {
+                    source: OverlaySource::ProjectConfig,
+                    binding: None,
+                    file: Some(project.path.clone()),
+                },
+            );
+        }
+    }
+    if !layers
+        .project
+        .as_ref()
+        .is_some_and(|p| p.setup_source == crate::data::project::SetupSource::Project)
+    {
+        if let Some(values) = &layers.repo.overlays {
+            let repo_root = primary
+                .and_then(|id| {
+                    layers
+                        .mounted_repos
+                        .iter()
+                        .find(|p| p.binding == id)
+                        .map(|p| p.root.as_path())
+                })
+                .or(root);
+            add(
+                &mut entries,
+                values,
+                OverlayOrigin {
+                    source: OverlaySource::RepoConfig,
+                    binding: primary,
+                    file: repo_root.map(crate::data::config::file::repo_config_path),
+                },
+            );
+        }
+    }
+    if let Some(values) = layers.task.as_ref().and_then(|f| f.overlays.as_ref()) {
+        add(
+            &mut entries,
+            values,
+            OverlayOrigin::new(OverlaySource::TaskConfig),
+        );
+    }
+    for (overrides, source) in [
+        (&layers.env, OverlaySource::Environment),
+        (&layers.set, OverlaySource::SetFlag),
+    ] {
+        for (_, value) in overrides.iter().filter(|(path, _)| path == "overlays") {
+            if value.is_null() {
+                entries.clear();
+            } else if let Some(values) = value.as_array() {
+                let values: Vec<String> = values
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                add(&mut entries, &values, OverlayOrigin::new(source));
+            }
+        }
+    }
+    entries
+}
+
+fn record_declaration(
+    declarations: &mut Vec<SourcedOverlay>,
+    overlay: &TypedOverlay,
+    origin: OverlayOrigin,
+) {
+    if let Some(existing) = declarations
+        .iter_mut()
+        .find(|entry| entry.overlay == *overlay)
+    {
+        if !existing.sources.contains(&origin) {
+            existing.sources.push(origin);
+        }
+    } else {
+        declarations.push(SourcedOverlay {
+            overlay: overlay.clone(),
+            sources: vec![origin],
+        });
+    }
+}
+
 impl EffectiveConfig {
     /// Collect every overlay source into one `CollectedOverlays`.
     ///
@@ -545,7 +691,29 @@ impl EffectiveConfig {
         workflow_overlays: Option<&[String]>,
         step_overlays: Option<&[String]>,
     ) -> Result<CollectedOverlays, DataError> {
+        self.collected_overlays_with_context(
+            cli_typed_overlays,
+            caller_source,
+            workflow_overlays,
+            step_overlays,
+            None,
+            None,
+        )
+    }
+
+    /// Collect with the invoking session's original repository identity.
+    pub fn collected_overlays_with_context(
+        &self,
+        cli_typed_overlays: Vec<TypedOverlay>,
+        caller_source: OverlaySource,
+        workflow_overlays: Option<&[String]>,
+        step_overlays: Option<&[String]>,
+        root: Option<&Path>,
+        primary: Option<RepoBindingId>,
+    ) -> Result<CollectedOverlays, DataError> {
         let ec = self;
+        let config_origins = config_origins(ec, root, primary);
+        let mut declarations = Vec::new();
         let mut docker = DockerOverlay::default();
         let mut dirs = Vec::new();
         let mut ssh_directories = Vec::new();
@@ -590,8 +758,27 @@ impl EffectiveConfig {
                 }
             })?;
             for typed in parsed {
+                if let Some((_, origins)) = config_origins
+                    .iter()
+                    .find(|(value, _)| value.trim() == s.trim())
+                {
+                    for origin in origins {
+                        record_declaration(&mut declarations, &typed, origin.clone());
+                    }
+                } else {
+                    record_declaration(
+                        &mut declarations,
+                        &typed,
+                        OverlayOrigin::new(OverlaySource::Unknown),
+                    );
+                }
                 if !matches!(typed, TypedOverlay::Docker) {
-                    process_typed(typed, OverlaySource::Unknown);
+                    let source = config_origins
+                        .iter()
+                        .find(|(value, _)| value.trim() == s.trim())
+                        .and_then(|(_, origins)| origins.first())
+                        .map_or(OverlaySource::Unknown, |origin| origin.source);
+                    process_typed(typed, source);
                     continue;
                 }
                 let layers = ec.layers();
@@ -637,6 +824,7 @@ impl EffectiveConfig {
 
         // 4. CLI flag overlays (highest priority).
         for typed in cli_typed_overlays {
+            record_declaration(&mut declarations, &typed, OverlayOrigin::new(caller_source));
             process_typed(typed, caller_source);
         }
 
@@ -650,6 +838,11 @@ impl EffectiveConfig {
                     }
                 })?;
                 for typed in parsed {
+                    record_declaration(
+                        &mut declarations,
+                        &typed,
+                        OverlayOrigin::new(OverlaySource::WorkflowFile),
+                    );
                     process_typed(typed, OverlaySource::WorkflowFile);
                 }
             }
@@ -665,12 +858,18 @@ impl EffectiveConfig {
                     }
                 })?;
                 for typed in parsed {
+                    record_declaration(
+                        &mut declarations,
+                        &typed,
+                        OverlayOrigin::new(OverlaySource::WorkflowEntry),
+                    );
                     process_typed(typed, OverlaySource::WorkflowEntry);
                 }
             }
         }
 
         Ok(CollectedOverlays {
+            declarations,
             directories: dirs,
             docker,
             ssh_directories,
@@ -679,6 +878,36 @@ impl EffectiveConfig {
             env_passthrough,
             context_overlays,
         })
+    }
+}
+
+impl crate::data::session::Session {
+    /// Collect using the invoking session's pinned configuration identity.
+    pub fn collected_overlays_from(
+        &self,
+        overlays: Vec<TypedOverlay>,
+        source: OverlaySource,
+        workflow: Option<&[String]>,
+        step: Option<&[String]>,
+    ) -> Result<CollectedOverlays, DataError> {
+        self.effective_config().collected_overlays_with_context(
+            overlays,
+            source,
+            workflow,
+            step,
+            Some(self.definition_root()),
+            self.project_membership()
+                .map(|membership| membership.primary),
+        )
+    }
+
+    pub fn collected_overlays(
+        &self,
+        overlays: Vec<TypedOverlay>,
+        workflow: Option<&[String]>,
+        step: Option<&[String]>,
+    ) -> Result<CollectedOverlays, DataError> {
+        self.collected_overlays_from(overlays, OverlaySource::Cli, workflow, step)
     }
 }
 
@@ -917,5 +1146,144 @@ mod docker_overlay_tests {
         grant.record(OverlaySource::GlobalConfig);
         assert!(grant.effective());
         assert_eq!(grant.granted_by, Some(OverlaySource::Cli));
+    }
+    use crate::data::config::{ConfigLayers, EnvSnapshot};
+
+    #[test]
+    fn duplicates_keep_explicit_and_config_origins_without_changing_projection() {
+        let mut layers = ConfigLayers::default();
+        layers.global.overlays = Some(vec!["dir(/host:/guest:ro)".into()]);
+        layers.repo.overlays = layers.global.overlays.clone();
+        let binding = RepoBindingId::new();
+        let config =
+            EffectiveConfig::resolve(layers, Default::default(), EnvSnapshot::empty()).unwrap();
+        let flags = parse_overlay_list("dir(/host:/guest:ro)").unwrap();
+        let collected = config
+            .collected_overlays_with_context(
+                flags,
+                OverlaySource::Cli,
+                None,
+                None,
+                Some(Path::new("/repo")),
+                Some(binding),
+            )
+            .unwrap();
+        assert_eq!(collected.directories.len(), 2);
+        assert_eq!(collected.declarations.len(), 1);
+        let sources = &collected.declarations[0].sources;
+        assert_eq!(
+            sources.iter().map(|s| s.source).collect::<Vec<_>>(),
+            vec![
+                OverlaySource::GlobalConfig,
+                OverlaySource::RepoConfig,
+                OverlaySource::Cli
+            ]
+        );
+        assert_eq!(sources[1].binding, Some(binding));
+        assert_eq!(
+            sources[1].file.as_deref(),
+            Some(Path::new("/repo/.awman/config.json"))
+        );
+        assert_eq!(
+            collected.directories[0].permission,
+            OverlayPermission::ReadOnly
+        );
+    }
+
+    #[test]
+    fn reset_discards_earlier_origins_and_workflow_is_not_explicit() {
+        let mut layers = ConfigLayers::default();
+        layers.global.overlays = Some(vec!["dir(/host:/guest)".into()]);
+        layers
+            .env
+            .0
+            .push(("overlays".into(), serde_json::Value::Null));
+        layers
+            .set
+            .0
+            .push(("overlays".into(), serde_json::json!(["dir(/host:/guest)"])));
+        let config =
+            EffectiveConfig::resolve(layers, Default::default(), EnvSnapshot::empty()).unwrap();
+        let workflow = vec!["dir(/host:/guest)".into()];
+        let collected = config
+            .collected_overlays_from(
+                parse_overlay_list("dir(/host:/guest)").unwrap(),
+                OverlaySource::Lease,
+                Some(&workflow),
+                Some(&workflow),
+            )
+            .unwrap();
+        assert_eq!(
+            collected.declarations[0]
+                .sources
+                .iter()
+                .map(|s| s.source)
+                .collect::<Vec<_>>(),
+            vec![
+                OverlaySource::SetFlag,
+                OverlaySource::Lease,
+                OverlaySource::WorkflowFile,
+                OverlaySource::WorkflowEntry
+            ]
+        );
+    }
+
+    #[test]
+    fn project_setup_controls_primary_and_secondary_overlays_are_ignored() {
+        use crate::data::config::effective::{MountedRepoPolicy, ProjectLayer};
+        use crate::data::project::{ProjectId, ProjectRevision, RepoSlug, SetupSource};
+        let primary = RepoBindingId::new();
+        let secondary = RepoBindingId::new();
+        for setup_source in [SetupSource::PrimaryRepo, SetupSource::Project] {
+            let mut layers = ConfigLayers::default();
+            layers.repo.overlays = Some(vec!["dir(/same:/guest)".into()]);
+            let project_file = crate::data::config::ConfigFile {
+                overlays: layers.repo.overlays.clone(),
+                ..Default::default()
+            };
+            layers.project = Some(ProjectLayer {
+                file: project_file,
+                path: "/project/config.json".into(),
+                root: "/project".into(),
+                project_id: ProjectId::new(),
+                revision: ProjectRevision::of_bytes(b"test"),
+                setup_source,
+            });
+            layers.mounted_repos = vec![MountedRepoPolicy {
+                binding: secondary,
+                slug: RepoSlug::parse("secondary").unwrap(),
+                root: "/secondary".into(),
+                file: layers.repo.clone(),
+            }];
+            let config =
+                EffectiveConfig::resolve(layers, Default::default(), EnvSnapshot::empty()).unwrap();
+            let collected = config
+                .collected_overlays_with_context(
+                    vec![],
+                    OverlaySource::Cli,
+                    None,
+                    None,
+                    Some(Path::new("/primary")),
+                    Some(primary),
+                )
+                .unwrap();
+            let origins = &collected.declarations[0].sources;
+            assert_eq!(origins[0].source, OverlaySource::ProjectConfig);
+            assert_eq!(
+                origins[0].file.as_deref(),
+                Some(Path::new("/project/config.json"))
+            );
+            assert_eq!(
+                origins.len(),
+                if setup_source == SetupSource::PrimaryRepo {
+                    2
+                } else {
+                    1
+                }
+            );
+            assert!(!origins
+                .iter()
+                .any(|origin| origin.binding == Some(secondary)));
+        }
     }
 }

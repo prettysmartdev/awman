@@ -1491,6 +1491,7 @@ impl LocalTaskEvaluator {
                 Some(collected.env_passthrough.clone())
             },
             directory_overlays: collected.directories.clone(),
+            overlay_declarations: collected.declarations.clone(),
             ssh_directories: collected.ssh_directories.clone(),
             command_mounts: vec![run_mount],
             include_all_skills: collected.include_all_skills,

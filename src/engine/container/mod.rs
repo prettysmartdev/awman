@@ -22,6 +22,7 @@ mod builtin;
 mod deferred;
 pub mod display;
 mod docker;
+mod exclusion_mounts;
 pub use docker::validate_attach_git_protection;
 mod host_cli_backend;
 pub mod host_env_denylist;

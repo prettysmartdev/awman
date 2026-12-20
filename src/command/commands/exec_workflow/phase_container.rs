@@ -21,7 +21,7 @@
 //! `stderr` is left empty.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -121,6 +121,7 @@ impl PhaseProject<'_> {
 }
 
 pub(crate) struct PhaseContainerWorkspace {
+    pub workspace_exclusions: Vec<crate::data::workspace::WorkspaceExclusionPlan>,
     pub private_git: Option<Arc<crate::engine::git::remote_push::RemotePushGit>>,
     pub workdir: PathBuf,
     pub host_env: crate::data::config::env::EnvSnapshot,
@@ -158,12 +159,77 @@ impl PhaseContainerFactory<'_> {
         overlays: &[OverlaySpec],
     ) -> Result<Box<dyn AgentExec>, EngineError> {
         let launch = self.agent_engine.builtin_launch_settings(self.session)?;
-        let view = self
+        let mut view = self
             .project
             .as_ref()
             .map(|project| project.view(step.index))
             .transpose()?;
-        let workdir = view.as_ref().map_or(self.workdir, |view| view.cwd());
+        let workdir = view
+            .as_ref()
+            .map_or(self.workdir, |view| view.cwd())
+            .to_path_buf();
+        let mounts = view.as_ref().map_or_else(
+            || {
+                vec![
+                    crate::data::workspace::WorkspaceExclusionMount::default_mount(
+                        &workdir,
+                        if cfg!(windows) {
+                            Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH)
+                        } else {
+                            &workdir
+                        },
+                        crate::data::workspace::WorkspaceAccess::ReadWrite,
+                    ),
+                ]
+            },
+            |view| view.exclusion_mounts(),
+        );
+        let declarations = env
+            .exclusion_launch
+            .as_ref()
+            .map_or(&[][..], |inputs| inputs.collected.declarations.as_slice());
+        let resolution =
+            self.agent_engine
+                .resolve_workspace_exclusions(self.session, &mounts, declarations)?;
+        resolution.report_warnings(&mut **self.frontend.lock().unwrap());
+        self.agent_engine
+            .require_workspace_exclusions(&resolution)?;
+        let mut resolved_overlays = Vec::new();
+        if let Some(inputs) = &env.exclusion_launch {
+            let mut directories = inputs.collected.directories.clone();
+            resolution.retain_surviving(
+                &mut directories,
+                self.agent_engine
+                    .workspace_exclusion_session(self.session)
+                    .working_dir(),
+            );
+            for directory in &mut directories {
+                directory.host = crate::data::fs::OverlayPathResolver::make_absolute_with_cwd(
+                    &directory.host,
+                    self.agent_engine
+                        .workspace_exclusion_session(self.session)
+                        .working_dir(),
+                )
+                .to_string_lossy()
+                .into_owned();
+            }
+            resolved_overlays = self.agent_engine.overlay_engine().build_scoped_overlays(
+                self.session,
+                crate::engine::overlay::PhaseOverlayRequest {
+                    directories,
+                    ssh_directories: inputs.collected.ssh_directories.clone(),
+                    container_home: self.runtime.image_home_dir(self.image)?,
+                },
+                None,
+                &inputs.command_mounts,
+            )?;
+        }
+        resolved_overlays.extend_from_slice(overlays);
+        let overlays = resolved_overlays.as_slice();
+        view = view
+            .map(|v| v.with_workspace_exclusions(resolution.plans().to_vec()))
+            .transpose()
+            .map_err(|e| EngineError::Config(e.to_string()))?;
         let mut secret_env = self.secret_env.to_vec();
         // Caller overrides come last, including names also supplied by grants.
         secret_env.extend(env.secret_env.iter().cloned());
@@ -176,6 +242,7 @@ impl PhaseContainerFactory<'_> {
                         step,
                         self.image,
                         PhaseContainerWorkspace {
+                            workspace_exclusions: resolution.plans().to_vec(),
                             private_git: self.transport.cloned(),
                             workdir: workdir.to_path_buf(),
                             host_env: self.session.env().clone(),
@@ -204,14 +271,16 @@ impl PhaseContainerFactory<'_> {
                     secret_env: &secret_env,
                     name: name.as_deref(),
                     image: self.image,
-                    workdir,
+                    workdir: &workdir,
                     env,
                     literal_env: &env.literal_env,
                     overlays,
                     builtin_launch: launch.as_ref(),
                 };
                 let background = match &view {
-                    None => self.runtime.start_background(&request)?,
+                    None => self
+                        .runtime
+                        .launch_background_with_exclusions(&request, resolution.plans())?,
                     Some(view) => self.runtime.start_project_background(
                         &request,
                         &crate::engine::container::phase_step::ProjectPhaseSpec {
@@ -410,9 +479,22 @@ impl InteractivePhaseContainer {
             step_env,
         };
         let instance = match &self.project {
-            None => self
-                .runtime
-                .build_phase_step_in(&spec, &self.workspace.host_env)?,
+            None => {
+                let mut options = spec.protected_options(&self.workspace.host_env)?;
+                if !self.workspace.workspace_exclusions.is_empty() {
+                    options.push(
+                        crate::engine::container::options::ContainerOption::WorkspaceExclusions(
+                            self.workspace.workspace_exclusions.clone(),
+                        ),
+                    );
+                }
+                let options =
+                    crate::engine::container::options::ResolvedContainerOptions::resolve_in(
+                        options,
+                        &self.workspace.host_env,
+                    )?;
+                self.runtime.build(options)?
+            }
             Some(view) => self.runtime.build_project_phase_step_in(
                 &spec,
                 &crate::engine::container::phase_step::ProjectPhaseSpec {

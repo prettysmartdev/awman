@@ -959,6 +959,60 @@ awman config set agents.hostSettings.overrides.claude.exclude .claude/plugins/ca
 awman config set agents.hostSettings.overrides.claude.exclude ''
 ```
 
+### Workspace exclusions
+
+`workspace.excludedDirs` and `workspace.excludedFiles` keep chosen paths of the mounted checkout out of an agent's view, so the agent can create its own copy inside the container. The typical use is `node_modules`: the agent runs `npm ci` for the container's operating system and architecture, and your host's `node_modules` is neither read nor changed. Both keys are lists of strings that default to `[]`, and either can live in the global file, the repo file or the project file.
+
+```json
+{
+  "workspace": {
+    "excludedDirs": ["app/node_modules"],
+    "excludedFiles": ["app/local.override.json"]
+  }
+}
+```
+
+> **Runtime support.** A launch with any applicable exclusion is refused before anything starts unless the selected runtime can enforce it. In this release no runtime is yet qualified to enforce them, so such a launch stops with an error naming the runtime, the path and the reason. See [Workspace exclusions by runtime](11-runtimes.md#workspace-exclusions-by-runtime). The keys are accepted and validated today, and a launch with no applicable rule is unchanged.
+
+- **Paths are relative to the mount.** Each entry is a literal path relative to the root of the mount, not to your working directory or the guest working directory. In a normal session `app/node_modules` is `/workspace/app/node_modules`, even when you start awman from a subdirectory or a worktree. In a [named project](#projects) the same entry is `/workspace/repos/<repo>/app/node_modules` in each repository it applies to. Spaces inside names are fine. Empty entries (including the empty item in `a,,b`), absolute paths, `..`, empty or `.` components, backslashes, wildcards, commas, `:` and anything inside `.git` are rejected; the error names the key, the entry and where it was set.
+- **A directory covers everything under it.** A directory rule and a file rule for the same path conflict and are refused.
+- **Unmatched global entries are ignored silently.** A global rule is checked against each repository the launch mounts. Where the path does not exist, or the repository is not part of the launch, the entry is skipped with no message, placeholder or runtime requirement, so one global list can name `node_modules`, `.venv` and `target` for every repository. Entries from repo and project files, the environment and `--set` are explicit and apply even when the path does not exist yet.
+- **Sources add up.** For each repository, rules combine in this order: matching global entries, that repository's own file (in a project, every repository's own file), the project file, `AWMAN_WORKSPACE_EXCLUDED_DIRS` / `AWMAN_WORKSPACE_EXCLUDED_FILES`, then `--set`. Duplicates are dropped, first one wins.
+- **A workflow's `repos` only selects repositories.** It chooses which mounts take part in a step; it does not add or remove rules.
+- **Independent of other exclusions.** These keys do not affect `agents.hostSettings.overrides.<agent>.exclude`, `.gitignore` or the image build context.
+
+For example, with these three files:
+
+```json
+// ~/.awman/config.json (global)
+{ "workspace": { "excludedDirs": ["node_modules"] } }
+
+// api repository file
+{ "workspace": { "excludedDirs": ["dist"] } }
+
+// web repository file
+{ "workspace": { "excludedDirs": [".next"] } }
+
+// project file
+{ "workspace": { "excludedDirs": ["build"] } }
+```
+
+a project launch that mounts `api` and `web` excludes `node_modules` (only if `api` has one), `dist` and `build` in `api`, and `node_modules` (only if `web` has one), `.next` and `build` in `web`. No layer replaces another; each only adds.
+
+A project-file entry applies to **every** repository the launch mounts, relative to each repository's root, and applies even where the path does not exist. Each runtime refuses to exclude a directory that does not exist, so put a rule for a path that only one repository has in that repository's own file, or in the global file, where a missing path is skipped.
+
+```sh
+# One launch only (comma-separated, added to saved rules)
+awman chat --set workspace.excludedDirs=app/node_modules
+
+# Save for this repository
+awman config set workspace.excludedDirs app/node_modules,packages/ui/node_modules
+```
+
+**Inspect and remove.** `awman config show` and `awman config get workspace.excludedDirs` list the entries of each configuration file and the combined list, which also includes environment and `--set` additions. `awman config set` edits the list of the layer you choose. An empty list, a reset or `awman config unset` clears only that layer, so to stop excluding a path, remove it at each source that supplies it.
+
+**Before downgrading.** An awman version that predates these keys does not know `workspace`. Remove the settings first (`awman config unset workspace.excludedDirs` and `workspace.excludedFiles` in each layer that sets them, including the project file, and unset the two environment variables), then downgrade.
+
 ### Show status in the terminal tab bar
 
 To control status in your terminal's tab bar, use `tui.programStatus.emit`
@@ -1435,6 +1489,8 @@ the obsolete entries are dropped the next time awman writes the global config.
 | `workflows.dynamic.defaultLeader` | string | `null` | task | no | yes | `AWMAN_WORKFLOWS_DYNAMIC_DEFAULT_LEADER` | Default dynamic-workflow leader as agent::model. |
 | `workflows.dynamic.agentsToModels.*` | list<string> | `[]` | task | no | yes | `AWMAN_WORKFLOWS_DYNAMIC_AGENTS_TO_MODELS_<NAME>` | Models a dynamic-workflow leader may schedule for the named agent. |
 | `workflows.dynamic.guidance` (additive) | list<string> | `[]` | task | no | yes | `AWMAN_WORKFLOWS_DYNAMIC_GUIDANCE` | Instructions the dynamic-workflow leader follows; layers add (at most 50). |
+| `workspace.excludedDirs` (additive) | list<string> | `[]` | repo | no | no | `AWMAN_WORKSPACE_EXCLUDED_DIRS` | Mount-root-relative directories hidden from the agent's live workspace view; layers add, none removes. |
+| `workspace.excludedFiles` (additive) | list<string> | `[]` | repo | no | no | `AWMAN_WORKSPACE_EXCLUDED_FILES` | Mount-root-relative files hidden from the agent's live workspace view; layers add, none removes. |
 | `worktree.naming.prefix` | string | `"awman"` | repo | no | no | `AWMAN_WORKTREE_NAMING_PREFIX` | Prefix of generated branch and worktree names; empty for none. Enter it without the separator (connor, not connor/). |
 | `worktree.naming.prefixSeparator` | enum `/\|.\|-\|_` | `"/"` | repo | no | no | `AWMAN_WORKTREE_NAMING_PREFIX_SEPARATOR` | Separator between prefix and name: /, ., -, or _. |
 | `worktree.naming.partSeparator` | enum `-\|_\|.` | `"-"` | repo | no | no | `AWMAN_WORKTREE_NAMING_PART_SEPARATOR` | Separator between name parts and before a numeric collision suffix: -, _, or .. |

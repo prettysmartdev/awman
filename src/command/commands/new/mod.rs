@@ -88,11 +88,7 @@ async fn prepare_new(
     global: bool,
     frontend: &mut dyn NewCommandFrontend,
 ) -> Result<PreparedAuthoring, CommandError> {
-    let collected =
-        command
-            .session
-            .effective_config()
-            .collected_overlays(Vec::new(), None, None)?;
+    let collected = command.session.collected_overlays(Vec::new(), None, None)?;
     prepare_authoring(
         &command.engines,
         &command.session,
@@ -100,8 +96,9 @@ async fn prepare_new(
             label,
             agent: &None,
             other_guest_paths: crate::command::commands::launch_policy::overlay_guest_paths(
+                &command.session,
                 &collected,
-            ),
+            )?,
             modes: command.modes,
             writes_workspace: !global,
         },

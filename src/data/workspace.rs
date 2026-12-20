@@ -11,6 +11,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+mod exclusion_probe;
+mod exclusions;
+pub use exclusion_probe::{
+    HostExclusionProbe, ProbeProblem, TargetObservation, WorkspaceExclusionProbe,
+};
+pub use exclusions::*;
+
 /// Where the session workspace is mounted inside every agent container.
 pub const WORKSPACE_GUEST_PATH: &str = "/workspace";
 
