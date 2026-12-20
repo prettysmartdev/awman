@@ -407,6 +407,119 @@ async fn sidebar_highlight_cancel_confirm_and_plus_do_not_move_existing_tabs() {
 }
 
 #[tokio::test]
+async fn repeated_ctrl_p_wraps_projects_and_confirms_only_after_idle_delay() {
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::repeated_ctrl_p_wraps_projects_and_confirms_only_after_idle_delay"));
+    let (mut app, _) = fixture(&s);
+    create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
+    create(&mut app, draft(&s, "Accounts", SetupSource::PrimaryRepo));
+    select(&mut app, None);
+    ctrl(&mut app, 'p');
+    let now = Instant::now();
+    app.poll_project_selection(now + Duration::from_secs(10));
+    assert_eq!(app.projects.highlight, Some(0));
+    assert!(!app.projects.busy(), "opening alone never auto-selects");
+
+    let key = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+    let start = now + Duration::from_secs(11);
+    for (step, expected) in [1, 2, 0, 1].into_iter().enumerate() {
+        let at = start + Duration::from_millis(step as u64 * 900);
+        assert!(app.intercept_project_key_at(key, at));
+        assert_eq!(app.projects.highlight, Some(expected));
+        assert!(!app.projects.busy());
+        assert_eq!(app.projects.projection.selected, None);
+        app.poll_project_selection(at + Duration::from_millis(900));
+        assert!(!app.projects.busy(), "each Ctrl-P restarts the delay");
+    }
+    assert!(draw(&mut app, 180, 30).contains("pause >1s"));
+    let last = start + Duration::from_millis(2700);
+    app.poll_project_selection(last + Duration::from_secs(1));
+    assert!(!app.projects.busy(), "exactly one second is not enough");
+    let expected = app.projects.projection.entries[1].id;
+    app.poll_project_selection(last + Duration::from_millis(1001));
+    assert!(app.projects.busy());
+    settled(&mut app);
+    assert_eq!(app.projects.projection.selected, expected);
+    assert_eq!(app.projects.highlight, None);
+    assert!(app.projects.wizard.is_none());
+    assert_eq!(app.tabs.len(), 1, "switching does not create a tab");
+    app.poll_project_selection(last + Duration::from_secs(5));
+    assert!(!app.projects.busy());
+    drop(app);
+    s.finish();
+}
+
+#[tokio::test]
+async fn intervening_keys_keep_ctrl_p_confirmation_manual() {
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::intervening_keys_keep_ctrl_p_confirmation_manual"));
+    let (mut app, _) = fixture(&s);
+    create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
+    for key in [
+        KeyCode::Down,
+        KeyCode::Up,
+        KeyCode::Left,
+        KeyCode::Char('z'),
+    ] {
+        select(&mut app, None);
+        ctrl(&mut app, 'p');
+        bare(&mut app, key);
+        let highlight = app.projects.highlight.unwrap();
+        let expected = app.projects.projection.entries[highlight].id;
+        app.poll_project_selection(Instant::now() + Duration::from_secs(2));
+        assert!(!app.projects.busy());
+        ctrl(&mut app, 'p');
+        assert!(app.projects.busy(), "Ctrl-P confirms after {key:?}");
+        settled(&mut app);
+        assert_eq!(app.projects.projection.selected, expected);
+        assert_eq!(app.projects.highlight, None);
+    }
+    drop(app);
+    s.finish();
+}
+
+#[tokio::test]
+async fn cycling_yields_to_arrows_enter_and_escape_without_a_stale_timer() {
+    let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::cycling_yields_to_arrows_enter_and_escape_without_a_stale_timer"));
+    let (mut app, _) = fixture(&s);
+    let id = create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
+    select(&mut app, None);
+    ctrl(&mut app, 'p');
+    ctrl(&mut app, 'p');
+    bare(&mut app, KeyCode::Down);
+    assert_eq!(app.projects.highlight, Some(2), "arrows can still reach +");
+    app.poll_project_selection(Instant::now() + Duration::from_secs(2));
+    assert!(!app.projects.busy());
+    ctrl(&mut app, 'p');
+    assert!(app.projects.wizard.is_none(), "only Enter opens +");
+    assert_eq!(app.projects.highlight, Some(2));
+    bare(&mut app, KeyCode::Enter);
+    assert!(app.projects.wizard.is_some());
+    bare(&mut app, KeyCode::Esc);
+
+    ctrl(&mut app, 'p');
+    ctrl(&mut app, 'p');
+    bare(&mut app, KeyCode::Esc);
+    app.poll_project_selection(Instant::now() + Duration::from_secs(2));
+    assert_eq!(app.projects.projection.selected, None);
+    assert!(!app.projects.busy());
+    assert_eq!(app.projects.highlight, None);
+
+    ctrl(&mut app, 'p');
+    app.poll_project_selection(Instant::now() + Duration::from_secs(2));
+    assert!(!app.projects.busy(), "reopening has no old deadline");
+    ctrl(&mut app, 'p');
+    bare(&mut app, KeyCode::Enter);
+    assert!(
+        app.projects.busy(),
+        "Enter confirms immediately while cycling"
+    );
+    settled(&mut app);
+    assert_eq!(app.projects.projection.selected, Some(id));
+    assert_eq!(app.projects.highlight, None);
+    drop(app);
+    s.finish();
+}
+
+#[tokio::test]
 async fn project_switch_restores_last_tab_and_tab_cycles_stay_grouped() {
     let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::project_switch_restores_last_tab_and_tab_cycles_stay_grouped"));
     let (mut app, backend) = fixture(&s);

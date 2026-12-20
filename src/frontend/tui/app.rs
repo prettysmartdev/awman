@@ -681,6 +681,7 @@ impl App {
     pub fn tick_all_tabs(&mut self) {
         self.poll_project_operations();
         self.refresh_project_projection();
+        self.poll_project_selection(std::time::Instant::now());
         if self.command_dialog_active
             && self
                 .command_dialog_deadline

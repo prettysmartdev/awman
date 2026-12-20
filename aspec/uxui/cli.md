@@ -895,8 +895,15 @@ unsupported-attachment error; named sessions are never relabeled Default.
   project rows in width.
   Up/Down move the highlight
   through Default, the projects and a boxed `+` that is shown only during
-  selection; they never switch projects. Enter or Ctrl-P confirms the
-  highlighted project; Enter on `+` opens the wizard; Esc leaves without
+  selection; they never switch projects. If the next input after opening
+  selection is another Ctrl-P, it advances to the next project and starts
+  cycling mode. Further Ctrl-P presses wrap through Default and the named
+  projects, skipping `+ new project`. More than one second after the last
+  Ctrl-P, the highlighted project is confirmed as with Enter. Opening selection
+  alone never starts a timer. Any other key or mouse/paste input cancels cycling
+  for that selection session; arrow navigation retains its existing behavior,
+  with Enter or Ctrl-P confirming the highlighted project. Enter also confirms
+  immediately while cycling. Enter on `+` opens the wizard; Esc leaves without
   switching. Confirming or cancelling collapses the strip back to centered
   abbreviation squares. Ctrl-P is handled before terminal forwarding, and an open
   dialog keeps its own keys. Shift-Up/Down are not project navigation;
