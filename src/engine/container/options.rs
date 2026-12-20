@@ -4,6 +4,7 @@
 //! option requires one variant and one branch in `ResolvedContainerOptions::ingest`.
 
 mod project_skills;
+mod workspace_exclusions;
 pub use project_skills::SettingsSkillMount;
 pub mod protected_git;
 
@@ -250,6 +251,11 @@ pub enum ContainerOption {
     ReadOnlyWorkspace(bool),
     /// Sealed invocation layout and actual per-container cwd/access.
     ProjectWorkspace(crate::data::project::ProjectLaunchView),
+    /// Typed workspace exclusion plans (WI 0177) for Default and project
+    /// containers alike. Ingested once into
+    /// `ResolvedContainerOptions::workspace_exclusions`; never converted to
+    /// overlays or scratch tmpfs entries.
+    WorkspaceExclusions(Vec<crate::data::workspace::WorkspaceExclusionPlan>),
     /// A private host directory mounted read-write for this execution. The
     /// guard follows the same confirmed-guest-exit lifecycle as prompt mounts.
     TemporaryDirectoryMount {
@@ -579,6 +585,9 @@ pub(crate) const OUTPUT_SECRET_ENV_LABEL: &str = "awman.output-secret-env";
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedContainerOptions {
     pub project_workspace: Option<crate::data::project::ProjectLaunchView>,
+    /// From `ContainerOption::WorkspaceExclusions`; the sole runtime input
+    /// for workspace exclusions. Empty (the default) changes nothing.
+    pub workspace_exclusions: Vec<crate::data::workspace::WorkspaceExclusionPlan>,
     pub skill_warnings: Vec<crate::data::skill_warning::SkillWarning>,
     pub settings_skill_mounts: Vec<SettingsSkillMount>,
     /// Protected Git plans of a non-project launch (named projects carry
@@ -922,6 +931,7 @@ impl ResolvedContainerOptions {
         }
         // The protected Git view is checked for every create, read-only or
         // not, before anything else about the union (WI 0148).
+        self.validate_workspace_exclusions()?;
         self.validate_protected_git()?;
         if let Some(view) = &self.project_workspace {
             return self.validate_project_workspace(view);
@@ -1168,6 +1178,7 @@ impl ResolvedContainerOptions {
         use crate::engine::error::EngineError;
         let bad = |s: &str| EngineError::Config(s.into());
         view.verify_sources().map_err(|e| bad(&e.to_string()))?;
+        self.validate_workspace_exclusions()?;
         self.validate_protected_git()?;
         if let Some(env) = &self.host_env {
             validate_project_sources(view.plan(), env)?;
@@ -1222,16 +1233,21 @@ impl ResolvedContainerOptions {
             // Only the plan's own repository mounts live under
             // `/workspace/repos`; any other mount there would look like an
             // unlisted repository (security review L11).
-            if a.container_path.starts_with("/workspace/repos") && !expected.contains(a) {
+            if a.container_path.starts_with("/workspace/repos")
+                && !expected.contains(a)
+                && !expected.iter().any(|owner| self.exclusion_pair(owner, a))
+            {
                 return Err(bad(
                     "only the project's repositories may be mounted under /workspace/repos",
                 ));
             }
             for b in mounts.iter().skip(i + 1) {
                 let git_pair = protected_git::admitted_pair(&git_plans, a, b);
+                let exclusion_pair = self.exclusion_pair(a, b);
                 if (a.container_path.starts_with(&b.container_path)
                     || b.container_path.starts_with(&a.container_path))
                     && !git_pair
+                    && !exclusion_pair
                     && !self
                         .settings_skill_mounts
                         .iter()
@@ -1312,7 +1328,15 @@ impl ResolvedContainerOptions {
             remove_on_exit: true,
             ..Self::default()
         };
+        let mut exclusion_seen = false;
         for opt in options {
+            if matches!(opt, ContainerOption::WorkspaceExclusions(_))
+                && std::mem::replace(&mut exclusion_seen, true)
+            {
+                return Err(ResolveError::Conflict(
+                    "duplicate workspace exclusion plans".into(),
+                ));
+            }
             r.ingest(opt)?;
         }
         if !r.protected_git.is_empty() || r.no_git_view {
@@ -1439,6 +1463,16 @@ impl ResolvedContainerOptions {
             ContainerOption::Overlay(v) => self.overlays.push(v),
             ContainerOption::Tmpfs(v) => self.tmpfs.push(v),
             ContainerOption::ReadOnlyWorkspace(v) => self.read_only_workspace |= v,
+            ContainerOption::WorkspaceExclusions(plans) => {
+                if !plans.is_empty() && !self.workspace_exclusions.is_empty() {
+                    return Err(ResolveError::Conflict(
+                        "duplicate workspace exclusion plans".into(),
+                    ));
+                }
+                if !plans.is_empty() {
+                    self.workspace_exclusions = plans;
+                }
+            }
             ContainerOption::ProjectWorkspace(view) => {
                 if self.project_workspace.is_some() {
                     return Err(ResolveError::Conflict(
@@ -1617,6 +1651,8 @@ impl ResolvedContainerOptions {
 
     fn validate(&self) -> Result<(), ResolveError> {
         self.validate_caller_env()?;
+        self.validate_workspace_exclusions()
+            .map_err(|e| ResolveError::Conflict(e.to_string()))?;
         if let Some(view) = &self.project_workspace {
             self.validate_project_workspace(view)
                 .map_err(|e| ResolveError::Conflict(e.to_string()))?;
@@ -1726,6 +1762,11 @@ pub fn project_workspace_options(
         .into_iter()
         .map(ContainerOption::Overlay)
         .collect();
+    if !view.workspace_exclusions().is_empty() {
+        options.push(ContainerOption::WorkspaceExclusions(
+            view.workspace_exclusions().to_vec(),
+        ));
+    }
     options.push(ContainerOption::WorkingDir(view.cwd().into()));
     options.push(ContainerOption::ProjectWorkspace(view.clone()));
     options.push(ContainerOption::Label {

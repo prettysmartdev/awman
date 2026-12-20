@@ -604,6 +604,42 @@ impl SourceIdentity {
         }
     }
 
+    /// The identity of a held descriptor's `fstat` result (no link is
+    /// followed: the caller opened or stat'ed the entry itself).
+    #[cfg(unix)]
+    pub(crate) fn from_dev_ino(dev: u64, ino: u64) -> Self {
+        Self { dev, ino }
+    }
+
+    /// The identity of the entry at `path` itself, refusing a symbolic link
+    /// or reparse point instead of following it. `Ok(None)` where the
+    /// platform offers no stable identity.
+    pub fn of_no_follow(path: &Path) -> Result<Option<Self>, MountAuthorityError> {
+        let metadata =
+            std::fs::symlink_metadata(path).map_err(|e| MountAuthorityError::Unresolvable {
+                path: path.to_path_buf(),
+                reason: e.to_string(),
+            })?;
+        let linked = metadata.file_type().is_symlink() || {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                metadata.file_attributes() & 0x400 != 0
+            }
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        };
+        if linked {
+            return Err(MountAuthorityError::Unresolvable {
+                path: path.to_path_buf(),
+                reason: "is a symbolic link or reparse point".into(),
+            });
+        }
+        Self::of(path)
+    }
+
     #[cfg(unix)]
     fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;

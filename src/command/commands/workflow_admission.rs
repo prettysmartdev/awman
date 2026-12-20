@@ -361,7 +361,7 @@ impl<'a> WorkflowAdmission<'a> {
         if let Some(collected) = self.collected.get() {
             return Ok(collected);
         }
-        let collected = self.session.effective_config().collected_overlays_from(
+        let collected = self.session.collected_overlays_from(
             self.overlays.clone(),
             self.flags.overlay_source,
             None,
@@ -489,7 +489,7 @@ impl<'a> WorkflowAdmission<'a> {
             .map(|e| e.overlays.as_deref())
             .chain(workflow.teardown.iter().map(|e| e.overlays.as_deref()))
         {
-            let collected = self.session.effective_config().collected_overlays_from(
+            let collected = self.session.collected_overlays_from(
                 self.overlays.clone(),
                 self.flags.overlay_source,
                 workflow.overlays.as_deref(),
@@ -508,7 +508,12 @@ impl<'a> WorkflowAdmission<'a> {
         // Named projects (WI 0045): `repo` selectors and the context scopes
         // of every overlay list, with the command's `--overlay`s, so none can
         // reach a repository an entry omits.
-        preflight_project_workflow(workflow, self.session, &self.overlays)?;
+        preflight_project_workflow(
+            workflow,
+            self.session,
+            &self.overlays,
+            self.flags.overlay_source,
+        )?;
         let mut agents = self.agents_of(workflow, launched)?;
         workflow.validate_concurrent_profiles(
             self.default_agent(),
@@ -523,7 +528,7 @@ impl<'a> WorkflowAdmission<'a> {
             };
             // Match the step factory's full overlay collection, including
             // workflow and step additions before any preparation begins.
-            let collected = self.session.effective_config().collected_overlays_from(
+            let collected = self.session.collected_overlays_from(
                 self.overlays.clone(),
                 self.flags.overlay_source,
                 workflow.overlays.as_deref(),

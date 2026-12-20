@@ -1,0 +1,12 @@
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const cp = require('node:child_process');
+const platform = process.platform;
+assert(['linux', 'darwin'].includes(platform));
+assert.equal(require(`@awman/${platform}-only`), platform);
+const other = platform === 'linux' ? 'darwin' : 'linux';
+assert(!fs.existsSync(`node_modules/@awman/${other}-only`));
+assert(fs.lstatSync(`node_modules/.bin/platform-${platform}`).isSymbolicLink());
+cp.execFileSync(`node_modules/.bin/platform-${platform}`);
+console.log(`platform-ok:${platform}`);

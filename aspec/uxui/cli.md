@@ -766,7 +766,7 @@ code-keyed table to the relayed code and message.
   than appending structured data alongside it.
 - The TUI takes over the terminal via Ratatui; a container's own PTY
   output is forwarded through it, ANSI escapes and all.
-- Configuration resolves in one order, highest precedence first: an
+- Ordinary configuration resolves in one order, highest precedence first: an
   explicit flag, then an environment override, then task config where a
   task exists, then repo-scoped config, then project config, then global
   config, then the catalogue's built-in default. A command never reads
@@ -792,6 +792,81 @@ select `interactive` or `headless` mode through their respective
 `daemon.features.*.interaction` setting. `allowOverride` controls whether a
 run can request a different mode; the default is `true`. Configuration
 accepts the pull-worker interaction setting, but no pull worker runs currently.
+
+### Workspace exclusions
+
+Use `workspace.excludedDirs` and `workspace.excludedFiles` in global,
+repository or project configuration. Both are optional string lists with
+default `[]`. They control the mounted workspace independently of
+`agents.hostSettings.overrides.<agent>.exclude`, Git ignore rules and the
+image build context.
+
+```json
+{
+  "workspace": {
+    "excludedDirs": ["app/node_modules"],
+    "excludedFiles": ["app/local.override.json"]
+  }
+}
+```
+
+- Use literal paths relative to the root of each actual mount, even for a
+  subdirectory checkout or worktree. With this example the directory is
+  `/workspace/app/node_modules` in a normal session or
+  `/workspace/repos/web/app/node_modules` in the `web` repository of a named
+  project. Changing the guest working directory has no effect. Spaces within
+  names are valid. Reject absolute paths, traversal, empty or dot components,
+  ambiguous separators, patterns and protected Git paths. Errors name the
+  key, entry, scope and affected binding.
+- Add matching global entries first, separately on each launch for each
+  selected mount. Silently ignore global paths missing there or outside the
+  selection. They cause no placeholder, mount, notice or runtime requirement.
+  Next add that repository's own rules, including every secondary's in
+  either setup mode, then add project rules to each repository. These rules
+  also apply to missing targets. A workflow's `repos` only selects which
+  mounts participate in that step.
+- `AWMAN_WORKSPACE_EXCLUDED_DIRS` and `AWMAN_WORKSPACE_EXCLUDED_FILES`,
+  then `--set`, add entries using the usual comma-separated list syntax.
+  These additions also apply to missing targets. An empty item (`a,,b`)
+  is an error rather than being dropped.
+  Deduplicate within and across sources per mount in first-seen order.
+  Conflicting file and directory kinds are errors. A directory covers its
+  descendants. `config show` and `config get` list each configuration
+  file's entries and the combined list, which includes environment and
+  `--set` additions. `config set` edits the chosen layer's list. An empty list, reset
+  or `config unset` clears only that layer. Remove a rule at each source
+  that supplies it.
+
+A directory overlay conflicts when its host source exposes an excluded
+path or its guest destination overlaps the excluded target. Each distinct
+conflict produces one `MessageLevel::Warning` through the launch's
+`UserMessageSink` in CLI, TUI and API. Name the path, contributing sources
+and decision.
+
+| Overlay source | Result for this launch |
+| --- | --- |
+| Explicit `-o` or `--overlay`, or equivalent direct TUI/API request, even if also configured | Honor the requested mapping and warn that it overrides only the conflicting part of the exclusion for this launch. |
+| Configuration, in the same file or any other layer in either order | Keep the exclusion, skip the conflicting overlay and warn which mapping was skipped. |
+
+For a checkout at `/foo` excluding `bar`, `-o 'dir(/foo/bar:/foo/bar)'`
+overrides the exclusion for that mapping. Only the overlap is overridden:
+a mapping onto the excluded path's own guest location (`/workspace/bar`
+in a normal session) replaces that target for the launch, while a mapping
+that exposes the host path elsewhere is added and the target stays
+excluded at its usual location. The next launch without the flag
+honors the saved rule. Other exclusions, read-only restrictions and all
+independent mount checks still apply. Neither decision changes configuration.
+
+On a writable mount, the directory starts empty and the file starts absent.
+The agent can run `cd app && npm ci && npm test` and create the file privately.
+Processes in that container share these writes until it exits. Every new
+container starts fresh, including retries and later steps of one workflow.
+Run installation and tests in the same container. Other edits, including
+lockfile changes, remain shared. Read-only access also prevents writes to
+excluded paths. awman never renames, moves, deletes or creates host content
+to enforce a rule. If the selected runtime cannot deliver the resulting
+view, refuse before execution with the runtime, path and reason. Never
+switch runtimes or expose an excluded host path as a fallback.
 
 ## Projects
 
@@ -961,7 +1036,8 @@ unsupported-attachment error; named sessions are never relabeled Default.
   the shared schema; an existing name edits that member, a name from another layer creates an
   explicit project override, collisions are refused with the input kept) and then a value. Member
   values are a comma list or a JSON array of strings; `null` removes the override. Additive lists
-  (`workflows.dynamic.guidance`, `overlays`) show a header plus one row per project entry. Enter/e
+  (`workflows.dynamic.guidance`, `overlays`, `workspace.excludedDirs`,
+  `workspace.excludedFiles`) show a header plus one row per project entry. Enter/e
   edits one entry, Ctrl+N appends, u/Delete removes. An entry is one string kept verbatim, typed
   on one line with `\n` for a line break and `\\` for a backslash, and is never split on commas.
   Removing the last entry stores an explicit `[]`; u on the header removes the override. u on a

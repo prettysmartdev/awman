@@ -112,6 +112,11 @@ pub enum DataError {
     #[error(transparent)]
     MountAuthority(#[from] crate::data::mount_authority::MountAuthorityError),
 
+    /// An invalid, contradictory or unsafe workspace exclusion, or a target
+    /// that changed before the container was created.
+    #[error(transparent)]
+    WorkspaceExclusion(Box<crate::data::workspace::WorkspaceExclusionPlanError>),
+
     /// The builtin runtime state directory or one of its locks is unusable
     /// (relative path, symlink, wrong owner or permissions).
     #[error("{0}")]
@@ -167,6 +172,9 @@ impl DataError {
     pub fn refusal_code(&self) -> Option<&'static str> {
         match self {
             DataError::HostSettingsExclusion(_) => Some("host_settings_policy_invalid"),
+            DataError::WorkspaceExclusion(e) if e.is_refusal() => {
+                Some("workspace_exclusion_invalid")
+            }
             DataError::WorkflowStepWithoutAgent { .. } => Some("workflow_step_without_agent"),
             DataError::ConcurrentSettingsProfile(_) => Some("concurrent_settings_profile"),
             _ => None,
@@ -199,4 +207,10 @@ pub struct ConcurrentSettingsProfile {
     pub second: String,
     pub agent: String,
     pub profile: String,
+}
+
+impl From<crate::data::workspace::WorkspaceExclusionPlanError> for DataError {
+    fn from(e: crate::data::workspace::WorkspaceExclusionPlanError) -> Self {
+        DataError::WorkspaceExclusion(Box::new(e))
+    }
 }

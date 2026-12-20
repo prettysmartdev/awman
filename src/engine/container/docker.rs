@@ -230,6 +230,8 @@ impl ContainerBackend for DockerBackend {
         }
         options.validate_read_only_workspace()?;
         options.require_protected_git_view(self.protected_git_view(), self.name())?;
+        self.capabilities()
+            .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         let cli = options
             .host_env
             .as_ref()
@@ -516,6 +518,8 @@ impl ContainerBackend for DockerBackend {
             options.host_env = self.env.clone();
         }
         options.require_protected_git_view(self.protected_git_view(), self.name())?;
+        self.capabilities()
+            .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         background::default_start_project_background(self.cli(), options)
     }
 
@@ -641,7 +645,8 @@ fn verify_attach_git_protection(
             subject: handle.name.clone(),
             checkout: "/workspace".into(),
         })?;
-    validate_attach_git_protection(&value, &handle.name, &cli.snapshot())
+    validate_attach_git_protection(&value, &handle.name, &cli.snapshot())?;
+    super::exclusion_mounts::validate_attach(&value, &handle.name)
 }
 
 /// Validate Docker inspection data through the same Git plan and final-union
@@ -1254,6 +1259,15 @@ pub(super) fn build_run_argv(
         args.push(format!("{key}={value}"));
     }
 
+    // Workspace exclusions (WI 0177): the plan identity and the excluded
+    // directories, so reuse and attach can tell what this container enforces.
+    // Nothing is emitted without rules.
+    let exclusions = super::exclusion_mounts::render(options)?;
+    for (key, value) in &exclusions.labels {
+        args.push("--label".into());
+        args.push(format!("{key}={value}"));
+    }
+
     // Working dir.
     if let Some(wd) = &options.working_dir {
         args.push("-w".into());
@@ -1275,9 +1289,17 @@ pub(super) fn build_run_argv(
     // inside the agent's settings directory must not be hidden by that
     // directory's later mount. Docker sorts by destination itself; the Apple
     // runtime mounts in argv order.
+    //
+    // An excluded directory is replaced after the bind that owns it and
+    // before any granted mount inside it: bind, private tmpfs, then the
+    // grant. The tmpfs is created empty by the runtime for this container
+    // only; no host path is named, so nothing is copied in or written back.
     let mut overlays: Vec<_> = options.overlays.iter().collect();
     overlays.sort_by(|a, b| a.container_path.cmp(&b.container_path));
-    for overlay in overlays {
+    let (inside, outside): (Vec<_>, Vec<_>) = overlays
+        .into_iter()
+        .partition(|overlay| exclusions.is_inside(&overlay.container_path));
+    let bind = |args: &mut Vec<String>, overlay: &OverlaySpec| {
         args.push("-v".into());
         let suffix = match overlay.permission {
             crate::engine::container::options::OverlayPermission::ReadOnly => ":ro",
@@ -1289,6 +1311,16 @@ pub(super) fn build_run_argv(
             overlay.container_path.display(),
             suffix,
         ));
+    };
+    for overlay in outside {
+        bind(&mut args, overlay);
+    }
+    for mount in &exclusions.tmpfs {
+        args.push("--tmpfs".into());
+        args.push(mount.clone());
+    }
+    for overlay in inside {
+        bind(&mut args, overlay);
     }
 
     // Env passthrough — only emit when the variable resolves on the host. Like

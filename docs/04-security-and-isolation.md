@@ -208,6 +208,24 @@ Two overlay types have host-access implications significant enough to document o
 
 ---
 
+## Workspace exclusions
+
+[Workspace exclusions](07-configuration.md#workspace-exclusions) replace a directory of the mounted checkout with empty, container-private storage, so the agent can install its own `node_modules` without reading or changing yours.
+
+- **Lifetime.** The storage is created empty for each container and discarded when the container ends, whether it exits, fails, is cancelled or killed. Nothing is copied in from your host or the image, and nothing is written back. Every new container starts empty, including retries and later workflow steps. The storage is memory-backed, so a large dependency tree counts against the container's memory.
+- **Read-only.** With `--read-only-workspace` (or a read-only step) the excluded directory is empty and read-only too; the agent cannot install into it.
+- **Host untouched.** awman never renames, moves, deletes or creates anything in your checkout to enforce a rule. If the runtime cannot deliver the view, the launch is refused before execution, naming the runtime, the path and the reason; awman does not switch runtimes or expose the host path instead.
+- **Overlays.** A configured overlay that would expose an excluded path is skipped with a warning; an explicit `-o` overrides the conflicting part for that launch. See [Overlays and workspace exclusions](08-overlays.md#overlays-and-workspace-exclusions).
+
+**What exclusions do not protect.** They hide the named paths of the live checkout from the session, nothing more:
+
+- `package.json`, lockfiles and every other file next to an excluded path stay live and shared with your host.
+- Content already committed to Git history, or reachable through the Git metadata the session can read, is not hidden.
+- Content baked into the agent image is not hidden.
+- Separately granted access is not limited by a rule: with `--overlay 'docker()'` the agent can use the host Docker daemon to mount any host path, and an explicit `-o` overlay can re-expose an excluded path.
+
+Do not use exclusions as a secret-hiding mechanism.
+
 ## Git in agent containers
 
 On Docker, Apple Containers and the builtin microVM, a writable session works directly in your checkout. You can inspect changes, stage and unstage files, commit, create branches and switch branches. The host sees the same index and commits immediately. Use `--read-only-workspace` for inspection only.

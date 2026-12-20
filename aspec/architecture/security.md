@@ -976,6 +976,74 @@ outer selection metadata does not flatten the root filesystem. Acquisition
 cache references retain their own identity and source metadata even when their
 archive bytes are shared.
 
+## Workspace exclusions
+
+`workspace.excludedDirs` and `workspace.excludedFiles` restrict the live
+workspace view at the selected mount roots. They do not change agent
+host-settings copies (`agents.hostSettings.overrides.<agent>.exclude`),
+Git ignore rules, Git history or image build inputs. Content already in
+images or history can still be available. A separately granted `docker()`
+can create other host mounts. Ordinary edits outside excluded paths,
+including to manifests and lockfiles, remain live under the admitted access.
+
+- **Scope.** Apply [the additive order](design.md#workspace-exclusions)
+  per selected mount, global → owning repository → project → environment
+  → `--set`, including secondary repositories in both setup modes. Silently
+  drop unmatched global entries before conflicts and capability checks.
+  Never inspect omitted checkouts for matches. All-binding authorization and
+  identity checks still apply. Only a verified absence counts as a missing
+  path. An unsafe link, inaccessible component or kind mismatch is an error.
+- **Paths.** Before joining, reject empty entries or components, absolute
+  or drive-qualified paths, `.`, `..`, ambiguous separators, glob syntax,
+  control characters and protected Git targets including `.git`. Require
+  directory ancestors and the declared leaf type where present. Check
+  components relative to the authorized root without following symlinks
+  or reparse points. Pin identities and recheck the root, ancestors, target
+  and expected absence immediately before every create. Account for host
+  case aliases. Refuse ambiguous identities, unsafe replacements and
+  collisions with protected Git or project mounts.
+- **Overlay authority.** Compare the normalized source and destination of
+  each directory mapping with applicable exclusions in both containment
+  directions. Only an explicit `-o`/`--overlay` or equivalent direct launch
+  request overrides the conflicting portion for that launch. An inherited
+  overlay is dropped instead, even across configuration files. Warn once
+  per conflict through the launch sink with the path, sources and outcome.
+  A surviving overlay still needs its own authority. Never grant access to
+  omitted repositories, relax read-only access or bypass Git, setup,
+  credential, control-path or other mount guards.
+- **Exact enforcement.** Check the final union, including aliases and
+  guest-only mounts. The exclusion plan authorizes only its exact engine-owned
+  children, with matching private source, destination, owner and access.
+  Existing protected Git exceptions retain their own checks. Render parents
+  before children. No other mount may
+  expose or cover a remaining exclusion. Read-only launches show an empty
+  read-only directory or an absent file that cannot be created.
+- **No host changes.** Never rename, move (even temporarily), delete,
+  truncate, chmod or chown host content to implement exclusions. Never let
+  a runtime create missing target names or parents in the checkout. An
+  explicit repository or project rule still applies when absent. Require
+  a view that supplies missing paths privately or refuse. A file must fail
+  a guest existence check and permit private creation when writable. A
+  zero-byte placeholder fails this contract.
+- **Lifetime.** Allocate fresh empty storage outside the checkout for each
+  container and target. No seeding from the host or image and no write-back.
+  Never walk, copy or index the excluded tree for setup or cleanup. Apple
+  Containers and builtin require guest-local backing. Only processes in the
+  same live container share writes. Prefer runtime reclamation on exit.
+  For managed storage, clean up failed creation and teardown after success,
+  failure, cancellation or forced stop. Reclaim verified orphans after a
+  crash without reattaching them. Never clean up inside a checkout.
+  Reuse requires a matching effective plan, verified live container and
+  storage ownership. A retry or recovery creating a container starts empty.
+- **Qualification.** Require real-runtime evidence for each backend,
+  platform, kind, access mode and target-presence combination advertised.
+  Test unprivileged install, clean and reinstall, isolation, source sharing
+  and reclamation. On Apple, verify the backing and compare host-share opens
+  and retained host VM descriptors under the same workload. Report hangs,
+  timeouts and crashes separately. Before any setup or agent execution,
+  refuse an unenforceable plan with runtime, path and reason. Never expose
+  the host path, widen access or substitute another runtime as a fallback.
+
 ## Worktree Git metadata protection (WI 0148)
 
 awman uses read-only mounts to guard the links and administrative paths
@@ -989,7 +1057,8 @@ health check, repair or reconstruction, at launch, between steps or at
 teardown.
 
 There is one live host Git state. The selected checkout stays directly
-bind-mounted; staging and commits made in the container are the host's
+bind-mounted with any workspace exclusions enforced over it. Staging
+and commits made in the container are the host's
 index, objects and refs and are visible to host Git immediately. No private
 Git repository, copied Git state, publication step or synchronization
 service exists for agent work.
@@ -998,7 +1067,7 @@ service exists for agent work.
 
 | Path or state | Selected checkout is the main checkout | Selected checkout is a linked worktree |
 |---|---|---|
-| Checkout source files | Read-write (or the requested read-only access) | Same |
+| Checkout source files outside workspace exclusions | Read-write (or the requested read-only access) | Same |
 | Selected checkout's own `HEAD`, index, per-worktree refs and reflogs, operation state (merge, rebase, bisect, sequencer), present or absent | Writable (they are the common directory's root entries) | Writable (its own administrative directory) |
 | The common `worktrees` registry: its directory entry, every registration name, every sibling administrative directory and everything inside them, including registrations the host adds later | Readable, not writable, not removable, not renamable, not replaceable | Same |
 | The selected linked checkout's `.git` pointer and its `gitdir` / `commondir` linkage entries | Not applicable | Readable; the entries cannot be written, unlinked, renamed or replaced |
