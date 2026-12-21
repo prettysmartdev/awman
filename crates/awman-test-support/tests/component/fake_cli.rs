@@ -57,6 +57,67 @@ fn the_longest_matching_prefix_wins() {
 }
 
 #[test]
+fn suffix_rules_match_commands_after_variable_flags_and_keep_specificity() {
+    let sandbox =
+        sandbox("fake_cli::suffix_rules_match_commands_after_variable_flags_and_keep_specificity");
+    let fake = sandbox.install_fake(fake_cli_exe(), "docker");
+    fake.on(&["run"]).stdout("ordinary\n");
+    fake.on(&["run"])
+        .ending_with(&["sh", "-c", "exit 7"])
+        .exit(7);
+    fake.on(&["exec"]).stdout("exec\n");
+    assert_eq!(
+        sandbox
+            .command("docker")
+            .args(["run", "--name", "generated", "image", "sh", "-c", "exit 7"])
+            .run()
+            .exit,
+        Exit::Code(7)
+    );
+    let ordinary = sandbox
+        .command("docker")
+        .args(["run", "image", "sh", "-c", "exit 0"])
+        .run();
+    assert_eq!(ordinary.stdout_text(), "ordinary\n");
+    let other = sandbox
+        .command("docker")
+        .args(["exec", "container", "sh", "-c", "exit 7"])
+        .run();
+    assert_eq!(other.stdout_text(), "exec\n");
+    fake.on(&["run"])
+        .ending_with(&["sh", "-c", "exit 7"])
+        .exit(0);
+    sandbox
+        .command("docker")
+        .args(["run", "image", "sh", "-c", "exit 7"])
+        .run()
+        .assert_success();
+}
+
+#[test]
+fn vt_console_output_preserves_status_reports_through_a_pty() {
+    let sandbox = sandbox("fake_cli::vt_console_output_preserves_status_reports_through_a_pty");
+    let fake = sandbox.install_fake(fake_cli_exe(), "terminal-output");
+    fake.on(&[])
+        .console_vt()
+        .stdout("visible output\r\n\x1b]7501;state=done\x07")
+        .hold_after_output();
+    let mut child = sandbox.pty_command("terminal-output").spawn();
+    awman_test_support::wait_for_with(
+        "complete status report through the PTY",
+        Duration::from_secs(10),
+        || {
+            let output = child.output_so_far().replace("\x1b\\", "\x07");
+            (output.contains("visible output") && output.contains("\x1b]7501;state=done\x07"))
+                .then_some(())
+        },
+        || format!("terminal output: {:?}", child.output_so_far()),
+    );
+    fake.release();
+    assert_eq!(child.wait(Duration::from_secs(10)), Exit::Code(0));
+}
+
+#[test]
 fn values_with_newlines_tabs_and_percent_round_trip() {
     let sandbox = sandbox("fake_cli::values_with_newlines_tabs_and_percent_round_trip");
     let fake = sandbox.install_fake(fake_cli_exe(), "echoer");

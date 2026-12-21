@@ -482,6 +482,7 @@ async fn run(
     for args in [&["run", "-it"][..], &["run", "--rm", "-it"][..]] {
         docker
             .on(args)
+            .console_vt()
             .stdout(
                 "\x1b]7501;state=working\x07parity output\r\n\x1b]7501;state=done:msg=ZmluaXNoZWQ=\x07",
             )

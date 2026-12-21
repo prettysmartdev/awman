@@ -257,7 +257,7 @@ impl AgentRuntimeEngine for Runtime {
         panic!("runtime must not be reached")
     }
     fn stats(&self, handle: &AgentHandle) -> Result<AgentStats, EngineError> {
-        if self.parity_release.lock().unwrap().is_some() {
+        if self.scheduled_verdict.is_some() || self.parity_release.lock().unwrap().is_some() {
             return Ok(AgentStats {
                 name: handle.name.clone(),
                 cpu_percent: 0.0,
@@ -267,7 +267,7 @@ impl AgentRuntimeEngine for Runtime {
         panic!("runtime must not be reached")
     }
     fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
-        if self.parity_release.lock().unwrap().is_some() {
+        if self.scheduled_verdict.is_some() || self.parity_release.lock().unwrap().is_some() {
             return self.container.stop(handle);
         }
         panic!("runtime must not be reached")

@@ -1200,7 +1200,7 @@ async fn generated_directory_workflow_reaches_teardown_without_prerequisite_warn
     {
         std::fs::create_dir_all(root.join(".awman")).unwrap();
         let root = std::fs::canonicalize(root).unwrap();
-        // Match Docker exec's guest working directory. Windows drive paths
+        // Match Docker's guest working directory. Windows drive paths
         // are used only on the source side of a Linux workspace mount.
         let guest_workdir = if cfg!(windows) {
             awman::data::workspace::WORKSPACE_GUEST_PATH.to_owned()
@@ -1245,24 +1245,23 @@ abort_on_failure = false
             WorkflowFormat::Toml,
         )
         .unwrap();
-        if index < 3 {
-            for step in generated.teardown.iter().skip(2) {
-                let (script, env) =
-                    awman::engine::workflow::step_commands::teardown_step_to_shell(&step.step);
-                let mut args = vec!["exec".to_string(), "-w".into(), guest_workdir.clone()];
-                for (name, value) in env.unwrap_or_default() {
-                    args.extend(["-e".into(), format!("{name}={value}")]);
-                }
-                args.extend([
-                    "owned-phase-container".into(),
-                    "sh".into(),
-                    "-c".into(),
-                    script,
-                ]);
+        for step in generated.teardown.iter().skip(2) {
+            let (script, _) =
+                awman::engine::workflow::step_commands::teardown_step_to_shell(&step.step);
+            // Secret-bearing phases use background exec; uncredentialed
+            // interactive phases run the shell as the container's main process.
+            // Match both, independent of generated names and flag ordering.
+            // Reset the same rules for the explicit-grant positive control.
+            for launch in ["run", "exec"] {
                 docker
-                    .on(&args.iter().map(String::as_str).collect::<Vec<_>>())
-                    .stderr("credentials missing for generated Git/PR step\n")
-                    .exit(128);
+                    .on(&[launch])
+                    .ending_with(&["sh", "-c", &script])
+                    .stderr(if index < 3 {
+                        "credentials missing for generated Git/PR step\n"
+                    } else {
+                        ""
+                    })
+                    .exit(if index < 3 { 128 } else { 0 });
             }
         }
         let bus = awman::command::commands::api_server::event_bus::EventBus::new(2048);
@@ -1301,12 +1300,24 @@ abort_on_failure = false
         }
         assert!(outcome.is_ok(), "{outcome:?}\n{output}");
         let outcome = outcome.unwrap();
+        let calls: Vec<_> = docker.calls().into_iter().skip(before_calls).collect();
         if index < 3 {
             assert_ne!(
                 outcome.exit_code,
                 Some(0),
-                "actual Git/PR failures must fail the run"
+                "actual Git/PR failures must fail the run: {calls:?}"
             );
+            let failures: Vec<_> = calls.iter().filter(|call| call.exit == Some(128)).collect();
+            assert_eq!(failures.len(), 2, "both Git/PR failures must be exercised");
+            for call in failures {
+                assert!(
+                    call.argv
+                        .windows(2)
+                        .any(|args| args == ["-w", &guest_workdir]),
+                    "phase must use the task's guest working directory: {:?}",
+                    call.argv
+                );
+            }
             let state = WorkflowStateStore::at_git_root(run_dir.clone())
                 .load(None, "directory-handoff")
                 .unwrap()
@@ -1337,8 +1348,12 @@ abort_on_failure = false
             !output.contains(PARENT_REMOTE) && !output.contains(PARENT_IDENTITY),
             "{output}"
         );
-        let calls: Vec<_> = docker.calls().into_iter().skip(before_calls).collect();
         if index == 3 {
+            assert_eq!(
+                outcome.exit_code,
+                Some(0),
+                "explicit-grant positive control"
+            );
             assert!(
                 calls
                     .iter()

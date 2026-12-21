@@ -18,8 +18,8 @@
 //!   `argv`, `env` and `cwd` (escaped lines, see below), `stdin` (when the
 //!   rule says `read-stdin`), `held` while holding, `child-pid` for
 //!   `spawn-child`, and finally `done` containing the exit code.
-//! - The rule whose `args` are the longest prefix of the arguments wins;
-//!   among equally long prefixes the one written last wins. No match → exit
+//! - Rules match an `args` prefix and optional `suffix`. The most matched
+//!   arguments win; among equal matches the one written last wins. No match → exit
 //!   127, `fake <persona>: no rule matches: <args>`.
 //!
 //! # `rules` file format (line oriented)
@@ -28,6 +28,8 @@
 //! awman-fake-cli rules v1
 //! rule
 //! args <arg>          one line per prefix argument, in order (may be absent)
+//! suffix <arg>        one line per suffix argument, in order (may be absent)
+//! console-vt          enable Windows console VT processing for terminal output
 //! stdout <text>       written to stdout
 //! stderr <text>       written to stderr
 //! exit <code>         default 0
@@ -64,6 +66,8 @@ const HEADER: &str = "awman-fake-cli rules v1";
 #[derive(Default, Debug)]
 struct Rule {
     args: Vec<String>,
+    suffix: Vec<String>,
+    console_vt: bool,
     stdout: String,
     stderr: String,
     exit: i32,
@@ -116,6 +120,8 @@ fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
             ("rule", None) => current = Some(Rule::default()),
             ("end", Some(_)) => rules.push(current.take().unwrap()),
             ("args", Some(r)) => r.args.push(value),
+            ("suffix", Some(r)) => r.suffix.push(value),
+            ("console-vt", Some(r)) => r.console_vt = true,
             ("stdout", Some(r)) => r.stdout.push_str(&value),
             ("stderr", Some(r)) => r.stderr.push_str(&value),
             ("exit", Some(r)) => {
@@ -136,8 +142,14 @@ fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
 fn choose<'a>(rules: &'a [Rule], args: &[String]) -> Option<&'a Rule> {
     let mut best: Option<&Rule> = None;
     for rule in rules {
-        let matches = args.len() >= rule.args.len() && args[..rule.args.len()] == rule.args[..];
-        if matches && best.is_none_or(|b| rule.args.len() >= b.args.len()) {
+        let matches = args.len() >= rule.args.len() + rule.suffix.len()
+            && args.starts_with(&rule.args)
+            && args.ends_with(&rule.suffix);
+        if matches
+            && best.is_none_or(|b| {
+                rule.args.len() + rule.suffix.len() >= b.args.len() + b.suffix.len()
+            })
+        {
             best = Some(rule);
         }
     }
@@ -165,6 +177,34 @@ fn fail(message: &str) -> ! {
 fn pause(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
+
+#[cfg(windows)]
+fn enable_console_vt() {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(which: u32) -> *mut c_void;
+        fn GetConsoleMode(handle: *mut c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(handle: *mut c_void, mode: u32) -> i32;
+    }
+    // Match a terminal-aware CLI: interpret VT output in ConPTY instead of
+    // writing escape characters into its screen buffer. Pipes have no mode.
+    for which in [-11_i32, -12_i32] {
+        // SAFETY: borrowed standard handles; `mode` is valid for the query.
+        unsafe {
+            let handle = GetStdHandle(which as u32);
+            let mut mode = 0;
+            if GetConsoleMode(handle, &mut mode) != 0
+                && SetConsoleMode(handle, mode | 0x0001 | 0x0004) == 0
+            {
+                fail("fake: cannot enable console VT output");
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_console_vt() {}
 
 #[cfg(unix)]
 fn list_fds() {
@@ -297,6 +337,9 @@ fn main() {
             args.join(" ")
         ));
     };
+    if rule.console_vt {
+        enable_console_vt();
+    }
     if rule.read_stdin {
         let mut input = Vec::new();
         let _ = std::io::stdin().read_to_end(&mut input);
