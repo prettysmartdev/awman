@@ -190,7 +190,7 @@ impl AgentRegistry {
             return Ok(UntrustedAgent(Arc::new(def)));
         }
         if validate_agent_file_stem(name.as_str()).is_err() {
-            return Err(Self::unknown(env, name.as_str(), git_root, false));
+            return Err(Self::unknown(env, name.as_str(), git_root));
         }
         let dirs = AgentDirs::from_env(env, git_root.map(Path::to_path_buf))?;
         for scope in [DefinitionScope::Repo, DefinitionScope::Global] {
@@ -230,7 +230,7 @@ impl AgentRegistry {
                 scope,
             ))));
         }
-        Err(Self::unknown(env, name.as_str(), git_root, false))
+        Err(Self::unknown(env, name.as_str(), git_root))
     }
 
     /// Every agent available here. Never enforces trust, never parses files.
@@ -331,23 +331,11 @@ impl AgentRegistry {
 
     /// Build the `UnknownAgent` error for `name` with the listing and, for a
     /// former built-in, the migration hint.
-    pub fn unknown(
-        env: &EnvSnapshot,
-        name: &str,
-        git_root: Option<&Path>,
-        runtime_is_sandbox: bool,
-    ) -> EngineError {
+    pub fn unknown(env: &EnvSnapshot, name: &str, git_root: Option<&Path>) -> EngineError {
         let listing = Self::list(env, git_root);
         let mut notes = Vec::new();
         if let Some(guidance) = former_builtin_guidance(name) {
             notes.push(guidance.to_string());
-        }
-        if runtime_is_sandbox {
-            notes.push(
-                "(custom agents run on runtime.kind docker, apple or builtin; Docker Sandboxes \
-                 support is not available for them yet)"
-                    .to_string(),
-            );
         }
         EngineError::UnknownAgent {
             name: name.to_string(),

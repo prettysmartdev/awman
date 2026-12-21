@@ -252,7 +252,6 @@ pub fn create(m: &Manifest, gate: &str, request: Request, today: NaiveDate) -> R
                         "local-registry",
                         "git-transports",
                         "apple-containers",
-                        "docker-sbx",
                         "hypervisor",
                         "offline",
                     ]

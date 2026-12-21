@@ -30,9 +30,6 @@ impl Command for ExecWorkflowCommand {
             &collected.docker,
             frontend.as_mut(),
         );
-        if self.output_dir.is_some() && !self.engines.runtime.capabilities().arbitrary_host_mounts {
-            frontend.write_message(UserMessage { level: MessageLevel::Warning, text: "Persistent command outputs are unavailable on this runtime; /awman/output is not mounted.".into() });
-        }
         // Early flag validation (Layer 2) — runs before any IO for both the
         // dynamic and non-dynamic paths. Surfaces an error message and aborts.
         validate_dynamic_flags(&self.flags, self.session.inline_work_item().is_some())

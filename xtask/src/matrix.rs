@@ -8,7 +8,7 @@
 //! subsystem = "engine"          # area of the product
 //! mode = "command"              # command | interactive | api | daemon | n/a
 //! backend = "both"              # builtin | daemon | both | n/a
-//! runtime = "fake"              # fake | docker | apple-containers | sbx | hvf | kvm | n/a
+//! runtime = "fake"              # fake | docker | apple-containers | hvf | kvm | n/a
 //! platform = "linux-x64"        # a [platforms] id of ci/gates.toml, or "all-hosted"
 //! feature = "default"           # a [features] id
 //! status = "covered"            # covered | not-applicable | blocked

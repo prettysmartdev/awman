@@ -1,6 +1,6 @@
-//! Cross-paradigm execution types — `AgentInstance` trait + `AgentExecution`
-//! type, plus the unified handle/exit/stats shapes shared by both runtime
-//! tiers (container-class and sandbox-class).
+//! Runtime-independent execution types — `AgentInstance` trait +
+//! `AgentExecution` type, plus the unified handle/exit/stats shapes shared by
+//! every backend.
 
 use crate::data::terminal::TerminalOwnerInfo;
 use crate::engine::terminal_hub::{
@@ -151,8 +151,8 @@ pub struct AgentDetail {
     pub image: String,
     pub started_at: DateTime<Utc>,
     pub running: bool,
-    /// `None` when `capabilities().reports_resource_stats` is false or the
-    /// stats call failed.
+    /// `None` when the agent is not running or the stats call failed: an
+    /// unmeasured value is "not reported", never zero.
     pub cpu_percent: Option<f64>,
     pub memory_mb: Option<f64>,
     /// `None` on runtimes that record no launching process.
@@ -163,17 +163,10 @@ pub struct AgentDetail {
 
 /// Build an [`AgentDetail`] from a handle and a stats result. Shared by the
 /// `AgentRuntimeEngine::inspect` and `ContainerBackend::inspect` defaults.
-/// Stats are dropped when the runtime does not measure them or the call failed.
-pub fn default_detail(
-    reports_resource_stats: bool,
-    handle: &AgentHandle,
-    stats: Result<AgentStats, EngineError>,
-) -> AgentDetail {
-    let stats = if reports_resource_stats {
-        stats.ok()
-    } else {
-        None
-    };
+/// Stats are dropped when the call failed (stopped agent, failed probe): an
+/// unmeasured value is "not reported", never zero.
+pub fn default_detail(handle: &AgentHandle, stats: Result<AgentStats, EngineError>) -> AgentDetail {
+    let stats = stats.ok();
     AgentDetail {
         id: handle.id.clone(),
         name: handle.name.clone(),
@@ -419,8 +412,7 @@ pub struct AgentExecution {
     inner: ExecutionState,
     stuck_tx: Arc<tokio::sync::broadcast::Sender<StuckEvent>>,
     /// Rolling buffer of the container's recent combined stdout/stderr, fed by
-    /// the I/O bridge. `None` for paradigms without a byte-stream bridge (e.g.
-    /// sandbox-class runtimes) and for the inert/test constructor. The workflow
+    /// the I/O bridge. `None` for the inert/test constructor. The workflow
     /// engine reads this after `wait()` to persist a failure log when a
     /// container exits unexpectedly.
     output_tail: Option<Arc<OutputTail>>,
@@ -496,31 +488,23 @@ pub(crate) trait ExecutionBackend: Send {
     }
 }
 
+/// Holds a backend's frontend for the length of a wait and runs the
+/// backend's cleanup when the wait ends.
 pub(crate) struct FrontendWaitGuard {
-    frontend: Arc<std::sync::Mutex<Box<dyn AgentFrontend>>>,
+    /// Held, never read: the frontend stays alive until the wait ends.
+    _frontend: Arc<std::sync::Mutex<Box<dyn AgentFrontend>>>,
     cleanup: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl FrontendWaitGuard {
-    pub(crate) fn new(frontend: Box<dyn AgentFrontend>) -> Self {
-        Self {
-            frontend: Arc::new(std::sync::Mutex::new(frontend)),
-            cleanup: None,
-        }
-    }
-
     pub(crate) fn from_shared(
         frontend: Arc<std::sync::Mutex<Box<dyn AgentFrontend>>>,
         cleanup: impl FnOnce() + Send + 'static,
     ) -> Self {
         Self {
-            frontend,
+            _frontend: frontend,
             cleanup: Some(Box::new(cleanup)),
         }
-    }
-
-    pub(crate) fn downgrade(&self) -> std::sync::Weak<std::sync::Mutex<Box<dyn AgentFrontend>>> {
-        Arc::downgrade(&self.frontend)
     }
 }
 

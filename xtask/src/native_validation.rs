@@ -214,8 +214,8 @@ fn git(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().into())
 }
 fn suites(m: &Manifest, platform: Platform) -> Vec<String> {
-    // The private-memory command has its own recorded execution below. Disabled
-    // platform overrides (sbx) are reported by the separate nightly diagnostic.
+    // The private-memory command has its own recorded execution below.
+    // Only cells for this host enter its native diagnostic.
     m.gates["native-diagnostic"]
         .cells
         .iter()

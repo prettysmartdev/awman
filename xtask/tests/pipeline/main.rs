@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 mod readiness;
 mod reliability;
+mod retained;
 mod source_defects;
 
 const VERSION: &str = "v0.15.0";
@@ -250,7 +251,7 @@ fn one_command_publishes_and_verifies_exactly_the_validated_bytes() {
     assert_eq!(w.calls("publish "), 1);
 }
 
-// Historical input stays distinct from the current two-declaration fixture.
+// An old plan from the source checkout is never admitted as current.
 fn legacy_mac_plan(w: &W) {
     w.edit(|s| {
         let mut plan: Value = serde_json::from_slice(include_bytes!(
@@ -284,10 +285,6 @@ fn legacy_mac_only_plan_rejects_explicit_linux_before_any_host_or_dispatch() {
     legacy_mac_plan(&w);
     w.edit(|s| {
         s["script"]["unreachable"] = json!([LINUX_HOST]);
-        s["script"]["sbx_smoke_unavailable"] = json!({
-            "sbx.macos-arm64": "unexpected Mac SBX probe",
-            "sbx.linux-x64": "unexpected Linux SBX probe"
-        });
     });
     w.release_linux(&[]).stopped(2, "BLOCKED", "manifest-stale");
     for prefix in ["probe ", "sbx-smoke-run", "claim ", "dispatch "] {
@@ -295,28 +292,6 @@ fn legacy_mac_only_plan_rejects_explicit_linux_before_any_host_or_dispatch() {
     }
     assert!(!w.world.join(format!("state/{VERSION}/state.json")).exists());
     assert!(w.published().is_none());
-}
-
-#[test]
-fn legacy_mac_only_plan_resumes_in_a_new_process_without_widening() {
-    let w = W::new("pipeline::release::legacy_resume");
-    legacy_mac_plan(&w);
-    w.edit(|s| s["faults"] = json!([{"op": "checkpoint:seal", "nth": 1, "effect": "crash"}]));
-    w.release(&[]).stopped(137, "KILLED", "killed");
-    let pinned = w.journal()["plan_sha256"].clone();
-    let plan_path = w.world.join(format!("state/{VERSION}/plan.json"));
-    let plan_bytes = std::fs::read(&plan_path).unwrap();
-    assert_eq!(pinned, sha(&plan_bytes));
-    let plan: Value = serde_json::from_slice(&plan_bytes).unwrap();
-    assert_eq!(plan["sbx_smoke"].as_array().unwrap().len(), 1);
-    w.release(&[]).passed();
-    assert_eq!(w.journal()["plan_sha256"], pinned);
-    assert_eq!(std::fs::read(plan_path).unwrap(), plan_bytes);
-    assert_eq!(w.calls("sbx-smoke-run sbx.macos-arm64"), 1);
-    assert_eq!(w.calls("sbx-smoke-run sbx.linux-x64"), 0);
-    assert_eq!(w.calls("native-run "), 4);
-    assert_eq!(w.calls("dispatch "), 5);
-    assert!(w.published().is_some());
 }
 
 #[test]
@@ -606,7 +581,6 @@ fn a_second_clone_is_locked_out_until_an_explicit_takeover() {
     .passed();
     assert_eq!(w.calls("dispatch "), 5, "the new owner reused every run");
     assert_eq!(w.calls("native-run"), 4, "and every selected native result");
-    assert_eq!(w.calls("sbx-smoke-run"), 1, "and the Mac SBX result");
     assert!(w.published().is_some());
 }
 
@@ -625,10 +599,7 @@ fn supersede_starts_a_new_unsealed_generation() {
     );
 }
 
-/// A SUPERSEDE that adds Linux SBX archives the Mac-only attempt; when the new
-/// selection's export admission then blocks, the printed recovery and a plain
-/// rerun both continue the supersede: the archived attempt is never rebuilt
-/// from its claim, and a second archive of one generation never merges.
+/// The successor fails Linux admission after archiving the old generation.
 #[test]
 fn a_supersede_blocked_at_linux_admission_resumes_as_the_new_generation() {
     let w = W::new("pipeline::release::supersede_blocked_admission");
@@ -643,11 +614,10 @@ fn a_supersede_blocked_at_linux_admission_resumes_as_the_new_generation() {
     std::fs::write(earlier.join("state.json"), b"earlier archive").unwrap();
     w.edit(|s| {
         s["script"]["builds"]["awman-linux-arm64"]["fail"] = json!({});
-        s["script"]["sbx_admit"]["sbx.linux-x64"] =
-            json!({"outcome": "blocked", "reason_code": "sbx-oci-export-unsupported"});
+        s["script"]["unreachable"] = json!([LINUX_HOST]);
     });
     let blocked = w.release_linux(&["--supersede"]);
-    blocked.stopped(2, "BLOCKED", "sbx-smoke-blocked");
+    blocked.stopped(2, "BLOCKED", "linux-host-unreachable");
     assert!(
         blocked.stderr.contains("SUPERSEDE=1"),
         "the recovery must finish the supersede:\n{}",
@@ -673,9 +643,7 @@ fn a_supersede_blocked_at_linux_admission_resumes_as_the_new_generation() {
     let archived: Value =
         serde_json::from_slice(&std::fs::read(archives[0].join("state.json")).unwrap()).unwrap();
     assert_eq!(archived["generation"], 1);
-    // A plain rerun with the Linux host (the pre-fix recovery text) must not
-    // resurrect the Mac-only generation and stop on a selection change.
-    w.edit(|s| s["script"]["sbx_admit"] = json!({}));
+    w.edit(|s| s["script"]["unreachable"] = json!([]));
     w.release_linux(&[]).passed();
     assert_eq!(w.journal()["generation"], 2);
     assert!(!w
@@ -851,16 +819,6 @@ macro_rules! scenario_tests {
 scenario_tests! {
     rehearse_native_staging_collects => "native-staging-collects-other-results",
     rehearse_unacquired_runner => "runner-unacquired-retry-exhausted",
-    rehearse_experimental_sbx_does_not_gate_release => "experimental-sbx-does-not-gate-release",
-    rehearse_sbx_qualification_changed_on_resume => "sbx-qualification-changed-on-resume",
-    rehearse_sbx_qualification_changed_before_seal => "sbx-qualification-changed-before-seal",
-    rehearse_sbx_retained_proof_tampered_on_requalification => "sbx-retained-proof-tampered-on-requalification",
-    rehearse_sbx_pass => "sbx-pass",
-    rehearse_sbx_prerequisite_blocked => "sbx-prerequisite-blocked",
-    rehearse_sbx_product_failed => "sbx-product-failed",
-    rehearse_sbx_kit_blocked => "sbx-kit-blocked",
-    rehearse_sbx_interrupted => "sbx-interrupted",
-    rehearse_sbx_evidence_tampered => "sbx-evidence-tampered",
 
     rehearse_clean => "clean",
     rehearse_clean_reuse => "clean-reuse",
@@ -903,31 +861,10 @@ scenario_tests! {
     rehearse_runtime_native_duplicate_test => "runtime-native-duplicate-test",
     rehearse_runtime_native_stale_kit => "runtime-native-stale-kit",
     rehearse_runtime_native_stale_asset => "runtime-native-stale-asset",
-    rehearse_runtime_sbx_duplicate_step => "runtime-sbx-duplicate-step",
-    rehearse_runtime_sbx_stale_asset => "runtime-sbx-stale-asset",
-    rehearse_runtime_sbx_packet_tampered_before_seal => "runtime-sbx-packet-tampered-before-seal",
     rehearse_runtime_smokes_pass_and_resume => "runtime-smokes-pass-and-resume",
-    rehearse_runtime_sbx_linux_selected_with_explicit_linux_host => "runtime-sbx-linux-selected-with-explicit-linux-host",
-    rehearse_runtime_sbx_cli_changed => "runtime-sbx-cli-changed",
     rehearse_runtime_apple_missing_test => "runtime-apple-missing-test",
     rehearse_runtime_docker_blocked => "runtime-docker-blocked",
     rehearse_runtime_docker_tampered => "runtime-docker-tampered",
-    rehearse_runtime_sbx_supersede_interrupted => "runtime-sbx-supersede-interrupted",
-    rehearse_runtime_sbx_mac_only_with_saved_linux_host => "runtime-sbx-mac-only-with-saved-linux-host",
-    rehearse_runtime_sbx_linux_blocked => "runtime-sbx-linux-blocked",
-    rehearse_runtime_sbx_linux_preflight_blocked => "runtime-sbx-linux-preflight-blocked",
-    rehearse_runtime_sbx_failed_task => "runtime-sbx-failed-task",
-    rehearse_runtime_sbx_timeout => "runtime-sbx-timeout",
-    rehearse_runtime_sbx_cleanup_failure => "runtime-sbx-cleanup-failure",
-    rehearse_runtime_sbx_missing_step => "runtime-sbx-missing-step",
-    rehearse_runtime_sbx_interrupted => "runtime-sbx-interrupted",
-    rehearse_runtime_sbx_selection_substitution => "runtime-sbx-selection-substitution",
-    rehearse_runtime_sbx_selection_drop_unfinished => "runtime-sbx-selection-drop-unfinished",
-    rehearse_runtime_sbx_selection_omit_complete => "runtime-sbx-selection-omit-complete",
-    rehearse_runtime_sbx_selection_add => "runtime-sbx-selection-add",
-    rehearse_runtime_sbx_tampered => "runtime-sbx-tampered",
-    rehearse_runtime_sbx_linux_export_blocked => "runtime-sbx-linux-export-blocked",
-    rehearse_runtime_sbx_legacy_mac_only_plan_not_widened => "runtime-sbx-legacy-mac-only-plan-not-widened",
     rehearse_upload_transfer_timeout => "upload-transfer-timeout",
     rehearse_upload_timeout_then_lost_response => "upload-timeout-then-lost-response",
     rehearse_controller_repair_reuses_evidence => "controller-repair-reuses-evidence",

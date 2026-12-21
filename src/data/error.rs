@@ -46,6 +46,16 @@ pub enum DataError {
     #[error("invalid agent name {name:?}: {reason}")]
     InvalidAgentName { name: String, reason: String },
 
+    /// `runtime.kind` names the removed Docker Sandboxes runtime. `file` is
+    /// the config file it was read from; `None` for the environment, whose
+    /// variable the key error names.
+    #[error("{}{error}", file.as_ref().map(|path| format!("{}: ", path.display())).unwrap_or_default())]
+    RetiredRuntime {
+        file: Option<PathBuf>,
+        /// Boxed: keeps every error that embeds `DataError` small.
+        error: Box<crate::data::config::fields::KeyError>,
+    },
+
     #[error("config parse error in {path}: {source}")]
     ConfigParse {
         path: PathBuf,
@@ -177,6 +187,7 @@ impl DataError {
             }
             DataError::WorkflowStepWithoutAgent { .. } => Some("workflow_step_without_agent"),
             DataError::ConcurrentSettingsProfile(_) => Some("concurrent_settings_profile"),
+            DataError::RetiredRuntime { .. } => Some("runtime_removed"),
             _ => None,
         }
     }

@@ -93,75 +93,6 @@ pub trait Hosts {
         None
     }
 
-    /// Fault worlds override this with scripted prerequisite outcomes. Production
-    /// dispatches through World so modelled evidence can never admit a real run.
-    fn sbx_smoke_admit(
-        &self,
-        target: &super::runtime_smoke::sbx::Target,
-        _admission_dir: &Path,
-        _interrupted: &AtomicBool,
-    ) -> Step<super::runtime_smoke::sbx::Admission> {
-        Ok(super::runtime_smoke::sbx::Admission::modelled(target))
-    }
-    fn sbx_smoke_reconcile(&self, job: &super::runtime_smoke::sbx::SbxSmokeJob) -> Step {
-        super::runtime_smoke::sbx::reconcile(job)
-            .map(|_| ())
-            .map_err(|e| Stop::new("sbx-smoke-failed", format!("owned cleanup: {e}")))
-    }
-    fn sbx_smoke_probe(
-        &self,
-        target: &super::runtime_smoke::sbx::Target,
-        min: &str,
-    ) -> Step<super::runtime_smoke::sbx::CliIdentity> {
-        super::runtime_smoke::sbx::probe(target, min, std::path::Path::new("ssh")).map_err(
-            |(code, message)| {
-                Stop::new(
-                    if super::error::lookup(&code)
-                        .is_some_and(|(kind, _)| kind == super::error::Kind::Blocked)
-                    {
-                        &code
-                    } else {
-                        "sbx-smoke-blocked"
-                    },
-                    format!("{code}: {message}"),
-                )
-            },
-        )
-    }
-    fn sbx_smoke_identity(
-        &self,
-        target: &super::runtime_smoke::sbx::Target,
-    ) -> Step<super::runtime_smoke::sbx::CliIdentity> {
-        super::runtime_smoke::sbx::cli_identity(target, std::path::Path::new("ssh"))
-            .map_err(|(code, message)| Stop::new("sbx-smoke-blocked", format!("{code}: {message}")))
-    }
-    fn sbx_smoke_start(
-        &self,
-        job: super::runtime_smoke::sbx::SbxSmokeJob,
-    ) -> Step<std::thread::JoinHandle<Step<super::runtime_smoke::sbx::SbxSmokeRecord>>> {
-        Ok(std::thread::spawn(move || {
-            super::runtime_smoke::sbx::run(&job).map_err(|e| {
-                Stop::new(
-                    if job.interrupted.load(std::sync::atomic::Ordering::SeqCst) {
-                        "interrupted"
-                    } else {
-                        "sbx-smoke-invalid"
-                    },
-                    e.to_string(),
-                )
-            })?;
-            super::runtime_smoke::sbx::verify_report(&job)
-                .map_err(|e| Stop::new("sbx-smoke-invalid", e.to_string()))
-        }))
-    }
-    fn sbx_smoke_verify(
-        &self,
-        job: &super::runtime_smoke::sbx::SbxSmokeJob,
-    ) -> Step<super::runtime_smoke::sbx::SbxSmokeRecord> {
-        super::runtime_smoke::sbx::verify_report(job)
-            .map_err(|e| Stop::new("sbx-smoke-invalid", e.to_string()))
-    }
-    fn sbx_qualification(&self) -> Step<super::sbx::Qualification>;
     fn host(&self, plan: &NativePlan, linux_host: Option<&str>) -> Step<Box<dyn NativeHost>>;
 }
 
@@ -182,45 +113,6 @@ pub struct ExerciseOutcome {
     /// Explicitly unexercised production placeholders must never become proof.
     pub not_exercised: Option<String>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum StorageState {
-    Writable,
-    ReadOnly,
-    IoError,
-    Unknown,
-}
-#[allow(private_interfaces)]
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct BuilderFacts {
-    /// A service-supported exclusion of newly starting unrelated builds is held.
-    /// A local controller lock or a second idle snapshot cannot establish this.
-    #[serde(default)]
-    pub coordinated: bool,
-    pub target: super::runtime_smoke::sbx::Target,
-    pub account: String,
-    pub cli_sha256: String,
-    pub cli_version: String,
-    pub builder: Option<String>,
-    pub state: String,
-    pub active: Vec<String>,
-    pub unknown_rows: usize,
-    pub storage: StorageState,
-    pub free_mb: Option<u64>,
-    pub evidence_sha256: String,
-    /// Listed sandboxes that are neither the builder nor owned by this release.
-    #[serde(default)]
-    pub unrelated: Vec<String>,
-}
-/// Diagnostic input for the kit-build readiness exercise: the plan's pinned
-/// predecessor for the SBX obligation's triple. Never the candidate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KitInput {
-    /// Pinned predecessor digest, `None` when the plan pins none.
-    pub sha256: Option<String>,
-    /// Local verified-cache path (Mac); Linux uses the account's fixture cache.
-    pub local: Option<std::path::PathBuf>,
-    pub agent: String,
-}
 #[allow(private_interfaces)]
 pub trait ExerciseOps {
     fn apple_lifecycle(&self, image: &Path, req: &ExerciseReq) -> ExerciseOutcome;
@@ -230,76 +122,11 @@ pub trait ExerciseOps {
         predecessor_sha256: Option<&str>,
         req: &ExerciseReq,
     ) -> ExerciseOutcome;
-    fn sbx_kit_build(
-        &self,
-        target: &super::runtime_smoke::sbx::Target,
-        input: &KitInput,
-        req: &ExerciseReq,
-    ) -> ExerciseOutcome;
     fn reconcile(
         &self,
         intent: &Path,
         cleanup_deadline: std::time::Duration,
     ) -> super::preflight::record::Cleanup;
-    fn sbx_builder_inspect(
-        &self,
-        _target: &super::runtime_smoke::sbx::Target,
-    ) -> Step<BuilderFacts> {
-        Err(Stop::new(
-            "sbx-builder-busy",
-            "builder identity/control not verified; repair refused",
-        ))
-    }
-    fn sbx_builder_restart(
-        &self,
-        _target: &super::runtime_smoke::sbx::Target,
-        _facts: &BuilderFacts,
-        _req: &ExerciseReq,
-    ) -> Step<BuilderFacts> {
-        Err(Stop::new(
-            "sbx-builder-busy",
-            "builder control not verified; repair refused",
-        ))
-    }
-}
-
-/// The `ssh` program and remote scratch base used for Linux SBX admission.
-#[derive(Debug, Clone)]
-pub struct SbxTransport {
-    pub ssh: std::path::PathBuf,
-    pub remote_tmp: String,
-}
-
-impl SbxTransport {
-    pub fn production() -> SbxTransport {
-        SbxTransport {
-            ssh: "ssh".into(),
-            remote_tmp: super::runtime_smoke::sbx::REMOTE_TMP.into(),
-        }
-    }
-}
-
-impl World {
-    pub(crate) fn sbx_smoke_admit(
-        &self,
-        target: &super::runtime_smoke::sbx::Target,
-        dir: &Path,
-    ) -> Step<super::runtime_smoke::sbx::Admission> {
-        let Some(t) = &self.sbx_transport else {
-            return self.hosts.sbx_smoke_admit(target, dir, &self.interrupted);
-        };
-        super::runtime_smoke::sbx::admit_export(
-            target,
-            dir,
-            &self.interrupted,
-            &t.ssh,
-            &t.remote_tmp,
-        )
-        .map_err(|e| {
-            let (code, message) = super::runtime_smoke::sbx::admission_error(e);
-            Stop::new(&code, message)
-        })
-    }
 }
 
 pub struct World {
@@ -312,10 +139,6 @@ pub struct World {
     pub interrupted: Arc<AtomicBool>,
     /// The real GitHub/hosts (tool checks apply); false in the fault world.
     pub production: bool,
-    /// The live Linux SBX transport: always set in production; set in a
-    /// test only to drive the production admission and reconciliation
-    /// through a fake `ssh`. `None` means the modelled fault-world seam.
-    pub sbx_transport: Option<SbxTransport>,
     /// Poll interval for hosted runs.
     pub poll_seconds: u64,
 }
@@ -544,7 +367,7 @@ mod local_tools_tests {
         let bytes = LocalTools.release_plan(&crate::gates::root()).unwrap();
         assert!(bytes.ends_with(b"\n"));
         let plan: crate::release::plan::Plan = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(plan.schema, 1);
+        assert_eq!(plan.schema, 2);
         assert_eq!(plan.gate, "release");
     }
 

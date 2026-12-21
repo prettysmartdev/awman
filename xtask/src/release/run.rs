@@ -61,8 +61,6 @@ pub struct Ctx<'a> {
     pub hosts: BTreeMap<String, Box<dyn super::native::NativeHost + 'a>>,
     /// Monotonic start of this invocation (bootstrap included).
     pub invoked: std::time::Instant,
-    pub(crate) sbx_workers:
-        BTreeMap<String, std::thread::JoinHandle<Step<super::runtime_smoke::sbx::SbxSmokeRecord>>>,
     pub progress: Option<Progress>,
     pub fresh: bool,
 }
@@ -89,6 +87,9 @@ impl Ctx<'_> {
 
     /// Fast-forward the remote claim to the journal's durable records.
     pub fn update_claim(&mut self, seal: Option<&[u8]>) -> Step {
+        if self.j.schema != SCHEMA {
+            return Err(super::legacy::read_only());
+        }
         let doc = ClaimDoc::from_journal(&self.j, self.previous_owners.clone());
         let mut files = BTreeMap::from([
             (
@@ -257,19 +258,46 @@ pub fn check_disposable(disposable: &str, actual: &str, allowlist: Option<&str>)
     Ok(())
 }
 
-fn parse_claim(c: &super::forge::Claim) -> Step<ClaimDoc> {
+pub(super) fn parse_claim(c: &super::forge::Claim) -> Step<ClaimDoc> {
     let bytes = c.files.get("claim.json").ok_or_else(|| {
         Stop::new(
             "state-foreign",
             format!("claim {} has no claim.json", c.oid),
         )
     })?;
-    let doc: ClaimDoc = serde_json::from_slice(bytes).map_err(|e| {
-        Stop::new(
-            "state-foreign",
-            format!("claim {} is not a release claim: {e}", c.oid),
-        )
-    })?;
+    let doc = super::legacy::claim(bytes)?;
+    let plan = c
+        .files
+        .get("plan.json")
+        .ok_or_else(|| Stop::new("state-corrupt", "claim has no plan"))?;
+    super::legacy::plan(plan, doc.schema, &doc.plan_sha256, &doc.policy_sha256)?;
+    match (doc.seal_sha256.as_deref(), c.files.get("seal.json")) {
+        (None, None) => {}
+        (Some(hash), Some(bytes)) if super::util::sha256(bytes) == hash => {
+            let seal: super::evidence::Seal = serde_json::from_slice(bytes)
+                .map_err(|e| Stop::new("state-corrupt", format!("claim seal: {e}")))?;
+            if seal.schema != 1
+                || seal.commit != doc.commit
+                || seal.tree != doc.tree
+                || seal.version != doc.version
+                || seal.repository_id != doc.repository_id
+                || seal.plan_sha256 != doc.plan_sha256
+                || seal.policy_sha256 != doc.policy_sha256
+                || Some(seal.release_id) != doc.draft_id
+            {
+                return Err(Stop::new(
+                    "seal-mismatch",
+                    "claim and seal identities differ",
+                ));
+            }
+        }
+        _ => {
+            return Err(Stop::new(
+                "seal-mismatch",
+                "missing or inconsistent claim seal",
+            ))
+        }
+    }
     if let Some(raw) = &doc.decided_at_raw {
         let parsed = chrono::DateTime::parse_from_rfc3339(raw)
             .map_err(|_| Stop::new("state-foreign", "claim has an invalid decision timestamp"))?
@@ -310,10 +338,13 @@ fn rebuild(
         .files
         .get("plan.json")
         .ok_or_else(|| Stop::new("state-foreign", "claim has no plan.json"))?;
-    super::util::write_atomic(&store.path("plan.json"), plan)?;
-    let (p, _) = Plan::parse(plan)?;
+    let p = super::legacy::plan(plan, doc.schema, &doc.plan_sha256, &doc.policy_sha256)?;
+    super::legacy::retained_files(store, doc)?;
+    if doc.schema == SCHEMA {
+        super::util::write_atomic(&store.path("plan.json"), plan)?;
+    }
     let mut j = Journal {
-        schema: SCHEMA,
+        schema: doc.schema,
         version: doc.version.clone(),
         repo: repo.full_name.clone(),
         repository_id: doc.repository_id,
@@ -340,16 +371,13 @@ fn rebuild(
         ci: Default::default(),
         builds: BTreeMap::new(),
         native: BTreeMap::new(),
-        sbx_selection: None,
         linux_host: doc.linux_host.clone(),
-        sbx_smoke: BTreeMap::new(),
         release: Default::default(),
         timing: None,
         native_stage: BTreeMap::new(),
         decided_at_raw: doc.decided_at_raw.clone(),
         preflight: None,
     };
-    j.sbx_selection = doc.sbx_selection.clone();
     let done = |j: &mut Journal, phase: &str| {
         j.phases.insert(
             phase.into(),
@@ -377,6 +405,12 @@ fn rebuild(
             ..Default::default()
         };
     }
+    j.release.draft_id = doc.draft_id;
+    if doc.schema == 1 {
+        // Identity only. Never download a legacy draft or adopt its results.
+        j.release.seal_sha256 = doc.seal_sha256.clone();
+        return Ok(j);
+    }
     if let (Some(seal_sha), Some(seal)) = (&doc.seal_sha256, claim.files.get("seal.json")) {
         if super::util::sha256(seal) != *seal_sha {
             return Err(Stop::new(
@@ -384,7 +418,14 @@ fn rebuild(
                 "the claim's seal.json does not match its recorded digest",
             ));
         }
-        super::util::write_atomic(&store.path("evidence/seal.json"), seal)?;
+        let path = store.path("evidence/seal.json");
+        if path.try_exists().map_err(anyhow::Error::from)? && sha256_file(&path)? != *seal_sha {
+            return Err(Stop::new(
+                "seal-mismatch",
+                "retained seal differs from claim",
+            ));
+        }
+        super::util::write_atomic(&path, seal)?;
         j.release.seal_sha256 = Some(seal_sha.clone());
         j.release.draft_id = doc.draft_id;
         restore_sealed_evidence(w, store, &p, seal, &mut j)?;
@@ -419,7 +460,9 @@ fn restore_sealed_evidence(
         .find(|a| a.name == plan.evidence)
         .ok_or_else(|| Stop::new("seal-mismatch", format!("the seal lacks {}", plan.evidence)))?;
     let dest = store.path(&format!("evidence/{}", plan.evidence));
-    w.forge.download_asset(sealed.asset_id, &dest)?;
+    if !dest.try_exists().map_err(anyhow::Error::from)? {
+        w.forge.download_asset(sealed.asset_id, &dest)?;
+    }
     if sha256_file(&dest).ok().as_deref() != Some(sealed.sha256.as_str()) {
         return Err(Stop::new(
             "seal-mismatch",
@@ -456,16 +499,20 @@ fn restore_sealed_evidence(
             serde_json::from_value(a["additional_kits"].clone()).unwrap_or_default();
         b.validated = time(&a["validated"]);
     }
-    j.native = serde_json::from_value(ev["native"].clone()).unwrap_or_default();
-    let selection =
-        serde_json::from_value(ev["sbx_selection"].clone()).map_err(anyhow::Error::from)?;
-    if j.sbx_selection != selection || j.linux_host.as_deref() != ev["linux_host"].as_str() {
+    j.native = serde_json::from_value(ev["native"].clone())
+        .map_err(|e| Stop::new("seal-mismatch", format!("native evidence: {e}")))?;
+    if ev != super::evidence::release_evidence(j)
+        || j.native.len() != plan.native.len()
+        || !plan
+            .native
+            .iter()
+            .all(|n| j.native.get(&n.id).is_some_and(|r| r.outcome == "passed"))
+    {
         return Err(Stop::new(
             "seal-mismatch",
-            "sealed SBX selection differs from claim",
+            "sealed evidence differs from the pinned contract or claim",
         ));
     }
-    j.sbx_smoke = serde_json::from_value(ev["sbx_smoke"].clone()).map_err(anyhow::Error::from)?;
     Ok(())
 }
 
@@ -491,26 +538,6 @@ pub fn run(w: &World, root: &StateRoot, opts: &Options) -> Step {
             if !valid_version(version) {
                 return Err(Stop::new("usage", "VERSION must be vX.Y.Z"));
             }
-            let store = Store::view(&root.version_dir(&state_dir_name(version, opts.mode())));
-            let j = store.load()?;
-            let journal_raw = j.as_ref().and_then(|j| {
-                j.decided_at_raw
-                    .clone()
-                    .or_else(|| j.decided_at.map(|d| d.to_rfc3339()))
-            });
-            let raw = opts
-                .decided_at_raw
-                .clone()
-                .or_else(|| opts.decided_at.map(|d| d.to_rfc3339()));
-            let decision = super::timing::decision::resolve(
-                &root.root,
-                version,
-                opts.mode(),
-                raw.as_deref(),
-                journal_raw.as_deref(),
-                w.clock.now(),
-            )?;
-            lifecycle::close_preparation(&root.root, decision.as_ref(), w.clock.now())?;
         }
         run_invocation(w, root, opts, invoked, timing.as_ref())
     })()
@@ -594,7 +621,6 @@ fn run_invocation(
     }
     let dir = root.version_dir(&state_dir_name(&version, opts.mode()));
     let store = Store::open(&dir)?;
-    store.log("preflight", "resolving admission identity");
     let ledger = timing.map(|t| {
         root.root
             .join("timing-invocations")
@@ -610,19 +636,21 @@ fn run_invocation(
         false,
     );
     let mut journal = store.load()?;
-    // A SUPERSEDE whose new selection was not admitted yet: the old attempt
-    // is archived and must not be rebuilt from its (still current) claim.
-    let superseding = match &journal {
-        Some(_) if !opts.supersede => {
-            // The operator resumed the old attempt instead; forget the marker.
-            let _ = std::fs::remove_file(store.path(SUPERSEDING));
-            None
-        }
-        Some(_) => None,
-        None => load_superseding(&store)?,
-    };
+    let mut superseding = load_superseding(&store)?;
+    let recovering_supersede = superseding.is_some();
+    if journal.as_ref().is_some_and(|j| {
+        j.version != version
+            || j.mode() != opts.mode()
+            || j.repository_id != repo.id
+            || j.repo != repo.full_name
+    }) {
+        return Err(Stop::new(
+            "state-foreign",
+            "journal is for another version, mode or repository",
+        ));
+    }
     let key = claim_key(&version, opts.mode(), &owner);
-    let mut claim = w.forge.read_claim(&key)?;
+    let claim = w.forge.read_claim(&key)?;
     bootstrap.end("finished");
     let mut previous_owners = Vec::new();
     let mut took_over = false;
@@ -630,6 +658,26 @@ fn run_invocation(
     // ── identity recovery ────────────────────────────────────────────────
     if let Some(c) = &claim {
         let mut doc = parse_claim(c)?;
+        if doc.version != version || doc.mode != opts.mode() || doc.repository_id != repo.id {
+            return Err(Stop::new(
+                "state-foreign",
+                "claim is for another version, mode or repository",
+            ));
+        }
+        if doc.schema == 1 && doc.seal_sha256.is_some() {
+            return Err(super::legacy::read_only());
+        }
+        if doc.schema == 1 && journal.as_ref().is_some_and(|j| j.schema == 1) {
+            super::legacy::compare_selection(&store, c)?;
+        }
+        if let Some(m) = &superseding {
+            if doc.generation == m.generation + 1 && doc.schema == SCHEMA {
+                // CAS succeeded, but the response or the local checkpoint was lost.
+                superseding = None;
+            } else {
+                m.check_parent(c, &doc)?;
+            }
+        }
         let claim_raw = doc
             .decided_at_raw
             .clone()
@@ -650,10 +698,6 @@ fn run_invocation(
             if opts.takeover.as_deref() == Some(doc.owner.id.as_str()) {
                 doc.previous_owners.push(doc.owner.clone());
                 took_over = true;
-                store.log(
-                    "preflight",
-                    &format!("explicit takeover from {}", doc.owner.id),
-                );
             } else {
                 return Err(Stop::new(
                     "attempt-locked",
@@ -671,9 +715,25 @@ fn run_invocation(
         previous_owners = doc.previous_owners.clone();
         match &journal {
             Some(j)
+                if superseding.as_ref().is_some_and(|m| {
+                    j.generation == m.generation + 1
+                        && !j.done("pin")
+                        && j.schema == SCHEMA
+                        && j.claim_oid.as_deref() == Some(&c.oid)
+                }) => {}
+            Some(j)
                 if j.commit != doc.commit
                     || j.generation != doc.generation
-                    || j.sbx_selection != doc.sbx_selection
+                    || j.schema != doc.schema
+                    || j.operation != doc.operation
+                    || j.plan_sha256 != doc.plan_sha256
+                    || j.policy_sha256 != doc.policy_sha256
+                    || doc.seal_sha256.is_some() && j.release.seal_sha256 != doc.seal_sha256
+                    || j.tree != doc.tree
+                    || j.nonce != doc.nonce
+                    || j.push_ref != doc.push_ref
+                    || j.base_main != doc.base_main
+                    || doc.draft_id.is_some() && doc.draft_id != j.release.draft_id
                     || j.linux_host != doc.linux_host =>
             {
                 return Err(Stop::new(
@@ -690,23 +750,14 @@ fn run_invocation(
             Some(_) => {}
             None if superseding.is_some() => {
                 let m = superseding.as_ref().expect("checked");
-                if doc.generation != m.generation || doc.commit != m.commit {
-                    return Err(Stop::new(
-                        "state-foreign",
-                        format!(
-                            "the claim pins {} generation {}, the interrupted supersede archived {} generation {}",
-                            &doc.commit[..12],
-                            doc.generation,
-                            &m.commit[..12.min(m.commit.len())],
-                            m.generation
-                        ),
-                    ));
-                }
+                m.check_parent(c, &doc)?;
             }
             None => {
                 let mut j = rebuild(w, c, &doc, &store, &repo, w.clock.now())?;
                 j.owner = owner.clone();
-                store.save(&j)?;
+                if j.schema == SCHEMA {
+                    store.save(&j)?;
+                }
                 journal = Some(j);
             }
         }
@@ -714,6 +765,11 @@ fn run_invocation(
             j.owner = owner.clone();
             j.claim_oid = Some(c.oid.clone());
         }
+    } else if superseding.as_ref().is_some_and(|m| m.claim_oid.is_some()) {
+        return Err(Stop::new(
+            "state-foreign",
+            "archived claim disappeared during supersede",
+        ));
     } else if let Some(j) = &journal {
         if j.claim_oid.is_some() {
             return Err(Stop::new(
@@ -724,6 +780,28 @@ fn run_invocation(
         }
     }
 
+    if let Some(j) = journal.as_ref() {
+        if j.schema == 1 {
+            super::legacy::guard(w, &store, j, opts.supersede)?;
+        } else {
+            check_retained_evidence(&store, j)?;
+        }
+    } else if superseding.is_none()
+        && [
+            "plan.json",
+            "evidence/seal.json",
+            "evidence/receipt.json",
+            "evidence/release-evidence.json",
+        ]
+        .iter()
+        .any(|path| store.path(path).exists())
+    {
+        return Err(Stop::new(
+            "state-corrupt",
+            "orphaned pinned release state, restore its original claim or journal",
+        ));
+    }
+    super::legacy::ownership(&store)?;
     let journal_raw = journal.as_ref().and_then(|j| {
         j.decided_at_raw
             .clone()
@@ -738,7 +816,9 @@ fn run_invocation(
         &version,
         opts.mode(),
         flag_raw.as_deref(),
-        journal_raw.as_deref(),
+        journal_raw
+            .as_deref()
+            .or_else(|| superseding.as_ref()?.decided_at_raw.as_deref()),
         w.clock.now(),
     )?;
     let mut resolved = opts.clone();
@@ -753,11 +833,46 @@ fn run_invocation(
     }
     let opts = &resolved;
 
-    // ── timing identity (WI 0097 design 1.1) ────────────────────────────
-    // Attach this invocation's provisional ledger to the attempt ledger: a
-    // resumed attempt keeps its lineage, attempt and frozen context; a
-    // journal without timing identity (older, or rebuilt from the claim)
-    // recovers it from the surviving ledger or records the history loss.
+    // Archive schema 1 before attaching a recorder. Its ledger and journal
+    // must remain byte-for-byte historical, even on a failed supersede.
+    if let Some(m) = &superseding {
+        if m.schema == 1 && !opts.supersede {
+            return Err(Stop::new(
+                "legacy-unsealed",
+                "legacy supersede found, use SUPERSEDE=1 to continue",
+            ));
+        }
+        if m.version != version
+            || journal
+                .as_ref()
+                .is_some_and(|j| j.generation != m.generation + 1 || j.schema != SCHEMA)
+        {
+            return Err(Stop::new(
+                "state-corrupt",
+                "supersede marker contradicts attempt",
+            ));
+        }
+        delete_archived_draft(w, m)?;
+    }
+    if journal.as_ref().is_some_and(|j| j.schema == 1) {
+        let j = journal.take().expect("legacy");
+        if !store.path("plan.json").exists() {
+            let plan = claim
+                .as_ref()
+                .and_then(|c| c.files.get("plan.json"))
+                .ok_or_else(|| Stop::new("state-corrupt", "lost legacy plan"))?;
+            super::util::write_atomic(&store.path("plan.json"), plan)?;
+        }
+        supersede(w, &store, root, &j, claim.as_ref())?;
+        superseding = load_superseding(&store)?;
+    }
+    if let Some(previous) = previous_owners.last().filter(|_| took_over) {
+        store.log(
+            "preflight",
+            &format!("explicit takeover from {}", previous.id),
+        );
+    }
+    // ── timing identity ──
     let rec = timing.map(|t| t.recorder.clone());
     if let Some(r) = &rec {
         let kind = r.identity().context.kind;
@@ -769,8 +884,7 @@ fn run_invocation(
                     None => match lifecycle::recover_meta(&store, &j.operation) {
                         Some(m) => (m, false),
                         None => {
-                            let mut m = lifecycle::new_meta(kind, None)?;
-                            m.context.selection = lifecycle::selection_of(j);
+                            let m = lifecycle::new_meta(kind, None)?;
                             (m, true)
                         }
                     },
@@ -837,17 +951,9 @@ fn run_invocation(
     }
 
     // ── explicit supersede of an unsealed attempt ───────────────────────
-    if opts.supersede {
+    if opts.supersede && !recovering_supersede && superseding.is_none() {
         if let Some(j) = journal.take() {
-            supersede(w, &store, root, &j)?;
-            let next = super::runtime_smoke::selection(opts.linux_host.as_deref())?;
-            if j.sbx_selection.as_ref() != Some(&next) {
-                println!(
-                    "release SBX selection changed by SUPERSEDE: {:?} -> {:?}",
-                    j.sbx_selection.as_ref().map(|s| &s.hosts),
-                    next.hosts
-                );
-            }
+            supersede(w, &store, root, &j, claim.as_ref())?;
             if let (Some(r), Some(old)) = (&rec, j.timing.as_ref()) {
                 // The archived ledger moved away: restart this attempt
                 // ledger, link old -> new, keep the lineage and its clock.
@@ -868,7 +974,7 @@ fn run_invocation(
                 r.bind(lifecycle::identity_of(&next, &inv, Default::default()), now);
             }
             // The new attempt keeps the claim chain (fast-forward).
-            claim = w.forge.read_claim(&key)?;
+            // Use the parent OID already authenticated, even across cleanup.
             let generation = j.generation + 1;
             return start_new(
                 w,
@@ -947,7 +1053,6 @@ fn run_invocation(
                 controller_sha256: controller_sha256(),
                 hosts: BTreeMap::new(),
                 invoked,
-                sbx_workers: BTreeMap::new(),
                 progress: None,
                 fresh: false,
             };
@@ -959,7 +1064,6 @@ fn run_invocation(
                         .datum("previous_invocations", m.invocation_ids.len() as u64),
                 );
             }
-            super::runtime_smoke::selection_check(&ctx, opts.linux_host.as_deref())?;
             if linux_host.is_none()
                 && ctx
                     .plan
@@ -1011,47 +1115,12 @@ fn resume_checks(ctx: &mut Ctx) -> Step {
         &ctx.store.path("timings.jsonl").display().to_string(),
         true,
     );
-    super::runtime_smoke::resume_identity(ctx)?;
     let recheck = ctx.timing_begin(EventInput::interval(
         "preflight",
         "resume.recheck",
         Default::default(),
     ));
 
-    // Reuse a passed SBX check only for the same currently qualified CLI and identity.
-    // Sealed evidence is immutable and publication retries need no native host.
-    let sbx_id = crate::manifest::release_policy::SBX_NATIVE;
-    if ctx.j.release.seal_sha256.is_none()
-        && ctx
-            .j
-            .native
-            .get(sbx_id)
-            .is_some_and(|r| r.outcome == "passed")
-    {
-        let current = ctx.w.hosts.sbx_qualification()?;
-        let old = ctx.j.native[sbx_id].sbx.clone().unwrap_or_default();
-        if serde_json::to_value(&current).map_err(anyhow::Error::from)? != {
-            let mut old = old;
-            if let Some(o) = old.as_object_mut() {
-                o.remove("cases");
-                o.remove("ownership_sha256");
-            }
-            old
-        } {
-            // Verify old raw proof before invalidating it; tampering is a failure.
-            super::phases::hosted::verify_sbx_retained(ctx)?;
-            ctx.j.native.remove(sbx_id);
-            let out = ctx.store.path(&format!("native/{sbx_id}"));
-            let retained = ctx
-                .store
-                .path(&format!("native/{sbx_id}-previous-{}", random_id()?));
-            std::fs::rename(out, retained).map_err(anyhow::Error::from)?;
-            for phase in ["native", "seal", "confirm"] {
-                ctx.j.phases.remove(phase);
-            }
-            ctx.save()?;
-        }
-    }
     let (phases, natives) = remaining(&ctx.j, &ctx.plan);
     let natives = if phases.contains("native") {
         natives
@@ -1063,11 +1132,6 @@ fn resume_checks(ctx: &mut Ctx) -> Step {
     } else {
         ctx.store.path("src")
     };
-    let selected = ctx
-        .j
-        .sbx_selection
-        .clone()
-        .ok_or_else(|| Stop::new("state-corrupt", "missing frozen SBX selection"))?;
     let command = journal_command(&ctx.j, false);
     let root = ctx.store.dir.parent().expect("attempt has state root");
     let r = preflight::runner::run_checks(
@@ -1081,8 +1145,6 @@ fn resume_checks(ctx: &mut Ctx) -> Step {
                     phases,
                     natives: natives.iter().map(String::as_str).collect(),
                 },
-                selection: &selected,
-                sbx_records: &ctx.j.sbx_smoke,
                 linux_host: ctx.linux_host.as_deref(),
                 rehearsal: ctx.j.rehearsal,
             },
@@ -1093,7 +1155,6 @@ fn resume_checks(ctx: &mut Ctx) -> Step {
             fixture_cache: &ctx.store.path("fixtures"),
             dir: &ctx.store.path("preflight"),
             cache: Some(&root.join("readiness-cache.json")),
-            state_root: Some(root),
             command: &command,
             recorder: ctx.store.timing_recorder(),
         },
@@ -1180,15 +1241,7 @@ fn start_new(
             r.record(now, context);
             r.record(
                 now,
-                EventInput::instant("admission", "attempt.opened")
-                    .datum("generation", generation)
-                    .datum(
-                        "selected_sbx_hosts",
-                        serde_json::to_value(
-                            super::runtime_smoke::selection(opts.linux_host.as_deref())?.hosts,
-                        )
-                        .unwrap_or_default(),
-                    ),
+                EventInput::instant("admission", "attempt.opened").datum("generation", generation),
             );
             Some(r.begin(
                 now,
@@ -1210,14 +1263,6 @@ fn start_new(
         let src = w.source.checkout(&head.commit, &store.path("src"))?;
         let bytes = w.tools.release_plan(&src)?;
         let (plan, plan_sha256) = Plan::parse(&bytes)?;
-        if opts.supersede {
-            super::runtime_smoke::supersede_admission(w, &store)?;
-        }
-        super::runtime_smoke::selection_in_plan(
-            &plan,
-            &super::runtime_smoke::selection(opts.linux_host.as_deref())?,
-            &head.commit,
-        )?;
         let all: BTreeSet<&'static str> = PHASES.iter().copied().collect();
         let natives: Vec<&str> = plan.native.iter().map(|n| n.id.as_str()).collect();
         if linux_host.is_none() && plan.native.iter().any(|n| n.host == "ssh") {
@@ -1226,7 +1271,6 @@ fn start_new(
                 "the Linux native check needs a KVM host and no LINUX_HOST is set",
             ));
         }
-        let selected = super::runtime_smoke::selection(opts.linux_host.as_deref())?;
         let command = recovery_command(
             &CommandParts {
                 version,
@@ -1250,8 +1294,6 @@ fn start_new(
                         phases: all,
                         natives,
                     },
-                    selection: &selected,
-                    sbx_records: &BTreeMap::new(),
                     linux_host: linux_host.as_deref(),
                     rehearsal: opts.rehearse,
                 },
@@ -1262,7 +1304,6 @@ fn start_new(
                 fixture_cache: &store.path("fixtures"),
                 dir: &store.path("preflight"),
                 cache: Some(&root.join("readiness-cache.json")),
-                state_root: Some(root),
                 command: &command,
                 recorder: store.timing_recorder(),
             },
@@ -1344,19 +1385,13 @@ fn start_new(
         ci: Default::default(),
         builds: BTreeMap::new(),
         native: BTreeMap::new(),
-        sbx_selection: None,
         linux_host: linux_host.clone(),
-        sbx_smoke: BTreeMap::new(),
         release: Default::default(),
         timing: None,
         native_stage: BTreeMap::new(),
         decided_at_raw: opts.decided_at_raw.clone(),
         preflight: Some(preflight),
     };
-    j.sbx_selection = Some(super::runtime_smoke::selection(opts.linux_host.as_deref())?);
-    if let Some(m) = meta.as_mut() {
-        m.context.selection = lifecycle::selection_of(&j);
-    }
     j.timing = meta;
     j.phases.insert(
         "preflight".into(),
@@ -1376,16 +1411,6 @@ fn start_new(
         },
     );
     store.save(&j)?;
-    // The new generation is pinned locally: the supersede is complete.
-    match std::fs::remove_file(store.path(SUPERSEDING)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(Stop::new(
-                "state-corrupt",
-                format!("{}: {e}", store.path(SUPERSEDING).display()),
-            ))
-        }
-        _ => {}
-    }
     if let (Some(r), Some(m)) = (store.timing_recorder(), j.timing.as_ref()) {
         // The pinned inventory is what completeness is judged against.
         let now = w.clock.now();
@@ -1394,20 +1419,14 @@ fn start_new(
             lifecycle::identity_of(m, &r.identity().invocation_id, binding.clone()),
             now,
         );
-        let inventory = super::timing::expected_path(&plan, m.context.selection);
-        let mut pinned = EventInput::instant("pin", "attempt.pinned")
+        let inventory = super::timing::expected_path(&plan);
+        let pinned = EventInput::instant("pin", "attempt.pinned")
             .with_binding(binding)
             .datum("requirement_set", super::timing::REQUIREMENT_SET)
             .datum(
                 "inventory",
                 serde_json::to_value(&inventory).unwrap_or_default(),
             );
-        if let Some(sel) = &j.sbx_selection {
-            pinned = pinned.datum("selection_sha256", sel.sha256.clone()).datum(
-                "selected_sbx_hosts",
-                serde_json::to_value(&sel.hosts).unwrap_or_default(),
-            );
-        }
         r.record(now, pinned);
     }
     let mut ctx = Ctx {
@@ -1423,7 +1442,6 @@ fn start_new(
         controller_sha256: controller_sha256(),
         hosts: BTreeMap::new(),
         invoked,
-        sbx_workers: BTreeMap::new(),
         progress: None,
         fresh: true,
     };
@@ -1531,8 +1549,10 @@ fn still_done(ctx: &mut Ctx, phase: &str) -> Step<bool> {
 /// invocation in the timing ledger (design 7.12). A killed driver records
 /// nothing, exactly like SIGKILL.
 pub fn drive(ctx: &mut Ctx) -> Step {
+    if ctx.j.schema != SCHEMA || ctx.plan.schema != super::plan::SCHEMA {
+        return Err(Stop::new("state-corrupt", "cannot drive a legacy release"));
+    }
     let result = drive_phases(ctx);
-    super::runtime_smoke::drain(ctx);
     let still = super::phases::hosted::drain_natives(
         ctx,
         std::time::Duration::from_secs(super::native::staging::JOIN_SECONDS),
@@ -1625,6 +1645,7 @@ fn drive_phases(ctx: &mut Ctx) -> Step {
         }
         finish_phase(ctx, "pin", span.as_deref())?;
     }
+    clear_marker(&ctx.store)?;
     let rehearsal_skips = ["confirm", "land", "tag", "publish", "verify"];
     for &phase in PHASES {
         if phase == "preflight" || phase == "pin" {
@@ -1786,7 +1807,20 @@ fn print_timings(ctx: &Ctx) {
 const SUPERSEDING: &str = "superseding.json";
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Superseding {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    parent_schema: Option<u32>,
+    #[serde(default)]
+    claim_oid: Option<String>,
+    #[serde(default)]
+    operation: Option<String>,
+    #[serde(default)]
+    decided_at_raw: Option<String>,
+    #[serde(default)]
+    draft_id: Option<u64>,
     schema: u32,
     version: String,
     commit: String,
@@ -1796,12 +1830,125 @@ struct Superseding {
     timing: Option<super::journal::TimingMeta>,
 }
 
+impl Superseding {
+    fn check_parent(&self, c: &super::forge::Claim, doc: &ClaimDoc) -> Step {
+        if doc.generation != self.generation
+            || doc.commit != self.commit
+            || doc.version != self.version
+            || doc.seal_sha256.is_some()
+            || self.parent_schema != Some(doc.schema)
+            || self.operation.as_ref() != Some(&doc.operation)
+            || self.claim_oid.as_ref() != Some(&c.oid)
+        {
+            return Err(Stop::new(
+                "state-foreign",
+                "claim changed since the interrupted supersede",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn clear_marker(store: &Store) -> Step {
+    match std::fs::remove_file(store.path(SUPERSEDING)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Stop::new("state-corrupt", e.to_string())),
+    }
+}
+
 fn load_superseding(store: &Store) -> Step<Option<Superseding>> {
     let path = store.path(SUPERSEDING);
     match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|e| Stop::new("state-corrupt", format!("{}: {e}", path.display()))),
+        Ok(bytes) => {
+            let mut m: Superseding = serde_json::from_slice(&bytes)
+                .map_err(|e| Stop::new("state-corrupt", format!("supersede marker: {e}")))?;
+            let archive = Store::view(std::path::Path::new(&m.archive));
+            if !matches!(m.schema, 1 | SCHEMA)
+                || !valid_version(&m.version)
+                || m.generation == 0
+                || m.generation == u32::MAX
+                || archive.dir.parent() != store.dir.parent()
+                || !archive
+                    .dir
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("superseded-"))
+            {
+                return Err(Stop::new(
+                    "state-corrupt",
+                    "invalid or unsupported supersede marker",
+                ));
+            }
+            if m.schema == SCHEMA {
+                let saved: serde_json::Value =
+                    super::util::read_json(&archive.path("archived.json")).map_err(|e| {
+                        Stop::new(
+                            "state-corrupt",
+                            format!("incomplete supersede archive: {e:#}"),
+                        )
+                    })?;
+                if saved != serde_json::to_value(&m).map_err(anyhow::Error::from)? {
+                    return Err(Stop::new(
+                        "state-corrupt",
+                        "supersede marker differs from archive",
+                    ));
+                }
+            }
+            let archived = archive.load()?;
+            if m.schema == 1 {
+                let old = archived
+                    .as_ref()
+                    .ok_or_else(|| Stop::new("state-corrupt", "missing legacy archive"))?;
+                if old.schema != 1
+                    || old.version != m.version
+                    || old.commit != m.commit
+                    || old.generation != m.generation
+                    || old.release.seal_sha256.is_some()
+                    || old.release.tag
+                    || old.release.published
+                {
+                    return Err(super::legacy::read_only());
+                }
+                m.parent_schema = Some(old.schema);
+                m.operation = Some(old.operation.clone());
+                m.claim_oid = old.claim_oid.clone();
+                m.draft_id = old.release.draft_id;
+                m.tag_name = old.tag_name();
+                m.decided_at_raw = old
+                    .decided_at_raw
+                    .clone()
+                    .or_else(|| old.decided_at.map(|d| d.to_rfc3339()));
+            }
+            let parent = if let Some(j) = archived {
+                ClaimDoc::identity(&j)
+            } else {
+                let bytes = std::fs::read(archive.path("claim.json")).map_err(|e| {
+                    Stop::new("state-corrupt", format!("missing archived claim: {e}"))
+                })?;
+                let doc = super::legacy::claim(&bytes)?;
+                super::legacy::retained_files(&archive, &doc)?;
+                doc
+            };
+            if m.parent_schema != Some(parent.schema)
+                || m.operation.as_ref() != Some(&parent.operation)
+                || m.generation != parent.generation
+                || m.commit != parent.commit
+                || m.version != parent.version
+                || m.draft_id != parent.draft_id
+                || parent.seal_sha256.is_some()
+                || !archive.path("plan.json").is_file()
+            {
+                return Err(Stop::new(
+                    "state-corrupt",
+                    "supersede archive contradicts its marker",
+                ));
+            }
+            if m.parent_schema == Some(1) {
+                super::legacy::ownership(&archive)?;
+            }
+            Ok(Some(m))
+        }
+
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(Stop::new(
             "state-corrupt",
@@ -1811,14 +1958,21 @@ fn load_superseding(store: &Store) -> Step<Option<Superseding>> {
 }
 
 /// Keep the old attempt's record; delete only its owned, unsealed draft.
-fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
+pub(super) fn supersede(
+    w: &World,
+    store: &Store,
+    root: &StateRoot,
+    j: &Journal,
+    claim: Option<&super::forge::Claim>,
+) -> Step {
     if j.release.seal_sha256.is_some() || j.done("seal") || w.forge.tag(&j.tag_name())?.is_some() {
         return Err(Stop::new(
             "supersede-refused",
             format!("{} is sealed or tagged; its bytes cannot change", j.version),
         ));
     }
-    super::runtime_smoke::cleanup_attempt(w, store, j)?;
+    super::native::cleanup_attempt(w, store, j)?;
+    preflight::runner::reconcile_all(w, &store.path("preflight"))?;
     let base = format!(
         "superseded-{}-{}-g{}",
         j.version,
@@ -1830,11 +1984,20 @@ fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
     while archive.exists() {
         archive = root.root.join(format!("{base}-{}", &random_id()?[..8]));
     }
-    // Written before anything is destroyed: if the new selection is not
+    // Written before anything is destroyed: if the successor attempt is not
     // admitted, the next invocation continues this supersede instead of
     // rebuilding the archived attempt from its still-current claim.
     let marker = Superseding {
-        schema: 1,
+        tag_name: j.tag_name(),
+        schema: SCHEMA,
+        parent_schema: Some(j.schema),
+        operation: Some(j.operation.clone()),
+        claim_oid: j.claim_oid.clone(),
+        draft_id: j.release.draft_id,
+        decided_at_raw: j
+            .decided_at_raw
+            .clone()
+            .or_else(|| j.decided_at.map(|d| d.to_rfc3339())),
         version: j.version.clone(),
         commit: j.commit.clone(),
         generation: j.generation,
@@ -1845,17 +2008,10 @@ fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
         &store.path(SUPERSEDING),
         &serde_json::to_vec_pretty(&marker).map_err(anyhow::Error::from)?,
     )?;
-    if let Some(id) = j.release.draft_id {
-        let marker = super::evidence::draft_marker(&j.operation);
-        if w.forge
-            .releases()?
-            .iter()
-            .any(|r| r.id == id && r.draft && r.body.contains(&marker))
-        {
-            w.forge.delete_release(id)?;
-        }
+    super::util::private_dir(&archive)?;
+    if let Some(c) = claim {
+        super::util::write_atomic(&archive.join("claim.json"), &c.files["claim.json"])?;
     }
-    std::fs::create_dir_all(&archive).map_err(anyhow::Error::from)?;
     let archived = |from: PathBuf, to: PathBuf| -> Step {
         match std::fs::rename(&from, &to) {
             Ok(()) => Ok(()),
@@ -1870,7 +2026,6 @@ fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
             )),
         }
     };
-    preflight::runner::reconcile_all(w, &store.path("preflight"))?;
     // Timing context, health and the ledger move with the archived state.
     for f in [
         "state.json",
@@ -1882,12 +2037,14 @@ fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
     ] {
         archived(store.path(f), archive.join(f))?;
     }
+    for d in super::legacy::DIRS {
+        archived(store.path(d), archive.join(d))?;
+    }
     for d in [
         "assets",
         "kits",
         "native",
-        "sbx-smoke",
-        "sbx-admission",
+        "fixtures",
         "preflight",
         "evidence",
         "ci",
@@ -1896,6 +2053,15 @@ fn supersede(w: &World, store: &Store, root: &StateRoot, j: &Journal) -> Step {
         archived(store.path(d), archive.join(d))?;
         super::util::private_dir(&store.path(d))?;
     }
+    super::util::write_json(&archive.join("archived.json"), &marker)?;
+    if w.forge
+        .read_claim(&claim_key(&j.version, j.mode(), &j.owner))?
+        .as_ref()
+        != claim
+    {
+        return Err(Stop::new("state-foreign", "claim changed during archival"));
+    }
+    delete_archived_draft(w, &marker)?;
     if store.path("src").exists() {
         w.source.remove_checkout(&store.path("src"));
     }
@@ -1956,11 +2122,7 @@ pub(crate) fn journal_command(j: &Journal, supersede: bool) -> String {
         &CommandParts {
             version: &j.version,
             decided_at_raw: raw.as_deref(),
-            explicit_linux_host: j
-                .sbx_selection
-                .as_ref()
-                .and_then(|s| s.hosts.iter().find(|h| h.host == "ssh"))
-                .and_then(|h| h.destination.as_deref()),
+            explicit_linux_host: j.linux_host.as_deref(),
             rehearse: j.rehearsal,
             rehearsal_repo: j.disposable_repo.as_deref(),
             supersede_pending: false,
@@ -1969,6 +2131,12 @@ pub(crate) fn journal_command(j: &Journal, supersede: bool) -> String {
     )
 }
 fn exact_recovery(w: &World, root: &StateRoot, opts: &Options, mut stop: Stop) -> Stop {
+    if stop.code.starts_with("legacy-")
+        || stop.code == "state-corrupt"
+        || stop.code == "seal-mismatch"
+    {
+        return stop;
+    }
     let version = opts.version.clone().or_else(|| {
         w.source
             .head()
@@ -2103,4 +2271,74 @@ mod recovery_tests {
         assert!(recovery_command(&disposable, false).ends_with(" REHEARSAL_REPO=example/rehearsal"));
         assert!(!recovery_command(&disposable, false).contains("LINUX_HOST"));
     }
+}
+
+fn delete_archived_draft(w: &World, m: &Superseding) -> Step {
+    if m.parent_schema == Some(1)
+        && (w.forge.tag(&m.tag_name)?.is_some()
+            || w.forge
+                .releases()?
+                .iter()
+                .any(|r| r.tag == m.tag_name && !r.draft))
+    {
+        return Err(super::legacy::read_only());
+    }
+    if let (Some(id), Some(op)) = (m.draft_id, &m.operation) {
+        if let Some(r) = w.forge.releases()?.iter().find(|r| r.id == id) {
+            if !r.draft || !r.body.contains(&super::evidence::draft_marker(op)) {
+                return Err(Stop::new(
+                    "supersede-refused",
+                    "archived draft was published or changed ownership",
+                ));
+            }
+            w.forge.delete_release(id)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn check_retained_evidence(store: &Store, j: &Journal) -> Step {
+    let path = store.path("evidence/release-evidence.json");
+    if path.try_exists().map_err(anyhow::Error::from)? {
+        let ev: serde_json::Value = super::util::read_json(&path)?;
+        if ev != super::evidence::release_evidence(j) {
+            return Err(Stop::new(
+                "state-corrupt",
+                "release-evidence.json differs from the pinned schema or identity",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A read-only lookup must never create a new clone identity.
+pub(super) fn retained_claim(
+    w: &World,
+    store: &Store,
+    version: &str,
+    mode: &str,
+) -> Step<Option<(super::forge::Claim, ClaimDoc)>> {
+    let key = if mode == "rehearsal" {
+        let path = store.dir.parent().expect("release root").join("owner-id");
+        let Ok(owner) = std::fs::read_to_string(path) else {
+            return Ok(None);
+        };
+        if owner.trim().len() != 32 || !owner.trim().bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Stop::new("state-corrupt", "invalid owner id"));
+        }
+        claim_key(version, mode, owner.trim())
+    } else {
+        claim_key(version, mode, "")
+    };
+    let Some(c) = w.forge.read_claim(&key)? else {
+        return Ok(None);
+    };
+    let doc = parse_claim(&c)?;
+    if doc.version != version || doc.mode != mode || doc.repository_id != w.forge.repo()?.id {
+        return Err(Stop::new(
+            "state-foreign",
+            "claim is for another version, mode or repository",
+        ));
+    }
+    Ok(Some((c, doc)))
 }

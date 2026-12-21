@@ -644,14 +644,7 @@ mod driver {
         let mut legacy = options(tag, "awman-protected-legacy");
         legacy.overlays = vec![overlay(&main_dir, probe::WORKSPACE, true)];
         legacy.entrypoint = sh("exit 0");
-        println!(
-            "LEGACY_REFUSED\t{}",
-            runtime
-                .build(
-                    awman::engine::agent_runtime::ResolvedAgentOptions::Container(Box::new(legacy)),
-                )
-                .is_err()
-        );
+        println!("LEGACY_REFUSED\t{}", runtime.build(legacy,).is_err());
 
         let own = std::fs::canonicalize(work.join("main/.git/worktrees/main-0"))
             .map_err(|e| format!("own admin: {e}"))?;

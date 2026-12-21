@@ -1907,13 +1907,13 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         if let Some(jobs) = &self.jobs {
             if let Err(error) = jobs.set_outputs_mounted(
                 &command_id,
-                state_writer.result_contributions().outputs_mounted == Some(true),
+                state_writer.finish_output_mounts().outputs_mounted == Some(true),
             ) {
                 tracing::warn!(%command_id, %error, "failed to record observed output mount");
             }
         }
         let mut completion =
-            QueuedCommandResult::build(&result, &push_outcome, state_writer.result_contributions())
+            QueuedCommandResult::build(&result, &push_outcome, state_writer.finish_output_mounts())
                 .with_worktree(state_writer.kept_worktree());
         // An accepted cancellation wins until the terminal row is published,
         // including a request received during automatic push-back.

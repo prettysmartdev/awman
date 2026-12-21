@@ -183,7 +183,7 @@ fn sequential_steps_replace_identity_and_io_together() {
     h.run_sequential_step("implement", Some(first.clone()), "c-1");
     // A custom agent keeps its configured name on a different backend.
     let second = agent("my-reviewer", None)
-        .on_runtime(Some(RuntimeKind::DockerSbxExperimental))
+        .on_runtime(Some(RuntimeKind::BuiltinExperimental))
         .via(LaunchMode::Acp)
         .for_step("review");
     h.run_sequential_step("review", Some(second.clone()), "c-2");

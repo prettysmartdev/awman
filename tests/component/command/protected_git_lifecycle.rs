@@ -29,7 +29,7 @@ fn tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 #[tokio::test(flavor = "multi_thread")]
 async fn docker_grant_warns_for_every_granted_execution() {
     let s = support::sandbox("command::read_only_workspace::protected_git_lifecycle::docker_grant_warns_for_every_granted_execution");
-    let mut f = fixture(&s, "docker-steps", TWO_STEPS, true);
+    let mut f = fixture(&s, "docker-steps", TWO_STEPS);
     f.engines.agent_engine = Arc::new(AgentEngine::new(
         f.engines.overlay_engine.clone(),
         f.runtime.clone(),
@@ -58,7 +58,7 @@ async fn docker_grant_warns_for_every_granted_execution() {
 #[tokio::test(flavor = "multi_thread")]
 async fn launches_write_no_host_git_metadata_beyond_the_registry_mount_point() {
     let s = support::sandbox("command::read_only_workspace::protected_git_lifecycle::launches_write_no_host_git_metadata_beyond_the_registry_mount_point");
-    let mut f = fixture(&s, "no-repair", ONE_STEP, true);
+    let mut f = fixture(&s, "no-repair", ONE_STEP);
     f.engines.agent_engine = Arc::new(AgentEngine::new(
         f.engines.overlay_engine.clone(),
         f.runtime.clone(),

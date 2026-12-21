@@ -8,10 +8,9 @@
 //! debounce the `StuckDetector` applies before publishing
 //! `StuckEvent::Reported`.
 //!
-//! This lives under `agent_runtime` so both tiers can use it: the container
-//! bridges (`engine::container::io_bridge`, `attach_socket`,
-//! `builtin::exec_bridge`) and the sandbox bridge (`engine::sandbox::dsbx`)
-//! import it, while sandbox never imports container (WI 0090).
+//! This lives under `agent_runtime`, independent of any backend: the
+//! container bridges (`engine::container::io_bridge`, `attach_socket`,
+//! `builtin::exec_bridge`) import it.
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};

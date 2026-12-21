@@ -587,10 +587,7 @@ impl CommandLayerFactory {
         if let Some(TypedOverlay::Directory(directory)) = &self.work_item_overlay {
             command_mounts.push(directory.clone());
         }
-        let outputs_dir = self
-            .output_dir
-            .as_ref()
-            .filter(|_| self.engines.runtime.capabilities().arbitrary_host_mounts);
+        let outputs_dir = self.output_dir.as_ref();
         let system_prompt = match outputs_dir {
             Some(dir) => {
                 command_mounts.push(crate::data::fs::command_outputs::output_dir_overlay(dir));
@@ -683,8 +680,7 @@ impl CommandLayerFactory {
         // Entering the settings profile blocks, so it runs on the blocking
         // pool. Credentials mirror the same step in `chat` and `exec_prompt`
         // (resolved off the executor, refreshed near expiry); the build step
-        // folds them into the paradigm-appropriate option (container env
-        // vars, or — under sbx — `sbx secret set` registration).
+        // folds them into the container options.
         let mut profile = {
             let runtime_handle = self.engines.runtime.clone();
             let session = session.clone();

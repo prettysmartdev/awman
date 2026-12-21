@@ -108,12 +108,13 @@ are included; add `JSON=1` for per-job detail) and
 `release-abandon`, which deletes it. Report:
 
 - version, source commit, generation and outcome;
-- the selected SBX hosts;
+- the four required native checks (`native.macos-arm64`, `native.macos-arm64-apple`,
+  `native.linux-x64`, `native.linux-x64-docker`) and the Linux host used;
 - decision-to-verified-publication duration, only when both `DECIDED_AT` and the
   verification receipt exist; admission duration separately;
-- preparation, hosted queue, build, download and CI, host checks (each one,
-  including Linux SBX and its export admission when selected), seal/upload,
-  confirmation, and publish/anonymous verification;
+- preparation, hosted queue, build, download and CI, host checks (each of the
+  four), seal/upload, confirmation, and
+  publish/anonymous verification;
 - the observed critical path, retries, recovery and pauses;
 - each target missed and the next concrete improvement;
 - where the ledger and evidence are retained.
@@ -123,8 +124,15 @@ Label each figure measured, source-observed, estimated or unavailable. For an
 unsuccessful or interrupted attempt give the elapsed time to the stop, the
 blocker and the recovery action, and no verified finish. Give a cohort's sample
 count and p50/p95 only when it qualifies; below the threshold say `UNMEASURED`.
-Never pool selections or cohorts, and never present `REHEARSE=1` or fault-world
+Never pool cohorts, never present `REHEARSE=1` or fault-world
 timing as publication timing.
+
+Attempts and ledgers written before the Docker Sandboxes (SBX) removal are
+legacy. Report them only as read from their own retained records, with their
+original requirements and any SBX selection labelled historical, never as a
+current-contract sample, and never pool them with current cohorts or let them
+supply a current percentile. A legacy unsealed attempt is replaced with
+`SUPERSEDE=1`; a sealed, tagged or published one is status-only.
 
 ## Developer Skills
 

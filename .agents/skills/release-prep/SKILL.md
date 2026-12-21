@@ -18,7 +18,7 @@ Use this skill when the user asks to "prepare for release vX.Y.Z", "bump the ver
 7. Write release notes
 8. Write a blog post
 
-Do **not** run `make release` or push any tags. Stop with the prep committed; the maintainer runs `make release-doctor VERSION=vX.Y.Z EXERCISE=1` (with the same `LINUX_HOST` selection as the release) on the release Mac, fixes anything it reports, then runs the one release command.
+Do **not** run `make release` or push any tags. Stop with the prep committed; the maintainer runs `make release-doctor VERSION=vX.Y.Z EXERCISE=1` (with the same `LINUX_HOST` as the release) on the release Mac, fixes anything it reports, then runs the one release command.
 
 If a required guest fixture in `ci/gates.toml` is still pending, hand off
 `make fixtures-pin` first. It dispatches the Fixtures workflow, which publishes
@@ -278,7 +278,7 @@ Before finishing, verify:
 - [ ] Builtin protocol compatibility checked against the previous tag and the manifest's pinned predecessor; migration blockers reported, with no release-note waiver
 - [ ] Required guest fixtures have published pins; if one is pending, the maintainer runs `make fixtures-pin` before `make release`
 - [ ] `docs/blog/NNNN-slug.md` created
-- [ ] Hand-off tells the maintainer to run `make release-doctor VERSION=vX.Y.Z EXERCISE=1` on the release Mac, with the same `LINUX_HOST` selection as the release, and get it passing before `make release`
+- [ ] Hand-off tells the maintainer to run `make release-doctor VERSION=vX.Y.Z EXERCISE=1` on the release Mac, with the same `LINUX_HOST` as the release, and get it passing before `make release`
 - [ ] `make release` and `make release-doctor` NOT run, and nothing pushed or tagged (the maintainer does that separately)
 
 ## Hand-off
@@ -293,49 +293,38 @@ make release-doctor VERSION=vX.Y.Z EXERCISE=1
 make release VERSION=vX.Y.Z DECIDED_AT=<exact value printed by release-decide>
 ```
 
-Add `LINUX_HOST=user@host` to both commands to require the Linux Docker
-Sandboxes smoke as well (blocked until
-[#154](https://github.com/prettysmartdev/awman/issues/154) is done), and then
-keep it on every resume. Without it, the saved Linux host (a new clone
-needs `LINUX_HOST` once, or `git config --local awman.release.linuxHost`) serves
-only the KVM and Docker checks. After a release, report its timing as described
+Add `LINUX_HOST=user@host` to both commands to name the Linux release host, and
+keep it on every resume; it overrides the saved host and never changes which
+checks are required. Without it, the saved Linux host (a new clone needs
+`LINUX_HOST` once, or `git config --local awman.release.linuxHost`) serves both
+Linux checks. Every release has the same four required native checks:
+`native.macos-arm64`, `native.macos-arm64-apple`, `native.linux-x64` and
+`native.linux-x64-docker`. After a release, report its timing as described
 in `AGENTS.md`, using `make release-timings` over the whole state root (add
 `JSON=1` for per-job detail) and `make release-status VERSION=vX.Y.Z`. Label
 each component measured, source-observed, estimated or unavailable. Do not add
 overlapping phases; report elapsed-to-stop and recovery on failure, and never
 claim a verified finish without its receipt. Cohorts are separate by release
-kind and SBX selection; below ten eligible samples p50/p95 are `UNMEASURED`.
+kind and requirement set; records from before the Docker Sandboxes removal are
+legacy and are reported only as historical, never pooled with current cohorts.
+Below ten eligible samples p50/p95 are `UNMEASURED`.
 
 ### Release doctor (required, run by the maintainer)
 
 Before `make release`, the maintainer must always run the exercised doctor on
 the Apple Silicon release Mac, from this checkout, with the same Linux host
-selection the release will use:
+destination the release will use:
 
 ```bash
-make release-doctor VERSION=vX.Y.Z EXERCISE=1                      # saved Linux host: KVM and Docker
-make release-doctor VERSION=vX.Y.Z LINUX_HOST=user@host EXERCISE=1 # also Linux Docker Sandboxes
+make release-doctor VERSION=vX.Y.Z EXERCISE=1                      # saved Linux host
+make release-doctor VERSION=vX.Y.Z LINUX_HOST=user@host EXERCISE=1 # named Linux host
 ```
 
-Passing `LINUX_HOST` explicitly selects the Linux Docker Sandboxes check. That
-check blocks as `pin-pending` until a Linux predecessor is pinned and cached on
-the host ([#154](https://github.com/prettysmartdev/awman/issues/154)), so until
-then use the first form and leave `LINUX_HOST` off `make release` as well. The
-saved host (`git config --local awman.release.linuxHost`) still serves the KVM
-and Docker checks.
-
 The read-only default only inspects and reports `NOT EXERCISED`; it can miss
-problems such as a signed-out `sbx` account that would otherwise stop the
-release in admission. `EXERCISE=1` runs the real bounded operations (container
-lifecycle, KVM access, SBX kit build and, when selected, Linux SBX OCI export)
-with verified cleanup. Fix everything it reports, rerun it until it passes, and
-only then run `make release`. Add `REPAIR=1` only when the doctor's own output
-recommends it.
-
-The SBX kit-build exercise runs the pinned predecessor from
-`[previous_release.*]` in `ci/gates.toml` with `runtime.kind=sbx`. If the doctor
-reports that the predecessor itself refuses sbx, the pin is wrong, not the
-host: move it to a published release that supports sbx.
+problems that would otherwise stop the release in admission. `EXERCISE=1` runs
+the real bounded operations (container lifecycle and KVM access) with verified
+cleanup. Fix everything it reports, rerun it until it passes, and only then run
+`make release`. There is no repair mode: `REPAIR=1` is refused.
 
 Do not run doctor yourself: it must run on the release Mac against the real
 hosts, and its result is a readiness check, not release evidence. Hand the
@@ -343,6 +332,6 @@ command to the maintainer with the `make release` command and say it comes
 first.
 
 Do not run `make release` yourself. Resume by default with the same version,
-exact `DECIDED_AT`, and selected `LINUX_HOST`. Use one `SUPERSEDE=1` only after
+exact `DECIDED_AT`, and `LINUX_HOST`. Use one `SUPERSEDE=1` only after
 a source or kit change requires a new generation. Transient infrastructure
 stops retain the same generation and must not trigger repeated supersedes.

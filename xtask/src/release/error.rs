@@ -37,8 +37,9 @@ pub struct Stop {
 pub const CODES: &[(&str, Kind, &str)] = &[
     ("preflight-cleanup-unverified", Kind::Failed, "inspect the retained intent and remove only its named resources, then run the same command"),
     ("fixture-config-invalid", Kind::Failed, "fix native fixture configuration scope, commit, then run make release (SUPERSEDE=1 only for an already pinned attempt)"),
-    ("sbx-builder-storage", Kind::Blocked, "stop and start only the named account's SBX kit builder, then run the same make release command"),
-    ("sbx-builder-busy", Kind::Blocked, "wait for the named build to finish, then run the same make release command"),
+    ("legacy-unsealed", Kind::Blocked, "use SUPERSEDE=1 with the original DECIDED_AT"),
+    ("legacy-ownership", Kind::Blocked, "reconcile ownership with the original pinned tooling before supersede or abandon"),
+    ("legacy-read-only", Kind::Blocked, "use the original pinned tooling to finish or reverify, or choose a new version"),
     ("usage", Kind::Blocked, "see `cargo xtask release --help`"),
     ("tool-missing", Kind::Blocked, "install the named tool, then run make release"),
     ("gh-auth", Kind::Blocked, "run `gh auth login` with a token that can write this repository, then make release"),
@@ -56,14 +57,6 @@ pub const CODES: &[(&str, Kind, &str)] = &[
     ("manifest-stale", Kind::Blocked, "run `cargo xtask gates render` and `cargo xtask gates check`, commit, then run make release"),
     ("pin-pending", Kind::Blocked, "publish the fixture with the Fixtures workflow and `cargo xtask fixtures pin`, then run make release"),
     ("pin-unreachable", Kind::Blocked, "restore access to the pinned input URL, then run make release"),
-    ("no-sbx-cli", Kind::Blocked, "install sbx, then run make release"),
-    ("sbx-cli-incompatible", Kind::Blocked, "install sbx >= 0.53.0, then run make release"),
-    ("sbx-identity-missing", Kind::Blocked, "provision the isolated SBX HOME (0700), identity label and provider key file (0600), then run make release"),
-    ("sbx-not-signed-in", Kind::Blocked, "sign the dedicated SBX identity in, then run make release"),
-    ("sbx-builder-unavailable", Kind::Blocked, "repair Docker Engine and Buildx for the selected SSH account, then run the same make release command"),
-    ("sbx-oci-export-unsupported", Kind::Blocked, "enable the containerd image store or configure a usable existing OCI-export builder on the Linux host; confirm with make release-doctor LINUX_HOST=user@host, then run the same make release command"),
-    ("sbx-identity-not-isolated", Kind::Blocked, "provide a HOME-isolated SBX sign-in, then run make release"),
-    ("sbx-network", Kind::Blocked, "restore access to docker.io and api.anthropic.com:443, then run make release"),
     ("mac-host", Kind::Blocked, "fix the named Mac prerequisite, then run make release"),
     ("linux-host-missing", Kind::Blocked, "run make release LINUX_HOST=user@host"),
     ("linux-host-changed", Kind::Blocked, "restore the frozen awman.release.linuxHost destination for this attempt, then run make release; use SUPERSEDE=1 for a new attempt on another host"),
@@ -71,7 +64,7 @@ pub const CODES: &[(&str, Kind, &str)] = &[
     ("linux-host-prerequisite", Kind::Blocked, "install the named prerequisite on the Linux host, then run make release"),
     ("attempt-locked", Kind::Blocked, "wait for the named owner to finish, or stop it and run make release"),
     ("state-foreign", Kind::Blocked, "resume from the owning clone, or run make release TAKEOVER=<owner> after stopping the other owner"),
-    ("state-corrupt", Kind::Blocked, "inspect the named state file; restore it or run make release-abandon"),
+    ("state-corrupt", Kind::Blocked, "preserve the retained evidence and restore the original state with its pinned tooling"),
     ("supersede-refused", Kind::Blocked, "a sealed or tagged release cannot change; choose a new version"),
     ("workflow-rejected", Kind::Blocked, "fix the workflow definition named in the run, commit, run make release SUPERSEDE=1"),
     ("dispatch-uncertain", Kind::Blocked, "run make release; the pending dispatch is reconciled, never duplicated blindly"),
@@ -89,10 +82,6 @@ pub const CODES: &[(&str, Kind, &str)] = &[
     ("kit-invalid", Kind::Failed, "inspect the named kit; fix the kit producer and run make release SUPERSEDE=1"),
     ("apple-service-unavailable", Kind::Blocked, "start Apple Containers on the release Mac, then run make release"),
     ("docker-daemon-unavailable", Kind::Blocked, "repair Docker access on the Linux host, then run make release"),
-    ("sbx-selection-changed", Kind::Blocked, "run make release with the LINUX_HOST selection this attempt was started with; to change it before the seal add SUPERSEDE=1"),
-    ("sbx-smoke-blocked", Kind::Blocked, "repair the named SBX CLI, login or host prerequisite, then run make release"),
-    ("sbx-smoke-failed", Kind::Failed, "inspect the runtime evidence, fix the cause, then start a new attempt with SUPERSEDE=1"),
-    ("sbx-smoke-invalid", Kind::Failed, "restore complete bound evidence or start a new unsealed attempt with SUPERSEDE=1"),
     ("native-failed", Kind::Failed, "fix the failing native test, commit, then run make release SUPERSEDE=1"),
     ("native-blocked", Kind::Blocked, "fix the named host capability, then run make release"),
     ("native-result-invalid", Kind::Failed, "inspect the named result; incomplete native evidence never counts as passed"),
@@ -120,8 +109,6 @@ pub fn needs_supersede(code: &str) -> bool {
             | "fixture-config-invalid"
             | "build-failed"
             | "native-failed"
-            | "sbx-smoke-failed"
-            | "sbx-smoke-invalid"
             | "kit-invalid"
             | "workflow-rejected"
             | "retained-bytes-missing"

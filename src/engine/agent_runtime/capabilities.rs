@@ -1,33 +1,26 @@
 //! `Capabilities` — static description of what an `AgentRuntimeEngine` can do.
 //!
-//! Layer 2 reads these flags to decide how to map cross-paradigm options
-//! before calling `build()`, instead of matching on concrete runtime types.
+//! Layer 2 reads these flags instead of matching on concrete runtime types.
 //!
 //! Every flag here has a production reader. A flag that no decision branches
 //! on is deleted rather than kept as documentation (WI 0126 C7 removed
 //! `arbitrary_env_vars`, `cpu_limits`, `fractional_cpu`, `per_resource_stats`,
 //! `persistent_lifecycle`, `host_paths_visible`, `session_label_supported` and
-//! `dind`). Where a runtime cannot honour a request (builtin and
+//! `dind`; WI 0157 removed the flags that only distinguished a retired
+//! runtime: `arbitrary_host_mounts`, `kit_declarative`,
+//! `has_image_store` and `reports_resource_stats`). Every remaining backend
+//! (Docker, Apple Containers, builtin) bind-mounts the project workspace,
+//! honours a read-only workspace, keeps a local image store and measures
+//! per-agent stats; a stats probe that fails is still "not reported", never
+//! zero. Where a runtime cannot honour a request (builtin and
 //! `--allow-docker`, fractional `--cpus`), its backend refuses the launch with
 //! a typed error; that is the single enforcement point.
 
-/// Paradigm-specific flags Layer 2 can branch on.
+/// Backend-specific flags Layer 2 can branch on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Capabilities {
-    /// Arbitrary host paths can be bind-mounted.
-    /// true: container; false: sandbox. Read by [`Self::squad_supported`].
-    pub arbitrary_host_mounts: bool,
-    /// The agent environment is declared via a kit/template rather than a
-    /// locally-built image. false: container; true: sandbox. Read by the
-    /// chat/exec/workflow commands to pick the option paradigm.
-    pub kit_declarative: bool,
-    /// The runtime keeps a local image store that can accumulate dangling
-    /// images and needs reclaiming. true: container; false: sandbox, whose
-    /// agent environments are declared by kit and have no image layer cache
-    /// of awman's own to sweep. Read by `awman clean`.
-    pub has_image_store: bool,
-    /// How the runtime obtains an agent image. `Build`: container (Docker,
-    /// Apple); `Import`: builtin; `Kit`: sandbox.
+    /// How the runtime obtains an agent image. `Build`: Docker, Apple;
+    /// `Import`: builtin.
     ///
     /// Static by design. What a runtime *can* do is a capability; what a
     /// session *will* do for a given image (build locally, import, or warn
@@ -40,59 +33,16 @@ pub struct Capabilities {
     /// Each launch is sized and confined by its own session's
     /// `BuiltinLaunchSettings` (network policy, default vCPUs and memory),
     /// which the backend refuses to launch without. true: builtin; false:
-    /// Docker, Apple, sandbox, which neither read nor validate a `builtin`
-    /// block. Read by `AgentEngine::builtin_launch_settings`.
+    /// Docker and Apple, which neither read nor validate a `builtin` block.
+    /// Read by `AgentEngine::builtin_launch_settings`.
     pub per_launch_vm_settings: bool,
-    /// Whether `stats()` returns measured per-agent CPU/memory. `false` means
-    /// the runtime answers zeros it did not measure (Docker Sandboxes), so
-    /// callers show "not reported" instead of `0.0%`. Read by
-    /// `execution::default_detail` and by the agents commands that collect
-    /// stats.
-    pub reports_resource_stats: bool,
 }
 
 // The protected Git view (WI 0148) is reported by
 // `AgentRuntimeEngine::protected_git_view`, not by a field here: it is a
-// property of each backend's mount implementation and is never inferred from
-// `arbitrary_host_mounts` or `read_only_workspace`.
+// property of each backend's mount implementation.
 
 impl Capabilities {
-    /// Complete project mounts, cwd and access are supported by container backends.
-    pub fn project_workspace(&self) -> bool {
-        self.arbitrary_host_mounts
-    }
-
-    /// Whether squad can run tasks on this runtime.
-    ///
-    /// squad binds a task's persistent workspace and per-run context
-    /// directories into the leader container and runs workflow setup/teardown
-    /// steps against the host tree, so a runtime that cannot mount arbitrary
-    /// host paths cannot host a task at all. Reading it off the capability
-    /// rather than the concrete tier is what lets Layer 1 assert the same
-    /// admission rule Layer 2 enforces before bootstrap (WI 0113 F-02).
-    pub fn squad_supported(&self) -> bool {
-        self.arbitrary_host_mounts
-    }
-
-    /// Whether the runtime can mount the session workspace read-only while
-    /// keeping tmpfs /tmp, the scratch directory and the agent home writable. Every
-    /// container-tier driver (Docker, Apple, builtin) honours a read-only
-    /// bind mount and a writable tmpfs; the sandbox tier shares its workspace directory
-    /// read-write and cannot. Read by `AgentEngine` (which refuses a
-    /// read-only launch it cannot enforce) and by the worker's lease
-    /// eligibility check and WSP registration (`lease_read_only`).
-    pub fn read_only_workspace(&self) -> bool {
-        self.arbitrary_host_mounts
-    }
-
-    /// Whether a requested `/awman/output` directory is actually mounted on
-    /// this runtime (`outputs_mounted` of a command result and WSP lease
-    /// result). `requested` is whether the command was given an output
-    /// directory at all.
-    pub fn mounts_outputs(&self, requested: bool) -> bool {
-        requested && self.arbitrary_host_mounts
-    }
-
     /// Refuse workspace exclusion plans this runtime cannot enforce (WI
     /// 0177), before any container or setup step starts. `runtime` is the
     /// engine's `runtime_name()`; it selects that runtime's explicit
@@ -106,12 +56,7 @@ impl Capabilities {
         plans: &[crate::data::workspace::WorkspaceExclusionPlan],
         runtime: &str,
     ) -> Result<(), crate::engine::error::EngineError> {
-        let support = if self.arbitrary_host_mounts {
-            WorkspaceExclusionSupport::for_runtime(runtime)
-        } else {
-            // One persistent workspace share: no nested mount can exist.
-            WorkspaceExclusionSupport::refused(SINGLE_WORKSPACE)
-        };
+        let support = WorkspaceExclusionSupport::for_runtime(runtime);
         support.require(plans, runtime)
     }
 }
@@ -145,8 +90,6 @@ pub struct WorkspaceExclusionSupport {
     pub nested_grants: ExclusionSupport,
 }
 
-const SINGLE_WORKSPACE: &str = "this runtime shares one persistent workspace directory and \
-     cannot hide a path inside it or give it storage that ends with the container";
 const NOT_QUALIFIED: &str = "private storage for an excluded directory has not been qualified \
      on this runtime by a real-runtime test, so the host directory could stay visible";
 const READ_ONLY_NOT_QUALIFIED: &str = "an empty read-only replacement for an excluded directory \
@@ -207,9 +150,6 @@ impl WorkspaceExclusionSupport {
         nested_grants: ExclusionSupport::Refused(NESTED_NOT_QUALIFIED),
     };
 
-    /// Docker Sandboxes: one persistent workspace, no nested view.
-    pub const DOCKER_SANDBOXES: Self = Self::refused(SINGLE_WORKSPACE);
-
     /// The support of the runtime with this `runtime_name()`. Unknown names
     /// are refused.
     pub fn for_runtime(runtime: &str) -> Self {
@@ -217,7 +157,6 @@ impl WorkspaceExclusionSupport {
             "docker" => Self::DOCKER,
             "apple-containers" => Self::APPLE_CONTAINERS,
             "builtin" => Self::BUILTIN,
-            "docker-sbx-experimental" => Self::DOCKER_SANDBOXES,
             _ => Self::refused("this runtime declares no support for excluded workspace paths"),
         }
     }
@@ -290,8 +229,6 @@ pub enum ImageAcquisition {
     Build,
     /// Imported from an explicit, already-built source (`import_image`).
     Import,
-    /// Declared by a kit or template; no image of awman's own (`ready_agent`).
-    Kit,
 }
 
 #[cfg(test)]
@@ -305,12 +242,8 @@ mod workspace_exclusion_tests {
     };
 
     const CONTAINER: Capabilities = Capabilities {
-        arbitrary_host_mounts: true,
-        kit_declarative: false,
-        has_image_store: true,
         image_acquisition: ImageAcquisition::Build,
         per_launch_vm_settings: false,
-        reports_resource_stats: true,
     };
 
     /// Repo-scope rules resolved against a fresh checkout that contains
@@ -355,13 +288,7 @@ mod workspace_exclusion_tests {
 
     #[test]
     fn an_empty_plan_set_is_accepted_everywhere() {
-        for runtime in [
-            "docker",
-            "apple-containers",
-            "builtin",
-            "docker-sbx-experimental",
-            "x",
-        ] {
+        for runtime in ["docker", "apple-containers", "builtin", "x"] {
             CONTAINER
                 .require_workspace_exclusions(&[], runtime)
                 .unwrap();
@@ -371,13 +298,7 @@ mod workspace_exclusion_tests {
     #[test]
     fn every_runtime_refuses_an_unproven_directory_with_runtime_path_and_reason() {
         let plans = plans(&["present"], &[], RW);
-        for runtime in [
-            "docker",
-            "apple-containers",
-            "builtin",
-            "docker-sbx-experimental",
-            "remote",
-        ] {
+        for runtime in ["docker", "apple-containers", "builtin", "remote"] {
             let err = CONTAINER
                 .require_workspace_exclusions(&plans, runtime)
                 .unwrap_err()
@@ -390,17 +311,12 @@ mod workspace_exclusion_tests {
     }
 
     #[test]
-    fn a_single_workspace_runtime_refuses_whatever_name_it_reports() {
-        let sandbox = Capabilities {
-            arbitrary_host_mounts: false,
-            kit_declarative: true,
-            ..CONTAINER
-        };
-        let err = sandbox
-            .require_workspace_exclusions(&plans(&["present"], &[], RW), "docker")
+    fn an_unknown_runtime_refuses_workspace_exclusions() {
+        let err = CONTAINER
+            .require_workspace_exclusions(&plans(&["present"], &[], RW), "unknown-runtime")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("one persistent workspace"), "{err}");
+        assert!(err.contains("this runtime declares no support"), "{err}");
     }
 
     /// The per-cell decision, shown with a support table that proves only
@@ -446,7 +362,6 @@ mod workspace_exclusion_tests {
             WorkspaceExclusionSupport::DOCKER,
             WorkspaceExclusionSupport::APPLE_CONTAINERS,
             WorkspaceExclusionSupport::BUILTIN,
-            WorkspaceExclusionSupport::DOCKER_SANDBOXES,
         ] {
             assert!(matches!(support.files, ExclusionSupport::Refused(_)));
             assert!(matches!(

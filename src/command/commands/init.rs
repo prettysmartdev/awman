@@ -226,14 +226,6 @@ impl InitCommand {
                 files: outcome.summary.files,
             });
         }
-        if self.engines.runtime.capabilities().kit_declarative {
-            return Err(crate::engine::error::EngineError::UnsupportedOnRuntime {
-                runtime: self.engines.runtime.display_name(),
-                operation: "Dockerfile initialization (this runtime uses agent kits)",
-            }
-            .into());
-        }
-
         frontend.write_message(UserMessage {
             level: MessageLevel::Info,
             text: "init: initializing awman for this repository".into(),
@@ -259,7 +251,6 @@ impl InitCommand {
                 session.env(),
                 agent_name.as_str(),
                 root,
-                false,
             ));
             frontend.write_message(UserMessage {
                 level: MessageLevel::Error,

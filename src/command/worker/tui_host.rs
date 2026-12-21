@@ -388,16 +388,10 @@ impl Host {
         let mut servers = BTreeMap::new();
         let (daemon, daemon_servers) = Self::daemon_servers(&session).await?;
         let mut proxies = BTreeMap::new();
-        let runtime = engines.runtime.runtime_name();
-        let kind = if runtime.contains("sbx") {
-            RuntimeKind::Sbx
-        } else if runtime.contains("apple") {
-            RuntimeKind::Apple
-        } else if runtime.contains("builtin") {
-            RuntimeKind::Builtin
-        } else {
-            RuntimeKind::Docker
-        };
+        let kind = engines
+            .runtime
+            .runtime_kind()
+            .map(RuntimeKind::from_backend);
         let paths = crate::data::RepoDockerfilePaths::new(session.git_root());
         let (available, _) = engines
             .agent_engine
@@ -453,8 +447,7 @@ impl Host {
                 )
                 .worker_labels(&config.labels)
                 .map_err(|e| e.to_string())?;
-                let support =
-                    LeaseRuntimeSupport::from_capabilities(engines.runtime.capabilities());
+                let support = LeaseRuntimeSupport::full();
                 let registration = wsp
                     .register(&RegisterRequest {
                         name: format!("awman-tui-{name}"),
@@ -759,7 +752,7 @@ impl Host {
                     &server_handle.labels,
                     config,
                     &self.settings,
-                    &LeaseRuntimeSupport::from_capabilities(self.engines.runtime.capabilities()),
+                    &LeaseRuntimeSupport::full(),
                     self.engines.runtime.display_name(),
                     &policy::LeaseHostView {
                         features: &[],
@@ -927,7 +920,7 @@ impl Host {
                 .unwrap()
                 .writers
                 .get(id)
-                .and_then(|writer| writer.result_contributions().outputs_mounted)
+                .and_then(|writer| writer.finish_output_mounts().outputs_mounted)
                 .unwrap_or(false);
             let result = crate::data::worker::wire::ForegroundResult {
                 completion: awman_wsp::LeaseResult {
@@ -961,7 +954,7 @@ impl Host {
             run.active.finish.lock().unwrap().release =
                 Some((reason, Some("user released the tab".into())));
         }
-        run.complete(&self.engines, result).await
+        run.complete(result).await
     }
     fn plan_checkout(&self, id: &str) -> Result<(CheckoutNamePlan, Arc<GitEngine>), String> {
         let inputs = if let Some(run) = self.proxy_runs.get(id) {
@@ -1733,7 +1726,7 @@ impl ManualRun {
         self.active.control.cancelled().cancel();
         let mut partial = crate::command::commands::api_server::queue_worker::foreground_result(
             &Err(crate::command::error::CommandError::Aborted),
-            self.writer.result_contributions(),
+            self.writer.finish_output_mounts(),
         );
         partial.outcome = Some(crate::data::execution_event::CommandStatusKind::Cancelled);
         partial.exit_code = Some(130);
@@ -1797,7 +1790,6 @@ impl ManualRun {
     }
     pub(super) async fn complete(
         &mut self,
-        engines: &Engines,
         result: CommandResult,
     ) -> Result<CommandResult, String> {
         if let Some(terminal) = &self.local_terminal {
@@ -1807,7 +1799,6 @@ impl ManualRun {
             bridge.stop().await;
         }
         let result = super::runner::complete_foreground(
-            engines,
             self.wsp.clone(),
             self.lease.clone(),
             self.workspace.clone(),
@@ -1823,7 +1814,7 @@ impl ManualRun {
             self.session.git_root().into(),
             self.git_source.clone(),
             self.writer
-                .result_contributions()
+                .finish_output_mounts()
                 .outputs_mounted
                 .unwrap_or(false),
             self.store.clone(),

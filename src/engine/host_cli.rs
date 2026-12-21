@@ -1,13 +1,13 @@
-//! The container and sandbox CLIs awman drives — `docker`, Apple's
-//! `container`, and `sbx` — resolved through test isolation.
+//! The container CLIs awman drives — `docker` and Apple's `container` —
+//! resolved through test isolation.
 //!
 //! Every spawn of one of them passes its program name through [`program`].
 //! Resolution uses the instance's PATH/cwd/HOME/PATHEXT. Under test isolation the real CLI is
 //! off unless its opt-in variable is set (`AWMAN_TEST_DOCKER`,
-//! `AWMAN_TEST_APPLE_CONTAINER`, `AWMAN_TEST_SBX`): the name resolves to a path
+//! `AWMAN_TEST_APPLE_CONTAINER`): the name resolves to a path
 //! that does not exist, so awman sees exactly what it sees when the CLI is not
 //! installed. The container tests would otherwise build, run and remove
-//! images, containers and sandboxes in the developer's own daemon.
+//! images and containers in the developer's own daemon.
 //!
 //! A fake a test put on `PATH` inside its own temp directory is not the
 //! developer's CLI, so it is always allowed.
@@ -24,7 +24,6 @@ pub fn program_in(env: &EnvSnapshot, name: &str) -> std::path::PathBuf {
     let opted_in = match name {
         "docker" => env.test_docker(),
         "container" => env.test_apple_container(),
-        "sbx" => env.test_sbx(),
         _ => true,
     };
     let fake = found.as_ref().is_some_and(|p| {

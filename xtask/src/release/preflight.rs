@@ -19,7 +19,6 @@ pub(crate) mod exercise;
 pub(crate) mod fake;
 pub(crate) mod fixtures;
 pub(crate) mod record;
-pub(crate) mod repair;
 pub(crate) mod runner;
 
 pub const NOTES_PLACEHOLDER: &str = "_Write release notes here._";

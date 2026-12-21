@@ -35,13 +35,6 @@ pub const DECISION_LEAD_MINUTES: i64 = 3;
 /// Modelled operator delay before each resumed invocation.
 pub const RESUME_DELAY_MINUTES: i64 = 2;
 const PLAN: &str = include_str!("../../tests/release_contract/fixtures/release-plan.json");
-// Explicit optional-SBX scenarios retain all qualification/cleanup refusals.
-const PLAN_WITH_SBX: &str =
-    include_str!("../../tests/release_contract/fixtures/release-plan-with-sbx.json");
-// The preserved pre-restoration one-entry (Mac-only SBX) plan: an attempt
-// pinned to it is never widened to Linux SBX.
-const PLAN_MAC_ONLY_LEGACY: &str =
-    include_str!("../../tests/release_contract/fixtures/release-plan-mac-only-legacy.json");
 
 /// One invocation of `make release` and what it must end with.
 pub struct Call {
@@ -148,16 +141,13 @@ fn complete(world: &Path, s: &Store, dispatches: usize) -> Vec<String> {
         }),
         "evidence does not list every selected native pass",
     );
-    let selected = &ev["sbx_selection"]["hosts"];
     expect(
         &mut e,
-        selected.as_array().is_some_and(|hosts| {
-            !hosts.is_empty()
-                && hosts
-                    .iter()
-                    .all(|h| ev["sbx_smoke"][h["id"].as_str().unwrap()]["outcome"] == "passed")
-        }),
-        "seal lost a selected SBX result",
+        ev["schema"] == 2
+            && ev["native"].as_object().is_some_and(|n| n.len() == 4)
+            && !ev.to_string().contains("sbx")
+            && !s.calls.iter().any(|c| c.contains("sbx")),
+        "unexpected release contract or host operation",
     );
     expect(
         &mut e,
@@ -247,226 +237,6 @@ pub fn scenarios() -> Vec<Scenario> {
                         .iter()
                         .any(|x| x.name() == "hosted.job.unacquired"),
                     "unacquired runner not recorded",
-                );
-                e
-            },
-        },
-        Scenario {
-            name: "experimental-sbx-does-not-gate-release",
-            setup: |s| s.script.sbx_unavailable = Some("sbx-identity-missing".into()),
-            calls: vec![call(None)],
-            check: |w, s| {
-                let mut errors = complete(w, s, 5);
-                expect(
-                    &mut errors,
-                    count(s, "sbx-qualification") == 0
-                        && count(s, "native-run native.macos-arm64-sbx ") == 0,
-                    "release required SBX identity/provider setup",
-                );
-                errors
-            },
-        },
-        Scenario {
-            name: "sbx-qualification-changed-on-resume",
-            setup: |s| s.faults.push(fault("checkpoint:seal", 1, "crash")),
-            calls: vec![
-                call(Some("killed")),
-                Call {
-                    before: |w| {
-                        Dir {
-                            path: w.to_path_buf(),
-                        }
-                        .with(|s| s.script.sbx_version = Some("0.54.2".into()));
-                    },
-                    opts: plain,
-                    expect: None,
-                },
-            ],
-            check: |w, s| {
-                let mut e = complete(w, s, 5);
-                expect(
-                    &mut e,
-                    count(s, "native-run native.macos-arm64-sbx ") == 2
-                        && count(s, "native-run native.macos-arm64 on") == 1
-                        && count(s, "native-run native.linux-x64 ") == 1,
-                    "requalification did not rerun only SBX",
-                );
-                expect(
-                    &mut e,
-                    std::fs::read_dir(w.join(format!("state/{VERSION}/native")))
-                        .unwrap()
-                        .any(|e| {
-                            e.unwrap()
-                                .file_name()
-                                .to_string_lossy()
-                                .starts_with("native.macos-arm64-sbx-previous-")
-                        }),
-                    "old proof not archived",
-                );
-                e
-            },
-        },
-        Scenario {
-            name: "sbx-qualification-changed-before-seal",
-            setup: |s| s.script.sbx_change_before_seal = true,
-            calls: vec![call(Some("native-result-invalid"))],
-            check: |w, s| {
-                let mut e = vec![];
-                expect(
-                    &mut e,
-                    journal(w)["release"]["seal_sha256"].is_null() && s.releases.is_empty(),
-                    "changed qualification sealed",
-                );
-                e
-            },
-        },
-        Scenario {
-            name: "sbx-retained-proof-tampered-on-requalification",
-            setup: |s| s.faults.push(fault("checkpoint:seal", 1, "crash")),
-            calls: vec![
-                call(Some("killed")),
-                Call {
-                    before: |w| {
-                        Dir {
-                            path: w.to_path_buf(),
-                        }
-                        .with(|s| s.script.sbx_label = Some("changed label".into()));
-                        std::fs::write(w.join(format!("state/{VERSION}/native/native.macos-arm64-sbx/sbx-smoke.claude.json")), "{}").unwrap();
-                    },
-                    opts: plain,
-                    expect: Some("native-result-invalid"),
-                },
-            ],
-            check: |_, s| {
-                let mut e = vec![];
-                expect(
-                    &mut e,
-                    count(s, "native-run native.macos-arm64-sbx ") == 1 && s.releases.is_empty(),
-                    "tampered proof reran or sealed",
-                );
-                e
-            },
-        },
-        Scenario {
-            name: "sbx-pass",
-            setup: |_| {},
-            calls: vec![call(None)],
-            check: |w, s| {
-                let mut e = complete(w, s, 5);
-                let n = &journal(w)["native"]["native.macos-arm64-sbx"];
-                expect(
-                    &mut e,
-                    n["outcome"] == "passed"
-                        && n["sbx"]["cli_version"] == "0.54.1"
-                        && n["sbx"]["operator_label"] == "release-test-account"
-                        && n["sbx"]["cases"].as_array().is_some_and(|a| a.len() == 2),
-                    "SBX qualification/cases not sealed",
-                );
-                expect(
-                    &mut e,
-                    std::fs::read_to_string(w.join("last-summary.txt"))
-                        .unwrap()
-                        .contains("native.macos-arm64-sbx"),
-                    "SBX result missing from release summary",
-                );
-                e
-            },
-        },
-        Scenario {
-            name: "sbx-prerequisite-blocked",
-            setup: |s| s.script.sbx_unavailable = Some("sbx-identity-missing".into()),
-            calls: vec![call(Some("sbx-identity-missing"))],
-            check: |_, s| {
-                let mut e = vec![];
-                expect(
-                    &mut e,
-                    count(s, "dispatch ") == 0 && s.releases.is_empty(),
-                    "SBX missing prerequisite dispatched or sealed work",
-                );
-                e
-            },
-        },
-        Scenario {
-            name: "sbx-product-failed",
-            setup: |s| {
-                s.script
-                    .native
-                    .get_mut("native.macos-arm64-sbx")
-                    .unwrap()
-                    .outcome = Some("failed".into());
-            },
-            calls: vec![call(Some("native-failed")), call(Some("native-failed"))],
-            check: |_, s| {
-                let mut e = vec![];
-                expect(
-                    &mut e,
-                    count(s, "native-run native.macos-arm64-sbx ") == 1 && s.releases.is_empty(),
-                    "failed SBX check retried or sealed",
-                );
-                e
-            },
-        },
-        Scenario {
-            name: "sbx-kit-blocked",
-            setup: |s| {
-                let n = s.script.native.get_mut("native.macos-arm64-sbx").unwrap();
-                n.outcome = Some("blocked".into());
-                n.reason_code = Some("sbx-not-signed-in".into());
-            },
-            calls: vec![call(Some("native-blocked"))],
-            check: |_, s| {
-                let mut e = vec![];
-                expect(&mut e, s.releases.is_empty(), "blocked SBX check sealed");
-                e
-            },
-        },
-        Scenario {
-            name: "sbx-interrupted",
-            setup: |s| {
-                s.script
-                    .native
-                    .get_mut("native.macos-arm64-sbx")
-                    .unwrap()
-                    .run_s = 600;
-                s.faults
-                    .push(fault("native_run:native.macos-arm64-sbx", 1, "crash"))
-            },
-            calls: vec![call(Some("killed")), call(None)],
-            check: |w, s| {
-                let mut e = complete(w, s, 5);
-                expect(
-                    &mut e,
-                    count(s, "native-run native.macos-arm64 on") == 1
-                        && count(s, "native-run native.linux-x64 ") == 1,
-                    "interrupted SBX reran a verified boot check",
-                );
-                expect(
-                    &mut e,
-                    count(s, "native-run native.macos-arm64-sbx ") == 2,
-                    "interrupted SBX did not recover exactly once",
-                );
-                e
-            },
-        },
-        Scenario {
-            name: "sbx-evidence-tampered",
-            setup: |s| s.faults.push(fault("checkpoint:seal", 1, "crash")),
-            calls: vec![
-                call(Some("killed")),
-                Call {
-                    before: |w| {
-                        std::fs::write(w.join(format!("state/{VERSION}/native/native.macos-arm64-sbx/sbx-smoke.claude.json")), "{}").unwrap();
-                    },
-                    opts: plain,
-                    expect: Some("native-result-invalid"),
-                },
-            ],
-            check: |_, s| {
-                let mut e = vec![];
-                expect(
-                    &mut e,
-                    count(s, "native-run native.macos-arm64-sbx ") == 1 && s.releases.is_empty(),
-                    "tampered SBX evidence reran or sealed",
                 );
                 e
             },
@@ -1291,8 +1061,7 @@ pub fn scenarios() -> Vec<Scenario> {
             },
         },
     ];
-    scenarios.extend(super::runtime_smoke::rehearsal::scenarios());
-    scenarios.extend(super::runtime_smoke::rehearsal::linux_scenarios());
+    scenarios.extend(super::native::rehearsal::scenarios());
     scenarios.extend(recovery_scenarios());
     scenarios
 }
@@ -1404,8 +1173,8 @@ fn recovery_scenarios() -> Vec<Scenario> {
             name: "controller-repair-reuses-evidence",
             // The controller's in-process CI verifier loses a dependency after
             // the hosted run finished. Repairing only the controller resumes
-            // on the same commit and run: nothing is dispatched again and the
-            // CI verdict is recomputed, never carried over from the stop.
+            // on the same commit and run: completed evidence is reused, owned
+            // in-flight checks are stopped and retried, and CI is reverified.
             setup: |s| s.faults.push(fault("verify_ci", 1, "tool-missing")),
             calls: vec![call(Some("tool-missing")), call(None)],
             check: |w, s| {
@@ -1420,7 +1189,33 @@ fn recovery_scenarios() -> Vec<Scenario> {
                     count(s, "rerun ") == 0,
                     "a controller repair reran hosted jobs",
                 );
-                expect(&mut e, count(s, "native-run") == 4, "a host check reran");
+                for id in [
+                    "native.macos-arm64",
+                    "native.macos-arm64-apple",
+                    "native.linux-x64",
+                    "native.linux-x64-docker",
+                ] {
+                    let run = format!("native-run {id} on ");
+                    let orphan = format!("native-orphan-stopped {id}");
+                    let events: Vec<_> = s
+                        .calls
+                        .iter()
+                        .filter_map(|entry| {
+                            if entry.starts_with(&run) {
+                                Some("run")
+                            } else if entry == &orphan {
+                                Some("orphan")
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    expect(
+                        &mut e,
+                        events == ["run"] || events == ["run", "orphan", "run"],
+                        &format!("{id} did not reuse completed evidence or recover its owned orphan: {events:?}"),
+                    );
+                }
                 e
             },
         },
@@ -1573,14 +1368,7 @@ fn tagged_fingerprint(s: &Store) -> Value {
 
 /// Run one scenario once in `world`.
 pub fn run_one(sc: &Scenario, world: &Path, seed: Option<u64>) -> Outcome {
-    let plan: Value = serde_json::from_str(if sc.name.starts_with("sbx-") {
-        PLAN_WITH_SBX
-    } else if sc.name == "runtime-sbx-legacy-mac-only-plan-not-widened" {
-        PLAN_MAC_ONLY_LEGACY
-    } else {
-        PLAN
-    })
-    .expect("fixture plan");
+    let plan: Value = serde_json::from_str(PLAN).expect("fixture plan");
     let _ = std::fs::remove_dir_all(world);
     std::fs::create_dir_all(world).expect("world dir");
     forge_dir::seed(world, VERSION, plan);
@@ -1907,14 +1695,13 @@ pub fn want(name: &str) -> Option<timing::Want> {
     let w = Want::new;
     Some(match name {
         // Clean paths: COMPLETE critical path over the whole inventory.
-        "clean" | "experimental-sbx-does-not-gate-release" | "verify-retry" | "native-staging-collects-other-results" => Want::complete(5),
+        "clean" | "verify-retry" | "native-staging-collects-other-results" => Want::complete(4),
         "runner-unacquired-retry-exhausted" => w("blocked", "complete", NONE),
-        "runtime-sbx-linux-selected-with-explicit-linux-host" => Want::complete(6),
         // Duplicate/reused hosted checkpoints and in-process automatic
         // recovery (failed-only CI rerun, transport retry, lost tag
         // response): still one complete invocation.
         "clean-reuse" | "transient-ci" | "transport-step-retry" | "tag-response-lost" => {
-            Want::complete(5)
+            Want::complete(4)
         }
         // A lost dispatch response leaves that dispatch edge unknown.
         "dispatch-response-lost" => w("verified", "incomplete", NONE),
@@ -1922,7 +1709,7 @@ pub fn want(name: &str) -> Option<timing::Want> {
         // reconciles the committed upload; recovery covers both pauses.
         "upload-partial" => Want {
             resume: Stopped,
-            ..Want::complete(5)
+            ..Want::complete(4)
         },
         "publish-retry" | "main-moved" | "controller-checkout-changed" => {
             w("verified", "complete", Stopped)
@@ -1940,24 +1727,12 @@ pub fn want(name: &str) -> Option<timing::Want> {
         | "killed-before-claim"
         | "interrupted-collect"
         | "hosted-evidence-lost"
-        | "runtime-smokes-pass-and-resume"
-        | "sbx-interrupted"
-        // Changed SBX identity requalified after a kill.
-        | "sbx-qualification-changed-on-resume"
-        | "runtime-sbx-cli-changed" => w("verified", "incomplete", Killed),
-        "runtime-native-supersede-interrupted" => {
-            w("verified", "incomplete", Superseded)
-        }
+        | "runtime-smokes-pass-and-resume" => w("verified", "incomplete", Killed),
+        "runtime-native-supersede-interrupted" => w("verified", "incomplete", Superseded),
         "journal-lost" => w("verified", "incomplete", HistoryLost),
-        // Legacy optional-SBX fixture pins 5 kits / 7 checks, which is not
-        // the release-current-v2 inventory: never a complete sample.
-        "sbx-pass" => w("verified", "incomplete", NONE),
-        // Blocked Apple/Docker/SBX services and failed hosted starts.
-        "apple-service-blocked"
-        | "runtime-docker-blocked"
-        | "sbx-prerequisite-blocked"
-        | "sbx-kit-blocked"
-        | "build-startup-failure" => w("blocked", "incomplete", NONE),
+        "apple-service-blocked" | "runtime-docker-blocked" | "build-startup-failure" => {
+            w("blocked", "incomplete", NONE)
+        }
         // Policy/confirmation refusals after a complete prefix.
         "main-moved-policy" | "main-conflict" | "merge-absorbs-policy" => {
             w("blocked", "complete", Stopped)
@@ -1973,54 +1748,22 @@ pub fn want(name: &str) -> Option<timing::Want> {
         "runtime-native-duplicate-test"
         | "runtime-native-stale-kit"
         | "runtime-native-stale-asset"
-        | "runtime-sbx-duplicate-step"
-        | "runtime-sbx-stale-asset"
-        | "runtime-sbx-packet-tampered-before-seal"
-        | "runtime-docker-tampered"
-        | "sbx-evidence-tampered"
-        | "sbx-retained-proof-tampered-on-requalification" => w("failed", "incomplete", Killed),
+        | "runtime-docker-tampered" => w("failed", "incomplete", Killed),
         // Failures in a single invocation.
-        "sbx-qualification-changed-before-seal"
-        | "missing-native-test"
-        | "runtime-apple-missing-test" => w("failed", "incomplete", NONE),
+        "missing-native-test" | "runtime-apple-missing-test" => w("failed", "incomplete", NONE),
         "verify-mismatch" | "missing-build-record" => w("failed", "complete", NONE),
         // Failures that persist across a resume.
-        "sbx-product-failed" | "native-failed" => w("failed", "incomplete", Stopped),
+        "native-failed" => w("failed", "incomplete", Stopped),
         "product-ci" | "tag-elsewhere" => w("failed", "complete", Stopped),
         // A second controller is refused before it holds any state.
         "second-owner" => w(timing::REFUSED, "incomplete", NONE),
-        // ── Linux SBX release obligation (restored selection, WI 0112) ──
-        // Saved-only host: the Mac-only five-check inventory, uninterrupted.
-        "runtime-sbx-mac-only-with-saved-linux-host" => Want::complete(5),
-        // Admission identity survives a refusal before pinning: its stop and
-        // subsequent invocation remain in the same measured decision lineage.
-        "runtime-sbx-linux-export-blocked" | "runtime-sbx-legacy-mac-only-plan-not-widened" => {
-            Want { resume: Stopped, ..Want::complete(5) }
-        }
-        "runtime-sbx-linux-preflight-blocked" => w("blocked", "incomplete", NONE),
-        // A blocked Linux check is retained and the resumed check's trace
-        // replaces it: the stopped invocation keeps the breakdown incomplete.
-        "runtime-sbx-linux-blocked" => w("verified", "incomplete", Stopped),
-        // FAILED Linux readiness, deadline and cleanup persist across resumes.
-        "runtime-sbx-failed-task" | "runtime-sbx-timeout" | "runtime-sbx-cleanup-failure" => {
-            w("failed", "incomplete", Stopped)
-        }
-        "runtime-sbx-missing-step" => w("failed", "incomplete", NONE),
-        // Killed (at the Linux check or the seal), then resumed or refused.
-        "runtime-sbx-interrupted"
-        | "runtime-sbx-selection-substitution"
-        | "runtime-sbx-selection-drop-unfinished"
-        | "runtime-sbx-selection-omit-complete"
-        | "runtime-sbx-selection-add" => w("verified", "incomplete", Killed),
-        "runtime-sbx-tampered" => w("failed", "incomplete", Killed),
-        "runtime-sbx-supersede-interrupted" => w("verified", "incomplete", Superseded),
         // ── WI 0112 section 4 recovery worlds ──
         // Transfer timeout (owned stub) and a lost response after a timeout:
         // every invocation ends normally, so the breakdown stays complete and
         // recovery covers the operator pauses.
         "upload-transfer-timeout" | "upload-timeout-then-lost-response" => Want {
             resume: Stopped,
-            ..Want::complete(5)
+            ..Want::complete(4)
         },
         // A controller-only repair resumes on the same exact-commit evidence.
         "controller-repair-reuses-evidence" => w("verified", "complete", Stopped),

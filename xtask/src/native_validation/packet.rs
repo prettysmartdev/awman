@@ -286,7 +286,6 @@ mod tests {
                 ids.iter().any(|id| id == "boundary-apple"),
                 platform.apple()
             );
-            assert!(!ids.iter().any(|id| id == "boundary-sbx"));
             assert_eq!(
                 ids.iter().any(|id| id == "boundary-registry"),
                 !platform.apple()

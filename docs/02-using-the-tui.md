@@ -176,7 +176,7 @@ Workflow [setup and teardown](05-workflows.md#container-execution-model) steps g
   ctrl-m minimize  ·  ctrl-\ detach  ·  scroll ↕ history
 ```
 
-The title bar shows the agent, how it is isolated, and the workflow step when one is running. On the right it shows the container name, live CPU usage, memory, and total runtime. Stats are polled from the container runtime every 3 seconds, starting once the window's own container has reported its name; until then the statistics are left blank rather than borrowed from another container. Docker Sandboxes does not report resource statistics.
+The title bar shows the agent, how it is isolated, and the workflow step when one is running. On the right it shows the container name, live CPU usage, memory, and total runtime. Stats are polled from the container runtime every 3 seconds, starting once the window's own container has reported its name; until then the statistics are left blank rather than borrowed from another container.
 
 ### Window titles and colours
 
@@ -187,10 +187,9 @@ Every running agent window uses the same title and colour rules, maximized or mi
 | Label | Runtime |
 |---|---|
 | `(containerized)` | `docker` or `apple` |
-| `(sandboxed)` | `sbx` (Docker Sandboxes) |
 | `(microvm)` | `builtin` |
 
-A session that uses the [ACP launch mode](03-agent-sessions.md#acp-launch-mode) also carries `[ACP]`. This says how awman talks to the agent, not how the agent is isolated, so it appears beside the isolation label: `🔒 claude (sandboxed) [ACP]`.
+A session that uses the [ACP launch mode](03-agent-sessions.md#acp-launch-mode) also carries `[ACP]`. This says how awman talks to the agent, not how the agent is isolated, so it appears beside the isolation label: `🔒 claude (containerized) [ACP]`.
 
 A workflow step's name follows the label: `— implement` in a maximized window, `[implement]` on a minimized bar. A setup or teardown window is titled with its phase and step description instead of an agent name, for example `🔒 [setup] Install dependencies (containerized)`.
 

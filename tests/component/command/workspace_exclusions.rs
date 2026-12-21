@@ -22,7 +22,7 @@ fn configure(f: &mut Fixture, s: &TestSandbox, dirs: &[&str], overlays: Vec<Stri
 #[tokio::test(flavor = "multi_thread")]
 async fn chat_prompt_and_workflow_refuse_the_same_rule_before_setup_or_build() {
     let s = support::sandbox("command::read_only_workspace::workspace_exclusions::chat_prompt_and_workflow_refuse_the_same_rule_before_setup_or_build");
-    let mut f = fixture(&s, "refusal", WITH_SETUP, true);
+    let mut f = fixture(&s, "refusal", WITH_SETUP);
     // Setup is a local workflow policy; the shared fixture normally uses
     // lease confinement, whose independent policy forbids phases.
     f.engines.agent_engine = Arc::new(AgentEngine::new(
@@ -66,7 +66,7 @@ async fn chat_prompt_and_workflow_refuse_the_same_rule_before_setup_or_build() {
 #[tokio::test(flavor = "multi_thread")]
 async fn configured_conflict_warns_once_even_when_capability_refuses() {
     let s = support::sandbox("command::read_only_workspace::workspace_exclusions::configured_conflict_warns_once_even_when_capability_refuses");
-    let mut f = fixture(&s, "warnings", ONE_STEP, true);
+    let mut f = fixture(&s, "warnings", ONE_STEP);
     let host = f.session.git_root().join("node_modules");
     std::fs::create_dir(&host).unwrap();
     configure(
@@ -92,7 +92,7 @@ async fn configured_conflict_warns_once_even_when_capability_refuses() {
 #[test]
 fn linked_checkout_uses_invoking_rules_and_each_retry_observes_fresh_identities() {
     let s = support::sandbox("command::read_only_workspace::workspace_exclusions::linked_checkout_uses_invoking_rules_and_each_retry_observes_fresh_identities");
-    let mut f = fixture(&s, "source", ONE_STEP, true);
+    let mut f = fixture(&s, "source", ONE_STEP);
     configure(&mut f, &s, &["node_modules"], vec![]);
     let linked = s.work().join("linked");
     f.engines
@@ -146,7 +146,7 @@ fn linked_checkout_uses_invoking_rules_and_each_retry_observes_fresh_identities(
 #[test]
 fn explicit_override_has_one_warning_and_does_not_persist_to_the_next_launch() {
     let s = support::sandbox("command::read_only_workspace::workspace_exclusions::explicit_override_has_one_warning_and_does_not_persist_to_the_next_launch");
-    let mut f = fixture(&s, "override", ONE_STEP, true);
+    let mut f = fixture(&s, "override", ONE_STEP);
     std::fs::create_dir(f.session.git_root().join("node_modules")).unwrap();
     configure(&mut f, &s, &["node_modules"], vec![]);
     let expression = format!(
@@ -196,7 +196,7 @@ fn explicit_override_has_one_warning_and_does_not_persist_to_the_next_launch() {
 #[tokio::test(flavor = "multi_thread")]
 async fn explicit_whole_target_override_launches_once_with_one_sink_warning_and_restores_next() {
     let s = support::sandbox("command::read_only_workspace::workspace_exclusions::explicit_whole_target_override_launches_once_with_one_sink_warning_and_restores_next");
-    let mut f = fixture(&s, "override-launch", ONE_STEP, true);
+    let mut f = fixture(&s, "override-launch", ONE_STEP);
     let host = f.session.git_root().join("node_modules");
     std::fs::create_dir(&host).unwrap();
     std::fs::write(host.join("host.txt"), "host").unwrap();
@@ -268,7 +268,7 @@ fn both_overlay_flag_spellings_override_a_configured_duplicate_and_preserve_sibl
     use awman::data::message::MessageLevel;
     for flag in ["-o", "--overlay"] {
         let s = support::sandbox("command::read_only_workspace::workspace_exclusions::both_overlay_flag_spellings_override_a_configured_duplicate_and_preserve_siblings");
-        let mut f = fixture(&s, "flags", ONE_STEP, true);
+        let mut f = fixture(&s, "flags", ONE_STEP);
         for name in ["node_modules", "vendor"] {
             std::fs::create_dir(f.session.git_root().join(name)).unwrap();
         }
@@ -350,7 +350,7 @@ fn both_overlay_flag_spellings_override_a_configured_duplicate_and_preserve_sibl
 fn configured_conflicts_from_both_config_file_orders_reach_the_recording_sink_once() {
     for overlay_global in [false, true] {
         let s = support::sandbox("command::read_only_workspace::workspace_exclusions::configured_conflicts_from_both_config_file_orders_reach_the_recording_sink_once");
-        let mut f = fixture(&s, "config-order", ONE_STEP, true);
+        let mut f = fixture(&s, "config-order", ONE_STEP);
         let host = f.session.git_root().join("node_modules");
         std::fs::create_dir(&host).unwrap();
         let overlay = json!({"overlays":[format!("dir({}:/alias)", host.display())]});
@@ -407,7 +407,7 @@ fn configured_conflicts_from_both_config_file_orders_reach_the_recording_sink_on
 fn standalone_and_current_directory_mounts_root_global_targets_independently_of_cwd() {
     for current_directory in [false, true] {
         let s = support::sandbox("command::read_only_workspace::workspace_exclusions::standalone_and_current_directory_mounts_root_global_targets_independently_of_cwd");
-        let mut f = fixture(&s, "default-root", ONE_STEP, true);
+        let mut f = fixture(&s, "default-root", ONE_STEP);
         let parent = f.session.git_root().to_path_buf();
         let selected = if current_directory {
             parent.join("selected")
@@ -459,7 +459,7 @@ fn standalone_and_current_directory_mounts_root_global_targets_independently_of_
 async fn frontend_profiles_share_errors_and_warning_delivery() {
     use awman::command::dispatch::catalogue::FrontendKind;
     let s = support::sandbox("command::read_only_workspace::workspace_exclusions::frontend_profiles_share_errors_and_warning_delivery");
-    let mut f = fixture(&s, "frontends", ONE_STEP, true);
+    let mut f = fixture(&s, "frontends", ONE_STEP);
     let host = f.session.git_root().join("node_modules");
     std::fs::create_dir(&host).unwrap();
     configure(
@@ -569,7 +569,7 @@ async fn builtin_and_daemon_refuse_before_container_creation() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unmatched_global_rules_keep_final_mount_options_and_output_unchanged() {
     let s = support::sandbox("command::read_only_workspace::workspace_exclusions::unmatched_global_rules_keep_final_mount_options_and_output_unchanged");
-    let mut f = fixture(&s, "global-miss", ONE_STEP, true);
+    let mut f = fixture(&s, "global-miss", ONE_STEP);
     let (_, before_events) = run_prompt(&f, WorkspaceAccess::ReadWrite, false, None).await;
     ConfigTree::new().global(json!({"agents":{"auth":{"refresh":{"enabled":false}}},"workspace":{"excludedDirs":["node_modules"],"excludedFiles":["host-only.txt"]}})).write(&s, None);
     f.session = Session::open_at_git_root(
@@ -624,7 +624,7 @@ async fn phase_views_are_preflighted_even_when_the_agent_view_is_overridden() {
     awman_test_support::fakes::docker_cli_baseline(&docker);
     for phase in ["setup", "teardown"] {
         let workflow = format!("title = 'phase'\n[[{phase}]]\ntype = 'run_shell'\ncommand = 'true'\n[[step]]\nname = 'run'\nprompt = 'look'\n");
-        let mut f = fixture(&s, phase, &workflow, true);
+        let mut f = fixture(&s, phase, &workflow);
         f.engines.agent_engine = Arc::new(AgentEngine::new(
             f.engines.overlay_engine.clone(),
             f.runtime.clone(),

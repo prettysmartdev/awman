@@ -15,6 +15,7 @@
 pub mod critical_path;
 pub mod decision;
 pub mod ledger;
+pub mod legacy;
 pub mod lifecycle;
 pub mod recorder;
 pub mod schema;
@@ -29,10 +30,13 @@ pub use recorder::{
 };
 pub use schema::*;
 pub use stats::{
-    analyze, cohort_stats, nearest_rank, sample_report, selection_rollups, summary, Analysis,
-    AttemptReport, CohortStats, InvocationReport, SampleReport,
+    analyze, cohort_stats, nearest_rank, rollups, sample_report, selection_rollups, summary,
+    Analysis, AttemptReport, CohortStats, InvocationReport, SampleReport,
 };
 pub use validate::{
     expected_path, validate, ExpectedPath, SampleOutcome, ValidatedSample, Validation,
     ValidationOptions,
 };
+
+#[cfg(test)]
+mod migration_tests;

@@ -35,6 +35,15 @@ const BOTTOM_CHROME_HEIGHT: u16 = 5;
 /// taken its share; the container status bars are truncated before this is.
 const MIN_EXEC_HEIGHT: u16 = 5;
 
+/// Render a fatal startup error alone, with the same modal presentation as
+/// [`dialogs::Dialog::FatalError`] over the full app. Used before any
+/// session or runtime exists (a removed `runtime.kind`), so nothing behind
+/// the modal is drawn.
+pub fn render_fatal_startup(title: &str, body: &str, frame: &mut Frame) {
+    let area = frame.area();
+    dialog::render_fatal(title, body, area, frame);
+}
+
 /// Render the full TUI frame.
 pub fn render_frame(app: &mut App, frame: &mut Frame) {
     let area = frame.area();

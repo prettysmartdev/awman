@@ -67,7 +67,6 @@ impl AuditLauncher for CommandAuditLauncher {
                 allow_docker: options.allow_docker,
             },
             &definition,
-            &engines.agent_engine,
         )?;
         let mut options = options.clone();
         outcome.apply_modes(&mut options);

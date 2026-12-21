@@ -225,14 +225,6 @@ pub fn expiry(ctx: &Ctx) -> Step {
             ctx.j.native.get(&n.id).and_then(|r| r.finished),
         ));
     }
-    if let Some(selection) = &ctx.j.sbx_selection {
-        for h in &selection.hosts {
-            times.push((
-                h.id.clone(),
-                ctx.j.sbx_smoke.get(&h.id).and_then(|r| r.finished),
-            ));
-        }
-    }
     if let Some((what, _)) = times.iter().find(|(_, t)| t.is_none()) {
         stop!(
             "evidence-expired",
@@ -679,10 +671,6 @@ pub fn seal(ctx: &mut Ctx, parent: Option<&str>) -> Step {
             "hosted evidence is incomplete; nothing is sealed"
         );
     }
-    // Raw SBX proof and the live CLI identity of each selected host.
-    measure(ctx, parent, reauthenticate("sbx-raw-results"), |ctx| {
-        crate::release::runtime_smoke::verify(ctx)
-    })?;
     measure(ctx, parent, policy("evidence-expiry"), |ctx| expiry(ctx))?;
     ctx.event("rechecking retained CI and build evidence");
     measure(
@@ -932,13 +920,6 @@ pub fn confirm(ctx: &mut Ctx, parent: Option<&str>) -> Step {
     ));
     for (id, n) in &ctx.j.native {
         s.push_str(&format!("  {id:<20} {}", n.outcome.to_uppercase()));
-        if let Some(q) = &n.sbx {
-            s.push_str(&format!(
-                " (sbx {}, operator label {})",
-                q["cli_version"].as_str().unwrap_or("?"),
-                q["operator_label"].as_str().unwrap_or("?")
-            ));
-        }
         if let Some(service) = &n.service {
             s.push_str(&format!(
                 " (service {}, CLI {}, version {}, digest {})",
@@ -953,24 +934,6 @@ pub fn confirm(ctx: &mut Ctx, parent: Option<&str>) -> Step {
         }
         s.push('\n');
     }
-    for (id, r) in &ctx.j.sbx_smoke {
-        s.push_str(&format!(
-            "  {id}: {} (sbx {}, digest {})\n",
-            r.outcome.to_uppercase(),
-            r.cli_version.as_deref().unwrap_or("?"),
-            r.cli_sha256.as_deref().unwrap_or("?")
-        ));
-    }
-    if let Some(line) = ctx
-        .j
-        .sbx_selection
-        .as_ref()
-        .and_then(crate::release::runtime_smoke::linux_sbx_not_selected_line)
-    {
-        s.push_str(line);
-    }
-    s.push_str(crate::release::runtime_smoke::sbx::LIMITS);
-    s.push('\n');
     for line in crate::release::status::advisories(ctx.w, &ctx.plan.ci.workflow) {
         s.push_str(&format!("  {line}\n"));
     }

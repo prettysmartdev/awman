@@ -38,7 +38,7 @@ awman ready
 
 This checks the runtime, images, and agent authentication. If you need images before logging in, use `awman ready --prepare-only`; it reports authentication as **not checked**. See [Agent sessions](03-agent-sessions.md#preparing-images-without-authentication-ready---prepare-only).
 
-For a writable Git checkout, use Docker, Apple Containers or the builtin microVM. Experimental Docker Sandboxes (`sbx`) cannot mount the checkout with the required [Git protections](11-runtimes.md#git-protection-by-runtime).
+For a writable Git checkout, use Docker, Apple Containers or the builtin microVM. See [Git protection by runtime](11-runtimes.md#git-protection-by-runtime).
 
 ## Start an agent
 

@@ -146,6 +146,26 @@ pub(crate) fn error_json(
     body
 }
 
+/// Present Layer 2's configuration-only repair (`config set|unset
+/// runtime.kind`, run before any session or engine exists) exactly as the
+/// dispatched `config` command would: the `wrote …` lines or `--json`
+/// outcome on stdout, warnings on stderr, the usual error rendering.
+pub fn render_config_repair(
+    matches: ArgMatches,
+    result: Result<crate::command::startup::RuntimeKindRepairOutcome, CommandError>,
+) -> ExitCode {
+    let json = CliFrontend::new(matches).is_json_mode();
+    match result {
+        Ok(repaired) => {
+            for warning in &repaired.warnings {
+                eprintln!("warning: {warning}");
+            }
+            render_outcome(&CommandOutcome::Config(repaired.outcome), json)
+        }
+        Err(error) => render_error_for_mode(&error, json),
+    }
+}
+
 /// True for the TTY form of a bare command that has a TUI form, which main.rs
 /// opens in the TUI.
 ///

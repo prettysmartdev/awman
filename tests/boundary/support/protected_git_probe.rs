@@ -26,7 +26,7 @@ use awman::data::session::{Session, SessionOpenOptions};
 use awman::data::workspace::WorkspaceAccess;
 use awman::engine::agent::AgentEngine;
 use awman::engine::agent_runtime::execution::AgentExecution;
-use awman::engine::agent_runtime::{AgentRuntimeEngine, ResolvedAgentOptions};
+use awman::engine::agent_runtime::AgentRuntimeEngine;
 use awman::engine::container::options::{
     ContainerOption, Entrypoint, ImageRef, OverlayPermission, OverlaySpec, ResolvedContainerOptions,
 };
@@ -113,7 +113,7 @@ pub fn start(
     runtime: &Arc<dyn AgentRuntimeEngine>,
     options: ResolvedContainerOptions,
 ) -> Result<AgentExecution, EngineError> {
-    let instance = runtime.build(ResolvedAgentOptions::Container(Box::new(options)))?;
+    let instance = runtime.build(options)?;
     let bus = EventBus::new(1024);
     let frontend = ApiDispatchFrontend::new(
         "exec prompt",

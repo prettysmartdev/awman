@@ -35,7 +35,7 @@ use crate::data::config::file::{global_config_path, repo_config_path, ConfigFile
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::Session;
 
-pub use live::{DaemonReloader, LiveApply, LocalDaemons, ReloadReply, RunningDaemon};
+pub use live::{running_in, DaemonReloader, LiveApply, LocalDaemons, ReloadReply, RunningDaemon};
 
 use crate::data::config::show::{
     ConfigDisposition, ConfigEditValue, ConfigFileTarget, ConfigRowCapabilities, ConfigRowMeta,
@@ -126,7 +126,7 @@ pub enum ConfigSubcommand {
 
 /// `runtime.kind` maturity, stated by `config show` (never in the value).
 pub const RUNTIME_MATURITY_NOTE: &str =
-    "runtime.kind: docker and apple are stable; builtin and sbx are experimental.";
+    "runtime.kind: docker and apple are stable; builtin is experimental.";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ConfigShowOutcome {

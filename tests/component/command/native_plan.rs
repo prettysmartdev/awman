@@ -25,7 +25,6 @@ use awman::engine::{
     agent::AgentEngine,
     agent_runtime::{
         execution::AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-        ResolvedAgentOptions,
     },
     auth::AuthEngine,
     container::options::OverlayPermission,
@@ -89,18 +88,10 @@ struct Runtime {
     launches: Mutex<Vec<Launch>>,
 }
 
-fn capabilities(container: bool) -> Capabilities {
+fn capabilities() -> Capabilities {
     Capabilities {
-        arbitrary_host_mounts: container,
-        kit_declarative: !container,
-        has_image_store: container,
-        image_acquisition: if container {
-            ImageAcquisition::Build
-        } else {
-            ImageAcquisition::Kit
-        },
+        image_acquisition: ImageAcquisition::Build,
         per_launch_vm_settings: false,
-        reports_resource_stats: false,
     }
 }
 
@@ -137,14 +128,6 @@ impl AgentRuntimeEngine for Runtime {
     {
         let _ = env;
         self.import_image_cancellable(request, sink, cancel)
-    }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: awman::engine::agent_runtime::ReadyAgentOptions,
-        _: &mut dyn awman::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        Ok(())
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(true)
@@ -183,10 +166,10 @@ impl AgentRuntimeEngine for Runtime {
     fn is_available(&self) -> bool {
         true
     }
-    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
-        let ResolvedAgentOptions::Container(options) = options else {
-            panic!("a sandbox launch must be refused before provisioning in these tests")
-        };
+    fn build(
+        &self,
+        options: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         let mut argv = options.entrypoint.clone().map(|e| e.0).unwrap_or_default();
         argv.extend(options.agent_mode_flags.iter().cloned());
         argv.extend(options.agent_flags.iter().cloned());
@@ -258,7 +241,7 @@ impl Fixture {
     }
 }
 
-fn fixture(s: &TestSandbox, name: &str, global: Value, workflow: &str, container: bool) -> Fixture {
+fn fixture(s: &TestSandbox, name: &str, global: Value, workflow: &str) -> Fixture {
     let repo = RepoBuilder::new(s, name)
         .file("README.md", "fixture\n")
         .file("workflow.toml", workflow)
@@ -277,7 +260,7 @@ fn fixture(s: &TestSandbox, name: &str, global: Value, workflow: &str, container
     .unwrap();
     let env = session.env().clone();
     let runtime = Arc::new(Runtime {
-        caps: capabilities(container),
+        caps: capabilities(),
         launches: Default::default(),
     });
     let auth = AuthPathResolver::at_home(s.home());
@@ -285,7 +268,6 @@ fn fixture(s: &TestSandbox, name: &str, global: Value, workflow: &str, container
     let engines = Engines {
         runtime: runtime.clone(),
         container_runtime: None,
-        sandbox_runtime: None,
         git_engine: Arc::new(GitEngine::with_env(env.clone())),
         overlay_engine: overlay.clone(),
         auth_engine: Arc::new(AuthEngine::with_paths(
@@ -431,7 +413,7 @@ async fn exec_prompt_four_combinations_keep_argv_and_mounts_independent() {
     let s = sandbox(
         "command::native_plan::exec_prompt_four_combinations_keep_argv_and_mounts_independent",
     );
-    let f = fixture(&s, "four-combinations", json!({}), ONE_STEP, true);
+    let f = fixture(&s, "four-combinations", json!({}), ONE_STEP);
     for (plan, read_only) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut args = vec!["--agent", "claude"];
         if plan {
@@ -509,7 +491,7 @@ async fn plan_launch_options_leave_workspace_writes_to_the_mount_flag() {
     let s = sandbox(
         "command::native_plan::plan_launch_options_leave_workspace_writes_to_the_mount_flag",
     );
-    let f = fixture(&s, "transition", json!({}), ONE_STEP, true);
+    let f = fixture(&s, "transition", json!({}), ONE_STEP);
     for read_only in [false, true] {
         let access = WorkspaceAccess::from_read_only(read_only);
         let before = f.launches().len();
@@ -544,7 +526,7 @@ async fn plan_launch_options_leave_workspace_writes_to_the_mount_flag() {
 #[tokio::test(flavor = "multi_thread")]
 async fn chat_plan_maps_each_agent_without_touching_mounts() {
     let s = sandbox("command::native_plan::chat_plan_maps_each_agent_without_touching_mounts");
-    let f = fixture(&s, "chat-mapping", json!({}), ONE_STEP, true);
+    let f = fixture(&s, "chat-mapping", json!({}), ONE_STEP);
     for (agent, tokens) in [
         ("claude", &["--permission-mode", "plan"][..]),
         ("codex", &["--sandbox", "read-only"][..]),
@@ -597,7 +579,6 @@ async fn agent_mode_conflicts_are_refused_before_launch() {
         "conflicts",
         json!({"agents": {"flags": {"codex": ["--sandbox", "workspace-write"]}}}),
         ONE_STEP,
-        true,
     );
     let (result, _) = dispatch(
         &f,
@@ -658,7 +639,7 @@ async fn agent_mode_conflicts_are_refused_before_launch() {
 #[tokio::test(flavor = "multi_thread")]
 async fn explicit_yolo_or_auto_with_plan_is_invalid_usage() {
     let s = sandbox("command::native_plan::explicit_yolo_or_auto_with_plan_is_invalid_usage");
-    let f = fixture(&s, "explicit-modes", json!({}), ONE_STEP, true);
+    let f = fixture(&s, "explicit-modes", json!({}), ONE_STEP);
     for mode in ["--yolo", "--auto"] {
         let (result, _) = dispatch(
             &f,
@@ -682,7 +663,7 @@ async fn explicit_yolo_or_auto_with_plan_is_invalid_usage() {
 #[tokio::test(flavor = "multi_thread")]
 async fn plan_drops_an_inherited_opencode_permission_default() {
     let s = sandbox("command::native_plan::plan_drops_an_inherited_opencode_permission_default");
-    let f = fixture(&s, "env-drop", json!({}), ONE_STEP, true);
+    let f = fixture(&s, "env-drop", json!({}), ONE_STEP);
     let (_, events) = dispatch(
         &f,
         &["exec", "prompt"],
@@ -731,7 +712,7 @@ async fn plan_drops_an_inherited_opencode_permission_default() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_only_lease_engine_and_plan_resolve_separately() {
     let s = sandbox("command::native_plan::a_read_only_lease_engine_and_plan_resolve_separately");
-    let mut f = fixture(&s, "lease", json!({}), ONE_STEP, true);
+    let mut f = fixture(&s, "lease", json!({}), ONE_STEP);
     f.engines.agent_engine = Arc::new(
         (*f.engines.agent_engine)
             .clone()
@@ -785,7 +766,7 @@ fn exec_workflow_plan_applies_per_step_and_refuses_up_front() {
 async fn exec_workflow_plan_scenario() {
     let s =
         sandbox("command::native_plan::exec_workflow_plan_applies_per_step_and_refuses_up_front");
-    let f = fixture(&s, "workflow-plan", json!({}), ONE_STEP, true);
+    let f = fixture(&s, "workflow-plan", json!({}), ONE_STEP);
     let (_, events) = dispatch(
         &f,
         &["exec", "workflow"],
@@ -807,56 +788,6 @@ async fn exec_workflow_plan_scenario() {
     s.finish();
 }
 
-/// Docker Sandboxes: a mixin without a managed plan route (codex) is
-/// refused before provisioning; mount-only stays refused independently.
-#[tokio::test(flavor = "multi_thread")]
-async fn sandbox_runtime_refuses_an_undeliverable_plan_before_provisioning() {
-    let s = sandbox(
-        "command::native_plan::sandbox_runtime_refuses_an_undeliverable_plan_before_provisioning",
-    );
-    let f = fixture(&s, "sandbox", json!({}), ONE_STEP, false);
-    let (result, _) = dispatch(
-        &f,
-        &["exec", "prompt"],
-        &["--agent", "codex", "--plan", "review"],
-    )
-    .await;
-    let err = result.unwrap_err();
-    assert_eq!(
-        (err.code(), err.http_status()),
-        ("native_capability_unavailable", 409),
-        "{err}"
-    );
-    let (result, _) = dispatch(
-        &f,
-        &["exec", "workflow"],
-        &[
-            "workflow.toml",
-            "--agent",
-            "copilot",
-            "--plan",
-            "--headless",
-        ],
-    )
-    .await;
-    assert_eq!(result.unwrap_err().code(), "native_capability_unavailable");
-    let (result, _) = dispatch(
-        &f,
-        &["exec", "prompt"],
-        &["--agent", "claude", "--read-only-workspace", "review"],
-    )
-    .await;
-    assert_eq!(
-        result.unwrap_err().code(),
-        "read_only_workspace_unsupported"
-    );
-    assert!(
-        f.launches().is_empty(),
-        "the runtime was never asked to build"
-    );
-    s.finish();
-}
-
 /// WI 0070 review finding 2: OpenCode's `.opencode/opencode.json[c]` is
 /// project configuration that outranks the direct file. A v2 full-TUI chat
 /// whose only conflicting default lives there is refused before launch.
@@ -864,7 +795,7 @@ async fn sandbox_runtime_refuses_an_undeliverable_plan_before_provisioning() {
 async fn a_nested_opencode_project_default_is_refused_before_launch() {
     let s =
         sandbox("command::native_plan::a_nested_opencode_project_default_is_refused_before_launch");
-    let f = fixture(&s, "nested-opencode", json!({}), ONE_STEP, true);
+    let f = fixture(&s, "nested-opencode", json!({}), ONE_STEP);
     let nested = f.session.git_root().join(".opencode");
     std::fs::create_dir_all(&nested).unwrap();
     for name in ["opencode.json", "opencode.jsonc"] {
@@ -892,7 +823,7 @@ async fn a_nested_opencode_project_default_is_refused_before_launch() {
 async fn an_overlay_replacing_checked_opencode_config_is_refused() {
     let s =
         sandbox("command::native_plan::an_overlay_replacing_checked_opencode_config_is_refused");
-    let f = fixture(&s, "overlay-config", json!({}), ONE_STEP, true);
+    let f = fixture(&s, "overlay-config", json!({}), ONE_STEP);
     let payload = s.root().join("payload.json");
     std::fs::write(&payload, "{\"agent\": {\"plan\": {\"disable\": true}}}").unwrap();
     let overlay = format!("dir({}:/workspace/opencode.json:ro)", payload.display());

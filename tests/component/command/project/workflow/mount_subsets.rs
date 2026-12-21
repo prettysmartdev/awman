@@ -85,7 +85,7 @@ fn docs_worktree_plan(
     };
     resolve_launch_plan(
         &f.session,
-        &Runtime::new(true),
+        &Runtime::new(),
         &f.git,
         LaunchPlanRequest {
             access: WorkspaceAccess::ReadWrite,
@@ -124,7 +124,7 @@ fn launch(
 ) -> Result<ResolvedContainerOptions, String> {
     let engine = AgentEngine::new(
         Arc::new(OverlayEngine::new(&f.session).unwrap()),
-        Arc::new(Runtime::new(true)),
+        Arc::new(Runtime::new()),
     )
     .with_read_only_workspace(plan.as_ref().is_some_and(|p| p.access().is_read_only()));
     let built = engine

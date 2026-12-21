@@ -2246,20 +2246,6 @@ pub(super) fn verify_native_records(ctx: &Ctx) -> Step {
             )
         })?;
         let actual = native::verify_result(&job, &path, exit)?;
-        if n.id == crate::manifest::release_policy::SBX_NATIVE
-            && ctx.j.release.seal_sha256.is_none()
-        {
-            let current = ctx.w.hosts.sbx_qualification()?;
-            let recorded: crate::release::sbx::Qualification =
-                serde_json::from_value(actual.sbx.clone().unwrap_or_default())
-                    .map_err(anyhow::Error::from)?;
-            if current != recorded {
-                stop!(
-                    "native-result-invalid",
-                    "SBX qualification changed before seal"
-                );
-            }
-        }
         if ctx.j.native.get(&n.id) != Some(&actual) {
             stop!(
                 "native-result-invalid",
@@ -2324,17 +2310,7 @@ fn natives_tick(ctx: &mut Ctx) -> Step {
                             .any(|d| d.message.starts_with(&format!("{n}:")))
                 })
                 .count();
-            let sbx_active = ctx
-                .sbx_workers
-                .keys()
-                .filter(|s| {
-                    ctx.plan
-                        .sbx_smoke
-                        .iter()
-                        .any(|p| &p.id == *s && p.host == job.plan.host)
-                })
-                .count();
-            if active + sbx_active >= 2 {
+            if active >= 2 {
                 continue;
             }
             let host = ctx.w.hosts.host(&job.plan, ctx.linux_host.as_deref())?;
@@ -2626,7 +2602,7 @@ fn collection_delay_data(now_ms: i64, remote_seconds: i64) -> Data {
 /// Stop every native check worker (interrupt path). Returns the checks whose
 /// worker was still draining when `within` ran out. Intents and leases stay
 /// on disk, so the next invocation adopts or cleans exactly those
-/// allocations. Called by the controller beside `runtime_smoke::drain`.
+/// allocations.
 pub(crate) fn drain_natives(ctx: &mut Ctx, within: std::time::Duration) -> Vec<String> {
     let until = std::time::Instant::now() + within;
     ctx.hosts
@@ -2668,7 +2644,6 @@ pub fn collect(ctx: &mut Ctx) -> Step {
             done &= step_build(ctx, a)?;
         }
         natives_tick(ctx)?;
-        crate::release::runtime_smoke::tick(ctx)?;
         report_hosted(ctx);
         if done {
             return Ok(());
@@ -2687,7 +2662,6 @@ pub fn native_phase(ctx: &mut Ctx) -> Step {
     loop {
         interrupted(ctx)?;
         natives_tick(ctx)?;
-        crate::release::runtime_smoke::tick(ctx)?;
         // A check with a recorded stage is reported by natives_tick, with its
         // detail (staging, running, …); a stage is never a result.
         for n in &ctx.plan.native {
@@ -2703,7 +2677,7 @@ pub fn native_phase(ctx: &mut Ctx) -> Step {
                 .get(&n.id)
                 .is_some_and(|r| r.outcome == "passed")
         });
-        if all && crate::release::runtime_smoke::complete(ctx) {
+        if all {
             return Ok(());
         }
         let open = ctx.plan.native.iter().any(|n| {
@@ -2716,25 +2690,12 @@ pub fn native_phase(ctx: &mut Ctx) -> Step {
                     .iter()
                     .any(|d| d.message.starts_with(&format!("{}:", n.id)))
         });
-        if !open && !crate::release::runtime_smoke::pending(ctx) {
+        if !open {
             // Report the first cause; completed checks stay recorded.
             return Err(ctx.deferred.remove(0));
         }
         controller_wait(ctx, ctx.w.poll_seconds.min(10), "native-poll");
     }
-}
-
-/// Reconcile retained SBX bytes before replacement under new qualification inputs.
-pub(crate) fn verify_sbx_retained(ctx: &Ctx) -> Step {
-    let id = crate::manifest::release_policy::SBX_NATIVE;
-    let job = job(ctx, id)?.ok_or_else(|| Stop::new("native-result-invalid", "SBX kit missing"))?;
-    let (path, exit) = native::durable(&job)
-        .ok_or_else(|| Stop::new("native-result-invalid", "SBX result missing"))?;
-    let actual = native::verify_result(&job, &path, exit)?;
-    if ctx.j.native.get(id) != Some(&actual) {
-        stop!("native-result-invalid", "SBX evidence changed");
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -3122,10 +3083,11 @@ mod staging_tests {
     }
 
     #[test]
-    fn native_and_sbx_worker_errors_invalidate_only_the_affected_hosts_readiness() {
+    fn native_worker_errors_invalidate_only_the_affected_hosts_readiness() {
         use crate::release::preflight::cache::{CacheEntry, CacheKey};
         use crate::release::preflight::record::HostRef;
-        for op in ["native_run:native.linux-x64", "sbx_smoke:sbx.linux-x64"] {
+        {
+            let op = "native_run:native.linux-x64";
             let s = awman_test_support::TestSandbox::for_test(
                 awman_test_support::TestCase::component("release::hosted::readiness_failure"),
             );
@@ -3158,7 +3120,7 @@ mod staging_tests {
                     cli_version: Some("build".into()),
                     cli_sha256: None,
                     driver_fingerprint: None,
-                    selection_sha256: "selection".into(),
+                    plan_sha256: "selection".into(),
                     capabilities: vec![HELD.into()],
                     service_identity: Some("boot".into()),
                 };

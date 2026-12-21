@@ -12,7 +12,7 @@ use crate::engine::{
         execution::{CancelHandle, ExecutionBackend},
         frontend::AgentFrontend,
         AgentExecution, AgentExitInfo, AgentHandlePreview, AgentInstance, AgentRuntimeEngine,
-        AgentStats, Capabilities, ImageAcquisition, ReadyAgentOptions, ResolvedAgentOptions,
+        AgentStats, Capabilities, ImageAcquisition,
     },
     error::EngineError,
 };
@@ -49,12 +49,8 @@ struct Runtime {
     observed: Arc<Mutex<Vec<Duration>>>,
 }
 static CAPS: Capabilities = Capabilities {
-    arbitrary_host_mounts: true,
-    kit_declarative: false,
-    has_image_store: true,
     image_acquisition: ImageAcquisition::Build,
     per_launch_vm_settings: false,
-    reports_resource_stats: false,
 };
 impl AgentRuntimeEngine for Runtime {
     fn remove_agent_checked(
@@ -93,14 +89,6 @@ impl AgentRuntimeEngine for Runtime {
     fn is_available(&self) -> bool {
         true
     }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: ReadyAgentOptions,
-        _: &mut dyn crate::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        Ok(())
-    }
     fn probe_agent_cli_version(
         &self,
         _tag: &str,
@@ -135,7 +123,10 @@ impl AgentRuntimeEngine for Runtime {
     ) -> Result<(), EngineError> {
         panic!("images are already available")
     }
-    fn build(&self, _: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+    fn build(
+        &self,
+        _: crate::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         Ok(Box::new(Instance {
             exit: self.exit,
             observed: self.observed.clone(),

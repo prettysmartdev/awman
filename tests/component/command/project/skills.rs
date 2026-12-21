@@ -663,32 +663,6 @@ fn setup_source_order_is_setting_then_declared_then_agents_skills_and_never_the_
     );
 }
 
-#[test]
-fn sandbox_project_skills_are_refused_before_allocation() {
-    use awman::command::project::launch_plan::{resolve_launch_plan, LaunchPlanRequest};
-    let s = crate::support::sandbox(
-        "command::project::skills::sandbox_project_skills_are_refused_before_allocation",
-    );
-    let f = super::launch_plan::fixture(&s, true, false);
-    let dirs = SkillDirs::from_setup_root(&f.env, &f.pin.setup_root).unwrap();
-    put(&dirs.repo_dir().unwrap(), "guide", "selected");
-    let runtime = super::launch_plan::Runtime::new(false);
-    let err = resolve_launch_plan(
-        &f.session,
-        &runtime,
-        &f.git,
-        LaunchPlanRequest {
-            access: WorkspaceAccess::ReadOnly,
-            agent: None,
-            other_guest_paths: vec![],
-            checkouts: &[],
-        },
-    )
-    .unwrap_err();
-    assert_eq!(err.code(), "project_runtime_unsupported");
-    assert_eq!(runtime.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
-}
-
 /// The production preflight every named-project launch runs first passes
 /// for every agent, known or undeclared, whatever skill folders a sibling
 /// repository holds: nothing is isolated, so nothing can refuse.

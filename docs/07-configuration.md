@@ -154,7 +154,7 @@ A command submitted to a process that is already running cannot change them. A `
 
 A request that names the value the process already uses is accepted (equivalent durations such as `60s` and `1m` count as equal). A repository or project config file that sets one of these keys is a configuration error naming the key; move the value to the global config. `awman config set` can still write a process-scoped key for the next start, but a reload does not apply it (`restart the daemon to apply`).
 
-An invalid or unavailable runtime is never replaced by Docker. If the global file is malformed, edit it directly. If it is valid but names a runtime this host cannot use, give the repair command a valid startup override, for example `awman --set runtime.kind=docker config set runtime.kind docker`.
+An invalid or unavailable runtime is never replaced by Docker. If the global file is malformed, edit it directly. Repairing `runtime.kind` itself needs no override and no runtime: `awman config set runtime.kind <value> --global` (or `config unset runtime.kind --global`) reads and writes only the global file, even when its current value is removed or unusable. It saves the choice without starting it, and warns if `AWMAN_RUNTIME_KIND` is set, because the environment overrides the file.
 
 ---
 
@@ -265,7 +265,7 @@ The value must be a relative path inside the repository, with no `.`, `..` or ba
 
 Bound sibling repositories are never selected. A selected skill takes precedence over a same-named global skill; you can still request global skills with [`skill()` overlays](08-overlays.md#skillname). Name collisions [warn and never block](03-agent-sessions.md#skill-collisions-and-warnings), and awman does not hide skill folders in your repositories.
 
-On macOS, awman reads skills from a repository by pinning each file in its data home (`~/.awman` by default), which must be on the same volume as the repository. A primary repository on another volume (for example an external drive) is refused with a message naming the file: move the repository to the data home's volume, or install the skill in the global skill library (`~/.awman/skills/`) and request it with [`skill()`](08-overlays.md#skillname). Built-in ACP agents and Docker Sandboxes do not support named-project launches; capable [custom ACP agents](03-agent-sessions.md#which-agents-work-in-a-project) do.
+On macOS, awman reads skills from a repository by pinning each file in its data home (`~/.awman` by default), which must be on the same volume as the repository. A primary repository on another volume (for example an external drive) is refused with a message naming the file: move the repository to the data home's volume, or install the skill in the global skill library (`~/.awman/skills/`) and request it with [`skill()`](08-overlays.md#skillname). Built-in ACP agents do not support named-project launches; capable [custom ACP agents](03-agent-sessions.md#which-agents-work-in-a-project) do.
 
 ### The project-folder build context
 
@@ -347,7 +347,7 @@ The repositories are mounted read-only for the refresh agent; only the project f
 
 With primary-repository setup, `ready --refresh` in the project tab also examines every bound repository and updates the selected Dockerfile in the primary repository. The primary repository is writable; the other repositories are read-only. A Default tab refresh examines only its own repository.
 
-The refresh agent opens in the tab’s terminal, with keyboard input and resize support, on both local and daemon backends. It uses the same credential delivery as other agent sessions. The configured `runtime.dockerfile` is the target throughout setup, audit, and rebuilding. Docker and Apple Containers build directly; builtin uses its configured image source and builder. Docker Sandboxes (`sbx`) uses agent kits and refuses Dockerfile refresh explicitly. Cancelling or failing the refresh preserves existing files and reports that refresh did not complete.
+The refresh agent opens in the tab’s terminal, with keyboard input and resize support, on both local and daemon backends. It uses the same credential delivery as other agent sessions. The configured `runtime.dockerfile` is the target throughout setup, audit, and rebuilding. Docker and Apple Containers build directly; builtin uses its configured image source and builder. Cancelling or failing the refresh preserves existing files and reports that refresh did not complete.
 
 ### Managing projects
 
@@ -1209,7 +1209,6 @@ The list applies to every launch of that agent, interactive and headless (`codex
 - **For one run, use `--agent-flag`.** `awman chat --agent-flag=--search` replaces the configured list for the agent that command launches. See [`--agent-flag`](03-agent-sessions.md#--agent-flag-arg).
 - **Workflows:** every step gets the entry for the agent that step runs, including steps a dynamic workflow's leader generates, and the leader itself. Runs in a worktree (`--worktree`, `--yolo`, `--auto`, `--dynamic`) read `agents.flags` and the repo's `agents.default` from the repository you launched from, so an edit you haven't committed still applies.
 - **Remote runs:** `remote exec prompt` and `remote exec workflow` forward `--agent-flag` to the remote host. Without it, the remote host uses its own `agents.flags`.
-- **Docker Sandboxes runtime:** only agents with an argv channel (`kind: agent` kits) receive the flags; for the others awman prints a warning and launches without them.
 
 `agents.flags` is edited in the config file; `config set agents.flags.<agent>` works for values that don't start with `-`.
 
@@ -1308,24 +1307,12 @@ Precedence is per key: a repository value overrides the matching global value, w
 |---|---|---|
 | `docker` (default) | Linux, macOS, Windows | Standard Docker; ephemeral containers torn down when the session ends |
 | `apple` | macOS 26+ only | Native `container` CLI; same user experience as Docker. On Linux/Windows this value is an error, not a silent fallback. `docker()` is not supported under this runtime, and writable Git checkouts use nested mounts (see [Git protection by runtime](11-runtimes.md#git-protection-by-runtime)) |
-| `sbx` | macOS on Apple silicon and Linux x86_64 (experimental) | Docker Sandboxes with per-agent kits and explicit option refusals. Refuses a writable Git checkout. See [Runtimes](11-runtimes.md#docker-sandboxes-experimental) |
-| `builtin` | macOS on Apple Silicon and Linux x86_64 with KVM (experimental) | MicroVM per session embedded in the awman binary; supports writable Git checkouts with nested mounts; needs no Docker, `container`, or `sbx` to run agents. Included in `awman-linux-amd64` and `awman-macos-arm64`; the macOS binary is ad-hoc signed (see [Gatekeeper and permissions](11-runtimes.md#the-macos-binary-gatekeeper-and-permissions)). Must be set explicitly in the global config. `awman ready` imports images from a configured source (and, with `runtime.builtin.builder.enabled`, can build them first in a local Docker or Apple Containers store). See [Runtimes](11-runtimes.md#builtin-microvm-experimental) |
+| `builtin` | macOS on Apple Silicon and Linux x86_64 with KVM (experimental) | MicroVM per session embedded in the awman binary; supports writable Git checkouts with nested mounts; needs no Docker or `container` to run agents. Included in `awman-linux-amd64` and `awman-macos-arm64`; the macOS binary is ad-hoc signed (see [Gatekeeper and permissions](11-runtimes.md#the-macos-binary-gatekeeper-and-permissions)). Must be set explicitly in the global config. `awman ready` imports images from a configured source (and, with `runtime.builtin.builder.enabled`, can build them first in a local Docker or Apple Containers store). See [Runtimes](11-runtimes.md#builtin-microvm-experimental) |
 
-`builtin` and `sbx` are experimental; their configuration values do not include that label. Unsupported SBX hosts fail explicitly without falling back to another isolation model. An unrecognized value (e.g. a typo, or one of the old spellings) is also a fatal error. CLI commands print the invalid value and the list of valid values, then exit; the TUI shows the same message in a startup modal (Enter quits). `runtime.kind` is global scope and fixed for each awman process (see [Settings fixed for an awman process](#settings-fixed-for-an-awman-process)): fix it in the global file and relaunch. Builtin is an experimental preview on macOS Apple Silicon and Linux x86_64 GNU/KVM; Linux ARM64 is not supported yet.
+`builtin` is experimental; its configuration value does not include that label. An unsupported host fails explicitly without falling back to another isolation model. An unrecognized value (e.g. a typo, or one of the old spellings) is also a fatal error. The removed Docker Sandboxes values `sbx` and `docker-sbx-experimental` are refused with a message that names the file, key and value; see [Migrating from Docker Sandboxes](11-runtimes.md#migrating-from-docker-sandboxes). CLI commands print the invalid value and the list of valid values, then exit; the TUI shows the same message in a startup modal (Enter quits). `runtime.kind` is global scope and fixed for each awman process (see [Settings fixed for an awman process](#settings-fixed-for-an-awman-process)): fix it in the global file and relaunch. Builtin is an experimental preview on macOS Apple Silicon and Linux x86_64 GNU/KVM; Linux ARM64 is not supported yet.
 
-These `sbx` errors stop a launch or `awman ready` before an agent starts. None falls back to another runtime.
 
-| Error | Remedy |
-|---|---|
-| `backend docker-sbx-experimental is not supported on platform …` | Use Apple silicon macOS or Linux x86_64; untested hosts are refused |
-| `Docker Sandboxes CLI <found> is not supported by awman (needs 0.53.0 or newer)` | Upgrade: `brew upgrade docker/tap/sbx` |
-| `could not read the Docker Sandboxes CLI version …` | Reinstall `sbx` and check that `sbx --version` prints a version |
-| `Docker Sandboxes is not available or you are not signed in …` | Run `sbx login`, then retry |
-| `sandbox '<name>' cannot be reused: …` | Save what you need, run `sbx rm <name>`, retry; see [Runtimes](11-runtimes.md#kit-migration-and-recreating-a-sandbox) |
-| `sandbox '<name>' is already in use by another awman session …` | Wait for or stop the other session |
-| `could not apply the launch policy to sandbox '<name>' … The agent was not started.` | Fix the named cause and retry; the sandbox is left as it was |
-
-`awman ready` validates the configured runtime before any other check and reports which one is active. For full details on platform support, setup, credential registration, and the persistent-sandbox lifecycle see [Runtimes](11-runtimes.md).
+`awman ready` validates the configured runtime before any other check and reports which one is active. For full details on platform support, setup, and credential handling see [Runtimes](11-runtimes.md).
 
 ### Builtin runtime settings
 
@@ -1446,7 +1433,7 @@ the obsolete entries are dropped the next time awman writes the global config.
 | `agents.automation.startupTimeout` | duration | `"120s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_STARTUP_TIMEOUT` | How long an automation launch may take to become ready for a task (1s to 1h). |
 | `agents.automation.cancelTimeout` | duration | `"10s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_CANCEL_TIMEOUT` | Total time to stop an owned agent after cancellation is accepted (1s to 1h). |
 | `agents.automation.outputDrainTimeout` | duration | `"5s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_OUTPUT_DRAIN_TIMEOUT` | How long to collect remaining output after an agent exits; at most the cancel timeout. |
-| `runtime.kind` | enum `docker\|apple\|sbx\|builtin` | `"docker"` | global | no | no | `AWMAN_RUNTIME_KIND` | Agent runtime; `sbx` and `builtin` are experimental. |
+| `runtime.kind` | enum `docker\|apple\|builtin` | `"docker"` | global | no | no | `AWMAN_RUNTIME_KIND` | Agent runtime; `builtin` is experimental. |
 | `runtime.baseImage` | string | `null` | repo | no | no | `AWMAN_RUNTIME_BASE_IMAGE` | Base image tag for setup and teardown containers. |
 | `runtime.dockerfile` | string | `"Dockerfile.dev"` | repo | no | no | `AWMAN_RUNTIME_DOCKERFILE` | Dockerfile, relative to the repo root, that agent images are built from. |
 | `runtime.builtin.stateDir` | string | `null` | global | no | no | `AWMAN_RUNTIME_BUILTIN_STATE_DIR` | Absolute private state directory of the builtin runtime (default <AWMAN_HOME>/builtin). |

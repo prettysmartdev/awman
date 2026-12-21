@@ -40,42 +40,64 @@ fn native_session_fixture_configuration_is_valid() {
     support::no_helpers(&s);
 }
 
-/// Prove shipping bytes reach SBX agent admission without a debug/test switch.
-/// Cursor is refused before CLI access, so no SBX service or provider is needed.
+/// The shipping bytes refuse a global config that still names the removed
+/// Docker Sandboxes runtime (either spelling), without a test switch and
+/// before any runtime exists, and repair it with the documented global
+/// command while keeping every other setting. Nothing here needs a runtime
+/// or provider on the host.
 #[test]
-fn sbx_release_is_enabled_on_qualified_hosts_without_test_isolation() {
+fn retired_sbx_runtime_is_refused_and_repaired_by_the_shipped_cli() {
     use awman_test_support::fixtures::{ConfigTree, RepoBuilder};
     let mut s = support::sandbox(
-        "entrypoints::sbx_release_is_enabled_on_qualified_hosts_without_test_isolation",
+        "entrypoints::retired_sbx_runtime_is_refused_and_repaired_by_the_shipped_cli",
     );
     let a = support::artifact(&mut s);
-    ConfigTree::new()
-        .global(serde_json::json!({
-            "runtime":{"kind":"sbx"},
-            "agents":{"auth":{"refresh":{"enabled":false}}}
-        }))
-        .write(&s, None);
     let repo = RepoBuilder::new(&s, "workspace")
-        .file("README.md", "SBX admission\n")
+        .file("README.md", "retired runtime\n")
         .init();
-    let out = support::run_artifact(&s, &a)
-        .current_dir(repo.path())
-        .env("AWMAN_TEST_ISOLATION", "0")
-        .args(["ready", "--agent", "cursor", "--prepare-only"])
-        .run();
-    assert!(!out.exit.success());
-    let text = format!("{}{}", out.stdout_text(), out.stderr_text());
-    assert!(!text.contains("runtime.kind=sbx is disabled"), "{text}");
-    if cfg!(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64")
-    )) {
-        assert!(
-            text.contains("per-execution state and credential isolation"),
-            "shipping runtime did not reach SBX agent admission: {text}"
+    let global = s.awman_home().join("config.json");
+    for retired in ["sbx", "docker-sbx-experimental"] {
+        ConfigTree::new()
+            .global(serde_json::json!({
+                "runtime":{"kind": retired},
+                "agents":{"auth":{"refresh":{"enabled":false}}}
+            }))
+            .write(&s, None);
+        let original = std::fs::read(&global).unwrap();
+        let refused = support::run_artifact(&s, &a)
+            .current_dir(repo.path())
+            .env("AWMAN_TEST_ISOLATION", "0")
+            .args(["ready", "--agent", "cursor", "--prepare-only"])
+            .run();
+        assert_eq!(
+            refused.exit,
+            awman_test_support::Exit::Code(2),
+            "{refused:?}"
         );
-    } else {
-        assert!(text.contains("not supported on platform"), "{text}");
+        let text = refused.stderr_text();
+        assert!(text.contains("was removed in"), "{text}");
+        assert!(
+            text.contains("awman config set runtime.kind builtin --global"),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read(&global).unwrap(),
+            original,
+            "refusal wrote config"
+        );
+        let repaired = support::run_artifact(&s, &a)
+            .current_dir(repo.path())
+            .env("PATH", "")
+            .args(["config", "set", "runtime.kind", "builtin", "--global"])
+            .run();
+        repaired.assert_success();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&global).unwrap()).unwrap();
+        assert_eq!(written["runtime"]["kind"], "builtin", "{written}");
+        assert_eq!(
+            written["agents"]["auth"]["refresh"]["enabled"], false,
+            "{written}"
+        );
     }
     support::no_helpers(&s);
 }

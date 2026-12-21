@@ -50,6 +50,60 @@ pub struct Ledger {
     pub complete: bool,
 }
 
+/// Explicit read-only dispatch. No failed current parse falls back to history.
+/// The original JSON and file bytes are never rewritten.
+pub fn decode_event(value: Value) -> Result<Event> {
+    match value.get("schema").and_then(Value::as_u64) {
+        Some(2) => super::legacy::read_event(value),
+        Some(3) => {
+            anyhow::ensure!(
+                value["context"].get("selection").is_none(),
+                "schema-3 context carries retired selection"
+            );
+            let event: Event = serde_json::from_value(value)?;
+            anyhow::ensure!(
+                event.context.requirement_set == REQUIREMENT_SET,
+                "schema-3 requirement set is not {REQUIREMENT_SET}"
+            );
+            anyhow::ensure!(
+                shape(event.name()).is_some(),
+                "unknown schema-3 event {}",
+                event.name()
+            );
+            anyhow::ensure!(
+                event
+                    .input
+                    .binding
+                    .check_id
+                    .as_deref()
+                    .is_none_or(|id| !id.starts_with("sbx."))
+                    && !event.input.data.contains_key("selected_sbx_hosts")
+                    && event.data_str("reason") != Some("sbx-raw-results"),
+                "schema-3 event carries retired SBX identity"
+            );
+            if let Some(inventory) = event
+                .input
+                .data
+                .get("inventory")
+                .filter(|_| event.name() == "attempt.pinned")
+            {
+                anyhow::ensure!(
+                    inventory.get("selection").is_none(),
+                    "schema-3 inventory carries retired selection"
+                );
+                let inventory: super::validate::ExpectedPath =
+                    serde_json::from_value(inventory.clone())?;
+                anyhow::ensure!(
+                    inventory.requirement_set == REQUIREMENT_SET,
+                    "schema-3 inventory requirement set mismatch"
+                );
+            }
+            Ok(event)
+        }
+        _ => anyhow::bail!("unsupported timing schema {}", value["schema"]),
+    }
+}
+
 /// Load and merge ledgers. Fails only when no supplied path is readable.
 pub fn load_ledgers(paths: &[PathBuf]) -> Result<Ledger> {
     let mut ledger = Ledger {
@@ -250,6 +304,23 @@ fn load_file(file: &Path, bytes: &[u8], ledger: &mut Ledger, by_id: &mut BTreeMa
         // Legacy lines are recognized by an absent schema, not by a failed
         // schema-2 parse.
         if !obj.contains_key("schema") {
+            if !["phase", "event", "detail"]
+                .iter()
+                .all(|key| obj.get(*key).is_some_and(Value::is_string))
+                || obj
+                    .get("at")
+                    .and_then(Value::as_str)
+                    .is_none_or(|at| chrono::DateTime::parse_from_rfc3339(at).is_err())
+            {
+                damaged(
+                    ledger,
+                    file,
+                    reason::UNKNOWN_SCHEMA,
+                    line_no,
+                    "malformed pre-schema timing line".into(),
+                );
+                continue;
+            }
             yielded += 1;
             ledger.legacy_files.insert(file.to_path_buf());
             ledger.legacy_lines.push(value.clone());
@@ -260,25 +331,15 @@ fn load_file(file: &Path, bytes: &[u8], ledger: &mut Ledger, by_id: &mut BTreeMa
             });
             continue;
         }
-        if obj.get("schema") != Some(&Value::from(EVENT_SCHEMA)) {
-            damaged(
-                ledger,
-                file,
-                reason::UNKNOWN_SCHEMA,
-                line_no,
-                format!("unsupported timing schema {}", obj["schema"]),
-            );
-            continue;
-        }
-        let event: Event = match serde_json::from_value(value) {
-            Ok(e) => e,
-            Err(e) => {
+        let event = match decode_event(value) {
+            Ok(event) => event,
+            Err(error) => {
                 damaged(
                     ledger,
                     file,
                     reason::UNKNOWN_SCHEMA,
                     line_no,
-                    format!("malformed schema-2 line: {e}"),
+                    format!("{error:#}"),
                 );
                 continue;
             }
@@ -387,7 +448,7 @@ mod tests {
         let s = TestSandbox::named("release::timing::ledger::dedupe");
         let line = |detail: &str| {
             let e = Event {
-                schema: 2,
+                schema: EVENT_SCHEMA,
                 event_id: "i-000000".into(),
                 sequence: 0,
                 sample_id: "S".into(),

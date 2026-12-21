@@ -15,11 +15,10 @@ use awman::command::commands::view::{
 };
 use awman::command::dispatch::catalogue::{CommandCatalogue, SET_FLAG};
 use awman::command::dispatch::RuntimeContext;
-use awman::command::startup::Startup;
+use awman::command::startup::{Startup, StartupFailure};
 use awman::data::config::env::Env;
 use awman::data::config::fields::KeyError;
 use awman::data::config::overrides::ConfigOverrides;
-use awman::engine::error::EngineError;
 use awman::frontend::cli;
 use awman::frontend::tui;
 
@@ -95,26 +94,29 @@ async fn frontend_main() -> Result<ExitCode> {
     let detect_path: Vec<String> = if launch.is_tui() { Vec::new() } else { path };
     let working_dir = std::env::current_dir().context("could not read current directory")?;
     let startup = Startup::new(detect_path);
-    let outcome = match startup.run_with_overrides(working_dir, Env::from_process(), overrides) {
+    let env = Env::from_process();
+    // Layer 2's configuration-only path (a global `config set|unset
+    // runtime.kind`) runs before any session or engine exists.
+    if let Some(result) = startup.config_repair(&cli::CliFrontend::new(matches.clone()), &env) {
+        return Ok(cli::render_config_repair(matches, result));
+    }
+    let outcome = match startup.run_with_overrides(working_dir, env, overrides) {
         Ok(outcome) => outcome,
-        Err(error) => match error.downcast::<EngineError>() {
-            Ok(error) => return Ok(cli::render_startup_error(matches, error.into())),
-            Err(error) => {
-                if error
-                    .downcast_ref::<awman::data::error::DataError>()
-                    .is_some_and(|e| {
-                        matches!(
-                            e,
-                            awman::data::error::DataError::ConfigParse { .. }
-                                | awman::data::error::DataError::Other(_)
-                        )
-                    })
-                {
-                    eprintln!("error: {error:#}");
-                    return Ok(ExitCode::from(2));
-                }
-                return Err(error);
+        Err(error) => match StartupFailure::classify(error) {
+            StartupFailure::RuntimeRemoved(failure) if launch.is_tui() => {
+                return Ok(tui::run_fatal_startup(failure));
             }
+            StartupFailure::RuntimeRemoved(failure) => {
+                return Ok(cli::render_startup_error(matches, failure.error));
+            }
+            StartupFailure::Engine(error) => {
+                return Ok(cli::render_startup_error(matches, error.into()))
+            }
+            StartupFailure::Config(error) => {
+                eprintln!("error: {error:#}");
+                return Ok(ExitCode::from(2));
+            }
+            StartupFailure::Other(error) => return Err(error),
         },
     };
     // Each frontend's `run` prints these: stderr in command mode, and the

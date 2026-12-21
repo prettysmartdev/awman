@@ -3,7 +3,6 @@ use crate::data::config::overlays::{
     parse_overlay_list, CollectedOverlays, ContextOverlaySpec, ContextScope, OverlayPermission,
     TypedOverlay,
 };
-use crate::data::config::runtime::RuntimeSelection;
 use crate::data::error::DataError;
 use crate::data::fs::context_dirs::ContextDirResolver;
 use crate::data::fs::work_item_draft::WorkItemDraft;
@@ -50,14 +49,10 @@ pub fn require_writable_repo_context(
     collected: &mut CollectedOverlays,
 ) -> Result<WritableRepoContext, WorkItemError> {
     let config = session.effective_config();
-    let runtime = config
+    // WI 0157: every selectable runtime supports context mounts.
+    config
         .runtime_selection()
         .map_err(|e| WorkItemError::Data(DataError::Other(format!("unknown runtime: {}", e.0))))?;
-    if runtime == RuntimeSelection::DockerSbxExperimental {
-        return Err(WorkItemError::Data(DataError::Other(
-            "remote work item editing requires a runtime that supports context mounts".into(),
-        )));
-    }
     let repo_read_only = |spec: &ContextOverlaySpec| {
         spec.scope == ContextScope::Repo && spec.permission == OverlayPermission::ReadOnly
     };

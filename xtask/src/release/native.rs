@@ -3,8 +3,7 @@
 //! The command verifies the attested kit, extracts it safely, and runs
 //! `<kit>/bin/xtask test kit-run` either locally (`LocalHost`, the Apple
 //! Silicon Mac) or over SSH (`SshHost`, the Linux KVM host). Neither a checkout
-//! nor Cargo is used on either host. The SBX check uses only its dedicated sign-in
-//! and test provider credential on the Mac.
+//! nor Cargo is used on either host.
 //!
 //! Before any host work an intent (`native/<id>/intent.json`, random
 //! allocation ID and root) is written atomically; after the started process
@@ -24,11 +23,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+mod cleanup;
 mod evidence;
+pub(crate) mod fake;
 pub mod inputs;
+pub(crate) mod rehearsal;
 pub mod staging;
-use super::runtime_smoke::timing as telemetry;
+pub(crate) mod telemetry;
 use super::timing::{Binding, Data, EventInput, Outcome};
+pub(crate) use cleanup::cleanup_attempt;
 pub use staging::{BlobUse, CheckStage};
 
 fn timed<T>(job: &NativeJob, event: &str, stage: &str, work: impl FnOnce() -> Step<T>) -> Step<T> {
@@ -397,7 +400,6 @@ pub fn verify_result(job: &NativeJob, path: &Path, exit: i32) -> Step<NativeReco
     }
     let record = |outcome: &str| -> Step<NativeRecord> {
         Ok(NativeRecord {
-            sbx: read_json::<serde_json::Value>(path)?.get("sbx").cloned(),
             service: read_json::<serde_json::Value>(path)?
                 .get("service")
                 .cloned(),
@@ -852,17 +854,21 @@ impl LocalHost {
         intent: &Intent,
     ) -> Step<bool> {
         let root = PathBuf::from(&intent.root);
-        if std::fs::symlink_metadata(&root).is_err() {
+        if !path_present(&root)? {
             let parked = PathBuf::from(format!("{}.abandoned", intent.root));
             if self.owns(&parked, &intent.allocation) {
                 crate::test::isolation::cleanup_owned_processes(&root);
                 std::fs::rename(&parked, &root).map_err(anyhow::Error::from)?;
+            } else if path_present(&parked)? {
+                return Err(Stop::new(
+                    "mac-host",
+                    "unable to verify parked allocation ownership",
+                ));
             } else {
                 return Ok(false);
             }
         }
         if !self.owns(&root, &intent.allocation) {
-            forget(job);
             return Err(Stop::new(
                 "mac-host",
                 format!("{} is not ours; it was left untouched", root.display()),
@@ -906,17 +912,15 @@ impl LocalHost {
             cleanup_runtime_allocation(job, &root)?;
             keep_evidence(&root.join("out"), &job.out_dir)?;
             self.remove_root(&intent.root, &intent.allocation);
+            if path_present(&root)? {
+                return Err(Stop::new(
+                    "native-blocked",
+                    "local native intent cleanup incomplete",
+                ));
+            }
             return Ok(false);
         }
-        if job.plan.id == crate::manifest::release_policy::SBX_NATIVE {
-            super::sbx::cleanup(&stale.join("out"), &root.join("tmp")).map_err(|e| {
-                Stop::new(
-                    "native-result-invalid",
-                    format!("owned SBX cleanup failed: {e:#}"),
-                )
-            })?;
-        }
-        let _ = std::fs::remove_dir_all(&stale);
+        std::fs::remove_dir_all(&stale).map_err(anyhow::Error::from)?;
         Ok(false)
     }
 
@@ -987,9 +991,6 @@ impl LocalHost {
                     .map_err(|e| Stop::new("state-corrupt", e.to_string()))?,
             )
             .stderr(log);
-        if job.plan.id == crate::manifest::release_policy::SBX_NATIVE {
-            cmd.args(["--native", &job.plan.id]);
-        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -1036,6 +1037,12 @@ impl LocalHost {
             self.stop_owned(lease);
             cleanup_runtime_allocation(job, Path::new(&lease.root))?;
             self.remove_root(&lease.root, &lease.allocation);
+            if path_present(Path::new(&lease.root))? {
+                return Err(Stop::new(
+                    "native-blocked",
+                    "local native cleanup could not prove allocation removal",
+                ));
+            }
             forget(job);
             Ok(())
         })
@@ -1091,10 +1098,6 @@ impl NativeHost for LocalHost {
                     plan.id
                 ),
             ));
-        }
-        if plan.id == crate::manifest::release_policy::SBX_NATIVE {
-            super::sbx::probe().map_err(Stop::from)?;
-            return Ok(());
         }
         if plan.id == crate::manifest::release_policy::APPLE_NATIVE {
             let mut command = Command::new("container");
@@ -1260,7 +1263,7 @@ impl NativeHost for LocalHost {
                 keep_evidence(&out, &job.out_dir)
             })?;
             if timed_cleanup(job, || cleanup_runtime_allocation(job, &root))? {
-                record_leak(job, "owned SBX sandbox survived the kit runner")?;
+                record_leak(job, "owned runtime object survived the kit runner")?;
             }
             // Original raw evidence was retained before reconciliation.
             self.remove_root(&lease.root, &lease.allocation);
@@ -2095,9 +2098,6 @@ impl RealHosts {
 }
 
 impl super::world::Hosts for RealHosts {
-    fn sbx_qualification(&self) -> Step<super::sbx::Qualification> {
-        Ok(super::sbx::probe()?)
-    }
     fn host(&self, plan: &NativePlan, linux_host: Option<&str>) -> Step<Box<dyn NativeHost>> {
         match plan.host.as_str() {
             "local" => Ok(Box::new(LocalHost::new())),
@@ -2119,6 +2119,17 @@ impl super::world::Hosts for RealHosts {
                 )))
             }
         }
+    }
+}
+
+/// Whether anything, including a dangling symlink, occupies `path`. Ownership
+/// and removal proofs must not follow links: a dangling link at an allocation
+/// root is an unverified object, never an absent allocation.
+fn path_present(path: &Path) -> Step<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(anyhow::Error::from(e).into()),
     }
 }
 
@@ -2159,15 +2170,7 @@ fn cleanup_runtime_allocation(job: &NativeJob, root: &Path) -> Step<bool> {
             .ok_or_else(|| Stop::new("native-result-invalid", "missing owned cleanup receipt"))?;
         return Ok(count > 0);
     }
-    if job.plan.id != crate::manifest::release_policy::SBX_NATIVE {
-        return Ok(false);
-    }
-    super::sbx::cleanup(&root.join("out"), &root.join("tmp")).map_err(|e| {
-        Stop::new(
-            "native-result-invalid",
-            format!("owned SBX cleanup failed: {e:#}"),
-        )
-    })
+    Ok(false)
 }
 
 fn runtime_deadline_code(job: &NativeJob) -> &'static str {
@@ -3087,6 +3090,32 @@ HOME='{fake}' exec sh -c "$1"
         assert!(result.starts_with(&job.out_dir));
         assert!(allocations(&host).is_empty());
         assert!(!lease_path(&job).exists() && !intent_path(&job).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_at_an_intent_root_keeps_ownership_and_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (w, plan) = seeded(&tmp.path().join("world"));
+        let job = job(tmp.path(), &plan, "local", "pass");
+        let host = local_host(tmp.path());
+        let intent = load_intent(&job, "local", local_boot_id(), |a| {
+            host.allocation_root(a).to_string_lossy().into()
+        })
+        .unwrap();
+        // An unverifiable object occupies the allocation root: a link whose
+        // target is missing is not proof that the allocation is gone.
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &intent.root).unwrap();
+        assert!(path_present(Path::new(&intent.root)).unwrap());
+
+        let err = host.start(&job, &w).unwrap_err();
+        assert_eq!(err.code, "mac-host", "{err}");
+        assert!(err.to_string().contains("is not ours"), "{err}");
+        let err = host.cancel(&job, &w).unwrap_err();
+        assert!(err.to_string().contains("is not ours"), "{err}");
+        assert!(intent_path(&job).exists(), "ownership intent was discarded");
+        assert!(std::fs::symlink_metadata(&intent.root).is_ok());
+        assert!(!lease_path(&job).exists());
     }
 
     #[cfg(target_os = "linux")]

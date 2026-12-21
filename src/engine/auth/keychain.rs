@@ -109,7 +109,7 @@ pub fn refreshable_spec_for(agent: &AgentName) -> Option<&'static RefreshableCre
 
 /// macOS-only: look up the Claude Code OAuth credential and extract its access
 /// token. This is the legacy **env** delivery path (`CLAUDE_CODE_OAUTH_TOKEN`),
-/// still used by the sandbox/sbx runtime and any non-container caller; the
+/// still used by any caller without a refreshable file delivery; the
 /// container path now delivers Claude's credential as a refreshable file via
 /// [`refreshable_spec_for`].
 ///

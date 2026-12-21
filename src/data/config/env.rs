@@ -90,10 +90,6 @@ pub const AWMAN_TEST_DOCKER: &str = "AWMAN_TEST_DOCKER";
 /// `container` CLI.
 pub const AWMAN_TEST_APPLE_CONTAINER: &str = "AWMAN_TEST_APPLE_CONTAINER";
 
-/// `AWMAN_TEST_SBX` — as [`AWMAN_TEST_DOCKER`], for the Docker Sandboxes
-/// `sbx` CLI.
-pub const AWMAN_TEST_SBX: &str = "AWMAN_TEST_SBX";
-
 /// `AWMAN_TEST_BUILTIN` — as [`AWMAN_TEST_DOCKER`], for the builtin microVM
 /// runtime. Off by default: the builtin tests boot guests and write the
 /// runtime's state directory.
@@ -118,7 +114,6 @@ pub const PROCESS_VARS: &[&str] = &[
     AWMAN_TEST_ISOLATION,
     AWMAN_TEST_DOCKER,
     AWMAN_TEST_APPLE_CONTAINER,
-    AWMAN_TEST_SBX,
     AWMAN_TEST_BUILTIN,
     AWMAN_TEST_LINEAR_API_URL,
 ];
@@ -623,11 +618,6 @@ impl EnvSnapshot {
     /// `container`.
     pub fn test_apple_container(&self) -> bool {
         self.truthy(AWMAN_TEST_APPLE_CONTAINER)
-    }
-
-    /// Whether a truthy `AWMAN_TEST_SBX` opts back into the real `sbx`.
-    pub fn test_sbx(&self) -> bool {
-        self.truthy(AWMAN_TEST_SBX)
     }
 
     /// Whether a truthy `AWMAN_TEST_BUILTIN` opts back into the real builtin

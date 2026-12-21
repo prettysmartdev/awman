@@ -1,6 +1,6 @@
-//! Versioned timing wire types (WI 0097 design 1.2, 8): the schema-2 event
+//! Versioned timing wire types (WI 0097 design 1.2, 8): the schema-3 event
 //! envelope, its identities, bindings, cohort context and the fixed event
-//! catalogue of requirement set `release-current-v2`.
+//! catalogue of requirement set `release-current-v4`.
 //!
 //! JSON uses snake_case keys and kebab-case enum values. Unknown enum
 //! strings fail to parse (a malformed value never silently becomes a
@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 
-pub const EVENT_SCHEMA: u32 = 2;
-pub const REQUIREMENT_SET: &str = "release-current-v3";
+pub const EVENT_SCHEMA: u32 = 3;
+pub const REPORT_SCHEMA: u32 = 2;
+pub const REQUIREMENT_SET: &str = "release-current-v4";
 pub const CLOCK_SKEW_TOLERANCE_MS: u64 = 5_000;
 /// The GitHub API reports whole seconds.
 pub const API_RESOLUTION_MS: u64 = 1_000;
@@ -26,7 +27,7 @@ pub const P95_TARGET_MS: u64 = 3_000_000;
 pub const NORMAL_PATH_TARGET_MS: u64 = 2_700_000;
 /// Below this many qualified samples no percentile is published.
 pub const MIN_PERCENTILE_SAMPLES: usize = 10;
-/// The selection rollup needs this many strict-cold samples.
+/// The aggregate rollup needs this many strict-cold samples.
 pub const MIN_COLD_SAMPLES: usize = 3;
 
 pub type EventId = String;
@@ -97,17 +98,8 @@ impl CohortKind {
     }
 }
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum SbxSelection {
-    MacOnly,
-    LinuxSelected,
-    Mixed,
-    #[default]
-    Unknown,
-}
+// Read-only compatibility type for schema-2 contexts.
+pub use super::legacy::SbxSelection;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
@@ -297,9 +289,12 @@ impl Binding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CohortKey {
     pub kind: CohortKind,
-    pub selection: SbxSelection,
+    /// Present only on historical schema-2 contexts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SbxSelection>,
     pub condition: Condition,
     pub requirement_set: String,
     pub environment_id: String,
@@ -309,7 +304,7 @@ impl Default for CohortKey {
     fn default() -> Self {
         CohortKey {
             kind: CohortKind::Unknown,
-            selection: SbxSelection::Unknown,
+            selection: None,
             condition: Condition::Unknown,
             requirement_set: REQUIREMENT_SET.into(),
             environment_id: "unknown".into(),
@@ -320,10 +315,14 @@ impl Default for CohortKey {
 impl CohortKey {
     pub fn id(&self) -> String {
         let s = |v: &dyn erased::Kebab| v.kebab();
+        let historical = self
+            .selection
+            .map(|selection| format!("{}/", s(&selection)))
+            .unwrap_or_default();
         format!(
-            "{}/{}/{}/{}/{}",
+            "{}/{}{}/{}/{}",
             s(&self.kind),
-            s(&self.selection),
+            historical,
             s(&self.condition),
             self.requirement_set,
             self.environment_id
@@ -490,7 +489,7 @@ impl EventInput {
     }
 }
 
-/// One persisted schema-2 line.
+/// One persisted schema-3 line (schema-2 is read only).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     pub schema: u32,
@@ -573,6 +572,7 @@ impl Diagnostic {
 
 /// Stable reason codes (design 3.1).
 pub mod reason {
+    pub const MIXED_REQUIREMENTS: &str = "mixed-historical-requirements";
     pub const DECISION_MISSING: &str = "decision-missing";
     pub const DECISION_CHANGED: &str = "decision-changed";
     pub const DECISION_AFTER_ADMISSION: &str = "decision-after-admission";
@@ -624,15 +624,12 @@ pub enum Shape {
     Interval,
 }
 
-/// The `release-current-v3` catalogue (design 2). Pair intervals by span ID.
-/// v3 (WI 0112) adds `admission.sbx-export` and rejects check events outside
-/// the pinned inventory; v2 ledgers stay historical under their own set.
+/// The reduced `release-current-v4` catalogue. Pair intervals by span ID.
 pub const CATALOGUE: &[(&str, Shape)] = &[
     // lifecycle
     ("decision", Shape::Instant),
     ("preparation", Shape::Interval),
     ("preflight.check", Shape::Interval),
-    ("preflight.repair", Shape::Interval),
     ("sample.context", Shape::Instant),
     ("invocation", Shape::Interval),
     ("invocation.attached", Shape::Instant),
@@ -640,7 +637,6 @@ pub const CATALOGUE: &[(&str, Shape)] = &[
     ("attempt.opened", Shape::Instant),
     ("attempt.pinned", Shape::Instant),
     ("admission", Shape::Interval),
-    ("admission.sbx-export", Shape::Interval),
     ("phase", Shape::Interval),
     ("attempt.stop", Shape::Instant),
     ("attempt.resumed", Shape::Instant),
@@ -693,7 +689,6 @@ pub const CATALOGUE: &[(&str, Shape)] = &[
     // seal, confirmation, publication
     ("seal.policy", Shape::Interval),
     ("seal.reauthenticate", Shape::Interval),
-    ("seal.sbx-identity", Shape::Interval),
     ("seal.generate", Shape::Interval),
     ("seal.hash", Shape::Interval),
     ("seal.draft-api", Shape::Interval),
@@ -786,7 +781,8 @@ mod tests {
             input: EventInput::instant("admission", "decision").datum("schema", 99),
         };
         let v = serde_json::to_value(&e).unwrap();
-        assert_eq!(v["schema"], 2);
+        assert_eq!(v["schema"], EVENT_SCHEMA);
+        assert!(v["context"].get("selection").is_none());
         assert_eq!(v["data"]["schema"], 99);
         assert_eq!(v["event"], "decision");
         let back: Event = serde_json::from_value(v).unwrap();

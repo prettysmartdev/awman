@@ -20,7 +20,7 @@ fn delivered_prompt_and_additional_directories_match_the_complete_mount_plan() {
     let p = plan(&f, WorkspaceAccess::ReadWrite);
     let engine = AgentEngine::new(
         Arc::new(OverlayEngine::new(&f.session).unwrap()),
-        Arc::new(Runtime::new(true)),
+        Arc::new(Runtime::new()),
     );
     let guidance = awman::data::context::project::project_context_guidance(
         awman::data::config::overlays::OverlayPermission::ReadWrite,
@@ -169,7 +169,7 @@ fn claude_trust_and_prompt_carriers_use_the_actual_plan_without_changing_host_se
         let p = plan(&f, access);
         let engine = AgentEngine::new(
             Arc::new(OverlayEngine::new(&f.session).unwrap()),
-            Arc::new(Runtime::new(true)),
+            Arc::new(Runtime::new()),
         )
         .with_read_only_workspace(access.is_read_only());
         let options = engine
@@ -222,7 +222,7 @@ fn native_trust_covers_every_repository_and_config_supports_atomic_replacement()
     let p = plan(&f, WorkspaceAccess::ReadWrite);
     let engine = AgentEngine::new(
         Arc::new(OverlayEngine::new(&f.session).unwrap()),
-        Arc::new(Runtime::new(true)),
+        Arc::new(Runtime::new()),
     );
     // A real selected setup skill, so each agent's skills are carried
     // nested inside its writable settings (an empty set stages no carrier).

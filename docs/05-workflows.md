@@ -249,7 +249,6 @@ Workflows can include optional `setup` and `teardown` sections to prepare the en
 
 All setup and teardown steps execute inside the project's **base container image** — the same isolated Docker container used for agent steps. Workflow commands run in fresh containers; host prerequisite operations include Git metadata probes, an explicitly requested local identity write, fixed `gh auth` commands, and token acquisition. Repository acquisition commands require exact-executable approval; globally configured acquisition commands use the operator's existing authorization and are listed in every report. Each step container is built with only that step's overlays and is removed as soon as the step finishes. In the TUI and an interactive CLI session, steps use an attached terminal, including Git operations that use a granted SSH key. Runs holding token grants use filtered, streamed output instead — see [Container execution model](#container-execution-model).
 
-Docker Sandboxes (`sbx`) cannot run setup or teardown containers. A workflow with a `setup` or `teardown` section is refused on that runtime before any worktree, image, credential or step is prepared.
 
 ### Workflow prerequisite checks
 

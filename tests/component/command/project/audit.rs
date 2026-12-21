@@ -425,7 +425,7 @@ async fn bootstrap_build_failure_is_a_launch_failure_and_nothing_is_launched() {
     let w = World::with_runtime(
         "command::project::audit::bootstrap_build_failure_is_a_launch_failure_and_nothing_is_launched",
         SetupSource::Project,
-        Recorder::new_for_tests(true, true),
+        Recorder::new_for_tests(true),
     );
     claude_dockerfile(&w);
     let mut frontend = Answers::default();
@@ -443,9 +443,9 @@ async fn bootstrap_build_failure_is_a_launch_failure_and_nothing_is_launched() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn primary_repo_projects_and_unsupported_runtimes_get_no_project_audit() {
+async fn primary_repo_projects_get_no_project_audit() {
     let w = World::new(
-        "command::project::audit::primary_repo_projects_and_unsupported_runtimes_get_no_project_audit",
+        "command::project::audit::primary_repo_projects_get_no_project_audit",
         SetupSource::PrimaryRepo,
     );
     let error = ProjectSetupCommand::new(flags(Some(true)), w.engines(), w.session())
@@ -482,20 +482,6 @@ async fn primary_repo_projects_and_unsupported_runtimes_get_no_project_audit() {
         let preview = ops.validate(&draft).preview.expect("valid draft");
         assert_eq!(preview.offer_refresh_audit, offered, "{source:?}");
     }
-
-    // A runtime that cannot mount the complete project layout is refused
-    // before anything is built.
-    let w = World::with_runtime(
-        "command::project::audit::primary_repo_projects_and_unsupported_runtimes_get_no_project_audit_sbx",
-        SetupSource::Project,
-        Recorder::new_for_tests(false, false),
-    );
-    let error = ProjectSetupCommand::new(flags(Some(true)), w.engines(), w.session())
-        .run_with_frontend(&mut Answers::default())
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), "project_runtime_unsupported");
-    assert!(w.runtime.builds.lock().unwrap().is_empty());
 }
 
 #[test]

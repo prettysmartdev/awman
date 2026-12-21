@@ -596,7 +596,6 @@ impl<'a> WorkflowAdmission<'a> {
         let preflight = |agent: &WorkflowAgent| match admitted.get(&agent.agent) {
             Some(definition) => crate::command::project::launch_plan::preflight_project_definition(
                 &plan,
-                &engine,
                 self.session,
                 &agent.agent,
                 &definition,
@@ -664,7 +663,6 @@ impl<'a> WorkflowAdmission<'a> {
         }
         crate::command::commands::workspace_access::require_runtime_hosts(
             self.session,
-            self.flags.worktree,
             if workflow.is_some_and(|w| {
                 w.setup.is_empty()
                     && w.teardown.is_empty()
@@ -679,13 +677,6 @@ impl<'a> WorkflowAdmission<'a> {
         let Some(workflow) = workflow else {
             return Ok(());
         };
-        if (!workflow.setup.is_empty() || !workflow.teardown.is_empty())
-            && runtime.capabilities().kit_declarative
-        {
-            return Err(CommandError::WorkflowPhasesUnsupported {
-                runtime: runtime.display_name().into(),
-            });
-        }
         crate::command::commands::workspace_access::check_workflow_access(
             workflow,
             self.access.command(),
@@ -813,7 +804,6 @@ impl<'a> WorkflowAdmission<'a> {
                 Some(definition) => {
                     crate::command::project::launch_plan::preflight_project_definition(
                         &plan,
-                        &engine,
                         self.session,
                         &agent,
                         &definition,
@@ -880,7 +870,6 @@ impl<'a> WorkflowAdmission<'a> {
                         a.model_requested,
                     ),
                     &resolved,
-                    engine,
                 )?;
                 if let Some(name) = &a.settings_profile {
                     settings_profile::admit(
@@ -892,7 +881,6 @@ impl<'a> WorkflowAdmission<'a> {
                         },
                         &Default::default(),
                         &resolved,
-                        self.engines.runtime.as_ref(),
                     )?;
                 }
                 admitted = Some(resolved);
@@ -968,7 +956,6 @@ pub(crate) fn workflow_agent_policy(
             model_requested,
         ),
         definition,
-        &engines.agent_engine,
     )
 }
 

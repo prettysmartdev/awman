@@ -3,15 +3,16 @@
 ## Status
 
 **Real decision-to-verified-publication p50 and p95 are UNMEASURED (n=0).** No
-current-path sample has been collected, for either SBX selection, from
-production or from a disposable rehearsal repository.
+sample has been collected for the current requirement set (`release-current-v4`:
+four assets, four mandatory native checks), from production or from a
+disposable rehearsal repository. Earlier measurements and ledgers that carried
+Docker Sandboxes checks are [legacy](#legacy-measurements) and never count
+towards a current percentile.
 
-| Cohort | SBX selection | Qualified samples (n) | p50 | p95 |
+| Cohort | Requirement set | Qualified samples (n) | p50 | p95 |
 |---|---|---:|---|---|
-| `production` | `mac-only` | 0 | UNMEASURED | UNMEASURED |
-| `production` | `linux-selected` | 0 | UNMEASURED | UNMEASURED |
-| `rehearsal-repo` | `mac-only` | 0 | UNMEASURED | UNMEASURED |
-| `rehearsal-repo` | `linux-selected` | 0 | UNMEASURED | UNMEASURED |
+| `production` | `release-current-v4` | 0 | UNMEASURED | UNMEASURED |
+| `rehearsal-repo` | `release-current-v4` | 0 | UNMEASURED | UNMEASURED |
 
 No `prepublication` (`REHEARSE=1`) sample has been collected either. What exists
 is:
@@ -26,17 +27,19 @@ None of these is a pass of the publication-time objective. Fault-world runs and
 synthetic test traces exercise the timing tooling but never count as real
 samples.
 
-The release-reliability changes (bounded exercised admission, targeted builder
-repair, the readiness cache, native staging with blob reuse, durable decision
-identity and unacquired-runner classification) have **no measured production
-effect**: no authenticated selected Mac and Linux pair has run them, so there is
-no new decision-to-verified-publication duration, no kit-size before and after,
-no upload throughput and no exercise duration. Their retained fault-world
+The release-reliability changes (bounded exercised admission, the readiness
+cache, native staging with blob reuse, durable decision identity,
+unacquired-runner classification and the removal of the Docker Sandboxes checks
+from the required inventory) have **no measured production effect**: no
+authenticated Mac and Linux pair has run the current inventory, so there is no
+new decision-to-verified-publication duration, no kit-size before and after, no
+upload throughput and no exercise duration. Removing checks does not by itself
+show a saving: any estimate of one is ESTIMATED until measured. Their retained fault-world
 reports prove orchestration properties only (modelled virtual time, measured
 driver overhead) and must never be presented as publication timing or as an
 improvement. The next measurement is a normal controller prepublication
-rehearsal on the selected hosts that retains staging, collection, export and
-cleanup evidence and the actual kit sizes.
+rehearsal on the real hosts that retains staging, collection and cleanup
+evidence and the actual kit sizes.
 
 Timing figures in this document carry one of four labels. Objectives, sample
 thresholds, tolerances and deadlines are rules, not observations.
@@ -99,7 +102,7 @@ added together.
 | `preparation_ms` | Decision to first admission start. Includes any controller bootstrap before admission. |
 | `decision_to_first_invocation_ms` | Decision to the first controller start |
 | `controller_bootstrap_ms` | First controller start to first admission start |
-| `admission_ms` | The first admission (preflight) interval: source admission, then the shared exercised checks. Each exercised check is a `preflight.check` interval and a repair a `preflight.repair` interval inside it; a cache hit is a labelled lookup, not a measured exercise. Doctor runs are not in any ledger. |
+| `admission_ms` | The first admission (preflight) interval: source admission, then the shared exercised checks. Each exercised check is a `preflight.check` interval inside it; a cache hit is a labelled lookup, not a measured exercise. Doctor runs are not in any ledger. |
 | `active_controller_ms` | Time controller processes were alive before the finish, including waiting; not CPU time |
 | `full_invocations_ms` | The same, including work after the finish |
 | `confirmation_wait_ms` | Time the confirmation prompt was open before the finish |
@@ -118,8 +121,8 @@ Each lineage gets an outcome (`verified`, `prepublication`, `failed`,
 `blocked`, `interrupted`, `superseded`, `running`, `historical` or `unknown`)
 and, separately, a breakdown verdict with reason codes.
 
-- **COMPLETE**: the pinned inventory (four assets, four native kits, five or six
-  real-host checks, six sealed files) and every boundary required on the path
+- **COMPLETE**: the pinned inventory (four assets, four native kits, the four
+  native checks, six sealed files) and every boundary required on the path
   taken are present and closed, retained work links back to its original
   timings, and a loss-free ledger checkpoint follows the finish.
 - **INCOMPLETE**: something required is missing, for example a missing event or
@@ -134,17 +137,16 @@ release result, evidence check, recovery or exit code.
 
 A sample enters a percentile only when **all** of these hold: outcome
 `verified`; breakdown COMPLETE; a single decision time no later than admission;
-cohort kind `production` or `rehearsal-repo`; condition `cold` or `warm`; SBX
-selection `mac-only` or `linux-selected`; the current requirement set
-(`release-current-v3`); and no modelled timings. COMPLETE alone is therefore not
-enough: a COMPLETE sample with no declared cold/warm condition is not eligible.
+cohort kind `production` or `rehearsal-repo`; condition `cold` or `warm`; the
+current requirement set (`release-current-v4`); and no modelled timings.
+COMPLETE alone is therefore not enough: a COMPLETE sample with no declared
+cold/warm condition is not eligible.
 
-Under `release-current-v3` a Linux-selected breakdown also needs a closed,
-successful `admission.sbx-export` interval for `sbx.linux-x64` inside an
-admission interval, and no trace may contain a check outside its pinned
-inventory. Ledgers recorded under `release-current-v2` or earlier stay
-historical under their own requirement set, in either selection: they are never
-upgraded, relabelled or pooled with v3 samples.
+Under `release-current-v4` the active inventory has exactly the four native
+checks, with no check dependencies, and no trace may contain a check outside it.
+Ledgers recorded under `release-current-v3` or earlier stay historical under
+their own requirement set and selection: they are never upgraded, relabelled or
+pooled with current samples (see [Legacy measurements](#legacy-measurements)).
 
 A hard-killed invocation leaves the breakdown INCOMPLETE even if a resume goes
 on to verify the release. That lineage stays in the verified count and in the
@@ -171,8 +173,7 @@ to the finish. It is not a prediction of a faster schedule.
    work; for each asset, dispatch, then the produce job, then the validate job,
    then artifact download and authentication, then release of its inputs; CI
    jobs; for each real-host check, its inputs, the previous occupant of its host
-   slot (two per host), and Docker before Linux SBX; then all hosted evidence and
-   selected checks, seal, confirmation, publication, verification and receipt.
+   slot (two per host); then all hosted evidence and the four checks, seal, confirmation, publication, verification and receipt.
 2. Parallel work contributes its longest branch. Parallel durations are never
    summed.
 3. A wait is not added on top of the work that caused it: the path follows the
@@ -194,8 +195,8 @@ Limits on attribution:
   and run attempt, shown with ±1 s API resolution on each edge), not GitHub
   scheduler enqueue times. A job a rerun did not re-execute is recorded as
   carried over from its own attempt, and a skipped job claims no time.
-- Seal re-authentication is timed in three groups (SBX results, hosted records,
-  native results), not per record.
+- Seal re-authentication is timed in two groups (hosted records, native
+  results), not per record.
 - Host slot accounting identifies a host as the Mac (`local`) or the Linux host
   (`ssh`).
 - The confirmation mode is recorded on the `confirm.prompt` interval as
@@ -206,8 +207,9 @@ Limits on attribution:
 
 ## Cohorts, percentiles and acceptance
 
-A strict cohort is: kind × SBX selection × condition × requirement set ×
-environment label. Cohorts are never pooled.
+A strict current cohort is: kind × condition × requirement set × environment
+label. Cohorts are never pooled. Historical schema-2 cohorts additionally keep
+their original selection.
 
 | Kind | Source | Can publish percentiles |
 |---|---|---|
@@ -226,9 +228,11 @@ Percentiles are nearest rank, `x[ceil(p*N) - 1]` of the sorted eligible
 samples p50 and p95 are empty and the status is UNMEASURED. At N=10 the p95 is
 the maximum; prefer 20 or more.
 
-A **selection rollup** combines only the strict cold and warm cohorts of one
-kind, SBX selection, requirement set and environment, and lists the cohorts it
-combined. It is where acceptance is judged:
+A **rollup** combines only the strict cold and warm cohorts of one kind,
+requirement set and environment, and lists the cohorts it combined. It needs at
+least 3 eligible cold samples before it exposes a p50 or p95. It is where
+acceptance is judged. The JSON keeps current `rollups` apart from
+`historical_selection_rollups`, which are never merged:
 
 | Check | Rule |
 |---|---|
@@ -251,9 +255,28 @@ readable samples are still shown, but no acceptance target reads PASS. The
 JSON output (`--json`) gives input and diagnostic paths relative to the
 `--ledger` root, so it can be attached without exposing host paths.
 
-An attempt refused at admission is its own lineage with no frozen SBX selection.
-It appears in a strict cohort with selection `unknown` but in **no selection
-rollup**, so list those refusals beside the rollups.
+An attempt refused at admission is its own lineage with no frozen Linux
+destination. List those refusals beside the rollups.
+
+A lineage that spans requirement sets (for example a decision recorded by an
+older helper, or a successor of a legacy attempt) is `mixed/historical` with
+reason `mixed-historical-requirements`. It is excluded from current rollups and
+percentiles; its decision, original attempt contexts and archived history stay
+visible.
+
+## Legacy measurements
+
+Ledgers written before the Docker Sandboxes checks were removed from the
+required inventory (event schema 2 under `release-current-v2`/`-v3`, and
+pre-schema lines) remain readable and keep their original requirement set and
+selection (`mac-only` or `linux-selected`). The current report labels them
+historical, never rewrites them, never invents a finish for them and never
+counts them in a current cohort, rollup or percentile. Current recorders refuse
+to append to a historical or future ledger. Their SBX obligations, hosts and
+export timing are printed only for those historical selections. The current
+timing wire is event schema 3 and the JSON analysis is schema 2.
+
+
 
 ## Historical reference: v0.14.0, pre-gate, n=1
 
@@ -320,7 +343,7 @@ values in this table are **ESTIMATED**.
 | Preflight, service probes and required pinned-input downloads | 2.5 min |
 | Dispatch and cumulative critical-path queue waits | 4 min |
 | Longest parallel hosted chain: cold asset and kit builds (two kits for two assets), signing, smoke and transfer | 20 min |
-| Native and SBX tail extending past the hosted chain, including SSH and result collection | 10 min |
+| Native tail extending past the hosted chain, including SSH and result collection | 10 min |
 | Seal and draft reconciliation | 3 min |
 | Routine operator confirmation | 2 min |
 | Land, tag and publish | 1 min |
@@ -332,12 +355,10 @@ the v0.14.0 macOS chain took 44m08s (SOURCE-OBSERVED) with only one native kit.
 Treat the allocation as unvalidated.
 
 The checks on real hosts are ESTIMATED at about 12 minutes per host from the
-moment its asset arrives (two at a time per host, Linux SBX after the Docker
-smoke; Apple and Docker about 2 to 4 minutes each, SBX about 4 to 9 minutes with
-a cold template pull). They can start before the slowest hosted item finishes, so
+moment its asset arrives (two at a time per host; Apple and Docker about 2 to 4
+minutes each). They can start before the slowest hosted item finishes, so
 the allocation adds 4 ESTIMATED minutes to the critical native tail. Their
-enforced deadlines (780 seconds per Apple or Docker check at the controller,
-1080 seconds per SBX host; see
+enforced deadlines (780 seconds per Apple or Docker check at the controller; see
 [release.md](release.md#scheduling-and-deadlines)) are configured ceilings, not
 durations: slow checks can miss the hour while still passing.
 
@@ -358,10 +379,10 @@ choosing work, also **ESTIMATED**: nothing shows that any line is achievable.
 |---|---:|---:|
 | Preparation and routine review | 8 min | 6 min |
 | Controller bootstrap | 3 min | 2 min |
-| Preflight, probes (with any Linux export exercise) and pinned inputs | 2.5 min | 2.5 min |
+| Preflight, probes and pinned inputs | 2.5 min | 2.5 min |
 | Dispatch and queue waits | 4 min | 3 min |
 | Longest hosted chain | 20 min | 18 min |
-| Native and SBX tail | 10 min | 7 min |
+| Native tail | 10 min | 7 min |
 | Seal and draft reconciliation | 3 min | 2.5 min |
 | Operator confirmation | 2 min | 1 min |
 | Land, tag and publish | 1 min | 1 min |
@@ -383,7 +404,7 @@ excluding Cargo startup, report writing, GitHub and runner work, real SSH and
 native work, host recovery and human pauses. Resume driver wall time covers only
 the resumed invocations. The virtual critical path is ESTIMATED: it comes from
 scripted durations. These runs were made in one Linux container, before the
-Apple Containers, Docker and SBX smokes and the timing ledger were added. They
+Apple Containers and Docker smokes and the timing ledger were added. They
 do not measure release latency. Percentiles are nearest rank over the stated
 runs.
 
@@ -416,8 +437,10 @@ the seal and tag.
 The suite also contains runtime-smoke scenarios (names starting `runtime-`). One
 `make release-rehearse REPEAT=1` run in a Linux arm64 container passed all 70
 scenarios then registered (MEASURED count), one run each. That is behavioural
-evidence only: single runs are not a distribution, and the fake Apple, Docker and
-SBX results complete immediately.
+evidence only: single runs are not a distribution, and the fake Apple and
+Docker results complete immediately. A later run of the current inventory passed
+all 50 fault-world scenarios once each; its virtual durations are modelled and
+are not publication timing.
 
 ## Collecting real samples
 
@@ -432,13 +455,11 @@ workflow configuration inside one.
 
 Collect each row separately. "Cold" counts are part of the total.
 
-| Track | SBX selection | Samples | Of which cold | Gives p50/p95 |
-|---|---|---|---|---|
-| `REHEARSE=1` (prepublication) | `mac-only` | at least 10, prefer 20 | at least 3 | No; profiling only |
-| `REHEARSE=1` (prepublication) | `linux-selected` | at least 10, prefer 20 | at least 3 | No; profiling only |
-| `REHEARSAL_REPO` (rehearsal-repo) | `mac-only` | at least 10, prefer 20 | at least 3 | Yes, for the disposable repository |
-| `REHEARSAL_REPO` (rehearsal-repo) | `linux-selected` | at least 10, prefer 20 | at least 3 | Yes, for the disposable repository |
-| Production releases | each selection | as released, same thresholds | at least 3 | Yes; the only production evidence |
+| Track | Samples | Of which cold | Gives p50/p95 |
+|---|---|---|---|
+| `REHEARSE=1` (prepublication) | at least 10, prefer 20 | at least 3 | No; profiling only |
+| `REHEARSAL_REPO` (rehearsal-repo) | at least 10, prefer 20 | at least 3 | Yes, for the disposable repository |
+| Production releases | as released, same thresholds | at least 3 | Yes; the only production evidence |
 
 Aim for the stated number of *eligible* samples: incomplete and failed runs do
 not count towards it, and are not discarded.
@@ -457,17 +478,13 @@ ARCHIVE="$HOME/awman-release-timing"
 mkdir -p -m 700 "$ARCHIVE/samples"
 ```
 
-Choose one SBX selection for the series ([rules](release.md#sbx-host-selection)).
-The commands below give a Mac-only and a Linux-selected form: they are
-alternatives, so run only the one for this series.
+The Linux host is the explicit `LINUX_HOST` or the saved value; both give the
+same four checks ([rules](release.md#linux-host-and-resume)). Keep the same host
+for a series and pass the same `LINUX_HOST` (or none) on every invocation of a
+sample.
 
 ```sh
-# mac-only: save the KVM/Docker host, and never set or export LINUX_HOST
 git config --local awman.release.linuxHost user@linux-host
-unset LINUX_HOST
-
-# linux-selected: pass LINUX_HOST=user@linux-host on every `make release`
-# invocation of the sample, including resumes and SUPERSEDE=1
 ```
 
 ### 2. Declare the condition before every sample
@@ -527,10 +544,7 @@ contains `origin/main` is enough.
 
 ```sh
 git commit --allow-empty -m "release timing sample"
-# EITHER mac-only:
 make release REHEARSE=1 DECIDED_AT="$DECIDED_AT"
-# OR linux-selected:
-make release REHEARSE=1 DECIDED_AT="$DECIDED_AT" LINUX_HOST=user@linux-host
 make release-status VERSION=vX.Y.Z REHEARSE=1
 ```
 
@@ -539,7 +553,7 @@ is over, whether it succeeded or not, **archive it before abandoning**:
 `release-abandon` deletes the attempt directory and its ledger.
 
 ```sh
-SAMPLE="$ARCHIVE/samples/pre-mac-01"        # a new name per sample
+SAMPLE="$ARCHIVE/samples/pre-01"        # a new name per sample
 mkdir -p "$SAMPLE"
 cp -R "$STATE/rehearsal-vX.Y.Z" "$STATE/timing-invocations" "$SAMPLE/"
 make release-abandon VERSION=vX.Y.Z REHEARSE=1
@@ -577,13 +591,10 @@ For each sample, take `DECIDED_AT`, then prepare and commit a **new version**
 be abandoned, so a version gives one sample.
 
 ```sh
-# EITHER mac-only:
 make release REHEARSAL_REPO=<owner/repo> DECIDED_AT="$DECIDED_AT"
-# OR linux-selected:
-make release REHEARSAL_REPO=<owner/repo> DECIDED_AT="$DECIDED_AT" LINUX_HOST=user@linux-host
 make release-status VERSION=vX.Y.Z REHEARSAL_REPO=<owner/repo>
 
-SAMPLE="$ARCHIVE/samples/repo-mac-01"
+SAMPLE="$ARCHIVE/samples/repo-01"
 mkdir -p "$SAMPLE"
 cp -R "$STATE/disposable-vX.Y.Z" "$STATE/timing-invocations" "$SAMPLE/"
 ```
@@ -610,8 +621,9 @@ make -s release-timings LEDGER="$ARCHIVE/samples" JSON=1 > "$ARCHIVE/report.json
 cargo xtask release timings --ledger "$ARCHIVE/samples" --ledger /other/state-or-ledger
 ```
 
-The text output lists each sample and the strict cohorts. **Selection rollups and
-the acceptance verdicts for them are only in the JSON** (`selection_rollups`);
+The text output lists each sample and the strict cohorts. **Rollups and
+the acceptance verdicts for them are only in the JSON** (`rollups`, with
+`historical_selection_rollups` kept apart);
 per-job, kit, check, seal, queue and recovery detail is in
 `samples[].components`. Keep the command output, the JSON report, GitHub run IDs,
 seal and receipt digests, and notes on pauses and faults with the archive. Keep
@@ -629,7 +641,7 @@ in their own table, labelled as such.
 ### Real-host check record
 
 Per-check times come from the `check` intervals in the report; the `started` and
-`finished` fields of each native `result.json` and SBX `report.json` corroborate
+`finished` fields of each native `result.json` corroborate
 them. Confirm after each sample that no owned object remains on either host.
 
 | Check | Cold wall time | Warm wall time | Samples |
@@ -638,14 +650,11 @@ them. Confirm after each sample that no owned object remains on either host.
 | `native.macos-arm64-apple` | UNMEASURED | UNMEASURED | 0 |
 | `native.linux-x64` | UNMEASURED | UNMEASURED | 0 |
 | `native.linux-x64-docker` | UNMEASURED | UNMEASURED | 0 |
-| `sbx.macos-arm64` | UNMEASURED | UNMEASURED | 0 |
-| `sbx.linux-x64` | UNMEASURED | UNMEASURED | 0 |
-| Linux export exercise (admission, Linux-selected only) | UNMEASURED | UNMEASURED | 0 |
-| Other admission exercises: `mac.apple.lifecycle`, `linux.kvm.access`, `*.sbx.kit-build` (and a repair, if one ran) | UNMEASURED | UNMEASURED | 0 |
+| Other admission exercises: `mac.apple.lifecycle`, `linux.kvm.access` | UNMEASURED | UNMEASURED | 0 |
 | Native staging: kit and asset upload bytes, sent bytes and wait, cache reuse, collection delay | UNMEASURED | UNMEASURED | 0 |
 | Kit archive bytes before and after the minimal-kit change (v0.15.0 reference ~486 MB) | UNMEASURED | UNMEASURED | 0 |
 | Upload of the largest asset, against the 900 s deadline | UNMEASURED | UNMEASURED | 0 |
-| Added time after the hosted chain (Mac only / with Linux SBX) | UNMEASURED | UNMEASURED | 0 |
+| Added time after the hosted chain | UNMEASURED | UNMEASURED | 0 |
 | Added hosted time for the two extra kits | UNMEASURED | UNMEASURED | 0 |
 
 ## Optimization backlog
@@ -656,10 +665,10 @@ over-hour runs, and a review.
 
 | Measure first | Evidence required | Decision it unlocks |
 |---|---|---|
-| Both produce-to-validate chains, especially macOS and Linux amd64 | Complete-path job and step timings, queues, both kits' costs, payload fetch and verify, runner install, signing, kit pack, attestation and checkpoint transfers, split by cold/warm and selection | Which part is the actual bottleneck; the historical macOS dominance is not assumed |
+| Both produce-to-validate chains, especially macOS and Linux amd64 | Complete-path job and step timings, queues, both kits' costs, payload fetch and verify, runner install, signing, kit pack, attestation and checkpoint transfers, split by cold/warm | Which part is the actual bottleneck; the historical macOS dominance is not assumed |
 | Repeated compilation in produce, runner install and kit generation | Cargo timings for each invocation with identical pinned compiler, features and targets; byte and provenance comparison | Whether compatible intermediate output can be reused. Any dependency cache needs a release and security-spec trust review, trusted-input scoping and exact final-byte attestation. |
 | Validate queue time against execution | Per-job source timestamps, runner labels and congestion, checkpoint and rerun histories | Same-job validation or another queue reduction, only after measured savings, keeping independent exact-byte provenance, smoke and durable reruns |
-| Host tail for both SBX selections | Input release, every fixture, kit and asset transfer, slot waits, Docker dependency waits, readiness, run and cleanup | Transfer reuse or scheduling changes that keep host capacity, ownership, cleanup, recovery and mandatory Mac and selected Linux SBX |
+| Host tail for the four native checks | Input release, every fixture, kit and asset transfer, slot waits, readiness, run and cleanup | Transfer reuse or scheduling changes that keep host capacity, ownership, cleanup, recovery and all four mandatory checks |
 | Seal and finalization | Evidence rechecks, six local hashes, draft API calls, each upload and readback with method and bytes, anonymous download, hash and attestation | Whether compute, API or transfer dominates before deduplicating or overlapping work; any change needs lost-response, partial-upload, conflict and resume proof |
 | Confirmation and preparation | Declared decision, first admission, prompt open and answer, pauses, interactive or `YES=1` | Better preparation and visibility, without removing the publication decision or excluding human wait from the objective |
 
@@ -667,7 +676,7 @@ over-hour runs, and a review.
 
 - The current path has no timed real GitHub dispatch, artifact or attestation
   transfer, draft upload, anonymous download, Mac boot, SSH transport, Linux KVM
-  boot, Apple Containers, Docker or SBX check, or operator confirmation. The
+  boot, Apple Containers or Docker check, or operator confirmation. The
   v0.14.0 reference covers an older path.
 - `make release REHEARSE=1` stops before publication and cannot produce an
   end-to-end sample. `REHEARSAL_REPO` can, but has been exercised only against
@@ -684,7 +693,7 @@ over-hour runs, and a review.
   `component-security`, `component-parity-builtin` and `boundary-offline` checks,
   the release contract, the exact-asset switch smoke, native
   offline session boot on the shipped Mac and Linux assets, and the mount and
-  ownership audits of the Apple Containers, Docker and SBX smokes. This preserves
+  ownership audits of the Apple Containers and Docker smokes. This preserves
   the agent-host isolation requirement; it does not replace the moved per-agent
   guest strategy coverage or the runtime boundary suites.
 - Host-loss and interruption tests use fake hosts and a virtual clock. They check

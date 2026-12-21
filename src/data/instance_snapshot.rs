@@ -2,7 +2,6 @@
 use crate::data::{
     acp_protocol::{PermissionRequest, SessionUpdate},
     annotations::Annotations,
-    config::RuntimeIsolation,
     dialog::DialogRequest,
     frontend_protocol::{FrontendKindWire, FrontendRole, TabKindWire, ViewScope},
     ids::*,
@@ -321,8 +320,9 @@ pub struct SlotSnapshot {
     pub stuck: bool,
     pub countdown_kind: CountdownKind,
     pub yolo: Option<YoloState>,
-    /// Compatibility output derived from `launch` (older viewers require
-    /// it). Never read: `false` cannot tell Docker, Apple and builtin apart.
+    /// Compatibility output for older viewers, which require it. Always
+    /// written `false` (no supported runtime is sandboxed) and never read:
+    /// a received `true` from an older peer is not evidence of a runtime.
     #[serde(default)]
     pub sandboxed: bool,
     /// Compatibility output derived from `launch`.
@@ -367,7 +367,8 @@ impl SlotSnapshot {
             stuck: false,
             countdown_kind: CountdownKind::default(),
             yolo: None,
-            sandboxed: facts.isolation() == Some(RuntimeIsolation::Sandboxed),
+            // No supported runtime is sandboxed; older viewers still read it.
+            sandboxed: false,
             phase_step_title,
             dormant,
             launch: Some(launch),

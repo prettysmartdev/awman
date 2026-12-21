@@ -249,7 +249,6 @@ pub(crate) async fn prepare_task_images(
     let project_tag = crate::data::image_tags::project_image_tag(&root);
     let runtime = engines.runtime.clone();
     match runtime.capabilities().image_acquisition {
-        ImageAcquisition::Kit => Ok(None),
         ImageAcquisition::Import => {
             // The task's own `Dockerfile.dev` is the project recipe here too,
             // never `runtime.dockerfile` from session configuration.

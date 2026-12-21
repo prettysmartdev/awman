@@ -16,6 +16,7 @@ pub mod forge;
 pub mod forge_dir;
 mod gh;
 pub mod journal;
+mod legacy;
 pub mod native;
 mod phases;
 pub mod plan;
@@ -24,8 +25,6 @@ mod produce;
 mod progress;
 mod rehearse;
 pub mod run;
-pub(crate) mod runtime_smoke;
-pub(crate) mod sbx;
 mod status;
 pub mod timing;
 #[path = "timing/report.rs"]
@@ -44,15 +43,13 @@ usage: cargo xtask release <subcommand> [args]
       [--takeover OWNER] [--rehearse]
       [--decided-at RFC3339] [--rehearsal-repo OWNER/REPO]
                                            start or resume a release (make release);
-                                           explicit --linux-host / LINUX_HOST selects Linux SBX;
-                                           saved awman.release.linuxHost serves KVM/Docker only;
+                                           --linux-host overrides the saved KVM/Docker host;
                                            the hour target counts from --decided-at;
                                            --rehearsal-repo: complete rehearsal in an
                                            allowlisted disposable repository
   doctor [--version vX.Y.Z] [--linux-host user@host] [--rehearse]
-      [--exercise] [--repair]              default: read-only inspection, operations NOT EXERCISED;
+      [--exercise]              default: read-only inspection, operations NOT EXERCISED;
                                           --exercise: bounded owned operations and verified cleanup;
-                                          --repair requires --exercise: scoped routine recovery;
                                           no dispatch, push or publication (make release-doctor)
   decide --version vX.Y.Z [--decided-at RFC3339]
                                            record decision before preparing versions/notes/docs
@@ -140,7 +137,6 @@ fn production_world(yes: bool, interrupted: Arc<AtomicBool>) -> anyhow::Result<w
         interrupted,
         poll_seconds: 30,
         production: true,
-        sbx_transport: Some(world::SbxTransport::production()),
     })
 }
 
@@ -169,6 +165,17 @@ fn explicit_linux_host(argument: Option<String>, environment: Option<String>) ->
 }
 
 pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
+    if args
+        .iter()
+        .any(|a| a == "--repair" || a.starts_with("--repair="))
+        || std::env::var("REPAIR").as_deref() == Ok("1")
+    {
+        return Ok(error::Stop::new(
+            "usage",
+            "REPAIR=1 and --repair were removed with the SBX kit builder",
+        )
+        .report());
+    }
     let Some((subcommand, rest)) = args.split_first() else {
         eprint!("{USAGE}");
         return Ok(ExitCode::from(2));
@@ -202,13 +209,9 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
                 ),
                 rehearse: a.flag("--rehearse"),
                 exercise: a.flag("--exercise"),
-                repair: a.flag("--repair"),
                 canonical_repo: None,
             };
             // Validate all doctor flags before constructing a world or touching state.
-            if let Err(s) = preflight::doctor::validate(opts.exercise, opts.repair) {
-                return Ok(s.report());
-            }
             let world_dir = a.value("--world")?;
             let state = a.value("--state")?;
             if let Err(e) = a.done() {
@@ -335,16 +338,19 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
                 (false, true) => "disposable",
                 _ => "production",
             };
+            if !util::valid_version(&version) {
+                return Ok(error::Stop::new("usage", "VERSION must be vX.Y.Z").report());
+            }
             let dir = root.join(run::state_dir_name(&version, mode));
             let w = match &world_dir {
                 Some(d) => Some(forge_dir::world(Path::new(d), interrupt_flag())),
                 None => production_world(false, interrupt_flag()).ok(),
             };
             if subcommand == "status" {
-                return status::show(&dir, w.as_ref());
+                return status::show(&dir, w.as_ref(), &version, mode);
             }
             let w = w.ok_or_else(|| anyhow::anyhow!("abandon needs GitHub access"))?;
-            Ok(report(abandon::abandon(&w, &dir)))
+            Ok(report(abandon::abandon(&w, &dir, &version, mode)))
         }
         "rehearse" => rehearse::run(rest),
         "world-seed" => {

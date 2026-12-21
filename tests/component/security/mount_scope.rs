@@ -204,7 +204,6 @@ mod authority {
     use awman::engine::agent::AgentEngine;
     use awman::engine::agent_runtime::{
         execution::AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-        ResolvedAgentOptions,
     };
     use awman::engine::auth::AuthEngine;
     use awman::engine::error::EngineError;
@@ -239,7 +238,7 @@ mod authority {
 
     impl AgentRuntimeEngine for Recorder {
         fn protected_git_view(&self) -> bool {
-            self.capabilities().arbitrary_host_mounts
+            true
         }
         fn probe_agent_cli_version(
             &self,
@@ -270,14 +269,6 @@ mod authority {
         {
             let _ = env;
             self.import_image_cancellable(request, sink, cancel)
-        }
-        fn ready_agent(
-            &self,
-            _: &str,
-            _: awman::engine::agent_runtime::ReadyAgentOptions,
-            _: &mut dyn awman::data::message::UserMessageSink,
-        ) -> Result<(), EngineError> {
-            Ok(())
         }
         fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
             Ok(true)
@@ -321,11 +312,8 @@ mod authority {
         }
         fn build(
             &self,
-            options: ResolvedAgentOptions,
+            options: awman::engine::container::options::ResolvedContainerOptions,
         ) -> Result<Box<dyn AgentInstance>, EngineError> {
-            let ResolvedAgentOptions::Container(options) = options else {
-                panic!("the journey uses the container paradigm");
-            };
             self.launches.lock().unwrap().push(
                 options
                     .overlays
@@ -372,12 +360,8 @@ mod authority {
             let env = crate::support::env_snapshot(s);
             let runtime = Arc::new(Recorder {
                 caps: Some(Capabilities {
-                    arbitrary_host_mounts: true,
-                    kit_declarative: false,
-                    has_image_store: true,
                     image_acquisition: ImageAcquisition::Build,
                     per_launch_vm_settings: false,
-                    reports_resource_stats: false,
                 }),
                 launches: Default::default(),
                 during_preparation: Default::default(),
@@ -391,7 +375,6 @@ mod authority {
                 // No container runtime: setup stops at its ready stage, after
                 // the session is opened and its authority persisted.
                 container_runtime: None,
-                sandbox_runtime: None,
                 git_engine: Arc::new(GitEngine::with_env(env.clone())),
                 overlay_engine: overlay.clone(),
                 auth_engine: Arc::new(AuthEngine::with_paths(

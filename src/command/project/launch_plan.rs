@@ -30,14 +30,6 @@ fn invalid(e: impl std::fmt::Display) -> CommandError {
         reason: e.to_string(),
     }
 }
-fn capable(runtime: &dyn AgentRuntimeEngine) -> Result<(), CommandError> {
-    if !runtime.capabilities().project_workspace() {
-        return Err(CommandError::ProjectRuntimeUnsupported {
-            runtime: runtime.display_name().into(),
-        });
-    }
-    Ok(())
-}
 pub fn resolve_launch_plan(
     session: &Session,
     runtime: &dyn AgentRuntimeEngine,
@@ -47,7 +39,6 @@ pub fn resolve_launch_plan(
     if session.project_membership().is_none() {
         return Ok(None);
     }
-    capable(runtime)?;
     let pin = session.project().ok_or(CommandError::ProjectPlanMissing)?;
     if session.project_membership() != Some(&pin.membership()) {
         return Err(invalid("session membership differs from pin"));
@@ -141,7 +132,6 @@ pub fn reverify_launch_plan(
     runtime: &dyn AgentRuntimeEngine,
     git: &GitEngine,
 ) -> Result<(), CommandError> {
-    capable(runtime)?;
     plan.verify_sources().map_err(invalid)?;
     crate::engine::container::options::protected_git::require_view_support(
         &plan.git_plans(),
@@ -165,22 +155,19 @@ pub fn preflight_project_agent(
     agent: &AgentName,
     launch_mode: LaunchMode,
 ) -> Result<(), CommandError> {
-    capable(engine.runtime().as_ref())?;
     let def = engine.resolve_definition(session, agent)?;
-    preflight_project_definition(plan, engine, session, agent, &def, launch_mode)
+    preflight_project_definition(plan, session, agent, &def, launch_mode)
 }
 
 /// [`preflight_project_agent`] for a caller that already admitted the
 /// agent's `definition`: the definition is never resolved again by name.
 pub fn preflight_project_definition(
     plan: &ResolvedProjectWorkspace,
-    engine: &AgentEngine,
     session: &Session,
     agent: &AgentName,
     def: &ResolvedAgent,
     launch_mode: LaunchMode,
 ) -> Result<(), CommandError> {
-    capable(engine.runtime().as_ref())?;
     if session.project() != Some(plan.pin())
         || session.effective_config().project_revision() != Some(plan.config_revision())
         || session.effective_config().setup_source() != Some(plan.setup_source())
@@ -228,7 +215,7 @@ pub fn admit_launch_plan_for(
     let plan = resolve_launch_plan(session, engine.runtime().as_ref(), git, request)?;
     match (&plan, agent, definition) {
         (Some(plan), Some(agent), Some(def)) => {
-            preflight_project_definition(plan, engine, session, agent, def, launch_mode)?
+            preflight_project_definition(plan, session, agent, def, launch_mode)?
         }
         (Some(plan), Some(agent), None) => {
             preflight_project_agent(plan, engine, session, agent, launch_mode)?

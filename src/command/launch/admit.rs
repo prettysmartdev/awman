@@ -208,12 +208,7 @@ pub(crate) async fn admit(
         &intent.flags.profile,
         intent.flags.non_interactive,
     )?;
-    workspace_access::require_runtime_hosts(
-        invoker,
-        intent.flags.session_worktree.is_some(),
-        access,
-        runtime,
-    )?;
+    workspace_access::require_runtime_hosts(invoker, access, runtime)?;
     let policy_for = LaunchPolicy::for_session(invoker);
     policy_for.require_context_scopes(&collected.context_overlays)?;
     // Mount scope: a Default session started below its Git root asks which
@@ -277,7 +272,6 @@ pub(crate) async fn admit(
             allow_docker: docker_grant,
         },
         &definition,
-        &engines.agent_engine,
     )?;
     let launch_engine = Arc::new(
         (*workspace_access::agent_engine_for(access, &engines.agent_engine))
@@ -428,7 +422,6 @@ pub(crate) async fn admit(
         &intent.flags.profile,
         &base_run_options(intent, admitted.plan.clone(), admitted.launch_mode()),
         &admitted.definition,
-        runtime,
     )?;
 
     for notice in &admitted.policy.notices {

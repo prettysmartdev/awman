@@ -29,9 +29,6 @@ pub(crate) fn workflow_image_preparation(
     agent: &str,
     tag: &str,
 ) -> Result<Option<String>, EngineError> {
-    if runtime.capabilities().image_acquisition == ImageAcquisition::Kit {
-        return Ok(None);
-    }
     if !runtime.image_exists(tag)? {
         return Ok(Some(format!(
             "image {tag} must be prepared before the workflow starts"

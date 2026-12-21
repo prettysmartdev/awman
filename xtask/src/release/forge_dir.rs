@@ -110,22 +110,6 @@ pub fn upload_release_marker(native_id: &str) -> String {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Script {
     #[serde(default)]
-    pub sbx_smoke: BTreeMap<String, NativeScript>,
-    #[serde(default)]
-    pub sbx_smoke_unavailable: BTreeMap<String, String>,
-    /// Scripted disposable OCI export admission per SBX obligation
-    /// (`outcome` = `blocked` | `failed`, `reason_code`); absent = admitted.
-    #[serde(default)]
-    pub sbx_admit: BTreeMap<String, NativeScript>,
-    #[serde(default)]
-    pub sbx_smoke_version: Option<String>,
-    #[serde(default)]
-    pub sbx_version: Option<String>,
-    #[serde(default)]
-    pub sbx_change_before_seal: bool,
-    #[serde(default)]
-    pub sbx_label: Option<String>,
-    #[serde(default)]
     pub ci: RunScript,
     #[serde(default)]
     pub builds: BTreeMap<String, RunScript>,
@@ -136,8 +120,6 @@ pub struct Script {
     pub unreachable: Vec<String>,
     #[serde(default)]
     pub mac_unavailable: Option<String>,
-    #[serde(default)]
-    pub sbx_unavailable: Option<String>,
     #[serde(default = "yes")]
     pub confirm: bool,
     #[serde(default)]
@@ -1695,126 +1677,6 @@ pub struct FakeHosts {
 
 #[allow(private_interfaces)]
 impl Hosts for FakeHosts {
-    fn sbx_smoke_admit(
-        &self,
-        target: &super::runtime_smoke::sbx::Target,
-        _admission_dir: &std::path::Path,
-        _interrupted: &std::sync::atomic::AtomicBool,
-    ) -> Step<super::runtime_smoke::sbx::Admission> {
-        // Only the selected SSH obligation exports; the Mac is never admitted.
-        let super::runtime_smoke::sbx::Target::Ssh { destination } = target else {
-            return Err(Stop::new(
-                "sbx-smoke-invalid",
-                "export admission requested for the local Mac target",
-            ));
-        };
-        let id = "sbx.linux-x64";
-        self.dir.call(format!("sbx-admit {id} on {destination}"));
-        if self.dir.fault(&format!("sbx_admit:{id}")).as_deref() == Some("crash") {
-            return Err(killed(&format!("sbx_admit:{id}")));
-        }
-        let s = self.dir.load();
-        if let Some(script) = s.script.sbx_admit.get(id) {
-            let reason = script.reason_code.clone().unwrap_or_default();
-            match script.outcome.as_deref() {
-                Some("blocked") => {
-                    return Err(Stop::new(
-                        "sbx-smoke-blocked",
-                        format!("{reason}: disposable OCI export admission blocked"),
-                    ))
-                }
-                Some("failed") => {
-                    return Err(Stop::new(
-                        "sbx-smoke-failed",
-                        format!("{reason}: disposable OCI export admission failed"),
-                    ))
-                }
-                _ => {}
-            }
-        }
-        Ok(super::runtime_smoke::sbx::Admission::modelled(target))
-    }
-    fn sbx_smoke_reconcile(&self, job: &super::runtime_smoke::sbx::SbxSmokeJob) -> Step {
-        self.dir
-            .call(format!("sbx-smoke-reconcile {}", job.binding.obligation));
-        Ok(())
-    }
-    fn sbx_smoke_probe(
-        &self,
-        target: &super::runtime_smoke::sbx::Target,
-        _min: &str,
-    ) -> Step<super::runtime_smoke::sbx::CliIdentity> {
-        let id = match target {
-            super::runtime_smoke::sbx::Target::Local => "sbx.macos-arm64",
-            super::runtime_smoke::sbx::Target::Ssh { .. } => "sbx.linux-x64",
-        };
-        self.dir.call(format!(
-            "sbx-probe {id} on {}",
-            match target {
-                super::runtime_smoke::sbx::Target::Ssh { destination } => destination.as_str(),
-                super::runtime_smoke::sbx::Target::Local => "local",
-            }
-        ));
-        let s = self.dir.load();
-        if let Some(reason) = s.script.sbx_smoke_unavailable.get(id) {
-            return Err(Stop::new("sbx-smoke-blocked", reason));
-        }
-        if let super::runtime_smoke::sbx::Target::Ssh { destination } = target {
-            if s.script.unreachable.contains(destination) {
-                return Err(Stop::new("sbx-smoke-blocked", "linux-host-unreachable"));
-            }
-        }
-        self.sbx_smoke_identity(target)
-    }
-    fn sbx_smoke_identity(
-        &self,
-        _target: &super::runtime_smoke::sbx::Target,
-    ) -> Step<super::runtime_smoke::sbx::CliIdentity> {
-        let s = self.dir.load();
-        Ok(super::runtime_smoke::sbx::CliIdentity {
-            path: "/fake/sbx".into(),
-            version: s.script.sbx_smoke_version.unwrap_or("0.54.1".into()),
-            sha256: "e".repeat(64),
-        })
-    }
-    fn sbx_smoke_start(
-        &self,
-        job: super::runtime_smoke::sbx::SbxSmokeJob,
-    ) -> Step<std::thread::JoinHandle<Step<super::runtime_smoke::sbx::SbxSmokeRecord>>> {
-        // Materialize synchronously: the virtual clock must not race directory mutations.
-        let result = super::runtime_smoke::fake::run(self, &job);
-        Ok(std::thread::spawn(move || result))
-    }
-    fn sbx_smoke_verify(
-        &self,
-        job: &super::runtime_smoke::sbx::SbxSmokeJob,
-    ) -> Step<super::runtime_smoke::sbx::SbxSmokeRecord> {
-        super::runtime_smoke::fake::verify(job)
-    }
-    fn sbx_qualification(&self) -> Step<super::sbx::Qualification> {
-        let s = self.dir.load();
-        if let Some(code) = s.script.sbx_unavailable {
-            return Err(Stop::new(&code, "isolated SBX prerequisite missing"));
-        }
-        let changed =
-            s.script.sbx_change_before_seal && s.calls.iter().any(|c| c == "sbx-qualification");
-        self.dir.call("sbx-qualification".into());
-        let cli_version = if changed {
-            "0.54.2".into()
-        } else {
-            s.script.sbx_version.unwrap_or_else(|| "0.54.1".into())
-        };
-        let operator_label = s
-            .script
-            .sbx_label
-            .unwrap_or_else(|| "release-test-account".into());
-        Ok(super::sbx::Qualification {
-            inputs_sha256: super::sbx::inputs_digest(&cli_version, &operator_label)?,
-            cli_version,
-            operator_label,
-            cli_sha256: "a".repeat(64),
-        })
-    }
     fn host(&self, plan: &NativePlan, linux_host: Option<&str>) -> Step<Box<dyn NativeHost>> {
         let destination = if plan.host == "ssh" {
             linux_host.map(str::to_string).ok_or_else(|| {
@@ -1854,11 +1716,6 @@ impl NativeHost for FakeHost {
 
     fn probe(&self, plan: &NativePlan) -> Step {
         let s = self.dir.load();
-        if plan.id == crate::manifest::release_policy::SBX_NATIVE {
-            if let Some(code) = s.script.sbx_unavailable {
-                return Err(Stop::new(&code, "isolated SBX prerequisite missing"));
-            }
-        }
         if self.destination == "local" {
             if let Some(why) = s.script.mac_unavailable {
                 return Err(Stop::new("mac-host", why));
@@ -2034,28 +1891,16 @@ impl NativeHost for FakeHost {
             "junit_sha256":sha256_file(&job.out_dir.join("junit.xml"))?,
             "runner_log_sha256":sha256_file(&job.out_dir.join("runner.log"))?,
             "started": world.clock.now().to_rfc3339(), "finished": world.clock.now().to_rfc3339()});
-        if id == crate::manifest::release_policy::SBX_NATIVE && outcome == "passed" {
-            let q = world.hosts.sbx_qualification()?;
-            super::sbx::allocate(&job.out_dir, &job.out_dir)?;
-            let owned: Value = read_json(&job.out_dir.join("sbx-owned.json"))?;
-            for (agent, test, disposition, kit) in crate::manifest::release_policy::SBX_CASES {
-                write_json(
-                    &job.out_dir.join(format!("sbx-smoke.{agent}.json")),
-                    &json!({"schema":1,"test":format!("awman-cli::artifact sbx_smoke::{test}"),"agent":agent,"disposition":disposition,"workload":if *disposition == "owned-workload" { Value::Null } else { json!(agent) },"kit_handle":kit,"kit_digest":"b".repeat(64),"sandbox":owned["cases"].as_array().unwrap().iter().find(|c| c["agent"] == *agent).unwrap()["sandbox"],"sbx_cli":q.cli_version,"inspect_sha256":null,"kits":null,"ready_exit":0,"task_exit":0,"output_bytes":7,"removed":true}),
-                )?;
-            }
-            body["sbx"] = super::sbx::collect(&job.out_dir, &q)?;
-        }
         if [
             crate::manifest::release_policy::APPLE_NATIVE,
             crate::manifest::release_policy::DOCKER_NATIVE,
         ]
         .contains(&id.as_str())
         {
-            super::runtime_smoke::fake::native(job, &mut body)?;
+            super::native::fake::native(job, &mut body)?;
         }
         let result = job.out_dir.join("result.json");
-        super::runtime_smoke::timing::modelled_native(job, world.clock.now(), outcome == "passed");
+        super::native::telemetry::modelled_native(job, world.clock.now(), outcome == "passed");
         std::fs::write(&result, serde_json::to_vec_pretty(&body).unwrap())
             .map_err(|e| Stop::new("state-corrupt", e.to_string()))?;
         std::fs::write(job.out_dir.join("exit"), exit.to_string())
@@ -2083,7 +1928,6 @@ pub fn world(path: &Path, interrupted: std::sync::Arc<std::sync::atomic::AtomicB
         interrupted,
         poll_seconds: 30,
         production: false,
-        sbx_transport: None,
     }
 }
 

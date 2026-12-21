@@ -17,7 +17,6 @@ use awman::engine::agent::image_freshness::{
 };
 use awman::engine::agent_runtime::{
     AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-    ReadyAgentOptions, ResolvedAgentOptions,
 };
 use awman::engine::container::runtime::ImageMetadata;
 use awman::engine::container::BuildRequest;
@@ -229,12 +228,8 @@ impl AgentRuntimeEngine for Builder {
     }
     fn capabilities(&self) -> &Capabilities {
         &Capabilities {
-            arbitrary_host_mounts: true,
-            kit_declarative: false,
-            has_image_store: true,
             image_acquisition: ImageAcquisition::Build,
             per_launch_vm_settings: false,
-            reports_resource_stats: false,
         }
     }
     fn is_available(&self) -> bool {
@@ -282,15 +277,10 @@ impl AgentRuntimeEngine for Builder {
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
         Ok(None)
     }
-    fn ready_agent(
+    fn build(
         &self,
-        _: &str,
-        _: ReadyAgentOptions,
-        _: &mut dyn UserMessageSink,
-    ) -> Result<(), EngineError> {
-        unreachable!()
-    }
-    fn build(&self, _: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+        _: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         unreachable!("image preparation launches nothing")
     }
     fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {

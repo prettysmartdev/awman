@@ -21,8 +21,10 @@ pub struct RuntimeConfig {
 
 /// Which agent runtime the user selected (`runtime.kind`).
 ///
-/// `sbx` and `builtin` are experimental; that maturity is stated in the docs
-/// and in `awman config show`, never in the value.
+/// `builtin` is experimental; that maturity is stated in the docs and in
+/// `awman config show`, never in the value. The removed Docker Sandboxes
+/// spellings ([`RETIRED_RUNTIME_SPELLINGS`]) are not variants: every config
+/// source refuses them with [`sbx_removal_hint`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeSelection {
@@ -32,9 +34,6 @@ pub enum RuntimeSelection {
     /// Apple Containers, driven through the `container` CLI (macOS only).
     #[serde(rename = "apple")]
     AppleContainers,
-    /// Docker Sandboxes, driven through the `sbx` CLI (experimental).
-    #[serde(rename = "sbx")]
-    DockerSbxExperimental,
     /// The microVM runtime embedded in the awman executable (experimental;
     /// released for macOS on Apple Silicon only).
     #[serde(rename = "builtin")]
@@ -43,6 +42,54 @@ pub enum RuntimeSelection {
 
 /// The new name of [`RuntimeSelection`] (`runtime.kind`).
 pub type RuntimeKind = RuntimeSelection;
+
+/// The release that removed the Docker Sandboxes runtime. The one place the
+/// version is spelled: finalize it against the first release that ships the
+/// removal.
+pub const SBX_REMOVED_IN: &str = "v0.16.0";
+
+/// Both spellings the removed Docker Sandboxes runtime was selected by: the
+/// last one (`sbx`) and the pre-0139 one (`docker-sbx-experimental`).
+pub const RETIRED_RUNTIME_SPELLINGS: [&str; 2] = ["sbx", "docker-sbx-experimental"];
+
+/// The user guide that states each runtime's host requirements.
+pub const RUNTIME_GUIDE: &str = "docs/11-runtimes.md";
+
+/// Whether `value` (trimmed) spells the removed Docker Sandboxes runtime.
+/// Such a value is never selectable and never mapped to another runtime.
+pub fn is_retired_runtime(value: &str) -> bool {
+    RETIRED_RUNTIME_SPELLINGS.contains(&value.trim())
+}
+
+/// The removal message both retired spellings produce, from every config
+/// source. The caller's error names the source and the key.
+pub fn sbx_removal_hint() -> String {
+    format!(
+        "The Docker Sandboxes runtime (sbx) was removed in {SBX_REMOVED_IN}. For microVM \
+         isolation on a supported host, select builtin: `awman config set runtime.kind \
+         builtin --global`. See {RUNTIME_GUIDE} for builtin's host requirements (macOS on \
+         Apple Silicon, or Linux x86_64 GNU with KVM)."
+    )
+}
+
+/// The whole refusal for a retired `runtime.kind` value: the key (with its
+/// source when it is an environment variable), the value, and
+/// [`sbx_removal_hint`], identical for every source. An environment value
+/// also says it must be cleared: the variable overrides every file, so
+/// repairing a file alone would not make a launch possible.
+pub fn retired_runtime_message(path: &str, value: &str, env_var: Option<&str>) -> String {
+    match env_var {
+        None => format!(
+            "invalid value for `{path}`: \"{value}\" is no longer a runtime. {}",
+            sbx_removal_hint()
+        ),
+        Some(var) => format!(
+            "invalid value for `{path}` (from {var}): \"{value}\" is no longer a runtime. {} \
+             Clear {var}: the environment overrides every config file.",
+            sbx_removal_hint()
+        ),
+    }
+}
 
 /// A `runtime.kind` value that names no known runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,7 +100,6 @@ impl RuntimeSelection {
     pub const ALL: &'static [RuntimeSelection] = &[
         Self::Docker,
         Self::AppleContainers,
-        Self::DockerSbxExperimental,
         Self::BuiltinExperimental,
     ];
 
@@ -75,44 +121,41 @@ impl RuntimeSelection {
         match self {
             Self::Docker => "docker",
             Self::AppleContainers => "apple",
-            Self::DockerSbxExperimental => "sbx",
             Self::BuiltinExperimental => "builtin",
         }
     }
 
-    /// Whether the runtime is experimental (`sbx`, `builtin`).
+    /// Whether the runtime is experimental (`builtin`).
     pub const fn is_experimental(self) -> bool {
-        matches!(
-            self,
-            Self::DockerSbxExperimental | Self::BuiltinExperimental
-        )
+        matches!(self, Self::BuiltinExperimental)
     }
 
     /// A pointer for a value that is close to a real runtime name. The
-    /// pre-0139 spellings name their replacement.
-    pub fn hint_for(value: &str) -> Option<&'static str> {
+    /// pre-0139 spellings name their replacement; both spellings of the
+    /// removed Docker Sandboxes runtime get the same removal hint.
+    pub fn hint_for(value: &str) -> Option<String> {
         match value {
-            "apple-containers" => Some("runtime.kind is now \"apple\""),
-            "docker-sbx-experimental" => Some("runtime.kind is now \"sbx\""),
-            "builtin-experimental" => Some("runtime.kind is now \"builtin\""),
+            "apple-containers" => Some("runtime.kind is now \"apple\"".into()),
+            "builtin-experimental" => Some("runtime.kind is now \"builtin\"".into()),
+            retired if is_retired_runtime(retired) => Some(sbx_removal_hint()),
             _ => None,
         }
     }
 
     /// The machine name the runtime engine reports for this backend
     /// (`AgentRuntimeEngine::runtime_name`). It differs from the config
-    /// spelling for Apple Containers and Docker Sandboxes.
+    /// spelling for Apple Containers.
     pub const fn engine_name(self) -> &'static str {
         match self {
             Self::Docker => "docker",
             Self::AppleContainers => "apple-containers",
-            Self::DockerSbxExperimental => "docker-sbx-experimental",
             Self::BuiltinExperimental => "builtin",
         }
     }
 
     /// The backend a runtime engine's machine name identifies. `None` for a
-    /// name no backend reports; an unknown name never becomes Docker.
+    /// name no backend reports (including the removed
+    /// `docker-sbx-experimental`); an unknown name never becomes Docker.
     pub fn from_engine_name(name: &str) -> Option<Self> {
         Self::ALL
             .iter()
@@ -125,7 +168,6 @@ impl RuntimeSelection {
     pub const fn isolation(self) -> RuntimeIsolation {
         match self {
             Self::Docker | Self::AppleContainers => RuntimeIsolation::Containerized,
-            Self::DockerSbxExperimental => RuntimeIsolation::Sandboxed,
             Self::BuiltinExperimental => RuntimeIsolation::Microvm,
         }
     }
@@ -155,8 +197,6 @@ impl std::fmt::Display for RuntimeSelection {
 pub enum RuntimeIsolation {
     /// A Docker or Apple container.
     Containerized,
-    /// A Docker Sandboxes (`sbx`) sandbox.
-    Sandboxed,
     /// The builtin runtime's microVM.
     Microvm,
 }
@@ -166,7 +206,6 @@ impl RuntimeIsolation {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Containerized => "containerized",
-            Self::Sandboxed => "sandboxed",
             Self::Microvm => "microvm",
         }
     }

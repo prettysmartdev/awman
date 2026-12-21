@@ -253,14 +253,13 @@ pub(super) fn inspect_from_listing(
         .ok_or_else(|| EngineError::AgentNotFound {
             id: handle.id.clone(),
         })?;
-    let reports = backend.capabilities().reports_resource_stats;
     let is_running = running.iter().any(|h| h.id == handle.id);
-    let stats = if reports && is_running {
+    let stats = if is_running {
         backend.stats(current)
     } else {
         Err(EngineError::Other("resource metrics unavailable".into()))
     };
-    let mut detail = default_detail(reports, current, stats);
+    let mut detail = default_detail(current, stats);
     detail.running = is_running;
     Ok(detail)
 }

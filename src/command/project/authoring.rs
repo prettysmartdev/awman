@@ -363,7 +363,6 @@ pub async fn prepare_authoring(
                 allow_docker: modes.allow_docker,
             },
             &definition,
-            &engines_for.agent_engine,
         )?;
         let project = admit_authoring(
             &engines_for,

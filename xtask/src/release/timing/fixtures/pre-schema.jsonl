@@ -1,0 +1,3 @@
+{"at":"2026-10-01T10:00:00+00:00","phase":"preflight","event":"start","detail":"new attempt"}
+{"at":"2026-10-01T10:00:20+00:00","phase":"preflight","event":"finish","detail":"new attempt"}
+{"at":"2026-10-01T11:02:00+00:00","phase":"verify","event":"finish","detail":""}

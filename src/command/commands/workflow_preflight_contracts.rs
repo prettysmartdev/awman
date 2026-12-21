@@ -511,7 +511,6 @@ mod stale_images {
             Engines {
                 runtime: self.runtime.clone(),
                 container_runtime: None,
-                sandbox_runtime: None,
                 git_engine: Arc::new(GitEngine::with_env(self.env.clone())),
                 overlay_engine: overlay,
                 auth_engine: Arc::new(AuthEngine::with_paths(

@@ -35,7 +35,6 @@ mod ready;
 mod regressions;
 mod remote;
 mod remote_push_index;
-mod sandbox;
 mod terminal;
 mod workflow;
 

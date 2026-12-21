@@ -145,15 +145,16 @@ pub fn advertised(mounts_outputs: bool, pull: &[&str]) -> Vec<String> {
     advertised_with(mounts_outputs, false, pull)
 }
 
-/// [`advertised`], plus `read_only_workspace` when the runtime enforces a
-/// read-only workspace mount (WI 0152). On a runtime that cannot (sbx) the
-/// capability is absent, which is how a client learns that
-/// `--read-only-workspace` would be refused.
+/// The daemon's advertised list for its runtime: every static capability,
+/// including `outputs` and `read_only_workspace` (WI 0152), which every
+/// runtime (Docker, Apple Containers, builtin) honours by mounting
+/// `/awman/output` and the workspace read-only, then the pull worker's.
+/// `image_inputs` only where images are built locally.
 pub fn advertised_for_runtime(
     caps: &crate::engine::agent_runtime::Capabilities,
     pull: &[&str],
 ) -> Vec<String> {
-    let mut result = advertised_with(caps.mounts_outputs(true), caps.read_only_workspace(), pull);
+    let mut result = advertised_with(true, true, pull);
     // Session setup rebuilds stale images only on runtimes that build images
     // locally. Imported builtin images do not use the image-input freshness
     // path, so do not advertise the capability there.
@@ -324,21 +325,24 @@ mod image_inputs_tests {
         acquisition: crate::engine::agent_runtime::ImageAcquisition,
     ) -> crate::engine::agent_runtime::Capabilities {
         crate::engine::agent_runtime::Capabilities {
-            arbitrary_host_mounts: true,
-            kit_declarative: false,
-            has_image_store: acquisition != crate::engine::agent_runtime::ImageAcquisition::Kit,
             image_acquisition: acquisition,
             per_launch_vm_settings: false,
-            reports_resource_stats: false,
         }
     }
 
     #[test]
     fn api_ready_is_advertised_and_image_inputs_only_on_build_runtimes() {
-        use crate::engine::agent_runtime::ImageAcquisition::{Build, Import, Kit};
-        for acquisition in [Build, Import, Kit] {
+        use crate::engine::agent_runtime::ImageAcquisition::{Build, Import};
+        for acquisition in [Build, Import] {
             let caps = advertised_for_runtime(&runtime(acquisition), &[]);
             assert!(caps.iter().any(|c| c == "api_ready"));
+            // Every runtime mounts outputs and a read-only workspace.
+            assert!(caps.iter().any(|c| c == "outputs"), "{caps:?}");
+            assert!(
+                caps.iter()
+                    .any(|c| c == crate::data::workspace::READ_ONLY_WORKSPACE_CAPABILITY),
+                "{caps:?}"
+            );
             assert_eq!(
                 caps.iter().any(|c| c == "image_inputs"),
                 acquisition == Build,

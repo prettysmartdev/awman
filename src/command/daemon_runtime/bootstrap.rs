@@ -104,7 +104,6 @@ impl DaemonRuntime {
             daemon_paths: guard.paths().clone(),
             runtime: built.runtime.clone(),
             container_runtime: built.container_runtime.clone(),
-            sandbox_runtime: built.sandbox_runtime.clone(),
             auth_engine: built.auth_engine.clone(),
             overlay_engine: built.overlay_engine.clone(),
             git_engine: built.git_engine.clone(),

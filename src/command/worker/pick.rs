@@ -348,7 +348,7 @@ impl QueuePickCommand {
                     let partial =
                         crate::command::commands::api_server::queue_worker::foreground_result(
                             &Err(CommandError::Aborted),
-                            writer.result_contributions(),
+                            writer.finish_output_mounts(),
                         );
                     let _ = source.complete_lease(&run.lease_id, partial);
                 }
@@ -458,7 +458,7 @@ impl QueuePickCommand {
         .await;
         let mut result = crate::command::commands::api_server::queue_worker::foreground_result(
             &outcome,
-            writer.result_contributions(),
+            writer.finish_output_mounts(),
         );
         let root = writer.kept_worktree().unwrap_or(checkout_root);
         let git_result =

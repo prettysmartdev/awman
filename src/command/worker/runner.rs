@@ -1224,7 +1224,6 @@ pub(super) async fn drain_events(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn complete_foreground(
-    engines: &crate::command::dispatch::Engines,
     session: Arc<WspSession>,
     lease: Lease,
     workspace: Arc<LeaseWorkspace>,
@@ -1282,12 +1281,7 @@ pub(super) async fn complete_foreground(
         )
         .map_err(|e| e.to_string())?;
     JobStore::open(store)
-        .and_then(|store| {
-            store.set_outputs_mounted(
-                &job_id,
-                outputs_mounted && engines.runtime.capabilities().mounts_outputs(true),
-            )
-        })
+        .and_then(|store| store.set_outputs_mounted(&job_id, outputs_mounted))
         .map_err(|e| e.to_string())?;
     bus.sender().emit(EventPayload::CommandStatus {
         status: result.outcome.unwrap_or(CommandStatusKind::Error),
@@ -1334,8 +1328,7 @@ pub(super) async fn complete_foreground(
                 workflow_context: None,
                 result: result.clone(),
                 outputs,
-                outputs_mounted: outputs_mounted
-                    && engines.runtime.capabilities().mounts_outputs(true),
+                outputs_mounted,
                 duration_ms: duration.as_millis().min(u128::from(u64::MAX)) as u64,
             },
         ),

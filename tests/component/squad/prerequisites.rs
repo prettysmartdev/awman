@@ -36,7 +36,6 @@ use awman::data::WorkflowStateStore;
 use awman::engine::agent::AgentEngine;
 use awman::engine::agent_runtime::{
     execution::AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-    ResolvedAgentOptions,
 };
 use awman::engine::auth::AuthEngine;
 use awman::engine::error::EngineError;
@@ -87,14 +86,6 @@ impl AgentRuntimeEngine for InertRuntime {
         let _ = env;
         self.import_image_cancellable(request, sink, cancel)
     }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: awman::engine::agent_runtime::ReadyAgentOptions,
-        _: &mut dyn UserMessageSink,
-    ) -> Result<(), EngineError> {
-        panic!("prerequisite checkpoints must not ready an agent")
-    }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(true)
     }
@@ -124,19 +115,18 @@ impl AgentRuntimeEngine for InertRuntime {
     }
     fn capabilities(&self) -> &Capabilities {
         static CAPS: Capabilities = Capabilities {
-            arbitrary_host_mounts: true,
-            kit_declarative: false,
-            has_image_store: true,
             image_acquisition: ImageAcquisition::Build,
             per_launch_vm_settings: false,
-            reports_resource_stats: false,
         };
         &CAPS
     }
     fn is_available(&self) -> bool {
         true
     }
-    fn build(&self, _: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+    fn build(
+        &self,
+        _: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         panic!("prerequisite checkpoints must not launch an agent")
     }
     fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
@@ -182,7 +172,6 @@ fn engines(sandbox: &TestSandbox, env: &EnvSnapshot) -> Engines {
     Engines {
         runtime: runtime.clone(),
         container_runtime: None,
-        sandbox_runtime: None,
         git_engine: Arc::new(GitEngine::with_env(env.clone())),
         overlay_engine: overlay.clone(),
         auth_engine: Arc::new(AuthEngine::with_paths(

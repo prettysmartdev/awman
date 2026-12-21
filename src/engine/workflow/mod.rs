@@ -226,7 +226,7 @@ struct ActiveParallelStep {
     handle: AgentHandle,
     /// Rolling buffer of this container's recent combined stdout/stderr,
     /// extracted from the execution at launch so it outlives the wait future.
-    /// `None` for runtimes without a byte-stream bridge (e.g. sandbox-class).
+    /// `None` for an execution without a byte-stream bridge (a test double).
     output_tail: Option<Arc<OutputTail>>,
     /// Set when awman itself terminated this container (yolo auto-advance, WCB
     /// abort/pause/finish, stuck cancel, startup-grace kill, abort_on_failure

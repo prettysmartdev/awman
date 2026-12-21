@@ -413,7 +413,7 @@ shape — OCI images, ephemeral lifecycle, host mounts — not isolation
 technology) implements them through the embedded SDK and
 microVM worker; it has no host runtime CLI, and operations that do not apply
 are reported as unsupported. Command orchestration chooses operations from
-backend capabilities (including build, import, or kit image acquisition), and
+backend capabilities (including build or import image acquisition), and
 frontends render shared outcomes. Docker-shaped argv is private to the CLI
 backends and is not the general runtime contract.
 
@@ -557,8 +557,7 @@ an image failure. Squad passes a fresh token, because `squad cancel` drops
 the evaluation's future. It is keyed on the session's image setup root
 (`image_prep::image_setup_root`), the one rule every recipe read, provision,
 hash and build uses (the Dockerfile checks and the workflow refresh
-included): recipes are read from the root the image is built from. A kit runtime is skipped (the kit `awman
-ready` prepared runs); a lease session runs its provisioned content-keyed
+included): recipes are read from the root the image is built from. A lease session runs its provisioned content-keyed
 images and refuses an agent outside them. Otherwise the agent's generated
 Dockerfile is synchronized (a changed custom definition whose image was
 already installed warns, naming `awman ready --agent <name> --build`). A
@@ -658,7 +657,7 @@ identify the image, backend and failed field.
 The builtin runtime itself is process-wide (state directory, embedded runtime,
 ambient-override check), while network policy, vCPUs and memory are per-launch
 settings taken from each session's effective config. Backends do not
-silently switch sources or substitute Docker, Apple containers, SBX, an
+silently switch sources or substitute Docker, Apple containers, an
 installed Microsandbox runtime, a host agent, or a downloaded/extracted helper
 when an operation is unavailable.
 
@@ -767,7 +766,7 @@ Every agent launch is assembled from the same Layer 2 steps in
   second resolution. Chat, `exec prompt`, authoring, audits and squad and
   dynamic leaders never refresh at launch; a live session is kept fresh by
   the monitor's tick (trigger (b)).
-- **Build** (`launch::build_agent`): resolve the paradigm options from the
+- **Build** (`launch::build_agent`): resolve the container options from the
   caller's run options and credentials, stamp a squad identity, then the same
   launch notices, read-only and native-mode reports, the build, and the
   launch facts only after the build (facts describe what was built, never
@@ -835,7 +834,7 @@ pipeline as one module. A caller describes *what* it wants as a
    it. A cancel shows the shared `cancelled_message` once and is `Aborted`
    (130); the tail undoes the worktrees, leases and profile already made.
 3. **Start** (`Prepared -> Started`). Checks for cancellation (a launch
-   cancelled while preparing starts nothing), then resolves the paradigm
+   cancelled while preparing starts nothing), then resolves the container
    options from the admitted definition, checks a queued job's mount union
    against them, and builds. The build is never raced against cancellation:
    it runs to completion, and only then does the start gate
@@ -866,14 +865,14 @@ resolved at launch and judged there by the same validator.
 **Admission capability validator.** Whether a definition can deliver what a
 launch asks for is decided by one pure function,
 `AgentDefinition::validate_capabilities`, over the launch's capabilities
-(paradigm, runtime, launch mode, non-interactive, model, plan, yolo, auto,
+(runtime, launch mode, non-interactive, model, plan, yolo, auto,
 the effective `docker()` grant, workspace access). `resolve_agent_policy` ends with it, so
 every admission (chat, `exec prompt`, workflow steps and remediations, dynamic
 leaders and their pool, squads, audits, authoring) refuses before any
 worktree, lease, profile, image, credential, setup command or container
 exists. The runtime-boundary check the option builders still run is the same
 function plus checks that need the final argv. Refusals are typed: ACP on a
-sandbox runtime is `UnsupportedOnRuntime`, and a mode a definition cannot
+runtime that does not support it is `UnsupportedOnRuntime`, and a mode a definition cannot
 deliver is `AgentModeUnsupported`.
 
 **Project context fallback for custom agents.** The project section is
@@ -1252,7 +1251,7 @@ metadata protection". The layering is:
   That validation runs on every backend create, read-only or not. A runtime
   reports `AgentRuntimeEngine::protected_git_view` when it requests nested
   read-only directory and file mounts for best-effort protection, never inferred from
-  `arbitrary_host_mounts` or `read_only_workspace`. Each backend emits the
+  another capability. Each backend emits the
   plan's mounts parent-first and labels the container with the plan
   identity.
 - **Layer 2.** `command::commands::worktree_overlay` admits a typed plan for a verified
@@ -1490,7 +1489,7 @@ repository directories (all bindings, or the subset a workflow entry selects wit
 paths from that snapshot. Mounts, system prompt,
 ACP and phase containers consume that same view. Membership without a pin, or a mismatched project/run
 plan, is an error. Runtime support includes foreground/background phases and immutable image launch;
-arbitrary-mount capability alone is not evidence. SBX project launches and WSP project leases fail
+arbitrary-mount capability alone is not evidence. WSP project leases fail
 explicitly before allocation. Default retains existing workspace, native-plan and context behavior.
 
 Queue admission stores a target-owned snapshot token, not a recipe to reread project config at start.
@@ -1705,7 +1704,7 @@ Lowest to highest:
   receives the roots as the session's `cwd` and `additionalDirectories`.
   First-party adapters keep their own `additional_dirs` support.
 - A session in a named project that reaches the engine without a plan is refused. A runtime that
-  cannot mount the complete selected set (currently Docker Sandboxes) refuses the launch before any
+  cannot mount the complete selected set refuses the launch before any
   agent starts; awman never drops a repository on its own and no common ancestor is mounted. Only
   an explicit workflow `repos` selection reduces the set.
 - Worktree-isolated runs create one worktree per writable Git binding at the same slug path and
@@ -1962,9 +1961,10 @@ Everything else is session-scoped and is resolved from each session's
 `EffectiveConfig` at launch (builtin network, vCPUs, memory, disks, image
 sources, agent selection and flags, workflow and automation settings).
 
-`runtime.kind` is global-only and accepts `docker` (default), `apple`, `sbx`
-and `builtin`. `sbx` is enabled experimentally on macOS arm64 and Linux x86_64
-after the accepted native smoke; untested hosts are refused. `builtin` is experimental. The builtin microVM is an
+`runtime.kind` is global-only and accepts `docker` (default), `apple`
+and `builtin`. The retired values `sbx` and `docker-sbx-experimental` are refused
+from every source with a removal message and exit 2 (see
+[docs/11-runtimes.md](../../docs/11-runtimes.md)); `builtin` is experimental. The builtin microVM is an
 experimental preview on macOS Apple Silicon and Linux x86_64 GNU with KVM;
 Linux ARM64 remains gated. Unsupported platforms fail explicitly. Builtin
 session settings use the `runtime.builtin` object; `stateDir` is process-scoped

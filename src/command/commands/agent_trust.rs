@@ -18,7 +18,6 @@ use serde::Serialize;
 
 use crate::command::error::CommandError;
 use crate::data::config::agent_definition::{escape_for_display, is_bare_host_binary};
-use crate::data::config::RuntimeSelection;
 use crate::data::fs::agent_dirs::DefinitionScope;
 use crate::data::prompt::Prompt;
 use crate::data::session::{AgentName, Session};
@@ -343,11 +342,7 @@ pub fn check_agent_trust(session: &Session, agent: &AgentName) -> Result<TrustCh
     let root = Some(session.definition_root());
     let untrusted =
         AgentRegistry::load_untrusted(env, agent, root).map_err(|error| match error {
-            // Rebuild with the runtime note, so a former built-in on sbx learns
-            // up front that recreating it will not make it run there.
-            EngineError::UnknownAgent { .. } => {
-                AgentRegistry::unknown(env, agent.as_str(), root, runtime_is_sandbox(session))
-            }
+            EngineError::UnknownAgent { .. } => AgentRegistry::unknown(env, agent.as_str(), root),
             error => error,
         })?;
     let def = untrusted.definition();
@@ -401,15 +396,6 @@ impl TrustCheck {
             }),
         }
     }
-}
-
-/// Whether the configured runtime is Docker Sandboxes, which cannot run
-/// custom agents. Engines are built from the same effective config.
-fn runtime_is_sandbox(session: &Session) -> bool {
-    matches!(
-        session.effective_config().runtime_selection(),
-        Ok(RuntimeSelection::DockerSbxExperimental)
-    )
 }
 
 /// [`ensure_agent_trusted`] once per distinct agent, in order.

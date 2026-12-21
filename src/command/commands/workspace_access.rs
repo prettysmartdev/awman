@@ -4,8 +4,8 @@
 //! a workflow step's `read_only_workspace` and a pulled lease's
 //! `exec.read_only` all end here. This module decides:
 //!
-//! - whether the run may start at all (the preflight: the runtime must
-//!   enforce a read-only mount, and `docker()` is refused with it),
+//! - whether the run may start at all (the preflight: `docker()` is refused
+//!   with a read-only workspace),
 //! - which agent engine launches the agent (a read-only clone; never a
 //!   writable one when a lease already asked for read-only),
 //! - the one system-prompt section that tells the agent where it may write,
@@ -38,28 +38,21 @@ pub const DYNAMIC_REASON: &str = "--dynamic generates its workflow at run time, 
 /// workspace).
 pub const SETUP_TEARDOWN_REFUSAL: &str = "--read-only-workspace cannot be used with a workflow that has setup or teardown steps; mark individual steps read_only_workspace = true instead";
 
-/// Fail before any side effect when `runtime` cannot enforce `access`.
+/// Fail before any side effect when `access` cannot be honoured.
 ///
 /// `ReadWrite` always passes. `ReadOnly` fails with
-/// [`CommandError::ReadOnlyWorkspaceUnsupported`] on a runtime whose
-/// capabilities say it cannot mount the workspace read-only, and with
-/// [`CommandError::InvalidFlagValue`] when `docker()` is also set.
+/// [`CommandError::InvalidFlagValue`] when `docker()` is also set. Every
+/// runtime mounts the workspace read-only, so nothing here depends on it.
 pub fn preflight_workspace_access(
     access: WorkspaceAccess,
     allow_docker: bool,
-    runtime: &dyn AgentRuntimeEngine,
 ) -> Result<(), CommandError> {
-    check_workspace_access(
-        access,
-        allow_docker,
-        runtime.capabilities().read_only_workspace(),
-        runtime.display_name(),
-    )
+    check_workspace_access(access, allow_docker)
 }
 
 /// The one mount-access step: the access a launch really gets
 /// ([`effective_access`]: read-only when the engine already is), refused
-/// when the runtime or `docker()` cannot honour it
+/// when `docker()` cannot honour it
 /// ([`preflight_workspace_access`]). Every launch runs it before its trust
 /// question, and its result is the `AgentPolicyRequest::workspace_access`
 /// the policy step reports; nothing else decides a launch's access.
@@ -69,32 +62,19 @@ pub fn admit_workspace_access(
     engine: &AgentEngine,
 ) -> Result<WorkspaceAccess, CommandError> {
     let access = effective_access(requested, engine);
-    preflight_workspace_access(access, allow_docker, engine.runtime().as_ref())?;
+    preflight_workspace_access(access, allow_docker)?;
     Ok(access)
 }
 
-/// The runtime can host the launch's workspace: a named project's, and a
-/// Default session's linked worktree, whose repository Git directory is
-/// mounted too. `chat`, `exec prompt` and `exec workflow` refuse with this
-/// one rule before any trust question or side effect.
+/// The runtime can host the launch's workspace: a writable launch over a
+/// protected Git layout needs the runtime's protected Git view. `chat`,
+/// `exec prompt` and `exec workflow` refuse with this one rule before any
+/// trust question or side effect.
 pub fn require_runtime_hosts(
     session: &crate::data::session::Session,
-    worktree: bool,
     access: WorkspaceAccess,
     runtime: &dyn AgentRuntimeEngine,
 ) -> Result<(), CommandError> {
-    let caps = runtime.capabilities();
-    let project = session.project_membership().is_some();
-    if project && !caps.project_workspace() {
-        return Err(CommandError::ProjectRuntimeUnsupported {
-            runtime: runtime.display_name().into(),
-        });
-    }
-    if worktree && !project && !caps.arbitrary_host_mounts {
-        return Err(CommandError::WorktreeGitMountUnsupported {
-            runtime: runtime.display_name().into(),
-        });
-    }
     // Classify only the already-authorized roots here. No Git process,
     // registry creation, source repair or additional mount grant occurs.
     let check =
@@ -131,13 +111,10 @@ pub fn require_runtime_hosts(
     Ok(())
 }
 
-/// [`preflight_workspace_access`] on plain values, so the rule is testable
-/// without a runtime.
+/// The rule behind [`preflight_workspace_access`].
 pub(crate) fn check_workspace_access(
     access: WorkspaceAccess,
     allow_docker: bool,
-    runtime_supports_read_only: bool,
-    runtime_name: &str,
 ) -> Result<(), CommandError> {
     if !access.is_read_only() {
         return Ok(());
@@ -147,11 +124,6 @@ pub(crate) fn check_workspace_access(
             command: Vec::new(),
             flag: READ_ONLY_WORKSPACE_FLAG.to_string(),
             reason: ALLOW_DOCKER_REASON.to_string(),
-        });
-    }
-    if !runtime_supports_read_only {
-        return Err(CommandError::ReadOnlyWorkspaceUnsupported {
-            runtime: runtime_name.to_string(),
         });
     }
     Ok(())
@@ -316,30 +288,14 @@ mod tests {
     }
 
     #[test]
-    fn read_write_always_passes_preflight() {
-        check_workspace_access(ReadWrite, true, false, "Docker Sandboxes").unwrap();
+    fn read_write_always_passes_preflight_and_read_only_passes_without_docker() {
+        check_workspace_access(ReadWrite, true).unwrap();
+        check_workspace_access(ReadOnly, false).unwrap();
     }
 
     #[test]
-    fn read_only_is_refused_on_a_runtime_that_cannot_enforce_it() {
-        let err = check_workspace_access(ReadOnly, false, false, "Docker Sandboxes").unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            "the Docker Sandboxes runtime cannot mount the workspace read-only; \
-             --read-only-workspace is refused rather than run with a writable workspace"
-        );
-        assert_eq!(err.code(), "read_only_workspace_unsupported");
-        assert_eq!(
-            err.stage(),
-            crate::command::error::failure_stages::PREFLIGHT
-        );
-        assert_eq!(err.exit_code(), 2);
-        check_workspace_access(ReadOnly, false, true, "Docker").unwrap();
-    }
-
-    #[test]
-    fn read_only_with_allow_docker_is_refused_even_where_supported() {
-        let err = check_workspace_access(ReadOnly, true, true, "Docker").unwrap_err();
+    fn read_only_with_allow_docker_is_refused() {
+        let err = check_workspace_access(ReadOnly, true).unwrap_err();
         match err {
             CommandError::InvalidFlagValue { flag, reason, .. } => {
                 assert_eq!(flag, "read-only-workspace");

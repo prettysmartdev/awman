@@ -80,8 +80,7 @@ pub(crate) async fn workflow_step_guard(
     let Some(monitor) = engines.credential_monitor.clone() else {
         return Ok(unrefreshed(credentials));
     };
-    let refreshable = !engines.runtime.capabilities().kit_declarative
-        && matches!(credentials.delivery, CredentialDelivery::File(_));
+    let refreshable = matches!(credentials.delivery, CredentialDelivery::File(_));
     let near_expiry = refreshable && {
         let (engines, session, agent) = (engines.clone(), session.clone(), agent.clone());
         super::off_executor(move || Ok(near_expiry(&engines, &session, &agent))).await?

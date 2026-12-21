@@ -168,10 +168,6 @@ async fn sequential_launches_replace_identity_runtime_and_status_in_both_sizes()
             "(containerized)",
         ),
         (
-            agent("codex", Some(RuntimeKind::DockerSbxExperimental)).for_step("implement"),
-            "(sandboxed)",
-        ),
-        (
             agent("claude", Some(RuntimeKind::BuiltinExperimental)).for_step("verify"),
             "(microvm)",
         ),
@@ -366,7 +362,7 @@ async fn mixed_acp_and_stdio_siblings_share_one_frame_and_colour_policy() {
     );
     let review = LaunchMetadata::new(
         LaunchId::new(),
-        agent("my-reviewer", Some(RuntimeKind::DockerSbxExperimental))
+        agent("my-reviewer", Some(RuntimeKind::BuiltinExperimental))
             .via(LaunchMode::Acp)
             .for_step("review"),
     );
@@ -401,7 +397,7 @@ async fn mixed_acp_and_stdio_siblings_share_one_frame_and_colour_policy() {
         assert!(!plan.text.contains("[ACP]"), "{}", plan.text);
         // ACP is a transport indicator beside the real isolation label.
         assert!(
-            review.text.contains("🔒 my-reviewer (sandboxed) [ACP]"),
+            review.text.contains("🔒 my-reviewer (microvm) [ACP]"),
             "{}",
             review.text
         );
@@ -552,7 +548,7 @@ async fn a_dormant_backbone_keeps_its_own_launch_through_a_parallel_group() {
         [ContainerSlotEvent::LaunchDescribed {
             launch: LaunchMetadata::new(
                 leader,
-                agent("claude", Some(RuntimeKind::DockerSbxExperimental)).for_step("leader"),
+                agent("claude", Some(RuntimeKind::BuiltinExperimental)).for_step("leader"),
             ),
         }],
     );
@@ -631,7 +627,7 @@ async fn reconnected_and_older_peer_slots_show_only_what_was_published() {
         SlotId(uuid::Uuid::new_v4()),
         LaunchMetadata::new(
             LaunchId::new(),
-            agent("my-reviewer", Some(RuntimeKind::DockerSbxExperimental)).for_step("current"),
+            agent("my-reviewer", Some(RuntimeKind::BuiltinExperimental)).for_step("current"),
         ),
         None,
         false,
@@ -640,13 +636,14 @@ async fn reconnected_and_older_peer_slots_show_only_what_was_published() {
         SlotId(uuid::Uuid::new_v4()),
         LaunchMetadata::new(
             LaunchId::new(),
-            agent("claude", Some(RuntimeKind::DockerSbxExperimental)).for_step("older"),
+            agent("claude", Some(RuntimeKind::BuiltinExperimental)).for_step("older"),
         ),
         None,
         false,
     );
     older.launch = None;
-    assert!(older.sandboxed);
+    // An older peer may still send `sandboxed: true`; it is never a runtime.
+    older.sandboxed = true;
     let mut placeholder = SlotSnapshot::for_launch(
         SlotId(uuid::Uuid::new_v4()),
         LaunchMetadata::new(LaunchId::new(), LaunchFacts::default().for_step("odd")),
@@ -655,8 +652,20 @@ async fn reconnected_and_older_peer_slots_show_only_what_was_published() {
     );
     placeholder.launch = None;
     placeholder.agent_display_name = "attached agent".into();
+    // An older peer's launch recorded on the removed Docker Sandboxes
+    // runtime: readable, its runtime unknown and never another backend.
+    let mut wire = serde_json::to_value(LaunchMetadata::new(
+        LaunchId::new(),
+        agent("codex", Some(RuntimeKind::Docker)).for_step("retired"),
+    ))
+    .unwrap();
+    wire["runtime"] = serde_json::json!("sbx");
+    let retired_launch: LaunchMetadata = serde_json::from_value(wire).unwrap();
+    assert_eq!(retired_launch.facts.runtime, None);
+    let retired =
+        SlotSnapshot::for_launch(SlotId(uuid::Uuid::new_v4()), retired_launch, None, false);
     let mut events = vec![ContainerSlotEvent::GroupStarted];
-    for slot in [&current, &older, &placeholder] {
+    for slot in [&current, &older, &placeholder, &retired] {
         events.push(ContainerSlotEvent::Launched {
             launch: slot.launch_metadata(),
             io: Some(io()),
@@ -668,21 +677,27 @@ async fn reconnected_and_older_peer_slots_show_only_what_was_published() {
         tabs::ContainerWindowState::Minimized,
     ] {
         let shown = frames(&mut app, state);
-        assert_eq!(shown.len(), 3, "{shown:?}");
+        assert_eq!(shown.len(), 4, "{shown:?}");
         let current = find(&shown, "current");
         assert!(
-            current.text.contains("🔒 my-reviewer (sandboxed)"),
+            current.text.contains("🔒 my-reviewer (microvm)"),
             "{}",
             current.text
         );
         let older = find(&shown, "older");
         assert!(older.text.contains("🔒 claude "), "{}", older.text);
         assert!(!older.text.contains("(sandboxed)"), "{}", older.text);
+        assert!(!older.text.contains("(microvm)"), "{}", older.text);
         assert!(!older.text.contains("(containerized)"), "{}", older.text);
         // A placeholder agent name is unknown, not an agent called that.
         let odd = find(&shown, "odd");
         assert!(odd.text.contains("🔒 agent "), "{}", odd.text);
         assert!(!odd.text.contains("attached agent"), "{}", odd.text);
+        let retired = find(&shown, "retired");
+        assert!(retired.text.contains("🔒 codex "), "{}", retired.text);
+        for label in ["(sandboxed)", "(containerized)", "(microvm)"] {
+            assert!(!retired.text.contains(label), "{}", retired.text);
+        }
     }
 
     // Reconnect: the viewer drops its slots and rebinds the same step to a
@@ -698,7 +713,7 @@ async fn reconnected_and_older_peer_slots_show_only_what_was_published() {
     );
     let rebound = LaunchMetadata::new(
         LaunchId::new(),
-        agent("my-reviewer", Some(RuntimeKind::DockerSbxExperimental)).for_step("current"),
+        agent("my-reviewer", Some(RuntimeKind::BuiltinExperimental)).for_step("current"),
     );
     apply(
         &mut app,
@@ -720,7 +735,7 @@ async fn reconnected_and_older_peer_slots_show_only_what_was_published() {
     );
     let shown = frames(&mut app, tabs::ContainerWindowState::Minimized);
     let current = find(&shown, "current");
-    assert!(current.text.contains("(sandboxed)"), "{}", current.text);
+    assert!(current.text.contains("(microvm)"), "{}", current.text);
     assert_eq!(current.color, Color::Green, "{}", current.text);
     drop(app);
     s.finish();
