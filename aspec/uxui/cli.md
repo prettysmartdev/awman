@@ -959,7 +959,9 @@ unsupported-attachment error; named sessions are never relabeled Default.
   Project rows sit directly together. The active square is cyan, the selection
   is yellow, and neither uses a dot or a filled background. The `awman`
   wordmark is muted grey. The expanded strip uses lowercase `default` and
-  `+ new project` labels; collapsed abbreviations remain uppercase.
+  `+ new project` labels; collapsed squares show a single uppercase initial,
+  even when projects share it, so labels have equal padding on both sides.
+  Full names in the expanded strip distinguish projects with the same initial.
   The expanded `+ new project` row matches the
   project rows in width.
   Up/Down move the highlight

@@ -74,8 +74,11 @@ pub(super) fn render_strip(app: &App, area: Rect, frame: &mut Frame) {
             } else {
                 entry.name.as_str()
             }
+            .to_string()
         } else {
-            entry.abbreviation.as_str()
+            // The square has an odd-width interior, so two letters cannot
+            // have equal padding. Shared initials are resolved by expanding.
+            entry.abbreviation.chars().take(1).collect::<String>()
         };
         let style = Style::default().fg(color).add_modifier(if active {
             Modifier::BOLD
