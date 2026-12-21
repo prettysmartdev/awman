@@ -2,9 +2,10 @@
 //! (`docker`, `container`, `gh`, `git`, `cargo`, …) inside a test
 //! sandbox's `bin/` directory. FakeCli protocol v1 (WI 0144 design 6.2).
 //!
-//! This file must use only `std`. It is compiled as a `[[bin]]` target of
+//! This file uses `std`, plus Crossterm's safe Windows console-mode helper.
+//! It is compiled as a `[[bin]]` target of
 //! every package whose tests need it (`awman-fake-cli`, `xtask-fake-cli`,
-//! `awman-test-support-fake-cli`), so it cannot depend on any crate.
+//! `awman-test-support-fake-cli`), which declare that Windows dependency.
 //!
 //! # How it works
 //!
@@ -180,26 +181,13 @@ fn pause(ms: u64) {
 
 #[cfg(windows)]
 fn enable_console_vt() {
-    use std::ffi::c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetStdHandle(which: u32) -> *mut c_void;
-        fn GetConsoleMode(handle: *mut c_void, mode: *mut u32) -> i32;
-        fn SetConsoleMode(handle: *mut c_void, mode: u32) -> i32;
-    }
+    use std::io::IsTerminal;
     // Match a terminal-aware CLI: interpret VT output in ConPTY instead of
-    // writing escape characters into its screen buffer. Pipes have no mode.
-    for which in [-11_i32, -12_i32] {
-        // SAFETY: borrowed standard handles; `mode` is valid for the query.
-        unsafe {
-            let handle = GetStdHandle(which as u32);
-            let mut mode = 0;
-            if GetConsoleMode(handle, &mut mode) != 0
-                && SetConsoleMode(handle, mode | 0x0001 | 0x0004) == 0
-            {
-                fail("fake: cannot enable console VT output");
-            }
-        }
+    // writing escape characters into its screen buffer. This safe API first
+    // enables VT processing; the PTY contract verifies the resulting bytes.
+    // Pipes have no console mode and retain byte-for-byte output.
+    if std::io::stdout().is_terminal() && !crossterm::ansi_support::supports_ansi() {
+        fail("fake: cannot enable console VT output");
     }
 }
 

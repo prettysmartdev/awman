@@ -50,8 +50,12 @@ awman-test-support = { workspace = true }
 tempfile = { workspace = true }
 portable-pty = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+# The shared fake CLI enables console VT output through a safe API.
+crossterm = { workspace = true }
+
 # The fake command-line tool the release contract tests install as `git`, `gh`,
-# `cargo`, `awman`, … (std-only source shared with awman-cli's tests).
+# `cargo`, `awman`, … (source shared with awman-cli's tests).
 [[bin]]
 name = "xtask-fake-cli"
 path = "../crates/awman-test-support/fake-cli/main.rs"
