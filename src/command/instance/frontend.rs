@@ -274,6 +274,9 @@ impl InstanceCommandFrontend {
         &self,
         request: DialogRequest,
     ) -> Result<DialogResponse, CommandError> {
+        if self.command_cancel.is_cancelled() {
+            return Err(CommandError::Aborted);
+        }
         let _ = self.dialog_tx.send(request);
         if let Some(wake) = &self.wake {
             wake.notify_one();
@@ -326,6 +329,9 @@ impl InstanceCommandFrontend {
         request: DialogRequest,
         mut finished: impl FnMut() -> bool,
     ) -> Result<DialogResponse, CommandError> {
+        if self.command_cancel.is_cancelled() {
+            return Err(CommandError::Aborted);
+        }
         self.signals.take_report_dialog_dismiss();
         let _ = self.dialog_tx.send(request);
         if let Some(wake) = &self.wake {
@@ -767,6 +773,45 @@ mod cancellation_contracts {
                 cancel.cancel();
                 assert!(matches!(worker.join().unwrap(), Err(CommandError::Aborted)));
             });
+        }
+    }
+
+    #[test]
+    fn precancelled_dialog_aborts_without_sending_a_request() {
+        for report in [false, true] {
+            let shared = TabCommandFeeds::new();
+            shared.command_cancel.cancel();
+            let (request_tx, request_rx) = std::sync::mpsc::channel();
+            let (_response_tx, response_rx) = std::sync::mpsc::channel();
+            let (stdout, _) = tokio::sync::mpsc::unbounded_channel();
+            let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+            let frontend = InstanceCommandFrontend::new(
+                crate::command::dispatch::parsed_input::parse(
+                    "ready",
+                    crate::command::dispatch::catalogue::CommandCatalogue::get(),
+                )
+                .unwrap(),
+                DialogChannels::new(request_tx, response_rx),
+                AgentIo {
+                    stdout: stdout.clone(),
+                    stderr: stdout,
+                    stdin_tx,
+                    stdin_rx,
+                    resize: None,
+                    initial_size: None,
+                },
+                shared,
+            );
+            let request = DialogRequest::WorkflowStepConfirm(
+                crate::command::prompts::workflow_step_confirm("build", "test"),
+            );
+            let result = if report {
+                frontend.ask_report_dialog("build", request)
+            } else {
+                frontend.ask_dialog(request)
+            };
+            assert!(matches!(result, Err(CommandError::Aborted)));
+            assert!(request_rx.try_recv().is_err());
         }
     }
 }
