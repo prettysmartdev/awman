@@ -214,6 +214,7 @@ pub(crate) async fn prepare(
     let mut run_opts = AgentRunOptions {
         native_session: intent.flags.profile.agent_session.clone(),
         profile_state: tail.profile_run_state(),
+        settings_profile_name: tail.profile().map(|p| p.execution_binding().name),
         host_copy: admitted.retry_policy.clone(),
         command_secrets: engines.command_secrets(),
         yolo_authorized: intent.flags.yolo.explicit,
@@ -243,6 +244,7 @@ pub(crate) async fn prepare(
     // ACP sends the task as its first turn; interactive automation delivers
     // it once, guarded, after readiness.
     if admitted.transport == Transport::Acp || admitted.transport.withholds_task() {
+        run_opts.first_task_out_of_band = intent.task.is_some();
         run_opts.initial_prompt = None;
         // The project context of a definition with no system-prompt
         // delivery leads that out-of-band first prompt instead (`run`).

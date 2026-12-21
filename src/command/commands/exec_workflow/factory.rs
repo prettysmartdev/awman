@@ -631,6 +631,7 @@ impl CommandLayerFactory {
             working_dir_override: step_cwd,
             native_session: None,
             profile_state: None,
+            settings_profile_name: None,
             automation_channel: None,
             command_secrets: self.engines.command_secrets(),
             // Set from the policy outcome below.
@@ -645,6 +646,7 @@ impl CommandLayerFactory {
             initial_prompt: Some(substitution.rendered),
             // Workflow agents run over stdio: the task rides in-band.
             first_prompt_out_of_band: false,
+            first_task_out_of_band: false,
             allow_docker: self.flags.allow_docker,
             non_interactive: self.flags.non_interactive,
             structured_output: self.output_dir.is_some(),
@@ -715,6 +717,7 @@ impl CommandLayerFactory {
         )
         .await?;
         run_opts.profile_state = profile.get().map(|p| p.run_state());
+        run_opts.settings_profile_name = profile.get().map(|p| p.execution_binding().name);
         if let Some(warning) = &credentials.warning {
             self.shared.lock().unwrap().write_message(UserMessage {
                 level: MessageLevel::Warning,

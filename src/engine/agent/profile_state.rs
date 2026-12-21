@@ -1,6 +1,6 @@
 //! Definition-selected sanitized settings and history staging. Guest state is
 //! untrusted input; only allowlisted settings and provider history are retained.
-use super::session_seed::copy_profile_tree;
+use super::session_seed::{copy_profile_tree, Selection};
 use crate::data::fs::path_guard::TrustedBase;
 use crate::data::fs::private_files::{create_private_dir, write_private_json_atomic};
 use crate::data::settings_profile::NativeSessionId;
@@ -23,6 +23,11 @@ pub enum SeedSanitizer {
     CopilotConfig,
     ClineSettings,
     AntigravitySettings,
+    /// `~/.gemini/antigravity-cli/settings.json`: CLI preferences.
+    AntigravityCliSettings,
+    /// `~/.gemini/antigravity-cli/cache/onboarding.json`: completion markers
+    /// only, through [`AntigravityOnboarding`].
+    AntigravityOnboarding,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeedRule {
@@ -145,22 +150,52 @@ impl ProfileStateSpec {
                 .any(|p| path == p || path.starts_with(&format!("{p}/")))
     }
 
-    fn selected(&self, p: &Path) -> bool {
+    /// Typed selection for import and export. A settings path is an exact
+    /// regular file, so it always passes through its sanitizer: a directory
+    /// at that name is refused and nothing below it is selected. Ancestors
+    /// opened only to reach a settings file or history must be directories.
+    /// History roots keep their whole subtree.
+    fn selected(&self, p: &Path) -> Selection {
         if p == Path::new(CLAUDE_RUNTIME_CONFIG) && self.claude_config() {
-            return true;
+            return Selection::File;
         }
         let path = p.to_string_lossy();
-        !self.excluded(&path)
-            && self
-                .settings
-                .iter()
-                .map(|s| s.path.as_str())
-                .chain(self.history.iter().map(String::as_str))
-                .any(|v| {
-                    path == v
-                        || path.starts_with(&format!("{v}/"))
-                        || v.starts_with(&format!("{path}/"))
-                })
+        if self.excluded(&path) {
+            return Selection::Skip;
+        }
+        let within = |v: &str| path == v || path.starts_with(&format!("{v}/"));
+        let above = |v: &str| v.starts_with(&format!("{path}/"));
+        if self.history.iter().any(|v| within(v)) {
+            return Selection::Include;
+        }
+        if self.settings.iter().any(|s| s.path == path) {
+            return Selection::File;
+        }
+        if self
+            .settings
+            .iter()
+            .map(|s| s.path.as_str())
+            .chain(self.history.iter().map(String::as_str))
+            .any(above)
+        {
+            return Selection::Directory;
+        }
+        Selection::Skip
+    }
+    /// HOME seeding selects settings files and their ancestors only.
+    fn seed_selected(&self, p: &Path) -> Selection {
+        let path = p.to_string_lossy();
+        if self.settings.iter().any(|r| r.path == path) {
+            Selection::File
+        } else if self
+            .settings
+            .iter()
+            .any(|r| r.path.starts_with(&format!("{path}/")))
+        {
+            Selection::Directory
+        } else {
+            Selection::Skip
+        }
     }
     pub fn import(&self, source: &TrustedBase, dest: &Path) -> Result<(), EngineError> {
         copy_profile_tree(source, dest, &|p| self.selected(p), &|p, b| {
@@ -195,17 +230,9 @@ impl ProfileStateSpec {
                     ));
                 }
             }
-            copy_profile_tree(
-                home,
-                &tree,
-                &|p| {
-                    let path = p.to_string_lossy();
-                    self.settings
-                        .iter()
-                        .any(|r| r.path == path || r.path.starts_with(&format!("{path}/")))
-                },
-                &|p, b| self.transform(p, b),
-            )?;
+            copy_profile_tree(home, &tree, &|p| self.seed_selected(p), &|p, b| {
+                self.transform(p, b)
+            })?;
         }
         self.snapshot(&tree, staging)
     }
@@ -475,6 +502,75 @@ fn safe_endpoint(value: &serde_json::Value) -> bool {
             .is_ok_and(|u| u.username().is_empty() && u.password().is_none() && u.query().is_none())
     })
 }
+/// String preferences retained from the Antigravity CLI settings file.
+const ANTIGRAVITY_CLI_STRING_KEYS: &[&str] = &[
+    "model",
+    "modelProvider",
+    "colorScheme",
+    "lightColorScheme",
+    "darkColorScheme",
+];
+
+/// The error every malformed onboarding file produces. It names no path,
+/// value or parser detail.
+const ONBOARDING_INVALID: &str =
+    "invalid Antigravity setup state; complete Antigravity setup again or remove the malformed onboarding file";
+
+/// Antigravity's locally recorded setup completion markers
+/// (`~/.gemini/antigravity-cli/cache/onboarding.json`). Each field is
+/// independent: `None` is absence, `Some(false)` an explicit false. Nothing
+/// is defaulted, merged or inferred from another field, and none of them
+/// says anything about credentials, terms, telemetry or trust.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AntigravityOnboardingState {
+    pub consumer: Option<bool>,
+    pub enterprise: Option<bool>,
+    pub general: Option<bool>,
+}
+
+impl AntigravityOnboardingState {
+    const CONSUMER: &'static str = "consumerOnboardingComplete";
+    const ENTERPRISE: &'static str = "enterpriseOnboardingComplete";
+    const GENERAL: &'static str = "onboardingComplete";
+
+    /// Strict UTF-8 JSON object. A recognized field that is present must be a
+    /// boolean (`null` included is refused); unrelated fields are dropped.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self, EngineError> {
+        let invalid = || EngineError::Config(ONBOARDING_INVALID.into());
+        let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+        let value: serde_json::Value = serde_json::from_str(text).map_err(|_| invalid())?;
+        let object = value.as_object().ok_or_else(invalid)?;
+        let field = |key: &str| -> Result<Option<bool>, EngineError> {
+            match object.get(key) {
+                None => Ok(None),
+                Some(serde_json::Value::Bool(b)) => Ok(Some(*b)),
+                Some(_) => Err(invalid()),
+            }
+        };
+        Ok(Self {
+            consumer: field(Self::CONSUMER)?,
+            enterprise: field(Self::ENTERPRISE)?,
+            general: field(Self::GENERAL)?,
+        })
+    }
+
+    /// The projected object holding exactly the present fields.
+    pub(crate) fn to_json_bytes(self) -> Result<Vec<u8>, EngineError> {
+        let mut out = serde_json::Map::new();
+        for (key, value) in [
+            (Self::CONSUMER, self.consumer),
+            (Self::ENTERPRISE, self.enterprise),
+            (Self::GENERAL, self.general),
+        ] {
+            if let Some(value) = value {
+                out.insert(key.into(), serde_json::Value::Bool(value));
+            }
+        }
+        serde_json::to_vec_pretty(&serde_json::Value::Object(out))
+            .map_err(|e| EngineError::Config(e.to_string()))
+    }
+}
+
 pub fn sanitize(kind: &SeedSanitizer, bytes: &[u8]) -> Result<Vec<u8>, EngineError> {
     use serde_json::{json, Value};
     use SeedSanitizer::*;
@@ -540,6 +636,11 @@ pub fn sanitize(kind: &SeedSanitizer, bytes: &[u8]) -> Result<Vec<u8>, EngineErr
             .map(String::into_bytes)
             .map_err(|e| EngineError::Config(e.to_string()));
     }
+    if *kind == AntigravityOnboarding {
+        // Never routed through the general preference path below: only the
+        // verified completion markers survive.
+        return AntigravityOnboardingState::parse(bytes)?.to_json_bytes();
+    }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| EngineError::Config("invalid profile settings encoding".into()))?;
     let input: Value = crate::data::jsonc::parse_tolerant(text).map_err(|_| {
@@ -570,11 +671,38 @@ pub fn sanitize(kind: &SeedSanitizer, bytes: &[u8]) -> Result<Vec<u8>, EngineErr
             "actModeApiModelId",
         ],
         AntigravitySettings => &["model", "theme", "modelProvider", "exclude", "deny"],
-        CodexToml => unreachable!(),
+        // Restrictive `exclude`/`deny` are kept by value as in the legacy file;
+        // string preferences are handled below with type checks.
+        AntigravityCliSettings => &["exclude", "deny"],
+        CodexToml | AntigravityOnboarding => unreachable!(),
     };
     for k in keys {
         if let Some(v) = input.get(k) {
             out[*k] = v.clone();
+        }
+    }
+    if *kind == AntigravityCliSettings {
+        // Documented string preferences, kept by name and never defaulted.
+        // A custom scheme name is preserved even though its theme asset is
+        // not part of the profile state.
+        for k in ANTIGRAVITY_CLI_STRING_KEYS {
+            if let Some(v) = input.get(*k).filter(|v| v.is_string()) {
+                out[*k] = v.clone();
+            }
+        }
+        // Only the documented stricter tool permission mode is retained, so
+        // the profile can never be weaker than the provider default.
+        if let Some(mode) = input.get("toolPermission") {
+            match mode.as_str() {
+                Some("strict") => out["toolPermission"] = mode.clone(),
+                Some(_) => {}
+                None => {
+                    return Err(EngineError::Config(
+                        "unknown Antigravity toolPermission shape; restrictive policy cannot be dropped"
+                            .into(),
+                    ))
+                }
+            }
         }
     }
     if *kind == ClaudeConfig {
@@ -691,4 +819,290 @@ fn preserve_restrictions(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::agent::first_party::{ANTIGRAVITY_CLI_SETTINGS, ANTIGRAVITY_ONBOARDING};
+
+    fn antigravity() -> ProfileStateSpec {
+        crate::engine::agent::first_party::first_party("antigravity")
+            .unwrap()
+            .profile_state
+            .unwrap()
+    }
+
+    /// Profile staging as `begin_staging` creates it.
+    fn stage(path: &Path) -> &Path {
+        std::fs::create_dir_all(path.join("tree")).unwrap();
+        path
+    }
+
+    fn onboarding(bytes: &str) -> Result<serde_json::Value, EngineError> {
+        sanitize(&SeedSanitizer::AntigravityOnboarding, bytes.as_bytes())
+            .map(|out| serde_json::from_slice(&out).unwrap())
+    }
+
+    #[test]
+    fn onboarding_projection_keeps_only_present_boolean_markers() {
+        let out = onboarding(
+            r#"{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":false,
+                "onboardingComplete":true,"accountEmail":"x","token":"y","telemetry":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            serde_json::json!({"consumerOnboardingComplete":true,
+                "enterpriseOnboardingComplete":false,"onboardingComplete":true})
+        );
+        // Absence stays absence; consumer never implies enterprise or general.
+        assert_eq!(
+            onboarding(r#"{"consumerOnboardingComplete":true}"#).unwrap(),
+            serde_json::json!({"consumerOnboardingComplete":true})
+        );
+        assert_eq!(
+            onboarding(r#"{"enterpriseOnboardingComplete":true}"#).unwrap(),
+            serde_json::json!({"enterpriseOnboardingComplete":true})
+        );
+        assert_eq!(
+            onboarding(r#"{"onboardingComplete":false}"#).unwrap(),
+            serde_json::json!({"onboardingComplete":false})
+        );
+        assert_eq!(
+            onboarding(r#"{"futureMarker":true}"#).unwrap(),
+            serde_json::json!({})
+        );
+        assert_eq!(
+            AntigravityOnboardingState::parse(br#"{"onboardingComplete":true}"#).unwrap(),
+            AntigravityOnboardingState {
+                consumer: None,
+                enterprise: None,
+                general: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn malformed_onboarding_state_is_a_content_free_settings_error() {
+        for input in [
+            "[]",
+            "true",
+            "null",
+            "not json",
+            "{\"onboardingComplete\":true,}",
+            r#"{"onboardingComplete":null}"#,
+            r#"{"onboardingComplete":"true"}"#,
+            r#"{"consumerOnboardingComplete":1}"#,
+            r#"{"enterpriseOnboardingComplete":{}}"#,
+        ] {
+            match onboarding(input) {
+                Err(EngineError::Config(message)) => {
+                    assert_eq!(message, ONBOARDING_INVALID, "{input}")
+                }
+                other => panic!("{input}: {other:?}"),
+            }
+        }
+        assert!(matches!(
+            sanitize(&SeedSanitizer::AntigravityOnboarding, &[0xff, 0xfe]),
+            Err(EngineError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn cli_settings_keep_color_schemes_and_restrictive_policy_only() {
+        let out = sanitize(
+            &SeedSanitizer::AntigravityCliSettings,
+            br#"{"colorScheme":"solarized","lightColorScheme":"light","darkColorScheme":"my-theme",
+                "model":"m","modelProvider":"p","toolPermission":"strict",
+                "trustedWorkspaces":["/"],"hooks":{"start":"run"},"telemetry":true,
+                "permissions":{"deny":["Shell(rm)"],"allow":["*"]},"exclude":["secret"]}"#,
+        )
+        .unwrap();
+        let out: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            out,
+            serde_json::json!({"colorScheme":"solarized","lightColorScheme":"light",
+                "darkColorScheme":"my-theme","model":"m","modelProvider":"p",
+                "toolPermission":"strict","permissions":{"deny":["Shell(rm)"]},
+                "exclude":["secret"]})
+        );
+        // Omitted preferences are not defaulted; wrong types are not retained.
+        let out = sanitize(
+            &SeedSanitizer::AntigravityCliSettings,
+            br#"{"colorScheme":7,"toolPermission":"auto"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out).unwrap(),
+            serde_json::json!({})
+        );
+        assert!(sanitize(
+            &SeedSanitizer::AntigravityCliSettings,
+            br#"{"toolPermission":{"mode":"strict"}}"#
+        )
+        .is_err());
+        assert!(sanitize(&SeedSanitizer::AntigravityCliSettings, b"[]").is_err());
+    }
+
+    #[test]
+    fn antigravity_profile_seeds_cli_settings_and_onboarding_and_changes_layout() {
+        let spec = antigravity();
+        let rules: Vec<_> = spec
+            .settings
+            .iter()
+            .map(|r| (r.path.as_str(), r.sanitizer.clone()))
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                (".gemini/settings.json", SeedSanitizer::AntigravitySettings),
+                (
+                    ANTIGRAVITY_CLI_SETTINGS,
+                    SeedSanitizer::AntigravityCliSettings
+                ),
+                (ANTIGRAVITY_ONBOARDING, SeedSanitizer::AntigravityOnboarding),
+            ]
+        );
+        let mut legacy = spec.clone();
+        legacy.settings.truncate(1);
+        assert_ne!(spec.layout_key(), legacy.layout_key());
+        assert!(spec
+            .layout_key()
+            .contains(".gemini/antigravity-cli/cache/onboarding.json"));
+    }
+
+    #[test]
+    fn antigravity_profile_selection_is_typed() {
+        let spec = antigravity();
+        let s = |p: &str| spec.selected(Path::new(p));
+        assert_eq!(s(".gemini"), Selection::Directory);
+        assert_eq!(s(".gemini/antigravity-cli/cache"), Selection::Directory);
+        assert_eq!(s(ANTIGRAVITY_ONBOARDING), Selection::File);
+        assert_eq!(s(ANTIGRAVITY_CLI_SETTINGS), Selection::File);
+        assert_eq!(s(".gemini/settings.json"), Selection::File);
+        assert_eq!(
+            s(".gemini/antigravity-cli/conversations/a.json"),
+            Selection::Include
+        );
+        for skipped in [
+            ".gemini/antigravity-cli/cache/onboarding.json/private",
+            ".gemini/antigravity-cli/cache/other.json",
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+            ".gemini/oauth_creds.json",
+            ".gemini/antigravity-cli/settings.json/x",
+        ] {
+            assert_eq!(s(skipped), Selection::Skip, "{skipped}");
+        }
+        let seed = |p: &str| spec.seed_selected(Path::new(p));
+        assert_eq!(seed(".gemini/antigravity-cli"), Selection::Directory);
+        assert_eq!(seed(ANTIGRAVITY_ONBOARDING), Selection::File);
+        assert_eq!(
+            seed(".gemini/antigravity-cli/conversations"),
+            Selection::Skip
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn seed_import_and_export_apply_the_same_onboarding_projection() {
+        let sandbox = awman_test_support::TestSandbox::new();
+        let home = sandbox.tmp().join("home");
+        let cli = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(cli.join("cache")).unwrap();
+        std::fs::create_dir_all(cli.join("conversations")).unwrap();
+        let onboarding_bytes =
+            br#"{"consumerOnboardingComplete":true,"onboardingComplete":true,"account":"a"}"#;
+        std::fs::write(cli.join("cache/onboarding.json"), onboarding_bytes).unwrap();
+        std::fs::write(cli.join("cache/other.json"), "{}").unwrap();
+        std::fs::write(
+            cli.join("settings.json"),
+            r#"{"colorScheme":"dark","trustedWorkspaces":["/"]}"#,
+        )
+        .unwrap();
+        std::fs::write(cli.join("conversations/one.json"), "{}").unwrap();
+        std::fs::write(cli.join("antigravity-oauth-token"), "token").unwrap();
+        let spec = antigravity();
+        let read = |root: &Path, p: &str| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(root.join(p)).unwrap()).unwrap()
+        };
+        let expected_onboarding =
+            serde_json::json!({"consumerOnboardingComplete":true,"onboardingComplete":true});
+
+        let seeded = sandbox.tmp().join("seeded");
+        spec.seed(Some(&TrustedBase::resolve(&home)), None, stage(&seeded))
+            .unwrap();
+        let tree = seeded.join("tree");
+        assert_eq!(read(&tree, ANTIGRAVITY_ONBOARDING), expected_onboarding);
+        assert_eq!(
+            read(&tree, ANTIGRAVITY_CLI_SETTINGS),
+            serde_json::json!({"colorScheme":"dark"})
+        );
+        for absent in [
+            ".gemini/antigravity-cli/cache/other.json",
+            ".gemini/antigravity-cli/conversations",
+            ".gemini/antigravity-cli/antigravity-oauth-token",
+        ] {
+            assert!(!tree.join(absent).exists(), "{absent}");
+        }
+        // Host bytes are unchanged.
+        assert_eq!(
+            std::fs::read(cli.join("cache/onboarding.json")).unwrap(),
+            onboarding_bytes
+        );
+
+        // Import of a host-owned tree and export of a guest run tree project
+        // the same way; an extra key added by the guest is dropped.
+        let run = sandbox.tmp().join("runs/run");
+        std::fs::create_dir_all(&run).unwrap();
+        spec.import(&TrustedBase::resolve(&home), &run).unwrap();
+        assert_eq!(read(&run, ANTIGRAVITY_ONBOARDING), expected_onboarding);
+        assert!(run
+            .join(".gemini/antigravity-cli/conversations/one.json")
+            .is_file());
+        assert!(!run
+            .join(".gemini/antigravity-cli/cache/other.json")
+            .exists());
+        std::fs::write(
+            run.join(ANTIGRAVITY_ONBOARDING),
+            r#"{"consumerOnboardingComplete":true,"onboardingComplete":false,"x":1}"#,
+        )
+        .unwrap();
+        let exported = sandbox.tmp().join("exported");
+        spec.export(&run, stage(&exported)).unwrap();
+        assert_eq!(
+            read(&exported.join("tree"), ANTIGRAVITY_ONBOARDING),
+            serde_json::json!({"consumerOnboardingComplete":true,"onboardingComplete":false})
+        );
+
+        // A directory at the onboarding leaf is refused, never copied as-is.
+        std::fs::remove_file(run.join(ANTIGRAVITY_ONBOARDING)).unwrap();
+        std::fs::create_dir_all(run.join(ANTIGRAVITY_ONBOARDING)).unwrap();
+        std::fs::write(run.join(ANTIGRAVITY_ONBOARDING).join("x"), "{}").unwrap();
+        assert!(spec
+            .export(&run, stage(&sandbox.tmp().join("refused")))
+            .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn malformed_onboarding_fails_profile_seed() {
+        let sandbox = awman_test_support::TestSandbox::new();
+        let home = sandbox.tmp().join("home");
+        let cache = home.join(".gemini/antigravity-cli/cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("onboarding.json"),
+            r#"{"onboardingComplete":"yes"}"#,
+        )
+        .unwrap();
+        let err = antigravity()
+            .seed(
+                Some(&TrustedBase::resolve(&home)),
+                None,
+                stage(&sandbox.tmp().join("s")),
+            )
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Config(ref m) if m == ONBOARDING_INVALID));
+    }
 }
