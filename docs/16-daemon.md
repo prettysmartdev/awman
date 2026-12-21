@@ -28,6 +28,12 @@ At least one feature must be enabled when starting the daemon. Disabling the
 last persistent feature while it is running leaves the daemon available with
 no features until you stop it or enable one again.
 
+### Squad as a shared presence
+
+When the squad feature is on, the daemon holds one shared Squad presence: a permanent dashboard plus a tab for every task run in progress. It exists once per daemon, whichever TUIs are connected, and it is available on the local owner-only socket even while the engine feature is off or draining. It isn't offered through network listeners or API keys. Every TUI that selects Squad sees the same task tabs and the same state; a TUI started later restores them. Quitting a TUI never stops a run; closing a running task's tab does, for everyone. Stopping and restarting the squad feature gives the presence a fresh start, and tabs of runs the daemon no longer holds disappear from every TUI. See [squad](12-squad.md#squad-in-the-tui).
+
+Squad's task tabs cannot be driven by typed commands, new user-opened tabs or quit requests from the TUI that shows them; they are workflow views of runs the squad scheduler owns.
+
 The engine feature can also start **ephemerally** when a TUI needs it, when
 `daemon.features.engine.allowEphemeral` is enabled. An ephemeral engine is
 shown as such in status and shuts down after its idle timeout. When the last
@@ -321,10 +327,11 @@ applies to new terminals; an already running terminal retains its size.
 input only when this setting and the command's remote-input permission are
 both enabled.
 
-The `daemon.features.squad.interaction` and
-`daemon.features.worker.push.interaction` settings select `interactive` PTY
-mode or `headless` piped mode for each feature. Their defaults are interactive
-and headless respectively. Each feature's `allowOverride` (true by default)
+Squad runs are always interactive, with no setting for it; a leftover
+`daemon.features.squad.interaction` or `daemon.features.squad.allowOverride` value
+is ignored with a warning. The `daemon.features.worker.push.interaction` setting
+selects `interactive` PTY mode or `headless` piped mode for pushed worker jobs
+(headless by default), and the worker's `allowOverride` (true by default)
 controls whether a particular run can request a different mode. The settings
 are live and global; denied overrides fail before the run is queued.
 `daemon.features.worker.pull.interaction` controls pulled jobs (`interactive` by default), with per-server defaults in `workServers.<name>.interaction`. Refused overrides are released as ineligible before cloning. Linked manual servers register for queue listing; automatic servers claim when shared execution capacity is available. See [Workers and Work Servers](17-workers-and-work-servers.md) for supported execution fields.

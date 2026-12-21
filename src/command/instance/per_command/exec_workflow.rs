@@ -23,6 +23,14 @@ impl crate::command::launch::LaunchReports for InstanceCommandFrontend {
 }
 
 impl ExecWorkflowCommandFrontend for InstanceCommandFrontend {
+    fn configure_preset_answers(
+        &mut self,
+        answers: &crate::command::headless::HeadlessDefaults,
+    ) -> Result<(), CommandError> {
+        self.preset = Some(answers.clone());
+        Ok(())
+    }
+
     fn report_workflow_context_path(&mut self, host_path: &std::path::Path) {
         self.workflow
             .set_context_path(Some(host_path.to_path_buf()));
@@ -44,7 +52,7 @@ impl ExecWorkflowCommandFrontend for InstanceCommandFrontend {
         &mut self,
         prompt: &WorkflowResumePrompt,
     ) -> Result<WorkflowResumeDecision, CommandError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.workflow_resume(prompt));
         }
         self.pick_from_keyed_prompt(&crate::command::prompts::workflow_resume(prompt))
@@ -55,6 +63,11 @@ impl ExecWorkflowCommandFrontend for InstanceCommandFrontend {
         work_item: &str,
         reason: &str,
     ) -> Result<(), CommandError> {
+        if self.preset_answers().is_some() {
+            self.messages
+                .info(format!("Cannot resume {work_item}: {reason}"));
+            return Ok(());
+        }
         self.pick_from_keyed_prompt(&crate::command::prompts::dynamic_resume_unavailable(
             work_item, reason,
         ))

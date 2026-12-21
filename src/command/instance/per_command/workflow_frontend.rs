@@ -61,8 +61,24 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         _state: &WorkflowState,
         available: &AvailableActions,
     ) -> Result<NextAction, EngineError> {
-        if let Some(defaults) = self.cli_defaults() {
-            return Ok(defaults.workflow_next_action(available));
+        if let Some(defaults) = self.preset_answers() {
+            if self.preset.is_none() || !available.requested_by_user {
+                return Ok(defaults.workflow_next_action(available));
+            }
+            let board = prompts::workflow_control_board(
+                available.focused_step_label(),
+                available,
+                available
+                    .reported_status
+                    .as_ref()
+                    .map(|s| self.presentation.status_line(s)),
+            );
+            let response = self.ask_user_board(DialogRequest::WorkflowControlBoard(board))?;
+            if response == crate::data::dialog::DialogResponse::Dismissed && !available.can_dismiss
+            {
+                return Ok(defaults.workflow_next_action(available));
+            }
+            return Ok(prompts::board_action(response, available));
         }
         // Which step the board is about, and whether this is the plain
         // "advance to the next step?" case, are the engine's answers (F-18).
@@ -132,6 +148,9 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         &mut self,
         prompt: &Prompt<ParallelGroupDecision>,
     ) -> Result<ParallelGroupDecision, EngineError> {
+        if self.preset_answers().is_some() {
+            return Ok(ParallelGroupDecision::KeepRunning);
+        }
         Ok(self.pick_from_keyed_prompt(prompt)?)
     }
 
@@ -141,17 +160,16 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         remaining: Duration,
         _total: Duration,
     ) -> Result<YoloTickOutcome, EngineError> {
-        if self
-            .yolo_cancel_flag
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
-            if let Ok(mut guard) = self.yolo_state.lock() {
-                *guard = None;
-            }
-            return Ok(YoloTickOutcome::Cancel);
-        }
         if let Ok(mut guard) = self.yolo_state.lock() {
+            if self
+                .yolo_cancel_flag
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                *guard = None;
+                return Ok(YoloTickOutcome::Cancel);
+            }
             *guard = Some(crate::command::instance::feeds::YoloState {
+                generation: self.countdown_generation,
                 step_name: step_name.to_string(),
                 remaining_secs: remaining.as_secs(),
                 kind: self.countdown_kind,
@@ -164,6 +182,10 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         // State is set by yolo_countdown_tick; remember why it runs so the
         // dialog can say so.
         self.countdown_kind = kind;
+        self.countdown_generation = super::super::feeds::next_countdown_generation();
+        if let Ok(mut state) = self.yolo_state.lock() {
+            *state = None;
+        }
         // A new countdown belongs to the current execution only: an Esc
         // left over from an earlier countdown (pressed as it ended, or for
         // an earlier attempt) must not cancel this one.
@@ -188,6 +210,11 @@ impl WorkflowFrontend for InstanceCommandFrontend {
                     launch_id,
                     status: status.cloned(),
                 }
+            });
+        } else {
+            self.container.push(ContainerSlotEvent::SequentialReported {
+                launch_id: self.container.launch_id(),
+                status: status.cloned(),
             });
         }
         let label = status
@@ -361,7 +388,7 @@ impl WorkflowFrontend for InstanceCommandFrontend {
     }
 
     fn confirm_resume(&mut self, mismatch: &ResumeMismatch) -> Result<bool, EngineError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.confirm_resume());
         }
         Ok(self.pick_from_keyed_prompt(&prompts::confirm_resume(mismatch))?)
@@ -369,10 +396,13 @@ impl WorkflowFrontend for InstanceCommandFrontend {
 
     /// Explicit headless/JSON mode cannot open an interactive repair dialog.
     fn supports_interactive_recovery(&self) -> bool {
-        !self.is_headless_invocation()
+        self.preset_answers().is_none()
     }
 
     fn on_phase_step_started(&mut self, kind: PhaseKind, description: &str) {
+        if let Some(logs) = &mut self.logs {
+            logs.begin(kind, description);
+        }
         self.messages
             .info(format!("{}: {description}", kind.label()));
         // Titles the window if the step streams output; the step's factory
@@ -390,6 +420,9 @@ impl WorkflowFrontend for InstanceCommandFrontend {
     /// the container window the same way a PTY step's bytes are, so phase
     /// step output never lands in the outer status log.
     fn on_phase_step_output(&mut self, _kind: PhaseKind, line: &str) {
+        if let Some(logs) = &self.logs {
+            logs.line(line);
+        }
         if !self.phase_stream_open {
             self.phase_stream_open = true;
             self.open_phase_stream();
@@ -398,6 +431,9 @@ impl WorkflowFrontend for InstanceCommandFrontend {
     }
 
     fn on_phase_step_completed(&mut self, kind: PhaseKind, description: &str) {
+        if let Some(logs) = &mut self.logs {
+            logs.finish();
+        }
         self.close_phase_stream(0);
         self.messages
             .success(format!("{}: {description}", kind.label()));
@@ -415,6 +451,18 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         self.close_phase_stream(exit_code);
     }
 
+    fn on_phase_step_fixing(
+        &mut self,
+        _kind: PhaseKind,
+        _description: &str,
+        attempt: u32,
+        of: u32,
+    ) {
+        if let Some(logs) = &self.logs {
+            logs.line(&format!("# on_failure remediation attempt {attempt}/{of}"));
+        }
+    }
+
     fn on_phase_step_failed(
         &mut self,
         kind: PhaseKind,
@@ -423,6 +471,12 @@ impl WorkflowFrontend for InstanceCommandFrontend {
         stderr: &str,
     ) {
         self.close_phase_stream(exit_code);
+        if let Some(logs) = &mut self.logs {
+            if !stderr.is_empty() {
+                logs.line(stderr);
+            }
+            logs.finish();
+        }
         let label = kind.label();
         let msg = if stderr.is_empty() {
             format!("{label} failed: {description} (exit {exit_code})")

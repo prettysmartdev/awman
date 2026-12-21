@@ -121,15 +121,6 @@ impl Tab {
             Ok(mut q) => q.drain(..).collect(),
             Err(_) => return,
         };
-        if self.is_squad
-            && self
-                .squad
-                .as_ref()
-                .is_none_or(|state| state.attach_view.is_none())
-        {
-            self.shared.workflow.update_view(|view| *view = None);
-            return;
-        }
         for event in events {
             self.apply_container_slot_event(event);
         }
@@ -230,6 +221,11 @@ impl Tab {
                     if stuck.is_some() {
                         slot.stuck_rx = stuck;
                     }
+                }
+            }
+            ContainerSlotEvent::SequentialReported { launch_id, status } => {
+                if let Some(slot) = self.backbone_mut(launch_id) {
+                    slot.set_program_status(status);
                 }
             }
             ContainerSlotEvent::LaunchDescribed { launch } => {
@@ -395,6 +391,7 @@ impl Tab {
                     let kind = slot.countdown_kind;
                     if let Ok(mut guard) = slot.yolo_state.lock() {
                         *guard = Some(YoloState {
+                            generation: 0,
                             step_name,
                             remaining_secs,
                             kind,

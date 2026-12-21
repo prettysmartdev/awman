@@ -125,6 +125,8 @@ pub(super) async fn serve_frontend_socket(
     let mut outgoing = Codec::new();
     loop {
         tokio::select! {
+        biased;
+        _ = session.subscription_lagged() => break,
         message = socket.recv().with_subscriber(tracing::subscriber::NoSubscriber::default()) => match message {
                 Some(Ok(Message::Text(text))) => match incoming.decode::<FrontendFrame>(&text) {
                     Ok((seq,frame)) => if session.handle(seq,frame).await.is_err() { refuse(&mut socket,"protocol_error","invalid frontend frame").await; break; },
@@ -136,7 +138,10 @@ pub(super) async fn serve_frontend_socket(
             frame = rx.recv() => {
                 let Some(frame) = frame else { break };
                 let Ok(text) = outgoing.encode(&frame) else { refuse(&mut socket,"protocol_error","engine frame exceeds limit").await; break; };
-            if socket.send(Message::Text(text.into())).with_subscriber(tracing::subscriber::NoSubscriber::default()).await.is_err() { break; }
+            tokio::select! {
+                _ = session.subscription_lagged() => break,
+                sent = socket.send(Message::Text(text.into())).with_subscriber(tracing::subscriber::NoSubscriber::default()) => if sent.is_err() { break; },
+            }
             }
         }
     }

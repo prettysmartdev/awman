@@ -885,7 +885,7 @@ pub(super) fn flags(workflow: &Path, worktree: bool) -> ExecWorkflowCommandFlags
         on_merge_failure: None,
         on_existing_worktree: None,
         prerequisites: Box::new(PrerequisiteFlags::default()),
-        squad_task_prerequisites: None,
+        stored_prerequisite_policy: None,
         overlay_source: awman::data::config::overlays::OverlaySource::Cli,
     }
 }

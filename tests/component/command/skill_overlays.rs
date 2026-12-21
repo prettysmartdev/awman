@@ -383,7 +383,7 @@ async fn chat_and_workflow_steps_deliver_the_library_like_exec_prompt() {
         on_merge_failure: None,
         on_existing_worktree: None,
         prerequisites: Box::new(PrerequisiteFlags::default()),
-        squad_task_prerequisites: None,
+        stored_prerequisite_policy: None,
         overlay_source: awman::data::config::overlays::OverlaySource::Cli,
     };
     let result = ExecWorkflowCommand::new(flags, f.engines.clone(), f.session.clone())

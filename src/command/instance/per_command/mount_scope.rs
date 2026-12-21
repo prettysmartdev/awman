@@ -13,7 +13,7 @@ impl MountScopeFrontend for InstanceCommandFrontend {
         git_root: &Path,
         cwd: &Path,
     ) -> Result<MountScopeDecision, CommandError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.mount_scope());
         }
         let prompt = crate::command::prompts::mount_scope(git_root, cwd);

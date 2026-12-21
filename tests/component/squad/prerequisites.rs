@@ -13,9 +13,12 @@ use awman::command::commands::squad::commands::{
     SquadAddRequest, SquadCommand, SquadCommandFrontend, SquadOutcome, SquadSubcommand,
 };
 use awman::command::commands::squad::gateway::{CreateTask, DaemonStatus, TaskGateway, UpdateTask};
+use awman::command::commands::squad::task_policy::{
+    collect_task_prerequisites, TaskPrerequisitePlan,
+};
 use awman::command::commands::workflow_prerequisites::{
-    collect_task_prerequisites, IdentityChoice, PrerequisiteScope, TaskPrerequisitePlan,
-    WorkflowPrerequisiteFlow, WorkflowPrerequisiteFlowOptions, WorkflowPrerequisiteFrontend,
+    IdentityChoice, PrerequisiteScope, WorkflowPrerequisiteFlow, WorkflowPrerequisiteFlowOptions,
+    WorkflowPrerequisiteFrontend,
 };
 use awman::command::commands::Command;
 use awman::command::dispatch::{catalogue::FrontendKind, Engines};
@@ -430,7 +433,7 @@ impl TaskGateway for RecordingGateway {
         Ok(self.stored())
     }
     async fn list(&self) -> Result<Vec<Task>, CommandError> {
-        unimplemented!()
+        Ok(self.task.lock().unwrap().iter().cloned().collect())
     }
     async fn get(&self, _: &str) -> Result<Task, CommandError> {
         Ok(self.stored())
@@ -647,36 +650,64 @@ async fn editing_a_nested_directory_task_keeps_its_captured_scope() {
     let nested = parent.join("nested");
     let env = env_with_token(&sandbox).with_invocation(parent.clone(), vec!["awman".into()]);
     let engines = engines(&sandbox, &env);
-    let gateway = RecordingGateway::new(Some(task("nested", &nested, MountScope::Directory)));
+    let selected = task("nested", &nested, MountScope::Directory);
+    let id = selected.id.clone();
+    let gateway = RecordingGateway::new(Some(selected));
     let updated = gateway.updated.clone();
     let recorder = Arc::new(Mutex::new(Recorder::asking(IdentityChoice::Continue)));
     SquadCommand::new(
         SquadSubcommand::Edit {
-            name: "nested".into(),
+            name: id.to_string(),
             interview: true,
             update: UpdateTask::default(),
         },
         Some(Box::new(gateway)),
-        engines,
+        engines.clone(),
     )
     .with_env(env)
     .run_with_frontend(Box::new(SharedRecorder(recorder.clone())))
     .await
     .unwrap();
-    let recorder = recorder.lock().unwrap();
-    let report = recorder.reports.last().unwrap();
-    assert_eq!(report.checks.len(), 1);
-    let identity = &report.checks[0];
-    assert_eq!(identity.prerequisite, WorkflowPrerequisite::GitIdentity);
-    // The parent's repository-local identity would have satisfied it.
-    assert_ne!(identity.status, PrerequisiteStatus::Satisfied);
-    let text = recorder.all_text();
-    assert!(
-        !text.contains(PARENT_REMOTE) && !text.contains(PARENT_IDENTITY),
-        "{text}"
-    );
-    assert!(recorder.warnings().is_empty(), "{:?}", recorder.warnings());
+    {
+        let recorder = recorder.lock().unwrap();
+        let report = recorder.reports.last().unwrap();
+        assert_eq!(report.checks.len(), 1);
+        let identity = &report.checks[0];
+        assert_eq!(identity.prerequisite, WorkflowPrerequisite::GitIdentity);
+        // The parent's repository-local identity would have satisfied it.
+        assert_ne!(identity.status, PrerequisiteStatus::Satisfied);
+        let text = recorder.all_text();
+        assert!(
+            !text.contains(PARENT_REMOTE) && !text.contains(PARENT_IDENTITY),
+            "{text}"
+        );
+        assert!(recorder.warnings().is_empty(), "{:?}", recorder.warnings());
+    }
     assert!(updated.lock().unwrap()[0].prerequisites.is_some());
+    assert_eq!(
+        updated.lock().unwrap()[0].expected_task_id.as_ref(),
+        Some(&id)
+    );
+    // A task recreated under the same name cannot satisfy the old edit.
+    let replacement = RecordingGateway::new(Some(task("nested", &nested, MountScope::Directory)));
+    let updated = replacement.updated.clone();
+    let recorder = Arc::new(Mutex::new(Recorder::asking(IdentityChoice::Continue)));
+    let env = env_with_token(&sandbox).with_invocation(parent.clone(), vec!["awman".into()]);
+    let result = SquadCommand::new(
+        SquadSubcommand::Edit {
+            name: id.to_string(),
+            interview: true,
+            update: UpdateTask::default(),
+        },
+        Some(Box::new(replacement)),
+        engines,
+    )
+    .with_env(env)
+    .run_with_frontend(Box::new(SharedRecorder(recorder.clone())))
+    .await;
+    assert!(result.unwrap_err().to_string().contains("was not found"));
+    assert!(updated.lock().unwrap().is_empty());
+    assert!(recorder.lock().unwrap().reports.is_empty());
     sandbox.finish();
 }
 
@@ -1075,24 +1106,9 @@ struct WorkflowFrontends {
     bus: awman::command::commands::api_server::event_bus::EventBus,
 }
 impl awman::command::commands::squad::evaluation::SquadRunFrontends for WorkflowFrontends {
-    fn leader_frontend(
+    fn run_frontend(
         &self,
-        _: &str,
-        _: &awman::data::ids::RunId,
-        _: &Path,
-        _: &str,
-        _: awman::command::commands::mount_scope::MountScopeDecision,
-        _: awman::command::interaction::InteractionDecision,
-    ) -> Result<Box<dyn awman::engine::agent_runtime::frontend::AgentFrontend>, CommandError> {
-        panic!("this test starts at the validated generated-workflow handoff")
-    }
-    fn workflow_frontend(
-        &self,
-        _: &str,
-        _: &awman::data::ids::RunId,
-        _: &Path,
-        _: awman::command::commands::mount_scope::MountScopeDecision,
-        _: awman::command::interaction::InteractionDecision,
+        _: &awman::command::commands::squad::evaluation::SquadRunStart,
     ) -> Result<
         Box<dyn awman::command::commands::exec_workflow::ExecWorkflowCommandFrontend>,
         CommandError,
@@ -1257,6 +1273,7 @@ abort_on_failure = false
             Arc::new(WorkflowFrontends { bus }),
         );
         let mut request = EvaluationRequest {
+            cancel: tokio_util::sync::CancellationToken::new(),
             task: task(&format!("task-{index}"), &root, MountScope::Directory),
             run_id: awman::data::ids::RunId::new(),
             task_dir: root.clone(),

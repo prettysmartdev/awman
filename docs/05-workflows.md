@@ -1531,6 +1531,33 @@ While it runs, a project workflow keeps:
 
 ---
 
+## Attaching to a running workflow
+
+A workflow another process is running — one started through the API or the daemon's queue, or a squad task's run — can be watched, and stepped into, from an ordinary TUI command tab with `attach`:
+
+```
+attach cmd_01J...                 # a command the daemon is running
+attach cmd_01J... --step implement
+attach cmd_01J... --read-only
+attach task_01J...                # a squad task's run (or: squad attach issue-triage)
+```
+
+Use the full ID. In the TUI an attach without a terminal selector **follows the whole run**: the leader or first step, then every later step and parallel container as it starts, with the [Workflow Overview](#workflow-overview-and-step-status) and status log alongside. When the run ends, the viewer ends. `--step` limits the viewer to terminals for the named step, and `--read-only` watches without requesting input or resizing the agent's terminal (see [Agent sessions: Attaching](03-agent-sessions.md#monitoring-running-agents)).
+
+A few rules apply to every attach:
+
+- **It is pinned to one run.** The viewer follows the run it first found. It never moves to a later run of the same task or command, and a response from a replaced run is never shown.
+- **Read-only means read-only.** With `--read-only` you can watch the terminals and the workflow overview without typing into an agent, resizing it, requesting input control or changing the workflow.
+- **Live workflow controls.** Attaching to a whole Squad run opens a separate view of its existing task tab, including any current countdown and Workflow Control Board. Authorized viewers can use the board and countdown controls, including **a** to explicitly abort. Read-only views display pending decisions with control actions unavailable. Attachment to command IDs and attachment filtered by step or container currently show the run's terminal output and available workflow overview only.
+- **Detaching keeps the run going.** **Ctrl+C** and **Ctrl+\\** end your attachment, including while a countdown or the control board is open. Closing the attachment view returns to the original tab. To abort the run, use the authorized workflow controls. See [Detaching from a container](02-using-the-tui.md#detaching-from-a-container).
+- **A command running inside another local awman process can't be attached to.** Its terminals aren't served by the daemon, so `attach` reports that the owner is unreachable. A finished daemon command can still be opened, one terminal at a time, to read its history.
+
+### Squad task tabs
+
+Squad's task tabs are the same thing without the typing: when a [squad](12-squad.md) task starts a run, the daemon opens a workflow tab for it, and every TUI selecting Squad shows it. The tab behaves like an `exec workflow` tab — Workflow Overview, status log, yolo countdown, the Workflow Control Board (**Ctrl+W**), dialogs, **Ctrl+M**/**Ctrl+O**/**Ctrl+S** window cycling, scrolling and copying — but it takes no commands, it opens in the background, and it closes by itself 30 seconds after the run ends. Squad runs never wait for you: every answer was captured when the task was created, and anything a run would otherwise ask fails it immediately. Closing a running task's tab (**Ctrl+C**, then **Ctrl+T** in the close-tab dialog) stops the run for every TUI; detaching does not apply, because the tab is the run's own view. See [Squad in the TUI](12-squad.md#squad-in-the-tui).
+
+---
+
 ## Workflow control board (TUI only)
 
 Press **Ctrl+W** at any time to open the **workflow control board** — a popup that lets you redirect execution without waiting for the current step to finish. Ctrl+W works regardless of whether the container window is maximized or minimized.

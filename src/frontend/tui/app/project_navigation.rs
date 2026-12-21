@@ -2,7 +2,7 @@
 use super::*;
 use crate::command::instance::{OpenProjectTabRequest, OpenedTab};
 use crate::data::frontend_protocol::*;
-use crate::data::instance_snapshot::ProjectsProjection;
+use crate::data::instance_snapshot::{ProjectsProjection, StripTarget};
 use crate::data::project::ProjectErrorCode;
 use crate::data::project::RepoBindingId;
 use crate::data::project::{ProjectBatchSave, ProjectManagementAction};
@@ -55,6 +55,8 @@ fn operation_error(
 pub struct ProjectNavigation {
     pub projection: ProjectsProjection,
     pub highlight: Option<usize>,
+    /// Local selection until the Squad tab-set attachment is wired up.
+    pub squad_selected: bool,
     selection_mode: SelectionMode,
     pub wizard: Option<ProjectWizard>,
     pub error: Option<String>,
@@ -91,6 +93,7 @@ impl ProjectNavigation {
         Self {
             projection,
             highlight: None,
+            squad_selected: false,
             selection_mode: SelectionMode::Manual,
             wizard: None,
             error: None,
@@ -120,11 +123,24 @@ impl ProjectNavigation {
 
 impl App {
     pub fn visible_tab_indices(&self) -> Vec<usize> {
+        if self.projects.squad_selected {
+            return self.squad_tab_indices();
+        }
         self.tabs
             .iter()
             .enumerate()
+            .filter(|(_, tab)| !self.outside_projects(tab))
             .filter_map(|(i, tab)| {
-                let id = self.backend.tab_id(&tab.session_id);
+                let source = self
+                    .owner_views
+                    .source(tab.session_id)
+                    .unwrap_or(tab.session_id);
+                let id = self.backend.tab_id(&source);
+                if source != tab.session_id
+                    && (id.is_none() || !self.tabs.iter().any(|tab| tab.session_id == source))
+                {
+                    return None;
+                }
                 let project = id
                     .as_ref()
                     .and_then(|id| self.projects.projection.project_of(id))
@@ -145,12 +161,7 @@ impl App {
             .map(|entry| unicode_width::UnicodeWidthStr::width(entry.name.as_str()))
             .max()
             .unwrap_or(0);
-        project_strip_width(
-            width,
-            self.projects.projection.sidebar_visible,
-            self.projects.highlight.is_some(),
-            longest,
-        )
+        project_strip_width(width, true, self.projects.highlight.is_some(), longest)
     }
     pub fn project_modal(&self) -> bool {
         self.projects.modal()
@@ -159,19 +170,19 @@ impl App {
     pub fn project_shortcut(&mut self) {
         self.projects.error = None;
         self.refresh_project_projection();
-        if self.projects.projection.sidebar_visible {
-            self.projects.selection_mode = SelectionMode::AwaitingRepeat;
-            self.projects.highlight = Some(
-                self.projects
-                    .projection
-                    .entries
-                    .iter()
-                    .position(|e| e.id == self.projects.projection.selected)
-                    .unwrap_or(0),
-            );
+        self.projects.selection_mode = SelectionMode::AwaitingRepeat;
+        self.projects.highlight = Some(if self.projects.squad_selected {
+            self.projects.projection.entries.len() + 1
+        } else if self.projects.projection.entries.len() == 1 {
+            1
         } else {
-            self.open_project_wizard();
-        }
+            self.projects
+                .projection
+                .entries
+                .iter()
+                .position(|e| e.id == self.projects.projection.selected)
+                .unwrap_or(0)
+        });
         self.needs_redraw = true;
     }
     fn open_project_wizard(&mut self) {
@@ -352,7 +363,7 @@ impl App {
                     self.projects.highlight = Some(highlight.saturating_sub(1))
                 }
                 super::super::keymap::ProjectSelectionKey::Next => {
-                    self.projects.highlight = Some((highlight + 1).min(count))
+                    self.projects.highlight = Some((highlight + 1).min(count + 1))
                 }
                 super::super::keymap::ProjectSelectionKey::Cancel => self.projects.highlight = None,
                 super::super::keymap::ProjectSelectionKey::Confirm => {
@@ -428,13 +439,42 @@ impl App {
         let Some(highlight) = self.projects.highlight else {
             return;
         };
-        if allow_new && highlight == self.projects.projection.entries.len() {
-            self.open_project_wizard();
-        } else if let Some(entry) = self.projects.projection.entries.get(highlight) {
-            self.project_operation(ProjectRequest::Select {
-                project_id: entry.id,
-            });
+        let targets = self.projects.projection.strip_targets();
+        let project_id = match targets.get(highlight) {
+            Some(StripTarget::Squad) => {
+                self.select_squad_project();
+                return;
+            }
+            Some(StripTarget::NewProject) if allow_new => {
+                self.open_project_wizard();
+                return;
+            }
+            Some(StripTarget::Default) => None,
+            Some(StripTarget::Named(id)) => Some(*id),
+            _ => return,
+        };
+        self.leave_squad_project();
+        self.project_operation(ProjectRequest::Select { project_id });
+    }
+
+    /// A left click on the project strip: the same selection as moving the
+    /// highlight there and pressing Enter (`+ new project` opens the wizard,
+    /// Squad shows its tab group).
+    pub fn click_strip_target(&mut self, target: usize) {
+        if self.projects.busy() || self.projects.modal() || self.active_dialog.is_some() {
+            return;
         }
+        self.projects.highlight = Some(target);
+        self.confirm_project_selection(true);
+        self.needs_redraw = true;
+    }
+
+    /// Selection boundary for the daemon-held Squad tab set.
+    pub fn select_squad_project(&mut self) {
+        self.projects.highlight = None;
+        self.projects.cancel_cycle();
+        self.enter_squad_project(true);
+        self.needs_redraw = true;
     }
 
     pub fn poll_project_selection(&mut self, now: Instant) {
@@ -744,7 +784,10 @@ impl App {
         });
         let highlighted_plus =
             self.projects.highlight == Some(self.projects.projection.entries.len());
+        let highlighted_squad =
+            self.projects.highlight == Some(self.projects.projection.entries.len() + 1);
         let mut projection = self.backend.projects();
+        projection.squad = self.squad_projection();
         // Local backends deliberately leave presentation-owned attention to us.
         for entry in &mut projection.entries {
             let local = self
@@ -767,7 +810,9 @@ impl App {
         }
         self.projects.projection = projection;
         if self.projects.highlight.is_some() {
-            self.projects.highlight = Some(if highlighted_plus {
+            self.projects.highlight = Some(if highlighted_squad {
+                self.projects.projection.entries.len() + 1
+            } else if highlighted_plus {
                 self.projects.projection.entries.len()
             } else {
                 highlighted_project
@@ -789,7 +834,7 @@ impl App {
             });
         }
         let visible = self.visible_tab_indices();
-        if selection_changed || !visible.contains(&self.active_tab) {
+        if (selection_changed && !self.squad_selected()) || !visible.contains(&self.active_tab) {
             let last = self
                 .projects
                 .projection

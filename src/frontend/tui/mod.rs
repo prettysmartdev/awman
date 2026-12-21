@@ -23,7 +23,7 @@ use crate::command::engine_handoff::{
 use crate::command::error::CommandError;
 use crate::command::instance::backend::InstanceBackend;
 use crate::command::instance::remote::{RemoteInstanceBackend, RemoteOpen};
-use crate::command::instance::{InitialTabOpened, InitialTabSpec, StartupRun};
+use crate::command::instance::{InitialTabOpened, InitialTabSpec};
 use crate::command::integrations::IntegrationRegistry;
 use crate::data::config::env::EnvSnapshot;
 use crate::data::config::tui::TuiBackend;
@@ -49,6 +49,7 @@ mod key_handler;
 pub mod keymap;
 mod mouse;
 mod mouse_handler;
+pub mod owner_views;
 pub mod program_status_emitter;
 mod project_remediation;
 pub mod pty;
@@ -57,13 +58,17 @@ mod region_scroll;
 pub mod queue;
 pub mod remote_tab;
 pub mod render;
-pub mod squad_attach;
-pub mod squad_indicator;
 pub mod squad_poll;
+pub mod squad_project;
+/// The dashboard's task-grid state. Lives beside the tab views but belongs
+/// to the Squad pseudo-project, not to any tab.
+#[path = "tabs/squad_state.rs"]
+pub mod squad_state;
 pub mod tabs;
 pub mod text_edit;
 mod tips;
 pub mod user_message;
+pub mod viewer;
 pub mod workflow_view;
 
 use app::App;
@@ -71,13 +76,14 @@ use dialogs::Dialog;
 pub use fatal_startup::run_fatal_startup;
 use tabs::Tab;
 
-/// What the TUI opens with. The normal tab is built from `ctx.session`; squad
-/// opens the singleton squad tab and no directory-bound tab at all; `View` is
-/// the hidden `awman view` secondary frontend over an existing daemon-hosted
+/// What the TUI opens with. The normal tab is built from `ctx.session`;
+/// `SelectSquad` (bare `awman squad`) opens the same tab and then selects
+/// the Squad pseudo-project, starting its daemon when needed; `View` is the
+/// hidden `awman view` secondary frontend over an existing daemon-hosted
 /// instance.
 pub enum InitialTab {
     Normal,
-    Squad,
+    SelectSquad,
     View(ViewArgs),
 }
 
@@ -101,7 +107,12 @@ pub enum InitialTab {
 ///
 /// `initial_tab` selects the opening tab: `Normal` uses `ctx.session`,
 /// including the `ready` / `agents status --watch` startup auto-spawn;
-/// `Squad` opens the singleton squad tab (§2.2) with no auto-spawn.
+/// `SelectSquad` does the same and then shows the Squad group.
+///
+/// Whatever the engine, the Squad pseudo-project's tabs come from the
+/// daemon: [`DaemonSquadConnector`] opens a second frontend connection to
+/// its resident Squad tab set, so a builtin TUI keeps its own projects local
+/// and still shows the daemon's running tasks.
 ///
 /// `startup_messages` are printed to stderr before the TUI takes the terminal.
 ///
@@ -159,7 +170,7 @@ async fn run_tui(
                 return 1;
             }
         },
-        (InitialTab::Normal | InitialTab::Squad, false) => {
+        (InitialTab::Normal | InitialTab::SelectSquad, false) => {
             match select_backend(&session, catalogue).await {
                 Ok(chosen) => chosen,
                 Err(error) => {
@@ -169,47 +180,54 @@ async fn run_tui(
             }
         }
     };
-    let backend: Arc<dyn InstanceBackend> = match chosen {
-        Chosen::Builtin => {
-            let session_manager = Arc::new(SessionManager::in_memory(session.env().clone()));
-            App::local_backend(catalogue, ctx.engines, session_manager, &runtime_handle)
-        }
-        Chosen::Fallback(notice) => {
-            notices.push(notice);
-            let session_manager = Arc::new(SessionManager::in_memory(session.env().clone()));
-            App::local_backend(catalogue, ctx.engines, session_manager, &runtime_handle)
-        }
-        Chosen::Remote(backend) => backend,
-    };
+    let (backend, dashboard_backend): (Arc<dyn InstanceBackend>, Option<Arc<dyn InstanceBackend>>) =
+        match chosen {
+            Chosen::Builtin => {
+                let session_manager = Arc::new(SessionManager::in_memory(session.env().clone()));
+                (
+                    App::local_backend(catalogue, ctx.engines, session_manager, &runtime_handle),
+                    None,
+                )
+            }
+            Chosen::Fallback(notice) => {
+                notices.push(notice);
+                let session_manager = Arc::new(SessionManager::in_memory(session.env().clone()));
+                (
+                    App::local_backend(catalogue, ctx.engines, session_manager, &runtime_handle),
+                    None,
+                )
+            }
+            Chosen::Remote(backend) => {
+                // Task interviews use the ordinary command frontend. Their local
+                // dashboard session must not create an API tab in this TUI's
+                // ordinary daemon instance.
+                let session_manager = Arc::new(SessionManager::in_memory(session.env().clone()));
+                let dashboard =
+                    App::local_backend(catalogue, ctx.engines, session_manager, &runtime_handle);
+                (backend, Some(dashboard))
+            }
+        };
 
     // The selected engine instance owns the worker and all picked leases.
     let queue_session = session.clone();
 
     // Open the first tab through the instance. The instance decides and
     // starts the startup command (`ready` / `agents status --watch`) — only
-    // for a directory-bound tab, never for the squad tab, and never when
-    // only a fatal error is shown; this binds what it started.
-    let spec = match initial_tab {
-        InitialTab::Normal | InitialTab::View(_) => InitialTabSpec::Session {
-            session,
-            fatal_startup_error: fatal_runtime_error.is_some(),
-            pty_size: App::new_tab_pty_size(),
-        },
-        InitialTab::Squad => InitialTabSpec::Squad { fallback: session },
+    // for a directory-bound tab, and never when only a fatal error is
+    // shown; this binds what it started.
+    let select_squad = matches!(initial_tab, InitialTab::SelectSquad);
+    let squad_session = session.clone();
+    let spec = InitialTabSpec::Session {
+        session,
+        fatal_startup_error: fatal_runtime_error.is_some(),
+        pty_size: App::new_tab_pty_size(),
     };
     let (mut app, startup) = match backend.open_initial(spec) {
         InitialTabOpened::Normal { tab } => {
             let (tab, startup) = Tab::from_opened(tab);
             (App::with_backend(backend, tab, runtime_handle), startup)
         }
-        InitialTabOpened::Squad { session, gateway } => {
-            let build = App::assemble_squad_tab(session, gateway, &runtime_handle);
-            (
-                App::with_backend(backend, build.tab, runtime_handle),
-                StartupRun::NotStarted,
-            )
-        }
-        InitialTabOpened::SquadFailed { tab, error } => {
+        InitialTabOpened::Failed { tab, error } => {
             let (tab, startup) = Tab::from_opened(tab);
             let mut app = App::with_backend(backend, tab, runtime_handle);
             app.status_bar.text = error.to_string();
@@ -242,18 +260,21 @@ async fn run_tui(
         };
     }
 
-    // WI 0112: the bottom-row squad indicator probes the daemon for the
-    // life of the event loop, on every tab, whether or not a squad tab ever
-    // opens. Started here — never in `App::new` — so unit-test apps stay
-    // free of filesystem side effects.
-    let indicator_cancel = tokio_util::sync::CancellationToken::new();
-    let indicator_handle = app.backend.start_squad_indicator(indicator_cancel.clone());
+    // The Squad pseudo-project reaches the daemon's resident tab set on
+    // either engine. At start-up it connects only to a daemon that already
+    // runs; bare `awman squad` selects it and starts the daemon if needed.
+    app.squad.set_dashboard_backend(dashboard_backend);
+    app.squad.set_connector(Arc::new(DaemonSquadConnector::new(
+        squad_session,
+        catalogue,
+    )));
+    if select_squad {
+        app.enter_squad_project(false);
+    } else {
+        app.discover_squad();
+    }
 
     let result = event_loop::run_event_loop(&mut app);
-    indicator_cancel.cancel();
-    if let Some(handle) = indicator_handle {
-        handle.abort();
-    }
 
     // Quit, last-tab close and a TUI error all end the instance here, which
     // cancels every running command (a panic unwinds through the instance's
@@ -270,6 +291,78 @@ async fn run_tui(
             eprintln!("awman: TUI error: {e}");
             1
         }
+    }
+}
+
+/// How a TUI reaches the daemon's resident Squad tab set: the daemon's task
+/// API names the resident instance, and a secondary frontend that presents
+/// every engine tab connects to it. Starts nothing. The frontend announces
+/// the TUI session's captured environment.
+pub struct DaemonSquadConnector {
+    session: Session,
+    catalogue: &'static CommandCatalogue,
+    runtime: tokio::runtime::Handle,
+}
+
+impl DaemonSquadConnector {
+    /// Must be called inside the TUI's tokio runtime.
+    pub fn new(session: Session, catalogue: &'static CommandCatalogue) -> Self {
+        Self {
+            session,
+            catalogue,
+            runtime: tokio::runtime::Handle::current(),
+        }
+    }
+}
+
+impl squad_project::SquadConnector for DaemonSquadConnector {
+    fn daemon_running(&self) -> bool {
+        crate::command::commands::squad::supervisor::DaemonResolver::from_env(self.session.env())
+            .and_then(|resolver| resolver.daemon_is_running())
+            .unwrap_or(false)
+    }
+
+    fn connect(&self) -> Result<squad_project::SquadLink, squad_project::SquadConnectError> {
+        use crate::command::commands::squad::supervisor::DaemonResolver;
+        use crate::command::dispatch::catalogue::GatewayNeed;
+        let env = self.session.env().clone();
+        let resolver = DaemonResolver::from_env(&env).map_err(|error| error.to_string())?;
+        let gateway = self
+            .runtime
+            .block_on(resolver.gateway_for(GatewayNeed::IfRunning))
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "the awman daemon is not running".to_string())?;
+        let status = self
+            .runtime
+            .block_on(gateway.status())
+            .map_err(|error| error.to_string())?;
+        if !status.running {
+            return Err(squad_project::SquadConnectError::Disabled);
+        }
+        let instance = status
+            .squad_instance_id
+            .ok_or_else(|| "the daemon's squad feature is not running".to_string())?;
+        let endpoint = LocalDaemonLink::new(env, self.session.effective_config())
+            .endpoint()
+            .map_err(|error| format!("no awman daemon is reachable: {error}"))?;
+        let mut hello = hello(
+            &self.session,
+            FrontendRole::Secondary,
+            Default::default(),
+            Some(ViewScope::All),
+        );
+        hello.env = self.session.env().to_hello_env();
+        let open = RemoteOpen::secondary(
+            &endpoint,
+            instance,
+            hello,
+            self.session.env().clone(),
+            self.catalogue,
+        )
+        .presenting_engine_tabs();
+        let backend =
+            RemoteInstanceBackend::connect_blocking(open).map_err(|error| error.to_string())?;
+        Ok(squad_project::SquadLink { backend, gateway })
     }
 }
 
@@ -373,6 +466,7 @@ fn hello(
     let (cols, rows) = App::new_tab_pty_size();
     let env = process_env();
     Hello {
+        access: Default::default(),
         protocol: FRONTEND_SUBPROTOCOL.to_string(),
         build: env!("CARGO_PKG_VERSION").to_string(),
         kind: FrontendKindWire::Tui,

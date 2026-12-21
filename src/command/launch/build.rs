@@ -27,7 +27,6 @@ use crate::engine::agent_runtime::AgentInstance;
 use crate::engine::auth::AgentCredentials;
 use crate::engine::container::options::ResolvedContainerOptions;
 use crate::engine::error::EngineError;
-use crate::engine::squad::launcher::SquadContainerIdentity;
 use tokio_util::sync::CancellationToken;
 
 use super::StartGate;
@@ -77,6 +76,24 @@ impl<T> LaunchReportFrontend for T where
 {
 }
 
+/// A caller's stable naming prefix and attribution labels for its launches.
+#[derive(Debug, Clone)]
+pub struct ContainerIdentity {
+    pub name_prefix: String,
+    pub labels: Vec<(String, String)>,
+}
+
+impl ContainerIdentity {
+    fn stamp(&self, mut options: ResolvedContainerOptions) -> ResolvedContainerOptions {
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        options.name = Some(crate::engine::container::options::ContainerName::new(
+            format!("{}-{}", self.name_prefix, &unique[..8]),
+        ));
+        options.labels.extend(self.labels.clone());
+        options
+    }
+}
+
 /// One resolved launch, ready to build. It owns its inputs, so the build can
 /// run on the blocking pool.
 /// It is cloned for each attempt, so a host-settings budget recovery can
@@ -101,8 +118,8 @@ pub(crate) struct BuildRequest {
     pub step: Option<String>,
     /// What was launched. Reported only once the instance exists.
     pub facts: LaunchFacts,
-    /// A squad-generated run stamps its task's container identity.
-    pub squad: Option<SquadContainerIdentity>,
+    /// Optional caller-supplied container naming and attribution.
+    pub identity: Option<ContainerIdentity>,
     /// The invocation's host-settings decisions (WI 0165): the copy policy
     /// is resolved through them for every attempt. Shared by admission and
     /// every launch of the invocation (a workflow's steps).
@@ -413,12 +430,12 @@ fn build_resolved<E: From<EngineError>>(
         run_opts,
         policy,
         step,
-        squad,
+        identity,
         ..
     } = request;
     let step = step.as_deref();
-    let resolved = match squad {
-        Some(identity) => identity.stamp(resolved)?,
+    let resolved = match identity {
+        Some(identity) => identity.stamp(resolved),
         None => resolved,
     };
     check(engines, &resolved)?;

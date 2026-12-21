@@ -590,6 +590,8 @@ fn squad_update(ctx: &BuildContext) -> Result<UpdateTask, CommandError> {
         None
     };
     Ok(UpdateTask {
+        expected_updated_at: None,
+        expected_task_id: None,
         description: ctx.flags.string("description"),
         interval_secs: ctx
             .flags
@@ -622,14 +624,10 @@ fn squad_prerequisite_policy(
         return Ok(None);
     }
     if !ctx.caller.frontend().is_local_user() {
-        let mut session = ctx.session.clone();
-        let mut config = session.flags().clone();
-        config.squad_prerequisites = true;
-        session.set_flags(config);
         prerequisites::check_flag_widening(
             ctx.caller.frontend(),
             &flags,
-            &prerequisites::policy_for(&session, &Default::default(), None),
+            &prerequisites::policy_for(&ctx.session, &Default::default(), None),
         )?;
     }
     let mut policy = crate::data::config::workflows::PrerequisitePolicy::from_flags(&flags);
@@ -672,6 +670,7 @@ impl Command for SquadCommand {
                 // The squad feature's summary comes from the running daemon;
                 // without one (no gateway) the answer is "not running".
                 let mut status = DaemonStatus {
+                    squad_instance_id: None,
                     running: false,
                     pid: None,
                     bound_addr: None,
@@ -750,28 +749,55 @@ impl Command for SquadCommand {
                         interview,
                         update,
                     } => {
-                        let update = if interview {
+                        // The dashboard sends a task ID, which cannot be a
+                        // task slug. Pin it before asking any questions.
+                        let current = if name.starts_with("task_") {
+                            let id = crate::data::ids::TaskId::parse(&name)
+                                .map_err(|error| CommandError::Other(error.to_string()))?;
+                            Some(
+                                gateway
+                                    .list()
+                                    .await?
+                                    .into_iter()
+                                    .find(|task| task.id == id)
+                                    .ok_or_else(|| {
+                                        CommandError::Other(format!("task {id} was not found"))
+                                    })?,
+                            )
+                        } else if interview || update.prerequisites.is_some() {
+                            Some(gateway.get(&name).await?)
+                        } else {
+                            None
+                        };
+                        let name = current
+                            .as_ref()
+                            .map(|task| task.name.clone())
+                            .unwrap_or(name);
+                        let mut update = if interview {
                             // The interview needs the task as it stands to
                             // prefill its prompts, so it starts from a read
                             // rather than from the flags.
-                            let current = gateway.get(&name).await?;
+                            let current = current.as_ref().expect("interview has a captured task");
                             let pool = read_task_agent_pool(&name, &env)?;
                             collect_task_edit_interview(
                                 frontend.as_mut(),
-                                &current,
+                                current,
                                 &pool,
                                 &engines.global_config,
                             )?
                         } else {
                             update
                         };
-                        let mut update = update;
+                        if let Some(current) = current.as_ref() {
+                            update.expected_updated_at = Some(current.updated_at);
+                            update.expected_task_id = Some(current.id.clone());
+                        }
                         if interview {
                             // The same prerequisite questions as `squad add`, under
                             // the task's captured scope (WI 0149, WI 0088): a
                             // directory task stays a directory task.
-                            let current = gateway.get(&name).await?;
-                            let plan = crate::command::commands::workflow_prerequisites::TaskPrerequisitePlan::for_task(&current);
+                            let current = current.as_ref().expect("interview has a captured task");
+                            let plan = crate::command::commands::squad::task_policy::TaskPrerequisitePlan::for_task(current);
                             if let Some(policy) = ask_task_prerequisites(
                                 frontend.as_mut(),
                                 &engines,
@@ -783,11 +809,15 @@ impl Command for SquadCommand {
                             }
                         } else if let Some(edit) = update.prerequisites.take() {
                             // A flag changes only the credential it names.
-                            let current = gateway.get(&name).await?;
+                            let current = current
+                                .as_ref()
+                                .expect("prerequisite edit has a captured task");
                             update.prerequisites = Some(match &current.prerequisites {
-                                Some(stored) => crate::command::commands::workflow_prerequisites::edit_task_policy(
-                                    stored, &edit,
-                                ),
+                                Some(stored) => {
+                                    crate::command::commands::squad::task_policy::edit_task_policy(
+                                        stored, &edit,
+                                    )
+                                }
                                 None => edit,
                             });
                         }
@@ -878,12 +908,12 @@ impl Command for SquadCommand {
 /// The answers become the task's stored policy (decisions only). `None`
 /// leaves the policy unset.
 ///
-/// [`TaskPrerequisitePlan`]: crate::command::commands::workflow_prerequisites::TaskPrerequisitePlan
+/// [`TaskPrerequisitePlan`]: crate::command::commands::squad::task_policy::TaskPrerequisitePlan
 fn ask_task_prerequisites(
     frontend: &mut dyn SquadCommandFrontend,
     engines: &Engines,
     local_user: bool,
-    plan: Option<&crate::command::commands::workflow_prerequisites::TaskPrerequisitePlan>,
+    plan: Option<&crate::command::commands::squad::task_policy::TaskPrerequisitePlan>,
     env: &EnvSnapshot,
 ) -> Result<Option<crate::data::config::workflows::PrerequisitePolicy>, CommandError> {
     if !local_user || !frontend.can_ask_prerequisites() {
@@ -892,7 +922,7 @@ fn ask_task_prerequisites(
     let Some(plan) = plan else {
         return Ok(None);
     };
-    crate::command::commands::workflow_prerequisites::collect_task_prerequisites(
+    crate::command::commands::squad::task_policy::collect_task_prerequisites(
         engines,
         crate::command::dispatch::catalogue::FrontendKind::Cli,
         plan,
@@ -911,11 +941,9 @@ fn new_task_prerequisite_plan(
     req: &CreateTask,
     git_engine: &GitEngine,
     env: &EnvSnapshot,
-) -> Result<
-    Option<crate::command::commands::workflow_prerequisites::TaskPrerequisitePlan>,
-    CommandError,
-> {
-    use crate::command::commands::workflow_prerequisites::TaskPrerequisitePlan;
+) -> Result<Option<crate::command::commands::squad::task_policy::TaskPrerequisitePlan>, CommandError>
+{
+    use crate::command::commands::squad::task_policy::TaskPrerequisitePlan;
     match &req.workspace {
         TaskWorkspace::Default => {
             let durable = SquadPaths::from_env(env)?.task_dir(&req.name)?;

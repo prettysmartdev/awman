@@ -17,7 +17,7 @@ use crate::command::instance::{
 };
 use crate::command::stats_sampler::{ContainerStatsSampler, StatsRequest, StatsTarget};
 use crate::data::config::env::Env;
-use crate::data::session::{Session, SessionId};
+use crate::data::session::SessionId;
 use crate::data::session_manager::SessionManager;
 use crate::frontend::tui::command_frontend::TuiPresentation;
 use crate::frontend::tui::dialogs::{Dialog, DialogRequest, DialogResponse};
@@ -38,17 +38,6 @@ pub struct StatusBar {
     /// A runtime notice (an in-place builtin state upgrade). While set it
     /// replaces the hints in the status bar; the next key press clears it.
     pub notice: Option<String>,
-}
-
-/// A live squad gateway, as Layer 2 reports it.
-pub use crate::command::commands::squad::supervisor::{
-    SquadStartError, SquadStartup, SquadStartupResult,
-};
-
-/// Everything [`App::assemble_squad_tab`] produces.
-pub struct SquadTabBuild {
-    pub tab: Tab,
-    pub gateway: Arc<dyn crate::command::commands::squad::gateway::TaskGateway>,
 }
 
 /// Hand the terminal to a host command, or take it back (see
@@ -95,12 +84,10 @@ pub struct App {
     /// event loop performs it and answers.
     pub terminal_op: Option<TerminalOp>,
     pub runtime_handle: tokio::runtime::Handle,
-    /// A squad daemon start that is running on the tokio runtime, waiting for
-    /// the daemon to publish its endpoint. `Some` only between the user
-    /// accepting the daemon-start confirmation and
-    /// [`App::poll_squad_startup`] draining the result, which is also what
-    /// keeps a second `y` from spawning a second daemon.
-    pub squad_startup_rx: Option<std::sync::mpsc::Receiver<SquadStartupResult>>,
+    /// The Squad pseudo-project: its dashboard and its connection to the
+    /// daemon's shared task tabs (WI 0180).
+    pub squad: crate::frontend::tui::squad_project::SquadProject,
+    pub owner_views: super::owner_views::OwnerViews,
     /// Samples container resource figures off the draw loop. Owns the
     /// cadence, the blocking dispatch and the one-query-per-slot rule; this
     /// module only says which slots to sample and where each sample goes
@@ -110,11 +97,6 @@ pub struct App {
     /// notice a switch *away* from the squad tab and hand focus back to the
     /// command box, without every tab-switching path having to know.
     pub last_active_tab: usize,
-    /// Squad daemon health for the bottom-row indicator (WI 0112). Written by
-    /// the instance's `SquadIndicatorPoller` started in `tui::run`; read by
-    /// the renderer. Starts `Unknown` and stays so in unit tests, which never
-    /// start the poller.
-    pub squad_indicator: crate::frontend::tui::squad_indicator::SharedSquadIndicator,
     /// Window-management requests, claims and engine loss (WI 0142); the
     /// renderer asks it how claimed windows draw.
     pub remote_view: crate::frontend::tui::remote_tab::RemoteTabView,
@@ -161,14 +143,16 @@ impl App {
     /// Present `backend`'s instance, starting with `initial_tab`.
     pub fn with_backend(
         backend: Arc<dyn InstanceBackend>,
-        initial_tab: Tab,
+        mut initial_tab: Tab,
         runtime_handle: tokio::runtime::Handle,
     ) -> Self {
         let stats_sampler = backend.stats_sampler();
+        if backend.viewer_only() {
+            initial_tab.host = crate::frontend::tui::tabs::TabHost::View;
+        }
         // `App` accepts a pre-built tab for rendering, but the instance owns
         // the Session object. This also covers the synthetic squad tab.
         backend.adopt_session(&initial_tab.session);
-        let squad_indicator = backend.squad_health();
         let projects = ProjectNavigation::new(backend.projects());
         let mut app = Self {
             projects,
@@ -190,10 +174,10 @@ impl App {
             command_dialog_deadline: None,
             terminal_op: None,
             runtime_handle,
-            squad_startup_rx: None,
+            squad: Default::default(),
+            owner_views: Default::default(),
             stats_sampler,
             last_active_tab: 0,
-            squad_indicator,
             remote_view: crate::frontend::tui::remote_tab::RemoteTabView::new(),
             queue: None,
             queue_badge: Default::default(),
@@ -203,38 +187,26 @@ impl App {
         app
     }
 
-    /// Whether the active tab is the squad tab showing its card grid — the
-    /// state in which the command box is permanently inactive and the grid
-    /// always holds focus (WI 0112). False while an attach session owns the
-    /// tab's slots: the tab then behaves as an ordinary container tab.
-    pub fn squad_grid_active(&self) -> bool {
-        let tab = self.active_tab();
-        tab.is_squad
-            && tab.container_slots.is_empty()
-            && tab
-                .squad
-                .as_ref()
-                .is_none_or(|state| state.attach_view.is_none())
-    }
-
     /// Keep `focus` consistent with the active tab (WI 0112), once per tick:
-    /// on the squad grid, focus is always the grid; leaving the squad tab for
-    /// a normal tab restores the command box. A normal-to-normal switch leaves
-    /// focus alone, exactly as before.
+    /// on the dashboard's grid, focus is always the grid; leaving the
+    /// dashboard for another tab restores the command box. A switch between
+    /// other tabs leaves focus alone, exactly as before.
     fn normalize_focus_for_active_tab(&mut self) {
-        if self.squad_grid_active() {
+        if self.dashboard_active() {
             self.focus = Focus::ExecutionWindow;
         } else if self.active_tab != self.last_active_tab
             && self
                 .tabs
                 .get(self.last_active_tab)
-                .is_some_and(|tab| tab.is_squad)
+                .is_some_and(|tab| self.is_dashboard(tab))
         {
             self.focus = Focus::CommandBox;
         }
         if !self.project_empty() {
             if let Some(tab) = self.tabs.get(self.active_tab) {
-                self.backend.focus_hint(&tab.session_id);
+                if let Some(backend) = self.backend_of(tab) {
+                    backend.focus_hint(&tab.session_id);
+                }
             }
         }
         self.last_active_tab = self.active_tab;
@@ -246,6 +218,13 @@ impl App {
 
     pub fn active_tab_mut(&mut self) -> &mut Tab {
         &mut self.tabs[self.active_tab]
+    }
+
+    /// A standalone secondary view has no run lifetime of its own.
+    pub fn active_owner_view(&self) -> bool {
+        self.tabs
+            .get(self.active_tab)
+            .is_some_and(|tab| tab.host == crate::frontend::tui::tabs::TabHost::View)
     }
 
     pub fn switch_to_prev_tab(&mut self) {
@@ -271,210 +250,106 @@ impl App {
             (current + visible.len() - 1) % visible.len()
         };
         self.active_tab = visible[target];
-        self.backend.focus_hint(&self.active_tab().session_id);
+        let tab = self.active_tab();
+        if let Some(backend) = self.backend_of(tab) {
+            backend.focus_hint(&tab.session_id);
+        }
     }
 
+    /// The tabs of this TUI's own projects (not the Squad group). Closing
+    /// the last of them quits, as closing the last tab always did.
+    pub fn project_tab_count(&self) -> usize {
+        self.tabs
+            .iter()
+            .filter(|tab| {
+                !self.outside_projects(tab) && self.owner_views.source(tab.session_id).is_none()
+            })
+            .count()
+    }
+
+    /// Closing the active tab would quit the TUI.
+    pub fn closing_active_tab_quits(&self) -> bool {
+        let tab = self.active_tab();
+        tab.host == crate::frontend::tui::tabs::TabHost::Own
+            && !self.outside_projects(tab)
+            && self.project_tab_count() <= 1
+    }
+
+    /// Say why the active tab stays open, in the status bar until the next
+    /// key press.
+    pub fn refuse_close(&mut self, reason: String) {
+        self.status_bar.notice = Some(reason.clone());
+        self.status_bar.text = reason;
+        self.needs_redraw = true;
+    }
+
+    /// Show the engine's close grace countdown for the active tab, like the
+    /// yolo countdown and below it in priority: no second timer, the engine
+    /// ticks it and the modal follows. Never covers another dialog.
+    fn refresh_tab_closing_dialog(&mut self) {
+        let shown = self.tabs[self.active_tab].shown_closing().map(|closing| {
+            crate::frontend::tui::dialogs::TabClosingState {
+                outcome: closing_outcome_text(closing.reason).to_string(),
+                remaining_secs: closing.remaining_secs,
+            }
+        });
+        match shown {
+            Some(state)
+                if matches!(self.active_dialog, None | Some(Dialog::TabClosing(_)))
+                    && !self.command_dialog_active =>
+            {
+                self.active_dialog = Some(Dialog::TabClosing(state));
+            }
+            None if matches!(self.active_dialog, Some(Dialog::TabClosing(_))) => {
+                self.active_dialog = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Close the active tab through the instance that holds it. A tab that
+    /// refuses to close (the dashboard) stays, with its reason in the status
+    /// bar; every close route ends here.
     pub fn close_active_tab(&mut self) {
-        // The instance cancels the command it runs in this tab (a dashboard
-        // watch or attach session included, which has nowhere left to draw),
-        // drops the tab from its order and, for the last tab, ends itself.
-        // The view list below is ours.
-        let outcome = self.backend.close_tab(&self.active_tab().session_id);
-        // An ended instance admits nothing more, so its last-tab policy
-        // decides the quit as much as our own view list does.
-        if outcome == CloseTabOutcome::ClosedLastTab || self.tabs.len() <= 1 {
+        if self.detach_active_owner_view() {
+            return;
+        }
+        if self.active_owner_view() {
             self.should_quit = true;
             return;
         }
+        if let Some(reason) = self.active_tab().close_refusal_text() {
+            self.refuse_close(reason);
+            return;
+        }
+        // The instance cancels the command it runs in this tab (an attach
+        // session included, which has nowhere left to draw) and drops the tab
+        // from its order; for a shared instance's tab that is the same close
+        // every other frontend of it sees. The view list below is ours.
+        let quits = self.closing_active_tab_quits();
+        let tab = self.active_tab();
+        let outcome = self
+            .backend_of(tab)
+            .map(|backend| backend.close_tab(&tab.session_id))
+            .unwrap_or(CloseTabOutcome::Closed);
+        // An ended instance admits nothing more, so its last-tab policy
+        // decides the quit as much as our own view list does.
+        let own = tab.host == crate::frontend::tui::tabs::TabHost::Own;
+        if quits || (own && outcome == CloseTabOutcome::ClosedLastTab) || self.tabs.len() <= 1 {
+            self.should_quit = true;
+            return;
+        }
+        let session_id = self.tabs[self.active_tab].session_id;
+        self.close_owner_views_of(session_id);
+        self.pending_dialog_requests.remove(&session_id);
         self.tabs.remove(self.active_tab);
-        self.refresh_project_projection();
         if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len().saturating_sub(1);
         }
+        self.refresh_project_projection();
         // The removed index must not survive as `last_active_tab`, or a tab
         // that later lands on it could be mistaken for the one that closed.
         self.last_active_tab = self.last_active_tab.min(self.tabs.len().saturating_sub(1));
-    }
-
-    /// Focus the existing squad tab, or create the singleton one — asking
-    /// first when that would change config or start a daemon.
-    ///
-    /// On failure nothing is created: the error text — which already names
-    /// a daemon conflict or unsupported runtime — is surfaced
-    /// verbatim in the status bar, never a generic "could not connect".
-    /// Idempotent: a second call focuses the tab created by the first.
-    ///
-    /// Opening the tab enables squad in global config when necessary and
-    /// starts the daemon when necessary. The confirmation describes both.
-    pub fn open_or_focus_squad_tab(&mut self) {
-        if let Some(idx) = self.tabs.iter().position(|t| t.is_squad) {
-            self.active_tab = idx;
-            self.needs_redraw = true;
-            return;
-        }
-        // The runtime refusal comes first: an engine bundle that cannot back
-        // squad at all is refused before asking whether to start a daemon,
-        // whose "yes" could not be honoured.
-        if let Err(error) = self.backend.squad_admission() {
-            self.status_bar.text = error.to_string();
-            return;
-        }
-        let enable_config = match self.backend.squad_enabled_in_config() {
-            Ok(enabled) => !enabled,
-            Err(error) => {
-                self.status_bar.text = format!("could not read squad config: {error}");
-                return;
-            }
-        };
-        let start_daemon = match self.backend.squad_daemon_is_running() {
-            Ok(running) => !running,
-            // When the state is uncertain, startup may still need to spawn a
-            // daemon. Keep that possibility in the confirmation.
-            Err(_) => true,
-        };
-        if enable_config || start_daemon {
-            self.active_dialog = Some(Dialog::SquadStartConfirm {
-                enable_config,
-                start_daemon,
-            });
-            self.needs_redraw = true;
-        } else {
-            self.build_and_install_squad_tab();
-        }
-    }
-
-    /// Start the squad tab and install it as the active tab, enabling squad
-    /// in config and starting the daemon when needed. The second half of
-    /// [`App::open_or_focus_squad_tab`], separated so the daemon-start
-    /// confirmation can call it on `y`.
-    ///
-    /// Starting a daemon means spawning a process and then waiting for it to
-    /// publish its endpoint. Doing that inline froze the
-    /// event loop for the whole wait: the terminal could not redraw, so the
-    /// confirmation the user had just answered stayed painted on screen until
-    /// the wait ended, and a failure surfaced only as a status-bar line under
-    /// a modal that had appeared to hang. The wait now runs on the tokio
-    /// runtime, this returns immediately with a "Starting…" modal on screen,
-    /// and [`App::poll_squad_startup`] installs the tab (or reports the
-    /// failure in a modal of its own) when the daemon answers.
-    pub fn build_and_install_squad_tab(&mut self) {
-        if let Some(idx) = self.tabs.iter().position(|t| t.is_squad) {
-            self.active_tab = idx;
-            self.needs_redraw = true;
-            return;
-        }
-        // A second `y` while the first start is still in flight must not spawn
-        // a second daemon.
-        if self.squad_startup_rx.is_some() {
-            return;
-        }
-        // The runtime refusal is synchronous and immediate — there is nothing
-        // to wait for — so it is reported without ever showing a "Starting…"
-        // modal the user would watch fail.
-        if let Err(error) = self.backend.squad_admission() {
-            self.status_bar.text = error.to_string();
-            self.needs_redraw = true;
-            return;
-        }
-
-        self.squad_startup_rx = Some(self.backend.start_squad_gateway());
-        self.active_dialog = Some(Dialog::Loading {
-            title: "Opening squad".to_string(),
-        });
-        self.needs_redraw = true;
-    }
-
-    /// Drain a completed daemon startup, if one has finished since the last
-    /// tick. Called from [`App::tick_all_tabs`]; a no-op when no start is in
-    /// flight or the daemon has not answered yet.
-    ///
-    /// A failure is raised as a modal rather than written to the status bar:
-    /// the user explicitly asked for a daemon, so "it did not start, and here
-    /// is why" is the answer to a question they asked, not an aside they may
-    /// or may not notice before the next command overwrites it.
-    pub(crate) fn poll_squad_startup(&mut self) {
-        let Some(rx) = self.squad_startup_rx.as_ref() else {
-            return;
-        };
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(SquadStartError::Other(
-                "squad daemon startup was interrupted".to_string(),
-            )),
-        };
-        self.squad_startup_rx = None;
-        // Only this dialog is dismissed: an error or notice raised while the
-        // start was running belongs to the user, not to us.
-        if matches!(self.active_dialog, Some(Dialog::Loading { .. })) {
-            self.active_dialog = None;
-        }
-        self.needs_redraw = true;
-
-        // `open_squad_session` registers the squad tab with the instance, as
-        // the startup squad path does.
-        let built = result.and_then(|startup| {
-            let session = self.backend.open_squad_session()?;
-            Ok(Self::assemble_squad_tab(
-                session,
-                startup.gateway,
-                &self.runtime_handle,
-            ))
-        });
-        match built {
-            Ok(build) => {
-                self.backend.set_squad_gateway(build.gateway);
-                self.active_tab = self.push_tab(build.tab);
-            }
-            Err(error) => self.report_squad_start_failure(&error),
-        }
-    }
-
-    /// Raise a squad start failure as a modal, and leave its text in the
-    /// status bar behind it. Every variant lands here: each
-    /// already carries text that names the problem, so there is nothing to
-    /// classify — see [`SquadStartError`].
-    fn report_squad_start_failure(&mut self, error: &SquadStartError) {
-        let message = error.to_string();
-        self.status_bar.text = message.clone();
-        self.active_dialog = Some(Dialog::Notice {
-            title: "could not open squad".to_string(),
-            body: message,
-        });
-    }
-
-    /// Turn a squad session and gateway into the squad tab: the tab itself
-    /// and its task-list poller (a Layer 3 view over the `TaskGateway`). Pure
-    /// local work — nothing here waits on the daemon, so it is safe to run on
-    /// the event-loop thread. Shared by [`App::poll_squad_startup`] and
-    /// `tui::run`'s `InitialTab::Squad` path.
-    pub(crate) fn assemble_squad_tab(
-        session: Session,
-        gateway: Arc<dyn crate::command::commands::squad::gateway::TaskGateway>,
-        runtime_handle: &tokio::runtime::Handle,
-    ) -> SquadTabBuild {
-        let mut tab = Tab::new_squad(session);
-        {
-            // Ensure a runtime context so the poller's `tokio::spawn` works even
-            // when this runs off a runtime thread.
-            let _guard = runtime_handle.enter();
-            let (poller, cancel) = {
-                let state = tab
-                    .squad
-                    .as_ref()
-                    .expect("new_squad always installs squad state");
-                (
-                    crate::frontend::tui::squad_poll::SquadTaskPoller::new(gateway.clone(), state),
-                    state.cancel.clone(),
-                )
-            };
-            let handle = poller.start(cancel);
-            tab.squad
-                .as_mut()
-                .expect("new_squad always installs squad state")
-                .set_poll_handle(handle);
-        }
-        SquadTabBuild { tab, gateway }
     }
 
     /// Submit a parsed command into the active tab. The instance builds and
@@ -494,9 +369,24 @@ impl App {
         if self.project_empty() {
             return;
         }
-        if let Err(error) = self.backend.admit(&parsed.path) {
+        // A tab whose command its owner supplies takes no typed commands
+        // (the engine refuses them too; this says so without a round trip).
+        if !self.active_tab().submittable {
+            self.status_bar.text = NOT_SUBMITTABLE_TEXT.to_string();
+            return;
+        }
+        let Some(backend) = self.backend_of(self.active_tab()) else {
+            self.status_bar.text = "this tab's engine is not reachable".to_string();
+            return;
+        };
+        if let Err(error) = backend.admit(&parsed.path) {
             self.status_bar.text = error.to_string();
             return;
+        }
+        // A pinned tab the presenter built registers its session on first
+        // use.
+        if backend.tab_id(&self.active_tab().session_id).is_none() {
+            backend.adopt_session(&self.active_tab().session);
         }
 
         self.clear_active_tab_for_new_command();
@@ -507,51 +397,33 @@ impl App {
             .or_else(|| parsed.args.argument("id"))
             .unwrap_or_else(|| parsed.path.join(" "));
         let tab = self.active_tab_mut();
-        if let Some(state) = tab.squad.as_mut() {
-            state.end_attach();
-            state.attach_view = None;
-            if terminal_attach {
-                let generation = state
-                    .attach_session
-                    .begin_command(&label, tab.shared.command_cancel.clone());
-                state.attach_view =
-                    Some(crate::frontend::tui::tabs::squad_state::SquadAttachView {
-                        generation,
-                        task: label,
-                    });
-            }
-        }
+        // The viewer marker is set at submit and owned by the tab (WI 0180
+        // §9); its token is this command's, never the producer's.
+        tab.viewer = terminal_attach.then(|| {
+            crate::frontend::tui::viewer::ViewerSession::new(
+                label,
+                tab.shared.command_cancel.clone(),
+            )
+        });
         let tab = self.active_tab();
         let initial_size = initial_pty_size(
             terminal_size()
                 .map(|(cols, rows)| (cols.saturating_sub(self.project_strip_width(cols)), rows)),
             tab.git_sidebar_state,
         );
-        let squad_attach =
-            tab.squad
-                .as_ref()
-                .map(|state| crate::command::instance::feeds::SharedSquadAttach {
-                    session: state.attach_session.clone(),
-                    daemon_reachable: state.daemon_reachable.clone(),
-                    generation: state.attach_view.as_ref().map(|view| view.generation),
-                });
+        let viewer = tab.viewer.is_some();
         let request = SubmitRequest {
             lease_id,
             session_id: tab.session_id,
             parsed,
             feeds: tab.shared(),
             pty_size: initial_size,
-            squad_attach,
+            viewer,
         };
-        let submitted = match self.backend.submit(request) {
+        let submitted = match backend.submit(request) {
             Ok(submitted) => submitted,
             Err(error) => {
-                let tab = self.active_tab_mut();
-                if let Some(state) = tab.squad.as_mut() {
-                    if let Some(view) = state.attach_view.take() {
-                        state.attach_session.end_if_current(view.generation);
-                    }
-                }
+                self.active_tab_mut().viewer = None;
                 self.status_bar.text = error.to_string();
                 return;
             }
@@ -563,9 +435,28 @@ impl App {
     /// Bind a tab's startup run (the instance chose and started it) to the
     /// tab view at `idx`. `pty_size` is the size the tab was opened with.
     pub fn bind_startup(&mut self, idx: usize, startup: StartupRun, pty_size: (u16, u16)) {
+        if self.backend.viewer_only()
+            && self.tabs[idx].host == crate::frontend::tui::tabs::TabHost::Own
+        {
+            self.tabs[idx].host = crate::frontend::tui::tabs::TabHost::View;
+        }
         match startup {
             StartupRun::NotStarted => {}
-            StartupRun::Started(submitted) => self.bind_submitted(idx, submitted, pty_size),
+            StartupRun::Started(submitted) => {
+                // A restored attach has the same viewer lifecycle as one
+                // submitted from the command box.
+                let tab = &mut self.tabs[idx];
+                if let Some(command) = tab.session.state().current_command.as_ref() {
+                    let path: Vec<_> = command.subcommand.split_whitespace().collect();
+                    if self.catalogue.is_terminal_attach(&path) {
+                        tab.viewer = Some(crate::frontend::tui::viewer::ViewerSession::new(
+                            command.subcommand.clone(),
+                            tab.shared.command_cancel.clone(),
+                        ));
+                    }
+                }
+                self.bind_submitted(idx, submitted, pty_size);
+            }
             StartupRun::Refused(error) => self.status_bar.text = error.to_string(),
         }
     }
@@ -666,11 +557,15 @@ impl App {
         let strip_width = self.project_strip_width(terminal_size().map_or(80, |s| s.0));
         let terminal = terminal_size()
             .map(|(cols, rows)| (cols.saturating_sub(self.project_strip_width(cols)), rows));
-        for tab in &mut self.tabs {
+        for index in 0..self.tabs.len() {
+            let backend = self.backend_of(&self.tabs[index]);
+            let tab = &mut self.tabs[index];
             tab.project_strip_width = strip_width;
             let size = initial_pty_size(terminal, tab.git_sidebar_state);
             if tab.reported_pty_size != Some(size) {
-                self.backend.resize_tab(&tab.session_id, size);
+                if let Some(backend) = backend {
+                    backend.resize_tab(&tab.session_id, size);
+                }
                 tab.reported_pty_size = Some(size);
             }
         }
@@ -731,10 +626,10 @@ impl App {
     /// Advance every tab: adopt its session's state, drain its container and
     /// dialog channels, and recompute what the renderer needs.
     fn refresh_tabs_from_sessions(&mut self) {
-        // A squad daemon start runs on the runtime, so the tick is where its
-        // result lands — before the tab loop, so a tab installed by this call
-        // is polled on the very same tick it appears.
-        self.poll_squad_startup();
+        // The Squad connection's events land before the tab loop, so a task
+        // tab the daemon opened is polled on the very same tick it appears.
+        self.tick_squad_project();
+        self.tick_owner_views();
         self.normalize_focus_for_active_tab();
 
         // Adopt each session's in-flight state before the per-tab work below,
@@ -742,26 +637,16 @@ impl App {
         // (decision Q3, WI 0114 F-22). `try_read` rather than `read`: the tick
         // is synchronous, a command thread may hold the write lock, and one
         // skipped frame is invisible at a ~16ms tick.
-        for tab in self.tabs.iter_mut() {
-            if let Some(session) = self.backend.session_snapshot(&tab.session_id) {
-                tab.refresh_from_session(&session);
+        for index in 0..self.tabs.len() {
+            let snapshot = self
+                .backend_of(&self.tabs[index])
+                .and_then(|backend| backend.session_snapshot(&self.tabs[index].session_id));
+            if let Some(session) = snapshot {
+                self.tabs[index].refresh_from_session(&session);
             }
         }
 
-        let active = self.active_tab;
-        for (idx, tab) in self.tabs.iter_mut().enumerate() {
-            // WI 0102: drive the squad tab's poll loop — it fetches only while
-            // focused — and publish the selected task name for the poller
-            // so it never reads UI state directly.
-            if let Some(state) = tab.squad.as_ref() {
-                state
-                    .focused
-                    .store(idx == active, std::sync::atomic::Ordering::Relaxed);
-                if let Ok(mut selected) = state.poll_selected.lock() {
-                    *selected = state.selected_name();
-                }
-            }
-
+        for tab in self.tabs.iter_mut() {
             // Lifecycle events carry identity and I/O together, in engine order.
             tab.drain_container_slot_events();
             tab.drain_container_output();
@@ -794,6 +679,19 @@ impl App {
                     }
                 }
             }
+        }
+        let requests: Vec<_> = self
+            .tabs
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(index, tab)| {
+                tab.owner_view_request
+                    .take()
+                    .map(|request| (index, request))
+            })
+            .collect();
+        for (index, request) in requests {
+            self.begin_owner_view(index, request);
         }
     }
 
@@ -929,19 +827,23 @@ impl App {
         } else if matches!(self.active_dialog, Some(Dialog::WorkflowYoloCountdown(_))) {
             self.active_dialog = None;
         }
+        self.refresh_tab_closing_dialog();
 
         // WI 0102: keep the squad task-detail modal live from the active
         // tab's snapshot, matching on the task name it was opened for.
         if matches!(self.active_dialog, Some(Dialog::SquadTaskDetail(_))) {
-            let snapshot = self.tabs[active]
-                .squad
-                .as_ref()
+            let snapshot = self
+                .active_dashboard()
                 .and_then(|state| state.snapshot.lock().ok().map(|g| g.clone()));
             if let (Some(Dialog::SquadTaskDetail(detail)), Some(snapshot)) =
                 (&mut self.active_dialog, snapshot)
             {
-                if let Some(task) = snapshot.tasks.iter().find(|c| c.name == detail.name) {
+                if let Some(task) = snapshot.tasks.iter().find(|c| c.id == detail.task.id) {
                     detail.task = task.clone();
+                } else if snapshot.loaded && !snapshot.list_failed {
+                    self.active_dialog = None;
+                    self.status_bar.notice = Some("The selected task no longer exists".into());
+                    self.needs_redraw = true;
                 }
             }
         }
@@ -951,15 +853,14 @@ impl App {
         // while the selection is still the task the modal was opened for —
         // otherwise the modal would quietly start showing another task's runs.
         if matches!(self.active_dialog, Some(Dialog::SquadTaskHistory(_))) {
-            let polled = self.tabs[active].squad.as_ref().and_then(|state| {
-                let selected = state.selected_name()?;
+            let polled = self.active_dashboard().and_then(|state| {
                 let snapshot = state.snapshot.lock().ok().map(|g| g.clone())?;
-                Some((selected, snapshot.runs, snapshot.run_workflow))
+                Some(snapshot)
             });
-            if let (Some(Dialog::SquadTaskHistory(history)), Some((selected, runs, workflow))) =
+            if let (Some(Dialog::SquadTaskHistory(history)), Some(snapshot)) =
                 (&mut self.active_dialog, polled)
             {
-                if selected == history.name {
+                if let Some(runs) = snapshot.runs_for(&history.task_id) {
                     // An open run detail follows its run by id, so a run that
                     // finishes while it is up shows its final status. A run
                     // pruned from the history keeps its last copy.
@@ -967,9 +868,9 @@ impl App {
                         if let Some(run) = runs.iter().find(|r| r.id == detail.run.id) {
                             detail.run = run.clone();
                         }
-                        if let Some((run_id, result)) = workflow {
-                            if run_id == detail.run.id {
-                                detail.workflow = match result {
+                        if let Some((run_id, result)) = &snapshot.run_workflow {
+                            if run_id == &detail.run.id {
+                                detail.workflow = match result.clone() {
                                     Ok(workflow) => {
                                         crate::frontend::tui::dialogs::RunWorkflowLoad::Loaded(
                                             workflow,
@@ -984,26 +885,12 @@ impl App {
                             }
                         }
                     }
-                    history.runs = runs;
+                    history.runs = runs.to_vec();
+                    history.loaded = true;
                     // A shrinking history (older runs pruned) must not leave
                     // the selection past its end.
                     history.selected = history.selected.min(history.runs.len().saturating_sub(1));
                 }
-            }
-        }
-
-        // WI 0102: while an attach session owns the squad tab and the daemon is
-        // unreachable, surface the frozen-overview indicator (the attached
-        // container slots keep streaming from their direct runtime connections).
-        if let Some(state) = self.tabs[active].squad.as_ref() {
-            if state.attach_view.is_some()
-                && !state
-                    .daemon_reachable
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                self.status_bar.text =
-                    "squad daemon not reachable — view frozen; Ctrl-\\ returns to the grid"
-                        .to_string();
             }
         }
     }
@@ -1321,4 +1208,19 @@ fn initial_pty_size(
 /// This process's terminal size, the input to every PTY-size decision.
 fn terminal_size() -> Option<(u16, u16)> {
     crossterm::terminal::size().ok()
+}
+
+/// What the status bar says for a tab that takes no typed commands.
+pub(crate) const NOT_SUBMITTABLE_TEXT: &str =
+    "this tab runs its own workflow and takes no commands";
+
+/// How a finished run ended, for the close countdown.
+fn closing_outcome_text(reason: crate::data::instance_snapshot::RunEndWire) -> &'static str {
+    use crate::data::instance_snapshot::RunEndWire;
+    match reason {
+        RunEndWire::Completed => "Completed",
+        RunEndWire::Failed => "Failed",
+        RunEndWire::Cancelled => "Cancelled",
+        RunEndWire::Declined => "Declined",
+    }
 }

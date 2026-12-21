@@ -356,8 +356,14 @@ impl Drop for InputGrant {
         if let Ok(entry) = state.open_entry_mut(&self.id) {
             if entry.holder == Some(self.token) {
                 entry.holder = None;
-                let (cols, rows) = entry.default_size;
-                entry.resize(cols, rows, true);
+                if !matches!(
+                    entry.record.owner_id,
+                    crate::data::terminal::TerminalOwner::Run(_)
+                ) {
+                    let (cols, rows) = entry.default_size;
+                    entry.resize(cols, rows, true);
+                }
+                entry.publish_control_state();
             }
         }
     }
@@ -613,6 +619,22 @@ impl TerminalHub {
     }
 
     pub fn take_control(self: &Arc<Self>, id: &TerminalId) -> Result<InputGrant, TerminalHubError> {
+        self.claim_control(id, false)
+    }
+
+    /// Layer 2 permits transfers only for authorized local viewers of a shared run.
+    pub fn transfer_control(
+        self: &Arc<Self>,
+        id: &TerminalId,
+    ) -> Result<InputGrant, TerminalHubError> {
+        self.claim_control(id, true)
+    }
+
+    fn claim_control(
+        self: &Arc<Self>,
+        id: &TerminalId,
+        transfer: bool,
+    ) -> Result<InputGrant, TerminalHubError> {
         let mut state = self
             .state
             .lock()
@@ -620,7 +642,7 @@ impl TerminalHub {
         if state.open_entry_mut(id)?.input.is_none() {
             return Err(TerminalHubError::Closed);
         }
-        if state.open_entry_mut(id)?.holder.is_some() {
+        if state.open_entry_mut(id)?.holder.is_some() && !transfer {
             return Err(TerminalHubError::ControlHeld);
         }
         state.next_grant = state
@@ -629,7 +651,9 @@ impl TerminalHub {
             .filter(|n| *n <= crate::data::automation_records::MAX_SAFE_COUNTER)
             .ok_or(TerminalHubError::Closed)?;
         let token = state.next_grant;
-        state.open_entry_mut(id)?.holder = Some(token);
+        let entry = state.open_entry_mut(id)?;
+        entry.holder = Some(token);
+        entry.publish_control_state();
         Ok(InputGrant {
             id: id.clone(),
             token,
@@ -765,7 +789,7 @@ impl TerminalHub {
                     .automation
                     .as_ref()
                     .is_some_and(|s| &s.execution_id == execution_id) => {}
-            TerminalFrame::OperationError { .. } => {}
+            TerminalFrame::OperationError { .. } | TerminalFrame::ControlState { .. } => {}
             _ => return Err(TerminalHubError::Closed),
         }
         if matches!(frame, TerminalFrame::ExecutionClosed { .. }) {

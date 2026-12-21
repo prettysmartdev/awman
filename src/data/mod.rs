@@ -51,6 +51,7 @@ pub mod session_manager;
 pub mod session_setup_event;
 pub mod session_status;
 pub mod setup_step;
+pub mod squad_tabs;
 pub mod step_status;
 pub mod templates;
 pub mod terminal;
@@ -96,6 +97,7 @@ pub mod dialog;
 pub mod frontend_protocol;
 pub mod instance_snapshot;
 pub mod launch_metadata;
+pub mod leader_verdict;
 pub mod secret;
 
 pub mod git_transport;

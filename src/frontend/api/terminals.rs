@@ -219,10 +219,12 @@ async fn handle_get(
     };
     let mut read_only = false;
     let mut history = false;
+    let mut control_state = false;
     for (key, value) in pairs {
-        if key == "read_only" || key == "history" {
+        if key == "read_only" || key == "history" || key == "control_state" {
             match flag(&key, &value) {
                 Ok(v) if key == "read_only" => read_only = v,
+                Ok(v) if key == "control_state" => control_state = v,
                 Ok(v) => history = v,
                 Err(error) => return error.into_response(),
             }
@@ -256,7 +258,7 @@ async fn handle_get(
         .protocols([TERMINAL_SUBPROTOCOL])
         .max_message_size(MAX_CLIENT_MESSAGE_BYTES)
         .max_frame_size(MAX_CLIENT_MESSAGE_BYTES)
-        .on_upgrade(move |socket| serve_terminal_socket(socket, session, shutdown))
+        .on_upgrade(move |socket| serve_terminal_socket(socket, session, shutdown, control_state))
 }
 
 fn offers_subprotocol(headers: &HeaderMap) -> bool {
@@ -330,6 +332,7 @@ pub(super) async fn serve_terminal_socket(
     mut socket: WebSocket,
     mut session: TerminalSession,
     shutdown: tokio_util::sync::CancellationToken,
+    control_state: bool,
 ) {
     loop {
         // Shutdown takes priority over client input.
@@ -350,6 +353,9 @@ pub(super) async fn serve_terminal_socket(
                     close(&mut socket, 1000, "terminal exited").await;
                     break;
                 };
+                if !control_state && matches!(frame, TerminalFrame::ControlState { .. }) {
+                    continue;
+                }
                 if socket.send(frame_message(&frame)).with_subscriber(tracing::subscriber::NoSubscriber::default()).await.is_err() {
                     break;
                 }

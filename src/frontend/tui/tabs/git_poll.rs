@@ -37,10 +37,9 @@ impl Tab {
     /// The effective root is the active worktree path when set, otherwise the
     /// session git root. Called each tick from `tick_all_tabs`.
     pub fn refresh_git_poll(&mut self) {
-        // The squad tab's synthetic session has no meaningful git diff and
-        // `new_squad` starts no poll; returning early keeps `tick_all_tabs`
-        // from restarting one against the squad storage root.
-        if self.is_squad {
+        // A pinned tab watches no working tree (`Tab::new_pinned` starts no
+        // poll); returning early keeps `tick_all_tabs` from starting one.
+        if !self.watch_git {
             return;
         }
         let desired = self

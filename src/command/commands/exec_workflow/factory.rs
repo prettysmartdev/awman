@@ -208,12 +208,12 @@ pub(crate) struct CommandLayerFactory {
     pub(crate) image_git_root: PathBuf,
     /// Workflow-level overlays applied to every step.
     pub(crate) workflow_overlays: Option<Vec<String>>,
-    /// squad identity to stamp on every step container, when this is an
-    /// squad-generated workflow. `None` for an ordinary `exec workflow`.
-    pub(crate) squad_identity: Option<crate::engine::squad::launcher::SquadContainerIdentity>,
-    /// The squad task's durable workspace, overriding the `context(workflow)`
+    /// Optional shared naming and attribution for step containers.
+    pub(crate) container_identity: Option<crate::command::launch::ContainerIdentity>,
+    pub(crate) unattended: bool,
+    /// A supplied durable directory overriding the context(workflow)
     /// host directory for every step. `None` for an ordinary `exec workflow`.
-    pub(crate) task_workspace: Option<PathBuf>,
+    pub(crate) durable_context_dir: Option<PathBuf>,
     /// Resolves each step's `agents.flags`; see [`workflow_agent_flags`].
     pub(crate) agent_flags: EffectiveConfig,
     /// Mounted read-write at `/awman/output` into every step container
@@ -546,13 +546,8 @@ impl CommandLayerFactory {
         )
         .await?;
 
-        // For a squad run, the workflow-scope context directory *is* the task's
-        // durable workspace: the same directory the evaluation leader saw, at
-        // the same container path, so a task's persistent files are reachable
-        // from its workflow too. Retarget the host side of the workflow-scope
-        // overlay rather than adding a second mount at the same container path,
-        // which is exactly the collision the overlay engine refuses.
-        if let Some(workspace) = &self.task_workspace {
+        // A durable context replaces the host side of the ordinary workflow mount.
+        if let Some(workspace) = &self.durable_context_dir {
             match context_overlays
                 .iter_mut()
                 .find(|o| o.scope == crate::engine::overlay::ContextScope::Workflow)
@@ -561,9 +556,7 @@ impl CommandLayerFactory {
                 None => context_overlays.push(crate::engine::overlay::ContextOverlay {
                     scope: crate::engine::overlay::ContextScope::Workflow,
                     host_path: workspace.clone(),
-                    container_path: std::path::PathBuf::from(
-                        crate::command::commands::squad::evaluation::TASK_DIR_CONTAINER_PATH,
-                    ),
+                    container_path: std::path::PathBuf::from("/awman/context/workflow"),
                     permission: crate::engine::container::options::OverlayPermission::ReadWrite,
                 }),
             }
@@ -770,11 +763,11 @@ impl CommandLayerFactory {
                 policy,
                 step: Some(step.name.clone()),
                 facts,
-                squad: self.squad_identity.clone(),
+                identity: self.container_identity.clone(),
                 host_settings: self.host_settings.clone(),
                 recovery: crate::command::launch::RecoveryContext::workflow(
                     session,
-                    self.squad_identity.is_some() || self.flags.non_interactive,
+                    self.unattended,
                 ),
             },
             &self.cancel,

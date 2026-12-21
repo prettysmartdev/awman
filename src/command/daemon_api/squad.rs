@@ -17,6 +17,8 @@ pub enum SquadError {
     RunNotFound,
     #[error("task already exists")]
     TaskExists,
+    #[error("task changed since it was read; refresh and try again")]
+    TaskChanged,
     #[error("task is paused; resume it before starting a run")]
     TaskPaused,
     #[error("no workflow for this task")]
@@ -62,6 +64,7 @@ pub async fn tasks_get(api: &DaemonApi, id: &TaskId) -> Result<Task, SquadError>
         .ok_or(SquadError::TaskNotFound)
 }
 pub async fn tasks_create(api: &DaemonApi, mut request: CreateTask) -> Result<Task, SquadError> {
+    let _mutation = api.squad_mutation.lock().await;
     if let Some(policy) = &mut request.prerequisites {
         admit_policy(api, policy)?;
     }
@@ -80,10 +83,23 @@ pub async fn tasks_update(
     id: &TaskId,
     mut request: TaskPatch,
 ) -> Result<Task, SquadError> {
+    let _mutation = api.squad_mutation.lock().await;
     if let Some(policy) = &mut request.update.prerequisites {
         admit_policy(api, policy)?;
     }
     let task = tasks_get(api, id).await?;
+    if request
+        .update
+        .expected_updated_at
+        .is_some_and(|updated| updated != task.updated_at)
+        || request
+            .update
+            .expected_task_id
+            .as_ref()
+            .is_some_and(|expected| expected != id)
+    {
+        return Err(SquadError::TaskChanged);
+    }
     if !request.update.is_empty() {
         gateway(api).update(&task.name, request.update).await?;
     }
@@ -102,10 +118,12 @@ pub async fn tasks_update(
     Ok(gateway(api).get(&task.name).await?)
 }
 pub async fn tasks_delete(api: &DaemonApi, id: &TaskId) -> Result<(), SquadError> {
+    let _mutation = api.squad_mutation.lock().await;
     let task = tasks_get(api, id).await?;
     Ok(gateway(api).delete(&task.name).await?)
 }
 pub async fn tasks_workflow(api: &DaemonApi, id: &TaskId) -> Result<WorkflowState, SquadError> {
+    let _mutation = api.squad_mutation.lock().await;
     let task = tasks_get(api, id).await?;
     gateway(api)
         .workflow_state(&task.name)
@@ -117,6 +135,7 @@ pub async fn runs_workflow(
     task_id: &TaskId,
     run_id: &RunId,
 ) -> Result<crate::data::fs::RunWorkflow, SquadError> {
+    let _mutation = api.squad_mutation.lock().await;
     let task = tasks_get(api, task_id).await?;
     gateway(api)
         .run_workflow(&task.name, run_id)
@@ -134,6 +153,7 @@ pub async fn runs_list(
     id: &TaskId,
     status: Option<&str>,
 ) -> Result<Vec<Run>, SquadError> {
+    let _mutation = api.squad_mutation.lock().await;
     let task = tasks_get(api, id).await?;
     Ok(gateway(api)
         .runs(&task.name, usize::MAX)
@@ -151,6 +171,7 @@ pub async fn runs_list(
         .collect())
 }
 pub async fn runs_create(api: &DaemonApi, id: &TaskId) -> Result<RunCreated, SquadError> {
+    let _mutation = api.squad_mutation.lock().await;
     let task = tasks_get(api, id).await?;
     if task.status == TaskStatus::Paused {
         return Err(SquadError::TaskPaused);
@@ -160,28 +181,25 @@ pub async fn runs_create(api: &DaemonApi, id: &TaskId) -> Result<RunCreated, Squ
     })
 }
 pub async fn runs_cancel(api: &DaemonApi, id: &RunId) -> Result<RunCanceled, SquadError> {
-    let mut found = None;
-    for task in gateway(api).list().await? {
-        if let Some(run) = gateway(api)
-            .runs(&task.name, usize::MAX)
-            .await?
-            .into_iter()
-            .find(|r| &r.id == id)
-        {
-            found = Some(run);
-            break;
-        }
-    }
-    let run = found.ok_or(SquadError::RunNotFound)?;
-    let status = if run.status == crate::data::fs::task_store::RunStatus::Running {
+    let _mutation = api.squad_mutation.lock().await;
+    use crate::data::fs::task_store::RunStatus;
+    let store = api.runtime.core().task_store();
+    let current = || {
+        store
+            .run_status(id)
+            .map_err(CommandError::from)?
+            .ok_or(SquadError::RunNotFound)
+    };
+    if current()? == RunStatus::Running {
         gateway(api).cancel_run_id(id).await?;
-        "canceling".into()
-    } else {
-        serde_json::to_value(run.status)
+    }
+    let status = match current()? {
+        RunStatus::Running => "canceling".into(),
+        finished => serde_json::to_value(finished)
             .expect("run status")
             .as_str()
             .expect("status string")
-            .into()
+            .into(),
     };
     Ok(RunCanceled {
         id: id.clone(),
@@ -192,10 +210,14 @@ pub async fn env_get(api: &DaemonApi) -> Result<EnvCoverage, CommandError> {
     gateway(api).env_coverage().await
 }
 pub async fn env_put(api: &DaemonApi, request: EnvPush) -> Result<EnvPushResponse, CommandError> {
-    gateway(api).push_env(request).await
+    let result = gateway(api).push_env(request).await?;
+    api.runtime.engine_host().invalidate_resident_dashboard();
+    Ok(result)
 }
 pub async fn env_clear(api: &DaemonApi) -> Result<bool, CommandError> {
-    gateway(api).clear_env_store().await
+    let result = gateway(api).clear_env_store().await?;
+    api.runtime.engine_host().invalidate_resident_dashboard();
+    Ok(result)
 }
 
 /// Wire projection while the scheduler retains seconds internally.

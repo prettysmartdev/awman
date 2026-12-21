@@ -7,10 +7,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio_util::sync::CancellationToken;
-
 use crate::command::commands::squad::gateway::TaskGateway;
-use crate::command::commands::squad::indicator::SharedSquadHealth;
 use crate::command::commands::squad::supervisor::{SquadStartError, SquadStartupResult};
 use crate::command::dispatch::catalogue::CommandCatalogue;
 use crate::command::error::CommandError;
@@ -185,17 +182,6 @@ impl InstanceBackend for LocalInstanceBackend {
         Ok(())
     }
 
-    fn squad_health(&self) -> SharedSquadHealth {
-        self.instance.squad_health()
-    }
-
-    fn start_squad_indicator(
-        &self,
-        cancel: CancellationToken,
-    ) -> Option<tokio::task::JoinHandle<()>> {
-        Some(self.instance.start_squad_indicator(cancel))
-    }
-
     fn squad_admission(&self) -> Result<(), SquadStartError> {
         self.instance.squad_admission()
     }
@@ -210,10 +196,6 @@ impl InstanceBackend for LocalInstanceBackend {
 
     fn start_squad_gateway(&self) -> std::sync::mpsc::Receiver<SquadStartupResult> {
         self.instance.start_squad_gateway()
-    }
-
-    fn open_squad_session(&self) -> Result<Session, SquadStartError> {
-        self.instance.open_squad_session()
     }
 
     fn set_squad_gateway(&self, gateway: Arc<dyn TaskGateway>) {

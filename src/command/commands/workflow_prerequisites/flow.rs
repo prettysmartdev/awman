@@ -71,8 +71,7 @@ const TOKEN_SOURCE_ATTEMPTS: usize = 3;
 /// Everything the flow needs that is fixed for one run.
 #[derive(Debug, Clone)]
 pub struct WorkflowPrerequisiteFlowOptions {
-    pub frontend_kind: FrontendKind,
-    /// The headless profile of this host (api/squad/cli).
+    /// The answer profile for questions without an operator.
     pub headless: HeadlessDefaults,
     pub origin: PrerequisiteOrigin,
     /// The resolved policy, flags already merged (`EffectiveConfig::prerequisite_policy`).
@@ -100,25 +99,14 @@ impl WorkflowPrerequisiteFlowOptions {
         session: &Session,
         frontend_kind: FrontendKind,
         flags: &PrerequisiteFlags,
-        squad_task: Option<&PrerequisitePolicy>,
+        stored_policy: Option<&PrerequisitePolicy>,
         origin: PrerequisiteOrigin,
         phase_image: Option<String>,
     ) -> Self {
         Self {
-            frontend_kind,
             headless: headless_for(frontend_kind),
-            origin: if frontend_kind == FrontendKind::SQUAD_LOCAL {
-                PrerequisiteOrigin::AssumedAll
-            } else {
-                origin
-            },
-            policy: {
-                let mut session = session.clone();
-                let mut config = session.flags().clone();
-                config.squad_prerequisites = frontend_kind == FrontendKind::SQUAD_LOCAL;
-                session.set_flags(config);
-                policy_for(&session, flags, squad_task)
-            },
+            origin,
+            policy: policy_for(session, flags, stored_policy),
             flags: flags.clone(),
             git_root: session.git_root().to_path_buf(),
             worktree: None,
@@ -136,18 +124,7 @@ pub fn headless_for(kind: FrontendKind) -> HeadlessDefaults {
     match kind {
         // An engine instance answers like the TUI it serves (WI 0142).
         FrontendKind::Daemon { .. } if kind.is_engine_local() => HeadlessDefaults::cli(),
-        FrontendKind::Daemon {
-            feature:
-                crate::data::daemon_state::FeatureName::Worker
-                | crate::data::daemon_state::FeatureName::Engine,
-            ..
-        } => HeadlessDefaults::api(),
-        FrontendKind::Daemon {
-            feature: crate::data::daemon_state::FeatureName::Squad,
-            ..
-        } => HeadlessDefaults::squad(
-            crate::command::commands::mount_scope::MountScopeDecision::MountGitRoot,
-        ),
+        FrontendKind::Daemon { .. } => HeadlessDefaults::api(),
         // A relayed CLI or TUI answers like the frontend relaying it.
         FrontendKind::Cli | FrontendKind::Tui | FrontendKind::Relayed { .. } => {
             HeadlessDefaults::cli()
@@ -155,17 +132,17 @@ pub fn headless_for(kind: FrontendKind) -> HeadlessDefaults {
     }
 }
 
-/// `session`'s prerequisite policy with `flags` and `squad_task` as the top
+/// `session`'s prerequisite policy with `flags` and `stored_policy` as the top
 /// layers. The merge itself is Layer 0's; this only supplies the layers.
 pub fn policy_for(
     session: &Session,
     flags: &PrerequisiteFlags,
-    squad_task: Option<&PrerequisitePolicy>,
+    stored_policy: Option<&PrerequisitePolicy>,
 ) -> PrerequisitePolicy {
     let mut session = session.clone();
     let mut config = session.flags().clone();
     config.prerequisites = flags.clone();
-    config.squad_task_prerequisites = squad_task.cloned();
+    config.stored_prerequisite_policy = stored_policy.cloned();
     session.set_flags(config);
     session.prerequisite_policy()
 }
@@ -758,7 +735,7 @@ impl WorkflowPrerequisiteFlow {
                 redaction.add(secret.clone());
             }
         }
-        let outcome = self.resolve_report(&resolved_needs, report, &redaction, frontend, show)?;
+        let outcome = self.resolve_report(report, &redaction, frontend, show)?;
         let remotes = self.remotes_for(&resolved_needs);
         Ok(PreparedPrerequisites {
             needs: resolved_needs,
@@ -804,17 +781,15 @@ impl WorkflowPrerequisiteFlow {
     /// granted token is added to `redaction`.
     pub fn resolve(
         &mut self,
-        needs: &WorkflowPrerequisites,
         report: WorkflowPrerequisiteReport,
         redaction: &RedactionSet,
         frontend: &mut dyn WorkflowPrerequisiteFrontend,
     ) -> Result<PrerequisiteOutcome, CommandError> {
-        self.resolve_report(needs, report, redaction, frontend, true)
+        self.resolve_report(report, redaction, frontend, true)
     }
 
     fn resolve_report(
         &mut self,
-        needs: &WorkflowPrerequisites,
         report: WorkflowPrerequisiteReport,
         redaction: &RedactionSet,
         frontend: &mut dyn WorkflowPrerequisiteFrontend,
@@ -823,13 +798,9 @@ impl WorkflowPrerequisiteFlow {
         let default = if frontend.can_ask_prerequisites() {
             UnresolvedMode::Warn
         } else {
-            self.options.headless.prerequisite_unresolved(
-                if self.options.frontend_kind == FrontendKind::SQUAD_LOCAL {
-                    PrerequisiteOrigin::AssumedAll
-                } else {
-                    needs.origin
-                },
-            )
+            self.options
+                .headless
+                .prerequisite_unresolved(self.options.origin)
         };
         let outcome = self.decide(
             report,

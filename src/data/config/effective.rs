@@ -1455,7 +1455,7 @@ impl EffectiveConfig {
             global: trusted.as_ref(),
             task_file: task.as_ref(),
             repo: repo.as_ref(),
-            task: self.flags.squad_task_prerequisites.as_ref(),
+            task: self.flags.stored_prerequisite_policy.as_ref(),
             flags: &self.flags.prerequisites,
             context,
         });
@@ -1905,6 +1905,10 @@ fn merge(layers: &ConfigLayers) -> Result<(Value, BTreeMap<String, Layer>), Data
     }
     for (layer, overrides) in [(Layer::Env, &layers.env), (Layer::Set, &layers.set)] {
         for (path, value) in overrides.iter() {
+            if super::retired::is_retired_squad_setting(path) {
+                super::retired::warn_squad_ignored(std::slice::from_ref(path));
+                continue;
+            }
             if super::retired::is_retired_override(path) {
                 super::retired::warn_ignored(std::slice::from_ref(path));
                 continue;

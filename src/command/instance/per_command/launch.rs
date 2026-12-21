@@ -118,7 +118,9 @@ impl InstanceCommandFrontend {
             step_name.to_string(),
             PendingStepLaunch {
                 io: Some(ContainerSlotIo {
-                    stdout_rx: stdout_rx.into(),
+                    claim_tx: None,
+                    stdout_rx: crate::command::instance::feeds::SlotOutputRx::from(stdout_rx)
+                        .logged(&mut self.logs),
                     stdin_tx,
                     resize_tx,
                 }),
@@ -198,7 +200,9 @@ impl InstanceCommandFrontend {
     /// A streamed setup/teardown step wrote its first line: open its window.
     pub(crate) fn open_phase_stream(&mut self) {
         let facts = self.launches.pending_phase.take().unwrap_or_default();
-        let io = self.fresh_sequential_io();
+        let mut io = self.fresh_sequential_io();
+        // Filtered phase lines have already been recorded by their producer.
+        io.stdout_rx.log = None;
         self.announce_sequential(facts, io);
     }
 
@@ -229,7 +233,9 @@ impl InstanceCommandFrontend {
         });
         self.stdout_tx = stdout_tx;
         ContainerSlotIo {
-            stdout_rx: stdout_rx.into(),
+            claim_tx: None,
+            stdout_rx: crate::command::instance::feeds::SlotOutputRx::from(stdout_rx)
+                .logged(&mut self.logs),
             stdin_tx,
             resize_tx,
         }

@@ -19,7 +19,6 @@ mod images;
 mod scope;
 mod selection;
 pub use selection::{resolve_workflow_file, select_prerequisite};
-mod task_policy;
 mod widening;
 
 pub use flags::{
@@ -37,9 +36,4 @@ pub use frontend::{
     SshChoice, TokenConsent, TokenSourceChoice, ToolChoice, WorkflowPrerequisiteFrontend,
 };
 pub use scope::{DirectoryIdentity, PrerequisiteScope};
-pub use task_policy::{
-    collect_task_prerequisites, edit_task_policy, task_policy_from_outcome, TaskPrerequisitePlan,
-};
-pub use widening::{
-    apply_identity_ceiling, check_flag_widening, check_task_widening, remote_ceiling,
-};
+pub use widening::{apply_identity_ceiling, check_flag_widening, remote_ceiling};

@@ -19,6 +19,9 @@ impl Command for ExecWorkflowCommand {
         mut self,
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
+        if let Some(answers) = &self.preset_answers {
+            frontend.configure_preset_answers(answers)?;
+        }
         let collected = self.session.collected_overlays_from(
             LaunchPolicy::parse_overlay_flags(&self.flags.overlay)?,
             self.flags.overlay_source,
@@ -55,11 +58,20 @@ impl Command for ExecWorkflowCommand {
             frontend.report_workspace_access(command_access, None);
         }
 
+        if let Some(inputs) = self.leader_inputs.take() {
+            return Box::pin(self.run_supplied_leader(
+                inputs,
+                SharedWorkflowFrontend::new(frontend),
+                command_access,
+            ))
+            .await;
+        }
+
         let resolver = crate::command::work_item::WorkItemResolver::new(
             self.session.clone(),
             Arc::clone(&self.engines.git_engine),
         );
-        let check_only = self.flags.prerequisites.check_only || self.flags.non_interactive;
+        let check_only = self.flags.prerequisites.check_only || self.unattended(frontend.as_ref());
         let discovery = resolver
             .discover_for_workflow(self.flags.work_item.as_deref(), check_only, &mut *frontend)
             .await?;
@@ -85,20 +97,25 @@ impl Command for ExecWorkflowCommand {
         if self.flags.dynamic {
             Box::pin(self.run_dynamic(frontend, discovery)).await
         } else {
-            Box::pin(self.run_static(frontend, discovery, command_access)).await
+            Box::pin(self.run_static(
+                SharedWorkflowFrontend::new(frontend),
+                discovery,
+                command_access,
+                None,
+            ))
+            .await
         }
     }
 }
 
 impl ExecWorkflowCommand {
-    async fn run_static(
+    pub(super) async fn run_static(
         mut self,
-        frontend: Box<dyn ExecWorkflowCommandFrontend>,
+        mut frontend: SharedWorkflowFrontend,
         discovery: crate::command::work_item::WorkItemDiscovery,
         command_access: crate::data::workspace::WorkspaceAccess,
+        generated_invocation: Option<uuid::Uuid>,
     ) -> Result<ExecWorkflowOutcome, CommandError> {
-        let mut frontend = SharedWorkflowFrontend::new(frontend);
-
         // Non-dynamic: the positional path is required.
         let workflow_arg = match &self.flags.workflow {
             Some(p) => p.clone(),
@@ -117,7 +134,7 @@ impl ExecWorkflowCommand {
             crate::command::commands::workflow_prerequisites::resolve_workflow_file(
                 &self.session,
                 &workflow_arg,
-                self.flags.prerequisites.check_only || self.flags.non_interactive,
+                self.flags.prerequisites.check_only || self.unattended(frontend),
                 frontend,
             )
         })?;
@@ -157,6 +174,7 @@ impl ExecWorkflowCommand {
                 &self.session,
                 admission.default_agent(),
             );
+        preflight.prepared_image_agents = self.prepared_image_agents.clone();
 
         // The naming policy is validated before any question or persistent
         // approval, and only when this run will create checkouts: a broken
@@ -294,7 +312,7 @@ impl ExecWorkflowCommand {
         // creates nothing before `execute_prepared`, so it is left to ask there.
         let mut state_resume_settled = false;
         let mut resumed_run = false;
-        if let Some(primary) = primary.filter(|_| !check_only) {
+        if let Some(primary) = primary.filter(|_| !check_only && generated_invocation.is_none()) {
             // Asked *before* the worktree is prepared, the same way the
             // dynamic path asks before its leader phase: a resume that
             // recreated the worktree first would delete the very state it
@@ -324,6 +342,7 @@ impl ExecWorkflowCommand {
                                 .to_string(),
                         });
                         return Ok(ExecWorkflowOutcome {
+                            leader_verdict: None,
                             prerequisites: None,
                             workflow: workflow_name,
                             exit_code: None,
@@ -433,7 +452,7 @@ impl ExecWorkflowCommand {
         let mount_path = run.path.clone().unwrap_or(mount_path);
 
         let prepared = PreparedRun {
-            invocation_id: None,
+            invocation_id: generated_invocation,
             workflow,
             workflow_path,
             work_item_context,
@@ -450,8 +469,8 @@ impl ExecWorkflowCommand {
             git_root_for_scope,
             cwd,
             original_session: self.session.clone(),
-            skip_state_resume_prompt: state_resume_settled,
-            agent_authored: false,
+            skip_state_resume_prompt: state_resume_settled || generated_invocation.is_some(),
+            agent_authored: generated_invocation.is_some(),
             prerequisites,
             project: run.project,
         };
@@ -516,7 +535,7 @@ impl ExecWorkflowCommand {
             admission.with_host_settings(
                 &self.host_settings,
                 &self.cancel,
-                self.squad_identity.is_some(),
+                self.preset_answers.is_some(),
             )
         })
     }

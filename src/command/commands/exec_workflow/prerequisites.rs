@@ -159,7 +159,7 @@ impl ExecWorkflowCommand {
         crate::command::work_item::review_discovered_work_item(
             discovery,
             &resolver.project_name(),
-            self.flags.prerequisites.check_only || self.flags.non_interactive,
+            self.flags.prerequisites.check_only || self.unattended(frontend),
             self.session.project().is_some(),
             frontend,
         )
@@ -178,12 +178,15 @@ impl ExecWorkflowCommand {
             &self.session,
             self.frontend_kind,
             &self.flags.prerequisites,
-            self.flags.squad_task_prerequisites.as_deref(),
-            origin,
+            self.flags.stored_prerequisite_policy.as_deref(),
+            self.prerequisite_origin.unwrap_or(origin),
             Some(phase_image),
         );
         options.worktree_planned = self.flags.worktree || self.flags.dynamic;
         options.scope = self.prerequisite_scope;
+        if let Some(answers) = &self.preset_answers {
+            options.headless = answers.clone();
+        }
         WorkflowPrerequisiteFlow::new(&self.engines, &self.session, options)
     }
 
@@ -228,6 +231,7 @@ impl ExecWorkflowCommand {
             })?;
             self.record_prerequisite_report(&report).await;
             return Ok(PrerequisiteReview::CheckOnly(ExecWorkflowOutcome {
+                leader_verdict: None,
                 prerequisites: Some(report.clone()),
                 workflow: workflow_name,
                 exit_code: Some(WorkflowPrerequisiteFlow::check_only_exit_code(&report)),

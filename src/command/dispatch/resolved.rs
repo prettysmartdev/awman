@@ -213,15 +213,18 @@ impl ResolvedFlags {
     }
 
     /// Whether this invocation runs without a human answering the agent's
-    /// permission prompts — `--yolo` (skip them) or `--auto` (approve them).
+    /// permission prompts — `--yolo` (skip them), `--auto` (approve them),
+    /// or a dynamic workflow, which implies yolo in the command.
     ///
     /// The single answer to "is this run unattended". The TUI used to
     /// recompute it as `yolo || auto` off the raw parsed input, which is a
     /// Layer 2 decision spelled in Layer 3: add a third flag with the same
     /// meaning and the tab indicator silently stops tracking it. A command
-    /// that declares neither flag is never unattended.
+    /// that declares none of those flags is never unattended.
     pub fn unattended(&self) -> bool {
-        (self.declared("yolo") && self.bool("yolo")) || (self.declared("auto") && self.bool("auto"))
+        (self.declared("yolo") && self.bool("yolo"))
+            || (self.declared("auto") && self.bool("auto"))
+            || (self.declared("dynamic") && self.bool("dynamic"))
     }
 
     /// Resolve every flag `spec` declares against `frontend`.

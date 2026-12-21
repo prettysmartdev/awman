@@ -13,18 +13,53 @@ pub fn strip_viewport(
     selecting: bool,
     target: usize,
 ) -> (usize, usize, u16) {
-    let cell_height = if height >= 6 { 3 } else { 1 };
-    let reserved = if selecting {
-        cell_height.min(height)
-    } else {
-        0
-    };
+    let cell_height: u16 = if height >= 6 { 3 } else { 1 };
+    let reserved = cell_height
+        .saturating_mul(if selecting { 2 } else { 1 })
+        .min(height);
     let count = ((height.saturating_sub(reserved) / cell_height) as usize).min(total);
     let start = target
         .saturating_add(1)
         .saturating_sub(count)
         .min(total.saturating_sub(count));
     (start, count, cell_height)
+}
+
+/// The strip slot a click on strip row `row` (counted from the top of the
+/// strip, below the header) lands on, as a highlight index: a project
+/// entry, `entries` for `+ new project`, `entries + 1` for Squad. Uses the
+/// same pinned geometry [`render_strip`] draws.
+pub fn strip_target_at(
+    projection: &ProjectsProjection,
+    highlight: Option<usize>,
+    height: u16,
+    row: u16,
+) -> Option<usize> {
+    if row >= height {
+        return None;
+    }
+    let total = projection.entries.len();
+    let selecting = highlight.is_some();
+    let active = projection
+        .entries
+        .iter()
+        .position(|e| e.id == projection.selected)
+        .unwrap_or(0);
+    let target = highlight.unwrap_or(active);
+    let (start, count, stride) = strip_viewport(
+        total,
+        height,
+        selecting,
+        target.min(total.saturating_sub(1)),
+    );
+    if row >= height.saturating_sub(stride) {
+        return Some(total + 1);
+    }
+    if selecting && height > stride && row >= height.saturating_sub(stride.saturating_mul(2)) {
+        return Some(total);
+    }
+    let position = (row / stride) as usize;
+    (position < count).then_some(start + position)
 }
 
 pub(super) fn render_header(area: Rect, frame: &mut Frame) {
@@ -59,7 +94,7 @@ pub(super) fn render_strip(app: &App, area: Rect, frame: &mut Frame) {
     for (position, index) in (start..start + count).enumerate() {
         let entry = &projection.entries[index];
         let highlighted = app.projects.highlight == Some(index);
-        let active = entry.id == projection.selected;
+        let active = !app.projects.squad_selected && entry.id == projection.selected;
         let color = if highlighted {
             Color::Yellow
         } else if active {
@@ -114,7 +149,7 @@ pub(super) fn render_strip(app: &App, area: Rect, frame: &mut Frame) {
             frame.render_widget(Paragraph::new(label).style(style), rect);
         }
     }
-    if selecting && area.height > 0 {
+    if selecting && area.height > stride {
         let style = Style::default().fg(if target == projection.entries.len() {
             Color::Yellow
         } else {
@@ -122,7 +157,7 @@ pub(super) fn render_strip(app: &App, area: Rect, frame: &mut Frame) {
         });
         let rect = Rect::new(
             area.x,
-            area.bottom().saturating_sub(stride),
+            area.bottom().saturating_sub(stride.saturating_mul(2)),
             area.width.saturating_sub(u16::from(area.width > 2)),
             stride,
         );
@@ -147,6 +182,46 @@ pub(super) fn render_strip(app: &App, area: Rect, frame: &mut Frame) {
             frame.render_widget(plus, rect);
         }
     }
+    if area.height > 0 {
+        let highlighted = app.projects.highlight == Some(projection.entries.len() + 1);
+        let style = Style::default().fg(if highlighted {
+            Color::Yellow
+        } else if app.projects.squad_selected {
+            Color::Cyan
+        } else {
+            Color::DarkGray
+        });
+        let compact_offset = u16::from(!selecting && area.width >= 7);
+        let rect = Rect::new(
+            area.x + compact_offset,
+            area.bottom().saturating_sub(stride),
+            area.width
+                .saturating_sub(compact_offset)
+                .saturating_sub(u16::from(area.width > 2)),
+            stride.min(area.height),
+        );
+        if projection.squad.attention > 0 && area.width > 2 {
+            frame.render_widget(
+                Paragraph::new("!").style(Style::default().fg(Color::Yellow)),
+                Rect::new(area.right() - 1, rect.y + u16::from(stride == 3), 1, 1),
+            );
+        }
+        let label = if selecting { "Squad" } else { "S" };
+        let paragraph = Paragraph::new(label).centered().style(style);
+        if stride == 3 && rect.width >= 3 {
+            frame.render_widget(
+                paragraph.block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(style),
+                ),
+                rect,
+            );
+        } else {
+            frame.render_widget(paragraph, rect);
+        }
+    }
 }
 
 pub(super) fn selection_help(projects: &ProjectNavigation, highlight: usize) -> String {
@@ -155,7 +230,11 @@ pub(super) fn selection_help(projects: &ProjectNavigation, highlight: usize) -> 
         .entries
         .get(highlight)
         .map(|e| e.name.as_str())
-        .unwrap_or("New Project (+)");
+        .unwrap_or(if highlight == projection.entries.len() {
+            "New Project (+)"
+        } else {
+            "Squad"
+        });
     let issue = projection
         .entries
         .get(highlight)
@@ -598,7 +677,7 @@ mod viewport_tests {
     fn overflow_scrolls_to_highlight_and_always_reserves_the_plus_slot() {
         for height in 0..50 {
             let (start, count, cell) = strip_viewport(100, height, true, 99);
-            assert!(count as u16 * cell + cell.min(height) <= height);
+            assert!(count as u16 * cell + cell.saturating_mul(2).min(height) <= height);
             if count > 0 {
                 assert!((start..start + count).contains(&99));
             }

@@ -391,6 +391,8 @@ filter = "test(/^engine::/)"
 # WI 0148: read_only_workspace::protected_git and engine::git::protected_git_*
 # exercise production plan construction, aliases, unsupported layouts and reuse.
 [suites.component-command]
+# WI 0180: workflow_context exercises the shared leader verdict gate on and off,
+# including tab_parity through ordinary submission and scheduled evaluation.
 # WI 0142 caller files selected by command:: and tests/component/command/**:
 # project/custom_agents.rs, project/custom_agents/routes.rs,
 # project/chat_exec/skill_delivery.rs, project/{admission,authoring}.rs,
@@ -412,7 +414,7 @@ package = "awman-cli"
 target = "test:component"
 contracts = ["component-command"]
 requires = []
-paths = ["tests/component/command/**", "src/command/**", "src/data/credential_update.rs", "src/data/automation_store/credentials*", "src/engine/credential_refresh/**", "src/engine/agent/credential_routes.rs", "src/data/project/**", "src/data/session.rs", "src/data/workflow_definition.rs", "src/data/workflow_cleanup.rs", "src/data/workflow_state.rs", "src/data/workflow_prompt_template.rs", "src/data/config/**", "src/engine/init/**", "src/engine/remote/**", "src/engine/context_prompt.rs", "src/engine/container/**", "src/engine/agent/**", "src/engine/image_prep/**", "src/assets/dynamic/workflow-usage.md", "src/data/templates/audit_prompts.rs", "src/data/skill_warning.rs", "src/data/fs/skill_dirs.rs", "src/data/fs/skill_dirs/**", "src/engine/overlay/skills.rs"]
+paths = ["src/data/leader_verdict.rs", "src/data/fs/squad_verdict.rs", "tests/component/command/**", "src/command/**", "src/data/credential_update.rs", "src/data/automation_store/credentials*", "src/engine/credential_refresh/**", "src/engine/agent/credential_routes.rs", "src/data/project/**", "src/data/session.rs", "src/data/workflow_definition.rs", "src/data/workflow_cleanup.rs", "src/data/workflow_state.rs", "src/data/workflow_prompt_template.rs", "src/data/config/**", "src/engine/init/**", "src/engine/remote/**", "src/engine/context_prompt.rs", "src/engine/container/**", "src/engine/agent/**", "src/engine/image_prep/**", "src/assets/dynamic/workflow-usage.md", "src/data/templates/audit_prompts.rs", "src/data/skill_warning.rs", "src/data/fs/skill_dirs.rs", "src/data/fs/skill_dirs/**", "src/engine/overlay/skills.rs"]
 filter = "test(/^command::/) - test(/^command::settings_profiles::/) - test(/^command::native_resume::/) - test(/^command::builtin::/) - test(/^command::daemon::/) - test(/^command::differential::/) - test(/^command::models::/) - test(/^command::edit_artifacts::/)"
 
 [suites.component-command-edit-artifacts]
@@ -461,25 +463,27 @@ filter = "test(/^command::differential::/)"
 always = true
 
 [suites.component-frontend]
-# WI 0142 frontend/error_fidelity.rs is covered by the frontend:: filter.
+# WI 0142 frontend/error_fidelity.rs and WI 0180 frontend/squad_tabs.rs
+# (including the real-terminal sidebar, keys and resize smoke) are covered
+# by the frontend:: filter.
 tier = "component"
 kind = "nextest"
 package = "awman-cli"
 target = "test:component"
 contracts = ["component-frontend"]
 requires = []
-paths = ["tests/component/frontend/**", "src/frontend/**"]
+paths = ["tests/component/frontend/**", "src/frontend/**", "src/command/instance/backend.rs", "src/command/instance/remote.rs", "src/command/instance/remote_harness.rs", "src/data/squad_tabs.rs", "src/data/frontend_protocol.rs", "src/data/terminal.rs", "src/command/terminals/**", "src/engine/terminal_hub/**"]
 filter = "test(/^frontend::/)"
 
 [suites.component-daemon]
-# Includes workflow_context's private resume-input projection boundary.
+# Includes workflow_context's private resume-input projection boundary and resident multi-viewer synchronization.
 tier = "component"
 kind = "nextest"
 package = "awman-cli"
 target = "test:component"
 contracts = ["component-daemon"]
 requires = []
-paths = ["tests/component/daemon/**", "src/engine/daemon/**", "src/command/daemon/**", "src/frontend/daemon/**", "src/command/context/**", "src/command/daemon_api/**", "src/frontend/api/**", "src/data/context/**", "src/engine/workflow/context_files.rs", "src/command/project/**", "src/data/project/**", "src/data/worker/**", "src/command/worker/project.rs", "src/command/worker/events.rs"]
+paths = ["tests/component/daemon/**", "src/command/daemon_runtime/**", "src/command/instance/**", "src/engine/daemon/**", "src/command/daemon/**", "src/frontend/daemon/**", "src/command/context/**", "src/command/daemon_api/**", "src/frontend/api/**", "src/data/context/**", "src/engine/workflow/context_files.rs", "src/command/project/**", "src/data/project/**", "src/data/worker/**", "src/command/worker/project.rs", "src/command/worker/events.rs", "src/data/frontend_protocol.rs", "src/data/instance_snapshot.rs", "src/data/terminal.rs", "src/command/terminals/**", "src/engine/terminal_hub/**"]
 filter = "test(/^daemon::/)"
 
 [suites.component-squad]
@@ -489,7 +493,7 @@ package = "awman-cli"
 target = "test:component"
 contracts = ["component-squad"]
 requires = []
-paths = ["tests/component/squad/**", "src/engine/squad/**", "src/command/commands/squad/**", "src/command/commands/workflow_prerequisites/**", "src/command/commands/exec_workflow/**", "src/command/commands/attach.rs", "src/engine/workflow/prerequisites/**", "src/data/workflow_prerequisites.rs", "src/data/config/workflows.rs", "src/data/config/overlays.rs", "src/command/prompts.rs", "src/frontend/squad/**", "src/data/fs/task_store.rs", "src/data/fs/task_store/**", "src/data/fs/run_workflow.rs", "src/data/fs/squad_paths/**", "src/frontend/tui/render/squad.rs", "src/frontend/tui/render/squad/**", "src/frontend/tui/render/dialog/squad.rs", "src/frontend/tui/squad_attach.rs", "src/frontend/tui/squad_poll.rs", "src/command/commands/remote_client.rs", "src/command/instance/per_command/attach.rs", "src/command/instance/per_command/squad_attach.rs", "src/assets/dynamic/squad-leader-*.md"]
+paths = ["src/data/leader_verdict.rs", "src/data/fs/squad_verdict.rs", "tests/component/squad/**", "src/engine/squad/**", "src/command/commands/squad/**", "src/command/commands/workflow_prerequisites/**", "src/command/commands/exec_workflow/**", "src/command/commands/attach.rs", "src/command/commands/attach/**", "src/engine/workflow/prerequisites/**", "src/data/workflow_prerequisites.rs", "src/data/config/workflows.rs", "src/data/config/overlays.rs", "src/command/prompts.rs", "src/command/instance/**", "src/command/daemon_runtime/features/squad.rs", "src/data/squad_tabs.rs", "src/engine/terminal_hub/bridge.rs", "src/data/fs/task_store.rs", "src/data/fs/task_store/**", "src/data/fs/run_workflow.rs", "src/data/fs/squad_paths/**", "src/frontend/tui/render/squad.rs", "src/frontend/tui/render/squad/**", "src/frontend/tui/render/dialog/squad.rs", "src/frontend/tui/viewer.rs", "src/frontend/tui/squad_poll.rs", "src/command/commands/remote_client.rs", "src/command/instance/per_command/attach.rs", "src/assets/dynamic/squad-leader-*.md"]
 filter = "test(/^squad::/)"
 
 [suites.component-worker-terminal-exchange]
@@ -940,6 +944,7 @@ command = ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--job
 always = true
 
 [suites.lint-architecture]
+# WI 0180: make architecture-rules also enforces the one-code-path contract.
 tier = "unit"
 kind = "command"
 contracts = ["lint-architecture"]

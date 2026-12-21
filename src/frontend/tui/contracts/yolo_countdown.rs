@@ -65,6 +65,7 @@ fn group(app: &mut App, backbone: bool) -> [Agent; 2] {
             [ContainerSlotEvent::Launched {
                 launch,
                 io: Some(ContainerSlotIo {
+                    claim_tx: None,
                     stdout_rx: stdout_rx.into(),
                     stdin_tx,
                     resize_tx,
@@ -247,7 +248,7 @@ async fn ctrl_w_on_the_countdown_cancels_it_and_opens_that_agents_board() {
     press(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
     assert!(matches!(
         engine.try_recv(),
-        Ok(EngineRequest::OpenControlBoard { step_name }) if step_name == "build"
+        Ok(EngineRequest::OpenControlBoard { step_name, launch_id: Some(id) }) if step_name == "build" && id == app.active_tab().focused_slot().unwrap().launch_id()
     ));
     assert!(build.cancelled() && !lint.cancelled() && !sequential_cancelled(&app));
     // The board itself arrives as a command dialog; until then, and after
@@ -327,6 +328,7 @@ async fn esc_on_a_sequential_countdown_keeps_it_closed_until_it_ends() {
     let set = |app: &App, remaining_secs: Option<u64>| {
         *app.active_tab().shared.yolo_state.lock().unwrap() =
             remaining_secs.map(|remaining_secs| YoloState {
+                generation: 0,
                 step_name: "build".into(),
                 remaining_secs,
                 kind: Default::default(),

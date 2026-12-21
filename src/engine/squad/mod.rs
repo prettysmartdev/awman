@@ -28,7 +28,6 @@ pub mod supervisor;
 pub use evaluator::{
     EvaluationOutcome, EvaluationRequest, NoRunProgress, RunProgress, TaskEvaluator,
 };
-pub use launcher::{LeaderExit, UnattendedExit};
 pub use scheduler::{SchedulerStatus, SquadScheduler, TICK_INTERVAL};
 pub use supervisor::{SquadHealth, SquadSupervisor};
 // The verdict file is an on-disk, cross-process contract written by the

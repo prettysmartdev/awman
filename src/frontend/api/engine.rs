@@ -17,6 +17,9 @@ use axum::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+#[derive(Clone)]
+pub(super) struct IncludeResident;
+
 pub(super) fn route(op: Operation, filter: MethodFilter) -> MethodRouter<Arc<DaemonApi>> {
     if op == Operation::EngineInstancesFrontend {
         return axum::routing::on(filter, super::frontend_socket::upgrade);
@@ -47,6 +50,7 @@ async fn handle(
     State(api): State<Arc<DaemonApi>>,
     axum::Extension(op): axum::Extension<Operation>,
     principal: Option<axum::Extension<crate::data::daemon_state::Principal>>,
+    resident: Option<axum::Extension<IncludeResident>>,
     params: Option<Path<HashMap<String, String>>>,
     Query(pairs): Query<Vec<(String, String)>>,
     body: axum::body::Bytes,
@@ -105,7 +109,12 @@ async fn handle(
             Ok(f) => f,
             Err(e) => return ApiError::invalid_request(e.to_string()).into_response(),
         };
-        let list = host.list(&filter, &page);
+        let ordinary = api
+            .runtime
+            .feature_state(crate::data::daemon_state::FeatureName::Engine)
+            .state
+            != crate::data::daemon_state::FeatureState::Off;
+        let list = host.list_visible(&filter, &page, ordinary, resident.is_some());
         return Json(list).into_response();
     }
     if op == Operation::EngineInstancesCreate {

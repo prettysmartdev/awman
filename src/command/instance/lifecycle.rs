@@ -9,6 +9,7 @@
 //! | secondary disconnects | nothing |
 //! | last tab closes | the instance quits, as today |
 //!
+//! Resident instances have no primary. Only their owning feature ends them.
 //! Time is passed in (`now`), so the grace period is tested without sleeping.
 
 use std::collections::BTreeSet;
@@ -39,6 +40,7 @@ pub enum QuitReason {
     DaemonShutdown,
     /// The primary `Hello` never arrived after the instance was reserved.
     NeverAttached,
+    FeatureStopped,
 }
 
 impl QuitReason {
@@ -46,7 +48,9 @@ impl QuitReason {
     pub fn detach_reason(self) -> DetachReasonWire {
         match self {
             Self::UserQuit | Self::LastTabClosed | Self::Api => DetachReasonWire::Quit,
-            Self::PrimaryLost | Self::NeverAttached => DetachReasonWire::InstanceEnded,
+            Self::PrimaryLost | Self::NeverAttached | Self::FeatureStopped => {
+                DetachReasonWire::InstanceEnded
+            }
             Self::EngineDisabled => DetachReasonWire::EngineDisabled,
             Self::DaemonShutdown => DetachReasonWire::DaemonShutdown,
         }
@@ -67,6 +71,7 @@ pub enum LifecycleAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Primary {
+    Resident,
     /// Reserved; the primary `Hello` has not arrived yet.
     Awaiting {
         deadline: Instant,
@@ -96,6 +101,18 @@ pub struct FrontendLifecycle {
 }
 
 impl FrontendLifecycle {
+    pub fn resident() -> Self {
+        Self {
+            primary: Primary::Resident,
+            secondaries: BTreeSet::new(),
+            ended: None,
+        }
+    }
+
+    pub fn is_resident(&self) -> bool {
+        matches!(self.primary, Primary::Resident)
+    }
+
     /// A reserved instance created at `now`.
     pub fn reserved(now: Instant) -> Self {
         Self {
@@ -149,7 +166,7 @@ impl FrontendLifecycle {
             }
             // A second primary, even while the first is reconnecting: only a
             // `resume` with the first's id may take its place.
-            Primary::Connected(_) | Primary::Reconnecting { .. } => {
+            Primary::Resident | Primary::Connected(_) | Primary::Reconnecting { .. } => {
                 Err(LifecycleRefusal::PrimaryExists)
             }
         }
@@ -230,6 +247,14 @@ impl FrontendLifecycle {
     /// A quit for `reason`. Idempotent: only the first quit acts.
     pub fn quit(&mut self, reason: QuitReason) -> LifecycleAction {
         if self.ended.is_some() {
+            return LifecycleAction::Nothing;
+        }
+        if self.is_resident()
+            && !matches!(
+                reason,
+                QuitReason::FeatureStopped | QuitReason::DaemonShutdown
+            )
+        {
             return LifecycleAction::Nothing;
         }
         self.end(reason)

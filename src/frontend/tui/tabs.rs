@@ -40,9 +40,21 @@ mod git_poll;
 mod history_replay_tests;
 mod labels;
 mod overlay_lifecycle;
-pub mod squad_state;
 
-use squad_state::SquadTabState;
+/// Which instance a tab view presents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabHost {
+    /// This TUI's own instance: the tab and its command are ours, and
+    /// dropping the view cancels the command.
+    #[default]
+    Own,
+    /// A standalone secondary view of another frontend's instance.
+    View,
+    /// A tab the shared daemon instance opened and this TUI only presents.
+    /// Its command belongs to that instance: dropping the view never
+    /// cancels it; only an explicit close or abort does.
+    Shared,
+}
 
 /// Workflow Overview display mode.
 ///
@@ -154,6 +166,7 @@ pub struct ContainerSlot {
     pub container_info: Option<ContainerInfo>,
     pub container_stdout_rx: Option<crate::command::instance::feeds::SlotOutputRx>,
     pub container_stdin_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+    pub container_claim_tx: Option<tokio::sync::watch::Sender<Option<(u16, u16)>>>,
     pub container_resize_tx: Option<tokio::sync::mpsc::UnboundedSender<(u16, u16)>>,
     /// Whether the agent has requested the alternate screen buffer. Tracked
     /// here (not via the vt100 parser) because `drain_container_output`
@@ -188,6 +201,7 @@ impl ContainerSlot {
         self.container_stdout_rx = Some(io.stdout_rx);
         self.container_stdin_tx = Some(io.stdin_tx);
         self.container_resize_tx = Some(io.resize_tx);
+        self.container_claim_tx = io.claim_tx;
     }
 
     /// Only lifecycle transitions assign runtime identity. Stats are observations
@@ -224,6 +238,7 @@ impl ContainerSlot {
             container_stdout_rx: None,
             container_stdin_tx: None,
             container_resize_tx: None,
+            container_claim_tx: None,
             agent_alt_screen: false,
             agent_alternate_scroll: false,
             stuck: false,
@@ -333,24 +348,36 @@ pub struct Tab {
     /// Last remote workflow invocation rendered on this tab.
     pub last_workflow_invocation_id: Option<uuid::Uuid>,
     pub mouse_selection: Option<TextSelection>,
-    /// Fixed tab kind. A squad tab is not bound to a project directory and
-    /// renders squad content in place of the execution window. Never toggled
-    /// after construction.
+    /// Which instance this view presents (see [`TabHost`]).
     ///
     /// Remoteness is *not* a field here: it is a property of the session
-    /// (`SessionType::Remote`), read through it. `Tab::is_remote` was a `bool`
-    /// that nothing outside the initialiser and two tests ever set, so the
-    /// magenta remote tab colour could not appear (WI 0114 F-22).
-    pub is_squad: bool,
+    /// (`SessionType::Remote`), read through it (WI 0114 F-22).
+    pub host: TabHost,
+    /// The engine's id for a [`TabHost::Shared`] tab.
+    pub engine_tab_id: Option<crate::data::ids::TabId>,
+    /// False for a tab no route may close; `close_refusal` says why.
+    pub closable: bool,
+    pub close_refusal: Option<String>,
+    /// False for a tab whose command its owner supplies: the command box
+    /// does not submit into it.
+    pub submittable: bool,
+    /// The engine's close grace countdown for this tab, when one runs.
+    pub closing: Option<crate::data::instance_snapshot::TabClosingWire>,
+    /// The countdown generation the user hid with Esc in this TUI.
+    pub closing_hidden: Option<u64>,
+    /// Whether the tab polls its working tree for a git diff summary.
+    pub watch_git: bool,
     /// The work-queue lease this tab runs (WI 0143), set when a picked item
     /// opens it. Closing the tab mid-run asks what to do with the lease.
     pub lease: Option<crate::frontend::tui::queue::TabLease>,
     /// Replaces the directory name in the tab bar (picked items show
     /// "title · server").
     pub label_override: Option<String>,
-    /// Squad sub-view state (selection, polled tasks, daemon reachability).
-    /// `Some` exactly when `is_squad`.
-    pub squad: Option<SquadTabState>,
+    /// The attach viewer this tab hosts (WI 0180 §9), set when `attach` is
+    /// submitted and cleared when it ends or is detached. Neutral: any
+    /// workflow or terminal target.
+    pub viewer: Option<crate::frontend::tui::viewer::ViewerSession>,
+    pub(crate) owner_view_request: Option<crate::data::terminal::WorkflowOwnerView>,
     pub output_lines: Vec<String>,
     pub stuck: bool,
     pub yolo_mode: bool,
@@ -418,7 +445,11 @@ pub struct Tab {
 
 impl Drop for Tab {
     fn drop(&mut self) {
-        self.shared.command_cancel.cancel();
+        // A shared tab's command belongs to the shared instance: dropping
+        // this view (quit, connection loss) must never cancel it.
+        if self.host == TabHost::Own {
+            self.shared.command_cancel.cancel();
+        }
         // Stop the background git poll task so it doesn't outlive the tab.
         if let Some(cancel) = self.git_poll_cancel.take() {
             cancel.cancel();
@@ -430,12 +461,19 @@ impl Drop for Tab {
 }
 
 impl Tab {
-    pub fn new_tab_kind(&self) -> crate::command::dispatch::frontend_action::NewTabKind {
-        if self.is_squad {
-            crate::command::dispatch::frontend_action::NewTabKind::Squad
-        } else {
-            crate::command::dispatch::frontend_action::NewTabKind::Directory
-        }
+    /// Why this tab refuses to close, when it does: the same neutral rule
+    /// the engine applies (`data::instance_snapshot::close_rule`).
+    pub fn close_refusal_text(&self) -> Option<String> {
+        crate::data::instance_snapshot::close_rule(self.closable, self.close_refusal.as_deref())
+            .err()
+            .map(|refusal| refusal.to_string())
+    }
+
+    /// The close grace countdown to show, unless the user hid it here.
+    pub fn shown_closing(&self) -> Option<&crate::data::instance_snapshot::TabClosingWire> {
+        self.closing
+            .as_ref()
+            .filter(|closing| self.closing_hidden != Some(closing.generation))
     }
 
     pub(crate) fn active_workflow_context_path(&self) -> Option<std::path::PathBuf> {
@@ -495,14 +533,44 @@ impl Tab {
         (tab, startup)
     }
 
-    /// Construct the singleton squad tab. Unlike [`Tab::new`] this starts **no**
-    /// git poll: the synthetic session is rooted at the squad storage root,
-    /// which has no meaningful diff. The caller must not auto-spawn a startup
-    /// command into this tab.
-    pub fn new_squad(session: Session) -> Self {
+    /// The view of a tab the shared instance opened on its own. The view
+    /// presents the engine's feeds and facts (label, close rule, close
+    /// grace) exactly as an ordinary tab presents its own instance's; the
+    /// engine's running command is returned for `App::bind_startup`.
+    pub fn from_engine(
+        engine: crate::command::instance::backend::EngineTab,
+    ) -> (Self, crate::command::instance::StartupRun) {
+        let crate::command::instance::backend::EngineTab { opened, facts } = engine;
+        let (mut tab, startup) = Self::from_opened(opened);
+        tab.host = TabHost::Shared;
+        tab.engine_tab_id = Some(facts.tab_id.clone());
+        tab.apply_engine_facts(&facts);
+        (tab, startup)
+    }
+
+    /// Adopt the engine's current facts about this tab.
+    pub fn apply_engine_facts(
+        &mut self,
+        facts: &crate::command::instance::backend::EngineTabFacts,
+    ) {
+        if !facts.label.is_empty() {
+            self.label_override = Some(facts.label.clone());
+        }
+        self.closable = facts.closable;
+        self.close_refusal = facts.close_refusal.clone();
+        self.submittable = facts.submittable;
+        self.closing = facts.closing.clone();
+    }
+
+    /// A tab pinned in place: no route closes it (`refusal` says why), it
+    /// shows `label`, and it watches no working tree. Commands still run in
+    /// it through the ordinary submit path.
+    pub fn new_pinned(session: Session, label: String, refusal: String) -> Self {
         let mut tab = Self::new_inner(session, GitSummaryPoller::default());
-        tab.is_squad = true;
-        tab.squad = Some(SquadTabState::new());
+        tab.label_override = Some(label);
+        tab.closable = false;
+        tab.close_refusal = Some(refusal);
+        tab.watch_git = false;
         tab
     }
 
@@ -540,9 +608,9 @@ impl Tab {
         self.current_container = session.state().current_container.clone();
     }
 
-    /// Shared field initialisation for [`Tab::new`] and [`Tab::new_squad`].
+    /// Shared field initialisation for [`Tab::new`] and [`Tab::new_pinned`].
     /// Starts **no** poll and spawns nothing; the caller decides whether a git
-    /// poll runs (normal tab) or not (squad tab).
+    /// poll runs (normal tab) or not (pinned tab).
     fn new_inner(session: Session, git_summary: GitSummaryPoller) -> Self {
         Self {
             project_strip_width: 0,
@@ -570,10 +638,18 @@ impl Tab {
             last_overview_hlayout: None,
             last_workflow_invocation_id: None,
             mouse_selection: None,
-            is_squad: false,
+            host: TabHost::Own,
+            engine_tab_id: None,
+            closable: true,
+            close_refusal: None,
+            submittable: true,
+            closing: None,
+            closing_hidden: None,
+            watch_git: true,
             lease: None,
             label_override: None,
-            squad: None,
+            viewer: None,
+            owner_view_request: None,
             output_lines: Vec::new(),
             stuck: false,
             yolo_mode: false,
@@ -662,11 +738,8 @@ pub fn tab_color(tab: &Tab) -> ratatui::style::Color {
         None if tab.stuck => return Color::Yellow,
         None => {}
     }
-    // Fixed tab kinds. Both win over execution-phase colouring and both yield
-    // to the stuck / yolo indicators above, which are transient run signals.
-    if tab.is_squad {
-        return Color::Cyan;
-    }
+    // A fixed tab kind wins over execution-phase colouring and yields to the
+    // stuck / yolo indicators above, which are transient run signals.
     if tab.session.session_type().is_remote() {
         return Color::Magenta;
     }

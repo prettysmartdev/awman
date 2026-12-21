@@ -1,10 +1,13 @@
-//! Background poller for the squad tab's task list and selected-task
-//! detail.
+//! Background refresher for the Squad dashboard's task list and
+//! selected-task detail.
 //!
-//! One task per squad tab. It holds no policy: every value it writes into the
-//! shared snapshot came verbatim from a `TaskGateway` call. The task ticks
-//! on a fixed interval and is a no-op while the tab is unfocused; it exits only
-//! when its `CancellationToken` fires (on tab close).
+//! One task per TUI. It holds no policy: every value it writes into the
+//! shared snapshot came verbatim from a `TaskGateway` call. It re-reads when
+//! woken — the daemon's `dashboard_revision` changed, or the dashboard came
+//! back into view (`squad_project.rs`). The slow timer retries failed reads
+//! and refreshes a requested live history graph. Revision wakes are served even when
+//! the dashboard is hidden; the task exits when its
+//! `CancellationToken` fires (on quit).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -13,10 +16,11 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 use crate::command::commands::squad::gateway::{TaskGateway, DEFAULT_RUN_HISTORY_LIMIT};
-use crate::frontend::tui::tabs::squad_state::{SharedSelected, SharedSquadSnapshot, SquadTabState};
+use crate::frontend::tui::squad_state::{SharedSelected, SharedSquadSnapshot, SquadTabState};
 
-/// How often the squad tab polls the gateway while focused.
-pub const SQUAD_POLL_INTERVAL: Duration = Duration::from_millis(2000);
+/// The retry and live history refresh interval. Changes to task-store data
+/// wake the refresher at once through the daemon's `dashboard_revision`.
+pub const SQUAD_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Polls `list` (always) and `get` + `runs` (whenever a row is selected) into
 /// the tab's shared snapshot.
@@ -42,8 +46,8 @@ impl SquadTaskPoller {
         }
     }
 
-    /// Ticks every [`SQUAD_POLL_INTERVAL`]; each tick is a no-op while `focused`
-    /// is false. Exits only when `cancel` fires.
+    /// Refresh on revision wakes even while hidden. The fallback interval
+    /// is used while focused.
     pub fn start(self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(SQUAD_POLL_INTERVAL);
@@ -52,12 +56,17 @@ impl SquadTaskPoller {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        if self.focused.load(Ordering::Relaxed) {
+                        let retry = self.snapshot.lock().map_or(true, |snap| {
+                            !snap.loaded || snap.error.is_some()
+                        });
+                        if retry {
                             self.poll_once().await;
+                        } else if self.focused.load(Ordering::Relaxed) {
+                            self.serve_run_workflow().await;
                         }
                     }
                     _ = self.poll_wake.notified() => {
-                        if self.focused.load(Ordering::Relaxed) { self.poll_once().await; }
+                        self.poll_once().await;
                     }
                 }
             }
@@ -81,12 +90,14 @@ impl SquadTaskPoller {
                 if let Ok(mut snap) = self.snapshot.lock() {
                     snap.tasks = tasks;
                     snap.error = None;
+                    snap.list_failed = false;
                     snap.loaded = true;
                 }
             }
             Err(error) => {
                 if let Ok(mut snap) = self.snapshot.lock() {
                     snap.error = Some(error.to_string());
+                    snap.list_failed = true;
                     snap.loaded = true;
                 }
                 return;
@@ -100,23 +111,36 @@ impl SquadTaskPoller {
         let Some(name) = selected else {
             return;
         };
-        if let Err(error) = self.gateway.get(&name).await {
-            if let Ok(mut snap) = self.snapshot.lock() {
-                snap.error = Some(error.to_string());
-                snap.runs.clear();
+        let task = match self.gateway.get(&name).await {
+            Ok(task) => task,
+            Err(error) => {
+                if let Ok(mut snap) = self.snapshot.lock() {
+                    snap.error = Some(error.to_string());
+                    snap.runs.clear();
+                    snap.runs_task = None;
+                }
+                return;
             }
-            return;
-        }
+        };
         match self.gateway.runs(&name, DEFAULT_RUN_HISTORY_LIMIT).await {
             Ok(runs) => {
                 if let Ok(mut snap) = self.snapshot.lock() {
-                    snap.runs = runs;
+                    if runs.iter().all(|run| run.task_id == task.id) {
+                        snap.runs = runs;
+                        snap.runs_task = Some(task.id);
+                    } else {
+                        snap.runs.clear();
+                        snap.runs_task = None;
+                        snap.error =
+                            Some("The task changed while its history was being read".into());
+                    }
                 }
             }
             Err(error) => {
                 if let Ok(mut snap) = self.snapshot.lock() {
                     snap.error = Some(error.to_string());
                     snap.runs.clear();
+                    snap.runs_task = None;
                 }
             }
         }

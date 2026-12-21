@@ -693,7 +693,7 @@ code-keyed table to the relayed code and message.
   command starts). The PTY is owned by the daemon's execution, not by the HTTP
   request: it outlives viewers and is driven through the single terminal
   protocol with ownership, revision and idempotency fences. All other
-  interactive and PTY-bound commands (`squad attach`, `chat` without
+  interactive and PTY-bound commands (`attach` and its `squad attach` alias, `chat` without
   `--automation`, and so on) remain excluded. `agents profile list|delete|close`
   are `LocalOwner`; `exec prompt` and `exec workflow` remain `Standard` but their
   `--settings-profile`, `--agent-session` and `--automation` flags are owner-local
@@ -782,11 +782,30 @@ Agent status reporting is controlled by `agents.programStatus.enabled`
 by `tui.programStatus.emit` (default `true`); it can be disabled for one run
 with `awman --set tui.programStatus.emit=false`. Daemon-managed interactive
 terminals start at `daemon.terminal.cols` × `daemon.terminal.rows` (120 × 40
-by default), and retain their size after launch. Squad and pushed-worker runs
-select `interactive` or `headless` mode through their respective
-`daemon.features.*.interaction` setting. `allowOverride` controls whether a
-run can request a different mode; the default is `true`. Configuration
-accepts the pull-worker interaction setting, but no pull worker runs currently.
+by default), and retain their size after launch. Pushed-worker runs select
+`interactive` or `headless` mode through `daemon.features.worker.push.interaction`;
+its `allowOverride` controls whether a run can request a different mode (default
+`true`). Configuration accepts the pull-worker interaction setting, but no pull
+worker runs currently.
+
+Squad runs are always interactive: every Squad run has PTY terminals of
+`daemon.terminal.cols` × `daemon.terminal.rows` and a tab (see "Squad in the
+TUI"). No setting, flag, task field or override makes one headless.
+`daemon.features.squad.interaction` and `daemon.features.squad.allowOverride`
+(and `AWMAN_DAEMON_FEATURES_SQUAD_INTERACTION` /
+`AWMAN_DAEMON_FEATURES_SQUAD_ALLOW_OVERRIDE`) are retired settings, handled by
+the one retired-settings mechanism (`src/data/config/retired.rs`):
+
+- a value in a config file is dropped on load with a warning that names the key
+  and says Squad runs are always interactive; it never stops awman or the daemon
+  from starting, including on a live daemon config reload;
+- the next write of the global file omits it;
+- a `--set` or environment value is ignored with the same warning;
+- `config set` refuses both keys with a designed error that says Squad runs are
+  always interactive, and neither key is listed, completed or shown by `config`.
+
+A stored `headless` therefore stops applying and the warning says why. The
+worker push and pull interaction settings are unchanged.
 
 ### Workspace exclusions
 
@@ -919,9 +938,9 @@ Independent instances launched from the same directory keep separate selections.
 the same instance owner. Old clients either receive a coherent Default-only projection or an explicit
 unsupported-attachment error; named sessions are never relabeled Default.
 
-- **Default stays invisible.** With no named project, nothing about the
-  interface changes: no project strip in the TUI, the same new-tab flow,
-  and one-shot commands behave as before. A command runs in a named
+- **Default stays simple.** With no named project the TUI strip shows only
+  the Default square and the Squad entry (see "Squad in the TUI"); the
+  new-tab flow and one-shot commands behave as before. A command runs in a named
   project only when the user selected one (a project tab, or the shared
   project selector flag); it is never inferred from another frontend's
   selection.
@@ -949,13 +968,15 @@ unsupported-attachment error; named sessions are never relabeled Default.
   agent. The same operations are
   available noninteractively, where the refresh agent runs only on an
   explicit request.
-- **TUI controls.** Ctrl-P opens the new-project wizard while only
-  Default exists. Once a named project exists a strip of project
-  squares (Default included) appears on the left, beginning at the top of
-  the execution window below the tab bar. The space beside the tab bar
-  centers the `awman` wordmark.
+- **TUI controls.** A strip of project squares (Default, the named
+  projects, and the Squad entry pinned at the bottom) is always shown on the
+  left, beginning at the top of the execution window below the tab bar. The
+  space beside the tab bar centers the `awman` wordmark.
   Ctrl-P enters strip selection,
   expanding it to show full project names and highlighting the active project.
+  While only Default exists and Default is active, selection opens with the
+  highlight on `+ new project`, so Ctrl-P then Enter opens the new-project
+  wizard.
   Project rows sit directly together. The active square is cyan, the selection
   is yellow, and neither uses a dot or a filled background. The `awman`
   wordmark is muted grey. The expanded strip uses lowercase `default` and
@@ -965,11 +986,11 @@ unsupported-attachment error; named sessions are never relabeled Default.
   The expanded `+ new project` row matches the
   project rows in width.
   Up/Down move the highlight
-  through Default, the projects and a boxed `+` that is shown only during
-  selection; they never switch projects. If the next input after opening
+  through Default, the projects, a boxed `+` that is shown only during
+  selection, and the Squad entry below it; they never switch projects. If the next input after opening
   selection is another Ctrl-P, it advances to the next project and starts
   cycling mode. Further Ctrl-P presses wrap through Default and the named
-  projects, skipping `+ new project`. More than one second after the last
+  projects, skipping `+ new project` and the Squad entry. More than one second after the last
   Ctrl-P, the highlighted project is confirmed as with Enter. Opening selection
   alone never starts a timer. Any other key or mouse/paste input cancels cycling
   for that selection session; arrow navigation retains its existing behavior,
@@ -980,9 +1001,9 @@ unsupported-attachment error; named sessions are never relabeled Default.
   dialog keeps its own keys. Shift-Up/Down are not project navigation;
   Shift-Left/Right keep scrolling the workflow overview. Previous/next
   tab stay inside the selected project, and switching projects restores
-  that project's last tab. The `+` stays reachable when the strip
-  overflows, and a terminal too narrow for the strip gets a picker with
-  the same entries.
+  that project's last tab. The `+` and the Squad entry stay reachable when
+  the strip overflows, and a terminal too narrow for the strip gets a picker
+  with the same entries (Squad last).
 - **Background work is never interrupted.** Tabs of other projects keep
   running and reporting; a project's square shows pending attention and
   leads back to it without switching automatically. An empty project is
@@ -1009,8 +1030,8 @@ unsupported-attachment error; named sessions are never relabeled Default.
   nothing falls back to Default. Without the flag every command behaves as before.
 - **TUI project editor (WI 0118).** While the strip is in selection mode and a **named** project
   is highlighted, Ctrl-E opens a centered overview for that highlighted project and Ctrl-D opens
-  a confirm/cancel deletion dialog for it. Neither switches projects. On Default and on `+ New
-  Project` both keys do nothing and leave the selection unchanged. These keys are captured in
+  a confirm/cancel deletion dialog for it. Neither switches projects. On Default, on `+ New
+  Project` and on the Squad entry both keys do nothing and leave the selection unchanged. These keys are captured in
   selection mode before tab or terminal handling; outside selection Ctrl-D keeps its next-tab
   meaning. `Ctrl-E Edit` and `Ctrl-D Delete` appear in the status strip directly above the command
   box, next to the existing selection hints, only while a named project is highlighted in
@@ -1672,21 +1693,145 @@ details show `building` only while an image is being built, then `running`; a
 reused image does not produce a building phase. Run history marks a retained
 stale image with a warning indicator and its detail explains the failure.
 
-### Squad terminal startup
+### Squad in the TUI
 
-`squad attach <task>` uses the same daemon terminal viewer as `attach task_…`,
-retaining `--step`, `--read-only` and repeatable `--annotation`. The additive
-`--container` selector chooses a terminal by its recorded container name
-or an unambiguous prefix. Selection is restricted to the current run. A
-confirmed running run without an open matching terminal waits up to ten
-seconds with short checks and the message “Waiting for agent terminal to
-start…”. Idle/unknown tasks, invalid known selectors, daemon and unrelated
-transport failures fail directly. Cancellation, run completion/replacement and
-timeout produce explicit outcomes. CLI and TUI consume this Layer 2 decision;
-they never perform independent runtime discovery. On the Squad tab, Ctrl-\\
-and Ctrl-C end only the local viewer and restore the card grid. The TUI follower
-stays pinned to that run as the evaluation leader hands off to workflow
-terminals; it does not follow a later task run.
+Squad is a **pseudo-project** in the project strip, not a tab opened from the
+New Tab dialog. Ctrl-S in the New Tab dialog has no Squad meaning and no
+singleton squad tab exists.
+
+- **The entry.** The Squad entry is pinned at the bottom of the strip, below
+  `+ new project`, separated from the project rows. It is always shown: with
+  only Default, in the collapsed (compact) strip as an `S` square, in the
+  expanded strip as lowercase `squad`, and last in the narrow-terminal picker.
+  It uses the strip's colours (active cyan, selection yellow) and shows pending
+  attention like a project square. It is not a named project: it has no
+  repositories, configuration or editor, and Ctrl-E/Ctrl-D do nothing on it.
+  Ctrl-P cycling skips it, as it skips `+ new project`; it is selected by moving
+  the highlight to it and pressing Enter (or confirming with Ctrl-P), or with
+  the mouse. Layer 2 projects the entry as its own kind; a frontend never
+  derives it from a project id or a vector position.
+- **Selecting Squad** shows Squad's tabs in the tab bar, as selecting a project
+  shows that project's tabs; previous/next tab stay inside Squad and returning
+  restores Squad's last tab. Squad requires the daemon. When the daemon or its
+  squad feature is not running, selecting Squad asks to start it with the
+  existing start confirmation; declining leaves the previous project selected.
+  There is no daemon-less Squad. Bare `awman squad` starts the daemon without
+  asking and opens the TUI with Squad selected.
+- **The dashboard** is always Squad's first tab: the task grid, task detail,
+  run history, and task creation and editing through their existing entry
+  points. It cannot be closed. Every close route (the close-tab key, a close
+  confirmation, `ui.request`, the tab API) refuses with the same Layer 2
+  reason, "The Squad dashboard cannot be closed.", and changes nothing. The
+  dashboard has no attach action, in the grid or the task detail, and no hint
+  for one: a running task is reached by switching to its tab.
+  The edit action supplies the selected task's immutable ID to the existing
+  edit command. `squad edit` accepts a task name or full task ID. A removed
+  task ID fails before the interview, even if its name has been reused.
+- **Ctrl-T while Squad is selected** starts a new Squad task through the same
+  catalogue action as the dashboard's `n` key
+  (`FrontendAction::NewSquadTask`); it never opens a directory-bound tab.
+  Whatever creation flow that action opens is the flow the user gets.
+- **Task tabs.** Every running task run has its own tab after the dashboard,
+  titled with the task name. The tab opens when the run's leader starts,
+  without user action and without moving focus, including while another
+  project is selected or no TUI is running. A TUI that starts later shows the
+  dashboard and one background tab per running run with its current workflow
+  state, window layout and terminal history, as if it had been open throughout.
+  A task tab is an ordinary workflow tab: the same windows, launch labels, OSC
+  statuses and colours, workflow overview, countdown dialogs, Workflow Control
+  Board, keys and close flow as an `exec workflow` tab in the same state, and
+  no Squad-only key, status or control. The only behavioural difference is the
+  leader's trigger verdict: when the leader decides the task is not due, the
+  run ends in that tab with the verdict and the leader's reason shown.
+- **Runs never wait for a person.** Every question a run can raise is answered
+  from what the task captured when it was created or from the fixed unattended
+  policy, immediately, whether or not a TUI shows the tab. The tab still offers
+  the normal controls; a control a person opens (Ctrl-W) is theirs to answer,
+  and an unanswered one is dismissed as Esc would after a bounded time so the
+  run continues.
+- **When a run ends** (completed, failed, cancelled or not triggered) its tab
+  shows the final state and closes by itself after a 30 second grace period,
+  shown as a countdown in the style of the yolo countdown. Esc hides the
+  countdown in that TUI only; it does not keep the tab. The next run of the
+  same task opens a new tab; a tab never moves to a later run.
+- **Closing a running task's tab** follows the `exec workflow` close flow, with
+  the same confirmation, and stops that run's workflow. It closes in every TUI.
+- **Several TUIs.** Squad is one shared set of tabs held by the daemon. Every
+  TUI attached to that daemon, including a TUI whose own projects run on the
+  builtin backend, shows the same dashboard, tabs, workflow state and terminal
+  content, and stays in step without a refresh. An action taken in one TUI
+  (a dialog answer, a board choice, a countdown dismissal, closing a tab)
+  takes effect exactly once and is reflected in all of them; a second,
+  competing action is refused or ignored visibly, never applied twice. Any TUI
+  can type into and resize a task terminal by taking control of it through the
+  terminal grant; one TUI holds it at a time and the others see who does.
+  Focus and the selected project stay per TUI.
+- **Daemon loss.** When the daemon stops or the connection is lost, Squad's
+  tabs are shown as disconnected, never as live, with a notice that says so;
+  the TUI reconnects in the background and restores current state. The user's
+  other projects are unaffected.
+
+### Attaching to a running workflow
+
+`attach <terminal | command | task>` is the one way to view running work that
+does not already have a tab in this TUI; a Squad task is only one way to name
+it. `squad attach <task>` is an alias that resolves the task's current run and
+delegates. Existing flags, aliases and selector rules are kept: `--step`,
+`--read-only`, repeatable `--annotation`, and `--container` (a recorded
+container name or an unambiguous prefix).
+
+- **Targets.** A terminal target attaches to that terminal only. A command or
+  task target follows the pinned run: its leader, the handoff to workflow
+  steps, parallel steps, setup and teardown, until that run ends. It never
+  moves to a later run of the same task. An explicit step, container or
+  terminal selector focuses that target within the pinned run and never picks
+  another run.
+- **Reach.** Any running workflow whose execution owner the caller can reach
+  and is authorized for can be attached, whichever frontend launched it.
+  A workflow whose owner cannot be reached (for example one running inside a
+  builtin-backend TUI process) or for which the caller lacks authority fails
+  with an explicit reason. Attach never discovers runtime containers itself.
+- **Parity.** A workflow viewer shows what the producing tab shows, from the
+  producer's published launch facts and reported status: container windows,
+  labels, colours, stuck indicators, the workflow overview, the live countdown
+  and any pending decision, immediately on attach. It never restarts a timer,
+  replays an answered prompt or infers state from silence; unknown or stale
+  information is shown as such.
+- **Authority.** Viewing, workflow control and terminal input are separate.
+  Terminal input and resize need the terminal grant. Board choices, countdown
+  dismissal, dialog answers, cancel and tab close need workflow control
+  authority, which the owner grants to the local owner's frontends and never
+  to a `--read-only` viewer. A read-only viewer can inspect the workflow state
+  and the board but cannot type, resize, dismiss a producer countdown or
+  change the run. A request without authority, for a replaced launch or with
+  a stale dialog revision is refused with a visible reason.
+- **Waiting.** A confirmed running run without a matching terminal waits up to
+  ten seconds with “Waiting for agent terminal to start…”. Idle or unknown
+  targets, invalid selectors and transport failures fail directly.
+  Cancellation, run completion or replacement and timeout are explicit
+  outcomes. CLI and TUI consume this Layer 2 decision.
+
+### Detach and abort
+
+Detach and abort/cancel are different actions with different labels.
+
+- **Detach** ends only the local viewer: its subscriptions and grants are
+  released, the run and its agents keep running, the previous view is
+  restored, and attaching again works at once. In every attach viewer Ctrl-\\
+  and Ctrl-C detach, in every phase: startup, leader, agent steps, between
+  steps, setup and teardown, and completion; with terminal focus, a parallel
+  slot focused, windows minimized, or a countdown or Workflow Control Board
+  open. The viewer handles these keys before any terminal or dialog handler.
+  A detach key never writes a byte to the agent and never submits an abort.
+  Closing the viewer or losing its connection also only detaches. The viewer's
+  hint reads `Ctrl-\ detach (run keeps going)`.
+- **Abort/cancel** is the workflow's own control (the board's `abort`, the
+  command's cancel), requires workflow control authority, stops only the
+  targeted run or step, and follows the normal workflow stop and cleanup
+  policy. Esc on a countdown and the board's choices keep their meanings.
+- A Squad task tab is not a viewer: it is the run's tab. Ctrl-C and the
+  close-tab key there mean what they mean in an `exec workflow` tab, and
+  closing it stops the run.
 
 ### Squad run history
 

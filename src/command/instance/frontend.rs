@@ -48,6 +48,8 @@ use std::time::Duration;
 /// The TUI populates these channels from `App::spawn_command`; the engine's
 /// container backend drains them against a real PTY master.
 pub struct InstanceCommandFrontend {
+    pub(crate) preset: Option<crate::command::headless::HeadlessDefaults>,
+    pub(crate) logs: Option<super::run_logs::RunLogs>,
     pub(crate) agent_stuck_timeout: std::time::Duration,
     pub(crate) worker_events: Option<crate::command::worker::events::ForegroundRecorder>,
     pub(crate) command_bytes: super::output::CommandBytes,
@@ -68,6 +70,7 @@ pub struct InstanceCommandFrontend {
     pub(crate) yolo_state: SharedYoloState,
     pub(crate) yolo_cancel_flag: SharedYoloCancelFlag,
     /// Why the running sequential countdown exists (dialog wording).
+    pub(crate) countdown_generation: u64,
     pub(crate) countdown_kind: crate::engine::workflow::actions::CountdownKind,
     /// Output sender for the current sequential launch only.
     pub(crate) stdout_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
@@ -82,9 +85,7 @@ pub struct InstanceCommandFrontend {
     /// The tab's command-cancel token: ends an `agents status --watch` loop
     /// or an `agents attach` session (new command, tab closed, Esc).
     pub(crate) command_cancel: tokio_util::sync::CancellationToken,
-    pub(crate) attach_lease: Option<crate::command::instance::feeds::AttachSessionLease>,
     pub(crate) attach_status: Arc<Mutex<Option<UserMessage>>>,
-    pub(crate) attach_daemon_reachable: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) parallel_group_active: bool,
     /// Launches announced, prepared or pending on this command's windows.
     pub(crate) launches: super::per_command::LaunchPublisher,
@@ -215,6 +216,8 @@ impl InstanceCommandFrontend {
                 .unwrap_or(crate::command::instance::feeds::SharedPtySize::DEFAULT),
         );
         Self {
+            preset: None,
+            logs: None,
             command_bytes,
             agent_stuck_timeout: crate::engine::container::timing::DEFAULT_STUCK_TIMEOUT,
             input_available: true,
@@ -233,6 +236,7 @@ impl InstanceCommandFrontend {
             yolo_state,
             yolo_cancel_flag,
             countdown_kind: Default::default(),
+            countdown_generation: 0,
             stdout_tx,
             agents_dashboard,
             tui_context_shared,
@@ -240,9 +244,7 @@ impl InstanceCommandFrontend {
             command_cancel,
             attach_exit_code: Default::default(),
             attach_hangup: Default::default(),
-            attach_lease: None,
             attach_status,
-            attach_daemon_reachable: None,
             parallel_group_active: false,
             launches: Default::default(),
             pending_parallel_yolo_cancel: HashMap::new(),
@@ -274,6 +276,7 @@ impl InstanceCommandFrontend {
         &self,
         request: DialogRequest,
     ) -> Result<DialogResponse, CommandError> {
+        self.check_question(&request)?;
         let _ = self.dialog_tx.send(request);
         if let Some(wake) = &self.wake {
             wake.notify_one();
@@ -324,6 +327,50 @@ impl InstanceCommandFrontend {
     pub(crate) fn ask_until_closed(
         &self,
         request: DialogRequest,
+        finished: impl FnMut() -> bool,
+    ) -> Result<DialogResponse, CommandError> {
+        self.check_question(&request)?;
+        self.wait_transient(request, finished)
+    }
+
+    fn check_question(&self, request: &DialogRequest) -> Result<(), CommandError> {
+        if self.preset.is_some() {
+            return Err(CommandError::PresetAnswerMissing {
+                question: request.kind_name().into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// An explicitly requested board is the only dialog an invocation with
+    /// captured answers can open. Have the relay arbitrate timeout against
+    /// a concurrent answer, so no reply can leak into the next board.
+    pub(crate) fn ask_user_board(
+        &self,
+        request: DialogRequest,
+    ) -> Result<DialogResponse, CommandError> {
+        const PERSON_OPENED_CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
+        let opened = std::time::Instant::now();
+        let wait = || {
+            self.wait_transient(request, || {
+                opened.elapsed() >= PERSON_OPENED_CONTROL_TIMEOUT
+            })
+        };
+        if tokio::runtime::Handle::try_current().is_ok_and(|h| {
+            matches!(
+                h.runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::MultiThread
+            )
+        }) {
+            tokio::task::block_in_place(wait)
+        } else {
+            wait()
+        }
+    }
+
+    fn wait_transient(
+        &self,
+        request: DialogRequest,
         mut finished: impl FnMut() -> bool,
     ) -> Result<DialogResponse, CommandError> {
         self.signals.take_report_dialog_dismiss();
@@ -332,7 +379,7 @@ impl InstanceCommandFrontend {
             wake.notify_one();
         }
         let rx = self.dialog_rx.lock().map_err(|_| CommandError::Aborted)?;
-        let mut dismiss_requested = false;
+        let mut dismiss_requested = None;
 
         loop {
             if self.command_cancel.is_cancelled() {
@@ -353,12 +400,18 @@ impl InstanceCommandFrontend {
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if dismiss_requested {
+            if let Some(deadline) = dismiss_requested {
+                if self.preset.is_some() && std::time::Instant::now() >= deadline {
+                    return Err(CommandError::Aborted);
+                }
                 continue;
             }
             if finished() {
                 self.signals.request_report_dialog_dismiss();
-                dismiss_requested = true;
+                dismiss_requested = Some(std::time::Instant::now() + Duration::from_secs(2));
+                if let Some(wake) = &self.wake {
+                    wake.notify_one();
+                }
             }
         }
     }
@@ -452,9 +505,24 @@ impl InstanceCommandFrontend {
     }
     /// The owner-local unattended answer profile. It also applies when a
     /// TUI command explicitly requests headless/JSON mode.
-    pub(crate) fn cli_defaults(&self) -> Option<crate::command::headless::HeadlessDefaults> {
-        self.is_headless_invocation()
-            .then(crate::command::headless::HeadlessDefaults::cli)
+    pub(crate) fn preset_answers(&self) -> Option<crate::command::headless::HeadlessDefaults> {
+        self.preset.clone().or_else(|| {
+            self.is_headless_invocation()
+                .then(crate::command::headless::HeadlessDefaults::cli)
+        })
+    }
+
+    pub fn with_preset_answers(
+        mut self,
+        profile: crate::command::headless::HeadlessDefaults,
+    ) -> Self {
+        self.preset = Some(profile);
+        self
+    }
+
+    pub fn with_run_log_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.logs = Some(super::run_logs::RunLogs::new(dir));
+        self
     }
     pub fn with_wake(mut self, wake: Arc<tokio::sync::Notify>) -> Self {
         self.messages = self.messages.with_wake(wake.clone());
@@ -628,7 +696,7 @@ impl CommandFrontend for InstanceCommandFrontend {
         &mut self,
         prompt: &crate::data::prompt::Prompt<crate::command::worker::queue_source::CheckoutChoice>,
     ) -> Result<crate::command::worker::queue_source::CheckoutChoice, CommandError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.queue_checkout());
         }
         self.pick_from_keyed_prompt(prompt)
@@ -724,32 +792,67 @@ impl CommandFrontend for InstanceCommandFrontend {
 mod cancellation_contracts {
     use super::*;
 
+    fn fixture(
+        shared: TabCommandFeeds,
+    ) -> (
+        InstanceCommandFrontend,
+        std::sync::mpsc::Receiver<DialogRequest>,
+        std::sync::mpsc::Sender<DialogResponse>,
+    ) {
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        let (response_tx, response_rx) = std::sync::mpsc::channel();
+        let (stdout, _) = tokio::sync::mpsc::unbounded_channel();
+        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+        let frontend = InstanceCommandFrontend::new(
+            crate::command::dispatch::parsed_input::parse(
+                "ready",
+                crate::command::dispatch::catalogue::CommandCatalogue::get(),
+            )
+            .unwrap(),
+            DialogChannels::new(request_tx, response_rx),
+            AgentIo {
+                stdout: stdout.clone(),
+                stderr: stdout,
+                stdin_tx,
+                stdin_rx,
+                resize: None,
+                initial_size: None,
+            },
+            shared,
+        );
+
+        (frontend, request_rx, response_tx)
+    }
+
+    #[test]
+    fn missing_preset_answers_never_enter_the_dialog_queue() {
+        let (frontend, request_rx, _response_tx) = fixture(TabCommandFeeds::new());
+        let preset =
+            frontend.with_preset_answers(crate::command::headless::HeadlessDefaults::captured(
+                crate::command::commands::mount_scope::MountScopeDecision::MountCurrentDirOnly,
+            ));
+        let question = || {
+            DialogRequest::WorkflowStepConfirm(crate::command::prompts::workflow_step_confirm(
+                "build", "test",
+            ))
+        };
+        assert!(matches!(
+            preset.ask_dialog(question()),
+            Err(CommandError::PresetAnswerMissing { .. })
+        ));
+        assert!(matches!(
+            preset.ask_until_closed(question(), || false),
+            Err(CommandError::PresetAnswerMissing { .. })
+        ));
+        assert!(request_rx.try_recv().is_err());
+    }
+
     #[test]
     fn cancellation_unblocks_manual_and_report_boards_without_a_frontend_answer() {
         for report in [false, true] {
             let shared = TabCommandFeeds::new();
             let cancel = shared.command_cancel.clone();
-            let (request_tx, request_rx) = std::sync::mpsc::channel();
-            let (_response_tx, response_rx) = std::sync::mpsc::channel();
-            let (stdout, _) = tokio::sync::mpsc::unbounded_channel();
-            let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
-            let frontend = InstanceCommandFrontend::new(
-                crate::command::dispatch::parsed_input::parse(
-                    "ready",
-                    crate::command::dispatch::catalogue::CommandCatalogue::get(),
-                )
-                .unwrap(),
-                DialogChannels::new(request_tx, response_rx),
-                AgentIo {
-                    stdout: stdout.clone(),
-                    stderr: stdout,
-                    stdin_tx,
-                    stdin_rx,
-                    resize: None,
-                    initial_size: None,
-                },
-                shared,
-            );
+            let (frontend, request_rx, _response_tx) = fixture(shared);
             std::thread::scope(|scope| {
                 let worker = scope.spawn(move || {
                     let request = DialogRequest::WorkflowStepConfirm(

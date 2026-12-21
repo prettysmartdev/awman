@@ -40,11 +40,12 @@ impl HasAgentFrontend for InstanceCommandFrontend {
             // engine drives all stdout/stdin/resize traffic; the InstanceCommandFrontend
             // continues to be used for status messages and dialog prompts.
             let io = self.take_launch_io();
-            let inner = Box::new(super::InstanceContainerProxy::with_io(
+            let mut inner = Box::new(super::InstanceContainerProxy::with_io(
                 self.status_log.clone(),
                 io,
                 (!self.parallel_group_active).then(|| self.container.clone()),
             ));
+            inner.output_log = self.logs.as_ref().map(|l| l.launch.clone());
             crate::command::worker::events::recording_frontend(inner, self.worker_events.clone())
         })();
         crate::engine::agent_runtime::frontend::with_stuck_timeout(inner, self.agent_stuck_timeout)

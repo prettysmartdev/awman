@@ -322,6 +322,13 @@ pub struct SquadRunLog {
 }
 
 impl SquadRunLog {
+    pub fn into_shared(self) -> SharedSquadRunLog {
+        SharedSquadRunLog {
+            path: self.path,
+            file: Arc::new(Mutex::new(self.file)),
+        }
+    }
+
     /// Where this log is on disk, for the caller's own log lines.
     pub fn path(&self) -> &Path {
         &self.path

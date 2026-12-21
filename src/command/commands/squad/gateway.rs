@@ -89,6 +89,10 @@ pub struct CreateTask {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_task_id: Option<crate::data::ids::TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(
         default,
@@ -209,6 +213,8 @@ pub struct TaskDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squad_instance_id: Option<crate::data::ids::InstanceId>,
     pub running: bool,
     pub pid: Option<u32>,
     pub bound_addr: Option<String>,
@@ -313,6 +319,17 @@ pub struct EnvPushResponse {
 
 #[async_trait]
 pub trait TaskGateway: Send + Sync {
+    /// A dashboard action targets the immutable task identity it displayed.
+    async fn task_action_by_id(
+        &self,
+        _id: &crate::data::ids::TaskId,
+        _action: crate::command::dispatch::FrontendAction,
+    ) -> Result<(), CommandError> {
+        Err(CommandError::InvalidRequest(
+            "task ID action unavailable".into(),
+        ))
+    }
+
     /// Open a viewer on the same owner-only daemon transport as terminal
     /// discovery. Kept on the gateway so commands and component fakes share
     /// the transport boundary; input grants remain daemon-owned.
@@ -368,6 +385,13 @@ pub trait TaskGateway: Send + Sync {
     async fn cancel(&self, name: &str) -> Result<(), CommandError>;
     async fn delete(&self, name: &str) -> Result<(), CommandError>;
     async fn status(&self) -> Result<DaemonStatus, CommandError>;
+    /// The execution owner, when this exact run already has a tab.
+    async fn run_tab(
+        &self,
+        _pin: &crate::data::squad_tabs::RunPin,
+    ) -> Result<Option<(crate::data::ids::InstanceId, crate::data::ids::TabId)>, CommandError> {
+        Ok(None)
+    }
     /// Read the state of the task's currently running workflow, if any.
     ///
     /// The default keeps lightweight test gateways source-compatible; real
@@ -423,6 +447,13 @@ pub struct SharedTaskGateway(pub Arc<dyn TaskGateway>);
 
 #[async_trait]
 impl TaskGateway for SharedTaskGateway {
+    async fn task_action_by_id(
+        &self,
+        id: &crate::data::ids::TaskId,
+        action: crate::command::dispatch::FrontendAction,
+    ) -> Result<(), CommandError> {
+        self.0.task_action_by_id(id, action).await
+    }
     async fn open_terminal(
         &self,
         id: &crate::data::ids::TerminalId,
@@ -468,6 +499,12 @@ impl TaskGateway for SharedTaskGateway {
     async fn status(&self) -> Result<DaemonStatus, CommandError> {
         self.0.status().await
     }
+    async fn run_tab(
+        &self,
+        pin: &crate::data::squad_tabs::RunPin,
+    ) -> Result<Option<(crate::data::ids::InstanceId, crate::data::ids::TabId)>, CommandError> {
+        self.0.run_tab(pin).await
+    }
     async fn workflow_state(&self, task: &str) -> Result<Option<WorkflowState>, CommandError> {
         self.0.workflow_state(task).await
     }
@@ -497,6 +534,7 @@ impl TaskGateway for SharedTaskGateway {
 
 /// Daemon-only gateway. All persistent-task validation belongs here.
 pub struct LocalTaskGateway {
+    host: std::sync::Weak<crate::command::instance::host::EngineInstanceHost>,
     store: Arc<TaskStore>,
     engines: Engines,
     status: Arc<Mutex<SchedulerStatus>>,
@@ -524,6 +562,7 @@ impl LocalTaskGateway {
         env_state: Arc<DaemonEnvState>,
     ) -> Self {
         Self {
+            host: Default::default(),
             store,
             engines,
             status,
@@ -535,8 +574,15 @@ impl LocalTaskGateway {
         }
     }
 
-    /// Resolve against `env` (the daemon core's snapshot) instead of a fresh
-    /// process capture.
+    pub(crate) fn with_instance_host(
+        mut self,
+        host: std::sync::Weak<crate::command::instance::host::EngineInstanceHost>,
+    ) -> Self {
+        self.host = host;
+        self
+    }
+
+    /// Resolve against the daemon core's snapshot.
     pub fn with_env(mut self, env: crate::data::config::env::EnvSnapshot) -> Self {
         self.env = env;
         self
@@ -627,7 +673,7 @@ impl LocalTaskGateway {
 
         let mut specs = task.overlays.clone();
         let root = if task.mount_scope.is_git_repo() {
-            crate::command::commands::workflow_prerequisites::TaskPrerequisitePlan::for_task(task)
+            crate::command::commands::squad::task_policy::TaskPrerequisitePlan::for_task(task)
                 .repository_root(self.engines.git_engine.as_ref())
                 .ok()
         } else {
@@ -965,6 +1011,13 @@ impl TaskGateway for LocalTaskGateway {
             cancel.cancel();
             return Ok(());
         }
+        if self
+            .store
+            .run_status(id)?
+            .is_some_and(|status| status != crate::data::fs::task_store::RunStatus::Running)
+        {
+            return Ok(());
+        }
         Err(CommandError::Other("run not found".into()))
     }
 
@@ -1025,6 +1078,18 @@ impl TaskGateway for LocalTaskGateway {
             .get(name)?
             .ok_or_else(|| CommandError::Other(format!("task {name:?} was not found")))?;
 
+        if req
+            .expected_updated_at
+            .is_some_and(|expected| expected != existing.updated_at)
+            || req
+                .expected_task_id
+                .as_ref()
+                .is_some_and(|id| id != &existing.id)
+        {
+            return Err(CommandError::InvalidRequest(
+                "task changed since it was read; refresh and try again".into(),
+            ));
+        }
         // The same rules creation enforces, applied to whichever fields the
         // edit actually carries — an edit must not be able to install a value
         // `squad add` would have rejected.
@@ -1195,6 +1260,22 @@ impl TaskGateway for LocalTaskGateway {
         }
     }
 
+    async fn run_tab(
+        &self,
+        pin: &crate::data::squad_tabs::RunPin,
+    ) -> Result<Option<(crate::data::ids::InstanceId, crate::data::ids::TabId)>, CommandError> {
+        let Some(host) = self.host.upgrade() else {
+            return Ok(None);
+        };
+        let Some(id) = host.resident_id() else {
+            return Ok(None);
+        };
+        Ok(host
+            .get(&id)
+            .and_then(|detail| detail.squad)
+            .and_then(|index| index.tab_for(pin).map(|run| (id, run.tab_id.clone()))))
+    }
+
     async fn status(&self) -> Result<DaemonStatus, CommandError> {
         let tasks = self.store.list()?;
         self.refresh_required_env_from(&tasks).await;
@@ -1202,6 +1283,7 @@ impl TaskGateway for LocalTaskGateway {
         let unmet_env = self.env_state.unmet_names();
         let status = self.status.lock().expect("scheduler status mutex poisoned");
         Ok(DaemonStatus {
+            squad_instance_id: self.host.upgrade().and_then(|h| h.resident_id()),
             running: true,
             pid: Some(std::process::id()),
             bound_addr: None,

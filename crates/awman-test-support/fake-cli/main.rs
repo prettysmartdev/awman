@@ -33,6 +33,7 @@
 //! exit <code>         default 0
 //! read-stdin          read stdin to end of file and record it
 //! hold                block until `.fake/<persona>/release` exists
+//! hold-after-output   block after stdout and stderr have been flushed
 //! touch <path>        create this file (and its parents)
 //! spawn-child         start a child that sleeps forever (process-tree tests)
 //! end
@@ -68,6 +69,7 @@ struct Rule {
     exit: i32,
     read_stdin: bool,
     hold: bool,
+    hold_after_output: bool,
     touch: Vec<String>,
     spawn_child: bool,
 }
@@ -121,6 +123,7 @@ fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
             }
             ("read-stdin", Some(r)) => r.read_stdin = true,
             ("hold", Some(r)) => r.hold = true,
+            ("hold-after-output", Some(r)) => r.hold_after_output = true,
             ("touch", Some(r)) => r.touch.push(value),
             ("spawn-child", Some(r)) => r.spawn_child = true,
             ("", _) => {}
@@ -332,6 +335,12 @@ fn main() {
     let mut stderr = std::io::stderr();
     let _ = stderr.write_all(rule.stderr.as_bytes());
     let _ = stderr.flush();
+    if rule.hold_after_output {
+        let _ = std::fs::write(call.join("held"), b"");
+        while !dir.join("release").exists() {
+            pause(10);
+        }
+    }
     let _ = std::fs::write(call.join("done"), format!("{effective_exit}\n"));
     std::process::exit(effective_exit);
 }

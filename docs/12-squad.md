@@ -139,7 +139,7 @@ Add `--json` to `list`/`show`/`status` for machine-readable output
 
 ### Editing a task
 
-`awman squad edit <name>` changes an existing task in place, keeping its durable
+`awman squad edit <name>` (or a full task ID) changes an existing task in place, keeping its durable
 workspace and its run history — unlike deleting and recreating it, which throws
 both away.
 
@@ -419,10 +419,10 @@ credentials while unattended.
 ### From the TUI
 
 Every action available on the command line is also available as a key
-binding inside the squad tab (see [The squad tab](#the-squad-tab) below) —
+binding on the Squad dashboard (see [Squad in the TUI](#squad-in-the-tui) below) —
 pressing **n** to create a task, **e** to edit one, **t** to trigger one,
 **p**/**r** to pause/resume, and **d** to remove all dispatch through the same
-commands the CLI uses, just from inside the tab instead of a terminal prompt.
+commands the CLI uses, just from the dashboard instead of a terminal prompt.
 
 Task creation is an all-or-nothing interview. The description uses a large
 multiline editor with the prompt:
@@ -472,7 +472,7 @@ shell afterward; nothing does, short of restarting it.
 
 Instead, any `awman squad` command that needs a working daemon — `add`,
 `edit`, `list`, `show`, `trigger`, `pause`/`resume`, `remove`, `attach`, and
-`squad env` itself, as well as opening the squad tab — first compares what the
+`squad env` itself, as well as selecting Squad in the TUI — first compares what the
 daemon already holds against what your current shell can see, and pushes
 anything new or different before doing its own work. Nothing is ever re-sent
 once the daemon already has it: both sides compare a digest, never the value
@@ -656,68 +656,127 @@ secret-tool clear service awman-squad account daemon-env
 
 ---
 
-## The squad tab
+## Squad in the TUI
 
-Rather than being a separate program, your squad gets a dedicated, singleton
-tab inside the ordinary multi-tab `awman` TUI — the same TUI you use for
-project work. Unlike a normal tab it isn't bound to a working directory: it
-shows what your squad is working on and lets you direct it from wherever you
-happen to have `awman` open.
+Squad appears in the TUI as a **pseudo-project**: the last entry of the project
+strip, always shown. It isn't bound to a working directory or repository. Selecting
+it shows Squad's own tabs instead of a project's tabs, and selecting a project again
+brings that project's tabs back unchanged.
 
 ### Opening it
 
-Two ways to get there:
+- **Select the Squad entry.** The strip shows it as `S` when compact and `Squad`
+  when expanded. Press **Ctrl-P** to expand the strip, move with the arrow keys
+  and press **Enter**, or click the entry with the mouse. Repeated **Ctrl-P** cycles
+  through your projects and skips Squad; select it deliberately with the arrows.
+- **Bare `awman squad` in a terminal.** Run `awman squad` with no subcommand in
+  a TTY (and without `-n`/`--json`) and awman opens the TUI as usual, then
+  selects Squad.
 
-- **`Ctrl-S` from the New Tab dialog.** Press **Ctrl-T** to open a new tab.
-  On the squad tab, the path box is pre-filled with your home directory and
-  can be edited before you confirm; on any other tab it is pre-filled with that
-  tab's working directory. If your home directory cannot be determined, a
-  notice says so instead of opening the dialog. The key-hint row under the text box reads `[Enter] submit   [Esc] cancel
-  [Ctrl+S] open squad`. Pressing **Ctrl-S** while that dialog is focused
-  closes the dialog and opens (or focuses) the squad tab instead of creating
-  a directory-bound tab. This doesn't change what
-  `Ctrl-S` does anywhere else — outside that dialog it keeps its usual
-  meanings (cycling parallel container slots, submitting multiline dialogs).
-- **Bare `awman squad` in a terminal.** Run `awman squad` with no subcommand
-  in a TTY (and without `-n`/`--json`) and awman opens the TUI pre-focused
-  on the squad tab.
-
-There is at most one squad tab per running `awman` process — opening it again
-just focuses the existing one rather than creating a second. You can run
-more than one `awman` process, each with its own squad tab; the squad daemon
-itself is what enforces there's only ever one instance of the daemon.
-
-Opening the tab with **Ctrl-S** when no squad daemon is running asks first:
+If the daemon isn't running, or its Squad feature needs to be enabled, selecting Squad asks first:
 
 ```
 ┌ Start squad daemon? ───────────────────────────────┐
 │  The squad daemon is not running.                  │
 │                                                    │
-│  Start it in the background and open the squad tab?│
+│  Start it in the background and enable squad?      │
 │                                                    │
 │  [y] start   [n / Esc] cancel                      │
 └────────────────────────────────────────────────────┘
 ```
 
-**y** starts the daemon in the background and opens the tab; **n** or **Esc**
-opens no tab and starts nothing. Starting a daemon takes a moment, so **y**
-replaces the question with a `Starting squad daemon` modal and the TUI stays
-responsive while it waits; the tab appears when the daemon is ready, and if it
-never becomes ready the reason is shown in a modal of its own rather than
-leaving you with no tab and no explanation. With a daemon already running there
-is nothing to consent to and no question is asked. Bare `awman squad` still starts the
-daemon without asking — you named squad on the command line, and there is no TUI
-yet in which to raise the question.
+**y** enables squad in your global config if needed, starts the daemon in the
+background and shows `Starting squad` while it waits; the TUI stays responsive.
+**n** or **Esc** returns to the previous project. If the running daemon
+already has Squad enabled, no question is asked. Bare
+`awman squad` enables Squad and starts the daemon as needed without asking, because you named squad on
+the command line.
 
-### What it looks like
+Starting `awman` while the daemon's Squad feature is already running connects to it quietly
+in the background — nothing is asked and no daemon is started. Any task that is
+already running appears as a tab in Squad straight away, with its current state and
+terminal history.
 
-The tab has its own colour — cyan — so it's never mistaken for a normal
-project tab, and its label is always the fixed word `squad` regardless of
-where squad's data actually lives on disk. Otherwise it behaves like any
-other tab: it participates in `Ctrl-A`/`Ctrl-D` tab cycling, closes with the
-usual close-tab flow, and keeps its state while you're on another tab.
+### The dashboard and task tabs
 
-The body of the tab is a generously spaced grid of rounded **task cards**.
+Squad's tabs are:
+
+1. **The dashboard**, always first and labelled `squad`. It is permanent: it
+   cannot be closed. **Ctrl-C** on it shows `The Squad dashboard cannot be closed.` and
+   opens the usual quit dialog (**Ctrl-C** again quits awman, **Esc** stays).
+2. **One tab per task run in progress**, labelled with the task's name, in the
+   order the runs started.
+
+A task's tab opens by itself when its run starts, **in the background**: focus
+never moves to it, so a run starting never interrupts what you're doing. Open it
+when you want to watch. It is an ordinary workflow tab — the same container
+windows, workflow overview, status log, yolo countdown, Workflow Control Board
+(**Ctrl-W**), dialogs, **Ctrl-M**/**Ctrl-O**/**Ctrl-S** slot cycling, scrolling and
+copying as a tab running `exec workflow` (see [Workflows](05-workflows.md)). It takes
+no typed commands; its command box reads `This tab runs its own workflow; it takes no
+commands`.
+
+The tabs belong to the daemon, not to one TUI. Every TUI connected to the same
+daemon shows the same task tabs, and a TUI started later restores them. See
+[Several TUIs at once](#several-tuis-at-once).
+
+**Runs never wait for a person.** Squad runs are always interactive in the sense
+that you can open the tab, watch the agent's terminal and step in, but a run
+never stops to ask you anything. Every answer a run needs (mount scope, worktree
+policy, prerequisite policy and so on) was captured when the task was created, and
+anything it would otherwise ask fails the run immediately with a clear message.
+The one exception is a prompt you asked for yourself, such as the Workflow Control
+Board; that waits for you, up to 120 seconds.
+
+### When a run ends
+
+When a run finishes — completed, failed, cancelled or declined by the leader — its
+tab shows a close countdown styled like the yolo countdown:
+
+```
+Closing in 30s
+Run completed. This tab closes in 30s.
+[Esc] Hide   [Ctrl-C] Close tab
+```
+
+The daemon keeps the 30-second clock, so every TUI shows the same seconds and the tab
+closes for everyone at zero. **Esc** hides the notice in your TUI only; the tab still
+closes. **Ctrl-C**, then **Ctrl-T**, closes the tab now. **Ctrl-A**/**Ctrl-D** still switch tabs while
+the notice is up. The run's outcome and verdict reason stay in the task's
+[run history](#run-history) on the dashboard.
+
+### Closing a running task's tab
+
+Closing a task's tab while its run is in progress **stops the run**, for every TUI.
+It uses the same flow as closing an `exec workflow` tab. Minimize a maximized
+container with **Ctrl-M**, press **Ctrl-C**, then **Ctrl-T** in the confirmation.
+To cancel the workflow and let its tab show the final result, choose **y** in the
+workflow-cancel confirmation. The agent containers the run started are stopped, and the
+run is recorded as `canceled` in the task's history. To stop a run from the
+dashboard instead, use **c**.
+
+Quitting awman never stops a task: the daemon keeps running, and so do its runs.
+
+### Starting a task
+
+**Ctrl-T** on any Squad tab starts a new task, exactly like **n** on the dashboard. The
+interview runs in the dashboard, which takes focus. Outside Squad, **Ctrl-T**
+still opens the New Tab dialog, which no longer has a route to Squad.
+
+### If the daemon goes away
+
+The task tabs disappear, so none of them looks live. The dashboard keeps its
+last task list marked `squad daemon not reachable`, and the status bar says why. Your own
+tabs keep running and nothing fatal happens. awman reconnects in the background,
+retrying after 1 second and doubling to at most 30 seconds, and restores the task tabs
+when the daemon is back.
+
+With `tui.backend` set to `builtin`, `auto` or `daemon`, Squad behaves the same; a
+TUI that keeps its own projects in process connects to the daemon only for Squad.
+
+### What the dashboard looks like
+
+The dashboard's body is a generously spaced grid of rounded **task cards**.
 The task name is the card's title; every value below it carries a grey label:
 
 ```
@@ -743,33 +802,29 @@ above and [Card colours](#card-colours) below. The same line appears in the
 task's detail modal (**Enter**) and in its [run history](#run-history) (**h**)
 when a past run had an unmet name at the time it started. Cards reflow as the terminal
 is resized, at most three to a row, so a card is always at least a third of the
-tab's width and its description summary stays readable on a wide terminal. Use
+dashboard's width and its description summary stays readable on a wide terminal. Use
 the arrow keys to move in two dimensions, including across the final partially
-filled row. Polling refreshes automatically every couple
-of seconds while the tab is focused. If the daemon isn't reachable, the tab
-shows that clearly above whatever tasks it last saw, rather than quietly
-showing an empty list. With no tasks, the grid shows an empty-state prompt to
-press **n** and create one.
+filled row. The list refreshes automatically as the daemon reports changes. With no
+tasks, the grid shows an empty-state prompt to press **n** and create one.
 
-`Ctrl-G` (the git sidebar) is a no-op on the squad tab, since it isn't bound
+`Ctrl-G` (the git sidebar) is a no-op on the dashboard, since it isn't bound
 to a repository.
 
 ### Key bindings in the task list
 
-The card grid always has focus on the squad tab: the arrow keys work the
-moment the tab opens, with no need to press **↑** first. The command box
-under the grid is permanently inactive there — it reads `command (inactive)`
-and says to use the arrows and **Enter** — and **Esc** does nothing, since
-there is nothing to hand focus to. Switching back to a normal tab returns
-focus to that tab's command box.
+The card grid always has focus on the dashboard: the arrow keys work the
+moment it opens, with no need to press **↑** first. The command box
+under the grid is permanently inactive there — it reads `Use ↑ ↓ ← → and Enter to
+navigate the squad dashboard · Ctrl-T new task` — and **Esc** does nothing, since
+there is nothing to hand focus to. Switching to another tab returns
+focus to that tab's own command box.
 
 | Key | Action |
 |-----|--------|
 | **↑ / ↓ / ← / →** | Move between task cards |
 | **Enter** | Open a detail modal for the selected task — description, workspace, mount scope, interval, overlays, agent/model, unmet `env()` values, and timestamps |
 | **h** | Open the [run history](#run-history) for the selected task |
-| **a** | Attach to the task's currently running container(s) — see [Attaching](#attaching-to-a-running-task) |
-| **n** | Create a new task |
+| **n** | Create a new task (**Ctrl-T** does the same from any Squad tab) |
 | **e** | Edit the selected task (the creation interview, prefilled) |
 | **t** | Trigger the selected task — evaluate it on the next tick, ignoring its schedule (asks for confirmation first) |
 | **c** | [Cancel](#canceling-a-run-in-progress) the selected task's run in progress (asks for confirmation first) |
@@ -778,7 +833,7 @@ focus to that tab's command box.
 | **d** | Remove the selected task (opens a `[y]es / [n]o` confirmation first) |
 
 The detail modal includes the same task-scoped action hints: **h** history,
-**a** attach, **e** edit, **t** trigger, **c** cancel, **p** pause, **r** resume, **d**
+**e** edit, **t** trigger, **c** cancel, **p** pause, **r** resume, **d**
 delete, and **Esc** close. Those keys act on the task shown in the modal, even
 if the underlying card list has changed. **t**, **c**, **p**, and **d** ask for
 confirmation before acting, from the modal and from the card grid alike.
@@ -870,9 +925,8 @@ when preparation reuses images, the run proceeds without that phase.
 ### The squad indicator
 
 The bottom row of the TUI — the one showing `CWD:` under the command box —
-always ends with `squad ●`, on every tab, whether or not the squad tab is
-open. The circle's colour is the daemon's health, re-probed every ten
-seconds:
+always ends with `squad ●`, on every tab, whether or not Squad is
+selected. The circle's colour follows the daemon connection and the dashboard's task list, refreshed as tasks change:
 
 | Colour | Meaning |
 |--------|---------|
@@ -889,21 +943,37 @@ unmet variable, which outranks a running task. Yellow means "worth a look, not
 broken" in both of its cases, which can never coincide. A keychain fallback
 (see [Persisting values across a restart](#persisting-values-across-a-restart))
 never turns the indicator yellow by itself; only an unmet name does. The
-indicator is only a summary — open the squad tab (or run `awman squad list`
+indicator is only a summary — select Squad (or run `awman squad list`
 / `awman squad env`) to see which task or name.
 
 ---
 
-## Attaching to a running task
+## Watching and attaching to a running task
 
-Only a **currently running** agent can be attached to — there's no way to
-replay a finished run. A task has two things that can be running at
-once:
+Only a **currently running** agent can be watched or attached to — a finished
+run has no terminal to replay (its output stays in the per-run logs). A task has two
+things that can be running at once:
 
 - **The evaluation agent** — the agent deciding whether the task is
   met, before any workflow has been generated.
 - **The generated workflow's containers** — once the evaluation agent has
   decided to act.
+
+### In the TUI
+
+You don't need a command to watch a run: open its task tab in [Squad](#squad-in-the-tui). The
+tab follows the run from the evaluation leader into the workflow it starts,
+including parallel steps, with the full workflow overview, countdowns and Workflow
+Control Board (see [Squad task tabs](05-workflows.md#squad-task-tabs)). It
+is the same tab in every TUI connected to the daemon.
+
+To watch a run from an ordinary tab, enter `squad attach <task>` or
+`attach task_…`. Without a step or container filter, this opens a separate
+view of the running task tab with its live controls. Detaching or closing the
+view returns to your original tab. See
+[Attaching to a running workflow](05-workflows.md#attaching-to-a-running-workflow).
+
+The dashboard has no attach key; task tabs replace it.
 
 ### From the CLI
 
@@ -912,7 +982,7 @@ awman squad attach issue-triage
 ```
 
 This opens the current agent terminal served by the daemon, using the same
-viewer as `awman attach task_…`. Squad agents normally run with a PTY, so you
+viewer as `awman attach task_…`. Squad agents always run with a PTY, so you
 see the agent's terminal UI. With parallel steps, choose a particular terminal
 by step name or container name:
 
@@ -933,35 +1003,28 @@ unknown task, an invalid selector once containers are known, and daemon or
 transport errors are reported directly. The viewer closes when its selected
 terminal exits; attach again to view the next step or run.
 
-Detaching with **Ctrl-C** or closing your terminal ends only your local viewer.
+The viewer is pinned to the run it first found: it never moves to a later run of
+the same task.
+
+Detaching with **Ctrl-C** or **Ctrl-\\** or closing your terminal ends only your local viewer.
 The daemon and its containers continue running, and you can attach again.
+Detaching never stops the run; closing a task's tab in the TUI does (see
+[Closing a running task's tab](#closing-a-running-tasks-tab)).
 
-### From the TUI
+### Several TUIs at once
 
-Press **a** on a task card to open its current terminal in the same tab.
-Startup waiting and timeout messages appear in the visible hint bar above the
-command box. You can also type the CLI forms above in the command box to
-select a step or container or watch read-only.
+Squad's tabs are held by the daemon, so any number of TUIs can show them together.
+Each TUI keeps its own focus, scrolling and window layout (which container windows are
+maximized, for example), but the run itself is shared: the countdown seconds,
+dialogs, workflow state and terminal output are the same everywhere. The first TUI to
+answer a dialog or dismiss a countdown settles it for all of them. Closing a running
+task's tab stops the run for everyone; hiding the close notice with **Esc** affects
+only the TUI where you pressed it.
 
-The TUI follows the selected task's current run, starting with its evaluation
-leader and continuing into the workflow that leader starts. It follows parallel
-workflow terminals as they appear and removes them when they exit. The follower
-is pinned to that run; it never switches to a later run of the same task.
-
-Each attached window is titled with the agent and runtime of the terminal it
-shows, such as `🔒 codex (microvm)`, and is coloured by that agent's reported
-status. Status comes from the replayed output and later reports, so a window can
-stay green until the agent next reports. See
-[Window titles and colours](02-using-the-tui.md#window-titles-and-colours).
-
-**Ctrl-\\** or **Ctrl-C** ends the local attachment, including while waiting.
-The next frame shows the same tab's task cards, with your selection retained.
-Task-list polling continues, and **a** starts a new follow of the still-running
-task. These detach keys are consumed locally and never sent to the agent.
-Starting another command also ends the old viewer.
-
-On ordinary tabs, **Ctrl-\\** minimizes the running command's container view;
-**Ctrl-M** restores it.
+Any TUI can claim the focused task terminal by typing into it or explicitly
+resizing the terminal window. Control transfers to that TUI, and the previous
+holder can claim it back the same way. Watching a task tab by itself leaves
+the current holder's input and terminal size alone.
 
 Late attach replays up to the last 256 KiB of terminal output per agent
 terminal, subject to the viewer's own scrollback limit (10,000 lines by default
@@ -1001,7 +1064,7 @@ guardrails to every run rather than leaving them optional:
   durable workspace, custom non-Git directories, and subdirectories of a
   repository are mounted directly and never use a worktree. This decision is
   made when the task is created.
-- **Every run is autonomous and PTY-backed.** There's no human around to
+- **Every run is autonomous and PTY-backed.** A run never waits for a person to
   answer a permission prompt, so the evaluation leader and every generated
   workflow run under the same auto-advance guardrails as `--yolo` — see
   [Permission modes](03-agent-sessions.md#permission-modes). An agent that
@@ -1009,7 +1072,7 @@ guardrails to every run rather than leaving them optional:
   countdown; if it stays idle the run advances past it automatically, exactly
   as a dynamic workflow would. The countdown's start, cancellation, and
   auto-advance are recorded in the daemon log (never each tick). Agents still
-  run in a terminal-sized PTY so attaching later shows the real interactive
+  run in a terminal-sized PTY, so a task tab or attach shows the real interactive
   agent interface.
 - **A run's status follows what actually happened.** A run is recorded as
   `failed` — and the task backs off — when its generated workflow exits
@@ -1082,7 +1145,7 @@ for the full field reference, validation rules, and how to edit it with
 ## The shared daemon
 
 Squad is a feature of the shared awman daemon. The TUI can start the daemon
-when a squad view needs it; for a long-running setup, enable the feature and
+when Squad needs it; for a long-running setup, enable the feature and
 start the daemon explicitly:
 
 ```sh
@@ -1096,6 +1159,11 @@ disable each feature with
 `awman config set daemon.features.<name>.enabled true|false`; details are in
 [The daemon](16-daemon.md). Use `awman daemon stop` to let running work drain,
 or `awman daemon stop --now` to cancel running worker and squad jobs first.
+Squad itself is a single resident presence in the daemon: its dashboard and task
+tabs exist once, and every TUI connected to the daemon shows the same set (see
+[Several TUIs at once](#several-tuis-at-once)). The task tabs are served over the
+owner-only local socket, not through network listeners or API keys.
+
 Daemon output is available with `awman daemon logs` and
 `awman daemon logs --follow`.
 
@@ -1105,7 +1173,7 @@ Task and run records remain in the shared database under
 
 ### When a listener does not serve squad
 
-If the squad view reports that squad is not available through the listener you are connected to, awman looks at the current status of that listener and, when it can, shows the exact change to make while keeping the features the listener already serves, so squad is added to the list rather than replacing it. If awman cannot read that listener's current features (the status is unavailable or out of date), it does not guess a replacement: it tells you to inspect `awman status` and `awman config show`, then edit `daemon.network.listeners.<name>.features` yourself so that it lists every feature you want, including `squad`.
+If Squad reports that squad is not available through the listener you are connected to, awman looks at the current status of that listener and, when it can, shows the exact change to make while keeping the features the listener already serves, so squad is added to the list rather than replacing it. If awman cannot read that listener's current features (the status is unavailable or out of date), it does not guess a replacement: it tells you to inspect `awman status` and `awman config show`, then edit `daemon.network.listeners.<name>.features` yourself so that it lists every feature you want, including `squad`.
 
 ## Authenticating network clients
 

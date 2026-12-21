@@ -169,7 +169,10 @@ pub(super) const SQUAD_EDIT: CommandSpec = CommandSpec {
          changing those means creating a new task. Every flag is optional, but at least one \
          must be given unless --interview is used.",
     ),
-    arguments: &[SQUAD_NAME_ARGUMENT],
+    arguments: &[ArgumentSpec {
+        help: "Task name or full task ID.",
+        ..SQUAD_NAME_ARGUMENT
+    }],
     flags: &SQUAD_EDIT_FLAGS,
     api_availability: ApiAvailability::Standard,
     build: crate::command::dispatch::build::squad,

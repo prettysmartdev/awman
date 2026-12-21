@@ -53,7 +53,7 @@ fn flags() -> ExecWorkflowCommandFlags {
         on_merge_failure: None,
         on_existing_worktree: None,
         prerequisites: Default::default(),
-        squad_task_prerequisites: None,
+        stored_prerequisite_policy: None,
         overlay_source: crate::data::config::overlays::OverlaySource::Cli,
     }
 }

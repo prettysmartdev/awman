@@ -5,6 +5,20 @@ use super::*;
 
 /// Render the currently active dialog.
 pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Frame) {
+    render_dialog_in_view(
+        dialog,
+        area,
+        frame,
+        crate::frontend::tui::viewer::ViewerMode::Owner,
+    );
+}
+
+pub(super) fn render_dialog_in_view(
+    dialog: &dialogs::Dialog,
+    area: Rect,
+    frame: &mut Frame,
+    mode: crate::frontend::tui::viewer::ViewerMode,
+) {
     match dialog {
         dialogs::Dialog::QuitConfirm => {
             dialogs::render_quit_confirm(area, frame);
@@ -43,11 +57,12 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
             selected,
         } => input::render_list_picker(title, items, *selected, area, frame),
         dialogs::Dialog::WorkflowControlBoard(state) => {
-            workflow::render_control_board(state, area, frame)
+            workflow::render_control_board(state, area, frame, mode)
         }
         dialogs::Dialog::WorkflowYoloCountdown(state) => {
-            workflow::render_yolo_countdown(state, area, frame)
+            workflow::render_yolo_countdown(state, area, frame, mode)
         }
+        dialogs::Dialog::TabClosing(state) => workflow::render_tab_closing(state, area, frame),
         dialogs::Dialog::MountScope(state) => misc::render_mount_scope(state, area, frame),
         dialogs::Dialog::ConfigShow(state) => {
             render_config_show(state, area, frame);
@@ -62,7 +77,7 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
             enable_config,
             start_daemon,
         } => squad::render_start_confirm(*enable_config, *start_daemon, area, frame),
-        dialogs::Dialog::SquadRemoveConfirm { name } => {
+        dialogs::Dialog::SquadRemoveConfirm { name, .. } => {
             squad::render_remove_confirm(name, area, frame)
         }
         dialogs::Dialog::SquadActionConfirm { prompt, .. } => {
@@ -70,7 +85,7 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
         }
         dialogs::Dialog::Loading { title } => misc::render_loading(title, area, frame),
         dialogs::Dialog::WorkflowStepConfirm(state) => {
-            workflow::render_step_confirm(state, area, frame)
+            workflow::render_step_confirm(state, area, frame, mode)
         }
         dialogs::Dialog::Custom {
             title,

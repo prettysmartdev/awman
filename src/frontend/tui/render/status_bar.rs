@@ -6,7 +6,7 @@ pub(super) fn render_status_bar(app: &App, area: Rect, frame: &mut Frame, sideba
     use crate::frontend::tui::tabs::{ContainerWindowState, ExecutionPhase};
 
     // A runtime notice (an in-place builtin state upgrade, naming the backup)
-    // is shown on every tab, squad included, until the next key press.
+    // is shown on every tab until the next key press.
     if let Some(notice) = &app.status_bar.notice {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
@@ -24,12 +24,20 @@ pub(super) fn render_status_bar(app: &App, area: Rect, frame: &mut Frame, sideba
     let tab = app.active_tab();
     let workflow_active = tab.shared.workflow.snapshot().view.is_some();
 
-    if tab
-        .squad
-        .as_ref()
-        .is_some_and(|state| state.attach_view.is_some())
-        && !matches!(tab.execution_phase, ExecutionPhase::Error { .. })
-    {
+    if app.active_owner_view() {
+        let hint = if app.owner_views.read_only(tab.session_id) {
+            " Read-only view · Ctrl-\\ or Ctrl-C detaches "
+        } else {
+            " Ctrl-\\ or Ctrl-C detaches · Ctrl-W workflow controls "
+        };
+        frame.render_widget(
+            Paragraph::new(hint).style(Style::default().fg(Color::Yellow).bg(Color::Black)),
+            area,
+        );
+        return;
+    }
+
+    if tab.viewer.is_some() && !matches!(tab.execution_phase, ExecutionPhase::Error { .. }) {
         // The daemon relay mirrors status messages but not attach_status.
         // Both backends therefore expose the same explicit attach states.
         let message = tab
@@ -49,60 +57,16 @@ pub(super) fn render_status_bar(app: &App, area: Rect, frame: &mut Frame, sideba
             });
         if let Some(message) = message {
             // The engine's words; the key that detaches is the TUI's.
-            let message = format!("{} — Ctrl-\\ detaches", message.trim_end_matches('.'));
+            let message = format!(
+                "{} — Ctrl-\\ or Ctrl-C detaches (the run keeps going)",
+                message.trim_end_matches('.')
+            );
             frame.render_widget(
                 Paragraph::new(message).style(Style::default().fg(Color::Yellow).bg(Color::Black)),
                 area,
             );
             return;
         }
-    }
-
-    // A squad tab renders the card grid in place of the execution window, so
-    // the execution-window hints below ("Exit code", "press ↑ to focus the
-    // window") describe something that is not on screen. What is worth saying
-    // there instead is the last squad action that failed: every squad key
-    // binding dispatches through `spawn_command`, whose failure lands in the
-    // tab's `ExecutionPhase` and in a status log the grid never renders. Put
-    // it here and a key that "did nothing" says why.
-    //
-    // Once an attach session owns the tab's slots the container view is on
-    // screen instead of the grid (see `render.rs`'s matching
-    // `container_slots.is_empty()` check), so fall through to the ordinary
-    // hints below — including `ctrl-\ detach` — instead of returning early.
-    if tab.is_squad && tab.container_slots.is_empty() {
-        if let Some(message) = tab
-            .shared
-            .attach_status
-            .lock()
-            .ok()
-            .and_then(|status| status.clone())
-            .filter(|_| !matches!(tab.execution_phase, ExecutionPhase::Error { .. }))
-        {
-            frame.render_widget(
-                Paragraph::new(message.text)
-                    .style(Style::default().fg(Color::Yellow).bg(Color::Black)),
-                area,
-            );
-            return;
-        }
-        let spans = match &tab.execution_phase {
-            ExecutionPhase::Error { command, message } => {
-                vec![Span::styled(
-                    format!(" {} ", squad_failure_text(command, message)),
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                )]
-            }
-            _ => vec![Span::styled(
-                " \u{00b7} ctrl-g git ",
-                Style::default().fg(Color::DarkGray),
-            )],
-        };
-        frame.render_widget(
-            Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Black)),
-            area,
-        );
-        return;
     }
 
     let mut spans: Vec<Span> = match (&tab.execution_phase, app.focus, tab.container_window_state) {
@@ -307,16 +271,4 @@ pub(crate) fn overview_scroll_hint(first: usize, visible: usize, total: usize) -
         first + visible,
         total
     )
-}
-
-/// The hint-bar text for a squad action that failed. `command` is the command
-/// line the key binding dispatched (`squad pause nightly`); it is empty only
-/// when a failure arrives before one was recorded, which is why the fallback
-/// still names squad rather than reading as a bare error.
-pub(crate) fn squad_failure_text(command: &str, message: &str) -> String {
-    if command.is_empty() {
-        format!("squad action failed: {message}")
-    } else {
-        format!("{command} failed: {message}")
-    }
 }

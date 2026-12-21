@@ -48,6 +48,7 @@ struct RuleSpec {
     exit: i32,
     read_stdin: bool,
     hold: bool,
+    hold_after_output: bool,
     touch: Vec<String>,
     spawn_child: bool,
 }
@@ -70,6 +71,9 @@ impl RuleSpec {
         }
         if self.hold {
             out.push_str("hold\n");
+        }
+        if self.hold_after_output {
+            out.push_str("hold-after-output\n");
         }
         for t in &self.touch {
             out.push_str(&format!("touch {}\n", escape(t)));
@@ -240,6 +244,13 @@ impl Rule {
     /// Block until [`FakeCli::release`] (event-based cancellation tests).
     pub fn hold_until_released(mut self) -> Self {
         self.spec.hold = true;
+        self
+    }
+
+    /// Emit and flush the output, then wait for release. Useful for live
+    /// terminal presentation and control tests.
+    pub fn hold_after_output(mut self) -> Self {
+        self.spec.hold_after_output = true;
         self
     }
 

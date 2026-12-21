@@ -74,6 +74,43 @@ impl DaemonSquadClient {
 }
 #[async_trait]
 impl TaskGateway for DaemonSquadClient {
+    async fn task_action_by_id(
+        &self,
+        id: &crate::data::ids::TaskId,
+        action: crate::command::dispatch::FrontendAction,
+    ) -> Result<(), CommandError> {
+        use crate::command::dispatch::FrontendAction as Action;
+        let path = ["squad", "tasks", id.as_str()];
+        match action {
+            Action::PauseSquadTask | Action::ResumeSquadTask => {
+                let _: TaskResponse = self
+                    .request(
+                        reqwest::Method::PATCH,
+                        &path,
+                        &[],
+                        Some(json!({"paused":action == Action::PauseSquadTask})),
+                    )
+                    .await?;
+            }
+            Action::TriggerSquadTask => {
+                let _: crate::command::daemon_api::squad::RunCreated = self
+                    .request(
+                        reqwest::Method::POST,
+                        &["squad", "tasks", id.as_str(), "runs"],
+                        &[],
+                        Some(json!({})),
+                    )
+                    .await?;
+            }
+            Action::RemoveSquadTask => {
+                let _: Value = self
+                    .request(reqwest::Method::DELETE, &path, &[], None)
+                    .await?;
+            }
+            _ => return Err(CommandError::InvalidRequest("invalid task action".into())),
+        }
+        Ok(())
+    }
     async fn create(&self, req: CreateTask) -> Result<Task, CommandError> {
         let task: TaskResponse = self
             .request(
@@ -87,12 +124,16 @@ impl TaskGateway for DaemonSquadClient {
     }
     async fn update(&self, name: &str, req: UpdateTask) -> Result<Task, CommandError> {
         let task = self.resolve(name).await?;
+        let mut patch = serde_json::to_value(req).expect("task patch");
+        if patch.get("expected_updated_at").is_none() {
+            patch["expected_updated_at"] = json!(task.updated_at);
+        }
         let task: TaskResponse = self
             .request(
                 reqwest::Method::PATCH,
                 &["squad", "tasks", task.id.as_str()],
                 &[],
-                Some(serde_json::to_value(req).expect("task patch")),
+                Some(patch),
             )
             .await?;
         Ok(task.0)
@@ -184,6 +225,26 @@ impl TaskGateway for DaemonSquadClient {
             .await?;
         Ok(())
     }
+    async fn run_tab(
+        &self,
+        pin: &crate::data::squad_tabs::RunPin,
+    ) -> Result<Option<(crate::data::ids::InstanceId, crate::data::ids::TabId)>, CommandError> {
+        let Some(id) = self.status().await?.squad_instance_id else {
+            return Ok(None);
+        };
+        let detail: crate::data::instance_snapshot::InstanceDetail = self
+            .request(
+                reqwest::Method::GET,
+                &["engine", "instances", id.as_str()],
+                &[],
+                None,
+            )
+            .await?;
+        Ok(detail
+            .squad
+            .and_then(|index| index.tab_for(pin).map(|run| (id, run.tab_id.clone()))))
+    }
+
     async fn status(&self) -> Result<DaemonStatus, CommandError> {
         let status: crate::command::daemon_api::core::StatusResponse = self
             .request(reqwest::Method::GET, &["status"], &[], None)
@@ -194,6 +255,8 @@ impl TaskGateway for DaemonSquadClient {
             .ok_or_else(|| CommandError::Other("squad detail missing in daemon status".into()))?;
         let detail = record.detail.clone().unwrap_or_default();
         Ok(DaemonStatus {
+            squad_instance_id: serde_json::from_value(detail["squad_instance_id"].clone())
+                .unwrap_or(None),
             running: record.state != crate::data::daemon_state::FeatureState::Off,
             pid: Some(status.pid),
             bound_addr: None,

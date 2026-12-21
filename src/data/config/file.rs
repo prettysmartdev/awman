@@ -99,6 +99,10 @@ impl ConfigFile {
             if !ignored.is_empty() {
                 retired::warn_ignored(&ignored);
             }
+            let ignored = retired::strip_squad_settings(&mut value);
+            if !ignored.is_empty() {
+                retired::warn_squad_ignored(&ignored);
+            }
         }
         Self::from_value_at(value, kind, path)
     }

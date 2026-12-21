@@ -122,7 +122,6 @@ async fn independent_stores_are_refused_by_foreground_and_daemon_alike() {
     let error = DaemonRuntime::bootstrap(DaemonBootstrap {
         env: env.clone(),
         set: Default::default(),
-        squad_run_frontends: awman::frontend::squad::unattended::UnattendedFrontends::shared(),
         push_frontend_factory: awman::frontend::api::ApiFrontendFactory,
         terminal_hub: Arc::new(TerminalHub::new(TerminalHubConfig::default())),
         engine_presentation: Arc::new(awman::command::instance::frontend::PlainPresentation),

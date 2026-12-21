@@ -1,13 +1,13 @@
-//! Squad tab body. Sibling of `command_box.rs` / `tab_bar.rs`.
+//! Squad dashboard body. Sibling of `command_box.rs` / `tab_bar.rs`.
 //!
-//! Renders the task grid plus the key-hint line. Reads only `Tab::squad`'s
-//! shared snapshot — never the tab's synthetic `Session`, never the persistent
-//! task store, never a gateway.
+//! Renders the task grid plus the key-hint line. Reads only the dashboard's
+//! shared snapshot (`App::active_dashboard`) — never the dashboard's synthetic
+//! `Session`, never the persistent task store, never a gateway.
 
 use super::*;
 
 use crate::data::fs::task_store::{RunPhase, RunStatus, Task, TaskStatus};
-use crate::frontend::tui::tabs::squad_state::SquadSnapshot;
+use crate::frontend::tui::squad_state::SquadSnapshot;
 
 /// Minimum card size, in cells, per WI 0106 Part 5 ("generous size and
 /// spacing"). The grid reflows its column count to keep every card at least
@@ -38,8 +38,7 @@ const MAX_CARD_COLUMNS: usize = 3;
 /// Render the squad task list into `area`.
 pub(super) fn render_squad_body(app: &mut App, area: Rect, frame: &mut Frame) {
     let (snapshot, selected) = {
-        let tab = app.active_tab();
-        match tab.squad.as_ref() {
+        match app.active_dashboard() {
             Some(state) => {
                 let snap = state
                     .snapshot
@@ -76,7 +75,7 @@ pub(super) fn render_squad_body(app: &mut App, area: Rect, frame: &mut Frame) {
     let mut header_lines: Vec<Line> = Vec::new();
     if let Some(msg) = snapshot.error.as_ref() {
         header_lines.push(Line::from(Span::styled(
-            "squad daemon not reachable",
+            crate::frontend::tui::squad_project::UNREACHABLE_TEXT,
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
         )));
         header_lines.push(Line::from(Span::styled(
@@ -91,7 +90,7 @@ pub(super) fn render_squad_body(app: &mut App, area: Rect, frame: &mut Frame) {
     }
     let header_h = header_lines.len() as u16;
 
-    let hint = "enter detail \u{b7} h history \u{b7} a attach \u{b7} n new \u{b7} e edit \u{b7} \
+    let hint = "enter detail \u{b7} h history \u{b7} n new \u{b7} e edit \u{b7} \
                 t trigger \u{b7} c cancel \u{b7} p pause \u{b7} r resume \u{b7} d delete";
 
     let chunks = Layout::vertical([
@@ -112,7 +111,7 @@ pub(super) fn render_squad_body(app: &mut App, area: Rect, frame: &mut Frame) {
     // stays a linear index into `tasks` (never a `(row, col)` pair), so a
     // reflow that changes `columns` can never silently reselect a different
     // task — see the field doc on `SquadTabState::grid_columns`.
-    if let Some(state) = app.active_tab_mut().squad.as_mut() {
+    if let Some(state) = app.active_dashboard_mut() {
         state.grid_columns = columns;
     }
 
@@ -514,3 +513,91 @@ fn next_evaluation(task: &Task) -> String {
 
 #[cfg(test)]
 mod phase_tests;
+
+/// The hint bar above the command box while the dashboard's grid is on
+/// screen. The execution-window hints describe a window that is not there;
+/// what is worth saying instead is the last dashboard action that failed:
+/// every dashboard key dispatches through `spawn_command`, whose failure
+/// lands in the tab's `ExecutionPhase` and in a status log the grid never
+/// renders. A runtime notice (a close refusal, a daemon notice) wins.
+pub(super) fn render_dashboard_hint_bar(app: &App, area: Rect, frame: &mut Frame) {
+    use crate::frontend::tui::tabs::ExecutionPhase;
+    let spans = if let Some(notice) = &app.status_bar.notice {
+        vec![Span::styled(
+            format!(" {notice} "),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )]
+    } else {
+        match &app.active_tab().execution_phase {
+            ExecutionPhase::Error { command, message } => vec![Span::styled(
+                format!(" {} ", squad_failure_text(command, message)),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            )],
+            _ => vec![Span::styled(
+                " \u{00b7} ctrl-t new task \u{00b7} ctrl-a/ctrl-d tabs ",
+                Style::default().fg(Color::DarkGray),
+            )],
+        }
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Black)),
+        area,
+    );
+}
+
+/// The hint-bar text for a dashboard action that failed. `command` is the
+/// command line the key binding dispatched (`squad pause nightly`); it is
+/// empty only when a failure arrives before one was recorded, which is why
+/// the fallback still names squad rather than reading as a bare error.
+pub(crate) fn squad_failure_text(command: &str, message: &str) -> String {
+    if command.is_empty() {
+        format!("squad action failed: {message}")
+    } else {
+        format!("{command} failed: {message}")
+    }
+}
+/// The bottom-row squad indicator (WI 0112): `squad ●` with the word in grey
+/// and the circle in the state colour, plus a one-cell right margin. Below
+/// the full width only the circle (and margin) is drawn; below two cells,
+/// nothing.
+pub(super) fn indicator_spans(app: &App, available: u16) -> Vec<Span<'static>> {
+    let state = app.squad.health();
+    let colour = squad_indicator_color(state);
+    let circle = Span::styled("\u{25cf}", Style::default().fg(colour));
+    let margin = Span::raw(" ");
+    // "squad " + "●" + " "
+    const FULL_WIDTH: u16 = 8;
+    if available >= FULL_WIDTH {
+        vec![
+            Span::styled("squad ", Style::default().fg(Color::DarkGray)),
+            circle,
+            margin,
+        ]
+    } else if available >= 2 {
+        vec![circle, margin]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The indicator colour for each daemon-health state (WI 0112). `Unknown`
+/// renders exactly like `NotRunning`.
+///
+/// `EnvUnmet` (WI 0116 §6c) shares `Unreachable`'s yellow, and that is a
+/// decision rather than a collision: both mean "needs a look, not broken", they
+/// cannot co-occur — an unreachable daemon cannot report coverage — and
+/// `Unreachable` outranks `EnvUnmet` in `classify` anyway. An eighth colour to
+/// separate two states that never appear together would cost more than it
+/// explains.
+pub(crate) fn squad_indicator_color(state: crate::engine::squad::SquadHealth) -> Color {
+    use crate::engine::squad::SquadHealth as SquadIndicator;
+    match state {
+        SquadIndicator::Unknown | SquadIndicator::NotRunning => Color::DarkGray,
+        SquadIndicator::Unreachable | SquadIndicator::EnvUnmet => Color::Yellow,
+        SquadIndicator::Failed => Color::Red,
+        SquadIndicator::Running => Color::Blue,
+        SquadIndicator::Healthy => Color::Green,
+    }
+}

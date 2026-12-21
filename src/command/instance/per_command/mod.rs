@@ -25,7 +25,6 @@ mod new_spec;
 mod ready;
 mod remote_frontend;
 mod squad;
-mod squad_attach;
 mod workflow_frontend;
 mod workflow_prerequisites;
 mod worktree_lifecycle;
