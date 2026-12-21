@@ -294,7 +294,7 @@ pub struct SandboxStopResult {
     pub signal: Option<i32>,
 
     /// Time at which the stopped state was observed.
-    pub observed_at: chrono::DateTime<chrono::Utc>,
+    pub observed_at: awman_time::DateTime<awman_time::Utc>,
 
     /// Description of the observation source.
     pub source: Option<String>,
@@ -1656,7 +1656,7 @@ fn stop_result_from_exit_status(name: &str, status: ExitStatus) -> SandboxStopRe
                 None
             }
         },
-        observed_at: chrono::Utc::now(),
+        observed_at: awman_time::Utc::now(),
         source: Some("owned process wait".to_string()),
     }
 }
@@ -1667,7 +1667,7 @@ pub(super) fn ephemeral_cleanup_stop_result(name: &str) -> SandboxStopResult {
         status: SandboxStatus::Stopped,
         exit_code: None,
         signal: None,
-        observed_at: chrono::Utc::now(),
+        observed_at: awman_time::Utc::now(),
         source: Some("ephemeral cleanup removed persisted state".to_string()),
     }
 }

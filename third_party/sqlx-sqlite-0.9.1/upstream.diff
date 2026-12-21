@@ -1,0 +1,32 @@
+diff --git a/src/connection/deserialize.rs b/src/connection/deserialize.rs
+index 5056eb6..0fb387c 100644
+--- a/src/connection/deserialize.rs
++++ b/src/connection/deserialize.rs
+@@ -21 +21 @@ impl SqliteConnection {
+-    ///  
++    ///
+@@ -43 +43 @@ impl SqliteConnection {
+-    /// An error will be returned if a schema with the given name is not already attached.  
++    /// An error will be returned if a schema with the given name is not already attached.
+@@ -51 +51 @@ impl SqliteConnection {
+-    /// If `read_only` is `true`, the schema is opened as read-only ([`SQLITE_DESERIALIZE_READONLY`][deserialize-flags]).  
++    /// If `read_only` is `true`, the schema is opened as read-only ([`SQLITE_DESERIALIZE_READONLY`][deserialize-flags]).
+diff --git a/src/types/time.rs b/src/types/time.rs
+index 0cddb5d..c36e87d 100644
+--- a/src/types/time.rs
++++ b/src/types/time.rs
+@@ -66,2 +66,12 @@ impl Encode<'_, Sqlite> for PrimitiveDateTime {
+-        let format = fd!("[year]-[month]-[day] [hour]:[minute]:[second].[subsecond]");
+-        Encode::<Sqlite>::encode(self.format(&format)?, buf)
++        // Keep the catalog's established chrono text encoding: no fraction at
++        // whole seconds, otherwise exactly 3, 6 or 9 digits. This preserves
++        // existing SQLite TEXT ordering and byte-level persisted values.
++        let format = fd!("[year]-[month]-[day] [hour]:[minute]:[second]");
++        let mut text = self.format(&format)?;
++        let nanos = self.nanosecond();
++        if nanos != 0 {
++            let digits = if nanos % 1_000_000 == 0 { 3 } else if nanos % 1_000 == 0 { 6 } else { 9 };
++            text.push('.');
++            text.push_str(&format!("{nanos:09}")[..digits]);
++        }
++        Encode::<Sqlite>::encode(text, buf)

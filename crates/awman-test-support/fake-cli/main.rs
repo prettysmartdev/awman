@@ -45,6 +45,7 @@
 //!
 //! - `--fake-protocol`: print the protocol version (`1`).
 //! - `--fake-sleep`: sleep forever (used by `spawn-child`).
+//! - `--fake-joined-child`: start and join a short-lived child, retaining its handle.
 //! - `--fake-list-fds`: print every open descriptor number above 2 (Unix).
 //! - `--fake-offline-probe`: verify IP denial, Unix IPC and unchanged UID,
 //!   including an exec'd child (Linux).
@@ -248,6 +249,18 @@ fn main() {
         Some("--fake-sleep") => loop {
             pause(3_600_000);
         },
+        Some("--fake-joined-child") => {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--fake-protocol")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            assert!(child.wait().unwrap().success());
+            println!("joined {}", child.id());
+            return;
+        }
         Some("--fake-list-fds") => {
             list_fds();
             return;

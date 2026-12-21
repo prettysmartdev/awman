@@ -86,7 +86,7 @@ fn log_panic_to_file(info: &std::panic::PanicHookInfo<'_>) {
     let thread = std::thread::current();
     let entry = format!(
         "──── panic at {} ────\nthread: {}\n{}\nbacktrace:\n{}\n",
-        chrono::Utc::now().to_rfc3339(),
+        awman_time::Utc::now().to_rfc3339(),
         thread.name().unwrap_or("<unnamed>"),
         info,
         std::backtrace::Backtrace::force_capture(),

@@ -211,7 +211,9 @@ pub async fn run_case(
     ensure(cases().contains(&case), "unknown case")?;
     let prefix = format!(
         "wspctx_{}",
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        awman_time::Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_default()
     );
     let all: Vec<String> = features::ALL.iter().map(|f| f.to_string()).collect();
     let capable = linked(base_url, admin, &format!("{prefix}_a"), all.clone()).await?;

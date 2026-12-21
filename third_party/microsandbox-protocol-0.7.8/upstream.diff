@@ -1,0 +1,17 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index b209245..33c563e 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -47,3 +47,2 @@ version = "1.9"
+-[dependencies.chrono]
+-version = "0.4"
+-features = ["serde"]
++[dependencies.awman-time]
++path = "../../crates/awman-time"
+diff --git a/lib/heartbeat.rs b/lib/heartbeat.rs
+index b99df19..e72fd91 100644
+--- a/lib/heartbeat.rs
++++ b/lib/heartbeat.rs
+@@ -3 +3 @@
+-use chrono::{DateTime, Utc};
++use awman_time::{DateTime, Utc};

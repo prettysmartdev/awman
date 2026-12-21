@@ -5,7 +5,7 @@ use awman::data::{
     fs::{MountScope, RunStatus, SquadPaths, Task, TaskStatus, TaskStore},
 };
 use awman::engine::squad::{EvaluationOutcome, EvaluationRequest, SquadScheduler, TaskEvaluator};
-use chrono::{TimeZone, Utc};
+use awman_time::{TimeZone, Utc};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -43,7 +43,7 @@ impl TaskEvaluator for Evaluator {
         }
     }
 }
-fn task(name: &str, now: chrono::DateTime<Utc>, scope: std::path::PathBuf) -> Task {
+fn task(name: &str, now: awman_time::DateTime<Utc>, scope: std::path::PathBuf) -> Task {
     Task {
         id: awman::data::ids::TaskId::new(),
         name: name.into(),
@@ -133,7 +133,7 @@ async fn repair_exhaustion_records_failure_and_backoff_advances_only_with_clock(
     let row = store.get("repair").unwrap().unwrap();
     assert_eq!(
         row.backoff_until,
-        Some(clock.now_utc() + chrono::Duration::seconds(120))
+        Some(clock.now_utc() + awman_time::Duration::seconds(120))
     );
     let runs = store.runs_for("repair", 10).unwrap();
     assert_eq!(runs.len(), 1);
@@ -145,7 +145,7 @@ async fn repair_exhaustion_records_failure_and_backoff_advances_only_with_clock(
     assert_eq!(evaluator.calls.lock().unwrap().len(), 2);
     assert_eq!(
         store.get("repair").unwrap().unwrap().backoff_until,
-        Some(clock.now_utc() + chrono::Duration::seconds(240))
+        Some(clock.now_utc() + awman_time::Duration::seconds(240))
     );
     assert_eq!(scheduler.status_handle().lock().unwrap().in_flight, 0);
 }

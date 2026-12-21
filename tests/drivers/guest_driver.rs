@@ -547,7 +547,7 @@ mod driver {
                             id: container.container_id().to_owned(),
                             image_tag: args.tag.clone(),
                             name: container.container_id().to_owned(),
-                            started_at: chrono::Utc::now(),
+                            started_at: awman_time::Utc::now(),
                         })
                         .unwrap();
                 },

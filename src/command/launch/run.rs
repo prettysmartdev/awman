@@ -460,7 +460,7 @@ mod tests {
     use super::*;
 
     fn exit(code: i32) -> Exit {
-        let now = chrono::DateTime::from_timestamp(0, 0).unwrap();
+        let now = awman_time::DateTime::from_timestamp(0, 0).unwrap();
         Ok(AgentExitInfo {
             exit_code: code,
             signal: None,

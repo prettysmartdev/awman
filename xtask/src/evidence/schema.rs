@@ -1,5 +1,5 @@
 //! Schema 1. CI authenticates producer metadata independently; records never authenticate themselves.
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

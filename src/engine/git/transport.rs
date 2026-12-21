@@ -6,7 +6,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 
 use super::auth_classify::{GitTransportFailure, ResponseTrace};

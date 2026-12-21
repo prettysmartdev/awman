@@ -144,7 +144,8 @@ A sandbox owns a private directory tree: `root() home() xdg_config() xdg_data()
 awman_home() tmp() bin() work() sock_dir()`. `env()` / `env_mut()` is the
 **complete** child environment: `HOME`, `XDG_*`, `AWMAN_HOME=$HOME/.awman`,
 `TMPDIR`, a `PATH` of `<sandbox>/bin` plus system directories,
-`AWMAN_TEST_ISOLATION=1`, a Git config with no hooks, helpers or signing,
+`AWMAN_TEST_ISOLATION=1`, a Git config with no hooks, helpers, signing,
+fsmonitor or automatic maintenance,
 `GIT_TERMINAL_PROMPT=0`, `TZ=UTC` and `LC_ALL=C.UTF-8`. Nothing is inherited from
 the developer's shell, so no real keychain, clipboard, daemon, home directory or
 Git setup is ever reachable.
@@ -178,6 +179,11 @@ inside the sandbox that were not installed with `install_fake`/`install_exe`, an
 anything outside the system tool directories that was not registered. A fake
 installed under an agent's name is allowed: agents are only ever *faked* in
 tests, never run on the host.
+
+Windows job membership queries retain the 4,096-ID bound. Incomplete counts
+that fit the allocated buffer get at most 250 ms to settle; only a complete
+snapshot reaches the retained-handle liveness and PID-reuse checks. Persistent
+inconsistency or query failure stays unverifiable and fails the leak check.
 
 At the end of a test every owned process, port, socket and directory is checked.
 A survivor, an address still accepting connections, or a socket file left in
@@ -230,6 +236,9 @@ runtime exceeds the tier deadline. Preserve the assertions and deadline.
   makes a Git repository with a fixed author and dates, so commit SHAs are
   identical on every run. The returned `Repo` has `git(&[..])`, `write`,
   `commit`, `head`, `create_branch`, `checkout`, `worktree`, `bare_remote`, `push`.
+  Implicit maintenance and background auto-GC are disabled in the sandbox's
+  Git config. A test that exercises maintenance must opt in and supervise it;
+  the process leak check still rejects live descendants after a command exits.
 - `ConfigTree::new().global(json).repo(json).write(&sandbox, Some(repo))`.
 - `WorkItemBuilder`, `WorkflowBuilder`, `OciImageBuilder` (layers → manifest,
   config, index; `write_layout`, `write_archive`) and `CredentialFiles` (fake
@@ -346,6 +355,7 @@ Project workflow regression registration:
 | Private resume inputs stay out of status mirrors, events and HTTP responses | `component-daemon`: `daemon::workflow_context::status_mirrors_events_and_http_omit_private_resume_inputs` |
 | Worktree ownership, per-binding teardown and repository summaries | `component-command`: `command::project::worktrees::`, `command::project::publication::` |
 | Remediation scope and engine state | `component-core-internals`; engine publication also uses `component-engine` |
+| Persisted projects, session reconciliation, mutation leases and approval authority baselines | `component-core-internals`: `data::project::store_contracts::` |
 | Real subset mounts and absent Git metadata | `boundary-docker`; the shared project proof also runs in `boundary-apple` and `guest-exec` |
 
 All children are included by the existing recursive domain path globs and

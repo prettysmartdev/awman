@@ -1,9 +1,510 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index cdaf0d5..5bc07d1 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -53 +52,0 @@ local = [
+-    "dep:astral-tokio-tar",
+@@ -225,3 +223,0 @@ optional = true
+-[dependencies.astral-tokio-tar]
+-version = "0.6"
+-optional = true
+@@ -256,3 +252,2 @@ optional = true
+-[dependencies.chrono]
+-version = "0.4"
+-features = ["serde"]
++[dependencies.awman-time]
++path = "../../crates/awman-time"
+@@ -411 +406 @@ features = [
+-    "with-chrono",
++    "with-time",
+diff --git a/Cargo.toml.orig a/Cargo.toml.orig
+deleted file mode 100644
+index 448f84c..0000000
+--- a/Cargo.toml.orig
++++ /dev/null
+@@ -1,153 +0,0 @@
+-[package]
+-name = "microsandbox"
+-description = "`microsandbox` is the core library for the microsandbox project."
+-version.workspace = true
+-license.workspace = true
+-repository.workspace = true
+-authors.workspace = true
+-edition.workspace = true
+-
+-[lib]
+-name = "microsandbox"
+-path = "lib/lib.rs"
+-
+-[[bin]]
+-name = "microsandbox"
+-path = "bin/main.rs"
+-required-features = ["local"]
+-
+-[features]
+-default = ["cloud", "download-binaries", "keyring", "local", "net"]
+-# Exposes the archive walker to the fuzz harness (sdk/rust/fuzz). Never enabled in shipping builds.
+-fuzzing = ["local"]
+-local = [
+-    "dep:astral-tokio-tar",
+-    "dep:async-compression",
+-    "dep:blake3",
+-    "dep:cap-primitives",
+-    "dep:cap-std",
+-    "dep:docker_credential",
+-    "dep:flate2",
+-    "dep:hex",
+-    "dep:microsandbox-db",
+-    "dep:microsandbox-filesystem",
+-    "dep:microsandbox-image",
+-    "dep:microsandbox-metrics",
+-    "dep:microsandbox-migration",
+-    "dep:microsandbox-runtime",
+-    "dep:nix",
+-    "dep:rand",
+-    "dep:rayon",
+-    "dep:reqwest",
+-    "dep:sea-orm",
+-    "dep:tar",
+-]
+-cloud = [
+-    "dep:reqwest",
+-    "dep:rustls",
+-    "dep:rustls-platform-verifier",
+-    "dep:tokio-tungstenite",
+-]
+-keyring = ["dep:dbus", "dep:keyring"]
+-ssh = ["dep:anyhow", "dep:russh", "dep:russh-sftp"]
+-download-binaries = [
+-    "local",
+-    "microsandbox-utils/http-client",
+-]
+-embed-binaries = [
+-    "local",
+-]
+-net = ["dep:microsandbox-network", "microsandbox-runtime?/net"]
+-
+-[dependencies]
+-microsandbox-filesystem = { workspace = true, optional = true }
+-anyhow = { workspace = true, optional = true }
+-astral-tokio-tar = { workspace = true, optional = true }
+-async-compression = { workspace = true, features = ["tokio", "zstd", "gzip"], optional = true }
+-base64.workspace = true
+-blake3 = { workspace = true, optional = true }
+-bytes.workspace = true
+-cap-primitives = { workspace = true, optional = true }
+-cap-std = { workspace = true, optional = true }
+-chrono.workspace = true
+-crossterm.workspace = true
+-docker_credential = { version = "1.4.0", optional = true }
+-flate2 = { workspace = true, optional = true }
+-futures.workspace = true
+-hex = { workspace = true, optional = true }
+-libc.workspace = true
+-microsandbox-db = { workspace = true, optional = true }
+-microsandbox-agent-client = { workspace = true, features = ["named-pipe", "uds"] }
+-microsandbox-control-client = { workspace = true, features = ["named-pipe", "uds"] }
+-microsandbox-protocol-client.workspace = true
+-microsandbox-image = { workspace = true, optional = true }
+-microsandbox-metrics = { workspace = true, optional = true }
+-microsandbox-migration = { workspace = true, optional = true }
+-microsandbox-network = { workspace = true, default-features = false, optional = true }
+-microsandbox-protocol.workspace = true
+-microsandbox-runtime = { workspace = true, features = ["client"], optional = true }
+-microsandbox-types.workspace = true
+-microsandbox-utils.workspace = true
+-nix = { workspace = true, features = ["process", "signal", "term"], optional = true }
+-notify.workspace = true
+-object.workspace = true
+-semver.workspace = true
+-rand = { workspace = true, optional = true }
+-rayon = { workspace = true, optional = true }
+-reqwest = { workspace = true, features = ["query"], optional = true }
+-rustls = { workspace = true, optional = true }
+-rustls-platform-verifier = { workspace = true, optional = true }
+-russh = { workspace = true, optional = true }
+-russh-sftp = { workspace = true, optional = true }
+-scopeguard.workspace = true
+-sea-orm = { workspace = true, optional = true }
+-serde.workspace = true
+-serde_ignored.workspace = true
+-serde_json.workspace = true
+-sha2.workspace = true
+-tar = { workspace = true, optional = true }
+-tempfile.workspace = true
+-thiserror.workspace = true
+-tokio.workspace = true
+-tokio-util = { workspace = true, features = ["rt"] }
+-tokio-tungstenite = { workspace = true, optional = true }
+-tracing.workspace = true
+-typed-path.workspace = true
+-zeroize.workspace = true
+-
+-[build-dependencies]
+-flate2.workspace = true
+-microsandbox-utils.workspace = true
+-tar.workspace = true
+-tempfile.workspace = true
+-
+-[dev-dependencies]
+-anyhow.workspace = true
+-h2 = "0.4"
+-http = "1"
+-microsandbox-db.workspace = true
+-ipnetwork.workspace = true
+-microsandbox-network.workspace = true
+-rcgen.workspace = true
+-rustls.workspace = true
+-tempfile.workspace = true
+-test-utils.workspace = true
+-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+-tokio-rustls.workspace = true
+-tracing-subscriber.workspace = true
+-
+-[target.'cfg(target_os = "macos")'.dependencies]
+-keyring = { version = "3.6.3", features = ["apple-native"], optional = true }
+-
+-[target.'cfg(target_os = "windows")'.dependencies]
+-keyring = { version = "3.6.3", features = ["windows-native"], optional = true }
+-windows-sys = { version = "0.61.2", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Com", "Win32_UI_Shell"] }
+-
+-[target.'cfg(target_os = "linux")'.dependencies]
+-# Transitive dep via keyring's Secret Service backend; declared here only to force the `vendored` feature
+-# so libdbus is built from source and statically linked (avoids needing libdbus-1-dev at build time).
+-dbus = { version = "0.9.11", features = ["vendored"], optional = true }
+-keyring = { version = "3.6.3", features = [
+-    "crypto-rust",
+-    "linux-native-sync-persistent",
+-], optional = true }
+diff --git b/LICENSE b/LICENSE
+new file mode 100644
+index 0000000..821ac5b
+--- /dev/null
++++ b/LICENSE
+@@ -0,0 +1,201 @@
++                                 Apache License
++                           Version 2.0, January 2004
++                        http://www.apache.org/licenses/
++
++   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
++
++   1. Definitions.
++
++      "License" shall mean the terms and conditions for use, reproduction,
++      and distribution as defined by Sections 1 through 9 of this document.
++
++      "Licensor" shall mean the copyright owner or entity authorized by
++      the copyright owner that is granting the License.
++
++      "Legal Entity" shall mean the union of the acting entity and all
++      other entities that control, are controlled by, or are under common
++      control with that entity. For the purposes of this definition,
++      "control" means (i) the power, direct or indirect, to cause the
++      direction or management of such entity, whether by contract or
++      otherwise, or (ii) ownership of fifty percent (50%) or more of the
++      outstanding shares, or (iii) beneficial ownership of such entity.
++
++      "You" (or "Your") shall mean an individual or Legal Entity
++      exercising permissions granted by this License.
++
++      "Source" form shall mean the preferred form for making modifications,
++      including but not limited to software source code, documentation
++      source, and configuration files.
++
++      "Object" form shall mean any form resulting from mechanical
++      transformation or translation of a Source form, including but
++      not limited to compiled object code, generated documentation,
++      and conversions to other media types.
++
++      "Work" shall mean the work of authorship, whether in Source or
++      Object form, made available under the License, as indicated by a
++      copyright notice that is included in or attached to the work
++      (an example is provided in the Appendix below).
++
++      "Derivative Works" shall mean any work, whether in Source or Object
++      form, that is based on (or derived from) the Work and for which the
++      editorial revisions, annotations, elaborations, or other modifications
++      represent, as a whole, an original work of authorship. For the purposes
++      of this License, Derivative Works shall not include works that remain
++      separable from, or merely link (or bind by name) to the interfaces of,
++      the Work and Derivative Works thereof.
++
++      "Contribution" shall mean any work of authorship, including
++      the original version of the Work and any modifications or additions
++      to that Work or Derivative Works thereof, that is intentionally
++      submitted to Licensor for inclusion in the Work by the copyright owner
++      or by an individual or Legal Entity authorized to submit on behalf of
++      the copyright owner. For the purposes of this definition, "submitted"
++      means any form of electronic, verbal, or written communication sent
++      to the Licensor or its representatives, including but not limited to
++      communication on electronic mailing lists, source code control systems,
++      and issue tracking systems that are managed by, or on behalf of, the
++      Licensor for the purpose of discussing and improving the Work, but
++      excluding communication that is conspicuously marked or otherwise
++      designated in writing by the copyright owner as "Not a Contribution."
++
++      "Contributor" shall mean Licensor and any individual or Legal Entity
++      on behalf of whom a Contribution has been received by Licensor and
++      subsequently incorporated within the Work.
++
++   2. Grant of Copyright License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      copyright license to reproduce, prepare Derivative Works of,
++      publicly display, publicly perform, sublicense, and distribute the
++      Work and such Derivative Works in Source or Object form.
++
++   3. Grant of Patent License. Subject to the terms and conditions of
++      this License, each Contributor hereby grants to You a perpetual,
++      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
++      (except as stated in this section) patent license to make, have made,
++      use, offer to sell, sell, import, and otherwise transfer the Work,
++      where such license applies only to those patent claims licensable
++      by such Contributor that are necessarily infringed by their
++      Contribution(s) alone or by combination of their Contribution(s)
++      with the Work to which such Contribution(s) was submitted. If You
++      institute patent litigation against any entity (including a
++      cross-claim or counterclaim in a lawsuit) alleging that the Work
++      or a Contribution incorporated within the Work constitutes direct
++      or contributory patent infringement, then any patent licenses
++      granted to You under this License for that Work shall terminate
++      as of the date such litigation is filed.
++
++   4. Redistribution. You may reproduce and distribute copies of the
++      Work or Derivative Works thereof in any medium, with or without
++      modifications, and in Source or Object form, provided that You
++      meet the following conditions:
++
++      (a) You must give any other recipients of the Work or
++          Derivative Works a copy of this License; and
++
++      (b) You must cause any modified files to carry prominent notices
++          stating that You changed the files; and
++
++      (c) You must retain, in the Source form of any Derivative Works
++          that You distribute, all copyright, patent, trademark, and
++          attribution notices from the Source form of the Work,
++          excluding those notices that do not pertain to any part of
++          the Derivative Works; and
++
++      (d) If the Work includes a "NOTICE" text file as part of its
++          distribution, then any Derivative Works that You distribute must
++          include a readable copy of the attribution notices contained
++          within such NOTICE file, excluding those notices that do not
++          pertain to any part of the Derivative Works, in at least one
++          of the following places: within a NOTICE text file distributed
++          as part of the Derivative Works; within the Source form or
++          documentation, if provided along with the Derivative Works; or,
++          within a display generated by the Derivative Works, if and
++          wherever such third-party notices normally appear. The contents
++          of the NOTICE file are for informational purposes only and
++          do not modify the License. You may add Your own attribution
++          notices within Derivative Works that You distribute, alongside
++          or as an addendum to the NOTICE text from the Work, provided
++          that such additional attribution notices cannot be construed
++          as modifying the License.
++
++      You may add Your own copyright statement to Your modifications and
++      may provide additional or different license terms and conditions
++      for use, reproduction, or distribution of Your modifications, or
++      for any such Derivative Works as a whole, provided Your use,
++      reproduction, and distribution of the Work otherwise complies with
++      the conditions stated in this License.
++
++   5. Submission of Contributions. Unless You explicitly state otherwise,
++      any Contribution intentionally submitted for inclusion in the Work
++      by You to the Licensor shall be under the terms and conditions of
++      this License, without any additional terms or conditions.
++      Notwithstanding the above, nothing herein shall supersede or modify
++      the terms of any separate license agreement you may have executed
++      with Licensor regarding such Contributions.
++
++   6. Trademarks. This License does not grant permission to use the trade
++      names, trademarks, service marks, or product names of the Licensor,
++      except as required for reasonable and customary use in describing the
++      origin of the Work and reproducing the content of the NOTICE file.
++
++   7. Disclaimer of Warranty. Unless required by applicable law or
++      agreed to in writing, Licensor provides the Work (and each
++      Contributor provides its Contributions) on an "AS IS" BASIS,
++      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
++      implied, including, without limitation, any warranties or conditions
++      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
++      PARTICULAR PURPOSE. You are solely responsible for determining the
++      appropriateness of using or redistributing the Work and assume any
++      risks associated with Your exercise of permissions under this License.
++
++   8. Limitation of Liability. In no event and under no legal theory,
++      whether in tort (including negligence), contract, or otherwise,
++      unless required by applicable law (such as deliberate and grossly
++      negligent acts) or agreed to in writing, shall any Contributor be
++      liable to You for damages, including any direct, indirect, special,
++      incidental, or consequential damages of any character arising as a
++      result of this License or out of the use or inability to use the
++      Work (including but not limited to damages for loss of goodwill,
++      work stoppage, computer failure or malfunction, or any and all
++      other commercial damages or losses), even if such Contributor
++      has been advised of the possibility of such damages.
++
++   9. Accepting Warranty or Additional Liability. While redistributing
++      the Work or Derivative Works thereof, You may choose to offer,
++      and charge a fee for, acceptance of support, warranty, indemnity,
++      or other liability obligations and/or rights consistent with this
++      License. However, in accepting such obligations, You may act only
++      on Your own behalf and on Your sole responsibility, not on behalf
++      of any other Contributor, and only if You agree to indemnify,
++      defend, and hold each Contributor harmless for any liability
++      incurred by, or claims asserted against, such Contributor by reason
++      of your accepting any such warranty or additional liability.
++
++   END OF TERMS AND CONDITIONS
++
++   APPENDIX: How to apply the Apache License to your work.
++
++      To apply the Apache License to your work, attach the following
++      boilerplate notice, with the fields enclosed by brackets "[]"
++      replaced with your own identifying information. (Don't include
++      the brackets!)  The text should be enclosed in the appropriate
++      comment syntax for the file format. We also recommend that a
++      file or class name and description of purpose be included on the
++      same "printed page" as the copyright notice for easier
++      identification within third-party archives.
++
++   Copyright
++
++   Licensed under the Apache License, Version 2.0 (the "License");
++   you may not use this file except in compliance with the License.
++   You may obtain a copy of the License at
++
++       http://www.apache.org/licenses/LICENSE-2.0
++
++   Unless required by applicable law or agreed to in writing, software
++   distributed under the License is distributed on an "AS IS" BASIS,
++   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++   See the License for the specific language governing permissions and
++   limitations under the License.
+diff --git a/lib/backend/cloud/agent.rs b/lib/backend/cloud/agent.rs
+index f8832e9..af0ae01 100644
+--- a/lib/backend/cloud/agent.rs
++++ b/lib/backend/cloud/agent.rs
+@@ -293 +293 @@ mod tests {
+-                    created_at: chrono::Utc::now(),
++                    created_at: awman_time::Utc::now(),
+diff --git a/lib/backend/cloud/http.rs b/lib/backend/cloud/http.rs
+index 86005ed..fa1e7f7 100644
+--- a/lib/backend/cloud/http.rs
++++ b/lib/backend/cloud/http.rs
+@@ -46 +46 @@ struct CloudLogPayload {
+-    ts: chrono::DateTime<chrono::Utc>,
++    ts: awman_time::DateTime<awman_time::Utc>,
+@@ -861 +861 @@ mod tests {
+-                    .parse::<chrono::DateTime<chrono::Utc>>()
++                    .parse::<awman_time::DateTime<awman_time::Utc>>()
+diff --git a/lib/backend/cloud/sandbox.rs b/lib/backend/cloud/sandbox.rs
+index 60c1cda..223d3e3 100644
+--- a/lib/backend/cloud/sandbox.rs
++++ b/lib/backend/cloud/sandbox.rs
+@@ -1034 +1034 @@ mod tests {
+-        let now = chrono::Utc::now();
++        let now = awman_time::Utc::now();
+@@ -1775 +1775 @@ mod tests {
+-            created_at: chrono::Utc::now(),
++            created_at: awman_time::Utc::now(),
+@@ -1906 +1906 @@ mod tests {
+-            created_at: chrono::Utc::now(),
++            created_at: awman_time::Utc::now(),
+diff --git a/lib/backend/cloud/snapshot.rs b/lib/backend/cloud/snapshot.rs
+index 2b784e0..3ec0afe 100644
+--- a/lib/backend/cloud/snapshot.rs
++++ b/lib/backend/cloud/snapshot.rs
+@@ -418 +418 @@ impl CloudBackend {
+-        let created_at = chrono::DateTime::parse_from_rfc3339(&manifest.created_at)
++        let created_at = awman_time::DateTime::parse_from_rfc3339(&manifest.created_at)
+@@ -424 +424 @@ impl CloudBackend {
+-            .with_timezone(&chrono::Utc);
++            .with_timezone(&awman_time::Utc);
+@@ -531 +531 @@ fn snapshot_handle_from_cloud(
+-    let created_at = chrono::DateTime::parse_from_rfc3339(&manifest.capture.created_at)
++    let created_at = awman_time::DateTime::parse_from_rfc3339(&manifest.capture.created_at)
+@@ -647 +647 @@ mod tests {
+-                created_at: chrono::DateTime::parse_from_rfc3339(&wire.created_at)
++                created_at: awman_time::DateTime::parse_from_rfc3339(&wire.created_at)
+@@ -649 +649 @@ mod tests {
+-                    .with_timezone(&chrono::Utc),
++                    .with_timezone(&awman_time::Utc),
+diff --git a/lib/backend/cloud/volume.rs b/lib/backend/cloud/volume.rs
+index cedb0af..091d80b 100644
+--- a/lib/backend/cloud/volume.rs
++++ b/lib/backend/cloud/volume.rs
+@@ -59 +59 @@ pub(in crate::backend) struct CloudVolume {
+-    pub created_at: chrono::DateTime<chrono::Utc>,
++    pub created_at: awman_time::DateTime<awman_time::Utc>,
+@@ -61 +61 @@ pub(in crate::backend) struct CloudVolume {
+-    pub updated_at: chrono::DateTime<chrono::Utc>,
++    pub updated_at: awman_time::DateTime<awman_time::Utc>,
+@@ -81 +81 @@ struct CloudFileInfo {
+-    accessed_at: Option<chrono::DateTime<chrono::Utc>>,
++    accessed_at: Option<awman_time::DateTime<awman_time::Utc>>,
+@@ -83 +83 @@ struct CloudFileInfo {
+-    modified_at: Option<chrono::DateTime<chrono::Utc>>,
++    modified_at: Option<awman_time::DateTime<awman_time::Utc>>,
+@@ -85 +85 @@ struct CloudFileInfo {
+-    created_at: Option<chrono::DateTime<chrono::Utc>>,
++    created_at: Option<awman_time::DateTime<awman_time::Utc>>,
+diff --git a/lib/backend/local/control/identity.rs b/lib/backend/local/control/identity.rs
+index 36d539d..09ccee5 100644
+--- a/lib/backend/local/control/identity.rs
++++ b/lib/backend/local/control/identity.rs
+@@ -1,0 +2 @@
++use awman_time::NaiveDateTimeExt as _;
+@@ -141 +142 @@ impl ProcessIdentity {
+-    pub fn started_by(&self, started: chrono::NaiveDateTime) -> bool {
++    pub fn started_by(&self, started: awman_time::NaiveDateTime) -> bool {
+@@ -156 +157 @@ impl ProcessIdentity {
+-            let boot_ms = chrono::Utc::now().timestamp_millis() as i128
++            let boot_ms = awman_time::Utc::now().timestamp_millis() as i128
+diff --git a/lib/backend/local/control/persistence.rs b/lib/backend/local/control/persistence.rs
+index 0b3baa7..176b792 100644
+--- a/lib/backend/local/control/persistence.rs
++++ b/lib/backend/local/control/persistence.rs
+@@ -47 +47 @@ impl ControlSession {
+-                    chrono::Utc::now().naive_utc().into(),
++                    awman_time::Utc::now().naive_utc().into(),
+diff --git a/lib/backend/local/control_lookup.rs b/lib/backend/local/control_lookup.rs
+index 7eb03e9..994ca5b 100644
+--- a/lib/backend/local/control_lookup.rs
++++ b/lib/backend/local/control_lookup.rs
+@@ -285 +285 @@ mod tests {
+-            [(std::process::id() as i32).into(), (chrono::Utc::now().naive_utc() + chrono::Duration::minutes(10)).into()],
++            [(std::process::id() as i32).into(), (awman_time::Utc::now().naive_utc() + awman_time::Duration::minutes(10)).into()],
+diff --git a/lib/backend/local/database.rs b/lib/backend/local/database.rs
+index 0e10425..cbd919f 100644
+--- a/lib/backend/local/database.rs
++++ b/lib/backend/local/database.rs
+@@ -243 +243 @@ pub(super) async fn recover_abandoned_lease(
+-            Expr::value(chrono::Utc::now().naive_utc()),
++            Expr::value(awman_time::Utc::now().naive_utc()),
+diff --git a/lib/backend/local/metrics_lookup/tests.rs b/lib/backend/local/metrics_lookup/tests.rs
+index 63b55b1..a87f5a2 100644
+--- a/lib/backend/local/metrics_lookup/tests.rs
++++ b/lib/backend/local/metrics_lookup/tests.rs
+@@ -1 +1 @@
+-use chrono::Utc;
++use awman_time::Utc;
+diff --git a/lib/backend/local/metrics_lookup.rs b/lib/backend/local/metrics_lookup.rs
+index 1d1399b..251ecfe 100644
+--- a/lib/backend/local/metrics_lookup.rs
++++ b/lib/backend/local/metrics_lookup.rs
+@@ -1,0 +2 @@
++use awman_time::NaiveDateTimeExt as _;
+@@ -40 +41 @@ struct CachedMatch {
+-    catalog_started_at: Option<chrono::NaiveDateTime>,
++    catalog_started_at: Option<awman_time::NaiveDateTime>,
+diff --git a/lib/backend/local/mod.rs b/lib/backend/local/mod.rs
+index 985d18f..cee23c8 100644
 --- a/lib/backend/local/mod.rs
 +++ b/lib/backend/local/mod.rs
-@@ -489,6 +489,27 @@
-             None,
-         ))
-     }
+@@ -491,0 +492,21 @@ impl LocalBackendBuilder {
 +
 +    /// Build a lazy local backend from built-in defaults and this builder only.
 +    ///
@@ -25,13 +526,7 @@
 +            None,
 +        ))
 +    }
- }
- 
- impl MigrationLock {
-@@ -767,6 +788,24 @@
- 
- #[cfg(test)]
- mod tests {
+@@ -769,0 +791,18 @@ mod tests {
 +    #[test]
 +    fn isolated_builder_ignores_hostile_user_and_managed_files() {
 +        let temp = tempfile::tempdir().unwrap();
@@ -50,6 +545,488 @@
 +        assert!(builder().build_lazy().is_err());
 +        assert!(builder().build_lazy_isolated().is_ok());
 +    }
-     use microsandbox_types::snapshot::Manifest;
-     use microsandbox_types::{
-         CpuPlacement, MemoryPlacement, NumaPlacement, PlacementProfile, SandboxResourcesPatch,
+@@ -1167 +1206 @@ mod tests {
+-        let future = chrono::Utc::now().naive_utc() + chrono::Duration::minutes(10);
++        let future = awman_time::Utc::now().naive_utc() + awman_time::Duration::minutes(10);
+diff --git a/lib/backend/local/sandbox/create.rs b/lib/backend/local/sandbox/create.rs
+index 7c01e68..6567997 100644
+--- a/lib/backend/local/sandbox/create.rs
++++ b/lib/backend/local/sandbox/create.rs
+@@ -1082 +1082 @@ impl LocalBackend {
+-                Expr::value(chrono::Utc::now().naive_utc()),
++                Expr::value(awman_time::Utc::now().naive_utc()),
+@@ -1338,2 +1338,2 @@ impl LocalBackend {
+-                            t: chrono::Utc::now()
+-                                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
++                            t: awman_time::Utc::now()
++                                .to_rfc3339_opts(awman_time::SecondsFormat::Millis, true),
+@@ -1928 +1928 @@ impl LocalBackend {
+-            let now = chrono::Utc::now().naive_utc();
++            let now = awman_time::Utc::now().naive_utc();
+@@ -2024 +2024 @@ impl LocalBackend {
+-                let now = chrono::Utc::now().naive_utc();
++                let now = awman_time::Utc::now().naive_utc();
+@@ -2093 +2093 @@ impl LocalBackend {
+-        let now = chrono::Utc::now().naive_utc();
++        let now = awman_time::Utc::now().naive_utc();
+diff --git a/lib/backend/local/sandbox/mod.rs b/lib/backend/local/sandbox/mod.rs
+index 1ee5d70..cc52a2b 100644
+--- a/lib/backend/local/sandbox/mod.rs
++++ b/lib/backend/local/sandbox/mod.rs
+@@ -971 +971 @@ impl LocalBackend {
+-            let now = chrono::Utc::now().naive_utc();
++            let now = awman_time::Utc::now().naive_utc();
+@@ -1020 +1020 @@ impl LocalBackend {
+-                Expr::value(chrono::Utc::now().naive_utc()),
++                Expr::value(awman_time::Utc::now().naive_utc()),
+@@ -1041 +1041 @@ impl LocalBackend {
+-                    Expr::value(chrono::Utc::now().naive_utc()),
++                    Expr::value(awman_time::Utc::now().naive_utc()),
+@@ -1072 +1072 @@ impl LocalBackend {
+-                Expr::value(chrono::Utc::now().naive_utc()),
++                Expr::value(awman_time::Utc::now().naive_utc()),
+@@ -1099 +1099 @@ impl LocalBackend {
+-                Expr::value(chrono::Utc::now().naive_utc()),
++                Expr::value(awman_time::Utc::now().naive_utc()),
+diff --git a/lib/backend/local/snapshot/archive/batch.rs b/lib/backend/local/snapshot/archive/batch.rs
+index e0cc649..e5e42d0 100644
+--- a/lib/backend/local/snapshot/archive/batch.rs
++++ b/lib/backend/local/snapshot/archive/batch.rs
+@@ -434 +434 @@ fn handle(
+-        created_at: chrono::DateTime::parse_from_rfc3339(&snap.manifest().capture.created_at)
++        created_at: awman_time::DateTime::parse_from_rfc3339(&snap.manifest().capture.created_at)
+@@ -436 +436 @@ fn handle(
+-            .unwrap_or_else(|_| chrono::Utc::now().naive_utc()),
++            .unwrap_or_else(|_| awman_time::Utc::now().naive_utc()),
+diff --git b/lib/backend/local/snapshot/archive/stream_writer.rs b/lib/backend/local/snapshot/archive/stream_writer.rs
+new file mode 100644
+index 0000000..f7a1868
+--- /dev/null
++++ b/lib/backend/local/snapshot/archive/stream_writer.rs
+@@ -0,0 +1,76 @@
++//! Async streaming output using the maintained `tar` header codec. Snapshot
++//! members already have bounded, reviewed names and known lengths; the sparse
++//! transport continues to write its explicit records through `get_mut`.
++use std::{
++    io,
++    path::{Component, Path},
++};
++use tar::{EntryType, Header};
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
++
++pub(super) struct Builder<W> {
++    writer: W,
++}
++impl<W: AsyncWrite + Unpin> Builder<W> {
++    pub(super) fn new(writer: W) -> Self {
++        Self { writer }
++    }
++    pub(super) fn get_mut(&mut self) -> &mut W {
++        &mut self.writer
++    }
++    pub(super) async fn append_data<P: AsRef<Path>, R: AsyncRead + Unpin>(
++        &mut self,
++        header: &mut Header,
++        path: P,
++        mut data: R,
++    ) -> io::Result<()> {
++        let path = path.as_ref();
++        if path.components().any(|p| {
++            matches!(
++                p,
++                Component::ParentDir | Component::RootDir | Component::Prefix(_)
++            )
++        }) {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "unsafe archive member path",
++            ));
++        }
++        if header.set_path(path).is_err() {
++            let name = path.to_str().ok_or_else(|| {
++                io::Error::new(io::ErrorKind::InvalidInput, "non-UTF8 archive member path")
++            })?;
++            let mut long = Header::new_gnu();
++            long.as_gnu_mut().expect("GNU header").name[..13].copy_from_slice(b"././@LongLink");
++            long.set_entry_type(EntryType::GNULongName);
++            long.set_mode(0o644);
++            long.set_size(name.len() as u64 + 1);
++            long.set_cksum();
++            self.writer.write_all(long.as_bytes()).await?;
++            self.writer.write_all(name.as_bytes()).await?;
++            self.writer.write_all(&[0]).await?;
++            self.pad(name.len() as u64 + 1).await?;
++            header.set_path("long-member")?;
++        }
++        header.set_cksum();
++        let size = header.size()?;
++        self.writer.write_all(header.as_bytes()).await?;
++        let read = tokio::io::copy(&mut (&mut data).take(size), &mut self.writer).await?;
++        if read != size {
++            return Err(io::Error::new(
++                io::ErrorKind::UnexpectedEof,
++                "archive member shorter than its declared size",
++            ));
++        }
++        self.pad(size).await
++    }
++    async fn pad(&mut self, size: u64) -> io::Result<()> {
++        let padding = ((512 - size % 512) % 512) as usize;
++        self.writer.write_all(&[0; 512][..padding]).await
++    }
++    pub(super) async fn into_inner(mut self) -> io::Result<W> {
++        self.writer.write_all(&[0; 1024]).await?;
++        self.writer.flush().await?;
++        Ok(self.writer)
++    }
++}
+diff --git a/lib/backend/local/snapshot/archive.rs b/lib/backend/local/snapshot/archive.rs
+index e743be5..edac425 100644
+--- a/lib/backend/local/snapshot/archive.rs
++++ b/lib/backend/local/snapshot/archive.rs
+@@ -39 +39,3 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, ReadBuf};
+-use tokio_tar::{Builder, EntryType, Header, HeaderMode};
++mod stream_writer;
++use stream_writer::Builder;
++use tar::{EntryType, Header, HeaderMode};
+@@ -2005 +2007 @@ fn archive_temp_path(out: &Path) -> MicrosandboxResult<PathBuf> {
+-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
++        awman_time::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+@@ -2087 +2089 @@ where
+-    use tokio_tar::GnuExtSparseHeader;
++    use tar::GnuExtSparseHeader;
+@@ -2742 +2744 @@ where
+-    use tokio_tar::GnuExtSparseHeader;
++    use tar::GnuExtSparseHeader;
+@@ -2752 +2754 @@ where
+-    let mut push_slot = |slot: &tokio_tar::GnuSparseHeader| -> MicrosandboxResult<()> {
++    let mut push_slot = |slot: &tar::GnuSparseHeader| -> MicrosandboxResult<()> {
+@@ -5416,2 +5418,4 @@ mod tests {
+-        let decoder = ZstdDecoder::new(tokio::io::BufReader::new(compressed));
+-        let mut tar = tokio_tar::Archive::new(decoder);
++        let mut decoder = ZstdDecoder::new(tokio::io::BufReader::new(compressed));
++        let mut encoded = Vec::new();
++        decoder.read_to_end(&mut encoded).await.unwrap();
++        let mut tar = tar::Archive::new(encoded.as_slice());
+@@ -5420 +5424 @@ mod tests {
+-        while let Some(entry) = futures::StreamExt::next(&mut entries).await {
++        while let Some(entry) = entries.next() {
+diff --git a/lib/backend/local/snapshot/artifact.rs b/lib/backend/local/snapshot/artifact.rs
+index c732d13..f4cde4c 100644
+--- a/lib/backend/local/snapshot/artifact.rs
++++ b/lib/backend/local/snapshot/artifact.rs
+@@ -111 +111 @@ pub struct SnapshotHandle {
+-    pub(crate) created_at: chrono::NaiveDateTime,
++    pub(crate) created_at: awman_time::NaiveDateTime,
+diff --git a/lib/backend/local/snapshot/create.rs b/lib/backend/local/snapshot/create.rs
+index 856d3db..ebc602a 100644
+--- a/lib/backend/local/snapshot/create.rs
++++ b/lib/backend/local/snapshot/create.rs
+@@ -8 +8 @@ use std::time::Instant;
+-use chrono::Utc;
++use awman_time::Utc;
+diff --git a/lib/backend/local/snapshot/downgrade.rs b/lib/backend/local/snapshot/downgrade.rs
+index d3b7196..4782dee 100644
+--- a/lib/backend/local/snapshot/downgrade.rs
++++ b/lib/backend/local/snapshot/downgrade.rs
+@@ -18 +18 @@ use std::{iter, os::windows::ffi::OsStrExt};
+-use chrono::Utc;
++use awman_time::Utc;
+diff --git a/lib/backend/local/snapshot/migration.rs b/lib/backend/local/snapshot/migration.rs
+index 736aafd..714b422 100644
+--- a/lib/backend/local/snapshot/migration.rs
++++ b/lib/backend/local/snapshot/migration.rs
+@@ -16 +16 @@ use std::path::{Path, PathBuf};
+-use chrono::Utc;
++use awman_time::Utc;
+@@ -926 +926 @@ where
+-    let created_at = chrono::DateTime::parse_from_rfc3339(&candidate.target.capture.created_at)
++    let created_at = awman_time::DateTime::parse_from_rfc3339(&candidate.target.capture.created_at)
+diff --git a/lib/backend/local/snapshot/store.rs b/lib/backend/local/snapshot/store.rs
+index 51bbcf7..e8fa885 100644
+--- a/lib/backend/local/snapshot/store.rs
++++ b/lib/backend/local/snapshot/store.rs
+@@ -5 +5 @@ use std::path::{Path, PathBuf};
+-use chrono::Utc;
++use awman_time::Utc;
+@@ -251 +251 @@ pub(super) async fn index_write(
+-    let created_at = chrono::DateTime::parse_from_rfc3339(&manifest.capture.created_at)
++    let created_at = awman_time::DateTime::parse_from_rfc3339(&manifest.capture.created_at)
+diff --git a/lib/backend/sandbox.rs b/lib/backend/sandbox.rs
+index 6d5aee4..5a14c92 100644
+--- a/lib/backend/sandbox.rs
++++ b/lib/backend/sandbox.rs
+@@ -16 +16 @@ use bytes::Bytes;
+-use chrono::{DateTime, Utc};
++use awman_time::{DateTime, Utc};
+diff --git a/lib/backend/volume.rs b/lib/backend/volume.rs
+index ae2ebcd..de9b616 100644
+--- a/lib/backend/volume.rs
++++ b/lib/backend/volume.rs
+@@ -17 +17 @@ use bytes::Bytes;
+-use chrono::{DateTime, Utc};
++use awman_time::{DateTime, Utc};
+diff --git a/lib/image/cleanup.rs b/lib/image/cleanup.rs
+index b6a3911..4e22235 100644
+--- a/lib/image/cleanup.rs
++++ b/lib/image/cleanup.rs
+@@ -602 +602 @@ mod tests {
+-        let now = chrono::Utc::now().naive_utc();
++        let now = awman_time::Utc::now().naive_utc();
+@@ -648 +648 @@ mod tests {
+-        let now = chrono::Utc::now().naive_utc();
++        let now = awman_time::Utc::now().naive_utc();
+diff --git a/lib/image/mod.rs b/lib/image/mod.rs
+index 980d40e..e0e5405 100644
+--- a/lib/image/mod.rs
++++ b/lib/image/mod.rs
+@@ -5,0 +6 @@
++use awman_time::NaiveDateTimeExt as _;
+@@ -53,2 +54,2 @@ pub struct ImageHandle {
+-    created_at: Option<chrono::DateTime<chrono::Utc>>,
+-    updated_at: Option<chrono::DateTime<chrono::Utc>>,
++    created_at: Option<awman_time::DateTime<awman_time::Utc>>,
++    updated_at: Option<awman_time::DateTime<awman_time::Utc>>,
+@@ -161 +162 @@ impl ImageHandle {
+-    pub fn last_used_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
++    pub fn last_used_at(&self) -> Option<awman_time::DateTime<awman_time::Utc>> {
+@@ -166 +167 @@ impl ImageHandle {
+-    pub fn created_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
++    pub fn created_at(&self) -> Option<awman_time::DateTime<awman_time::Utc>> {
+@@ -607 +608 @@ pub(crate) async fn upsert_image_ref_record<C: ConnectionTrait>(
+-    let now = chrono::Utc::now().naive_utc();
++    let now = awman_time::Utc::now().naive_utc();
+@@ -649 +650 @@ async fn upsert_manifest_record<C: ConnectionTrait>(
+-    let now = chrono::Utc::now().naive_utc();
++    let now = awman_time::Utc::now().naive_utc();
+@@ -705 +706 @@ async fn upsert_config_record<C: ConnectionTrait>(
+-    let now = chrono::Utc::now().naive_utc();
++    let now = awman_time::Utc::now().naive_utc();
+@@ -737 +738 @@ async fn upsert_layer_record<C: ConnectionTrait>(
+-    let now = chrono::Utc::now().naive_utc();
++    let now = awman_time::Utc::now().naive_utc();
+@@ -804 +805 @@ async fn try_persist_fast_path(
+-    let now = chrono::Utc::now().naive_utc();
++    let now = awman_time::Utc::now().naive_utc();
+diff --git a/lib/logs/parser.rs b/lib/logs/parser.rs
+index dc2e3b4..aa78c45 100644
+--- a/lib/logs/parser.rs
++++ b/lib/logs/parser.rs
+@@ -15 +15 @@ use bytes::Bytes;
+-use chrono::{DateTime, Utc};
++use awman_time::{DateTime, Utc};
+@@ -350 +350 @@ mod tests {
+-    use chrono::TimeZone;
++    use awman_time::TimeZone;
+diff --git a/lib/logs/stream.rs b/lib/logs/stream.rs
+index 01bfa40..3aca4f8 100644
+--- a/lib/logs/stream.rs
++++ b/lib/logs/stream.rs
+@@ -12 +12 @@ use std::time::Duration;
+-use chrono::{DateTime, Utc};
++use awman_time::{DateTime, Utc};
+diff --git a/lib/logs/types.rs b/lib/logs/types.rs
+index 809c6ae..85ce665 100644
+--- a/lib/logs/types.rs
++++ b/lib/logs/types.rs
+@@ -5 +5 @@ use bytes::Bytes;
+-use chrono::{DateTime, Utc};
++use awman_time::{DateTime, Utc};
+diff --git a/lib/runtime/network_slot.rs b/lib/runtime/network_slot.rs
+index bbaf74f..39a4b31 100644
+--- a/lib/runtime/network_slot.rs
++++ b/lib/runtime/network_slot.rs
+@@ -171 +171 @@ mod tests {
+-        let now = chrono::Utc::now().naive_utc();
++        let now = awman_time::Utc::now().naive_utc();
+diff --git a/lib/runtime/spawn.rs b/lib/runtime/spawn.rs
+index 3b555aa..be9a59c 100644
+--- a/lib/runtime/spawn.rs
++++ b/lib/runtime/spawn.rs
+@@ -1698 +1698 @@ async fn ensure_named_volumes_inner(
+-        let now = chrono::Utc::now().naive_utc();
++        let now = awman_time::Utc::now().naive_utc();
+@@ -4421,2 +4421,2 @@ mod tests {
+-            created_at: Some(chrono::Utc::now().naive_utc()),
+-            updated_at: Some(chrono::Utc::now().naive_utc()),
++            created_at: Some(awman_time::Utc::now().naive_utc()),
++            updated_at: Some(awman_time::Utc::now().naive_utc()),
+@@ -5953,2 +5953,2 @@ mod tests {
+-            created_at: Set(Some(chrono::Utc::now().naive_utc())),
+-            updated_at: Set(Some(chrono::Utc::now().naive_utc())),
++            created_at: Set(Some(awman_time::Utc::now().naive_utc())),
++            updated_at: Set(Some(awman_time::Utc::now().naive_utc())),
+@@ -6013,2 +6013,2 @@ mod tests {
+-            created_at: Set(Some(chrono::Utc::now().naive_utc())),
+-            updated_at: Set(Some(chrono::Utc::now().naive_utc())),
++            created_at: Set(Some(awman_time::Utc::now().naive_utc())),
++            updated_at: Set(Some(awman_time::Utc::now().naive_utc())),
+diff --git a/lib/sandbox/fs.rs b/lib/sandbox/fs.rs
+index 3f6a462..22e0588 100644
+--- a/lib/sandbox/fs.rs
++++ b/lib/sandbox/fs.rs
+@@ -83 +83 @@ pub struct FsEntry {
+-    pub accessed: Option<chrono::DateTime<chrono::Utc>>,
++    pub accessed: Option<awman_time::DateTime<awman_time::Utc>>,
+@@ -86 +86 @@ pub struct FsEntry {
+-    pub modified: Option<chrono::DateTime<chrono::Utc>>,
++    pub modified: Option<awman_time::DateTime<awman_time::Utc>>,
+@@ -127 +127 @@ pub struct FsMetadata {
+-    pub accessed: Option<chrono::DateTime<chrono::Utc>>,
++    pub accessed: Option<awman_time::DateTime<awman_time::Utc>>,
+@@ -130 +130 @@ pub struct FsMetadata {
+-    pub modified: Option<chrono::DateTime<chrono::Utc>>,
++    pub modified: Option<awman_time::DateTime<awman_time::Utc>>,
+@@ -133 +133 @@ pub struct FsMetadata {
+-    pub created: Option<chrono::DateTime<chrono::Utc>>,
++    pub created: Option<awman_time::DateTime<awman_time::Utc>>,
+@@ -889,2 +889,2 @@ fn parse_kind(s: &str) -> FsEntryKind {
+-fn parse_time(ts: Option<i64>) -> Option<chrono::DateTime<chrono::Utc>> {
+-    ts.map(|t| chrono::DateTime::from_timestamp(t, 0).unwrap_or_default())
++fn parse_time(ts: Option<i64>) -> Option<awman_time::DateTime<awman_time::Utc>> {
++    ts.map(|t| awman_time::DateTime::from_timestamp(t, 0).unwrap_or_default())
+diff --git a/lib/sandbox/handle.rs b/lib/sandbox/handle.rs
+index 5054b8b..975cfd1 100644
+--- a/lib/sandbox/handle.rs
++++ b/lib/sandbox/handle.rs
+@@ -7,0 +8 @@
++use awman_time::NaiveDateTimeExt as _;
+@@ -373 +374 @@ impl SandboxHandle {
+-    pub fn created_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
++    pub fn created_at(&self) -> Option<awman_time::DateTime<awman_time::Utc>> {
+@@ -387 +388 @@ impl SandboxHandle {
+-    pub fn updated_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
++    pub fn updated_at(&self) -> Option<awman_time::DateTime<awman_time::Utc>> {
+@@ -891 +892 @@ impl SandboxHandle {
+-                    observed_at: chrono::Utc::now(),
++                    observed_at: awman_time::Utc::now(),
+@@ -1276 +1277 @@ mod tests {
+-                created_at: chrono::Utc::now(),
++                created_at: awman_time::Utc::now(),
+diff --git a/lib/sandbox/metrics.rs b/lib/sandbox/metrics.rs
+index 090ac46..c5c74be 100644
+--- a/lib/sandbox/metrics.rs
++++ b/lib/sandbox/metrics.rs
+@@ -12 +12 @@ use std::time::Duration;
+-use chrono::Utc;
++use awman_time::Utc;
+@@ -72 +72 @@ pub struct SandboxMetrics {
+-    pub timestamp: chrono::DateTime<chrono::Utc>,
++    pub timestamp: awman_time::DateTime<awman_time::Utc>,
+@@ -505 +505 @@ mod tests {
+-            timestamp: chrono::Utc::now(),
++            timestamp: awman_time::Utc::now(),
+diff --git a/lib/sandbox/mod.rs b/lib/sandbox/mod.rs
+index 1fa59e6..463701f 100644
+--- a/lib/sandbox/mod.rs
++++ b/lib/sandbox/mod.rs
+@@ -297 +297 @@ pub struct SandboxStopResult {
+-    pub observed_at: chrono::DateTime<chrono::Utc>,
++    pub observed_at: awman_time::DateTime<awman_time::Utc>,
+@@ -1659 +1659 @@ fn stop_result_from_exit_status(name: &str, status: ExitStatus) -> SandboxStopRe
+-        observed_at: chrono::Utc::now(),
++        observed_at: awman_time::Utc::now(),
+@@ -1670 +1670 @@ pub(super) fn ephemeral_cleanup_stop_result(name: &str) -> SandboxStopResult {
+-        observed_at: chrono::Utc::now(),
++        observed_at: awman_time::Utc::now(),
+diff --git a/lib/sandbox/modify.rs b/lib/sandbox/modify.rs
+index cc33bdd..c556d5f 100644
+--- a/lib/sandbox/modify.rs
++++ b/lib/sandbox/modify.rs
+@@ -1611 +1611 @@ async fn persist_config(
+-                        Expr::value(chrono::Utc::now().naive_utc()),
++                        Expr::value(awman_time::Utc::now().naive_utc()),
+diff --git a/lib/sandbox/reap.rs b/lib/sandbox/reap.rs
+index c23da6c..904abf1 100644
+--- a/lib/sandbox/reap.rs
++++ b/lib/sandbox/reap.rs
+@@ -1,0 +2 @@
++use awman_time::NaiveDateTimeExt as _;
+diff --git a/lib/sandbox/ssh.rs b/lib/sandbox/ssh.rs
+index bcd1d11..0b0a3fb 100644
+--- a/lib/sandbox/ssh.rs
++++ b/lib/sandbox/ssh.rs
+@@ -3375 +3375 @@ mod tests {
+-                        created_at: chrono::Utc::now(),
++                        created_at: awman_time::Utc::now(),
+diff --git a/lib/snapshot/api.rs b/lib/snapshot/api.rs
+index 750e913..9b9db04 100644
+--- a/lib/snapshot/api.rs
++++ b/lib/snapshot/api.rs
+@@ -94 +94 @@ pub struct SnapshotHandle {
+-    pub(crate) created_at: chrono::NaiveDateTime,
++    pub(crate) created_at: awman_time::NaiveDateTime,
+@@ -490 +490 @@ impl SnapshotHandle {
+-    pub fn created_at(&self) -> chrono::NaiveDateTime {
++    pub fn created_at(&self) -> awman_time::NaiveDateTime {
+diff --git a/lib/volume/fs.rs b/lib/volume/fs.rs
+index c8e0f41..9af2412 100644
+--- a/lib/volume/fs.rs
++++ b/lib/volume/fs.rs
+@@ -658 +658 @@ pub(crate) mod local {
+-    fn std_modified(meta: &Metadata) -> Option<chrono::DateTime<chrono::Utc>> {
++    fn std_modified(meta: &Metadata) -> Option<awman_time::DateTime<awman_time::Utc>> {
+@@ -662 +662 @@ pub(crate) mod local {
+-            .map(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, 0).unwrap_or_default())
++            .map(|d| awman_time::DateTime::from_timestamp(d.as_secs() as i64, 0).unwrap_or_default())
+@@ -665 +665 @@ pub(crate) mod local {
+-    fn std_accessed(meta: &Metadata) -> Option<chrono::DateTime<chrono::Utc>> {
++    fn std_accessed(meta: &Metadata) -> Option<awman_time::DateTime<awman_time::Utc>> {
+@@ -669 +669 @@ pub(crate) mod local {
+-            .map(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, 0).unwrap_or_default())
++            .map(|d| awman_time::DateTime::from_timestamp(d.as_secs() as i64, 0).unwrap_or_default())
+@@ -685 +685 @@ pub(crate) mod local {
+-    fn std_created(meta: &Metadata) -> Option<chrono::DateTime<chrono::Utc>> {
++    fn std_created(meta: &Metadata) -> Option<awman_time::DateTime<awman_time::Utc>> {
+@@ -689 +689 @@ pub(crate) mod local {
+-            .map(|d| chrono::DateTime::from_timestamp(d.as_secs() as i64, 0).unwrap_or_default())
++            .map(|d| awman_time::DateTime::from_timestamp(d.as_secs() as i64, 0).unwrap_or_default())
+diff --git a/lib/volume/mod.rs b/lib/volume/mod.rs
+index c62d11e..8239f53 100644
+--- a/lib/volume/mod.rs
++++ b/lib/volume/mod.rs
+@@ -14,0 +15 @@
++use awman_time::NaiveDateTimeExt as _;
+@@ -449 +450 @@ impl VolumeHandle {
+-    pub fn created_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
++    pub fn created_at(&self) -> Option<awman_time::DateTime<awman_time::Utc>> {
+@@ -614 +615 @@ pub(crate) async fn create_local(
+-    let now = chrono::Utc::now().naive_utc();
++    let now = awman_time::Utc::now().naive_utc();
+@@ -1027 +1028 @@ mod tests {
+-        let now = chrono::Utc::now();
++        let now = awman_time::Utc::now();
+@@ -1054 +1055 @@ mod tests {
+-        let now = chrono::Utc::now();
++        let now = awman_time::Utc::now();
+@@ -1140,2 +1141,2 @@ mod tests {
+-            created_at: Set(Some(chrono::Utc::now().naive_utc())),
+-            updated_at: Set(Some(chrono::Utc::now().naive_utc())),
++            created_at: Set(Some(awman_time::Utc::now().naive_utc())),
++            updated_at: Set(Some(awman_time::Utc::now().naive_utc())),
+diff --git a/tests/log_registry_e2e.rs b/tests/log_registry_e2e.rs
+index c1eb738..cf69053 100644
+--- a/tests/log_registry_e2e.rs
++++ b/tests/log_registry_e2e.rs
+@@ -107 +107 @@ async fn registry_follow_catches_live_writes() {
+-    let cutoff = chrono::Utc::now();
++    let cutoff = awman_time::Utc::now();
+diff --git a/tests/log_stream.rs b/tests/log_stream.rs
+index 9506ffe..14f4568 100644
+--- a/tests/log_stream.rs
++++ b/tests/log_stream.rs
+@@ -58,2 +58,2 @@ fn jsonl(ts: &str, source: &str, data: &str, id: u64) -> String {
+-fn ts(s: &str) -> chrono::DateTime<chrono::Utc> {
+-    chrono::DateTime::parse_from_rfc3339(s)
++fn ts(s: &str) -> awman_time::DateTime<awman_time::Utc> {
++    awman_time::DateTime::parse_from_rfc3339(s)
+@@ -61 +61 @@ fn ts(s: &str) -> chrono::DateTime<chrono::Utc> {
+-        .with_timezone(&chrono::Utc)
++        .with_timezone(&awman_time::Utc)
+diff --git a/tests/log_stream_e2e.rs b/tests/log_stream_e2e.rs
+index 9013f13..2610eac 100644
+--- a/tests/log_stream_e2e.rs
++++ b/tests/log_stream_e2e.rs
+@@ -99 +99 @@ async fn log_stream_follow_catches_live_writes() {
+-    let cutoff = chrono::Utc::now();
++    let cutoff = awman_time::Utc::now();

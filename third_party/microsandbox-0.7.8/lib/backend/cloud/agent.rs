@@ -290,7 +290,7 @@ mod tests {
                 crate::backend::SandboxCloudState {
                     id: id.to_owned(),
                     org_id: "test-org".to_owned(),
-                    created_at: chrono::Utc::now(),
+                    created_at: awman_time::Utc::now(),
                 },
                 "reused-name".to_owned(),
                 crate::sandbox::SandboxConfig::default(),

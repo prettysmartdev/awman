@@ -1,6 +1,6 @@
 use super::*;
 use crate::manifest::{self, Manifest};
-use chrono::NaiveDate;
+use awman_time::NaiveDate;
 use std::collections::BTreeMap;
 pub fn manifest() -> Manifest {
     manifest::parse(include_bytes!("../../../ci/gates.toml")).unwrap()
@@ -816,5 +816,73 @@ fn release_verify_credits_each_shard_to_its_own_producer_across_attempts() {
     assert!(producer_job(&[running], title, 0, 42, 1, 2).is_err());
     for conclusion in ["skipped", "cancelled", "timed_out"] {
         assert!(producer_job(&[job(10, 0, 1, conclusion)], title, 0, 42, 1, 1).is_err());
+    }
+}
+#[test]
+fn hosted_soak_gets_only_its_explicitly_required_network_resources() {
+    let m = manifest();
+    let p = plan::create(&m, "nightly", request("workflow_dispatch", &[]), today()).unwrap();
+    let public = p
+        .tests
+        .iter()
+        .find(|t| t.suites.split(',').any(|s| s == "soak-public-registry"))
+        .unwrap();
+    assert!(public
+        .host_resources
+        .split(',')
+        .any(|r| r == "public-network"));
+    let private = p
+        .tests
+        .iter()
+        .find(|t| t.suites.split(',').any(|s| s == "soak-private-registry"))
+        .unwrap();
+    assert_eq!(private.host_resources, "public-network");
+    for cell in p
+        .tests
+        .iter()
+        .filter(|t| t.tier == "unit" || t.tier == "component")
+    {
+        assert!(!cell.host_resources.contains("public-network"));
+    }
+}
+
+#[test]
+fn stress_archives_get_independent_build_digests_across_the_workflow_call() {
+    let outputs: BTreeMap<_, _> = render::workflows::outputs(&manifest())
+        .unwrap()
+        .into_iter()
+        .collect();
+    let ci: serde_yaml::Value = serde_yaml::from_str(&outputs[".github/workflows/ci.yml"]).unwrap();
+    let nightly: serde_yaml::Value =
+        serde_yaml::from_str(&outputs[".github/workflows/nightly.yml"]).unwrap();
+    let verifier = nightly["jobs"]["flake-repeat"]["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Verify the downloaded archive"))
+        .unwrap();
+    for (name, env) in [
+        ("archive", "ARCHIVE_SHA256"),
+        ("expected", "EXPECTED_SHA256"),
+        ("binary", "BINARY_SHA256"),
+    ] {
+        let key = format!("{name}_sha256");
+        let exported = format!("linux_x64_default_{key}");
+        assert_eq!(
+            ci["jobs"]["build-linux-x64-default"]["outputs"][&key].as_str(),
+            Some(format!("${{{{ steps.digests.outputs.{key} }}}}").as_str())
+        );
+        assert_eq!(
+            ci["on"]["workflow_call"]["outputs"][&exported]["value"].as_str(),
+            Some(format!("${{{{ jobs.build-linux-x64-default.outputs.{key} }}}}").as_str())
+        );
+        assert_eq!(
+            verifier["env"][env].as_str(),
+            Some(format!("${{{{ needs.full.outputs.{exported} }}}}").as_str())
+        );
+        assert!(verifier["run"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--expect \"{name}=${env}\"")));
     }
 }

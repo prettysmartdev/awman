@@ -3372,7 +3372,7 @@ mod tests {
                     crate::backend::SandboxCloudState {
                         id: "test-sandbox".into(),
                         org_id: "test-org".into(),
-                        created_at: chrono::Utc::now(),
+                        created_at: awman_time::Utc::now(),
                     },
                     "cloud-timeout".into(),
                     crate::SandboxConfig::default(),

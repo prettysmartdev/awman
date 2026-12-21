@@ -1,7 +1,7 @@
 //! JSON messages shared by work servers and workers.
 use crate::secret::{CommandSecrets, CommandSecretsInvalid, SecretString};
 use crate::{Affinity, ContextChanges, ItemContext, ItemWorkflowContext, WorkflowContextResult};
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -690,7 +690,7 @@ mod exec_tests {
         let lease = Lease {
             id: "lease".into(),
             epoch: 1,
-            expires_at: chrono::Utc::now(),
+            expires_at: awman_time::Utc::now(),
             item: item.clone(),
             terminal: false,
             remote_input: false,

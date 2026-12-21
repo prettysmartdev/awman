@@ -211,12 +211,15 @@ fn session_credential_clone_fetch_ls_remote_and_push_leave_no_secret_in_argv_env
 }
 
 /// While a session clone is in flight (the server holds the request that
-/// follows authentication), no process of this user carries the token in its
-/// command line or environment. Linux reads `/proc`, the same data `ps`
-/// shows.
+/// follows authentication), no process in this test's tree carries the token
+/// in its command line or environment. Linux reads `/proc`, the same data
+/// `ps` shows; unrelated runner services may have protected environments.
 #[cfg(target_os = "linux")]
 #[test]
 fn running_git_and_helper_processes_carry_no_secret_in_argv_or_environment() {
+    use awman::engine::git::transport::CredentialHelper;
+    use std::os::unix::fs::MetadataExt;
+
     // Leave four seconds of the 20-second component tier budget for panic
     // diagnostics, cancellation, worker join and sandbox teardown.
     let readiness = DeadlineBudget::new(Duration::from_secs(16));
@@ -242,9 +245,9 @@ fn running_git_and_helper_processes_carry_no_secret_in_argv_or_environment() {
     let url = http.url("origin.git");
     let g = engine_with_stale_global_helper(&s);
     let sockets = server(&s);
-    let transport = HostGitTransport::user(CredentialSource::Helper(Arc::new(
-        sockets.ticket(spec(TOKEN), CredentialScope::for_http_url(&url).unwrap()),
-    )));
+    let ticket = sockets.ticket(spec(TOKEN), CredentialScope::for_http_url(&url).unwrap());
+    let nonce = nonce_of(&ticket.git_config_args());
+    let transport = HostGitTransport::user(CredentialSource::Helper(Arc::new(ticket)));
     let cancel = CancellationToken::new();
     let clone = s.work().join("clone");
     let worker = {
@@ -281,6 +284,7 @@ fn running_git_and_helper_processes_carry_no_secret_in_argv_or_environment() {
         },
     );
     let mut saw_session_git = false;
+    let uid = std::fs::metadata("/proc/self").unwrap().uid();
     for entry in std::fs::read_dir("/proc").unwrap().flatten() {
         let pid = entry.path();
         if !pid
@@ -290,20 +294,287 @@ fn running_git_and_helper_processes_carry_no_secret_in_argv_or_environment() {
         {
             continue;
         }
-        let read = |name: &str| std::fs::read(pid.join(name)).unwrap_or_default();
-        let cmdline = String::from_utf8_lossy(&read("cmdline")).replace('\0', " ");
-        let environ = String::from_utf8_lossy(&read("environ")).replace('\0', " ");
-        assert_clean(&cmdline, "a process command line");
-        assert_clean(&environ, "a process environment");
-        if cmdline.contains("__git-credential-helper") {
+        // Inspect this user's processes, retaining read failures for live
+        // owned processes as failures rather than fabricating an empty env.
+        let owner = match std::fs::metadata(&pid) {
+            Ok(metadata) => metadata.uid(),
+            Err(error) if process_gone(&error) => continue,
+            Err(error) => panic!("inspect {}: {error}", pid.display()),
+        };
+        if owner != uid {
+            continue;
+        }
+        let process_id = pid.file_name().unwrap().to_str().unwrap().parse().unwrap();
+        if !process_belongs_to_test(process_id, std::process::id(), |process_id| {
+            std::fs::read(format!("/proc/{process_id}/stat"))
+        })
+        .unwrap_or_else(|error| panic!("inspect ancestry of {}: {error}", pid.display()))
+        {
+            continue;
+        }
+        let Some(exposure) = process_exposure(|name| std::fs::read(pid.join(name)))
+            .unwrap_or_else(|error| panic!("inspect {}: {error}", pid.display()))
+        else {
+            continue;
+        };
+        assert_clean(&exposure.argv.join(" "), "a process command line");
+        assert_clean(&exposure.environment, "a process environment");
+        // A nonce scopes the assertion to this session. The held Git command
+        // stays alive; short-lived helpers and concurrent sessions do not.
+        if exposure.is_session_git(&nonce) {
             saw_session_git = true;
-            assert!(environ.contains(GIT_CREDENTIAL_SOCKET_ENV), "{cmdline}");
+            assert!(
+                exposure.environment.split('\0').any(|entry| entry
+                    == format!("{GIT_CREDENTIAL_SOCKET_ENV}={}", sockets.path().display())),
+                "the held session Git process lacks its credential socket"
+            );
         }
     }
     assert!(saw_session_git, "the session's Git process was running");
     cancel.cancel();
     let result = worker.join().unwrap();
     assert!(result.is_err());
+}
+
+#[cfg(target_os = "linux")]
+struct ProcessExposure {
+    argv: Vec<String>,
+    environment: String,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcessExposure {
+    fn is_session_git(&self, nonce: &str) -> bool {
+        self.argv
+            .first()
+            .is_some_and(|arg| Path::new(arg).file_name().is_some_and(|name| name == "git"))
+            && self
+                .argv
+                .iter()
+                .any(|arg| arg.contains("__git-credential-helper") && arg.contains(nonce))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_gone(error: &std::io::Error) -> bool {
+    // ESRCH also means the task disappeared during a /proc read.
+    error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(3)
+}
+
+/// Establish ownership before reading protected environment data. In
+/// particular, sharing the runner UID does not make a service our child.
+#[cfg(target_os = "linux")]
+fn process_belongs_to_test(
+    mut pid: u32,
+    test_pid: u32,
+    mut stat: impl FnMut(u32) -> std::io::Result<Vec<u8>>,
+) -> std::io::Result<bool> {
+    let mut seen = std::collections::BTreeSet::new();
+    while pid != 0 {
+        if pid == test_pid {
+            return Ok(true);
+        }
+        if !seen.insert(pid) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "cyclic process ancestry",
+            ));
+        }
+        let bytes = match stat(pid) {
+            Ok(bytes) => bytes,
+            Err(error) if process_gone(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        pid = String::from_utf8_lossy(&bytes)
+            .rsplit_once(") ")
+            .and_then(|(_, fields)| fields.split_whitespace().nth(1))
+            .and_then(|parent| parent.parse().ok())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "missing process parent")
+            })?;
+    }
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_sampling_scopes_protected_reads_to_owned_processes() {
+    let parent = |pid| {
+        let parent = match pid {
+            20 => 10, // Test -> Git -> remote helper.
+            30 => 20,
+            970 => 1, // Same-UID runner service, with a protected environment.
+            1 => 0,
+            _ => return Err(std::io::ErrorKind::PermissionDenied.into()),
+        };
+        Ok(format!("{pid} (process (name)) S {parent} 0").into_bytes())
+    };
+    for pid in [10, 20, 30] {
+        assert!(process_belongs_to_test(pid, 10, parent).unwrap());
+    }
+    assert!(!process_belongs_to_test(970, 10, parent).unwrap());
+    assert!(process_belongs_to_test(99, 10, parent).is_err());
+    assert!(process_belongs_to_test(30, 10, |_| Ok(b"malformed".to_vec())).is_err());
+    assert!(process_belongs_to_test(30, 10, |_| Ok(b"30 (cycle) S 30".to_vec())).is_err());
+    assert!(
+        !process_belongs_to_test(30, 10, |_| { Err(std::io::ErrorKind::NotFound.into()) }).unwrap()
+    );
+    // Ownership does not permit ignoring unreadable environment data.
+    assert!(process_exposure(|_| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+}
+
+/// `/proc` files are separate reads. A helper may exit after cmdline and
+/// become a zombie with empty environ; a reused PID names a different task.
+/// Only a live, same-start-time observation proves an exposure snapshot.
+#[cfg(target_os = "linux")]
+fn process_exposure(
+    mut read: impl FnMut(&str) -> std::io::Result<Vec<u8>>,
+) -> std::io::Result<Option<ProcessExposure>> {
+    fn identity(bytes: &[u8]) -> std::io::Result<(u8, u64)> {
+        let text = String::from_utf8_lossy(bytes);
+        let (_, fields) = text.rsplit_once(") ").ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "malformed process stat")
+        })?;
+        let fields = fields.split_whitespace().collect::<Vec<_>>();
+        let state = fields.first().filter(|field| field.len() == 1);
+        let start = fields.get(19).and_then(|field| field.parse::<u64>().ok());
+        match (state, start) {
+            (Some(state), Some(start)) => Ok((state.as_bytes()[0], start)),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "missing process state/start time",
+            )),
+        }
+    }
+    let result = (|| {
+        let before = identity(&read("stat")?)?;
+        if matches!(before.0, b'Z' | b'X' | b'x') {
+            return Ok(None);
+        }
+        let cmdline = read("cmdline")?;
+        // Even an observation that later exits must not hide captured secrets.
+        assert_clean(&String::from_utf8_lossy(&cmdline), "a process command line");
+        let environment = read("environ")?;
+        assert_clean(
+            &String::from_utf8_lossy(&environment),
+            "a process environment",
+        );
+        let after = identity(&read("stat")?)?;
+        if before.1 != after.1 || matches!(after.0, b'Z' | b'X' | b'x') {
+            return Ok(None);
+        }
+        Ok(Some(ProcessExposure {
+            argv: String::from_utf8_lossy(&cmdline)
+                .split('\0')
+                .filter(|arg| !arg.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            environment: String::from_utf8_lossy(&environment).into_owned(),
+        }))
+    })();
+    match result {
+        Err(error) if process_gone(&error) => Ok(None),
+        other => other,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_sampling_rejects_exited_or_reused_tasks_without_hiding_live_empty_environments() {
+    fn stat(state: &str, start: u64) -> Vec<u8> {
+        format!(
+            "123 (a helper (with parentheses)) {state} {} {start}",
+            ["0"; 18].join(" ")
+        )
+        .into_bytes()
+    }
+    let sample = |after: Vec<u8>| {
+        let mut reads = [
+            ("stat", stat("S", 10)),
+            (
+                "cmdline",
+                b"awman\0__git-credential-helper\0nonce\0get\0".to_vec(),
+            ),
+            ("environ", Vec::new()),
+            ("stat", after),
+        ]
+        .into_iter();
+        process_exposure(|name| {
+            let (expected, value) = reads.next().unwrap();
+            assert_eq!(name, expected);
+            Ok(value)
+        })
+        .unwrap()
+    };
+    assert!(sample(stat("Z", 10)).is_none());
+    assert!(sample(stat("S", 11)).is_none());
+    let live = sample(stat("S", 10)).expect("a live empty env must remain observable");
+    assert!(live.environment.is_empty());
+    let mut read_index = 0;
+    let gone = process_exposure(|_| {
+        read_index += 1;
+        match read_index {
+            1 => Ok(stat("S", 10)),
+            2 => Ok(b"helper\0".to_vec()),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        }
+    })
+    .unwrap();
+    assert!(gone.is_none());
+    assert!(process_exposure(|_| Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_sampling_checks_captured_secrets_even_when_the_helper_exits() {
+    for secret_in_environment in [false, true] {
+        let stat =
+            |state: &str| format!("123 (helper) {state} {} 10", ["0"; 18].join(" ")).into_bytes();
+        let mut reads = [
+            stat("S"),
+            if secret_in_environment {
+                b"awman\0__git-credential-helper\0nonce\0".to_vec()
+            } else {
+                format!("awman\0{TOKEN}\0").into_bytes()
+            },
+            if secret_in_environment {
+                format!("SECRET={TOKEN}\0").into_bytes()
+            } else {
+                Vec::new()
+            },
+            stat("Z"),
+        ]
+        .into_iter();
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            process_exposure(|_| Ok(reads.next().unwrap()))
+        }));
+        assert!(
+            failure.is_err(),
+            "a captured secret cannot be discarded with an exited process"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn session_process_detection_requires_held_git_and_its_own_nonce() {
+    let nonce = "this-session-nonce";
+    let config = format!("credential.helper=!awman __git-credential-helper {nonce}");
+    let mut process = ProcessExposure {
+        argv: vec!["/usr/bin/git".into(), "-c".into(), config],
+        environment: String::new(),
+    };
+    assert!(process.is_session_git(nonce));
+    assert!(!process.is_session_git("other-session-nonce"));
+    process.argv = vec![
+        "awman".into(),
+        "__git-credential-helper".into(),
+        nonce.into(),
+    ];
+    assert!(
+        !process.is_session_git(nonce),
+        "an exiting helper is not the held Git command"
+    );
 }
 
 struct CloneWorker<T = Result<(), EngineError>> {

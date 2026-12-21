@@ -33,7 +33,7 @@ async fn client_counts_empty_event_acknowledgements_and_duplicate_posts_are_idem
     server
         .enqueue(
             awman_wsp::conformance::work_item("events"),
-            chrono::Utc::now(),
+            awman_time::Utc::now(),
         )
         .unwrap();
     let lease = client.claim(Some("events"), 0).await.unwrap().unwrap();

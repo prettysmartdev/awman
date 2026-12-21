@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::data::worker::{LeaseHost, LeaseRecord, LeaseState};
@@ -90,7 +90,7 @@ pub struct QueueRow {
     #[serde(default)]
     pub priority: i32,
     #[serde(with = "crate::data::wire::timestamp")]
-    pub enqueued_at: chrono::DateTime<chrono::Utc>,
+    pub enqueued_at: awman_time::DateTime<awman_time::Utc>,
     pub age_ms: u64,
     /// The server assigned it to this worker (or its owner).
     #[serde(default)]
@@ -100,7 +100,7 @@ impl QueueRow {
     pub fn from_wsp(
         server: &str,
         item: awman_wsp::QueueItem,
-        now: chrono::DateTime<chrono::Utc>,
+        now: awman_time::DateTime<awman_time::Utc>,
     ) -> Self {
         Self {
             body: item.body,

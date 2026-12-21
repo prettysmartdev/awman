@@ -310,7 +310,7 @@ fn load_file(file: &Path, bytes: &[u8], ledger: &mut Ledger, by_id: &mut BTreeMa
                 || obj
                     .get("at")
                     .and_then(Value::as_str)
-                    .is_none_or(|at| chrono::DateTime::parse_from_rfc3339(at).is_err())
+                    .is_none_or(|at| awman_time::DateTime::parse_from_rfc3339(at).is_err())
             {
                 damaged(
                     ledger,

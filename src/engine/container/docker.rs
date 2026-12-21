@@ -90,13 +90,14 @@ fn parse_agent_listing(
             if id.is_empty() || name.is_empty() || !seen.insert(id.to_string()) {
                 return None;
             }
-            let started_at = chrono::DateTime::parse_from_str(created, "%Y-%m-%d %H:%M:%S %z %Z")
-                .map(|dt| dt.with_timezone(&chrono::Utc))
-                .unwrap_or_else(|error| {
-                    tracing::warn!(container_id = id, created_at = created, %error,
+            let started_at =
+                awman_time::DateTime::parse_from_str(created, "%Y-%m-%d %H:%M:%S %z %Z")
+                    .map(|dt| dt.with_timezone(&awman_time::Utc))
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(container_id = id, created_at = created, %error,
                         "invalid Docker creation timestamp; using observation time");
-                    chrono::Utc::now()
-                });
+                        awman_time::Utc::now()
+                    });
             Some(AgentHandle {
                 id: id.to_string(),
                 image_tag: image_tag.to_string(),
@@ -817,7 +818,7 @@ impl AgentInstance for AttachInstance {
         self: Box<Self>,
         mut frontend: Box<dyn crate::engine::agent_runtime::frontend::AgentFrontend>,
     ) -> Result<AgentExecution, EngineError> {
-        let started_at = chrono::Utc::now();
+        let started_at = awman_time::Utc::now();
         let handle = self.handle.clone();
 
         frontend.report_status(
@@ -869,7 +870,7 @@ fn spawn_pty_bridged_attach(
     cli: ContainerCli,
     io: crate::engine::agent_runtime::frontend::AgentIo,
     argv: Vec<String>,
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: awman_time::DateTime<awman_time::Utc>,
     handle: crate::data::session::AgentHandle,
     bridge_cfg: crate::engine::container::io_bridge::BridgeConfig,
 ) -> Result<AgentExecution, EngineError> {
@@ -926,7 +927,7 @@ fn spawn_piped_attach(
     cli: ContainerCli,
     io: crate::engine::agent_runtime::frontend::AgentIo,
     argv: Vec<String>,
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: awman_time::DateTime<awman_time::Utc>,
     handle: crate::data::session::AgentHandle,
     bridge_cfg: crate::engine::container::io_bridge::BridgeConfig,
 ) -> Result<AgentExecution, EngineError> {
@@ -981,7 +982,7 @@ struct AttachExecution {
     stdin_injector: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     /// PID of the local `docker attach` client, captured at spawn.
     child_pid: Option<u32>,
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: awman_time::DateTime<awman_time::Utc>,
     output_tail: std::sync::Arc<crate::engine::agent_runtime::OutputTail>,
 }
 
@@ -1020,7 +1021,7 @@ impl ExecutionBackend for AttachExecution {
                 exit_code,
                 signal: None,
                 started_at: self.started_at,
-                ended_at: chrono::Utc::now(),
+                ended_at: awman_time::Utc::now(),
             });
         }
 
@@ -1048,7 +1049,7 @@ impl ExecutionBackend for AttachExecution {
             exit_code,
             signal,
             started_at: self.started_at,
-            ended_at: chrono::Utc::now(),
+            ended_at: awman_time::Utc::now(),
         })
     }
 
@@ -1502,7 +1503,7 @@ mod stats_tests {
             id: "c1".into(),
             name: "awman-test".into(),
             image_tag: "test".into(),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         };
         for line in [
             "awman-test|--|--",

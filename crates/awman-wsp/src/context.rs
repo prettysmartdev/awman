@@ -1,5 +1,5 @@
 //! Optional context snapshots and workflow artifacts for WSP v1.
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 /// `WorkItem.context`. Strict: the worker must act on it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
