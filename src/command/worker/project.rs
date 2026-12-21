@@ -110,6 +110,8 @@ impl AdmittedProjectJob {
         let crate::engine::container::options::ResolvedContainerOptions {
             // Validated below: the sealed plan, image and every host mount.
             project_workspace: _,
+            // Refused below unless empty until admitted workers support them.
+            workspace_exclusions,
             // A project launch takes its Git views from the sealed plan;
             // `validate_project_workspace` refuses any other (WI 0148).
             protected_git: _,
@@ -180,6 +182,11 @@ impl AdmittedProjectJob {
             startup_grace: _,
             full_transcript: _,
         } = options;
+        if !workspace_exclusions.is_empty() {
+            return Err(refused(
+                "workspace exclusions are not yet supported for admitted project jobs",
+            ));
+        }
         // A credential-refresh lease delivers live credentials.
         if lease_factory.is_some() || !private_git.is_empty() {
             return Err(refused("unsealed credential delivery is unsupported"));
@@ -439,9 +446,7 @@ pub fn admit(
         None,
     )?;
     snapshot.capture_delivery_sources(seed.env())?;
-    let overlays = session
-        .effective_config()
-        .collected_overlays(Vec::new(), None, None)?;
+    let overlays = session.collected_overlays(Vec::new(), None, None)?;
     let mut mounts = crate::engine::container::options::project_mounts(&plan);
     let (context_mounts, _) = LaunchPolicy::for_session(&session)
         .with_git(&engines.git_engine)

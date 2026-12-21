@@ -14,3 +14,4 @@ mod network;
 mod soak;
 mod strategy;
 mod upgrade;
+mod workspace_exclusions;

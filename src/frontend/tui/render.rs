@@ -262,9 +262,10 @@ pub fn render_frame(app: &mut App, frame: &mut Frame) {
     if let Some(highlight) = app.projects.highlight {
         frame.render_widget(
             Paragraph::new(
-                app.projects.error.clone().unwrap_or_else(|| {
-                    projects::selection_help(&app.projects.projection, highlight)
-                }),
+                app.projects
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| projects::selection_help(&app.projects, highlight)),
             )
             .style(Style::default().fg(Color::Yellow)),
             chunks[4],

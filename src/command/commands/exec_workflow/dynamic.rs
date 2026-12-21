@@ -881,7 +881,6 @@ impl ExecWorkflowCommand {
         }];
         if project_plan.is_some() {
             let configured = leader_session
-                .effective_config()
                 .collected_overlays(Vec::new(), None, None)?
                 .context_overlays;
             leader_context_specs.extend(configured.into_iter().filter(|spec| {
@@ -1472,6 +1471,7 @@ impl ExecWorkflowCommand {
         let mut run_opts = AgentRunOptions {
             command_secrets: self.engines.command_secrets(),
             directory_overlays: collected.directories,
+            overlay_declarations: collected.declarations,
             include_all_skills: collected.include_all_skills,
             named_skills: collected.named_skills,
             env_passthrough: (!collected.env_passthrough.is_empty())
@@ -1564,7 +1564,11 @@ impl ExecWorkflowCommand {
                 ),
                 run_opts,
                 session: session.clone(),
-                launch_engine: self.engines.agent_engine.clone(),
+                launch_engine: Arc::new(
+                    (*self.engines.agent_engine)
+                        .clone()
+                        .with_workspace_exclusion_session(self.session.clone()),
+                ),
                 credentials,
                 policy: prepared.policy,
                 step: None,

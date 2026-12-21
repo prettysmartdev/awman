@@ -250,9 +250,7 @@ pub(crate) async fn create_new_spec(
             .map_err(|e| report(frontend, LABEL, e))?;
     }
 
-    let collected = session
-        .effective_config()
-        .collected_overlays(Vec::new(), None, None)?;
+    let collected = session.collected_overlays(Vec::new(), None, None)?;
     crate::command::commands::launch_policy::report_docker_requests(&collected.docker, frontend);
     // Agent and named-project admission (bindings, trust, plan, leases):
     // none depends on the answers below, so a refusal comes before any
@@ -266,8 +264,8 @@ pub(crate) async fn create_new_spec(
             label: LABEL,
             agent: &None,
             other_guest_paths: crate::command::commands::launch_policy::overlay_guest_paths(
-                &collected,
-            ),
+                &session, &collected,
+            )?,
             modes,
             writes_workspace: matches!(target, WorkItemCreationTarget::Local { .. }),
         },
@@ -617,9 +615,7 @@ pub async fn run_remote_spec_edit_with_overlays(
         })
         .await?
     };
-    let mut collected = session
-        .effective_config()
-        .collected_overlays(overlays, None, None)?;
+    let mut collected = session.collected_overlays(overlays, None, None)?;
     let seed = match &mode {
         DraftSyncMode::Update { issue } => &issue.body,
         DraftSyncMode::Create { .. } => &seed,

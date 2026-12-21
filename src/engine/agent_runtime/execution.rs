@@ -476,6 +476,13 @@ pub(crate) trait ExecutionBackend: Send {
         Ok(false)
     }
 
+    /// Identity of the workspace exclusion plans this agent was created
+    /// with (`data::workspace::workspace_exclusion_identity`); `None` when
+    /// it has none. Backends that enforce exclusions override this.
+    fn workspace_exclusion_identity(&self) -> Option<String> {
+        None
+    }
+
     fn try_inject_stdin(&self, _bytes: &[u8]) -> Result<bool, EngineError> {
         Ok(false)
     }
@@ -668,8 +675,47 @@ impl AgentExecution {
     /// is delivered. Unsupported transports fall back without a warning.
     pub fn prepare_workflow_reuse(&self) -> Result<bool, EngineError> {
         match &self.inner {
-            ExecutionState::Running(backend) => backend.prepare_workflow_reuse(),
+            ExecutionState::Running(backend) => {
+                // Without the next step's plans nothing shows they still
+                // match, so an agent that enforces exclusions is not reused.
+                if backend.workspace_exclusion_identity().is_some() {
+                    return Ok(false);
+                }
+                backend.prepare_workflow_reuse()
+            }
             _ => Ok(false),
+        }
+    }
+
+    /// [`Self::prepare_workflow_reuse`] for a next step whose resolved
+    /// workspace exclusion plans are `incoming` (empty when no rule
+    /// applies). The running agent is reused only when it was created with
+    /// exactly these plans, the empty set included in either direction, and
+    /// its excluded host paths are unchanged. Otherwise this is `Ok(false)`
+    /// and the caller launches a fresh agent, so an old container never
+    /// outlives a changed rule.
+    pub fn prepare_workflow_reuse_with_exclusions(
+        &self,
+        incoming: &[crate::data::workspace::WorkspaceExclusionPlan],
+    ) -> Result<bool, EngineError> {
+        match &self.inner {
+            ExecutionState::Running(backend) => {
+                if backend.workspace_exclusion_identity()
+                    != crate::data::workspace::workspace_exclusion_identity(incoming)
+                {
+                    return Ok(false);
+                }
+                backend.prepare_workflow_reuse()
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Identity of the workspace exclusion plans the running agent enforces.
+    pub fn workspace_exclusion_identity(&self) -> Option<String> {
+        match &self.inner {
+            ExecutionState::Running(backend) => backend.workspace_exclusion_identity(),
+            _ => None,
         }
     }
 

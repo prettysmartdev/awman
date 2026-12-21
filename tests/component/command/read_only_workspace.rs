@@ -721,3 +721,6 @@ mod protected_git;
 
 #[path = "protected_git_lifecycle.rs"]
 mod protected_git_lifecycle;
+
+#[path = "workspace_exclusions.rs"]
+mod workspace_exclusions;

@@ -24,6 +24,7 @@ pub(crate) fn preflight_project_workflow(
     workflow: &Workflow,
     session: &Session,
     cli_typed: &[TypedOverlay],
+    caller_source: crate::data::config::overlays::OverlaySource,
 ) -> Result<(), CommandError> {
     if session.project_membership().is_some() && session.project().is_none() {
         return Err(CommandError::ProjectPlanMissing);
@@ -39,7 +40,10 @@ pub(crate) fn preflight_project_workflow(
             reason: e.reason,
         })?;
     let policy = LaunchPolicy::for_session(session);
-    let config = session.effective_config();
+    let deferred_directories = !session
+        .workspace_exclusion_declarations()
+        .map_err(crate::data::error::DataError::from)?
+        .is_empty();
     // Same order as `Workflow::repo_scopes`: steps, setup, teardown.
     let step_lists = workflow
         .steps
@@ -51,9 +55,10 @@ pub(crate) fn preflight_project_workflow(
         .zip(workflow.repo_scopes().into_iter().map(Some))
         .chain(std::iter::once((None, None)));
     for (step_overlays, scope) in step_lists {
-        let collected = config
-            .collected_overlays(
+        let collected = session
+            .collected_overlays_from(
                 cli_typed.to_vec(),
+                caller_source,
                 workflow.overlays.as_deref(),
                 step_overlays.flatten(),
             )
@@ -65,7 +70,13 @@ pub(crate) fn preflight_project_workflow(
             })?;
         policy.require_context_scopes(&collected.context_overlays)?;
         if let (Some(scope), Some(pin)) = (scope, session.project()) {
-            reject_overlays_into_omitted(pin, &scope, &collected, session.working_dir())?;
+            let mut checked = collected.clone();
+            if deferred_directories {
+                // The actual checkout must resolve exclusions before dir()
+                // aliases are inspected. ssh() keeps its independent grant.
+                checked.directories.clear();
+            }
+            reject_overlays_into_omitted(pin, &scope, &checked, session.working_dir())?;
             reject_shared_repo_context(session, pin, &scope, &collected)?;
         }
     }
@@ -136,7 +147,7 @@ fn reject_shared_repo_context(
 /// layer) of an entry with `repos` may not overlap the source root of a
 /// binding that entry does not mount. The engine checks the final mount union
 /// (run checkouts and Git directories included) again before each create.
-fn reject_overlays_into_omitted(
+pub(super) fn reject_overlays_into_omitted(
     pin: &crate::data::project::ProjectPin,
     scope: &crate::data::workflow_definition::RepoScopeRef<'_>,
     collected: &crate::data::config::overlays::CollectedOverlays,

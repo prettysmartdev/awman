@@ -342,6 +342,8 @@ impl ContainerBackend for AppleBackend {
         options.require_protected_git_view(self.protected_git_view(), self.name())?;
         // Apple's --tmpfs accepts a destination, rather than Docker's
         // destination:options syntax. See apple/container docs/volumes.md.
+        self.capabilities()
+            .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         options.tmpfs_bare_paths = true;
         if options.host_env.is_none() {
             options.host_env = self.env.clone();
@@ -625,6 +627,8 @@ impl ContainerBackend for AppleBackend {
                 operation: "docker()",
             });
         }
+        self.capabilities()
+            .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         options.tmpfs_bare_paths = true;
         if options.host_env.is_none() {
             options.host_env = self.env.clone();

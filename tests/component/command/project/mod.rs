@@ -11,6 +11,7 @@ mod prompt;
 mod remote;
 mod setup;
 mod workflow;
+mod workspace_exclusions;
 mod worktrees;
 // WI 0118 follow-up journeys.
 mod admission;

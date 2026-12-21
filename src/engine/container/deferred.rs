@@ -103,6 +103,8 @@ impl ContainerBackend for DeferredBackend {
         &self,
         options: ResolvedContainerOptions,
     ) -> Result<Box<dyn AgentInstance>, EngineError> {
+        self.capabilities()
+            .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         self.get()?.build(options)
     }
     fn attach(&self, handle: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
@@ -148,6 +150,8 @@ impl ContainerBackend for DeferredBackend {
         options: ResolvedContainerOptions,
         request: &crate::engine::container::background::BackgroundLaunchRequest<'_>,
     ) -> Result<String, EngineError> {
+        self.capabilities()
+            .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         self.get()?.start_project_background(options, request)
     }
     fn remove_agent(&self, id: &str) -> Result<(), EngineError> {

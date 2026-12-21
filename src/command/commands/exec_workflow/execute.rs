@@ -19,7 +19,7 @@ impl Command for ExecWorkflowCommand {
         mut self,
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
-        let collected = self.session.effective_config().collected_overlays_from(
+        let collected = self.session.collected_overlays_from(
             LaunchPolicy::parse_overlay_flags(&self.flags.overlay)?,
             self.flags.overlay_source,
             None,

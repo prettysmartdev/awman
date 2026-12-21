@@ -17,3 +17,4 @@ mod git;
 mod registry;
 mod soak;
 mod templates;
+mod workspace_exclusions;

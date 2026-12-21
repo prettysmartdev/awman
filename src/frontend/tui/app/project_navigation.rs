@@ -11,6 +11,17 @@ use crate::frontend::tui::dialogs::project_editor::{
 };
 use crate::frontend::tui::dialogs::project_wizard::{self, Page, ProjectWizard, WizardAction};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+enum SelectionMode {
+    #[default]
+    Manual,
+    AwaitingRepeat,
+    Cycling {
+        last_press: Instant,
+    },
+}
 
 /// How a failed operation's issues are listed below its message.
 #[derive(Clone, Copy)]
@@ -44,6 +55,7 @@ fn operation_error(
 pub struct ProjectNavigation {
     pub projection: ProjectsProjection,
     pub highlight: Option<usize>,
+    selection_mode: SelectionMode,
     pub wizard: Option<ProjectWizard>,
     pub error: Option<String>,
     /// WI 0118: the project editor for a highlighted project (never switches to it).
@@ -79,6 +91,7 @@ impl ProjectNavigation {
         Self {
             projection,
             highlight: None,
+            selection_mode: SelectionMode::Manual,
             wizard: None,
             error: None,
             editor: None,
@@ -92,6 +105,16 @@ impl ProjectNavigation {
     }
     pub fn modal(&self) -> bool {
         self.wizard.is_some() || self.editor.is_some() || self.delete.is_some()
+    }
+    pub fn selection_hint(&self) -> &'static str {
+        match self.selection_mode {
+            SelectionMode::Manual => "Enter/Ctrl-P select",
+            SelectionMode::AwaitingRepeat => "Ctrl-P cycle · Enter select",
+            SelectionMode::Cycling { .. } => "Ctrl-P cycle · pause >1s or Enter select",
+        }
+    }
+    pub fn cancel_cycle(&mut self) {
+        self.selection_mode = SelectionMode::Manual;
     }
 }
 
@@ -137,6 +160,7 @@ impl App {
         self.projects.error = None;
         self.refresh_project_projection();
         if self.projects.projection.sidebar_visible {
+            self.projects.selection_mode = SelectionMode::AwaitingRepeat;
             self.projects.highlight = Some(
                 self.projects
                     .projection
@@ -151,6 +175,7 @@ impl App {
         self.needs_redraw = true;
     }
     fn open_project_wizard(&mut self) {
+        self.projects.cancel_cycle();
         self.projects.highlight = None;
         self.projects.wizard = Some(ProjectWizard::new(
             self.active_tab()
@@ -229,6 +254,14 @@ impl App {
 
     /// Runs before PTY forwarding. Existing command/local modals retain their keys.
     pub fn intercept_project_key(&mut self, key: KeyEvent) -> bool {
+        self.intercept_project_key_at(key, Instant::now())
+    }
+
+    fn intercept_project_key_at(&mut self, key: KeyEvent, now: Instant) -> bool {
+        let ctrl_p = key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL;
+        if !ctrl_p || self.active_dialog.is_some() || self.projects.modal() {
+            self.projects.cancel_cycle();
+        }
         if self.active_dialog.is_some() {
             return false;
         }
@@ -280,6 +313,15 @@ impl App {
             if self.projects.busy() {
                 return true;
             }
+            let count = self.projects.projection.entries.len();
+            if ctrl_p && !matches!(self.projects.selection_mode, SelectionMode::Manual) {
+                if count > 0 {
+                    self.projects.highlight = Some((highlight + 1) % count);
+                    self.projects.selection_mode = SelectionMode::Cycling { last_press: now };
+                    self.needs_redraw = true;
+                }
+                return true;
+            }
             // Selection mode owns Ctrl-E/Ctrl-D before tab or terminal
             // handling. Both act on the *highlighted* named project without
             // selecting it, and only when Layer 2's projection offers them;
@@ -305,7 +347,6 @@ impl App {
             {
                 return false;
             }
-            let count = self.projects.projection.entries.len();
             match super::super::keymap::map_project_selection_key(key) {
                 super::super::keymap::ProjectSelectionKey::Previous => {
                     self.projects.highlight = Some(highlight.saturating_sub(1))
@@ -315,13 +356,7 @@ impl App {
                 }
                 super::super::keymap::ProjectSelectionKey::Cancel => self.projects.highlight = None,
                 super::super::keymap::ProjectSelectionKey::Confirm => {
-                    if highlight == count && key.code == KeyCode::Enter {
-                        self.open_project_wizard();
-                    } else if let Some(entry) = self.projects.projection.entries.get(highlight) {
-                        self.project_operation(ProjectRequest::Select {
-                            project_id: entry.id,
-                        });
-                    }
+                    self.confirm_project_selection(key.code == KeyCode::Enter);
                 }
                 _ => {}
             }
@@ -386,6 +421,36 @@ impl App {
             return true;
         }
         false
+    }
+
+    fn confirm_project_selection(&mut self, allow_new: bool) {
+        self.projects.cancel_cycle();
+        let Some(highlight) = self.projects.highlight else {
+            return;
+        };
+        if allow_new && highlight == self.projects.projection.entries.len() {
+            self.open_project_wizard();
+        } else if let Some(entry) = self.projects.projection.entries.get(highlight) {
+            self.project_operation(ProjectRequest::Select {
+                project_id: entry.id,
+            });
+        }
+    }
+
+    pub fn poll_project_selection(&mut self, now: Instant) {
+        if self.projects.highlight.is_none()
+            || self.active_dialog.is_some()
+            || self.projects.modal()
+            || self.projects.busy()
+        {
+            self.projects.cancel_cycle();
+            return;
+        }
+        if let SelectionMode::Cycling { last_press } = self.projects.selection_mode {
+            if now.saturating_duration_since(last_press) > Duration::from_secs(1) {
+                self.confirm_project_selection(false);
+            }
+        }
     }
 
     /// The highlighted named project's entry, if the projection offers

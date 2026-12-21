@@ -29,6 +29,7 @@ pub mod automation;
 pub mod custom;
 pub mod definition;
 pub mod download;
+mod exclusions;
 pub mod first_party;
 pub mod frontend;
 pub mod host_settings;
@@ -379,6 +380,8 @@ pub struct AgentRunOptions {
     pub env_passthrough: Option<Vec<String>>,
     /// User-supplied directory overlays.
     pub directory_overlays: Vec<DirectorySpec>,
+    /// Collection-established authority, retained until exclusion resolution.
+    pub overlay_declarations: Vec<crate::data::config::overlays::SourcedOverlay>,
     /// Narrowly typed read-only `ssh()` mounts, kept apart from `dir()`.
     pub ssh_directories: Vec<DirectorySpec>,
     /// Host-authored outputs and verified Git sidecars, never parsed from
@@ -1173,9 +1176,13 @@ pub struct AgentEngine {
     /// [`READ_ONLY_SCRATCH_PATH`]. The agent home stays writable.
     read_only_workspace: bool,
     lease_workspace_scope: Option<std::path::PathBuf>,
+    exclusion_session: Option<Session>,
 }
 
 impl AgentEngine {
+    pub(crate) fn overlay_engine(&self) -> &OverlayEngine {
+        &self.overlay_engine
+    }
     pub fn new(overlay_engine: Arc<OverlayEngine>, runtime: Arc<dyn AgentRuntimeEngine>) -> Self {
         Self {
             overlay_engine,
@@ -1183,6 +1190,7 @@ impl AgentEngine {
             lease_factory: None,
             read_only_workspace: false,
             lease_workspace_scope: None,
+            exclusion_session: None,
         }
     }
 
@@ -1701,7 +1709,29 @@ impl AgentEngine {
         pins: &mut LaunchMountPins,
     ) -> Result<Vec<ContainerOption>, EngineError> {
         let def = def.clone();
-        let view = self.project_view_for(session, agent, run)?;
+        let resolution = self.agent_workspace_exclusions(session, agent, run)?;
+        self.require_workspace_exclusions(&resolution)?;
+        let mut filtered_run = run.clone();
+        resolution.retain_surviving(
+            &mut filtered_run.directory_overlays,
+            self.workspace_exclusion_session(session).working_dir(),
+        );
+        if !resolution.plans().is_empty() || !resolution.warnings().is_empty() {
+            for directory in &mut filtered_run.directory_overlays {
+                directory.host = crate::data::fs::OverlayPathResolver::make_absolute_with_cwd(
+                    &directory.host,
+                    self.workspace_exclusion_session(session).working_dir(),
+                )
+                .to_string_lossy()
+                .into_owned();
+            }
+        }
+        let run = &filtered_run;
+        let view = self
+            .project_view_for(session, agent, run)?
+            .map(|view| view.with_workspace_exclusions(resolution.plans().to_vec()))
+            .transpose()
+            .map_err(|e| EngineError::Config(e.to_string()))?;
         if session
             .lease_images()
             .is_some_and(|images| !images.agents.contains_key(agent.as_str()))
@@ -1915,6 +1945,11 @@ impl AgentEngine {
         } else {
             pins.pin(session, session.git_root())?;
             options.extend(self.workspace_mounts(session)?);
+            if !resolution.plans().is_empty() {
+                options.push(ContainerOption::WorkspaceExclusions(
+                    resolution.plans().to_vec(),
+                ));
+            }
             let git_options = self.protected_workspace_options(
                 session,
                 Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH),

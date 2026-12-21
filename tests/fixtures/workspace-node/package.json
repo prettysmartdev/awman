@@ -1,0 +1,1 @@
+{"name":"awman-workspace-offline","version":"1.0.0","private":true,"scripts":{"test":"node test.js","discovery":"node discovery.js"},"optionalDependencies":{"@awman/linux-only":"file:linux-only-1.0.0.tgz","@awman/darwin-only":"file:darwin-only-1.0.0.tgz"}}

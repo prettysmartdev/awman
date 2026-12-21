@@ -815,9 +815,10 @@ pipeline as one module. A caller describes *what* it wants as a
    plan, a queued job's whole re-verification
    (project, sources and worktrees, definition and admitted image; once,
    here), and the settings profile's checks that need nothing on disk
-   (`settings_profile::admit`). Every refusal happens before a worktree,
-   lease, profile, image, credential or container exists. Launch plans, the
-   job's re-verification and (in Prepare) context resolution read Git and
+   (`settings_profile::admit`). These admission checks precede worktree,
+   lease, profile, image, credential and container creation. Exclusions that
+   depend on a new checkout are resolved once that checkout exists. Launch
+   plans, the job's re-verification and (in Prepare) context resolution read Git and
    the filesystem, so they run on the blocking pool (`launch::off_executor`).
 2. **Prepare** (`Admitted -> Prepared`). Side effects in this fixed order,
    each owned by the tail or a guard that undoes it if a later stage fails:
@@ -1146,6 +1147,74 @@ repository's common Git directory (restricted by the step's access), and
 the dynamic leader the read-only form of it. The linked-checkout view is
 mounted at its host-absolute path, so only a Unix host does this: a Windows
 host's path has no spelling in a Linux guest, and its agents run without it.
+
+#### Workspace exclusions
+
+`workspace.excludedDirs` and `workspace.excludedFiles` are optional string
+lists, both empty by default. They filter the live workspace presented to
+one container. They are independent of HOME-relative settings copies
+(`agents.hostSettings.overrides.<agent>.exclude`), Git ignore rules and
+the image build context. A launch with no applicable rules keeps the same
+mounts, reuse identity and output.
+
+**Layer 0 owns resolution.** Keep the invoking session's declarations when
+switching to a subdirectory or linked worktree. Keep all bindings' rules in
+the invocation plan. For each launch, use the authorized checkout, guest
+mount root and effective access of each selected binding. A workflow's
+`repos` view selects bindings before any exclusion lookup. Changing the
+primary, `repo` or guest working directory never rebases a rule. The base is
+normally `/workspace` or `/workspace/repos/<slug>`. A phase mounted elsewhere
+uses its actual mount root. Setup and context mounts are outside this set.
+
+1. Evaluate global entries afresh under each selected root, even without
+   repository or project configuration. Silently discard valid entries
+   absent from that mount or outside the selected set before merging,
+   conflict detection or capability checks. Never widen a mount or probe
+   omitted checkouts for matches. A miss produces no target, placeholder,
+   allocation, message or refusal.
+2. Add each repository's own `.awman/config.json` entries to its mount
+   only. Use the per-binding policy inputs for **every** bound repository
+   in both `primaryRepo` and `project` setup. Missing files contribute nothing.
+3. Add project entries to each selected repository, then environment and
+   `--set` additions in order. All non-global entries apply even to
+   missing paths. Empty lists, resets and unsets affect only their own layer.
+
+Validate literal relative components before joining. Within and after each
+addition deduplicate by owning mount and normalized relative path, retaining
+first position and all contributing sources. Reject conflicting kinds before
+collapsing descendants under an excluded directory. Each `WorkspaceExclusionPlan`
+records the binding, host and guest roots, access, relative and guest targets,
+kinds, presence, identities and sources.
+
+Resolve directory overlay conflicts against these targets before rendering
+mounts or checking support. Compare normalized host sources for exposure and
+guest destinations for coverage, including ancestor and descendant overlaps.
+Keep each mapping's sources through deduplication. A direct `-o`/`--overlay`
+request (including its TUI or API equivalent) wins for that mapping for this
+launch only, even if also configured. Override only the overlap. Otherwise
+keep the exclusion and omit the conflicting mapping, regardless of file or
+layer order. Preserve sibling rules, other mounts and read-only restrictions.
+Return one warning per distinct conflict naming the path, sources and decision.
+No exception is saved. Independent mount checks apply to the final union.
+
+**Layer 2 coordinates launches.** Use the same resolver for chat, prompt,
+workflow leaders, steps, setup, teardown, remediation, retries, resume and
+recovery, including squad and worker launches where admitted. Preflight all
+known views before any setup or agent executes and re-evaluate for each
+actual launch. Deliver warnings once via `UserMessageSink` at
+`MessageLevel::Warning`. Layer 3 displays the shared settings and diagnostics.
+
+**Layer 1 enforces the plan.** An excluded directory starts empty at its
+usual path. An excluded file starts absent and can be created privately.
+Writable storage supports the unprivileged image user, executables and
+symlinks. Read-only access covers exclusions too. Other workspace edits stay
+live. Each target gets private storage outside the checkout for one container,
+shared only by its processes and discarded on exit, including forced stops.
+Each new container starts fresh, including a second container in one workflow.
+Never rename, delete, move or create host content to implement an exclusion.
+Refuse any surviving rule the selected runtime cannot enforce before execution.
+See [workspace isolation](security.md#workspace-exclusions) for validation,
+qualification, cleanup and reuse.
 
 #### Protected Git view (WI 0148)
 
@@ -1572,6 +1641,8 @@ Lowest to highest:
   name and, inside an entry, setting by setting, each with its own provenance.
 - Only the primary repository contributes ordinary repo settings and artifacts; sibling repositories
   are never merged.
+- [Workspace exclusions](#workspace-exclusions) use a separate additive order
+  per mount, global → owning repository → project → environment → `--set`.
 - The checkout naming settings (`worktree.naming.prefix`, `prefixSeparator`, `partSeparator`) are
   ordinary settings and follow the first three rows, each leaf independently: a layer may override
   only a separator and inherit the prefix. With project-owned setup the project file therefore
@@ -1584,7 +1655,8 @@ Lowest to highest:
   preflight instead of being bypassed by the choice of primary or setup source.
 - The `project` section is metadata, not an effective setting. It is accepted only in a project
   file and cannot come from a global, repo or task file, the environment or `--set`.
-- Path-valued settings resolve against the directory of the layer that supplied them, except
+- Workspace exclusions resolve against each actual workspace mount. Other path-valued
+  settings resolve against the directory of the layer that supplied them, except
   `workItems` paths and `skills.setupDir`, whose relative paths always use the primary root.
   `skills.setupDir` is ignored with project-owned setup. Work-item project settings
   override the primary setting in both setup modes; task, environment and `--set` retain
@@ -1836,8 +1908,8 @@ leader always uses the full set; a workflow it generates may use `repos`.
   empty list, a duplicate, an unknown slug, any `repos` in a Default session, and a working
   directory outside the set (the `repo` value, or the primary when `repo` is absent) are errors.
 - **One view.** Layer 0 narrows the invocation plan to the selected bindings and the entry's
-  working directory. Mounts, auxiliary Git directories, the read-only policy, the prompt's
-  repository list, `context(repo)` mounts and the working directory all come from that one
+  working directory. Mounts, workspace exclusions, auxiliary Git directories, the read-only
+  policy, the prompt's repository list, `context(repo)` mounts and the working directory all come from that one
   narrowed view; nothing else may add a repository mount. A read-only step narrows every
   repository it mounts. An omitted repository has no workspace mount, no Git metadata mount and no
   `/awman/context/repos/<slug>` mount (for the primary, no `/awman/context/repo`), and any other

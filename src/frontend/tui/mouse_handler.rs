@@ -8,6 +8,7 @@ use super::app::App;
 use super::{key_handler, keymap, mouse, tabs};
 
 pub(super) fn handle_mouse_event(app: &mut App, mouse: crossterm::event::MouseEvent) {
+    app.projects.cancel_cycle();
     if app.project_empty()
         || app.project_modal()
         || app.projects.highlight.is_some()

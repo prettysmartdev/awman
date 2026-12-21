@@ -342,9 +342,7 @@ fn supported_delivery(
             message: "queued agent authentication requires frozen provider references; disable keychain delivery for credential-free jobs".into(),
         }));
     }
-    let overlays = seed
-        .effective_config()
-        .collected_overlays(Vec::new(), None, None)?;
+    let overlays = seed.collected_overlays(Vec::new(), None, None)?;
     if overlays.docker.effective()
         || !overlays.directories.is_empty()
         || !overlays.env_passthrough.is_empty()

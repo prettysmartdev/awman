@@ -63,6 +63,8 @@ pub struct ConfigFile {
     pub work_servers: Option<BTreeMap<String, WorkServerConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<crate::data::config::workspace::WorkspaceConfig>,
 }
 
 /// Repository-relative setup skill selection.
@@ -173,6 +175,23 @@ impl ConfigFile {
         }
         file.validate_semantics()
             .map_err(|e| DataError::Other(format!("{}: {e}", path.display())))?;
+        if let Some(workspace) = &file.workspace {
+            use crate::data::config::effective::Layer;
+            let layer = match kind {
+                FileKind::Global => Layer::Global,
+                FileKind::Repo => Layer::Repo,
+                FileKind::Project => Layer::Project,
+                FileKind::Task => Layer::Task,
+            };
+            let mut source = crate::data::config::workspace::WorkspaceExclusionSource::new(layer);
+            // `from_value` has no real file; never show its placeholder.
+            if path != Path::new("<config>") {
+                source = source.with_file(path);
+            }
+            workspace
+                .validated(&source)
+                .map_err(|e| DataError::Other(e.to_string()))?;
+        }
         Ok(file)
     }
 

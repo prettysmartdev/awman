@@ -184,6 +184,8 @@ impl UserMessageSink for AgentFrontendProxy {
 // containers get from `prerequisite_grant_overlays`.
 
 pub(crate) struct CommandLayerFactory {
+    pub(crate) workspace_session: Session,
+    pub(crate) workspaces: std::sync::Mutex<WorkflowWorkspaces>,
     pub(crate) cancel: tokio_util::sync::CancellationToken,
     pub(crate) settings_profile: Option<crate::data::settings_profile::SettingsProfileName>,
     pub(crate) profiles: std::sync::Mutex<
@@ -242,6 +244,36 @@ pub(crate) struct CommandLayerFactory {
     /// from: the run's checkouts and every root the plan mounts
     /// ([`ping_excluded_roots`](crate::command::launch::credentials::ping_excluded_roots)).
     pub(crate) ping_excluded_roots: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+pub(crate) struct WorkflowWorkspaces {
+    launches: HashMap<String, WorkflowWorkspace>,
+    steps: HashMap<String, String>,
+}
+
+#[derive(Clone)]
+struct WorkflowWorkspace {
+    session: Session,
+    engine: Arc<crate::engine::agent::AgentEngine>,
+    agent: crate::data::session::AgentName,
+    options: AgentRunOptions,
+    identity: Option<String>,
+}
+
+impl WorkflowWorkspace {
+    fn current_identity(&self) -> Result<Option<String>, EngineError> {
+        let resolution =
+            self.engine
+                .agent_workspace_exclusions(&self.session, &self.agent, &self.options)?;
+        Ok(crate::data::workspace::workspace_exclusion_identity(
+            resolution.plans(),
+        ))
+    }
+
+    fn still_matches(&self) -> Result<bool, EngineError> {
+        Ok(self.identity == self.current_identity()?)
+    }
 }
 
 /// The one per-entry selection: the plan and working directory a workflow
@@ -403,7 +435,7 @@ pub(crate) async fn resolve_step_context(
 /// the work has finished, whether it succeeded or not. The buffer is returned
 /// to `replay` even when `work` produced a failure value, so reports made
 /// before a failure are never lost. `work` never sees the frontend.
-async fn buffered_off_executor<T: Send + 'static>(
+pub(super) async fn buffered_off_executor<T: Send + 'static>(
     work: impl FnOnce(&mut crate::command::launch::BufferedLaunchReports) -> T + Send + 'static,
     replay: impl FnOnce(crate::command::launch::BufferedLaunchReports),
 ) -> Result<T, crate::command::error::CommandError> {
@@ -478,12 +510,14 @@ impl CommandLayerFactory {
         };
         let admitted_definition = def.clone();
         // Compute per-step overlays by merging config/env/CLI with step-level overlays.
-        let collected = session.effective_config().collected_overlays_from(
-            self.cli_typed_overlays.clone(),
-            self.flags.overlay_source,
-            self.workflow_overlays.as_deref(),
-            step.overlays.as_deref(),
-        )?;
+        let collected = launch_engine
+            .workspace_overlay_session(session)
+            .collected_overlays_from(
+                self.cli_typed_overlays.clone(),
+                self.flags.overlay_source,
+                self.workflow_overlays.as_deref(),
+                step.overlays.as_deref(),
+            )?;
 
         crate::command::commands::launch_policy::report_docker_requests(
             &collected.docker,
@@ -624,6 +658,7 @@ impl CommandLayerFactory {
                 Some(collected.env_passthrough)
             },
             directory_overlays,
+            overlay_declarations: collected.declarations,
             ssh_directories: collected.ssh_directories,
             command_mounts,
             include_all_skills: collected.include_all_skills,
@@ -702,6 +737,26 @@ impl CommandLayerFactory {
         };
         // Buffered, then replayed under one lock, so parallel steps' output
         // is never blocked behind this step's build.
+        let mut workspace = WorkflowWorkspace {
+            session: session.clone(),
+            engine: launch_engine.clone(),
+            agent: runtime.step_agent.clone(),
+            options: AgentRunOptions {
+                workspace_plan: run_opts.workspace_plan.clone(),
+                working_dir_override: run_opts.working_dir_override.clone(),
+                directory_overlays: run_opts.directory_overlays.clone(),
+                overlay_declarations: run_opts.overlay_declarations.clone(),
+                plan: run_opts.plan,
+                ..Default::default()
+            },
+            identity: None,
+        };
+        let lookup = workspace.clone();
+        workspace.identity = tokio::task::spawn_blocking(move || lookup.current_identity())
+            .await
+            .map_err(|e| {
+                EngineError::Other(format!("resolving workflow reuse workspace failed: {e}"))
+            })??;
         let mut reports = self.shared.launch_reports();
         let instance = crate::command::launch::build_agent_gated(
             &self.engines,
@@ -744,6 +799,15 @@ impl CommandLayerFactory {
         )?;
         let execution = instance.run_with_frontend(Box::new(proxy))?;
         self.launched.mark();
+        {
+            let mut workspaces = self.workspaces.lock().unwrap();
+            workspaces
+                .steps
+                .insert(step.name.clone(), execution.handle().id.clone());
+            workspaces
+                .launches
+                .insert(execution.handle().id.clone(), workspace);
+        }
         if let Some(profile) = profile.take() {
             self.profiles
                 .lock()
@@ -757,14 +821,74 @@ impl CommandLayerFactory {
 #[async_trait::async_trait]
 impl AgentExecutionFactory for CommandLayerFactory {
     fn settings_scope_matches(&self, current: &WorkflowStep, next: &WorkflowStep) -> bool {
-        current
+        // A different effective plan always needs a fresh container. Keep
+        // ordinary and unmatched-global workflows on their existing path.
+        let identity = |step: &WorkflowStep| -> Result<_, EngineError> {
+            let access = self.access.step(step);
+            let (workspace_plan, working_dir_override) = step_project_view(
+                self.project_plan.as_ref(),
+                step.repo.as_deref(),
+                step.repos.as_deref(),
+                access,
+            )?;
+            let engine = crate::command::commands::workspace_access::agent_engine_for(
+                access,
+                &self.engines.agent_engine,
+            );
+            let collected = engine
+                .workspace_overlay_session(&self.workspace_session)
+                .collected_overlays_from(
+                    self.cli_typed_overlays.clone(),
+                    self.flags.overlay_source,
+                    self.workflow_overlays.as_deref(),
+                    step.overlays.as_deref(),
+                )?;
+            let run = AgentRunOptions {
+                workspace_plan,
+                working_dir_override,
+                directory_overlays: collected.directories,
+                overlay_declarations: collected.declarations,
+                ..Default::default()
+            };
+            let agent = match step.agent.as_deref().or(self.flags.agent.as_deref()) {
+                Some(agent) => crate::data::session::AgentName::new(agent)?,
+                None => self.workspace_session.configured_agent(),
+            };
+            let resolution =
+                engine.agent_workspace_exclusions(&self.workspace_session, &agent, &run)?;
+            Ok(crate::data::workspace::workspace_exclusion_identity(
+                resolution.plans(),
+            ))
+        };
+        let previous = {
+            let workspaces = self.workspaces.lock().unwrap();
+            workspaces
+                .steps
+                .get(&current.name)
+                .and_then(|id| workspaces.launches.get(id))
+                .cloned()
+        };
+        if !matches!((previous, identity(next)), (Some(previous), Ok(incoming)) if previous.identity == incoming)
+        {
+            return false;
+        }
+        let matches = current
             .settings_profile
             .as_ref()
             .or(self.settings_profile.as_ref())
             == next
                 .settings_profile
                 .as_ref()
-                .or(self.settings_profile.as_ref())
+                .or(self.settings_profile.as_ref());
+        if matches {
+            // The same live container can now represent the next step. Keep
+            // its original storage identity through every reused step.
+            let mut workspaces = self.workspaces.lock().unwrap();
+            if let Some(id) = workspaces.steps.get(&current.name).cloned() {
+                workspaces.steps.insert(next.name.clone(), id);
+            }
+        }
+        matches
     }
 
     fn execution_finished(
@@ -773,6 +897,11 @@ impl AgentExecutionFactory for CommandLayerFactory {
         successful_exit: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         let profile = self.profiles.lock().unwrap().remove(&handle.id);
+        {
+            let mut workspaces = self.workspaces.lock().unwrap();
+            workspaces.launches.remove(&handle.id);
+            workspaces.steps.retain(|_, id| id != &handle.id);
+        }
         Box::pin(async move {
             if let Some(profile) = profile {
                 // The pipeline's one turn-state rule; workflow steps do not
@@ -837,6 +966,16 @@ impl AgentExecutionFactory for CommandLayerFactory {
         // `Ok(false)` if it can't inject (inherit-stdio with no PTY) — in
         // which case we report `Ok(None)` and the engine launches a fresh
         // container.
+        let workspace = self
+            .workspaces
+            .lock()
+            .unwrap()
+            .launches
+            .get(&execution.handle().id)
+            .cloned();
+        if !workspace.is_some_and(|workspace| workspace.still_matches().unwrap_or(false)) {
+            return Ok(None);
+        }
         if !execution.prepare_workflow_reuse()? {
             return Ok(None);
         }
@@ -1024,5 +1163,68 @@ mod stuck_timeout_tests {
             super::workflow_step_stuck_timeout(),
             crate::engine::container::timing::DEFAULT_STUCK_TIMEOUT
         );
+    }
+}
+
+#[cfg(test)]
+mod exclusion_reuse_tests {
+    use super::*;
+    use awman_test_support::{fixtures::ConfigTree, TestCase, TestSandbox};
+
+    #[test]
+    fn reuse_compares_with_the_launch_identity_including_an_initial_global_miss() {
+        let s = TestSandbox::for_test(TestCase::component("command::commands::exec_workflow::factory::exclusion_reuse_tests::reuse_compares_with_the_launch_identity_including_an_initial_global_miss"));
+        ConfigTree::new()
+            .global(serde_json::json!({"workspace":{"excludedDirs":["node_modules"]}}))
+            .write(&s, None);
+        let env = crate::data::config::env::EnvSnapshot::from_full_env(
+            s.env()
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        value.to_string_lossy().into_owned(),
+                    )
+                })
+                .collect(),
+        );
+        let session = Session::open_at_git_root(
+            s.work(),
+            s.work(),
+            crate::data::session::SessionOpenOptions {
+                env: Some(env.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let engine = Arc::new(crate::engine::agent::AgentEngine::new(
+            Arc::new(crate::engine::overlay::OverlayEngine::with_auth_resolver(
+                crate::data::fs::AuthPathResolver::at_home(s.home()),
+            )),
+            Arc::new(crate::engine::container::ContainerRuntime::docker_in(env)),
+        ));
+        let mut workspace = WorkflowWorkspace {
+            session,
+            engine,
+            agent: crate::data::session::AgentName::new("claude").unwrap(),
+            options: AgentRunOptions::default(),
+            identity: None,
+        };
+        assert_eq!(workspace.current_identity().unwrap(), None);
+        assert!(workspace.still_matches().unwrap());
+        std::fs::create_dir(s.work().join("node_modules")).unwrap();
+        assert!(
+            !workspace.still_matches().unwrap(),
+            "an originally empty plan cannot reuse a container after a global target appears"
+        );
+        workspace.identity = workspace.current_identity().unwrap();
+        assert!(workspace.still_matches().unwrap());
+        std::fs::rename(s.work().join("node_modules"), s.work().join("previous")).unwrap();
+        std::fs::create_dir(s.work().join("node_modules")).unwrap();
+        assert!(
+            !workspace.still_matches().unwrap(),
+            "a replaced target needs a fresh launch"
+        );
+        s.finish();
     }
 }

@@ -732,6 +732,12 @@ impl EffectiveConfig {
         self.agents().host_settings.unwrap_or_default()
     }
 
+    /// The flat ordered union of every layer's workspace exclusion entries.
+    /// Planning reads the raw layers instead, to keep per-mount sources.
+    pub fn workspace(&self) -> super::workspace::WorkspaceConfig {
+        self.merged.workspace.clone().unwrap_or_default()
+    }
+
     /// The model override (flag only).
     pub fn model(&self) -> Option<String> {
         self.flags.model.clone()
@@ -2004,6 +2010,11 @@ fn set_leaf(
     layer: Layer,
     provenance: &mut BTreeMap<String, Layer>,
 ) {
+    // A reset of an exclusion list affects only its own layer: it never
+    // removes what another layer contributed.
+    if value.is_null() && key.path.starts_with("workspace.excluded") {
+        return;
+    }
     let segments: Vec<&str> = path.split('.').collect();
     if value.is_null() {
         let default = if segments.len() == 5 && segments[..3] == ["daemon", "network", "listeners"]

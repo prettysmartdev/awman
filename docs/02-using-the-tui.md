@@ -727,10 +727,13 @@ Once a named project exists, a narrow strip appears on the left. Its top centers
 
 Press **Ctrl+P** to select. The strip expands to show full project names, with **default** in lowercase. The yellow highlight starts on the active project, and a full-width **+ new project** row appears at the bottom. The status line names the highlighted project, with any problem it has. Choosing a project or pressing **Esc** returns the strip to squares.
 
+If your next input is **Ctrl+P** again, it advances to the next project. Keep pressing **Ctrl+P** to cycle through projects, wrapping back to Default and skipping **+ new project**. Pause for more than one second to switch to the highlighted project, or press **Enter** to switch immediately. The first Ctrl+P alone never switches automatically. Using arrows or any other key cancels cycling and keeps selection manual; mouse or paste input also cancels cycling.
+
 | Key (while selecting) | Action |
 |---|---|
 | **Up** / **Down** | Move the highlight through the projects and the **+**. Nothing switches yet |
-| **Enter** or **Ctrl+P** | Switch to the highlighted project |
+| **Enter** | Switch to the highlighted project |
+| **Ctrl+P** | Cycle if it was the next input after opening selection; otherwise confirm the highlighted project |
 | **Enter** on **+** | Open the New project wizard |
 | **Ctrl+E** | Open the highlighted project's overview without switching tabs (`Edit`, or `Review` when approval is needed) |
 | **Ctrl+D** | Ask to delete the highlighted named project |

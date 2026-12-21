@@ -36,6 +36,7 @@ pub mod units;
 pub mod work_items;
 pub mod work_servers;
 pub mod workflows;
+pub mod workspace;
 pub mod worktree;
 
 pub use agents::{
@@ -78,6 +79,9 @@ pub use work_servers::{
     normalize_work_server_name, ClaimMode, ImageBudgetConfig, ResolvedWorkServer, WorkServerConfig,
 };
 pub use workflows::{DynamicConfig, WorkflowsConfig};
+pub use workspace::{
+    WorkspaceConfig, WorkspaceExclusionKind, WorkspaceExclusionSource, WorkspaceRelativePath,
+};
 pub use worktree::{MergeFixConfig, OnDirtyMergeTarget, OnMergeFailure, WorktreeConfig};
 
 pub use crate::data::fs::data_paths::AWMAN_HOME;

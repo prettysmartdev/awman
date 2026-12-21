@@ -2,6 +2,7 @@
 //! by command-owned projections/results, never rediscovered by the renderer.
 use super::*;
 use crate::data::instance_snapshot::{ProjectEntryStatus, ProjectsProjection};
+use crate::frontend::tui::app::ProjectNavigation;
 use crate::frontend::tui::dialogs::project_wizard::Page;
 
 /// The plus has its own pinned slot. The project viewport follows the
@@ -145,7 +146,8 @@ pub(super) fn render_strip(app: &App, area: Rect, frame: &mut Frame) {
     }
 }
 
-pub(super) fn selection_help(projection: &ProjectsProjection, highlight: usize) -> String {
+pub(super) fn selection_help(projects: &ProjectNavigation, highlight: usize) -> String {
+    let projection = &projects.projection;
     let name = projection
         .entries
         .get(highlight)
@@ -161,8 +163,9 @@ pub(super) fn selection_help(projection: &ProjectsProjection, highlight: usize) 
         })
         .unwrap_or_default();
     format!(
-        "{name}{issue}{} · ↑/↓ highlight · Enter/Ctrl-P select · Esc cancel",
-        management_hints(projection, highlight)
+        "{name}{issue}{} · ↑/↓ highlight · {} · Esc cancel",
+        management_hints(projection, highlight),
+        projects.selection_hint()
     )
 }
 
@@ -327,7 +330,7 @@ pub(super) fn render_empty(app: &App, area: Rect, frame: &mut Frame) {
                 app.projects
                     .error
                     .clone()
-                    .unwrap_or_else(|| selection_help(&app.projects.projection, highlight)),
+                    .unwrap_or_else(|| selection_help(&app.projects, highlight)),
             )
             .style(Style::default().fg(Color::Yellow)),
             row,
