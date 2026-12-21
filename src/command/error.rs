@@ -1105,6 +1105,7 @@ impl CommandError {
             | "native_capability_unavailable"
             | "agent_projects_disabled"
             | "workflow_prerequisites_unresolved"
+            | "antigravity_setup_required"
             | "credentials_lost"
             | "merge_target_dirty"
             | "merge_conflict"

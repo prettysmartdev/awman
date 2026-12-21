@@ -962,6 +962,15 @@ and an `--auto` or `--yolo` you pass yourself is refused when a step's agent has
 equivalent (see [Permission modes](03-agent-sessions.md#permission-modes)). A step
 whose agent cannot honour a *defaulted* mode runs without it, with a warning.
 
+Antigravity steps need its first-run setup (theme and data use) completed before they
+run unattended. awman copies the setup you finished on your host, or the saved state of
+the step's settings profile, into the step's private settings. When setup is known to be
+incomplete for the default Google sign-in, a step that is not `--headless` fails with
+`antigravity_setup_required` before its task is delivered, the workflow records it as a failed step, and the command exits with code 2. Nothing
+answers the setup screens for you. Headless steps and Docker Sandboxes (`sbx`) steps are
+not checked this way. Complete setup and retry; see
+[First-run setup](03-agent-sessions.md#first-run-setup-theme-and-data-use).
+
 `--settings-profile NAME` applies to every step, scoped separately per provider, so a
 Claude step and a Codex step each get their own profile named `NAME`. A step's
 `settings_profile` overrides it. A profile serves one container at a time, so two steps

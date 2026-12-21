@@ -1568,6 +1568,32 @@ Deletion requires inactive state under the lease. Close is idempotent for inacti
 profiles; it cannot displace a live awman lease. Runtime uncertainty preserves
 closing state, blocking both deletion and another writer.
 
+Antigravity profiles retain the CLI preferences (`model`, `modelProvider`,
+`colorScheme`, `lightColorScheme`, `darkColorScheme`, `toolPermission: "strict"`,
+restrictive rules) from `.gemini/antigravity-cli/settings.json`, the legacy
+`.gemini/settings.json` input, and the boolean completion fields of
+`.gemini/antigravity-cli/cache/onboarding.json` exactly as saved (false and absent
+are preserved; nothing is defaulted or derived). A profile saved with an older
+Antigravity layout is refused (`native_resume_unsupported`) with text telling the user
+to use a new profile name seeded from completed setup; the old profile and history are
+kept, and nothing is migrated, reseeded or deleted.
+
+Antigravity setup-required: for a container launch that supplies a task to an
+interactive session (workflow steps, prompted sessions), the default Google sign-in
+route with a staged consumer credential, and an absent/excluded onboarding record or
+all three completion flags false, the launch fails before task delivery with
+`antigravity_setup_required` (stage `preflight`, exit code 2, HTTP 409). The message
+names the host settings source or profile and how to complete setup; it never
+contains settings contents. Blank interactive chat and `--print`/headless runs are
+not refused by the marker; partial, empty, future-only or conflicting records, explicit
+`modelProvider`, and a missing staged credential are unrecognized and left to
+Antigravity's own behavior; they are never reported complete, and a task-supplying
+interactive launch on the consumer route logs a warning that setup could not be confirmed.
+A malformed record is a settings error on every route, naming its source (host path or
+profile) without its contents. Docker Sandboxes does not run this check.
+The check runs once in shared engine preparation against the effective private
+settings; no host agent is started and no consent is supplied.
+
 ### Squad task image preparation
 
 Directory tasks build from their task-owned workspace at

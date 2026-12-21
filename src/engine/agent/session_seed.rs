@@ -47,23 +47,17 @@ const PROFILE_FILE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
 /// An ancestor opened only to reach a selection must be a directory, not
 /// an additional file whose contents may be copied.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Selection {
     Skip,
     Directory,
     /// Include a file, or a directory only when retained descendants remain.
     Prune,
     Include,
-}
-
-impl From<bool> for Selection {
-    fn from(include: bool) -> Self {
-        if include {
-            Self::Include
-        } else {
-            Self::Skip
-        }
-    }
+    /// An exact selected leaf that must be a regular file. A directory or
+    /// other entry at this name is refused before traversal, so the name can
+    /// never select an unexpected subtree.
+    File,
 }
 
 /// Copy the selected entries of `<home>/<relative>` into `dest` (which must
@@ -284,10 +278,10 @@ impl Budget<'_> {
 /// trusted base. Selection runs before opening an excluded entry (credential
 /// sockets too).
 #[cfg(unix)]
-pub fn copy_profile_tree(
+pub(crate) fn copy_profile_tree(
     source: &TrustedBase,
     dest: &Path,
-    include: &dyn Fn(&Path) -> bool,
+    include: &dyn Fn(&Path) -> Selection,
     transform: &FileTransform<'_>,
 ) -> Result<(), EngineError> {
     copy_tree(source, dest, include, transform, TreeTrust::HostOwned)
@@ -298,10 +292,10 @@ pub fn copy_profile_tree(
 /// descriptor pinning (in the awman-owned `runs` directory above it) and the
 /// same byte and entry limits.
 #[cfg(unix)]
-pub fn copy_run_tree(
+pub(crate) fn copy_run_tree(
     source: &Path,
     dest: &Path,
-    include: &dyn Fn(&Path) -> bool,
+    include: &dyn Fn(&Path) -> Selection,
     transform: &FileTransform<'_>,
 ) -> Result<(), EngineError> {
     let staging = source.parent().unwrap_or(source).to_path_buf();
@@ -318,7 +312,7 @@ pub fn copy_run_tree(
 fn copy_tree(
     source: &Path,
     dest: &Path,
-    include: &dyn Fn(&Path) -> bool,
+    include: &dyn Fn(&Path) -> Selection,
     transform: &FileTransform<'_>,
     trust: TreeTrust,
 ) -> Result<(), EngineError> {
@@ -341,16 +335,16 @@ fn copy_tree(
         Some(dest),
         &mut budget,
         Path::new(""),
-        &|path| include(path).into(),
+        include,
         Some(transform),
     )
     .map(|_| ())
 }
 #[cfg(not(unix))]
-pub fn copy_profile_tree(
+pub(crate) fn copy_profile_tree(
     _source: &TrustedBase,
     _dest: &Path,
-    _include: &dyn Fn(&Path) -> bool,
+    _include: &dyn Fn(&Path) -> Selection,
     _transform: &FileTransform<'_>,
 ) -> Result<(), EngineError> {
     Err(EngineError::Config(
@@ -358,10 +352,10 @@ pub fn copy_profile_tree(
     ))
 }
 #[cfg(not(unix))]
-pub fn copy_run_tree(
+pub(crate) fn copy_run_tree(
     _source: &Path,
     _dest: &Path,
-    _include: &dyn Fn(&Path) -> bool,
+    _include: &dyn Fn(&Path) -> Selection,
     _transform: &FileTransform<'_>,
 ) -> Result<(), EngineError> {
     Err(EngineError::Config(
@@ -421,10 +415,17 @@ fn copy_selected_dir(
         let kind = SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT;
         if kind == SFlag::S_IFREG {
             if selection == Selection::Directory {
-                return Err(EngineError::Config(format!(
-                    "{} must be a directory to reach the selected settings path; remove the file or correct settings.host_paths and retry",
-                    from.display()
-                )));
+                return Err(EngineError::Config(if budget.host.is_some() {
+                    format!(
+                        "{} must be a directory to reach the selected settings path; remove the file or correct settings.host_paths and retry",
+                        from.display()
+                    )
+                } else {
+                    format!(
+                        "{} must be a directory to reach selected profile state; remove the file and retry",
+                        rel.display()
+                    )
+                }));
             }
             budget.take_entry(&from, &rel)?;
             let limit = budget.file_limit();
@@ -502,6 +503,17 @@ fn copy_selected_dir(
         }
         if kind != SFlag::S_IFDIR {
             return Err(refused(&from, StableReadError::LinkOrSpecial));
+        }
+        if selection == Selection::File {
+            // Refused before opening, so no descendant is ever read.
+            return Err(EngineError::Config(format!(
+                "{} must be a regular file, not a directory; remove the directory and retry",
+                if budget.host.is_some() {
+                    from.display().to_string()
+                } else {
+                    rel.display().to_string()
+                }
+            )));
         }
         // Open relative to the held directory, then inspect the opened inode.
         // A swap to a symlink fails, including between enumeration and open.
@@ -772,7 +784,13 @@ mod tests {
         copy_profile_tree(
             &TrustedBase::resolve(&home.alias_home),
             &tree.path().join("tree"),
-            &|p| p == Path::new(".claude.json"),
+            &|p| {
+                if p == Path::new(".claude.json") {
+                    Selection::File
+                } else {
+                    Selection::Skip
+                }
+            },
             &|_, bytes| Ok(bytes),
         )
         .unwrap();
@@ -862,7 +880,10 @@ mod tests {
             .unwrap();
         let source = TrustedBase::resolve(data_home.path()).beneath("profiles/g-1/tree");
         let dest = tempdir();
-        assert!(copy_profile_tree(&source, dest.path(), &|_| true, &|_, b| Ok(b)).is_err());
+        assert!(
+            copy_profile_tree(&source, dest.path(), &|_| Selection::Include, &|_, b| Ok(b))
+                .is_err()
+        );
         assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
     }
 

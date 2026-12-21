@@ -2164,6 +2164,17 @@ is the settings root itself or contains it, the root is settings, not a skill
 directory: nothing is excluded as a native skill and the selected settings are
 copied (`settings.host_paths` is how such a definition narrows what it brings). Profile run trees remain governed by
 the profile settings/history contract and are not re-snapshotted as host settings.
+Antigravity additionally selects the single regular-file leaf
+`.gemini/antigravity-cli/cache/onboarding.json` (`HostSettingsSpec.regular_files`):
+its ancestors are entered only to reach it, nothing below or beside it in `cache/`
+is selected, and a directory at the leaf is refused before it is opened. The leaf is
+copied intact on the ordinary route. `AgentEngine::build_container_options` then runs
+`antigravity_setup::preflight` against the effective private `.gemini` tree (or the
+entered profile's run tree) and raises `EngineError::AntigravitySetupRequired` when a
+task-supplying interactive launch on the default consumer sign-in route has known
+incomplete setup; unrecognized state is not treated as complete and no marker is
+written or inferred. Docker Sandboxes (`kit_declarative`) bypasses this path and its
+managed-file restrictions are unchanged.
 Mount guards transfer staged settings ownership to the launch.
 
 #### Copy policy: budgets and exclusions

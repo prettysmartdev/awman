@@ -17,6 +17,10 @@ pub const EXECUTION_LABEL: &str = "awman.profile-execution";
 
 /// Why a run's history was withheld: its output did not finish draining.
 const OUTPUT_INCOMPLETE: &str = crate::data::agent_failure::OUTPUT_INCOMPLETE;
+/// Recovery for an Antigravity profile saved before its CLI settings and
+/// onboarding state were part of the profile layout. Nothing is migrated,
+/// reseeded or deleted.
+const ANTIGRAVITY_LAYOUT_RECOVERY: &str = "this profile was saved with an older Antigravity state layout; use a new profile name seeded from completed Antigravity setup. The old profile and its history are kept, and you do not need to delete it to launch";
 
 /// The profile withheld this run's history because its output was
 /// incomplete ([`CommandError::ProfileOutputIncomplete`]).
@@ -434,10 +438,12 @@ pub fn enter_sync(
         manifest.state_layout = spec.layout_key();
         lease.write_manifest(&manifest)?;
     } else if manifest.state_layout != spec.layout_key() {
-        return Err(unsupported(
-            agent,
-            "profile was created for a different provider state layout; select or create a matching profile",
-        ));
+        let reason = if agent.as_str() == "antigravity" {
+            ANTIGRAVITY_LAYOUT_RECOVERY
+        } else {
+            "profile was created for a different provider state layout; select or create a matching profile"
+        };
+        return Err(unsupported(agent, reason));
     }
     if manifest.native_sessions.len() >= MAX_NATIVE_SESSIONS {
         return Err(CommandError::Other(format!(

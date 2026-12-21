@@ -340,6 +340,10 @@ pub enum EngineError {
     #[error("host settings copy was cancelled")]
     HostSettingsCopyCancelled,
 
+    /// A provider setup interaction is required before an unattended task.
+    #[error("{message}")]
+    AntigravitySetupRequired { message: String },
+
     /// An agent's host settings could not be delivered.
     #[error("{agent} host settings (~/{relative}): {source}")]
     HostSettings {
@@ -1056,6 +1060,7 @@ impl EngineError {
                 crate::data::host_settings_report::HOST_SETTINGS_BUDGET_EXCEEDED
             }
             Self::HostSettingsCopyCancelled => "cancelled",
+            Self::AntigravitySetupRequired { .. } => "antigravity_setup_required",
             Self::ImageAcquisitionCancelled => "cancelled",
             Self::ImageUnverifiable { .. } => "image_unverifiable",
             Self::ImageBuildFailed { .. }
@@ -1098,6 +1103,7 @@ impl EngineError {
             || matches!(
                 self,
                 Self::HostSettingsBudget(_)
+                    | Self::AntigravitySetupRequired { .. }
                     | Self::UnknownAgent { .. }
                     | Self::AgentDefinitionUntrusted { .. }
                     | Self::AgentModeConflict { .. }
@@ -1128,7 +1134,7 @@ impl EngineError {
             // A referenced agent that does not exist is "resource missing",
             // the same class as a vanished agent container.
             EngineError::ImageAcquisitionCancelled | EngineError::HostSettingsCopyCancelled => 130,
-            EngineError::HostSettingsBudget(_) => 2,
+            EngineError::HostSettingsBudget(_) | EngineError::AntigravitySetupRequired { .. } => 2,
             EngineError::AgentNotFound { .. } | EngineError::UnknownAgent { .. } => 4,
             EngineError::Container(_) | EngineError::ContainerRuntimeUnavailable { .. } => 3,
             EngineError::UnknownRuntime { .. }

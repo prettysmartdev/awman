@@ -137,6 +137,26 @@ async fn empty_writable_settings_do_not_admit_late_host_configuration() {
     assert!(runtime.launches.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn queued_antigravity_with_only_onboarding_state_is_still_refused() {
+    let s = crate::support::sandbox(
+        "command::project::admission::queued_antigravity_with_only_onboarding_state_is_still_refused",
+    );
+    let (api, seed, _, runtime) = fixture(&s);
+    let onboarding = s
+        .home()
+        .join(".gemini/antigravity-cli/cache/onboarding.json");
+    std::fs::create_dir_all(onboarding.parent().unwrap()).unwrap();
+    std::fs::write(&onboarding, r#"{"onboardingComplete":true}"#).unwrap();
+    let request = serde_json::from_value(serde_json::json!({"agents":["antigravity"]})).unwrap();
+    let error = service()
+        .issue(&api, seed.project().unwrap().project_id, request)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "project_admission_unsupported", "{error}");
+    assert!(runtime.launches.lock().unwrap().is_empty());
+}
+
 #[cfg(not(windows))]
 #[tokio::test]
 async fn target_enqueue_restart_dequeue_and_replay_checks_use_the_sealed_plan() {

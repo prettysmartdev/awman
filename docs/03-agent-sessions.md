@@ -769,7 +769,7 @@ files and directories must still pass the safety checks below.
 | Cursor | No host settings or credentials; starts with private storage and explicitly granted authentication. |
 | Copilot | Config/settings, instructions, MCP/LSP definitions, agents, hooks, extensions, installed plugins, skills and MCP credential files. |
 | Cline | Global state, secrets and the settings directory under `~/.cline/data`. |
-| Antigravity | Settings, instructions, CLI rules/agents/hooks/plugins/skills and credentials supplied separately. |
+| Antigravity | Settings, the first-run setup record (`antigravity-cli/cache/onboarding.json` only), instructions, CLI rules/agents/hooks/plugins/skills and credentials supplied separately. |
 
 The selection is explicit: other files in these directories are not copied.
 Keep custom helper files within the supported customization directories, or
@@ -1435,6 +1435,92 @@ Changes inside the staged copy do not modify the host directory.
 ### Auth precedence
 
 Antigravity uses the Gemini API key only when `modelProvider` is `gemini`. Without that setting it uses account sign-in.
+
+### First-run setup (theme and data use)
+
+Antigravity asks you to choose a theme and answer a data-use question the first
+time you run it. Signing in does not answer them, and answering them does not sign
+you in. awman copies the setup you already completed on your host into each fresh
+container, so Antigravity can find it there instead of starting from nothing:
+
+- `~/.gemini/antigravity-cli/settings.json` (your preferences, including
+  `colorScheme`) and the completion record
+  `~/.gemini/antigravity-cli/cache/onboarding.json` are copied into the session's
+  private settings. The rest of the `cache/` folder, your history and your
+  credentials are not selected by this.
+- The completion record is copied unchanged. awman never marks setup as complete,
+  never fills in a missing or `false` value, and never changes your data-use or
+  telemetry choice. That choice belongs to your account, not to awman.
+- Custom theme files under `~/.gemini/antigravity-cli/themes/` are not copied. A
+  built-in `colorScheme` name carries over; a custom one is kept by name but its
+  theme file is not delivered.
+- Changes made inside the session, including answers to setup screens, apply to the
+  private copy only and never update your host files.
+- Excluding the file or a folder above it with
+  [`agents.hostSettings.overrides.antigravity.exclude`](07-configuration.md#host-settings-limits)
+  is honored; awman does not restore it. A setup record that is not a regular file
+  (a folder, link or other special file) refuses the launch with the affected path.
+
+#### When setup is incomplete
+
+If you have not finished Antigravity setup on your host, the record is missing or
+every completion flag is `false`. awman then behaves as follows when the session's
+settings use the default Google account sign-in (no `modelProvider`) and a sign-in
+credential is staged:
+
+- A **blank interactive session** (`awman chat --agent antigravity`) opens normally
+  and shows Antigravity's own setup, so you can answer it yourself.
+- A launch that **supplies a task** to an interactive session, including
+  workflow steps and `exec prompt` runs without `--headless`, is refused before the task is
+  delivered. awman does not launch a host agent and does not answer the screens for
+  you. The error code is `antigravity_setup_required` (exit code 2, HTTP 409) and it
+  names the settings source, never your settings contents.
+- A headless run (`--headless`, or `--agent-flag=--print`) is not refused on the
+  basis of this record. Whether such a run needs completed setup is not established,
+  so complete setup before relying on it unattended.
+- A malformed record (not a JSON object, or a completion flag that is not a
+  boolean) fails with a settings error on every route. Unrecognized or partial
+  records, an explicit `modelProvider`, and a missing staged sign-in are not
+  judged by awman; Antigravity's own checks apply. They are never treated as
+  complete: a command-line launch that supplies a task warns that setup could not
+  be confirmed.
+
+To recover, finish setup yourself in a normal Antigravity session on your host (or
+see the profile route below), remove the exclusion if you added one, and retry. An
+answer given in an ordinary disposable awman container does not update your host
+settings, so it will be asked again.
+
+A marker that says setup is complete is not proof that your sign-in is valid;
+missing or expired credentials still produce the usual authentication errors.
+
+### Antigravity and settings profiles
+
+An Antigravity [settings profile](#settings-profiles) keeps the CLI preferences
+(`model`, `modelProvider`, `colorScheme`, `lightColorScheme`, `darkColorScheme`
+and a `toolPermission` of `strict`, plus restrictive `exclude`/`deny` rules) and the
+completion record. Only the boolean completion flags are retained, exactly as they
+were: `false` stays `false` and an absent flag stays absent. Hooks, trusted
+workspaces, telemetry and endpoint settings, and credentials are not retained.
+
+The profile is seeded from your host the first time it is used. After that its saved
+state wins; later changes on your host are not merged in. To complete setup in a
+profile, run `awman chat --agent antigravity --settings-profile NAME` interactively,
+answer the setup, and close the session normally; the profile keeps the recorded
+completion flags for later launches.
+
+A profile saved by an earlier awman used a different Antigravity layout and is
+refused with a message to use a new profile name seeded from completed setup. The old
+profile and its history are kept and you do not need to delete it to launch. awman
+does not migrate it or reseed it from your host.
+
+### Antigravity runtime coverage
+
+The setup record is delivered through the same private settings copy on Docker,
+Apple Containers and the builtin microVM. Docker Sandboxes (`sbx`) delivers no host
+settings to Antigravity, so this setup reuse does not apply there and awman does not
+check setup state before a task is delivered; Antigravity may show its setup screens; see
+[Runtimes](11-runtimes.md#docker-sandboxes-experimental). Queued project jobs
+continue to refuse Antigravity because its settings are delivered as private files.
 
 ### Model configuration
 

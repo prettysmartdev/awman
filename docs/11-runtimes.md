@@ -669,6 +669,12 @@ prepares the kit and validates it locally. It does not create a sandbox, pull an
 image or check a provider credential, so a successful `ready` does not mean the
 agent is authenticated.
 
+Antigravity's reuse of your completed first-run setup is delivered through private
+settings copies on Docker, Apple Containers and the builtin microVM. It is not
+delivered on `sbx`, which provides no host settings to Antigravity, and awman does not
+check Antigravity setup state there before delivering a task. See
+[First-run setup](03-agent-sessions.md#first-run-setup-theme-and-data-use).
+
 ### How sandboxes are used
 
 One sandbox is kept per workspace and agent (named `awman-<hash>-<agent>`).

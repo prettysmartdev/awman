@@ -616,6 +616,11 @@ fn resume_spec(name: &str) -> Option<super::definition::NativeResumeSpec> {
         model_fallback: (name == "opencode-v2").then_some(interactive),
     })
 }
+/// Antigravity CLI preferences (`colorScheme` and friends).
+pub(crate) const ANTIGRAVITY_CLI_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
+/// Antigravity's locally recorded setup completion markers.
+pub(crate) const ANTIGRAVITY_ONBOARDING: &str = ".gemini/antigravity-cli/cache/onboarding.json";
+
 fn profile_spec(name: &str) -> Option<super::profile_state::ProfileStateSpec> {
     use super::profile_state::{ProfileRoot, ProfileStateSpec, SeedRule, SeedSanitizer::*};
     type ProfileRow = (
@@ -707,7 +712,12 @@ fn profile_spec(name: &str) -> Option<super::profile_state::ProfileStateSpec> {
         ),
         "antigravity" => (
             vec![(".gemini", false, None)],
-            vec![(".gemini/settings.json", AntigravitySettings)],
+            vec![
+                // Existing awman compatibility input, not the CLI preferences.
+                (".gemini/settings.json", AntigravitySettings),
+                (ANTIGRAVITY_CLI_SETTINGS, AntigravityCliSettings),
+                (ANTIGRAVITY_ONBOARDING, AntigravityOnboarding),
+            ],
             vec![
                 ".gemini/antigravity-cli/conversations",
                 ".gemini/antigravity-cli/brain",
@@ -857,6 +867,9 @@ fn host_settings_spec(name: &str) -> super::host_settings::HostSettingsSpec {
             ".gemini/AGENTS.md",
             ".gemini/config/config.json",
             ".gemini/antigravity-cli/settings.json",
+            // Completed setup state (theme and data-use acknowledgement). Only
+            // this leaf of the cache directory is selected.
+            ANTIGRAVITY_ONBOARDING,
             ".gemini/antigravity-cli/mcp_config.json",
             ".gemini/antigravity-cli/rules",
             ".gemini/antigravity-cli/agents",
@@ -891,6 +904,11 @@ fn host_settings_spec(name: &str) -> super::host_settings::HostSettingsSpec {
             })
         },
         paths: strings(paths),
+        regular_files: if name == "antigravity" {
+            strings(&[ANTIGRAVITY_ONBOARDING])
+        } else {
+            vec![]
+        },
         file_suffixes: if name == "codex" {
             vec![(".codex".into(), ".config.toml".into())]
         } else {

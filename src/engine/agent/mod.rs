@@ -25,6 +25,7 @@ use crate::engine::overlay::{ContextOverlay, DirectorySpec, OverlayEngine, Overl
 use crate::engine::sandbox::options::SandboxOption;
 use crate::engine::worker::lease_workspace::{read_only_unsupported, validate_workspace_mounts};
 
+mod antigravity_setup;
 pub mod audit;
 pub mod automation;
 pub mod custom;
@@ -359,6 +360,8 @@ pub struct AgentRunOptions {
     pub working_dir_override: Option<std::path::PathBuf>,
     pub native_session: Option<crate::data::settings_profile::NativeSessionId>,
     pub profile_state: Option<profile_state::ProfileRunState>,
+    /// Validated name of the selected profile, for setup recovery messages.
+    pub settings_profile_name: Option<crate::data::settings_profile::SettingsProfileName>,
     /// WI 0070: the execution-private native lifecycle channel mounted at
     /// `/awman/automation` for an interactive automation launch. Container
     /// runtimes only; a sandbox runtime launches without it (native
@@ -386,6 +389,9 @@ pub struct AgentRunOptions {
     /// and the caller prepends
     /// [`AgentEngine::project_first_prompt_context`] to that first prompt.
     pub first_prompt_out_of_band: bool,
+    /// An actual task is being withheld for caller-driven delivery. Idle
+    /// automation can own the first prompt channel without supplying a task.
+    pub first_task_out_of_band: bool,
     pub allow_docker: bool,
     pub non_interactive: bool,
     /// Opt in to translated structured stdout for API launches.
@@ -2257,6 +2263,18 @@ impl AgentEngine {
                 }
             }
         }
+        let antigravity_root = if matches!(def.settings_mount, SettingsMount::Antigravity) {
+            if let Some(profile) = &run.profile_state {
+                Some(profile.run_dir.join(".gemini"))
+            } else {
+                settings
+                    .iter()
+                    .find(|staged| staged.relative == Path::new(".gemini"))
+                    .map(|staged| staged.guard.host_path().to_path_buf())
+            }
+        } else {
+            None
+        };
         let sanctioned_mounts = overlays.clone();
         for staged in settings {
             options.push(ContainerOption::RetainMountGuard(staged.guard));
@@ -2403,6 +2421,14 @@ impl AgentEngine {
             &private_dirs,
             &options,
         )?;
+        if matches!(def.settings_mount, SettingsMount::Antigravity) {
+            antigravity_setup::preflight(
+                antigravity_root.as_deref(),
+                Path::new(guest_home),
+                run,
+                &options,
+            )?;
+        }
         Ok(options)
     }
 

@@ -1327,3 +1327,259 @@ fn policy_save_scopes_use_atomic_config_updates_and_show_masking() {
         vec![HostCopySaveScope::Project, HostCopySaveScope::Global]
     );
 }
+
+#[test]
+fn antigravity_private_staging_is_repeatable_and_isolated() {
+    use awman::engine::overlay::{OverlayEngine, OverlayRequest};
+    use std::sync::Arc;
+
+    let world =
+        World::new("engine::host_settings::antigravity_private_staging_is_repeatable_and_isolated");
+    let source = world.s.home().join(".gemini/antigravity-cli");
+    fs::create_dir_all(source.join("cache")).unwrap();
+    fs::create_dir_all(source.join("conversations")).unwrap();
+    let settings = br#"{"colorScheme":"tokyo night"}"#;
+    let onboarding = br#"{"consumerOnboardingComplete":true,"onboardingComplete":true}"#;
+    fs::write(source.join("settings.json"), settings).unwrap();
+    fs::write(source.join("cache/onboarding.json"), onboarding).unwrap();
+    for path in [
+        "cache/other.json",
+        "conversations/history.json",
+        "antigravity-oauth-token",
+        "cache/token.json",
+    ] {
+        fs::write(source.join(path), b"private fixture").unwrap();
+    }
+    let session = policy_session(&world);
+    let engine = OverlayEngine::new(&session)
+        .unwrap()
+        .with_secret_files_provider(Arc::new(|_| vec![]));
+    let request = OverlayRequest {
+        agent: Some(AgentName::new("antigravity").unwrap()),
+        container_home: Some("/home/guest-custom".into()),
+        ..Default::default()
+    };
+    let first = engine
+        .build_scoped_profile_overlays(&session, &request, None, &[], None)
+        .unwrap();
+    let second = engine
+        .build_scoped_profile_overlays(&session, &request, None, &[], None)
+        .unwrap();
+    let root = |overlays: &awman::engine::overlay::ResolvedOverlays| {
+        overlays
+            .overlays
+            .iter()
+            .find(|m| m.container_path == Path::new("/home/guest-custom/.gemini"))
+            .unwrap()
+            .host_path
+            .clone()
+    };
+    let a = root(&first);
+    let b = root(&second);
+    assert_ne!(a, b);
+    for staged in [&a, &b] {
+        assert!(!staged.starts_with(world.s.home()));
+        assert_eq!(
+            fs::read(staged.join("antigravity-cli/settings.json")).unwrap(),
+            settings
+        );
+        assert_eq!(
+            fs::read(staged.join("antigravity-cli/cache/onboarding.json")).unwrap(),
+            onboarding
+        );
+        for path in [
+            "cache/other.json",
+            "conversations/history.json",
+            "antigravity-oauth-token",
+            "cache/token.json",
+        ] {
+            assert!(
+                !staged.join("antigravity-cli").join(path).exists(),
+                "selected {path}"
+            );
+        }
+    }
+    fs::write(a.join("antigravity-cli/settings.json"), b"guest settings").unwrap();
+    fs::write(
+        a.join("antigravity-cli/cache/onboarding.json"),
+        b"guest onboarding",
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(b.join("antigravity-cli/cache/onboarding.json")).unwrap(),
+        onboarding
+    );
+    assert_eq!(
+        fs::read(b.join("antigravity-cli/settings.json")).unwrap(),
+        settings
+    );
+    drop(first);
+    assert!(!a.exists());
+    assert!(b.exists());
+    drop(second);
+    assert!(!b.exists());
+    assert_eq!(fs::read(source.join("settings.json")).unwrap(), settings);
+    assert_eq!(
+        fs::read(source.join("cache/onboarding.json")).unwrap(),
+        onboarding
+    );
+}
+
+#[test]
+fn antigravity_onboarding_only_selection_matches_delivery_and_exclusions() {
+    use awman::data::{
+        config::host_settings::HostExcludePath, host_settings_report::InventoryBounds,
+    };
+    use awman::engine::overlay::{HostSettingsInventory, OverlayEngine, OverlayRequest};
+    use std::sync::Arc;
+
+    let world = World::new("engine::host_settings::antigravity_onboarding_only_selection_matches_delivery_and_exclusions");
+    let cache = world.s.home().join(".gemini/antigravity-cli/cache");
+    fs::create_dir_all(&cache).unwrap();
+    let contents = br#"{"onboardingComplete":true}"#;
+    fs::write(cache.join("onboarding.json"), contents).unwrap();
+    fs::write(cache.join("other.json"), b"ignored").unwrap();
+    let session = policy_session(&world);
+    let engine = OverlayEngine::new(&session)
+        .unwrap()
+        .with_secret_files_provider(Arc::new(|_| vec![]));
+    let agent = AgentName::new("antigravity").unwrap();
+    let definition = awman::engine::agent::first_party::first_party("antigravity").unwrap();
+    let cancel = AtomicBool::new(false);
+    for excluded in [
+        None,
+        Some(".gemini/antigravity-cli/cache/onboarding.json"),
+        Some(".gemini/antigravity-cli/cache"),
+    ] {
+        let policy = HostCopyPolicy::with_limits(
+            agent.as_str(),
+            1024,
+            100,
+            excluded
+                .into_iter()
+                .map(|p| HostExcludePath::parse(p).unwrap())
+                .collect(),
+        );
+        let delivers = engine
+            .delivers_project_host_settings(&agent, &definition, &policy, &cancel)
+            .unwrap();
+        assert_eq!(delivers, excluded.is_none());
+        let inventory = engine
+            .host_settings_inventory(HostSettingsInventory {
+                env: &world.env,
+                definition: &definition,
+                project: true,
+                policy: &policy,
+                level: Path::new(".gemini"),
+                bounds: InventoryBounds::INTERACTIVE,
+                cancelled: &cancel,
+            })
+            .unwrap();
+        assert!(inventory.complete);
+        assert_eq!(
+            inventory.total_bytes,
+            if delivers { contents.len() as u64 } else { 0 }
+        );
+        let staged = engine
+            .build_scoped_profile_overlays(
+                &session,
+                &OverlayRequest {
+                    agent: Some(agent.clone()),
+                    host_copy: Some(Arc::new(policy)),
+                    ..Default::default()
+                },
+                None,
+                &[],
+                None,
+            )
+            .unwrap();
+        let mount = staged
+            .overlays
+            .iter()
+            .find(|m| m.container_path.ends_with(".gemini"))
+            .unwrap();
+        assert_eq!(
+            mount
+                .host_path
+                .join("antigravity-cli/cache/onboarding.json")
+                .exists(),
+            delivers
+        );
+        assert!(!mount
+            .host_path
+            .join("antigravity-cli/cache/other.json")
+            .exists());
+        if !delivers {
+            assert!(!mount.host_path.join("antigravity-cli/cache").exists());
+        }
+    }
+    fs::remove_file(cache.join("onboarding.json")).unwrap();
+    let generated = OverlayEngine::new(&session)
+        .unwrap()
+        .with_secret_files_provider(Arc::new(|_| {
+            vec![awman::engine::auth::keychain::AgentSecretFile {
+                relative_path: "antigravity-cli/antigravity-oauth-token".into(),
+                contents: b"fixture".to_vec(),
+                mode: 0o600,
+            }]
+        }));
+    assert!(generated
+        .delivers_project_host_settings(
+            &agent,
+            &definition,
+            &HostCopyPolicy::builtin_default(agent.as_str()),
+            &cancel
+        )
+        .unwrap());
+}
+
+#[test]
+fn unsafe_antigravity_onboarding_refuses_and_cleans_private_copy() {
+    use awman::engine::overlay::{OverlayEngine, OverlayRequest};
+    use std::sync::Arc;
+
+    let world = World::new(
+        "engine::host_settings::unsafe_antigravity_onboarding_refuses_and_cleans_private_copy",
+    );
+    let source = world.s.home().join(".gemini/antigravity-cli");
+    fs::create_dir_all(source.join("cache")).unwrap();
+    fs::write(source.join("settings.json"), b"{}").unwrap();
+    std::os::unix::fs::symlink(
+        source.join("settings.json"),
+        source.join("cache/onboarding.json"),
+    )
+    .unwrap();
+    let session = policy_session(&world);
+    let engine = OverlayEngine::new(&session)
+        .unwrap()
+        .with_secret_files_provider(Arc::new(|_| vec![]));
+    let temp = session.env().temp_dir();
+    let entries = || {
+        let mut paths: Vec<_> = fs::read_dir(&*temp)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let before = entries();
+    let error = engine
+        .build_scoped_profile_overlays(
+            &session,
+            &OverlayRequest {
+                agent: Some(AgentName::new("antigravity").unwrap()),
+                ..Default::default()
+            },
+            None,
+            &[],
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("host settings") && error.contains("symlink"),
+        "{error}"
+    );
+    assert_eq!(entries(), before, "failed staging left a private copy");
+    assert_eq!(fs::read(source.join("settings.json")).unwrap(), b"{}");
+}

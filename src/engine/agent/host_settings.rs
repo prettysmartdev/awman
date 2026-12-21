@@ -11,6 +11,10 @@ pub struct HostSettingsSpec {
     pub trust: Option<WorkspaceTrustSpec>,
     /// HOME-relative files or complete configuration subtrees.
     pub paths: Vec<String>,
+    /// Entries of `paths` that are exact regular-file leaves. Their ancestors
+    /// are entered only to reach them, a directory at the leaf is refused and
+    /// nothing below the leaf is ever selected.
+    pub regular_files: Vec<String>,
     /// Filename suffixes within an exact directory (Codex config profiles).
     pub file_suffixes: Vec<(String, String)>,
     /// Sensitive filenames excluded at every depth, case-insensitively.
@@ -33,6 +37,21 @@ pub enum WorkspaceTrustFormat {
 }
 
 impl HostSettingsSpec {
+    /// The exact regular-file leaf at or above `path`, unless a broader
+    /// subtree selection also covers `path`.
+    fn regular_file_leaf(&self, path: &Path) -> Option<&Path> {
+        let leaf = self
+            .regular_files
+            .iter()
+            .map(Path::new)
+            .find(|leaf| path.starts_with(leaf))?;
+        let subtree = self
+            .paths
+            .iter()
+            .any(|selected| !self.regular_files.contains(selected) && path.starts_with(selected));
+        (!subtree).then_some(leaf)
+    }
+
     fn includes(&self, path: &Path) -> bool {
         if path.components().any(|part| {
             self.excluded_names.iter().any(|name| {
@@ -238,9 +257,12 @@ impl SeedRequest<'_> {
                         pending.insert(full);
                         return;
                     }
-                    if selected == session_seed::Selection::Directory
-                        && kind != SizeRowKind::Directory
+                    if (selected == session_seed::Selection::Directory
+                        && kind != SizeRowKind::Directory)
+                        || (selected == session_seed::Selection::File && kind != SizeRowKind::File)
                     {
+                        // The copier refuses this entry; never count it as
+                        // deliverable settings.
                         unreadable = true;
                     }
                     let mut additions = vec![(full.clone(), entry.bytes)];
@@ -367,6 +389,14 @@ fn selection(
     };
     if !spec.includes(&full) {
         return Selection::Skip;
+    }
+    if let Some(leaf) = spec.regular_file_leaf(&full) {
+        // Exclusions were applied above; a file has nothing below to prune.
+        return if full == leaf {
+            Selection::File
+        } else {
+            Selection::Skip
+        };
     }
     if spec.paths.iter().any(|selected| full.starts_with(selected))
         || spec.file_suffixes.iter().any(|(dir, suffix)| {
@@ -576,6 +606,171 @@ mod selection_tests {
         for path in ["", "settings.json", "extensions/config.json"] {
             assert!(!selected(&def, ".pi/agent", false, Path::new(path)));
         }
+    }
+
+    fn antigravity_policy(exclude: &[&str]) -> HostCopyPolicy {
+        use crate::data::config::host_settings::HostExcludePath;
+        HostCopyPolicy::with_limits(
+            "antigravity",
+            1024 * 1024,
+            1000,
+            exclude
+                .iter()
+                .map(|path| HostExcludePath::parse(path).unwrap())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn antigravity_selects_only_the_onboarding_leaf_of_its_cache() {
+        use session_seed::Selection;
+        let def = crate::engine::agent::first_party::first_party("antigravity").unwrap();
+        let policy = antigravity_policy(&[]);
+        let select = |path: &str| selection(&def, &policy, ".gemini", false, Path::new(path));
+        assert_eq!(select("antigravity-cli"), Selection::Directory);
+        assert_eq!(select("antigravity-cli/cache"), Selection::Directory);
+        assert_eq!(
+            select("antigravity-cli/cache/onboarding.json"),
+            Selection::File
+        );
+        assert_eq!(select("antigravity-cli/settings.json"), Selection::Include);
+        for unselected in [
+            "antigravity-cli/cache/onboarding.json/private",
+            "antigravity-cli/cache/other.json",
+            "antigravity-cli/cache/history",
+            "antigravity-cli/conversations",
+            "antigravity-cli/brain",
+            "antigravity-cli/antigravity-oauth-token",
+            "cache/onboarding.json",
+        ] {
+            assert_eq!(select(unselected), Selection::Skip, "{unselected}");
+        }
+    }
+
+    #[test]
+    fn excluding_the_onboarding_leaf_or_an_ancestor_prunes_it() {
+        use session_seed::Selection;
+        let def = crate::engine::agent::first_party::first_party("antigravity").unwrap();
+        for exclude in [
+            ".gemini/antigravity-cli/cache/onboarding.json",
+            ".gemini/antigravity-cli/cache",
+        ] {
+            let policy = antigravity_policy(&[exclude]);
+            let select = |path: &str| selection(&def, &policy, ".gemini", false, Path::new(path));
+            assert_eq!(
+                select("antigravity-cli/cache/onboarding.json"),
+                Selection::Skip,
+                "{exclude}"
+            );
+            // cache/ is only structural, so nothing else keeps it open.
+            assert_eq!(
+                select("antigravity-cli/cache"),
+                Selection::Skip,
+                "{exclude}"
+            );
+            assert_eq!(select("antigravity-cli/settings.json"), Selection::Include);
+        }
+        let policy = antigravity_policy(&[".gemini/antigravity-cli"]);
+        assert_eq!(
+            selection(
+                &def,
+                &policy,
+                ".gemini",
+                false,
+                Path::new("antigravity-cli/cache/onboarding.json")
+            ),
+            Selection::Skip
+        );
+    }
+
+    #[cfg(unix)]
+    fn antigravity_home() -> (awman_test_support::TestSandbox, std::path::PathBuf) {
+        let sandbox = awman_test_support::TestSandbox::new();
+        let home = sandbox.tmp().join("home");
+        let cli = home.join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(cli.join("cache")).unwrap();
+        std::fs::create_dir_all(cli.join("conversations")).unwrap();
+        std::fs::write(cli.join("settings.json"), r#"{"colorScheme":"dark"}"#).unwrap();
+        std::fs::write(cli.join("antigravity-oauth-token"), "token").unwrap();
+        std::fs::write(cli.join("conversations/one.json"), "{}").unwrap();
+        std::fs::write(cli.join("cache/other.json"), "{}").unwrap();
+        (sandbox, home)
+    }
+
+    #[cfg(unix)]
+    fn antigravity_seed(
+        home: &Path,
+        exclude: &[&str],
+        destination: Option<&Path>,
+    ) -> Result<bool, EngineError> {
+        let def = crate::engine::agent::first_party::first_party("antigravity").unwrap();
+        let policy = antigravity_policy(exclude);
+        let home = TrustedBase::resolve(home);
+        let cancelled = AtomicBool::new(false);
+        let request = SeedRequest {
+            definition: &def,
+            policy: &policy,
+            home: Some(&home),
+            data_home: None,
+            relative: ".gemini",
+            project: false,
+            cancelled: &cancelled,
+        };
+        request.selects_any()?;
+        request.seed(destination)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_staging_copies_the_onboarding_leaf_and_no_sibling_cache_state() {
+        let (sandbox, home) = antigravity_home();
+        let onboarding = home.join(".gemini/antigravity-cli/cache/onboarding.json");
+        let bytes = br#"{"onboardingComplete":true,"consumerOnboardingComplete":false}"#;
+        std::fs::write(&onboarding, bytes).unwrap();
+        let dest = sandbox.tmp().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        assert!(antigravity_seed(&home, &[], Some(&dest)).unwrap());
+        let cli = dest.join("antigravity-cli");
+        // Ordinary selected configuration is copied intact.
+        assert_eq!(
+            std::fs::read(cli.join("cache/onboarding.json")).unwrap(),
+            bytes
+        );
+        assert!(cli.join("settings.json").is_file());
+        assert_eq!(std::fs::read_dir(cli.join("cache")).unwrap().count(), 1);
+        for absent in ["antigravity-oauth-token", "conversations"] {
+            assert!(!cli.join(absent).exists(), "{absent}");
+        }
+        assert_eq!(std::fs::read(&onboarding).unwrap(), bytes);
+
+        let excluded = sandbox.tmp().join("excluded");
+        std::fs::create_dir_all(&excluded).unwrap();
+        antigravity_seed(
+            &home,
+            &[".gemini/antigravity-cli/cache/onboarding.json"],
+            Some(&excluded),
+        )
+        .unwrap();
+        assert!(!excluded.join("antigravity-cli/cache").exists());
+        assert!(excluded.join("antigravity-cli/settings.json").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_at_the_onboarding_leaf_or_a_file_at_cache_is_refused() {
+        let (_sandbox, home) = antigravity_home();
+        let leaf = home.join(".gemini/antigravity-cli/cache/onboarding.json");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::write(leaf.join("private"), "x").unwrap();
+        assert!(antigravity_seed(&home, &[], None).is_err());
+
+        let (_sandbox, home) = antigravity_home();
+        let cache = home.join(".gemini/antigravity-cli/cache");
+        std::fs::remove_dir_all(&cache).unwrap();
+        std::fs::write(&cache, "{}").unwrap();
+        assert!(antigravity_seed(&home, &[], None).is_err());
+        // An excluded leaf never opens either entry.
+        assert!(antigravity_seed(&home, &[".gemini/antigravity-cli/cache"], None).is_ok());
     }
 
     #[test]
