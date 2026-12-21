@@ -721,7 +721,7 @@ Creating a project never moves your existing tabs.
 
 ### The project strip
 
-Once a named project exists, a narrow strip appears on the left. Its top centers `awman` beside the tab bar; project squares start beside the execution window. **Default** is always first. Each project is a rounded square with a centered one- or two-letter label:
+Once a named project exists, a narrow strip appears on the left. Its top centers `awman` beside the tab bar; project squares start beside the execution window. **Default** is always first. Each project is a rounded square with a centered single initial, even when projects share the same initial. Press **Ctrl+P** to see their full names.
 
 - Cyan marks the active project.
 - `!` means a tab in that project is stuck or waiting for an answer, or the project itself cannot be used right now.
