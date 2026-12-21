@@ -638,6 +638,10 @@ async fn scheduled_verdict_run(test: &'static str, proceed: bool, close: bool) {
         assert_eq!(runs[0].status, RunStatus::Canceled);
         assert_eq!(runtime.launches.lock().unwrap().len(), 1);
         assert_eq!(host.snapshot(frontends.id()).unwrap().tabs.len(), 1);
+        frontends.stop();
+        drop(scheduler);
+        drop(frontends);
+        crate::squad::resident::close_store(store);
         s.finish();
         return;
     }
@@ -710,5 +714,9 @@ async fn scheduled_verdict_run(test: &'static str, proceed: bool, close: bool) {
         runtime.launches.lock().unwrap().len(),
         if proceed { 2 } else { 1 }
     );
+    frontends.stop();
+    drop(scheduler);
+    drop(frontends);
+    crate::squad::resident::close_store(store);
     s.finish();
 }

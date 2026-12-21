@@ -103,6 +103,13 @@ fn vt_console_output_preserves_status_reports_through_a_pty() {
         .stdout("visible output\r\n\x1b]7501;state=done\x07")
         .hold_after_output();
     let mut child = sandbox.pty_command("terminal-output").spawn();
+    #[cfg(windows)]
+    {
+        // This test owns the outer terminal and must answer ConPTY's
+        // cursor inheritance handshake before the fake can start.
+        child.wait_for_output("\x1b[6n", Duration::from_secs(10));
+        child.write_all(b"\x1b[1;1R");
+    }
     awman_test_support::wait_for_with(
         "complete status report through the PTY",
         Duration::from_secs(10),

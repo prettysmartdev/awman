@@ -1103,7 +1103,7 @@ prompt = "work"
 /// The evaluator's actual workflow frontend interface, with a structured
 /// message stream we can inspect across the production command handoff.
 struct WorkflowFrontends {
-    bus: awman::command::commands::api_server::event_bus::EventBus,
+    bus: Arc<awman::command::commands::api_server::event_bus::EventBus>,
 }
 impl awman::command::commands::squad::evaluation::SquadRunFrontends for WorkflowFrontends {
     fn run_frontend(
@@ -1264,12 +1264,12 @@ abort_on_failure = false
                     .exit(if index < 3 { 128 } else { 0 });
             }
         }
-        let bus = awman::command::commands::api_server::event_bus::EventBus::new(2048);
+        let bus = Arc::new(awman::command::commands::api_server::event_bus::EventBus::new(2048));
         let mut events = bus.subscribe();
         let evaluator = LocalTaskEvaluator::new(
             engines.clone(),
             env.clone(),
-            Arc::new(WorkflowFrontends { bus }),
+            Arc::new(WorkflowFrontends { bus: bus.clone() }),
         );
         let mut request = EvaluationRequest {
             cancel: tokio_util::sync::CancellationToken::new(),
@@ -1294,6 +1294,11 @@ abort_on_failure = false
         let outcome = evaluator
             .run_workflow_command(&request, &session, command, interaction)
             .await;
+        bus.close_output_drains();
+        assert!(
+            bus.wait_output_drained(std::time::Duration::from_secs(5))
+                .await
+        );
         let mut output = String::new();
         while let Ok(event) = events.try_recv() {
             output.push_str(&serde_json::to_string(&event).unwrap());
@@ -1333,10 +1338,19 @@ abort_on_failure = false
             ));
             for step in &state.teardown_step_states[2..] {
                 assert!(
-                    matches!(&step.status, awman::data::workflow_state::PhaseStepStatus::Failed { error } if error.contains("credentials missing")),
+                    matches!(
+                        &step.status,
+                        awman::data::workflow_state::PhaseStepStatus::Failed { .. }
+                    ),
                     "{step:?}"
                 );
             }
+            // PTY phases combine stderr with stdout; their persisted error
+            // field is empty, but the actual diagnostics must reach the user.
+            assert!(
+                output.matches("credentials missing").count() >= 2,
+                "{output}"
+            );
         }
         assert!(!output.contains("prerequisite policy not set"), "{output}");
         assert!(

@@ -2049,6 +2049,9 @@ key-handler code, and the same close and cancel flow.
   scheduler's container sweep.
 - **Always interactive.** Every Squad run uses PTY terminals of
   `daemon.terminal.{cols,rows}`. Squad interaction reads no configuration.
+  On Windows the engine answers ConPTY's initial cursor-inheritance query
+  for its fresh terminal itself, so startup never depends on a viewer. Only
+  that initial query is consumed; subsequent terminal output is unchanged.
 - **Daemon loss.** The tab set is memory only. After a daemon restart the
   scheduler reconciles orphaned runs as before and the new resident instance
   starts with the dashboard alone; frontends are told the old instance ended

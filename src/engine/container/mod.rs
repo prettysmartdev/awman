@@ -19,6 +19,8 @@ mod attach_socket;
 mod backend;
 pub mod background;
 mod builtin;
+#[cfg(any(windows, test))]
+mod conpty_startup;
 mod deferred;
 pub mod display;
 mod docker;

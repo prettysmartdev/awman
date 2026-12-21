@@ -681,6 +681,7 @@ async fn run(
     if let Some(set) = resident {
         set.stop();
     }
+    crate::squad::resident::close_store(store);
     s.finish();
     (stages, completion)
 }

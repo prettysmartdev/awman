@@ -1073,7 +1073,8 @@ guardrails to every run rather than leaving them optional:
   as a dynamic workflow would. The countdown's start, cancellation, and
   auto-advance are recorded in the daemon log (never each tick). Agents still
   run in a terminal-sized PTY, so a task tab or attach shows the real interactive
-  agent interface.
+  agent interface. Runs start and continue without an attached viewer,
+  including on Windows.
 - **A run's status follows what actually happened.** A run is recorded as
   `failed` — and the task backs off — when its generated workflow exits
   non-zero: a step container that crashes, a setup step marked

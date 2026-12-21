@@ -36,6 +36,18 @@ pub(crate) fn start(
     (host, tabs)
 }
 
+/// Close the fixture's database after the stopped resident's last pump has
+/// released its dashboard. Windows cannot remove an open SQLite database.
+pub(crate) fn close_store(store: Arc<TaskStore>) {
+    awman_test_support::wait_for_with(
+        "resident task store release",
+        std::time::Duration::from_secs(5),
+        || (Arc::strong_count(&store) == 1).then_some(()),
+        || format!("task store owners: {}", Arc::strong_count(&store)),
+    );
+    drop(store);
+}
+
 use awman::{
     command::{
         commands::{
