@@ -102,11 +102,11 @@ pub fn read_health(dir: &Path) -> Option<Result<HealthFile>> {
 fn ensure_current_ledger(path: &Path) -> Result<()> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                || error.kind() == std::io::ErrorKind::IsADirectory =>
-        {
-            return Ok(())
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound || path.is_dir() => {
+            // Windows reports PermissionDenied when reading a directory.
+            // It has no ledger envelope to validate; the append path still
+            // records the failure and prevents a clean checkpoint.
+            return Ok(());
         }
         Err(error) => return Err(error.into()),
     };
