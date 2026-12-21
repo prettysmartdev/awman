@@ -455,8 +455,7 @@ async fn default_agent_tui_chat_launches_every_shipped_agent_in_a_named_project(
 /// defined globally, under both setup sources and every runtime kind (a
 /// recording stand-in with that runtime's capabilities). Docker, Apple
 /// Containers and the builtin runtime build the same project view (recipe
-/// guest path, no definition directory mount); Docker Sandboxes refuses the
-/// project mounts before any launch.
+/// guest path, no definition directory mount).
 #[test]
 fn shipped_custom_agents_take_the_same_project_view_on_every_runtime() {
     use super::super::chat_exec::{engines, Runtime};
@@ -466,7 +465,7 @@ fn shipped_custom_agents_take_the_same_project_view_on_every_runtime() {
     use awman::data::session::AgentName;
     use awman::data::workspace::WorkspaceAccess;
     use awman::engine::agent::AgentRunOptions;
-    use awman::engine::agent_runtime::{ImageAcquisition, ResolvedAgentOptions};
+    use awman::engine::agent_runtime::ImageAcquisition;
     use std::sync::Arc;
     for source in [SetupSource::Project, SetupSource::PrimaryRepo] {
         let w = world("command::project::custom_agents::identity_and_trust::shipped_custom_agents_take_the_same_project_view_on_every_runtime");
@@ -482,17 +481,11 @@ fn shipped_custom_agents_take_the_same_project_view_on_every_runtime() {
             let name = AgentName::new(agent.name).unwrap();
             for kind in RuntimeKind::ALL {
                 let what = format!("{} {source:?} {kind:?}", agent.name);
-                let sbx = *kind == RuntimeKind::DockerSbxExperimental;
                 let builtin = *kind == RuntimeKind::BuiltinExperimental;
                 let mut runtime = Runtime::new();
                 runtime.name = kind.engine_name();
-                runtime.caps.arbitrary_host_mounts = !sbx;
-                runtime.caps.kit_declarative = sbx;
-                runtime.caps.has_image_store = !sbx;
                 runtime.caps.per_launch_vm_settings = builtin;
-                runtime.caps.image_acquisition = if sbx {
-                    ImageAcquisition::Kit
-                } else if builtin {
+                runtime.caps.image_acquisition = if builtin {
                     ImageAcquisition::Import
                 } else {
                     ImageAcquisition::Build
@@ -509,10 +502,6 @@ fn shipped_custom_agents_take_the_same_project_view_on_every_runtime() {
                         checkouts: &[],
                     },
                 );
-                if sbx {
-                    assert!(plan.is_err(), "{what}: refused before launch");
-                    continue;
-                }
                 let plan = plan.unwrap_or_else(|e| panic!("{what}: {e}"));
                 let e = engines(&w.s, &session, runtime.clone());
                 let resolved = e
@@ -529,9 +518,7 @@ fn shipped_custom_agents_take_the_same_project_view_on_every_runtime() {
                         &Default::default(),
                     )
                     .unwrap_or_else(|e| panic!("{what}: {e}"));
-                let ResolvedAgentOptions::Container(options) = resolved else {
-                    panic!("{what}: container options expected");
-                };
+                let options = resolved;
                 assert_eq!(options.builtin_launch.is_some(), builtin, "{what}");
                 for guest in ["/workspace/repos/api", "/workspace/repos/web"] {
                     assert!(

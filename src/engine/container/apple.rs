@@ -342,6 +342,8 @@ impl ContainerBackend for AppleBackend {
         options.require_protected_git_view(self.protected_git_view(), self.name())?;
         // Apple's --tmpfs accepts a destination, rather than Docker's
         // destination:options syntax. See apple/container docs/volumes.md.
+        self.capabilities()
+            .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         options.tmpfs_bare_paths = true;
         if options.host_env.is_none() {
             options.host_env = self.env.clone();
@@ -412,21 +414,7 @@ impl ContainerBackend for AppleBackend {
                 .map_err(|e| {
                     EngineError::Container(format!("unparseable container stats output: {e}"))
                 })?;
-            let entry = match &value {
-                serde_json::Value::Array(arr) => {
-                    arr.first().cloned().unwrap_or(serde_json::Value::Null)
-                }
-                _ => value,
-            };
-            let cpu = entry
-                .get("cpuUsageUsec")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let mem = entry
-                .get("memoryUsageBytes")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            Ok((cpu, mem))
+            parse_stats_sample(&value)
         };
 
         let (cpu1, _) = take_sample(&handle.name)?;
@@ -461,11 +449,8 @@ impl ContainerBackend for AppleBackend {
             .ok_or_else(|| EngineError::AgentNotFound {
                 id: handle.id.clone(),
             })?;
-        let mut detail = crate::engine::agent_runtime::execution::default_detail(
-            true,
-            &current,
-            self.stats(&current),
-        );
+        let mut detail =
+            crate::engine::agent_runtime::execution::default_detail(&current, self.stats(&current));
         detail.owner = launcher_owner(&self.cli().snapshot(), &handle.name);
         Ok(detail)
     }
@@ -642,6 +627,8 @@ impl ContainerBackend for AppleBackend {
                 operation: "docker()",
             });
         }
+        self.capabilities()
+            .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         options.tmpfs_bare_paths = true;
         if options.host_env.is_none() {
             options.host_env = self.env.clone();
@@ -674,6 +661,53 @@ impl ContainerBackend for AppleBackend {
 
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
         apple_image_home_dir(self.cli(), tag)
+    }
+}
+
+/// Missing counters are unavailable measurements, never real zero readings.
+fn parse_stats_sample(value: &serde_json::Value) -> Result<(u64, u64), EngineError> {
+    let entry = match value {
+        serde_json::Value::Array(rows) => rows.first(),
+        _ => Some(value),
+    };
+    let counters = entry.and_then(|entry| {
+        Some((
+            entry.get("cpuUsageUsec")?.as_u64()?,
+            entry.get("memoryUsageBytes")?.as_u64()?,
+        ))
+    });
+    counters.ok_or_else(|| {
+        EngineError::Container("container stats sample has missing or invalid counters".into())
+    })
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unavailable_counters_are_errors_and_real_zero_is_preserved() {
+        for value in [
+            json!(null),
+            json!([]),
+            json!({}),
+            json!([{}]),
+            json!({"cpuUsageUsec": 0}),
+            json!({"memoryUsageBytes": 0}),
+            json!({"cpuUsageUsec": "bad", "memoryUsageBytes": 0}),
+            json!({"cpuUsageUsec": 0, "memoryUsageBytes": -1}),
+        ] {
+            assert!(parse_stats_sample(&value).is_err(), "{value}");
+        }
+        assert_eq!(
+            parse_stats_sample(&json!({"cpuUsageUsec":0,"memoryUsageBytes":0})).unwrap(),
+            (0, 0)
+        );
+        assert_eq!(
+            parse_stats_sample(&json!([{"cpuUsageUsec":1234,"memoryUsageBytes":65536}])).unwrap(),
+            (1234, 65536)
+        );
     }
 }
 
@@ -855,7 +889,6 @@ mod workspace_access_tests {
         // Exercise Apple's build path too: it validates and selects the bare
         // syntax without starting the CLI or registering credentials.
         let backend = AppleBackend::new(options.host_env.clone().unwrap());
-        assert!(backend.capabilities().read_only_workspace());
         backend.build(options.clone()).unwrap();
         options.tmpfs_bare_paths = true;
         let argv = super::super::docker::build_run_argv(

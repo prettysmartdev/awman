@@ -3,10 +3,7 @@ mod read_only;
 use awman::{
     command::commands::api_server::{event_bus::EventBus, owned_runtime::CommandOwnedRuntime},
     data::fs::{api_command_log::CommandStateWriter, api_paths::ApiPaths},
-    engine::{
-        agent_runtime::{AgentRuntimeEngine, ResolvedAgentOptions},
-        container::options::*,
-    },
+    engine::{agent_runtime::AgentRuntimeEngine, container::options::*},
     frontend::api::command_frontend::ApiDispatchFrontend,
 };
 use std::sync::Arc;
@@ -59,9 +56,7 @@ pub async fn run(runtime: Arc<dyn AgentRuntimeEngine>, selected: &str, image: &s
                 awman::data::config::builtin_launch::BuiltinLaunchSettings::default(),
             ));
         }
-        let instance = owned
-            .build(ResolvedAgentOptions::Container(Box::new(options)))
-            .unwrap();
+        let instance = owned.build(options).unwrap();
         assert_eq!(
             writer.result_contributions().outputs_mounted,
             Some(false),

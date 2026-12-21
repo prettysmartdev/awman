@@ -117,7 +117,6 @@ pub const TIPS: &[&str] = &[
     "For writable Git checkouts, choose Docker, Apple Containers or builtin microVMs.",
     "Manage worktrees and run `git gc` on the host so Git can update shared metadata.",
     "`awman config set runtime.kind apple --global` switches to Apple Containers.",
-    "Docker Sandboxes (`sbx`) cannot mount a writable Git checkout.",
     "If Git blocks a workflow update, check for another writer before removing a stale `index.lock`.",
     "The experimental `builtin` runtime runs microVMs on Apple Silicon and Linux x86_64 with KVM.",
     "Set `runtime.builtin.network.mode` to `public`, `allowlist` or `none` for builtin microVMs.",

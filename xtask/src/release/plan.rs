@@ -1,19 +1,24 @@
 //! The release plan: JSON produced by `cargo xtask gates release-plan`
-//! (gates-owned schema 1, design 5.4(b) and 7.15). The release module
+//! (gates-owned schema 2, design 5.4(b) and 7.15). The release module
 //! receives and validates the same JSON bytes from the gates-owned planner.
-//! Required fields have no defaults; only unknown optional
-//! fields of a supported schema are ignored.
 
 use super::error::{Step, Stop};
 use super::util::{is_sha256, sha256};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
+pub const NATIVE_IDS: [&str; 4] = [
+    "native.macos-arm64",
+    "native.linux-x64",
+    crate::manifest::release_policy::APPLE_NATIVE,
+    crate::manifest::release_policy::DOCKER_NATIVE,
+];
 /// Explicit evidence validity window (design 7.16); the manifest may lower it.
 pub const DEFAULT_VALIDITY_DAYS: u32 = 14;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Plan {
     pub schema: u32,
     pub manifest_sha256: String,
@@ -27,10 +32,10 @@ pub struct Plan {
     pub evidence_validity_days: Option<u32>,
     pub assets: Vec<AssetPlan>,
     pub native: Vec<NativePlan>,
-    pub sbx_smoke: Vec<SbxSmokePlan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct CiPlan {
     pub workflow: String,
     pub inputs: BTreeMap<String, String>,
@@ -39,6 +44,7 @@ pub struct CiPlan {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct AssetPlan {
     pub asset: String,
     pub build: String,
@@ -57,6 +63,7 @@ pub struct AssetPlan {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct NativePlan {
     pub id: String,
     pub asset: String,
@@ -74,22 +81,9 @@ pub struct NativePlan {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct SbxSmokePlan {
-    pub id: String,
-    pub asset: String,
-    pub triple: String,
-    pub host: String,
-    pub selection: String,
-    pub steps: Vec<String>,
-    pub ready_agent: String,
-    pub min_cli_version: String,
-    pub lifecycle_budget_seconds: u64,
-    pub ready_budget_seconds: u64,
-    pub budget_seconds: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FixturePlan {
+    #[serde(default)]
+    pub pending: Option<serde_json::Value>,
     pub id: String,
     pub file: String,
     pub arch: String,
@@ -114,6 +108,10 @@ impl Plan {
     /// Parse and validate. Invalid JSON or a missing required field is
     /// `manifest-stale`; a missing pin is `pin-pending`.
     pub fn parse(bytes: &[u8]) -> Step<(Plan, String)> {
+        let value = serde_json::from_slice(bytes)
+            .map_err(|e| Stop::new("manifest-stale", format!("invalid release plan: {e}")))?;
+        super::legacy::reject_retired_fields(&value)
+            .map_err(|_| Stop::new("manifest-stale", "retired fields in release plan"))?;
         let plan: Plan = serde_json::from_slice(bytes).map_err(|e| {
             Stop::new(
                 "manifest-stale",
@@ -129,6 +127,10 @@ impl Plan {
         if self.schema != SCHEMA {
             return bad(format!("unsupported release plan schema {}", self.schema));
         }
+        self.validate_native_policy()
+    }
+    pub(super) fn validate_native_policy(&self) -> Step {
+        let bad = |m: String| Err(Stop::new("manifest-stale", m));
         for (name, v) in [
             ("manifest_sha256", &self.manifest_sha256),
             ("policy_sha256", &self.policy_sha256),
@@ -166,7 +168,62 @@ impl Plan {
                 }
             }
         }
-        super::runtime_smoke::validate_plan(self)?;
+        if names
+            != [
+                "awman-macos-arm64",
+                "awman-linux-amd64",
+                "awman-linux-arm64",
+                "awman-windows-amd64.exe",
+            ]
+            .into()
+            || self.native.len() != NATIVE_IDS.len()
+        {
+            return bad("expected four shipping assets and four required native checks".into());
+        }
+        for (id, suite, budget) in [
+            (
+                "native.macos-arm64",
+                "artifact-signed-boot",
+                crate::manifest::release_policy::BOOT_BUDGET_SECONDS,
+            ),
+            (
+                "native.linux-x64",
+                "artifact-linux-boot",
+                crate::manifest::release_policy::BOOT_BUDGET_SECONDS,
+            ),
+            (
+                crate::manifest::release_policy::APPLE_NATIVE,
+                "artifact-apple-smoke",
+                480,
+            ),
+            (
+                crate::manifest::release_policy::DOCKER_NATIVE,
+                "artifact-docker-smoke",
+                480,
+            ),
+        ] {
+            let n = self.native(id).ok_or_else(|| {
+                Stop::new(
+                    "manifest-stale",
+                    format!("missing required runtime obligation {id}"),
+                )
+            })?;
+            let (asset, host, triple) = if id.starts_with("native.macos") {
+                ("awman-macos-arm64", "local", "aarch64-apple-darwin")
+            } else {
+                ("awman-linux-amd64", "ssh", "x86_64-unknown-linux-gnu")
+            };
+            if n.asset != asset
+                || n.host != host
+                || n.triple != triple
+                || n.suites != [suite]
+                || n.budget_seconds != budget
+                || n.tests != crate::manifest::release_policy::native_tests(id)?
+                || n.kit_artifact != format!("native-kit-{id}")
+            {
+                return bad(format!("invalid runtime selection {id}"));
+            }
+        }
         let mut native_ids = std::collections::BTreeSet::new();
         for n in &self.native {
             if !native_ids.insert(&n.id) {
@@ -189,18 +246,6 @@ impl Plan {
             }
             if !matches!(n.host.as_str(), "local" | "ssh") {
                 return bad(format!("native check {} has unknown host {}", n.id, n.host));
-            }
-            if n.id == crate::manifest::release_policy::SBX_NATIVE
-                && (n.asset != "awman-macos-arm64"
-                    || n.triple != "aarch64-apple-darwin"
-                    || n.host != "local"
-                    || n.suites != [crate::manifest::release_policy::SBX_SUITE]
-                    || !n.fixtures.is_empty()
-                    || n.previous_release.is_some()
-                    || n.budget_seconds != 1500
-                    || n.tests != crate::manifest::release_policy::native_tests(&n.id)?)
-            {
-                return bad("invalid SBX smoke selection or platform".into());
             }
             let mut seen = std::collections::BTreeSet::new();
             if !n.tests.iter().all(|t| seen.insert(t)) {
@@ -291,7 +336,7 @@ pub mod tests {
     }
 
     #[test]
-    fn the_contract_fixture_parses_with_four_assets_and_two_required_native_checks() {
+    fn the_contract_fixture_parses_with_four_assets_and_four_required_native_checks() {
         let (plan, digest) = Plan::parse(&fixture_bytes()).unwrap();
         assert_eq!(plan.assets.len(), 4);
         assert_eq!(plan.native.len(), 4);
@@ -310,7 +355,19 @@ pub mod tests {
                     v.as_object_mut().unwrap().remove("policy_sha256");
                 }),
             ),
-            ("manifest-stale", Box::new(|v| v["schema"] = 2.into())),
+            ("manifest-stale", Box::new(|v| v["schema"] = 3.into())),
+            (
+                "manifest-stale",
+                Box::new(|v| v["sbx_smoke"] = serde_json::json!([])),
+            ),
+            (
+                "manifest-stale",
+                Box::new(|v| v["native"][1]["host"] = "local".into()),
+            ),
+            (
+                "manifest-stale",
+                Box::new(|v| v["native"][3]["budget_seconds"] = 500.into()),
+            ),
             (
                 "manifest-stale",
                 Box::new(|v| v["native"][0]["required"] = false.into()),

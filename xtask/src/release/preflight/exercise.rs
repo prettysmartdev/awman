@@ -2,9 +2,8 @@
 use super::record::{Cleanup, Ownership};
 use crate::release::{
     error::{Step, Stop},
-    runtime_smoke::sbx::Target,
     util::{private_dir, read_json, sha256_file, valid_ssh_destination, write_json},
-    world::{BuilderFacts, ExerciseOps, ExerciseOutcome, ExerciseReq, KitInput},
+    world::{ExerciseOps, ExerciseOutcome, ExerciseReq},
 };
 use crate::test::runtime_owned::{self, Reservation, Service};
 use anyhow::{Context, Result};
@@ -147,15 +146,10 @@ fn successful(out: Output, code: &str) -> Step<Vec<u8>> {
 }
 pub struct RealOps {
     pub ssh: PathBuf,
-    /// Remote scratch base for owned SBX roots (production `/tmp`).
-    pub remote_tmp: String,
 }
 impl Default for RealOps {
     fn default() -> Self {
-        Self {
-            ssh: "ssh".into(),
-            remote_tmp: crate::release::runtime_smoke::sbx::REMOTE_TMP.into(),
-        }
+        Self { ssh: "ssh".into() }
     }
 }
 struct Apple<'a> {
@@ -513,192 +507,6 @@ impl ExerciseOps for RealOps {
         };
         finish(req, result, cleanup, resources, identity)
     }
-    fn sbx_kit_build(
-        &self,
-        target: &Target,
-        input: &KitInput,
-        req: &ExerciseReq,
-    ) -> ExerciseOutcome {
-        use crate::sbx_validation::release::kit_build as kb;
-        let mut identity = BTreeMap::new();
-        let mut resources = Vec::new();
-        let not_exercised = |reason: &str| ExerciseOutcome {
-            result: Ok(()),
-            identity: BTreeMap::new(),
-            ownership: None,
-            cleanup: Cleanup::NotNeeded,
-            not_exercised: Some(reason.into()),
-        };
-        let Some(sha) = input
-            .sha256
-            .as_deref()
-            .filter(|s| crate::release::util::is_sha256(s))
-        else {
-            return not_exercised("no verified diagnostic input");
-        };
-        if matches!(target, Target::Local) && !input.local.as_ref().is_some_and(|p| p.is_file()) {
-            return not_exercised("no verified diagnostic input");
-        }
-        if req.interrupted.load(Ordering::SeqCst) {
-            return ExerciseOutcome {
-                result: Err(Stop::new("interrupted", "interrupted before allocation")),
-                identity,
-                ownership: None,
-                cleanup: Cleanup::NotNeeded,
-                not_exercised: None,
-            };
-        }
-        let destination = match target {
-            Target::Ssh { destination } => Some(destination.as_str()),
-            Target::Local => None,
-        };
-        let i = match intent(req, "sbx-kit", destination) {
-            Ok(i) => i,
-            Err(e) => {
-                return ExerciseOutcome {
-                    result: Err(e),
-                    identity,
-                    ownership: None,
-                    cleanup: Cleanup::NotNeeded,
-                    not_exercised: None,
-                }
-            }
-        };
-        resources.push(i.name.clone());
-        let built = kb::kit_build(
-            target,
-            &kb::KitBuildReq {
-                dir: req.dir,
-                name: &i.name,
-                agent: &input.agent,
-                input: match (target, &input.local) {
-                    (Target::Local, Some(path)) => kb::KitInput::Local { path, sha256: sha },
-                    _ => kb::KitInput::Remote { sha256: sha },
-                },
-                deadline: Instant::now() + req.deadline,
-                interrupted: req.interrupted,
-                ssh: &self.ssh,
-                remote_tmp: &self.remote_tmp,
-            },
-        );
-        let result = match &built {
-            Ok(b) if !b.input_present && b.blocked.is_none() => Ok(()),
-            Ok(b) => {
-                identity.insert("cli_sha256".into(), b.cli_sha256.clone());
-                identity.insert("cli_version".into(), b.cli_version.clone());
-                identity.insert("predecessor_sha256".into(), sha.into());
-                identity.insert("builder".into(), kb::builder::NAME.into());
-                identity.insert(
-                    "host_cleanup_verified".into(),
-                    b.cleanup_verified.to_string(),
-                );
-                if !b.ready_sandbox.is_empty() {
-                    resources.push(b.ready_sandbox.clone());
-                }
-                if let Some(code) = &b.blocked {
-                    Err(Stop::new(
-                        match code.as_str() {
-                            "sbx-cli-missing" => "sbx-cli-missing",
-                            "sbx-not-signed-in" => "sbx-not-signed-in",
-                            "sbx-name-occupied" => "sbx-name-occupied",
-                            _ => "sbx-smoke-blocked",
-                        },
-                        format!("kit build prerequisite: {code}"),
-                    ))
-                } else if b.passed() {
-                    Ok(())
-                } else if kb::builder_storage_fault(&b.output) {
-                    Err(Stop::new(
-                        "sbx-builder-storage",
-                        format!(
-                            "predecessor kit build exited {:?}: {}",
-                            b.ready_exit,
-                            b.output.trim()
-                        ),
-                    ))
-                } else {
-                    // Environment readiness with a diagnostic input, never a product verdict.
-                    Err(Stop::new(
-                        "sbx-smoke-blocked",
-                        format!(
-                            "predecessor kit build exited {:?}, ready={}, runtime={:?}: {}",
-                            b.ready_exit,
-                            b.ready,
-                            b.runtime_kind,
-                            b.output.trim()
-                        ),
-                    ))
-                }
-            }
-            Err(e) => Err(Stop::new(kb::error_code(e), format!("{e:#}"))),
-        };
-        let input_absent = built
-            .as_ref()
-            .is_ok_and(|b| !b.input_present && b.blocked.is_none());
-        // Independent cleanup and readback, also after a pass reported by the host.
-        let cleanup = self.reconcile(&req.dir.join("intent.json"), req.cleanup_deadline);
-        let mut out = finish(req, result, cleanup, resources, identity);
-        if input_absent && out.cleanup == Cleanup::Verified {
-            out.not_exercised = Some("no verified diagnostic input".into());
-        }
-        out
-    }
-    fn sbx_builder_inspect(&self, target: &Target) -> Step<BuilderFacts> {
-        use crate::sbx_validation::release::kit_build as kb;
-        let dir = tempfile::tempdir().map_err(anyhow::Error::from)?;
-        let ident = crate::release::runtime_smoke::sbx::cli_identity(target, &self.ssh)
-            .map_err(|(code, m)| Stop::new("sbx-smoke-blocked", format!("{code}: {m}")))?;
-        let raw = kb::builder_listing(target, &self.ssh, &self.remote_tmp, dir.path())
-            .map_err(|e| Stop::new("sbx-not-signed-in", format!("{e:#}")))?;
-        let f = kb::parse_listing(&raw)
-            .map_err(|e| Stop::new("sbx-smoke-blocked", format!("{e:#}")))?;
-        Ok(BuilderFacts {
-            coordinated: false, // SBX currently exposes no qualified exclusive builder operation.
-            target: target.clone(),
-            account: match target {
-                Target::Ssh { destination } => destination
-                    .split_once('@')
-                    .map(|(u, _)| u.to_owned())
-                    .unwrap_or_default(),
-                Target::Local => std::env::var("USER").unwrap_or_else(|_| "local".into()),
-            },
-            cli_sha256: ident.sha256,
-            cli_version: ident.version,
-            builder: f.builder.clone(),
-            state: if f.builder.is_some() {
-                f.builder_state.clone()
-            } else {
-                "unknown".into()
-            },
-            active: f.active,
-            unknown_rows: f.unknown_rows + f.builder_rows.saturating_sub(1),
-            storage: crate::release::world::StorageState::Unknown,
-            free_mb: None,
-            evidence_sha256: crate::evidence::digest::sha256(&raw),
-            unrelated: f.others,
-        })
-    }
-    fn sbx_builder_restart(
-        &self,
-        target: &Target,
-        facts: &BuilderFacts,
-        req: &ExerciseReq,
-    ) -> Step<BuilderFacts> {
-        use crate::sbx_validation::release::kit_build as kb;
-        if !facts.coordinated {
-            return Err(Stop::new("sbx-builder-storage", "service-supported builder coordination unavailable; operator must stop only the identified kit builder when idle, without deleting cache or volume"));
-        }
-        if facts.builder.as_deref() != Some(kb::builder::NAME) {
-            return Err(Stop::new(
-                "sbx-builder-busy",
-                "builder not identified; restart refused",
-            ));
-        }
-        private_dir(req.dir)?;
-        kb::builder_stop(target, &self.ssh, req.dir, req.interrupted)
-            .map_err(|e| Stop::new("sbx-builder-storage", format!("builder stop: {e:#}")))?;
-        self.sbx_builder_inspect(target)
-    }
     fn reconcile(&self, path: &Path, budget: Duration) -> Cleanup {
         let result: Step = (|| {
             let i: Intent = read_json(path)?;
@@ -739,23 +547,6 @@ impl ExerciseOps for RealOps {
                         dir,
                     };
                     runtime_owned::reconcile(&r, &cli, dir)?;
-                }
-                "sbx-kit" => {
-                    let target = match i.destination.as_deref() {
-                        Some(d) => Target::Ssh {
-                            destination: d.to_owned(),
-                        },
-                        None => Target::Local,
-                    };
-                    crate::sbx_validation::release::kit_build::kit_build_reconcile(
-                        &target,
-                        dir,
-                        &i.name,
-                        &self.ssh,
-                        &self.remote_tmp,
-                        deadline.saturating_duration_since(Instant::now()),
-                    )
-                    .map_err(|e| Stop::new("preflight-cleanup-unverified", format!("{e:#}")))?;
                 }
                 "linux" => {
                     let dest = i
@@ -941,10 +732,7 @@ echo 29.0.0
                 cleanup_deadline: Duration::from_secs(5),
                 interrupted: &flag,
             };
-            let ops = RealOps {
-                ssh,
-                ..RealOps::default()
-            };
+            let ops = RealOps { ssh };
             let out = ops.docker_engine("build@host", &req).unwrap();
             assert_eq!(out.get("endpoint").map(String::as_str), Some(expected));
             assert_eq!(
@@ -989,10 +777,7 @@ esac
         )
         .unwrap();
         fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
-        let ops = RealOps {
-            ssh,
-            ..RealOps::default()
-        };
+        let ops = RealOps { ssh };
         let dir = s.work().join("operation");
         let flag = AtomicBool::new(false);
         let req = ExerciseReq {

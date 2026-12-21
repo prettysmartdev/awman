@@ -474,10 +474,8 @@ impl Command for ReadyCommand {
             text: "Checking agent image…".into(),
         });
 
-        // The active runtime, whatever its paradigm: ReadyEngine branches on
-        // its capabilities itself (kit-declarative sandboxes emit a kit), and
-        // refuses a custom agent on a runtime that cannot run one as a failed
-        // step, before any kit or image work.
+        // The active runtime: ReadyEngine branches on its capabilities
+        // (build or import) itself.
         let runtime = self.engines.runtime.clone();
         let resolved_builtin = resolve_builtin_inputs(
             &mut session,
@@ -501,9 +499,7 @@ impl Command for ReadyCommand {
             } else {
                 (None, Vec::new())
             };
-        let collected = session
-            .effective_config()
-            .collected_overlays(Vec::new(), None, None)?;
+        let collected = session.collected_overlays(Vec::new(), None, None)?;
         crate::command::commands::launch_policy::report_docker_requests(
             &collected.docker,
             frontend.as_mut(),

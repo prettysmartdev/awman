@@ -6,7 +6,7 @@ use awman::engine::container::options::{ContainerOption, OverlaySpec, ResolvedCo
 #[tokio::test(flavor = "multi_thread")]
 async fn chat_prompt_and_workflow_share_the_protected_main_plan() {
     let s = support::sandbox("command::read_only_workspace::protected_git::chat_prompt_and_workflow_share_the_protected_main_plan");
-    let f = fixture(&s, "routes", ONE_STEP, true);
+    let f = fixture(&s, "routes", ONE_STEP);
     let (_, chat) = run_chat(&f, WorkspaceAccess::ReadWrite, false).await;
     let (_, prompt) = run_prompt(&f, WorkspaceAccess::ReadWrite, false, None).await;
     let (_, workflow) = run_workflow(&f, WorkspaceAccess::ReadWrite, false, false).await;
@@ -39,7 +39,7 @@ async fn chat_prompt_and_workflow_share_the_protected_main_plan() {
 #[tokio::test(flavor = "multi_thread")]
 async fn linked_prompt_uses_verified_own_admin_and_read_only_common_root() {
     let s = support::sandbox("command::read_only_workspace::protected_git::linked_prompt_uses_verified_own_admin_and_read_only_common_root");
-    let mut f = fixture(&s, "linked-routes", ONE_STEP, true);
+    let mut f = fixture(&s, "linked-routes", ONE_STEP);
     let linked = s.work().join("selected");
     f.engines
         .git_engine
@@ -105,7 +105,7 @@ async fn linked_prompt_uses_verified_own_admin_and_read_only_common_root() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unsupported_layout_and_overlay_alias_are_refused_before_build() {
     let s = support::sandbox("command::read_only_workspace::protected_git::unsupported_layout_and_overlay_alias_are_refused_before_build");
-    let mut f = fixture(&s, "aliases", ONE_STEP, true);
+    let mut f = fixture(&s, "aliases", ONE_STEP);
     f.engines.agent_engine = Arc::new(AgentEngine::new(
         f.engines.overlay_engine.clone(),
         f.runtime.clone(),
@@ -150,7 +150,7 @@ async fn unsupported_layout_and_overlay_alias_are_refused_before_build() {
 #[test]
 fn phase_shell_and_reuse_use_the_same_plan_and_reject_old_identity() {
     let s = support::sandbox("command::read_only_workspace::protected_git::phase_shell_and_reuse_use_the_same_plan_and_reject_old_identity");
-    let f = fixture(&s, "phase", ONE_STEP, true);
+    let f = fixture(&s, "phase", ONE_STEP);
     let env = Default::default();
     let spec = awman::engine::container::PhaseStepContainerSpec {
         private_git: None,
@@ -179,25 +179,6 @@ fn phase_shell_and_reuse_use_the_same_plan_and_reject_old_identity() {
         .unwrap();
     assert!(refused.to_string().contains("docker()"));
     assert_eq!(resolved.protected_git.len(), 1);
-    let sandbox = awman::engine::sandbox::options::ResolvedSandboxOptions {
-        workspace_dir: f.session.git_root().into(),
-        host_env: Some(f.session.env().clone()),
-        ..Default::default()
-    };
-    assert!(matches!(
-        sandbox.validate_git_view(),
-        Err(EngineError::ProtectedGitViewUnsupported { .. })
-    ));
-    // The final sandbox boundary must also reject metadata itself as a
-    // workspace: it has no nested `.git` entry to trigger checkout checks.
-    let metadata_workspace = awman::engine::sandbox::options::ResolvedSandboxOptions {
-        workspace_dir: f.session.git_root().join(".git"),
-        ..sandbox
-    };
-    assert!(matches!(
-        metadata_workspace.validate_git_view(),
-        Err(EngineError::UnsupportedGitLayout { .. })
-    ));
     let legacy = ResolvedContainerOptions::resolve_in(
         [ContainerOption::Overlay(OverlaySpec {
             host_path: f.session.git_root().into(),
@@ -272,7 +253,7 @@ fn phase_shell_and_reuse_use_the_same_plan_and_reject_old_identity() {
 #[tokio::test(flavor = "multi_thread")]
 async fn docker_grant_warns_through_api_and_workflow_requests_do_not_grant() {
     let s = support::sandbox("command::read_only_workspace::protected_git::docker_grant_warns_through_api_and_workflow_requests_do_not_grant");
-    let mut f = fixture(&s, "docker-grant", ONE_STEP, true);
+    let mut f = fixture(&s, "docker-grant", ONE_STEP);
     f.engines.agent_engine = Arc::new(AgentEngine::new(
         f.engines.overlay_engine.clone(),
         f.runtime.clone(),
@@ -285,7 +266,7 @@ async fn docker_grant_warns_through_api_and_workflow_requests_do_not_grant() {
         "{events}"
     );
     let request = "overlays = ['docker()']\n\n[[step]]\nname = 'run'\nprompt = 'look around'\n";
-    let mut f = fixture(&s, "docker-request", request, true);
+    let mut f = fixture(&s, "docker-request", request);
     f.engines.agent_engine = Arc::new(AgentEngine::new(
         f.engines.overlay_engine.clone(),
         f.runtime.clone(),
@@ -307,7 +288,7 @@ async fn docker_grant_warns_through_api_and_workflow_requests_do_not_grant() {
 async fn stored_squad_docker_declaration_is_never_a_cli_grant() {
     use awman::data::config::overlays::{OverlaySource, TypedOverlay};
     let s = support::sandbox("command::read_only_workspace::protected_git::stored_squad_docker_declaration_is_never_a_cli_grant");
-    let mut f = fixture(&s, "squad-source", ONE_STEP, true);
+    let mut f = fixture(&s, "squad-source", ONE_STEP);
     f.engines.agent_engine = Arc::new(AgentEngine::new(
         f.engines.overlay_engine.clone(),
         f.runtime.clone(),
@@ -388,7 +369,7 @@ async fn configured_docker_grants_refuse_read_only_before_build() {
     use std::collections::BTreeMap;
     let s = support::sandbox("command::read_only_workspace::protected_git::configured_docker_grants_refuse_read_only_before_build");
     for source in ["global", "environment", "set"] {
-        let mut f = fixture(&s, &format!("docker-{source}"), ONE_STEP, true);
+        let mut f = fixture(&s, &format!("docker-{source}"), ONE_STEP);
         let root = f.session.git_root().to_path_buf();
         let mut vars: BTreeMap<String, String> = s
             .env()
@@ -434,7 +415,7 @@ async fn configured_docker_grants_refuse_read_only_before_build() {
 #[tokio::test(flavor = "multi_thread")]
 async fn omitted_separate_git_directory_cannot_reenter_through_a_parent_overlay() {
     let s = support::sandbox("command::read_only_workspace::protected_git::omitted_separate_git_directory_cannot_reenter_through_a_parent_overlay");
-    let mut f = fixture(&s, "separate", ONE_STEP, true);
+    let mut f = fixture(&s, "separate", ONE_STEP);
     let root = f.session.git_root().to_path_buf();
     let store = s.work().join("external-git-store");
     std::fs::create_dir(&store).unwrap();

@@ -333,7 +333,7 @@ jobs:
 
   nightly:
     name: Nightly verdict
-    needs: [sandbox-coverage, kit-relocation, artifact-linux-x64-release, artifact-linux-arm64-release, artifact-macos-arm64-release, artifact-windows-x64-release, full, flake-hunt, seeded-defects, mutation, coverage, repro-build, audit, ci-trends]
+    needs: [kit-relocation, artifact-linux-x64-release, artifact-linux-arm64-release, artifact-macos-arm64-release, artifact-windows-x64-release, full, flake-hunt, seeded-defects, mutation, coverage, repro-build, audit, ci-trends]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -343,7 +343,7 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           blocking="kit-relocation artifact-linux-x64-release artifact-linux-arm64-release artifact-macos-arm64-release artifact-windows-x64-release full flake-hunt seeded-defects audit"
-          diagnostic="sandbox-coverage mutation coverage repro-build ci-trends"
+          diagnostic="mutation coverage repro-build ci-trends"
           status=0
           for job in $blocking; do
             result="$(printf '%s' "$NEEDS" | jq -r --arg j "$job" '.[$j].result')"
@@ -513,13 +513,3 @@ jobs:
           path: evidence
           if-no-files-found: error
           retention-days: 30
-
-  sandbox-coverage:
-    name: Sandbox coverage
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Report unprovisioned platform
-        run: |
-          echo 'BLOCKED [infrastructure]: macos-arm64-sbx has no runs_on labels; registered cell boundary-sbx@macos-arm64-ci-guest-builtin+macos-arm64-sbx cannot execute' | tee -a "$GITHUB_STEP_SUMMARY"
-          exit 2

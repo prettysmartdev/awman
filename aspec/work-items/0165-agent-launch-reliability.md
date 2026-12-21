@@ -1,5 +1,9 @@
 # Work Item: Bug
 
+> Historical review snapshot: the Docker Sandboxes runtime and its test
+> obligations described below were removed by work item 0157. They do not
+> describe current runtime choices or qualification requirements.
+
 Title: Agent launch reliability across commands, runtimes and frontends
 Issue: User-reported launch failures and requested full launch-path review
 

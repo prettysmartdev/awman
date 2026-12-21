@@ -220,13 +220,6 @@ pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> St
             n.outcome.to_uppercase(),
             n.reason.as_deref().unwrap_or("")
         ));
-        if let Some(q) = &n.sbx {
-            s.push_str(&format!(
-                " (sbx {}, operator label {})",
-                q["cli_version"].as_str().unwrap_or("?"),
-                q["operator_label"].as_str().unwrap_or("?")
-            ));
-        }
         if let Some(service) = &n.service {
             s.push_str(&format!(
                 " (service {}, CLI {}, version {}, digest {})",
@@ -239,30 +232,6 @@ pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> St
                 service["cli_sha256"].as_str().unwrap_or("?")
             ));
         }
-        s.push('\n');
-    }
-    if let Some(selection) = &j.sbx_selection {
-        for h in &selection.hosts {
-            let r = j.sbx_smoke.get(&h.id);
-            s.push_str(&format!(
-                "  {} on {}: {} {}\n",
-                h.id,
-                h.destination.as_deref().unwrap_or("this Mac"),
-                r.map(|r| r.outcome.to_uppercase()).unwrap_or_else(|| {
-                    match j.phases.get("native").map(|p| p.status) {
-                        Some(Status::Running) => "RUNNING".into(),
-                        Some(Status::Blocked) => "BLOCKED".into(),
-                        Some(Status::Failed) => "FAILED".into(),
-                        _ => "PENDING".into(),
-                    }
-                }),
-                r.and_then(|r| r.reason.as_deref()).unwrap_or("")
-            ));
-        }
-        if let Some(line) = super::runtime_smoke::linux_sbx_not_selected_line(selection) {
-            s.push_str(line);
-        }
-        s.push_str(super::runtime_smoke::sbx::LIMITS);
         s.push('\n');
     }
     let active: f64 = j.invocations.iter().map(|i| i.monotonic_seconds).sum();
@@ -289,8 +258,22 @@ pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> St
     s
 }
 
-pub fn show(dir: &Path, w: Option<&World>) -> anyhow::Result<std::process::ExitCode> {
+pub fn show(
+    dir: &Path,
+    w: Option<&World>,
+    version: &str,
+    mode: &str,
+) -> anyhow::Result<std::process::ExitCode> {
     let store = Store::view(dir);
+    match legacy_status(&store, w, version, mode) {
+        Ok(Some(line)) => {
+            println!("{line}");
+            println!("{}", timing_line(dir, None));
+            return Ok(std::process::ExitCode::SUCCESS);
+        }
+        Err(e) => return Ok(e.report()),
+        Ok(None) => {}
+    }
     match store.load() {
         Ok(Some(j)) => {
             print!("{}", render(&j, w, receipt_state(&store, &j)));
@@ -365,17 +348,84 @@ fn readiness(store: &Store) -> String {
             c.host.destination.as_deref().unwrap_or(&c.host.role),
             c.outcome
         ));
-        if let Some(r) = c.repair {
-            out.push_str(&format!(
-                "    repair {} {}{} (original: {})\n",
-                r.action,
-                r.result,
-                r.refused.map(|s| format!(": {s}")).unwrap_or_default(),
-                c.original_error.unwrap_or_default()
-            ));
-        }
     }
     out
+}
+
+fn legacy_status(
+    store: &Store,
+    w: Option<&World>,
+    version: &str,
+    mode: &str,
+) -> super::error::Step<Option<String>> {
+    let (doc, local) = match store.load()? {
+        Some(j) if j.schema == 1 => {
+            let d = super::evidence::ClaimDoc::identity(&j);
+            (d, Some(j))
+        }
+        Some(j) => {
+            super::run::check_retained_evidence(store, &j)?;
+            return Ok(None);
+        }
+        None => {
+            let Some(w) = w else { return Ok(None) };
+            let Some((_, doc)) = super::run::retained_claim(w, store, version, mode)? else {
+                return Ok(None);
+            };
+            if doc.schema != 1 {
+                return Ok(Some(format!(
+                    "no local journal, remote schema 2 claim for {} generation {} commit {}",
+                    doc.version, doc.generation, doc.commit
+                )));
+            }
+            (doc, None)
+        }
+    };
+    let tag = if doc.mode == "disposable" {
+        format!("rehearsal-{}-{}", doc.version, doc.nonce)
+    } else {
+        doc.version.clone()
+    };
+    // An unreachable forge is unknown publication state, never "not published".
+    let published_remote = w.and_then(|w| {
+        w.forge
+            .releases()
+            .ok()
+            .map(|rs| rs.iter().any(|r| r.tag == tag && !r.draft))
+    });
+    let tagged_remote = w.and_then(|w| w.forge.tag(&tag).ok().map(|t| t.is_some()));
+    let status =
+        if local.as_ref().is_some_and(|j| j.release.published) || published_remote == Some(true) {
+            "published"
+        } else if local.as_ref().is_some_and(|j| j.release.tag) || tagged_remote == Some(true) {
+            "tagged"
+        } else if doc.seal_sha256.is_some()
+            || store.path("evidence/seal.json").exists()
+            || local.as_ref().is_some_and(|j| j.done("seal"))
+        {
+            "sealed"
+        } else if published_remote.is_none() || tagged_remote.is_none() {
+            "unsealed locally, tag and publication state unavailable"
+        } else {
+            "unsealed"
+        };
+    let remedy = if status.starts_with("unsealed locally") {
+        "restore GitHub access and rerun status; SUPERSEDE=1 refuses a tagged or published attempt"
+    } else if status != "unsealed" {
+        "finish or reverify with original pinned tooling, or choose a new version"
+    } else if super::legacy::ownership(store).is_err() {
+        "reconcile cleanup with the original pinned tooling"
+    } else {
+        "cannot resume, use SUPERSEDE=1 with the original DECIDED_AT"
+    };
+    let decision = doc
+        .decided_at_raw
+        .or_else(|| doc.decided_at.map(|d| d.to_rfc3339()))
+        .unwrap_or_else(|| "unavailable".into());
+    Ok(Some(format!(
+        "legacy schema 1 (read-only) {} generation {} commit {} owner {} {status}\nDECIDED_AT={decision}\n{remedy}",
+        doc.version, doc.generation, doc.commit, doc.owner.id
+    )))
 }
 
 #[cfg(test)]

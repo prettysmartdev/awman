@@ -97,6 +97,31 @@ pub fn read_health(dir: &Path) -> Option<Result<HealthFile>> {
     )
 }
 
+/// Historical and future envelopes are read only. In particular, a new
+/// recorder cannot append schema-3 rows to an old helper or attempt ledger.
+fn ensure_current_ledger(path: &Path) -> Result<()> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound || path.is_dir() => {
+            // Windows reports PermissionDenied when reading a directory.
+            // It has no ledger envelope to validate; the append path still
+            // records the failure and prevents a clean checkpoint.
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    for line in bytes.split(|byte| *byte == b'\n') {
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) {
+            anyhow::ensure!(
+                value["schema"].as_u64() == Some(u64::from(EVENT_SCHEMA)),
+                "historical or unsupported timing ledger is read only: {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A cloneable, thread-safe handle to the ledger's single writer.
 #[derive(Clone)]
 pub struct Recorder {
@@ -128,9 +153,10 @@ struct Inner {
 }
 
 impl Recorder {
-    /// Start recording. Fails only when the ledger directory itself cannot
-    /// be made private; callers report that on stderr and continue.
+    /// Start recording in a current ledger. Historical or future ledgers and
+    /// unprivatable directories are refused; callers report the gap and continue.
     pub fn open(config: RecorderConfig) -> Result<Self> {
+        ensure_current_ledger(&config.ledger)?;
         let dir = config
             .ledger
             .parent()
@@ -204,6 +230,10 @@ impl Recorder {
     /// and its digest.
     pub fn attach(&self, ledger: &Path, identity: Identity, now: DateTime<Utc>) {
         let mut g = self.lock();
+        if let Err(error) = ensure_current_ledger(ledger) {
+            g.latch(format!("refused historical ledger attachment: {error:#}"));
+            return;
+        }
         let previous = g.ledger.clone();
         // Same path but the file was archived away (supersede): start the
         // new attempt ledger with this invocation's lines too.
@@ -467,6 +497,29 @@ impl Inner {
     }
 
     fn write(&mut self, now: DateTime<Utc>, mut input: EventInput) -> Option<EventId> {
+        if self.identity.context.requirement_set != REQUIREMENT_SET
+            || self.identity.context.selection.is_some()
+            || input.event.contains("sbx")
+            || (input.event == "attempt.pinned"
+                && input.data.get("inventory").is_some_and(|inventory| {
+                    inventory.get("selection").is_some()
+                        || inventory
+                            .get("requirement_set")
+                            .and_then(serde_json::Value::as_str)
+                            != Some(REQUIREMENT_SET)
+                }))
+            || input
+                .binding
+                .check_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("sbx."))
+            || input.data.contains_key("selected_sbx_hosts")
+            || input.data.get("reason").and_then(serde_json::Value::as_str)
+                == Some("sbx-raw-results")
+        {
+            self.latch("refused historical context or retired event in schema-3 writer".into());
+            return None;
+        }
         let mut stamp = input.stamp.take().unwrap_or_else(|| self.stamp(now));
         if !self.real_world {
             stamp.measurement = Measurement::Modelled;
@@ -799,7 +852,7 @@ pub fn import_trace(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use awman_test_support::TestSandbox;
 
@@ -847,7 +900,7 @@ mod tests {
         assert_eq!(ls.len(), 4);
         for (i, l) in ls.iter().enumerate() {
             assert_eq!(l["sequence"], i as u64);
-            assert_eq!(l["schema"], 2);
+            assert_eq!(l["schema"], EVENT_SCHEMA);
             assert!(
                 l["stamp"]["at"].is_string(),
                 "persisted stamp is never null"
@@ -995,7 +1048,7 @@ mod tests {
         end.edge = Edge::End;
         end.stamp = Some(stamp("10:00:05"));
         let trace = LocalTrace {
-            schema: 2,
+            schema: EVENT_SCHEMA,
             binding: Binding::check("native.macos-arm64"),
             clock_id: "host:1".into(),
             measurement: Measurement::Measured,
@@ -1037,7 +1090,7 @@ mod tests {
                 &r,
                 t("10:03:00"),
                 &path,
-                &Binding::check("sbx.macos-arm64"),
+                &Binding::check("native.macos-arm64-apple"),
                 None
             )
             .is_ok(),
@@ -1056,7 +1109,7 @@ mod tests {
             &r,
             t("10:04:00"),
             &other,
-            &Binding::check("sbx.macos-arm64"),
+            &Binding::check("native.macos-arm64-apple"),
             None
         )
         .is_err());

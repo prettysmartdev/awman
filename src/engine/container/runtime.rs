@@ -6,9 +6,8 @@
 //! module, and every operation below delegates to one explicit backend
 //! operation — nothing here shells out itself.
 //!
-//! Container-paradigm-specific operations — `build_image`, `image_exists`,
-//! `image_home_dir`, `start_background` — are inherent methods; the
-//! cross-paradigm subset is also reachable through `AgentRuntimeEngine`.
+//! Backend-specific operations such as `start_background` are inherent
+//! methods; the shared subset is also reachable through `AgentRuntimeEngine`.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -19,7 +18,7 @@ use crate::data::oci_identity::ImageIdentity;
 use crate::data::session::{AgentHandle, Session};
 use crate::engine::agent_runtime::{
     AgentDetail, AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-    ImageImportRequest, ImportedImage, ReadyAgentOptions, ResolvedAgentOptions,
+    ImageImportRequest, ImportedImage,
 };
 use crate::engine::container::apple::AppleBackend;
 use crate::engine::container::backend::ContainerBackend;
@@ -58,12 +57,8 @@ pub struct ImageMetadata {
 /// Containers): image-based, built locally, ephemeral, arbitrary mounts/env,
 /// label-based session attribution, fractional CPU limits.
 pub(super) static CONTAINER_CAPABILITIES: Capabilities = Capabilities {
-    arbitrary_host_mounts: true,
-    kit_declarative: false,
-    has_image_store: true,
     image_acquisition: ImageAcquisition::Build,
     per_launch_vm_settings: false,
-    reports_resource_stats: true,
 };
 
 /// The process-wide part of the builtin microVM backend's settings: one
@@ -562,6 +557,20 @@ impl ContainerRuntime {
         &self,
         request: &BackgroundLaunchRequest<'_>,
     ) -> Result<BackgroundContainer, EngineError> {
+        self.launch_background_with_exclusions(request, &[])
+    }
+
+    /// [`Self::launch_background`] with the Default workspace's exclusion
+    /// plans (WI 0177). An empty slice behaves exactly as before; otherwise
+    /// the plans are checked against this runtime's capability and joined
+    /// to the protected options before they are resolved.
+    pub fn launch_background_with_exclusions(
+        &self,
+        request: &BackgroundLaunchRequest<'_>,
+        plans: &[crate::data::workspace::WorkspaceExclusionPlan],
+    ) -> Result<BackgroundContainer, EngineError> {
+        self.capabilities()
+            .require_workspace_exclusions(plans, self.backend.name())?;
         // All background phases use the resolved option pipeline, including
         // Default workspaces. The legacy raw argv path cannot express a plan.
         let spec = PhaseStepContainerSpec {
@@ -575,8 +584,13 @@ impl ContainerRuntime {
             command: "sleep infinity",
             step_env: None,
         };
-        let mut options =
-            ResolvedContainerOptions::resolve_in(spec.protected_options(&self.env)?, &self.env)?;
+        let mut protected = spec.protected_options(&self.env)?;
+        if !plans.is_empty() {
+            protected.push(super::options::ContainerOption::WorkspaceExclusions(
+                plans.to_vec(),
+            ));
+        }
+        let mut options = ResolvedContainerOptions::resolve_in(protected, &self.env)?;
         options.interactive = false;
         options.remove_on_exit = false;
         options.name = request.name.map(super::options::ContainerName::new);
@@ -686,14 +700,11 @@ impl AgentRuntimeEngine for ContainerRuntime {
         ContainerRuntime::availability(self)
     }
 
-    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
-        match options {
-            ResolvedAgentOptions::Container(opts) => ContainerRuntime::build(self, *opts),
-            other => Err(EngineError::OptionVariantMismatch {
-                runtime: self.runtime_name().to_string(),
-                got: other.paradigm(),
-            }),
-        }
+    fn build(
+        &self,
+        options: ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
+        ContainerRuntime::build(self, options)
     }
 
     fn list_running(&self, session: &Session) -> Result<Vec<AgentHandle>, EngineError> {
@@ -749,24 +760,6 @@ impl AgentRuntimeEngine for ContainerRuntime {
 
     fn remove_agent(&self, id: &str) -> Result<(), EngineError> {
         self.backend.remove_agent(id)
-    }
-
-    fn ready_agent(
-        &self,
-        _agent: &str,
-        _opts: ReadyAgentOptions,
-        _sink: &mut dyn crate::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        // Only defined for kit-declarative runtimes, and only ever called
-        // behind `capabilities().kit_declarative` (see `ReadyEngine`). The
-        // container tier prepares an agent by building (or importing) its
-        // image, which `ReadyEngine` drives through `build_image` because the
-        // step in front of it — downloading the per-agent Dockerfile —
-        // belongs to `engine::agent::download`, not to a runtime.
-        Err(EngineError::UnsupportedOnRuntime {
-            runtime: self.runtime_name(),
-            operation: "kit-declarative agent preparation",
-        })
     }
 
     fn image_exists(&self, tag: &str) -> Result<bool, EngineError> {
@@ -856,5 +849,37 @@ pub(crate) fn wait_with_timeout(
             }
             Err(_) => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    //! Every remaining backend states how it obtains images and whether it
+    //! takes per-launch VM settings; nothing else distinguishes them.
+    use super::*;
+    use crate::engine::agent_runtime::{AgentRuntimeEngine, ImageAcquisition};
+
+    #[test]
+    fn docker_and_apple_build_while_builtin_imports_and_takes_per_launch_vm_settings() {
+        let env = crate::engine::host_cli::process_env();
+        for runtime in [
+            ContainerRuntime::docker_in(env.clone()),
+            ContainerRuntime::apple_in(env),
+        ] {
+            let caps = AgentRuntimeEngine::capabilities(&runtime);
+            assert_eq!(caps.image_acquisition, ImageAcquisition::Build);
+            assert!(!caps.per_launch_vm_settings);
+        }
+        // A builtin runtime that is not reachable yet is still the builtin
+        // runtime: deferred, with the builtin backend's capabilities.
+        let builtin = ContainerRuntime::open_builtin(Box::new(|| {
+            Err(EngineError::BuiltinRuntimeUnavailable {
+                reason: "not started".into(),
+            })
+        }))
+        .unwrap();
+        let caps = AgentRuntimeEngine::capabilities(&builtin);
+        assert_eq!(caps.image_acquisition, ImageAcquisition::Import);
+        assert!(caps.per_launch_vm_settings);
     }
 }

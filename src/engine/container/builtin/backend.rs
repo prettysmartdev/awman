@@ -42,12 +42,8 @@ use std::{
     time::Duration,
 };
 static CAPABILITIES: Capabilities = Capabilities {
-    arbitrary_host_mounts: true,
-    kit_declarative: false,
-    has_image_store: true,
     image_acquisition: ImageAcquisition::Import,
     per_launch_vm_settings: true,
-    reports_resource_stats: true,
 };
 pub struct BuiltinBackend {
     pub driver: Arc<dyn SandboxDriver>,
@@ -271,6 +267,12 @@ impl BuiltinBackend {
         options.validate_read_only_workspace()?;
         options.require_protected_git_view(
             ContainerBackend::protected_git_view(self),
+            ContainerBackend::name(self),
+        )?;
+        // No guest-local rendering exists for excluded workspace paths here
+        // (WI 0177): refuse before the image store or a VM is touched.
+        ContainerBackend::capabilities(self).require_workspace_exclusions(
+            &options.workspace_exclusions,
             ContainerBackend::name(self),
         )?;
         let output_tail = super::super::process::output_tail_for(&options)?;
@@ -692,11 +694,14 @@ impl ContainerBackend for BuiltinBackend {
         naming::check_protocol(&summary.labels)?;
         let labels = &summary.labels;
         let label = |key: &str| labels.get(key).cloned().unwrap_or_else(|| "unknown".into());
-        let mut detail = default_detail(
-            CAPABILITIES.reports_resource_stats,
-            &summary.handle,
-            self.stats(&summary.handle),
-        );
+        // A stopped sandbox has nothing to measure: its metrics are "not
+        // reported", never a zero reading.
+        let stats = if summary.stopped {
+            Err(EngineError::Other("resource metrics unavailable".into()))
+        } else {
+            self.stats(&summary.handle)
+        };
+        let mut detail = default_detail(&summary.handle, stats);
         detail.running = !summary.stopped;
         detail.owner = labels
             .get(naming::LABEL_OWNER_PID)
@@ -1422,7 +1427,11 @@ mod workspace_access_tests {
             notices: Mutex::new(Vec::new()),
             cancel_grace: Duration::from_secs(1),
         };
-        assert!(backend.capabilities().read_only_workspace());
+        assert_eq!(
+            backend.capabilities().image_acquisition,
+            ImageAcquisition::Import
+        );
+        assert!(backend.capabilities().per_launch_vm_settings);
         let mut options =
             crate::engine::container::options::workspace_access_tests::options(&sandbox);
         options.builtin_launch = Some(Box::default());

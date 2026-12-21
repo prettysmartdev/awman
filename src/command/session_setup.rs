@@ -830,9 +830,8 @@ impl SessionSetup {
                 return;
             }
         };
-        // ReadyEngine drives the container-paradigm image flow; under the
-        // (stubbed) sandbox runtime this surfaces NotImplemented instead of
-        // panicking. The sandbox ready flow lands in WI 0090.
+        // ReadyEngine drives the image flow through the container runtime
+        // handle; an engine bundle without one is reported, never a panic.
         let container_runtime = match self.engines.require_container_runtime() {
             Ok(rt) => Arc::clone(rt),
             Err(e) => {

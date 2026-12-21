@@ -69,9 +69,6 @@ pub(super) fn verify(job: &NativeJob, path: &Path) -> Step {
                 "raw {name} digest mismatch"
             );
         }
-        if job.plan.id == crate::manifest::release_policy::SBX_NATIVE {
-            super::super::sbx::verify(out, &r["sbx"])?;
-        }
         if [
             crate::manifest::release_policy::APPLE_NATIVE,
             crate::manifest::release_policy::DOCKER_NATIVE,
@@ -406,7 +403,7 @@ mod runtime_tests {
                 deadline_seconds: 780,
             };
             let mut good = serde_json::json!({});
-            crate::release::runtime_smoke::fake::native(&job, &mut good).unwrap();
+            crate::release::native::fake::native(&job, &mut good).unwrap();
             runtime(&job, &out, &good).unwrap();
             for (file, field, key, bad) in [
                 (

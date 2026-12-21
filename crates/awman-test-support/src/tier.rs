@@ -14,7 +14,7 @@ pub enum Tier {
     Unit,
     /// Loopback, owned subprocesses, local git, the debug `awman` binary, fakes.
     Component,
-    /// Real Docker Engine, registries, git transports, Apple Containers, sbx.
+    /// Real Docker Engine, registries, git transports, Apple Containers.
     Boundary,
     /// A real VM on native hardware.
     Guest,

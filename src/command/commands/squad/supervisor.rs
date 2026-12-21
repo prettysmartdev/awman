@@ -42,8 +42,8 @@ pub type SquadStartupResult = Result<SquadStartup, SquadStartError>;
 #[derive(Debug)]
 pub enum SquadStartError {
     Command(Box<CommandError>),
-    /// The configured runtime is sandbox-class and cannot back squad at all.
-    SandboxRuntime(String),
+    /// The engine bundle has no container runtime handle to back squad.
+    RuntimeUnavailable(String),
     /// Anything else, already phrased for a user.
     Other(String),
 }
@@ -51,7 +51,7 @@ pub enum SquadStartError {
 impl std::fmt::Display for SquadStartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::SandboxRuntime(message) | Self::Other(message) => f.write_str(message),
+            Self::RuntimeUnavailable(message) | Self::Other(message) => f.write_str(message),
             Self::Command(error) => error.fmt(f),
         }
     }
@@ -183,7 +183,7 @@ impl DaemonResolver {
     /// Whether squad can run at all under these engines.
     pub fn admit_runtime(engines: &Engines) -> Result<(), SquadStartError> {
         require_container_tier(engines)
-            .map_err(|error| SquadStartError::SandboxRuntime(error.to_string()))
+            .map_err(|error| SquadStartError::RuntimeUnavailable(error.to_string()))
     }
 
     /// Open squad after the TUI's confirmation. Persist the enabled setting,

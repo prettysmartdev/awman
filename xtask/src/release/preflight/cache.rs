@@ -1,6 +1,6 @@
 //! Readiness cache (WI 0140 §2.5). Only cheap environment-readiness exercises
 //! are reusable, each bound to an exact identity key and a short freshness
-//! bound. A hit is `How::ExercisedCached`; it is never native/SBX evidence:
+//! bound. A hit is `How::ExercisedCached`; it is never native evidence:
 //! nothing outside `preflight/` reads this file, and no conversion from a
 //! `CheckRecord` to an exact-asset record exists.
 use super::record::{CheckOutcome, CheckRecord, Cleanup, HostRef, How};
@@ -16,7 +16,7 @@ pub const CACHE_SCHEMA: u32 = 1;
 
 /// Freshness bound and what a hit does not prove, per reusable check.
 /// Every check not listed here (identity, login, tools, service status, free
-/// space, GitHub, source, OCI export) is never cached.
+/// space, GitHub, source) is never cached.
 pub fn policy(check: &str) -> Option<(u64, &'static str)> {
     match check {
         "mac.apple.lifecycle" => Some((
@@ -26,10 +26,6 @@ pub fn policy(check: &str) -> Option<(u64, &'static str)> {
         "linux.kvm.access" => Some((
             60 * 60,
             "that a VM boots, or that the host has not changed since this boot ID",
-        )),
-        "mac.sbx.kit-build" | "linux.sbx.kit-build" => Some((
-            30 * 60,
-            "that the candidate's kit builds, or that the kit builder store is still writable now",
         )),
         _ => None,
     }
@@ -43,7 +39,7 @@ pub struct CacheKey {
     pub cli_version: Option<String>,
     pub cli_sha256: Option<String>,
     pub driver_fingerprint: Option<String>,
-    pub selection_sha256: String,
+    pub plan_sha256: String,
     pub capabilities: Vec<String>,
     pub service_identity: Option<String>,
 }
@@ -198,7 +194,7 @@ pub fn key_for(
     check: &str,
     host: &HostRef,
     prior: &[CheckRecord],
-    selection_sha256: &str,
+    plan_sha256: &str,
     capabilities: Vec<String>,
     input: Option<&str>,
 ) -> Option<CacheKey> {
@@ -220,7 +216,7 @@ pub fn key_for(
         cli_version: None,
         cli_sha256: None,
         driver_fingerprint: None,
-        selection_sha256: selection_sha256.into(),
+        plan_sha256: plan_sha256.into(),
         capabilities,
         service_identity: None,
     };
@@ -250,28 +246,6 @@ pub fn key_for(
                 service_identity: Some(get(row, "boot_id")?),
                 driver_fingerprint: input.map(str::to_owned),
                 cli_version: Some(get(row, "account")?),
-                ..base
-            })
-        }
-        "mac.sbx.kit-build" | "linux.sbx.kit-build" => {
-            let row = live(if check.starts_with("mac.") {
-                "mac.sbx.identity"
-            } else {
-                "linux.sbx.identity"
-            })?;
-            Some(CacheKey {
-                cli_sha256: Some(get(row, "cli_sha256")?),
-                cli_version: Some(get(row, "cli_version")?),
-                // The diagnostic input is part of the identity: a different
-                // predecessor is a different exercise.
-                driver_fingerprint: Some(input?.to_owned()),
-                service_identity: Some(format!(
-                    "{}@{}",
-                    get(row, "service_identity")
-                        .or_else(|| host.account.clone())
-                        .unwrap_or_else(|| "local".into()),
-                    crate::sbx_validation::release::kit_build::builder::NAME
-                )),
                 ..base
             })
         }
@@ -324,25 +298,24 @@ mod tests {
             outcome: CheckOutcome::Passed,
             code: None,
             original_error: None,
-            repair: None,
             ownership: None,
             cleanup: Cleanup::Verified,
             proves: String::new(),
             does_not_prove: String::new(),
         }
     }
-    fn kit_key(
+    fn kvm_key(
         prior: &[CheckRecord],
         h: &HostRef,
         selection: &str,
         input: &str,
     ) -> Option<CacheKey> {
         key_for(
-            "linux.sbx.kit-build",
+            "linux.kvm.access",
             h,
             prior,
             selection,
-            vec!["sbx.linux-x64".into()],
+            vec!["native.linux-x64".into()],
             Some(input),
         )
     }
@@ -380,17 +353,17 @@ mod tests {
         let path = s.root().join("readiness-cache.json");
         let h = host(Some("build@host"));
         let identity = record(
-            "linux.sbx.identity",
+            "linux.host",
             &h,
             How::Inspected,
-            &[("cli_sha256", "aa"), ("cli_version", "1")],
+            &[("boot_id", "aa"), ("account", "1")],
         );
-        let key = kit_key(&[identity], &h, "selection", "input").unwrap();
+        let key = kvm_key(&[identity], &h, "selection", "input").unwrap();
         let now = Utc::now();
         store(
             &path,
             &key,
-            &record("linux.sbx.kit-build", &h, How::Exercised, &[]),
+            &record("linux.kvm.access", &h, How::Exercised, &[]),
             1800,
             now,
         )
@@ -411,17 +384,17 @@ mod tests {
         let path = s.root().join("readiness-cache.json");
         let h = host(Some("build@host"));
         let identity = record(
-            "linux.sbx.identity",
+            "linux.host",
             &h,
             How::Inspected,
-            &[("cli_sha256", "aa"), ("cli_version", "1")],
+            &[("boot_id", "aa"), ("account", "1")],
         );
-        let key = kit_key(&[identity], &h, "selection", "input").unwrap();
+        let key = kvm_key(&[identity], &h, "selection", "input").unwrap();
         let now = Utc::now();
         store(
             &path,
             &key,
-            &record("linux.sbx.kit-build", &h, How::Exercised, &[]),
+            &record("linux.kvm.access", &h, How::Exercised, &[]),
             1800,
             now,
         )
@@ -455,17 +428,17 @@ mod tests {
         let path = dir.path().join("readiness-cache.json");
         let h = host(Some("build@kvm1"));
         let ident = record(
-            "linux.sbx.identity",
+            "linux.host",
             &h,
             How::Inspected,
-            &[("cli_sha256", "aa"), ("cli_version", "0.54.1")],
+            &[("boot_id", "aa"), ("account", "0.54.1")],
         );
-        let key = kit_key(std::slice::from_ref(&ident), &h, "sel", "pred").unwrap();
+        let key = kvm_key(std::slice::from_ref(&ident), &h, "sel", "pred").unwrap();
         let now = Utc::now();
         store(
             &path,
             &key,
-            &record("linux.sbx.kit-build", &h, How::Exercised, &[]),
+            &record("linux.kvm.access", &h, How::Exercised, &[]),
             1800,
             now,
         )
@@ -475,19 +448,19 @@ mod tests {
         assert!(lookup(&path, &key, now + Duration::seconds(1800)).is_none());
         assert!(lookup(&path, &key, now - Duration::seconds(1)).is_none());
         let changed = |identity: &[(&str, &str)], h2: &HostRef, sel: &str, input: &str| {
-            let row = record("linux.sbx.identity", h2, How::Inspected, identity);
-            kit_key(&[row], h2, sel, input).unwrap()
+            let row = record("linux.host", h2, How::Inspected, identity);
+            kvm_key(&[row], h2, sel, input).unwrap()
         };
-        let id = [("cli_sha256", "aa"), ("cli_version", "0.54.1")];
+        let id = [("boot_id", "aa"), ("account", "0.54.1")];
         for other in [
             changed(
-                &[("cli_sha256", "bb"), ("cli_version", "0.54.1")],
+                &[("boot_id", "bb"), ("account", "0.54.1")],
                 &h,
                 "sel",
                 "pred",
             ),
             changed(
-                &[("cli_sha256", "aa"), ("cli_version", "0.55.0")],
+                &[("boot_id", "aa"), ("account", "0.55.0")],
                 &h,
                 "sel",
                 "pred",
@@ -510,36 +483,31 @@ mod tests {
         let h = host(Some("build@kvm1"));
         // A cached identity row, a failed row or a row for another host binds nothing.
         let mut cached = record(
-            "linux.sbx.identity",
+            "linux.host",
             &h,
             How::ExercisedCached {
                 observed: Utc::now(),
                 expires: Utc::now(),
                 key_sha256: "x".into(),
             },
-            &[("cli_sha256", "aa"), ("cli_version", "1.0.0")],
+            &[("boot_id", "aa"), ("account", "1.0.0")],
         );
-        assert!(kit_key(std::slice::from_ref(&cached), &h, "s", "p").is_none());
+        assert!(kvm_key(std::slice::from_ref(&cached), &h, "s", "p").is_none());
         cached.how = How::Inspected;
         cached.outcome = CheckOutcome::Blocked;
-        assert!(kit_key(std::slice::from_ref(&cached), &h, "s", "p").is_none());
+        assert!(kvm_key(std::slice::from_ref(&cached), &h, "s", "p").is_none());
         cached.outcome = CheckOutcome::Passed;
-        assert!(kit_key(&[cached.clone()], &host(Some("build@kvm2")), "s", "p").is_none());
-        // KVM needs the boot ID; login/identity/export checks are never reusable.
+        assert!(kvm_key(&[cached.clone()], &host(Some("build@kvm2")), "s", "p").is_none());
+        // KVM needs the boot ID; identity checks are never reusable.
         let lh = record("linux.host", &h, How::Inspected, &[]);
         assert!(key_for("linux.kvm.access", &h, &[lh], "s", vec![], None).is_none());
-        for never in [
-            "linux.sbx.identity",
-            "linux.sbx.oci-export",
-            "controller.tools",
-            "mac.sbx.identity",
-        ] {
+        for never in ["linux.host", "controller.tools"] {
             assert!(policy(never).is_none());
             assert!(key_for(never, &h, &[cached.clone()], "s", vec![], Some("p")).is_none());
         }
-        let key = kit_key(&[cached], &h, "s", "p").unwrap();
+        let key = kvm_key(&[cached], &h, "s", "p").unwrap();
         let now = Utc::now();
-        let mut r = record("linux.sbx.kit-build", &h, How::Exercised, &[]);
+        let mut r = record("linux.kvm.access", &h, How::Exercised, &[]);
         r.cleanup = Cleanup::Unverified { detail: "x".into() };
         store(&path, &key, &r, 1800, now).unwrap();
         r.cleanup = Cleanup::Verified;
@@ -552,7 +520,7 @@ mod tests {
         // A longer stored TTL than the policy is never honoured.
         r.how = How::Exercised;
         store(&path, &key, &r, 99_999, now).unwrap();
-        assert!(lookup(&path, &key, now + Duration::seconds(1801)).is_none());
+        assert!(lookup(&path, &key, now + Duration::seconds(3601)).is_none());
         // A corrupt cache file is an empty cache.
         std::fs::write(&path, b"{not json").unwrap();
         assert!(lookup(&path, &key, now).is_none());

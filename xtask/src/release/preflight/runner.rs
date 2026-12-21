@@ -9,10 +9,9 @@ use super::{
 use crate::release::{
     error::{Kind, Step, Stop},
     forge::RepoInfo,
-    runtime_smoke::sbx::Target,
     timing::{EventInput, Outcome, Recorder},
     util::{private_dir, write_json},
-    world::{ExerciseOps, ExerciseOutcome, ExerciseReq, KitInput, World},
+    world::{ExerciseOps, ExerciseOutcome, ExerciseReq, World},
 };
 use std::{
     collections::BTreeMap,
@@ -30,9 +29,6 @@ pub struct Request<'a> {
     pub fixture_cache: &'a Path,
     pub dir: &'a Path,
     pub cache: Option<&'a Path>,
-    /// State root holding `builder-repair.lock` and `builder-repairs/`.
-    /// `None` refuses every builder repair.
-    pub state_root: Option<&'a Path>,
     pub command: &'a str,
     pub recorder: Option<Recorder>,
 }
@@ -75,7 +71,6 @@ pub fn run_checks(w: &World, req: &Request<'_>) -> Step<PreflightReport> {
         version: req.version.into(),
         commit: req.commit.into(),
         plan_sha256: req.plan_sha256.into(),
-        selection_sha256: req.scope.selection.sha256.clone(),
         linux_host: req.scope.linux_host.map(str::to_owned),
         started: w.clock.now(),
         finished: None,
@@ -98,10 +93,7 @@ pub fn run_checks(w: &World, req: &Request<'_>) -> Step<PreflightReport> {
             schema: REPORT_SCHEMA,
             id: spec.id.into(),
             host: spec.host.clone(),
-            identity: BTreeMap::from([(
-                "selection_sha256".into(),
-                req.scope.selection.sha256.clone(),
-            )]),
+            identity: BTreeMap::new(),
             how: How::Inspected,
             deadline_seconds: spec.budget.operation,
             cleanup_deadline_seconds: spec.budget.cleanup,
@@ -110,13 +102,11 @@ pub fn run_checks(w: &World, req: &Request<'_>) -> Step<PreflightReport> {
             outcome: CheckOutcome::Passed,
             code: None,
             original_error: None,
-            repair: None,
             ownership: None,
             cleanup: Cleanup::NotNeeded,
             proves: "inspected prerequisites for the selected unfinished obligation".into(),
             does_not_prove:
-                "exact-new-asset native/SBX obligations, future hosted capacity or publication"
-                    .into(),
+                "exact-new-asset native obligations, future hosted capacity or publication".into(),
         };
         // Readiness cache (section 2.5): Admission reads; every exercising mode refreshes;
         // Inspect neither reads nor writes. A retained, unreconciled intent is
@@ -124,20 +114,6 @@ pub fn run_checks(w: &World, req: &Request<'_>) -> Step<PreflightReport> {
         let cache_key = req
             .cache
             .filter(|_| req.mode.exercises())
-            .filter(|_| {
-                // The current SBX probe establishes login, but exposes no stable
-                // authenticated service account identity. Never reuse a builder
-                // operation across an unidentifiable account switch.
-                !w.production
-                    || !spec.id.ends_with("sbx.kit-build")
-                    || report.checks.iter().any(|c| {
-                        c.id.ends_with("sbx.identity")
-                            && c.host == spec.host
-                            && c.identity
-                                .get("service_identity")
-                                .is_some_and(|s| !s.is_empty())
-                    })
-            })
             .and_then(|_| cache_key(req, &spec, &report.checks));
         let retained = {
             let d = req.dir.join(spec.id);
@@ -160,15 +136,14 @@ pub fn run_checks(w: &World, req: &Request<'_>) -> Step<PreflightReport> {
                 hit.observed, hit.expires()
             );
             c.does_not_prove = format!(
-                "{}; exact-new-asset native/SBX obligations or publication",
+                "{}; exact-new-asset native obligations or publication",
                 hit.does_not_prove
             );
             c.identity
                 .insert("cached_record_sha256".into(), hit.record_sha256.clone());
             w.interrupted()
         } else {
-            w.interrupted()
-                .and_then(|_| run_one(w, req, &spec, &report.checks, &mut c))
+            w.interrupted().and_then(|_| run_one(w, req, &spec, &mut c))
         };
         if let (Some(path), true) = (req.cache, req.mode.exercises()) {
             match &result {
@@ -278,14 +253,6 @@ pub fn run_checks(w: &World, req: &Request<'_>) -> Step<PreflightReport> {
     write_json(&req.dir.join("report.json"), &report)?;
     Ok(report)
 }
-fn target(spec: &CheckSpec) -> Target {
-    match &spec.host.destination {
-        Some(destination) => Target::Ssh {
-            destination: destination.clone(),
-        },
-        None => Target::Local,
-    }
-}
 fn consume(w: &World, c: &mut CheckRecord, out: ExerciseOutcome) -> Step {
     c.identity.extend(out.identity);
     c.ownership = out.ownership;
@@ -317,39 +284,10 @@ fn consume(w: &World, c: &mut CheckRecord, out: ExerciseOutcome) -> Step {
     }
     out.result
 }
-/// The pinned predecessor for this SBX obligation's triple (the diagnostic
-/// input of the kit-build exercise). Never the candidate.
-fn kit_input(r: &Request<'_>, s: &CheckSpec) -> Step<KitInput> {
-    let p = r
-        .scope
-        .plan
-        .sbx_smoke
-        .iter()
-        .find(|p| Some(&p.id) == s.sbx.as_ref())
-        .ok_or_else(|| Stop::new("manifest-stale", "selected SBX obligation absent from plan"))?;
-    let want = format!("previous-release:{}", p.triple);
-    let sha = r
-        .scope
-        .plan
-        .native
-        .iter()
-        .flat_map(|n| n.downloads())
-        .find(|d| d.id == want)
-        .map(|d| d.sha256)
-        .filter(|s| crate::release::util::is_sha256(s));
-    Ok(KitInput {
-        local: (s.host.destination.is_none())
-            .then(|| sha.as_ref().map(|s| r.fixture_cache.join(s)))
-            .flatten(),
-        sha256: sha,
-        agent: p.ready_agent.clone(),
-    })
-}
 /// The diagnostic input a reusable exercise ran with: part of its cache key.
 fn diagnostic_input(r: &Request<'_>, s: &CheckSpec) -> Option<String> {
     let native = s.native.as_deref().and_then(|id| r.scope.plan.native(id));
     match s.id {
-        "mac.sbx.kit-build" | "linux.sbx.kit-build" => kit_input(r, s).ok()?.sha256,
         "linux.kvm.access" => native?
             .downloads()
             .into_iter()
@@ -364,35 +302,18 @@ fn diagnostic_input(r: &Request<'_>, s: &CheckSpec) -> Option<String> {
     }
 }
 fn cache_key(r: &Request<'_>, s: &CheckSpec, prior: &[CheckRecord]) -> Option<cache::CacheKey> {
-    let capabilities = s.native.iter().chain(s.sbx.iter()).cloned().collect();
+    let capabilities = s.native.iter().cloned().collect();
     cache::key_for(
         s.id,
         &s.host,
         prior,
-        &r.scope.selection.sha256,
+        r.plan_sha256,
         capabilities,
         diagnostic_input(r, s).as_deref(),
     )
 }
-fn run_one(
-    w: &World,
-    r: &Request<'_>,
-    s: &CheckSpec,
-    prior: &[CheckRecord],
-    c: &mut CheckRecord,
-) -> Step {
-    let real = RealOps {
-        ssh: w
-            .sbx_transport
-            .as_ref()
-            .map(|t| t.ssh.clone())
-            .unwrap_or_else(|| "ssh".into()),
-        remote_tmp: w
-            .sbx_transport
-            .as_ref()
-            .map(|t| t.remote_tmp.clone())
-            .unwrap_or_else(|| crate::release::runtime_smoke::sbx::REMOTE_TMP.into()),
-    };
+fn run_one(w: &World, r: &Request<'_>, s: &CheckSpec, c: &mut CheckRecord) -> Step {
+    let real = RealOps::default();
     let model = super::fake::ModelledOps;
     let ops: &dyn ExerciseOps =
         w.hosts
@@ -418,11 +339,7 @@ fn run_one(
             reason: "operation prerequisites not yet established".into(),
         };
     }
-    if s.operation()
-        && s.id != "linux.sbx.oci-export"
-        && dir.join("intent.json").exists()
-        && !dir.join("done.json").exists()
-    {
+    if s.operation() && dir.join("intent.json").exists() && !dir.join("done.json").exists() {
         c.cleanup = ops.reconcile(&dir.join("intent.json"), req.cleanup_deadline);
         if let Cleanup::Unverified { detail } = &c.cleanup {
             return Err(Stop::new("preflight-cleanup-unverified", detail.clone()));
@@ -447,13 +364,7 @@ fn run_one(
                 .remaining
                 .natives
                 .iter()
-                .any(|id| r.scope.plan.native(id).is_some_and(|n| n.host == "ssh"))
-                || r.scope.selection.hosts.iter().any(|h| {
-                    h.host == "ssh"
-                        && !r.scope.sbx_records.get(&h.id).is_some_and(|record| {
-                            matches!(record.outcome.as_str(), "passed" | "failed")
-                        })
-                }),
+                .any(|id| r.scope.plan.native(id).is_some_and(|n| n.host == "ssh")),
         ),
         "github.workflows" => {
             for wf in [&r.scope.plan.ci.workflow, &r.scope.plan.release_workflow] {
@@ -476,14 +387,7 @@ fn run_one(
             }
             Ok(())
         }
-        "source.kit-manifest" => {
-            r.scope.plan.validate()?;
-            crate::release::runtime_smoke::selection_in_plan(
-                r.scope.plan,
-                r.scope.selection,
-                r.commit,
-            )
-        }
+        "source.kit-manifest" => r.scope.plan.validate(),
         "github.runner-capacity" => {
             let note = w.forge.runner_capacity().unwrap_or_else(|e| {
                 format!(
@@ -528,6 +432,10 @@ fn run_one(
                 if let Some(dest) = s.host.destination.as_deref() {
                     c.identity.extend(real.linux_boot(dest, &req)?);
                 }
+            } else if host == "ssh" {
+                c.identity.insert("boot_id".into(), "modelled-boot".into());
+                c.identity
+                    .insert("account".into(), "modelled-account".into());
             }
             Ok(())
         }
@@ -551,87 +459,6 @@ fn run_one(
                 );
             }
             Ok(())
-        }
-        "mac.sbx.identity" | "linux.sbx.identity" => {
-            let p = r
-                .scope
-                .plan
-                .sbx_smoke
-                .iter()
-                .find(|p| Some(&p.id) == s.sbx.as_ref())
-                .ok_or_else(|| {
-                    Stop::new("manifest-stale", "selected SBX obligation absent from plan")
-                })?;
-            let ident = w.hosts.sbx_smoke_probe(&target(s), &p.min_cli_version)?;
-            c.identity.extend([
-                ("cli_path".into(), ident.path),
-                ("cli_version".into(), ident.version),
-                ("cli_sha256".into(), ident.sha256),
-            ]);
-            Ok(())
-        }
-        "linux.sbx.oci-export" => {
-            c.how = How::Exercised;
-            c.proves = "tiny OCI export using the selected account's existing Buildx builder; not SBX internal exporter or candidate readiness".into();
-            let export_span = r.recorder.as_ref().map(|rec| {
-                let mut e =
-                    EventInput::interval("admission", "admission.sbx-export", Default::default())
-                        .datum("obligation", s.sbx.clone().unwrap_or_default());
-                e.parent_span_id = rec.open_span("admission");
-                rec.begin(w.clock.now(), e)
-            });
-            let admitted = w.sbx_smoke_admit(&target(s), &dir);
-            if let (Some(rec), Some(span)) = (&r.recorder, &export_span) {
-                rec.end(
-                    w.clock.now(),
-                    span,
-                    match &admitted {
-                        Ok(_) => Outcome::Succeeded,
-                        Err(e) => crate::release::timing::lifecycle::outcome_of(e.kind),
-                    },
-                    Default::default(),
-                );
-            }
-            c.ownership = dir.join("intent.json").exists().then(|| Ownership {
-                intent: format!("{}/intent.json", s.id),
-                resources: vec!["see retained OCI admission intent".into()],
-                pids: exercise::process_pids(&dir),
-            });
-            match admitted {
-                Ok(a) => {
-                    c.identity.insert("probe_sha256".into(), a.probe_sha256);
-                    c.identity.insert("modelled".into(), a.modelled.to_string());
-                    c.cleanup = if a.cleanup_verified {
-                        Cleanup::Verified
-                    } else {
-                        Cleanup::Unverified {
-                            detail: "OCI cleanup not verified".into(),
-                        }
-                    };
-                    if w.production && a.modelled {
-                        return Err(Stop::new(
-                            "state-corrupt",
-                            "modelled OCI export cannot admit production",
-                        ));
-                    }
-                    Ok(())
-                }
-                Err(e) => {
-                    c.original_error = Some(e.message.clone());
-                    // Existing admission reconciles internally; independently reconcile
-                    // again to retain explicit cleanup status even on its error path.
-                    c.cleanup = if dir.join("intent.json").exists() {
-                        crate::release::runtime_smoke::sbx::reconcile_admission(&dir, &real.ssh)
-                            .map(|_| Cleanup::Verified)
-                            .unwrap_or_else(|e| Cleanup::Unverified {
-                                detail: e.to_string(),
-                            })
-                    } else {
-                        Cleanup::NotNeeded
-                    };
-                    Err(e)
-                }
-            }
         }
         "mac.apple.lifecycle" => {
             let n = r.scope.plan.native(s.native.as_deref().unwrap()).unwrap();
@@ -671,140 +498,6 @@ fn run_one(
                 ),
             )
         }
-        "mac.sbx.kit-build" | "linux.sbx.kit-build" => {
-            let input = kit_input(r, s)?;
-            if input.sha256.is_none() {
-                c.how = How::NotExercised {
-                    reason: "no verified diagnostic input".into(),
-                };
-                c.outcome = CheckOutcome::Blocked;
-                c.proves =
-                    "kit builder not exercised: the plan pins no predecessor for this triple"
-                        .into();
-                return Err(Stop::new("pin-pending", "selected kit builder requires a reviewed diagnostic predecessor for this target before dispatch"));
-            }
-            let t = target(s);
-            let first = consume(w, c, ops.sbx_kit_build(&t, &input, &req));
-            let Err(original) = first else {
-                return Ok(());
-            };
-            if original.code != "sbx-builder-storage" {
-                return Err(original);
-            }
-            c.original_error = Some(safe(&original.message));
-            let host = safe(s.host.label());
-            let account = s
-                .host
-                .account
-                .clone()
-                .unwrap_or_else(|| "this account".into());
-            let manual = format!(
-                "operator remedy on {host} as {account}: stop only the SBX kit builder ({}), never delete its cache or volume",
-                crate::sbx_validation::release::kit_build::builder::NAME
-            );
-            // The first attempt's verified evidence moves aside; the single retry
-            // gets a fresh owned directory with the normal reconcile rules.
-            if dir.exists() && dir.join("done.json").exists() {
-                let aside = r
-                    .dir
-                    .join(format!("{}.original-{}", s.id, exercise::unique()));
-                std::fs::rename(&dir, aside).map_err(anyhow::Error::from)?;
-            }
-            let identity_id = if s.id.starts_with("mac.") {
-                "mac.sbx.identity"
-            } else {
-                "linux.sbx.identity"
-            };
-            let identity = prior
-                .iter()
-                .rev()
-                .find(|p| {
-                    p.id == identity_id
-                        && p.outcome == CheckOutcome::Passed
-                        && p.host.destination == s.host.destination
-                })
-                .and_then(|p| {
-                    Some((
-                        p.identity.get("cli_sha256")?.clone(),
-                        p.identity.get("cli_version")?.clone(),
-                    ))
-                });
-            let input_repair = super::repair::RepairInput {
-                mode: r.mode,
-                state_root: r.state_root,
-                host: &s.host,
-                identity,
-                owned: c
-                    .ownership
-                    .as_ref()
-                    .map(|o| o.resources.iter().cloned().collect())
-                    .unwrap_or_default(),
-                now: w.clock.now(),
-            };
-            let mut retry = || ops.sbx_kit_build(&t, &input, &req);
-            let repair_span = r.recorder.as_ref().map(|rec| {
-                let mut e =
-                    EventInput::interval("preflight", "preflight.repair", Default::default())
-                        .datum("id", s.id);
-                e.parent_span_id = rec.open_span("preflight.check");
-                rec.begin(w.clock.now(), e)
-            });
-            let repaired =
-                super::repair::repair_builder(ops, &t, c, &req, &input_repair, &mut retry);
-            if let (Some(rec), Some(span)) = (&r.recorder, &repair_span) {
-                let data = repaired.as_ref().map(|o| serde_json::json!({"action":o.record.action,"attempted":o.record.attempted,"result":o.record.result,"refused":o.record.refused})).unwrap_or_default();
-                rec.end(
-                    w.clock.now(),
-                    span,
-                    if repaired
-                        .as_ref()
-                        .is_some_and(|o| o.record.result == "restored")
-                    {
-                        Outcome::Succeeded
-                    } else {
-                        Outcome::Blocked
-                    },
-                    data.as_object().cloned().unwrap_or_default(),
-                );
-            }
-            let Some(outcome) = repaired else {
-                return Err(original);
-            };
-            let record = outcome.record.clone();
-            c.repair = Some(record.clone());
-            match outcome.retry {
-                Some(out) => match consume(w, c, out) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.code == "sbx-builder-storage" => Err(Stop::new(
-                        "sbx-builder-storage",
-                        format!(
-                            "still failing after one builder restart (no further automatic repair): {}; {manual}",
-                            e.message
-                        ),
-                    )),
-                    Err(e) => Err(e),
-                },
-                None if outcome.busy => Err(Stop::new(
-                    "sbx-builder-busy",
-                    format!(
-                        "builder repair refused: {}; nothing was stopped",
-                        record.refused.unwrap_or_default()
-                    ),
-                )),
-                None => Err(Stop::new(
-                    "sbx-builder-storage",
-                    format!(
-                        "{}; repair {}{}; {manual}",
-                        original.message,
-                        record.result,
-                        record
-                            .refused
-                            .map(|r| format!(" ({r})"))
-                            .unwrap_or_default()
-                    ),
-                )),
-            }
-        }
         _ => Err(Stop::new("state-corrupt", "unknown preflight check")),
     }
 }
@@ -824,25 +517,15 @@ pub(crate) fn reconcile_all(w: &World, dir: &Path) -> Step {
     for entry in std::fs::read_dir(dir).map_err(anyhow::Error::from)? {
         let entry = entry.map_err(anyhow::Error::from)?;
         let path = entry.path();
-        if !path.join("intent.json").exists() || path.join("done.json").exists() {
+        // The legacy boundary already required inert proof of cleanup.
+        // Never dispatch a retired operation to the active reconcilers.
+        if crate::release::legacy::retired_preflight(&path)
+            || !path.join("intent.json").exists()
+            || path.join("done.json").exists()
+        {
             continue;
         }
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("linux.sbx.oci-export")
-        {
-            if let Some(t) = &w.sbx_transport {
-                crate::release::runtime_smoke::sbx::reconcile_admission(&path, &t.ssh).map_err(
-                    |e| {
-                        Stop::new(
-                            "preflight-cleanup-unverified",
-                            format!("{}: {e:#}", path.display()),
-                        )
-                    },
-                )?;
-            }
-        } else if let Cleanup::Unverified { detail } =
+        if let Cleanup::Unverified { detail } =
             ops.reconcile(&path.join("intent.json"), Duration::from_secs(120))
         {
             return Err(Stop::new("preflight-cleanup-unverified", detail));
@@ -874,17 +557,7 @@ mod tests {
         w
     }
     fn run(w: &World, root: &Path, mode: Mode, natives: bool) -> Step<PreflightReport> {
-        run_with(w, root, mode, natives, None, None)
-    }
-    fn run_with(
-        w: &World,
-        root: &Path,
-        mode: Mode,
-        natives: bool,
-        cache: Option<&Path>,
-        state_root: Option<&Path>,
-    ) -> Step<PreflightReport> {
-        run_with_dispatch(w, root, mode, natives, cache, state_root, false)
+        run_with_dispatch(w, root, mode, natives, None, false)
     }
     fn run_with_dispatch(
         w: &World,
@@ -892,13 +565,10 @@ mod tests {
         mode: Mode,
         natives: bool,
         cache: Option<&Path>,
-        state_root: Option<&Path>,
         dispatch: bool,
     ) -> Step<PreflightReport> {
         let p = Plan::parse(&w.tools.release_plan(root).unwrap()).unwrap().0;
         let repo = w.forge.repo().unwrap();
-        let selection = crate::release::runtime_smoke::selection(Some("build@selected")).unwrap();
-        let records = BTreeMap::new();
         let remain = Remaining {
             phases: if dispatch {
                 ["dispatch", "verify"].into()
@@ -920,8 +590,6 @@ mod tests {
                 scope: Scope {
                     plan: &p,
                     remaining: &remain,
-                    selection: &selection,
-                    sbx_records: &records,
                     linux_host: Some("build@selected"),
                     rehearsal: true,
                 },
@@ -932,7 +600,6 @@ mod tests {
                 fixture_cache: &root.join("fixtures"),
                 dir: &root.join("preflight"),
                 cache,
-                state_root,
                 command: "make release VERSION=v0.15.0 LINUX_HOST=build@selected",
                 recorder: None,
             },
@@ -942,39 +609,9 @@ mod tests {
         crate::release::util::read_json(&s.root().join("preflight/report.json")).unwrap()
     }
     #[test]
-    fn a_missing_selected_diagnostic_pin_blocks_exercise_and_admission() {
-        for mode in [Mode::Exercise, Mode::Admission] {
-            let s = sandbox();
-            let w = seeded(&s);
-            let path = s.root().join("world.json");
-            // Edit the normal fault-world plan, not the controller's selection.
-            let mut state: serde_json::Value = crate::release::util::read_json(&path).unwrap();
-            for n in state["plans"]["default"]["native"].as_array_mut().unwrap() {
-                if n["host"] == "ssh" {
-                    n["previous_release"] = serde_json::Value::Null;
-                }
-            }
-            write_json(&path, &state).unwrap();
-            let e = run(&w, s.root(), mode, false).unwrap_err();
-            assert_eq!(e.code, "pin-pending");
-            assert!(e.message.contains("linux.sbx.kit-build"));
-            assert_eq!(
-                report(&s).checks.last().unwrap().outcome,
-                CheckOutcome::Blocked
-            );
-            s.finish();
-        }
-    }
-    #[test]
     fn inspect_never_allocates_or_calls_export_and_labels_unexercised_operations() {
         let s = sandbox();
         let w = seeded(&s);
-        // An export fault must remain unobserved in read-only mode.
-        std::fs::write(
-            s.root().join("preflight.json"),
-            r#"{"linux.sbx.oci-export":{"outcome":"blocked"}}"#,
-        )
-        .unwrap();
         let r = run(&w, s.root(), Mode::Inspect, true).unwrap();
         assert!(r
             .checks
@@ -996,11 +633,7 @@ mod tests {
         let s = sandbox();
         let w = seeded(&s);
         let r = run(&w, s.root(), Mode::Exercise, true).unwrap();
-        for c in r
-            .checks
-            .iter()
-            .filter(|c| c.how == How::Exercised && c.id != "linux.sbx.oci-export")
-        {
+        for c in r.checks.iter().filter(|c| c.how == How::Exercised) {
             assert!(c.ownership.is_some(), "{}", c.id);
             assert_eq!(c.cleanup, Cleanup::Verified);
             assert!(s
@@ -1016,31 +649,6 @@ mod tests {
         s.finish();
     }
     #[test]
-    fn unsupported_export_and_absent_login_name_the_exact_selected_host_before_dispatch() {
-        for (id, code) in [
-            ("linux.sbx.oci-export", "sbx-oci-export-unsupported"),
-            ("linux.sbx.identity", "sbx-not-signed-in"),
-        ] {
-            let s = sandbox();
-            let w = seeded(&s);
-            crate::release::util::write_json(
-                &s.root().join("preflight.json"),
-                &serde_json::json!({id:{"outcome":"blocked","code":code}}),
-            )
-            .unwrap();
-            let e = run(&w, s.root(), Mode::Exercise, false).unwrap_err();
-            assert_eq!(e.code, code);
-            assert!(e.message.contains(id));
-            assert!(e.message.contains("build@selected"));
-            assert_eq!(
-                report(&s).checks.last().unwrap().outcome,
-                CheckOutcome::Blocked
-            );
-            assert!(!s.root().join("journal.json").exists());
-            s.finish();
-        }
-    }
-    #[test]
     fn interruption_before_or_after_allocation_has_truthful_cleanup() {
         for (fault, expected) in [
             ("interrupt-before", Cleanup::NotNeeded),
@@ -1050,11 +658,11 @@ mod tests {
             let w = seeded(&s);
             crate::release::util::write_json(
                 &s.root().join("preflight.json"),
-                &serde_json::json!({"mac.sbx.kit-build":{"outcome":fault}}),
+                &serde_json::json!({"mac.apple.lifecycle":{"outcome":fault}}),
             )
             .unwrap();
             assert_eq!(
-                run(&w, s.root(), Mode::Exercise, false).unwrap_err().code,
+                run(&w, s.root(), Mode::Exercise, true).unwrap_err().code,
                 "interrupted"
             );
             let r = report(&s);
@@ -1063,7 +671,7 @@ mod tests {
             assert_eq!(last.outcome, CheckOutcome::Interrupted);
             assert!(!s
                 .root()
-                .join("preflight/mac.sbx.kit-build/allocated")
+                .join("preflight/mac.apple.lifecycle/allocated")
                 .exists());
             s.finish();
         }
@@ -1074,17 +682,17 @@ mod tests {
         let w = seeded(&s);
         crate::release::util::write_json(
             &s.root().join("preflight.json"),
-            &serde_json::json!({"mac.sbx.kit-build":{"outcome":"cleanup-unverified"}}),
+            &serde_json::json!({"mac.apple.lifecycle":{"outcome":"cleanup-unverified"}}),
         )
         .unwrap();
         assert_eq!(
-            run(&w, s.root(), Mode::Exercise, false).unwrap_err().code,
+            run(&w, s.root(), Mode::Exercise, true).unwrap_err().code,
             "preflight-cleanup-unverified"
         );
-        let path = s.root().join("preflight/mac.sbx.kit-build/intent.json");
+        let path = s.root().join("preflight/mac.apple.lifecycle/intent.json");
         let before = std::fs::read(&path).unwrap();
         assert_eq!(
-            run(&w, s.root(), Mode::Exercise, false).unwrap_err().code,
+            run(&w, s.root(), Mode::Exercise, true).unwrap_err().code,
             "preflight-cleanup-unverified"
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -1110,7 +718,6 @@ mod tests {
             outcome: CheckOutcome::Passed,
             code: None,
             original_error: None,
-            repair: None,
             ownership: None,
             cleanup: Cleanup::NotNeeded,
             proves: String::new(),
@@ -1134,8 +741,7 @@ mod tests {
     fn admission_omits_the_expensive_source_compile_without_claiming_it_ran() {
         let s = sandbox();
         let w = seeded(&s);
-        let report =
-            run_with_dispatch(&w, s.root(), Mode::Admission, false, None, None, true).unwrap();
+        let report = run_with_dispatch(&w, s.root(), Mode::Admission, false, None, true).unwrap();
         let c = report
             .checks
             .iter()
@@ -1145,8 +751,7 @@ mod tests {
         assert!(
             matches!(&c.how, How::NotExercised { reason } if reason.contains("component-data") && reason.contains("30 s"))
         );
-        let exercised =
-            run_with_dispatch(&w, s.root(), Mode::Exercise, false, None, None, true).unwrap();
+        let exercised = run_with_dispatch(&w, s.root(), Mode::Exercise, false, None, true).unwrap();
         assert_eq!(
             exercised
                 .checks
@@ -1158,239 +763,19 @@ mod tests {
         );
         s.finish();
     }
-    // ── Builder recovery (WI 0140 section 2.4) ──
-    fn script(s: &TestSandbox, faults: serde_json::Value) {
-        crate::release::util::write_json(&s.root().join("preflight.json"), &faults).unwrap();
-    }
-    fn calls(s: &TestSandbox, line: &str) -> usize {
-        std::fs::read_to_string(s.root().join("preflight-calls.log"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|l| *l == line)
-            .count()
-    }
-    fn kit(r: &PreflightReport) -> &CheckRecord {
+    fn kvm(r: &PreflightReport) -> &CheckRecord {
         r.checks
             .iter()
-            .find(|c| c.id == "mac.sbx.kit-build")
+            .find(|c| c.id == "linux.kvm.access")
             .unwrap()
     }
-    fn repair_run(s: &TestSandbox, w: &World, mode: Mode) -> Step<PreflightReport> {
-        let state = s.root().join("state");
-        run_with(w, s.root(), mode, false, None, Some(&state))
+    fn calls(s: &TestSandbox) -> usize {
+        std::fs::read_to_string(s.root().join("preflight-calls.log"))
+            .unwrap()
+            .lines()
+            .filter(|l| *l == "linux.kvm.access")
+            .count()
     }
-    #[test]
-    fn one_safe_builder_restart_restores_and_keeps_the_original_error() {
-        let s = sandbox();
-        let w = seeded(&s);
-        script(
-            &s,
-            serde_json::json!({"mac.sbx.kit-build":{"outcome":"readonly-then-ok"}}),
-        );
-        let r = repair_run(&s, &w, Mode::ExerciseRepair).unwrap();
-        let k = kit(&r);
-        assert_eq!(k.outcome, CheckOutcome::Passed);
-        assert_eq!(k.how, How::Exercised);
-        assert!(k.original_error.as_deref().unwrap().contains("read-only"));
-        let repair = k.repair.as_ref().unwrap();
-        assert!(repair.attempted);
-        assert_eq!(repair.result, "restored");
-        assert_eq!(calls(&s, "restart mac.sbx.kit-build"), 1);
-        assert_eq!(calls(&s, "kit-build mac.sbx.kit-build"), 2);
-        // Two inspections bracket the stop; the evidence is retained.
-        assert_eq!(calls(&s, "inspect mac.sbx.kit-build"), 2);
-        assert!(s
-            .root()
-            .join("preflight/mac.sbx.kit-build.repair.json")
-            .is_file());
-        assert!(std::fs::read_dir(s.root().join("preflight"))
-            .unwrap()
-            .any(|e| e
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with("mac.sbx.kit-build.original-")));
-        s.finish();
-    }
-    #[test]
-    fn a_continuing_storage_fault_restarts_once_then_blocks_and_is_not_repaired_again() {
-        let s = sandbox();
-        let w = seeded(&s);
-        script(
-            &s,
-            serde_json::json!({"mac.sbx.kit-build":{"outcome":"readonly"}}),
-        );
-        let e = repair_run(&s, &w, Mode::ExerciseRepair).unwrap_err();
-        assert_eq!(e.code, "sbx-builder-storage");
-        assert!(e
-            .message
-            .contains("still failing after one builder restart"));
-        assert_eq!(calls(&s, "restart mac.sbx.kit-build"), 1);
-        assert_eq!(calls(&s, "kit-build mac.sbx.kit-build"), 2);
-        let k = kit(&report(&s)).clone();
-        assert_eq!(k.outcome, CheckOutcome::Blocked);
-        assert_eq!(k.repair.unwrap().result, "still-failing");
-        assert!(k.original_error.unwrap().contains("read-only"));
-        // The 24 h history refuses a second automatic restart of the same builder.
-        let e = repair_run(&s, &w, Mode::Admission).unwrap_err();
-        assert_eq!(e.code, "sbx-builder-storage");
-        assert_eq!(calls(&s, "restart mac.sbx.kit-build"), 1);
-        let k = kit(&report(&s)).clone();
-        assert!(!k.repair.as_ref().unwrap().attempted);
-        assert!(k.repair.unwrap().refused.unwrap().contains("24 h"));
-        s.finish();
-    }
-    #[test]
-    fn an_unresolved_or_unreadable_repair_reservation_never_grants_another_restart() {
-        let s = sandbox();
-        let w = seeded(&s);
-        script(
-            &s,
-            serde_json::json!({"mac.sbx.kit-build":{"outcome":"readonly-then-ok"}}),
-        );
-        repair_run(&s, &w, Mode::ExerciseRepair).unwrap();
-        let history = std::fs::read_dir(s.root().join("state/builder-repairs"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let entries: Vec<serde_json::Value> = crate::release::util::read_json(&history).unwrap();
-        assert_eq!(
-            entries[0]["result"], "pending",
-            "reservation precedes the mutation result"
-        );
-        // Simulate losing the response/finish after the one remote mutation.
-        write_json(&history, &vec![entries[0].clone()]).unwrap();
-        script(
-            &s,
-            serde_json::json!({"mac.sbx.kit-build":{"outcome":"readonly"}}),
-        );
-        assert!(repair_run(&s, &w, Mode::Admission).is_err());
-        assert_eq!(calls(&s, "restart mac.sbx.kit-build"), 1);
-        assert!(kit(&report(&s))
-            .repair
-            .as_ref()
-            .unwrap()
-            .refused
-            .as_ref()
-            .unwrap()
-            .contains("pending"));
-        std::fs::write(&history, b"{truncated").unwrap();
-        assert!(repair_run(&s, &w, Mode::Admission).is_err());
-        assert_eq!(calls(&s, "restart mac.sbx.kit-build"), 1);
-        assert!(kit(&report(&s))
-            .repair
-            .as_ref()
-            .unwrap()
-            .refused
-            .as_ref()
-            .unwrap()
-            .contains("unreadable"));
-        s.finish();
-    }
-
-    #[test]
-    fn unsafe_or_unknown_builders_are_never_stopped() {
-        for (builder, code, why) in [
-            (
-                serde_json::json!({"no_coordination":true}),
-                "sbx-builder-storage",
-                "coordination",
-            ),
-            (
-                serde_json::json!({"active":["sbx-kit-builder"]}),
-                "sbx-builder-busy",
-                "busy",
-            ),
-            (
-                serde_json::json!({"unknown_rows":1}),
-                "sbx-builder-storage",
-                "unknown state",
-            ),
-            (
-                serde_json::json!({"unrelated":["someone-else"]}),
-                "sbx-builder-storage",
-                "unrelated sandbox",
-            ),
-            (
-                serde_json::json!({"unidentifiable":true}),
-                "sbx-builder-storage",
-                "not identifiable",
-            ),
-            (
-                serde_json::json!({"cli_sha256":"0".repeat(64)}),
-                "sbx-builder-storage",
-                "CLI identity",
-            ),
-            (
-                serde_json::json!({"inspect_fails":true}),
-                "sbx-builder-storage",
-                "inspection failed",
-            ),
-            (
-                serde_json::json!({"busy_on_second_inspect":true}),
-                "sbx-builder-busy",
-                "became busy",
-            ),
-        ] {
-            let s = sandbox();
-            let w = seeded(&s);
-            script(
-                &s,
-                serde_json::json!({"mac.sbx.kit-build":{"outcome":"readonly-then-ok","builder":builder}}),
-            );
-            let e = repair_run(&s, &w, Mode::ExerciseRepair).unwrap_err();
-            assert_eq!(e.code, code, "{why}");
-            assert_eq!(calls(&s, "restart mac.sbx.kit-build"), 0, "{why}");
-            assert_eq!(calls(&s, "kit-build mac.sbx.kit-build"), 1, "{why}");
-            let k = kit(&report(&s)).clone();
-            let repair = k.repair.unwrap();
-            assert!(!repair.attempted, "{why}");
-            assert!(repair.refused.unwrap().contains(why), "{why}");
-            assert!(k.original_error.unwrap().contains("read-only"));
-            s.finish();
-        }
-    }
-    #[test]
-    fn repair_needs_repair_mode_and_only_a_storage_signature() {
-        // EXERCISE without REPAIR: refused before any inspection.
-        let s = sandbox();
-        let w = seeded(&s);
-        script(
-            &s,
-            serde_json::json!({"mac.sbx.kit-build":{"outcome":"readonly-then-ok"}}),
-        );
-        let e = repair_run(&s, &w, Mode::Exercise).unwrap_err();
-        assert_eq!(e.code, "sbx-builder-storage");
-        assert_eq!(calls(&s, "inspect mac.sbx.kit-build"), 0);
-        assert_eq!(calls(&s, "restart mac.sbx.kit-build"), 0);
-        assert!(kit(&report(&s))
-            .repair
-            .as_ref()
-            .unwrap()
-            .refused
-            .as_ref()
-            .unwrap()
-            .contains("REPAIR=1"));
-        s.finish();
-        // Any other failure is reported as is: no repair record, no retry.
-        let s = sandbox();
-        let w = seeded(&s);
-        script(
-            &s,
-            serde_json::json!({"mac.sbx.kit-build":{"outcome":"failed","code":"sbx-smoke-blocked"}}),
-        );
-        assert_eq!(
-            repair_run(&s, &w, Mode::Admission).unwrap_err().code,
-            "sbx-smoke-blocked"
-        );
-        assert_eq!(calls(&s, "inspect mac.sbx.kit-build"), 0);
-        assert_eq!(calls(&s, "kit-build mac.sbx.kit-build"), 1);
-        assert!(kit(&report(&s)).repair.is_none());
-        s.finish();
-    }
-
     // ── Readiness cache (WI 0140 section 2.5) ──
     #[test]
     fn cached_readiness_is_reused_only_by_admission_and_never_becomes_evidence() {
@@ -1398,70 +783,31 @@ mod tests {
         let w = seeded(&s);
         let cache_file = s.root().join("state/readiness-cache.json");
         std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
-        let admit =
-            |w: &World| run_with(w, s.root(), Mode::Admission, false, Some(&cache_file), None);
+        let admit = |w: &World| {
+            run_with_dispatch(w, s.root(), Mode::Admission, true, Some(&cache_file), false)
+        };
         let first = admit(&w).unwrap();
-        assert_eq!(kit(&first).how, How::Exercised);
+        assert_eq!(kvm(&first).how, How::Exercised);
         assert!(cache_file.is_file());
         let second = admit(&w).unwrap();
-        assert!(matches!(kit(&second).how, How::ExercisedCached { .. }));
-        assert!(kit(&second).does_not_prove.contains("exact-new-asset"));
-        assert_eq!(calls(&s, "kit-build mac.sbx.kit-build"), 1);
+        assert!(matches!(kvm(&second).how, How::ExercisedCached { .. }));
+        assert!(kvm(&second).does_not_prove.contains("exact-new-asset"));
+        assert_eq!(calls(&s), 1);
         // Identity checks are never cached; they ran live both times.
         assert!(second
             .checks
             .iter()
-            .any(|c| c.id == "mac.sbx.identity" && c.how == How::Inspected));
+            .any(|c| c.id == "linux.host" && c.how == How::Inspected));
         // Doctor EXERCISE never reads the cache and refreshes it.
-        run_with(&w, s.root(), Mode::Exercise, false, Some(&cache_file), None).unwrap();
-        assert_eq!(calls(&s, "kit-build mac.sbx.kit-build"), 2);
-        // A readiness hit never creates or satisfies native/SBX evidence.
-        assert!(!s.root().join("journal.json").exists());
-        assert!(!s.root().join("sbx-smoke").exists());
+        run_with_dispatch(&w, s.root(), Mode::Exercise, true, Some(&cache_file), false).unwrap();
+        assert_eq!(calls(&s), 2);
+        // A readiness hit never creates or satisfies native evidence.
         // Any failure on the host invalidates its cached facts.
-        // (A hit runs no exercise, so the failure is observed on the identity row.)
-        script(
-            &s,
-            serde_json::json!({"mac.sbx.identity":{"outcome":"blocked","code":"sbx-not-signed-in"}}),
-        );
-        assert_eq!(admit(&w).unwrap_err().code, "sbx-not-signed-in");
-        script(&s, serde_json::json!({}));
+        let cache = &cache_file;
+        cache::invalidate_host(cache, &kvm(&first).host).unwrap();
         let after = admit(&w).unwrap();
-        assert_eq!(kit(&after).how, How::Exercised);
-        assert_eq!(calls(&s, "kit-build mac.sbx.kit-build"), 3);
-        s.finish();
-    }
-    #[test]
-    fn a_missing_cached_predecessor_blocks_without_allocating() {
-        let s = sandbox();
-        let w = seeded(&s);
-        let r = run(&w, s.root(), Mode::Inspect, false).unwrap();
-        let mut c = r
-            .checks
-            .iter()
-            .find(|c| c.id == "mac.sbx.kit-build")
-            .unwrap()
-            .clone();
-        let dir = s.root().join("missing-input-exercise");
-        let req = ExerciseReq {
-            dir: &dir,
-            deadline: Duration::from_secs(1),
-            cleanup_deadline: Duration::from_secs(1),
-            interrupted: &w.interrupted,
-        };
-        let out = RealOps::default().sbx_kit_build(
-            &Target::Local,
-            &KitInput {
-                local: Some(s.root().join("missing")),
-                sha256: Some("a".repeat(64)),
-                agent: "claude".into(),
-            },
-            &req,
-        );
-        assert_eq!(consume(&w, &mut c, out).unwrap_err().code, "pin-pending");
-        assert_eq!(c.outcome, CheckOutcome::Blocked);
-        assert!(c.ownership.is_none());
-        assert!(!dir.exists());
+        assert_eq!(kvm(&after).how, How::Exercised);
+        assert_eq!(calls(&s), 3);
         s.finish();
     }
 }

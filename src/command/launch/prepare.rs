@@ -45,23 +45,14 @@ pub(crate) async fn prepare(
     frontend: &mut dyn SessionLaunchFrontend,
 ) -> Result<Prepared, CommandError> {
     let runtime = engines.runtime.as_ref();
-    let caps = runtime.capabilities();
     let agent = &admitted.agent;
     let label = intent.label();
     super::check_cancelled(cancel, &label, frontend)?;
 
     // Outputs: each attempt starts from an empty directory (WI 0137 §3).
     if let Some(dir) = &intent.output_dir {
-        if !caps.arbitrary_host_mounts {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: "Persistent command outputs are unavailable on this runtime; \
-                       /awman/output is not mounted."
-                    .into(),
-            });
-        }
         // The command's own outputs directory exists (and is listed by the
-        // API) whether or not this runtime can mount it. Clearing a previous
+        // API). Clearing a previous
         // attempt's tree is blocking file I/O, so it runs off the executor.
         let dir = dir.clone();
         super::off_executor(move || {
@@ -200,10 +191,7 @@ pub(crate) async fn prepare(
     };
     super::check_cancelled(cancel, &label, frontend)?;
     let mut command_mounts = Vec::new();
-    let outputs_dir = intent
-        .output_dir
-        .as_ref()
-        .filter(|_| caps.arbitrary_host_mounts);
+    let outputs_dir = intent.output_dir.as_ref();
     let system_prompt = match outputs_dir {
         Some(dir) => {
             command_mounts.push(crate::data::fs::command_outputs::output_dir_overlay(dir));
@@ -283,7 +271,6 @@ pub(crate) async fn prepare(
                 &session,
                 &admitted.definition,
                 profile,
-                !caps.kit_declarative,
             )?
         }
         _ => None,
@@ -297,10 +284,9 @@ pub(crate) async fn prepare(
     })
 }
 
-/// Image readiness for a container-class runtime: the session's image setup
+/// Image readiness: the session's image setup
 /// root's agent image (a repository's, or a project's owned family), built
-/// or imported when missing or stale, through the one engine entry. A kit
-/// runtime launches the kit `awman ready` prepared.
+/// or imported when missing or stale, through the one engine entry.
 ///
 /// The invocation's `cancel` stops a build or import in progress: the
 /// readiness is dropped (which stops its builder) and the launch is
@@ -313,16 +299,6 @@ pub(crate) async fn ensure_image(
     cancel: &CancellationToken,
     frontend: &mut dyn crate::command::commands::agent_setup::AgentLaunchFrontend,
 ) -> Result<(), CommandError> {
-    if engines.runtime.capabilities().kit_declarative {
-        frontend.write_message(UserMessage {
-            level: MessageLevel::Info,
-            text: format!(
-                "{} runtime active — using the agent kit prepared by `awman ready`",
-                engines.runtime.display_name()
-            ),
-        });
-        return Ok(());
-    }
     frontend.write_message(UserMessage {
         level: MessageLevel::Info,
         text: "Checking agent availability…".into(),

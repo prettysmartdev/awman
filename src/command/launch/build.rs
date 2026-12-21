@@ -6,7 +6,7 @@
 //! not: the same notices, the same read-only and native-mode reports, the
 //! build, and only then the launch facts, which describe what was built.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use super::host_settings_recovery::{
     describe_adjustment, CancelFlag, HostSettingsDecisions, HostSettingsRecovery, RecoveryContext,
@@ -23,8 +23,9 @@ use crate::data::session::{AgentName, Session};
 use crate::data::skill_warning::SkillReport;
 use crate::data::workspace::WorkspaceAccess;
 use crate::engine::agent::{AgentEngine, AgentRunOptions, ResolvedAgent};
-use crate::engine::agent_runtime::{AgentInstance, ResolvedAgentOptions};
+use crate::engine::agent_runtime::AgentInstance;
 use crate::engine::auth::AgentCredentials;
+use crate::engine::container::options::ResolvedContainerOptions;
 use crate::engine::error::EngineError;
 use crate::engine::squad::launcher::SquadContainerIdentity;
 use tokio_util::sync::CancellationToken;
@@ -155,7 +156,7 @@ pub(crate) async fn build_agent_gated(
 pub(crate) async fn build_agent_checked<E>(
     engines: &Engines,
     request: BuildRequest,
-    check: impl Fn(&Engines, &ResolvedAgentOptions) -> Result<(), E> + Send + Sync + 'static,
+    check: impl Fn(&Engines, &ResolvedContainerOptions) -> Result<(), E> + Send + Sync + 'static,
     cancel: &CancellationToken,
     frontend: &mut dyn LaunchReports,
 ) -> Result<StartGate, E>
@@ -197,8 +198,34 @@ async fn build_unreported<E, C>(
 ) -> Result<(Box<dyn AgentInstance>, LaunchFacts), E>
 where
     E: From<EngineError> + From<CommandError> + Send + 'static,
-    C: Fn(&Engines, &ResolvedAgentOptions) -> Result<(), E> + Send + Sync + 'static,
+    C: Fn(&Engines, &ResolvedContainerOptions) -> Result<(), E> + Send + Sync + 'static,
 {
+    // Resolve again after recovery, but keep conflict delivery scoped to
+    // the whole launch rather than replaying it on each internal attempt.
+    let resolve = || {
+        let (engine, session, agent, options) = (
+            request.launch_engine.clone(),
+            request.session.clone(),
+            request.agent.clone(),
+            request.run_opts.clone(),
+        );
+        async move {
+            tokio::task::spawn_blocking(move || {
+                engine.agent_workspace_exclusions(&session, &agent, &options)
+            })
+            .await
+            .map_err(|e| {
+                EngineError::Other(format!("resolving workspace exclusions failed: {e}"))
+            })?
+        }
+    };
+    let resolution = resolve().await.map_err(E::from)?;
+    let mut reported = HashSet::new();
+    report_workspace_warnings(&resolution, &mut reported, frontend);
+    request
+        .launch_engine
+        .require_workspace_exclusions(&resolution)
+        .map_err(E::from)?;
     let check = Arc::new(check);
     let definition = request.definition.definition();
     // A settings profile carries its own copy contract; host settings are
@@ -217,7 +244,17 @@ where
                 .map_err(E::from)?,
         )
     };
+    let mut first_attempt = true;
     loop {
+        if !first_attempt {
+            let resolution = resolve().await.map_err(E::from)?;
+            report_workspace_warnings(&resolution, &mut reported, frontend);
+            request
+                .launch_engine
+                .require_workspace_exclusions(&resolution)
+                .map_err(E::from)?;
+        }
+        first_attempt = false;
         let mut attempt = request.clone();
         let staging = CancelFlag::linked(cancel);
         attempt.run_opts.host_copy = policy.clone();
@@ -268,6 +305,33 @@ where
     }
 }
 
+fn report_workspace_warnings(
+    resolution: &crate::data::workspace::WorkspaceExclusionResolution,
+    reported: &mut HashSet<String>,
+    sink: &mut dyn UserMessageSink,
+) {
+    resolution.report_warnings(&mut WorkspaceWarnings { reported, sink });
+}
+
+struct WorkspaceWarnings<'a> {
+    reported: &'a mut HashSet<String>,
+    sink: &'a mut dyn UserMessageSink,
+}
+
+impl UserMessageSink for WorkspaceWarnings<'_> {
+    fn write_message(&mut self, message: UserMessage) {
+        if self.reported.insert(message.text.clone()) {
+            self.sink.write_message(message);
+        }
+    }
+    fn replay_queued(&mut self) {
+        self.sink.replay_queued();
+    }
+    fn report_image_stale(&mut self, warning: &crate::data::execution_event::ImageStaleWarning) {
+        self.sink.report_image_stale(warning);
+    }
+}
+
 /// The one line a launch shows about its copy policy: after a recovery,
 /// what the retry changed; otherwise, when paths are left out, how many and
 /// by which key (cli.md: launch output never lists excluded paths).
@@ -315,7 +379,7 @@ enum Attempt<E> {
 fn resolve_and_build<E: From<EngineError>>(
     engines: &Engines,
     request: BuildRequest,
-    check: &dyn Fn(&Engines, &ResolvedAgentOptions) -> Result<(), E>,
+    check: &dyn Fn(&Engines, &ResolvedContainerOptions) -> Result<(), E>,
     reports: &mut dyn LaunchReports,
 ) -> Attempt<E> {
     let resolved = match request.launch_engine.resolve_agent_options_for(
@@ -340,8 +404,8 @@ fn resolve_and_build<E: From<EngineError>>(
 fn build_resolved<E: From<EngineError>>(
     engines: &Engines,
     request: BuildRequest,
-    resolved: ResolvedAgentOptions,
-    check: &dyn Fn(&Engines, &ResolvedAgentOptions) -> Result<(), E>,
+    resolved: ResolvedContainerOptions,
+    check: &dyn Fn(&Engines, &ResolvedContainerOptions) -> Result<(), E>,
     reports: &mut dyn LaunchReports,
 ) -> Result<Box<dyn AgentInstance>, E> {
     let BuildRequest {
@@ -358,12 +422,10 @@ fn build_resolved<E: From<EngineError>>(
         None => resolved,
     };
     check(engines, &resolved)?;
-    if let ResolvedAgentOptions::Container(options) = &resolved {
-        // Advisory only: at most one aggregated collision report per launch,
-        // never a refusal or a prompt.
-        for message in SkillReport::partition(&options.skill_warnings).messages() {
-            reports.write_message(message);
-        }
+    // Advisory only: at most one aggregated collision report per launch,
+    // never a refusal or a prompt.
+    for message in SkillReport::partition(&resolved.skill_warnings).messages() {
+        reports.write_message(message);
     }
     if run_opts.allow_docker {
         reports.write_message(crate::command::commands::launch_policy::docker_warning(
@@ -442,5 +504,90 @@ impl LaunchReports for BufferedLaunchReports {
     }
     fn report_launch(&mut self, facts: LaunchFacts) {
         self.0.push(BufferedReport::Launch(facts));
+    }
+}
+
+#[cfg(test)]
+mod workspace_warning_tests {
+    use super::*;
+    use crate::data::config::overlays::{
+        DirectorySpec, OverlayOrigin, OverlayPermission, OverlaySource, SourcedOverlay,
+        TypedOverlay,
+    };
+    use crate::data::config::{effective::ConfigLayers, ConfigFile, FileKind};
+    use crate::data::workspace::{
+        resolve_workspace_exclusions, WorkspaceExclusionDeclarations, WorkspaceExclusionMount,
+        WorkspaceExclusionRequest,
+    };
+    use awman_test_support::{TestCase, TestSandbox};
+
+    #[test]
+    fn retries_report_new_conflicts_but_never_replay_an_existing_decision() {
+        let s = TestSandbox::for_test(TestCase::component("command::launch::build::workspace_warning_tests::retries_report_new_conflicts_but_never_replay_an_existing_decision"));
+        let root = s.work().canonicalize().unwrap();
+        let layers = ConfigLayers {
+            global: ConfigFile::from_value(
+                serde_json::json!({"workspace":{"excludedDirs":["node_modules"]}}),
+                FileKind::Global,
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        let declarations =
+            WorkspaceExclusionDeclarations::from_layers(&layers, None, Some(&root)).unwrap();
+        let mounts = [WorkspaceExclusionMount::default_mount(
+            &root,
+            "/workspace",
+            WorkspaceAccess::ReadWrite,
+        )];
+        let mapping = |guest: &str| SourcedOverlay {
+            overlay: TypedOverlay::Directory(DirectorySpec {
+                host: root.join("node_modules").to_string_lossy().into_owned(),
+                container: guest.into(),
+                permission: OverlayPermission::ReadWrite,
+            }),
+            sources: vec![OverlayOrigin {
+                source: OverlaySource::GlobalConfig,
+                binding: None,
+                file: None,
+            }],
+        };
+        let resolve = |overlays: &[SourcedOverlay]| {
+            resolve_workspace_exclusions(WorkspaceExclusionRequest {
+                declarations: &declarations,
+                mounts: &mounts,
+                overlays,
+                invoking_cwd: &root,
+            })
+            .unwrap()
+        };
+        let mut reported = HashSet::new();
+        let mut sink = crate::data::message::RecordingMessageSink::new();
+        report_workspace_warnings(&resolve(&[mapping("/alias")]), &mut reported, &mut sink);
+        assert!(
+            sink.all().is_empty(),
+            "an unmatched global entry stays silent"
+        );
+        // The target appears while recovery is waiting for the user.
+        std::fs::create_dir(root.join("node_modules")).unwrap();
+        let retry = resolve(&[mapping("/alias")]);
+        report_workspace_warnings(&retry, &mut reported, &mut sink);
+        report_workspace_warnings(&retry, &mut reported, &mut sink);
+        assert_eq!(sink.all().len(), 1);
+        report_workspace_warnings(
+            &resolve(&[mapping("/alias"), mapping("/another")]),
+            &mut reported,
+            &mut sink,
+        );
+        assert_eq!(
+            sink.all().len(),
+            2,
+            "a distinct conflict still reaches the launch sink"
+        );
+        assert!(sink
+            .all()
+            .iter()
+            .all(|message| message.level == MessageLevel::Warning));
+        s.finish();
     }
 }

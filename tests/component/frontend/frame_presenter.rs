@@ -48,7 +48,6 @@ fn runtime_and_transport_labels_are_independent_in_both_layouts() {
     let cases = [
         (Some(RuntimeKind::Docker), Some("containerized")),
         (Some(RuntimeKind::AppleContainers), Some("containerized")),
-        (Some(RuntimeKind::DockerSbxExperimental), Some("sandboxed")),
         (Some(RuntimeKind::BuiltinExperimental), Some("microvm")),
         (None, None),
     ];
@@ -338,7 +337,7 @@ async fn stdio_and_acp_launches_share_reported_status_and_fallback() {
             // The slot shows a launch exactly as Layer 2 published it; the
             // runtime label comes from that launch, never from the body kind.
             let (runtime, label) = if acp {
-                (RuntimeKind::DockerSbxExperimental, "(sandboxed)")
+                (RuntimeKind::BuiltinExperimental, "(microvm)")
             } else {
                 (RuntimeKind::Docker, "(containerized)")
             };

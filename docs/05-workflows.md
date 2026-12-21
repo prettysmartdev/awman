@@ -249,7 +249,6 @@ Workflows can include optional `setup` and `teardown` sections to prepare the en
 
 All setup and teardown steps execute inside the project's **base container image** — the same isolated Docker container used for agent steps. Workflow commands run in fresh containers; host prerequisite operations include Git metadata probes, an explicitly requested local identity write, fixed `gh auth` commands, and token acquisition. Repository acquisition commands require exact-executable approval; globally configured acquisition commands use the operator's existing authorization and are listed in every report. Each step container is built with only that step's overlays and is removed as soon as the step finishes. In the TUI and an interactive CLI session, steps use an attached terminal, including Git operations that use a granted SSH key. Runs holding token grants use filtered, streamed output instead — see [Container execution model](#container-execution-model).
 
-Docker Sandboxes (`sbx`) cannot run setup or teardown containers. A workflow with a `setup` or `teardown` section is refused on that runtime before any worktree, image, credential or step is prepared.
 
 ### Workflow prerequisite checks
 
@@ -710,6 +709,14 @@ Before teardown starts, awman re-checks the [workflow prerequisites](#workflow-p
 
 When an API client [cancels a running command](09-api-and-remote-mode.md#cancel-a-command), the workflow stops, and teardown still runs so cleanup steps are kept. The publishing steps `push_branch`, `create_pull_request` and `poll_ci` are skipped, and no `on_failure` retry or remediation is started. The command ends `cancelled` with exit code 130.
 
+### Workspace exclusions and containers
+
+With [workspace exclusions](07-configuration.md#workspace-exclusions), an excluded directory such as `app/node_modules` starts empty in every container and is discarded when that container exits. A workflow step that installs dependencies therefore cannot hand them to the next step: separate steps, retries and a fresh container for a later step all start empty. Other edits, including lockfile changes, stay in the shared checkout as usual.
+
+Run the install and the tests in the same container: put them in one step prompt (`run npm ci in app, then npm test`), or use the **↓** [same-container](#next-step-same-container) action, which sends the next prompt to the container that is still running. A setup command step that installs dependencies does not help a later agent step.
+
+If the selected runtime cannot enforce an applicable rule, the workflow is refused before the step starts. The runtime and path are in the message.
+
 ### Container execution model
 
 Every setup and teardown step that runs a command (every step type except `poll_ci`, which awman runs itself) gets its own container from the base image, with the session workdir mounted and only that step's overlays applied. How that container runs depends on where you started the workflow:
@@ -967,7 +974,7 @@ run unattended. awman copies the setup you finished on your host, or the saved s
 the step's settings profile, into the step's private settings. When setup is known to be
 incomplete for the default Google sign-in, a step that is not `--headless` fails with
 `antigravity_setup_required` before its task is delivered, the workflow records it as a failed step, and the command exits with code 2. Nothing
-answers the setup screens for you. Headless steps and Docker Sandboxes (`sbx`) steps are
+answers the setup screens for you. Headless steps are
 not checked this way. Complete setup and retry; see
 [First-run setup](03-agent-sessions.md#first-run-setup-theme-and-data-use).
 

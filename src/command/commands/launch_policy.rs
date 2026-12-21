@@ -44,7 +44,6 @@ pub fn effective_docker_grant(
 ) -> Result<bool, CommandError> {
     let overlays = LaunchPolicy::parse_overlay_flags(overlay_flags)?;
     Ok(session
-        .effective_config()
         .collected_overlays(overlays, None, None)?
         .docker
         .effective())
@@ -79,13 +78,64 @@ pub fn report_docker_requests(
 /// The container destinations of a launch's directory overlays, which the
 /// project mount layout must leave free.
 pub fn overlay_guest_paths(
+    session: &Session,
     collected: &crate::data::config::overlays::CollectedOverlays,
-) -> Vec<std::path::PathBuf> {
-    collected
-        .directories
+) -> Result<Vec<std::path::PathBuf>, CommandError> {
+    let declarations = session
+        .workspace_exclusion_declarations()
+        .map_err(crate::data::error::DataError::from)?;
+    if declarations.is_empty() {
+        return Ok(collected
+            .directories
+            .iter()
+            .map(|d| d.container.clone().into())
+            .collect());
+    }
+    let mounts = if let Some(pin) = session.project() {
+        pin.bindings
+            .iter()
+            .map(|binding| {
+                binding
+                    .authority
+                    .check_workspace(&binding.host_root)
+                    .map_err(|e| CommandError::Other(e.to_string()))?;
+                Ok(crate::data::workspace::WorkspaceExclusionMount::repository(
+                    binding.id,
+                    &binding.host_root,
+                    crate::data::project::paths::repo_guest_path(&binding.slug),
+                    WorkspaceAccess::ReadWrite,
+                ))
+            })
+            .collect::<Result<Vec<_>, CommandError>>()?
+    } else {
+        vec![
+            crate::data::workspace::WorkspaceExclusionMount::default_mount(
+                session.git_root(),
+                crate::data::workspace::WORKSPACE_GUEST_PATH,
+                WorkspaceAccess::ReadWrite,
+            ),
+        ]
+    };
+    let resolution = crate::data::workspace::resolve_workspace_exclusions(
+        crate::data::workspace::WorkspaceExclusionRequest {
+            declarations: &declarations,
+            mounts: &mounts,
+            overlays: &collected.declarations,
+            invoking_cwd: session.working_dir(),
+        },
+    )
+    .map_err(crate::data::error::DataError::from)?;
+    let mut directories = collected.directories.clone();
+    resolution.retain_surviving(&mut directories, session.working_dir());
+    Ok(directories
         .iter()
+        .filter(|directory| {
+            !resolution.warnings().iter().any(|warning| {
+                warning.overlay().guest() == std::path::Path::new(&directory.container)
+            })
+        })
         .map(|d| std::path::PathBuf::from(&d.container))
-        .collect()
+        .collect())
 }
 
 /// Move collected directory, SSH, skill and env overlays onto a launch's run
@@ -95,6 +145,7 @@ pub fn apply_collected_overlays(
     collected: crate::data::config::overlays::CollectedOverlays,
     run: &mut crate::engine::agent::AgentRunOptions,
 ) {
+    run.overlay_declarations = collected.declarations;
     run.allow_docker = collected.docker.effective();
     run.directory_overlays = collected.directories;
     run.ssh_directories = collected.ssh_directories;
@@ -429,8 +480,7 @@ impl<'a> LaunchPolicy<'a> {
     ///
     /// One helper for every launch path (`chat`, `exec prompt`, workflow
     /// steps, API sessions that go through them) so the same agent shows the
-    /// same notes regardless of runtime. Sandbox runtimes receive them through
-    /// the same frontend, so nothing is shown twice.
+    /// same notes regardless of runtime, so nothing is shown twice.
     pub fn launch_notices(
         agent: &AgentName,
         run: &crate::engine::agent::AgentRunOptions,
@@ -1036,25 +1086,14 @@ pub(crate) fn resolve_agent_policy_pure(
 
 /// The facts [`AgentDefinition::validate_capabilities`] judges for one
 /// admitted policy: the effective modes the outcome decided, the transport,
-/// the requested model, and the engine's runtime and access.
+/// the requested model, and the workspace access.
 ///
 /// [`AgentDefinition::validate_capabilities`]: crate::engine::agent::definition::AgentDefinition::validate_capabilities
 pub(crate) fn launch_capabilities(
     req: &AgentPolicyRequest<'_>,
     outcome: &AgentPolicyOutcome,
-    engine: &crate::engine::agent::AgentEngine,
 ) -> crate::engine::agent::definition::LaunchCapabilities {
-    use crate::engine::agent::definition::RunParadigm;
-    let runtime = engine.runtime();
-    let caps = runtime.capabilities();
     crate::engine::agent::definition::LaunchCapabilities {
-        paradigm: if caps.kit_declarative {
-            RunParadigm::Sandbox
-        } else {
-            RunParadigm::Container
-        },
-        runtime: runtime.display_name(),
-        read_only_supported: caps.read_only_workspace(),
         launch_mode: outcome.policy.launch_mode,
         non_interactive: req.non_interactive,
         model_requested: req.model_requested,
@@ -1074,7 +1113,7 @@ impl LaunchPolicy<'_> {
     /// The only place a launch's native start mode, workspace mount access
     /// and transport are decided (WI 0070). Runs before image preparation,
     /// credentials or mounts. A route that cannot deliver a requested
-    /// `--plan` (headless/interactive/ACP/sandbox kit) fails here too, by the
+    /// `--plan` (headless/interactive/ACP) fails here too, by the
     /// same Layer 1 rule `validate_run` applies again at launch.
     pub fn resolve_agent_policy(
         &self,
@@ -1082,7 +1121,7 @@ impl LaunchPolicy<'_> {
         engine: &crate::engine::agent::AgentEngine,
     ) -> Result<AgentPolicyOutcome, CommandError> {
         let resolved = engine.resolve_definition(self.session, req.agent)?;
-        Self::resolve_agent_policy_for(req, &resolved, engine)
+        Self::resolve_agent_policy_for(req, &resolved)
     }
     /// [`Self::resolve_agent_policy`] for a caller that already resolved the
     /// agent's definition (`AgentEngine::resolve_definition`).
@@ -1097,7 +1136,6 @@ impl LaunchPolicy<'_> {
     pub(crate) fn resolve_agent_policy_for(
         req: AgentPolicyRequest<'_>,
         resolved: &crate::engine::agent::registry::ResolvedAgent,
-        engine: &crate::engine::agent::AgentEngine,
     ) -> Result<AgentPolicyOutcome, CommandError> {
         let mut outcome = resolve_agent_policy_pure(&PureRequest {
             agent: req.agent.as_str(),
@@ -1114,7 +1152,7 @@ impl LaunchPolicy<'_> {
             auto_gap: resolved.mode_gap(crate::engine::agent::PermissionMode::Auto),
             strict: resolved.strict_modes,
         })?;
-        let capabilities = launch_capabilities(&req, &outcome, engine);
+        let capabilities = launch_capabilities(&req, &outcome);
         resolved.validate_capabilities(&capabilities)?;
         if req.plan {
             let probe = crate::engine::agent::AgentRunOptions {
@@ -1125,7 +1163,7 @@ impl LaunchPolicy<'_> {
                 ..Default::default()
             };
             outcome.acp_mode_id = resolved
-                .native_plan_delivery(&probe, capabilities.paradigm)?
+                .native_plan_delivery(&probe)?
                 .and_then(|delivery| delivery.acp_mode_id);
         }
         Ok(outcome)

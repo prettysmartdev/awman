@@ -709,7 +709,7 @@ async fn launch_metadata_and_status_are_forwarded_without_inheritance_or_late_up
     let old = LaunchMetadata::new(
         LaunchId::new(),
         LaunchFacts::agent(AgentName::new("claude").unwrap(), None)
-            .on_runtime(Some(RuntimeKind::DockerSbxExperimental))
+            .on_runtime(Some(RuntimeKind::BuiltinExperimental))
             .for_step("review"),
     );
     let new = LaunchMetadata::new(

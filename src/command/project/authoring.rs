@@ -299,9 +299,7 @@ pub async fn prepare_authoring(
 ) -> Result<PreparedAuthoring, CommandError> {
     let label = request.label;
     let mut modes = request.modes;
-    let collected = session
-        .effective_config()
-        .collected_overlays(Vec::new(), None, None)?;
+    let collected = session.collected_overlays(Vec::new(), None, None)?;
     modes.allow_docker |= collected.docker.effective();
     crate::command::commands::launch_policy::report_docker_requests(&collected.docker, frontend);
     let report = |frontend: &mut dyn LaunchReportFrontend, error: CommandError| {
@@ -365,7 +363,6 @@ pub async fn prepare_authoring(
                 allow_docker: modes.allow_docker,
             },
             &definition,
-            &engines_for.agent_engine,
         )?;
         let project = admit_authoring(
             &engines_for,

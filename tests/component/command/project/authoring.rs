@@ -36,7 +36,6 @@ use awman::{
         agent::AgentEngine,
         agent_runtime::{
             AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-            ReadyAgentOptions, ResolvedAgentOptions,
         },
         auth::AuthEngine,
         container::{options::ResolvedContainerOptions, runtime::ImageMetadata, BuildRequest},
@@ -72,15 +71,11 @@ struct Runtime {
     change_seed: Mutex<Option<PathBuf>>,
 }
 impl Runtime {
-    fn new(project_mounts: bool) -> Arc<Self> {
+    fn new() -> Arc<Self> {
         Arc::new(Self {
             caps: Capabilities {
-                arbitrary_host_mounts: project_mounts,
-                kit_declarative: false,
-                has_image_store: true,
                 image_acquisition: ImageAcquisition::Build,
                 per_launch_vm_settings: false,
-                reports_resource_stats: false,
             },
             watch: Default::default(),
             launches: Default::default(),
@@ -141,14 +136,6 @@ impl AgentRuntimeEngine for Runtime {
     fn is_available(&self) -> bool {
         true
     }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: ReadyAgentOptions,
-        _: &mut dyn awman::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        panic!("unexpected ready")
-    }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         self.image_calls.fetch_add(1, Ordering::SeqCst);
         Ok(true)
@@ -169,10 +156,10 @@ impl AgentRuntimeEngine for Runtime {
     fn build_image(&self, _: &BuildRequest, _: &mut dyn FnMut(&str)) -> Result<(), EngineError> {
         panic!("unexpected build")
     }
-    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
-        let ResolvedAgentOptions::Container(options) = options else {
-            panic!("unexpected sandbox")
-        };
+    fn build(
+        &self,
+        options: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         let existed = self
             .watch
             .lock()
@@ -180,10 +167,10 @@ impl AgentRuntimeEngine for Runtime {
             .iter()
             .map(|p| (p.clone(), p.exists()))
             .collect();
-        self.launches.lock().unwrap().push(Launch {
-            options: *options,
-            existed,
-        });
+        self.launches
+            .lock()
+            .unwrap()
+            .push(Launch { options, existed });
         if let Some(path) = self.change_seed.lock().unwrap().as_ref() {
             std::fs::write(path, "user changed this seed\n").unwrap();
         }
@@ -220,7 +207,6 @@ fn engines(s: &awman_test_support::TestSandbox, session: &Session, rt: Arc<Runti
         container_runtime: Some(awman::engine::container::ContainerRuntime::docker_handle(
             env.clone(),
         )),
-        sandbox_runtime: None,
         git_engine: Arc::new(GitEngine::with_env(env.clone())),
         overlay_engine: overlay.clone(),
         auth_engine: Arc::new(AuthEngine::with_paths(
@@ -407,7 +393,7 @@ async fn explicit_project_skill_rechecks_setup_after_authoring_questions() {
         .find(f.pin.project_id)
         .unwrap();
     let before = (tree(&primary(&f)), tree(&sibling(&f)));
-    let rt = Runtime::new(true);
+    let rt = Runtime::new();
     let error = NewCommand::new(
         NewSubcommand::Skill(NewSkillFlags {
             project: true,
@@ -447,7 +433,7 @@ async fn explicit_project_skill_dispatch_keeps_the_boolean_scope() {
     );
     let f = project(&s, true);
     for kind in [FrontendKind::Cli, FrontendKind::Tui] {
-        let rt = Runtime::new(true);
+        let rt = Runtime::new();
         let e = engines(&s, &f.session, rt.clone());
         let bus = EventBus::new(64);
         let front = ApiDispatchFrontend::for_frontend(
@@ -507,7 +493,7 @@ async fn explicit_project_skill_typed_conflicts_have_no_side_effects() {
             ..Default::default()
         },
     ] {
-        let rt = Runtime::new(true);
+        let rt = Runtime::new();
         let error = NewCommand::new(
             NewSubcommand::Skill(NewSkillFlags {
                 project: true,
@@ -551,7 +537,7 @@ async fn explicit_project_skill_rejects_other_scopes_before_questions_or_prepara
             tree(&sibling(&f)),
             tree(&s.awman_home()),
         );
-        let rt = Runtime::new(true);
+        let rt = Runtime::new();
         let error = NewCommand::new(
             NewSubcommand::Skill(NewSkillFlags {
                 project: true,
@@ -608,7 +594,7 @@ async fn explicit_project_skill_membership_without_a_pin_never_falls_back() {
     .unwrap();
     session.set_project_membership(f.pin.membership()).unwrap();
     let before = (tree(&setup_root(&f)), tree(&primary(&f)));
-    let rt = Runtime::new(true);
+    let rt = Runtime::new();
     let error = NewCommand::new(
         project_skill(),
         headless(),
@@ -642,7 +628,7 @@ async fn explicit_project_skill_lazily_authors_writable_setup_and_preserves_chan
             tree(&sibling(&f)),
             tree(&s.awman_home().join("skills")),
         );
-        let rt = Runtime::new(true);
+        let rt = Runtime::new();
         rt.watch(host.clone());
         if change_seed {
             *rt.change_seed.lock().unwrap() = Some(host.clone());
@@ -694,7 +680,7 @@ async fn explicit_project_skill_refuses_existing_names_and_read_only_workspace()
             write(&host, "existing user content\n");
         }
         let before = tree(&root);
-        let rt = Runtime::new(true);
+        let rt = Runtime::new();
         let mut e = engines(&s, &f.session, rt.clone());
         if read_only {
             e.agent_engine = Arc::new(
@@ -747,7 +733,7 @@ async fn explicit_project_skill_refuses_stale_pin_and_changed_setup_before_writi
             tree(&primary(&f)),
             tree(&sibling(&f)),
         );
-        let rt = Runtime::new(true);
+        let rt = Runtime::new();
         let error = NewCommand::new(
             project_skill(),
             headless(),
@@ -790,7 +776,7 @@ async fn explicit_project_skill_cancellation_removes_an_unused_seed() {
         std::fs::remove_dir_all(&skills).unwrap();
     }
     let before = tree(&root);
-    let rt = Runtime::new(true);
+    let rt = Runtime::new();
     let cancel = tokio_util::sync::CancellationToken::new();
     cancel.cancel();
     NewCommand::new(
@@ -881,7 +867,7 @@ async fn project_owned_setup_creates_and_edits_default_primary_work_items() {
         TEMPLATE,
     );
     let destination = primary(&f).join("aspec/work-items/0001-release-notes.md");
-    let rt = Runtime::new(true);
+    let rt = Runtime::new();
     rt.watch(destination.clone());
     let error = NewCommand::new(
         new_command("spec"),
@@ -962,7 +948,7 @@ async fn new_in_a_project_tab_seeds_only_the_project_setup_after_admission() {
         );
         let before = (tree(&primary(&f)), tree(&sibling(&f)));
         let (host, guest) = owned_destination(&root, kind);
-        let rt = Runtime::new(true);
+        let rt = Runtime::new();
         rt.watch(host.clone());
         let e = engines(&s, &f.session, rt.clone());
         let error = NewCommand::new(new_command(kind), headless(), e, f.session.clone())
@@ -1011,7 +997,7 @@ async fn new_with_a_primary_repo_setup_authors_the_primary_never_the_sibling() {
             ),
         };
         let sibling_before = tree(&sibling(&f));
-        let rt = Runtime::new(true);
+        let rt = Runtime::new();
         rt.watch(host.clone());
         let e = engines(&s, &f.session, rt.clone());
         let error = NewCommand::new(new_command(kind), headless(), e, f.session.clone())
@@ -1075,28 +1061,13 @@ async fn assert_refused_before_seed(
 }
 
 #[tokio::test]
-async fn runtime_without_project_mounts_refuses_before_any_seed() {
-    for kind in KINDS {
-        assert_refused_before_seed(
-            kind,
-            "command::project::authoring::runtime_without_project_mounts_refuses_before_any_seed",
-            true,
-            Runtime::new(false),
-            |_| {},
-            "recording",
-        )
-        .await;
-    }
-}
-
-#[tokio::test]
 async fn an_unavailable_sibling_binding_refuses_before_any_seed() {
     for kind in KINDS {
         assert_refused_before_seed(
             kind,
             "command::project::authoring::an_unavailable_sibling_binding_refuses_before_any_seed",
             true,
-            Runtime::new(true),
+            Runtime::new(),
             |f| std::fs::remove_dir_all(sibling(f)).unwrap(),
             "web",
         )
@@ -1113,7 +1084,7 @@ async fn a_project_lifecycle_lock_refuses_before_any_seed() {
             kind,
             "command::project::authoring::a_project_lifecycle_lock_refuses_before_any_seed",
             true,
-            Runtime::new(true),
+            Runtime::new(),
             move |f| {
                 // A deletion in progress holds the lifecycle lock exclusively.
                 let lock = ProjectLeaseStore::from_env(&f.env)
@@ -1149,7 +1120,7 @@ async fn a_pending_custom_agent_is_refused_before_any_seed() {
             )]))
             .unwrap();
         let before = tree(&root);
-        let rt = Runtime::new(true);
+        let rt = Runtime::new();
         let e = engines(&s, &f.session, rt.clone());
         let error = NewCommand::new(new_command(kind), headless(), e, f.session.clone())
             .run_with_frontend(frontend("new"))
@@ -1223,7 +1194,7 @@ async fn edit_from_a_project_tab_opens_the_setup_copy_never_a_bound_repository()
         ),
     ];
     for (sub, guest) in cases {
-        let rt = Runtime::new(true);
+        let rt = Runtime::new();
         let e = engines(&s, &f.session, rt.clone());
         let error = EditCommand::new(sub, e, f.session.clone())
             .run_with_frontend(frontend("edit"))
@@ -1256,7 +1227,7 @@ async fn edit_refuses_a_sibling_repository_path_before_launch() {
         "---\nname: notes\ndescription: sibling\n---\n",
     );
     let before = tree(&sibling(&f));
-    let rt = Runtime::new(true);
+    let rt = Runtime::new();
     let e = engines(&s, &f.session, rt.clone());
     let error = EditCommand::new(
         EditSubcommand::Skill(EditArtifactFlags {
@@ -1288,7 +1259,7 @@ async fn edit_with_a_primary_repo_setup_opens_the_primary_guest_path() {
         &primary(&f).join(".codex/skills/notes/SKILL.md"),
         "---\nname: notes\ndescription: primary\n---\n",
     );
-    let rt = Runtime::new(true);
+    let rt = Runtime::new();
     let e = engines(&s, &f.session, rt.clone());
     let error = EditCommand::new(
         EditSubcommand::Skill(EditArtifactFlags {
@@ -1308,35 +1279,6 @@ async fn edit_with_a_primary_repo_setup_opens_the_primary_guest_path() {
         text.contains("/workspace/repos/api/.codex/skills/notes/SKILL.md"),
         "{text}"
     );
-}
-
-#[tokio::test]
-async fn edit_admission_failure_creates_no_stage_for_a_global_artifact() {
-    let s = crate::support::sandbox(
-        "command::project::authoring::edit_admission_failure_creates_no_stage_for_a_global_artifact",
-    );
-    let f = project(&s, true);
-    write(
-        &s.awman_home().join("workflows/shared.toml"),
-        "title = 'global'\n[[steps]]\nname = 'a'\nprompt = 'b'\n",
-    );
-    let context_before = tree(&s.awman_home().join("context"));
-    let rt = Runtime::new(false);
-    let e = engines(&s, &f.session, rt.clone());
-    let error = EditCommand::new(
-        EditSubcommand::Workflow(EditArtifactFlags {
-            common: edit_flags("shared"),
-            global: true,
-        }),
-        e,
-        f.session.clone(),
-    )
-    .run_with_frontend(frontend("edit"))
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("recording"), "{error}");
-    assert_eq!(rt.count(), 0);
-    assert_eq!(tree(&s.awman_home().join("context")), context_before);
 }
 
 #[tokio::test]
@@ -1366,7 +1308,7 @@ async fn custom_defaults_and_opt_out_reach_new_and_edit_before_seed_creation() {
         let target = root.join(".awman/workflows/existing.toml");
         write(&target, "[[step]]\nname='existing'\nprompt='unchanged'\n");
         let before = tree(&root);
-        let rt = Runtime::new(true);
+        let rt = Runtime::new();
         let e = engines(&s, &f.session, rt.clone());
         let new_error = NewCommand::new(
             new_command("workflow"),

@@ -95,15 +95,9 @@ test-artifact:
 # Broad native diagnostic (guest, boundary and soak breadth) on this host: an
 # Apple Silicon Mac or a Linux KVM machine. Not part of a release; its
 # evidence directory is checked with `cargo xtask native-validation verify DIR`.
-.PHONY: validate-native validate-sbx
+.PHONY: validate-native
 validate-native:
 	CARGO_TARGET_DIR=target/native-validation-tools cargo xtask native-validation run
-
-# Experimental smoke test of the logged-in SBX session; no API keys or setup.
-SBX_VALIDATION_DIR ?= $(TARGET_DIR)/sbx-validation
-export LINUX_HOST
-validate-sbx:
-	cargo xtask sbx-validation run --out "$(SBX_VALIDATION_DIR)"
 
 gates:
 	cargo xtask gates check
@@ -130,7 +124,7 @@ clean:
 # ── Release ──────────────────────────────────────────────────────────────────
 # One command starts or resumes a release from the Apple Silicon Mac: it
 # dispatches the hosted release gate and asset builds, runs both native guest
-# checks, Apple Containers, Linux Docker and the Mac SBX lifecycle check,
+# checks, Apple Containers and Linux Docker,
 # seals the draft, asks once for confirmation, then lands, tags, publishes and
 # verifies. After any stop,
 # run the same command again: completed work is kept. See
@@ -138,8 +132,13 @@ clean:
 #
 #   make release [VERSION=vX.Y.Z] [LINUX_HOST=user@host] [YES=1]
 #                [SUPERSEDE=1] [TAKEOVER=<owner>] [REHEARSE=1]
-# LINUX_HOST is passed only when explicitly supplied; Git config fallback is
-# for KVM/Docker; an explicit value also selects required Linux SBX.
+# LINUX_HOST overrides the saved Git destination for Linux KVM and Docker.
+export LINUX_HOST
+ifneq ($(filter release release-%,$(MAKECMDGOALS)),)
+ifeq ($(REPAIR),1)
+$(error REPAIR=1 was removed with the SBX kit builder)
+endif
+endif
 RELEASE_ARGS = $(if $(VERSION),--version $(VERSION)) $(if $(LINUX_HOST),--linux-host $(LINUX_HOST))
 .PHONY: release-decide release release-status release-doctor release-abandon release-rehearse release-timings fixtures-pin
 # One-time fixture preparation, separate from the timed release. Publishes a
@@ -159,9 +158,8 @@ release-status:
 	@cargo xtask release status --version "$(VERSION)" $(if $(filter 1,$(REHEARSE)),--rehearse) $(if $(REHEARSAL_REPO),--rehearsal-repo $(REHEARSAL_REPO))
 
 # Read-only by default; EXERCISE=1 runs bounded owned operations and cleanup.
-# REPAIR=1 requires EXERCISE=1 and permits only scoped non-destructive recovery.
 release-doctor:
-	@cargo xtask release doctor $(RELEASE_ARGS) $(if $(filter 1,$(EXERCISE)),--exercise) $(if $(filter 1,$(REPAIR)),--repair) $(if $(filter 1,$(REHEARSE)),--rehearse)
+	@cargo xtask release doctor $(RELEASE_ARGS) $(if $(filter 1,$(EXERCISE)),--exercise) $(if $(filter 1,$(REHEARSE)),--rehearse)
 
 # Delete this attempt's own draft, claim and private state (refused once tagged).
 release-abandon:

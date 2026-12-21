@@ -1,4 +1,9 @@
 //! Command projections derive coverage from every config-key registration.
+
+// WI 0157: refusal of the removed Docker Sandboxes runtime and the
+// runtime-independent `runtime.kind` repair.
+mod retired_runtime;
+
 use awman::command::commands::config::{collect_config_rows, ConfigDocs};
 use awman::data::config::{fields::CONFIG_KEYS, Layer};
 use std::collections::BTreeSet;
@@ -99,9 +104,16 @@ fn active_runtime_config_examples_parse_and_retired_names_hint_current_syntax() 
         .unwrap_or_else(|error| panic!("configuration guide example at line {line}: {error}"));
     }
 
+    // Both spellings of the removed Docker Sandboxes runtime get the one
+    // removal hint (the full contract is in `retired_runtime` below).
+    for retired in ["sbx", "docker-sbx-experimental"] {
+        assert_eq!(
+            RuntimeSelection::hint_for(retired),
+            Some(awman::data::config::runtime::sbx_removal_hint())
+        );
+    }
     for (obsolete, current) in [
         ("apple-containers", "apple"),
-        ("docker-sbx-experimental", "sbx"),
         ("builtin-experimental", "builtin"),
     ] {
         let input = format!(r#"{{"runtime":{{"kind":"{obsolete}"}}}}"#);

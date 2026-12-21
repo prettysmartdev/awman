@@ -1,6 +1,8 @@
 # Runtimes
 
-awman supports Docker, Apple Containers, Docker Sandboxes and the builtin microVM runtime. The runtime controls how agent processes are isolated from your host machine. These use the same `awman` commands, workflow files, and agent names. Docker Sandboxes (`sbx`) and `builtin` are experimental.
+awman supports Docker, Apple Containers and the builtin microVM runtime. The runtime controls how agent processes are isolated from your host machine. These use the same `awman` commands, workflow files, and agent names. `builtin` is experimental.
+
+> **Docker Sandboxes (`sbx`) was removed.** If your configuration still says `runtime.kind: sbx`, see [Migrating from Docker Sandboxes](#migrating-from-docker-sandboxes).
 
 Preparation output follows the same rules on every runtime: reusing a ready
 image is quiet, and progress describes work that is needed. Docker and Apple
@@ -17,27 +19,25 @@ Build output is printed without a `running` suffix on every line.
 |---|---|---|---|
 | `docker` (default) | Linux, macOS, Windows | Linux container (shared kernel) | Docker daemon |
 | `apple` | macOS 26+ only | Lightweight VM per container | macOS 26 Tahoe |
-| `sbx` | macOS on Apple silicon and Linux x86_64 (experimental) | Docker Sandboxes microVM per workspace and agent | Docker Sandboxes CLI 0.53.0 or newer, signed in. See [Docker Sandboxes](#docker-sandboxes-experimental) |
-| `builtin` | macOS on Apple Silicon and Linux x86_64 with KVM (experimental) | MicroVM per session, embedded in awman | The `awman-macos-arm64` or `awman-linux-amd64` release binary, or a supported source build. No Docker, `container`, or `sbx` needed to *run* agents |
+| `builtin` | macOS on Apple Silicon and Linux x86_64 with KVM (experimental) | MicroVM per session, embedded in awman | The `awman-macos-arm64` or `awman-linux-amd64` release binary, or a supported source build. No Docker or `container` needed to *run* agents |
 
 Set the runtime in your global config (`runtime.kind` is a global-only key):
 
 ```sh
 awman config set runtime.kind docker                   # default
 awman config set runtime.kind apple         # macOS 26+ only
-awman config set runtime.kind sbx --global # experimental, Apple Silicon or Linux x86_64
 awman config set runtime.kind builtin     # experimental, Apple Silicon or Linux x86_64 with KVM; see below
 ```
 
-In the TUI, each agent window is labelled with the isolation of the runtime it was launched on: `(containerized)` for `docker` and `apple`, `(sandboxed)` for `sbx`, and `(microvm)` for `builtin`. See [Window titles and colours](02-using-the-tui.md#window-titles-and-colours).
+In the TUI, each agent window is labelled with the isolation of the runtime it was launched on: `(containerized)` for `docker` and `apple`, and `(microvm)` for `builtin`. See [Window titles and colours](02-using-the-tui.md#window-titles-and-colours).
 
-You can switch among the supported runtimes at any time — each keeps its own separate state and does not interfere with the others. See [Switching runtimes](#switching-runtimes).
+You can switch among the three runtimes at any time — each keeps its own separate state and does not interfere with the others. See [Switching runtimes](#switching-runtimes).
 
 [Custom agents](15-custom-agents.md) (including `crush` and `maki`) run on `docker`, `apple` and `builtin`.
 
 Named [projects](#projects-and-runtimes) need `docker`, `apple` or `builtin`.
 
-**Invalid values are a fatal error.** If `runtime.kind` holds anything other than the four recognized values above (including the spellings earlier betas used), awman does not fall back to Docker, because launching agents under a different isolation model than the one you configured would be unsafe. Commands that would run an agent print the invalid value and the valid options, then exit; the interactive TUI opens a modal dialog on startup with the same message (press Enter to quit). `awman config …` keeps working so you can fix it (`awman config set runtime.kind docker`), or edit the global config file directly.
+**Invalid values are a fatal error.** If `runtime.kind` holds anything other than the three recognized values above (including the spellings earlier betas used), awman does not fall back to Docker, because launching agents under a different isolation model than the one you configured would be unsafe. Commands that would run an agent print the invalid value and the valid options, then exit; the interactive TUI opens a modal dialog on startup with the same message (press Enter to quit). `awman config set runtime.kind <value> --global` keeps working so you can fix it, or edit the global config file directly.
 
 ---
 
@@ -83,7 +83,6 @@ Docker, Apple Containers and the builtin microVM keep the selected checkout writ
 | Docker | Yes | Yes |
 | Apple Containers | Yes | Yes |
 | Builtin microVM | Yes | Yes |
-| Docker Sandboxes (`sbx`) | No nested mounts available | Unsupported |
 
 The runtime must accept the full mount plan for a writable Git checkout. If it cannot, the launch fails. Windows hosts cannot map linked worktree metadata at its host path in a Linux guest. Default workflow agents there run without that metadata, and named projects refuse linked checkouts.
 
@@ -533,7 +532,7 @@ For a newer catalog, use the newer awman. Otherwise quit any awman still using t
 |---|---|
 | `the builtin runtime is unavailable: this build of awman does not include the builtin-runtime feature` | This awman build lacks the runtime. Use an asset that includes it or build from source (see above), or select another runtime. |
 | `the experimental builtin runtime is only available on macOS on Apple Silicon …` | This release supports Apple Silicon Macs and Linux x86_64 with KVM. On other hosts, select a supported runtime such as `docker`. |
-| `runtime.kind: expected one of docker, apple, sbx, builtin` | The value is not one of the recognized runtime names (an earlier spelling such as `builtin-experimental` counts). Run `awman config set runtime.kind builtin`. |
+| `runtime.kind: expected one of docker, apple, builtin` | The value is not one of the recognized runtime names (an earlier spelling such as `builtin-experimental` counts). Run `awman config set runtime.kind builtin`. |
 | `embedded worker startup failed; verify KVM access or the macOS com.apple.security.hypervisor entitlement …` | On Linux, check read/write access to `/dev/kvm` and virtualization support. On macOS, the binary may lack its entitlement or have been modified after signing: run `make sign-macos BIN=$(command -v awman)` or reinstall it. |
 | `"awman-macos-arm64" cannot be opened because the developer cannot be verified` | The file is quarantined (downloaded with a browser). Verify its checksum, then `xattr -d com.apple.quarantine <file>` — see [The macOS binary, Gatekeeper and permissions](#the-macos-binary-gatekeeper-and-permissions). |
 | `image <tag> has no absolute effective HOME for its user` | awman cannot know where the agent reads its settings and credentials. On Docker and Apple Containers, the image runs as a non-root `USER` and sets no `HOME`; on builtin, the image sets no `HOME` and its user has no absolute home in `/etc/passwd`. Add `ENV HOME=/path` (for example `ENV HOME=/home/<user>`) after the `USER` line and rebuild. awman's own templates already set it. |
@@ -612,133 +611,77 @@ These messages apply to configured sources. A stopped or inaccessible source doe
 
 ---
 
-## Docker Sandboxes (experimental)
+## Migrating from Docker Sandboxes
 
-**Status: enabled, experimental.** Docker Sandboxes is available on Apple
-silicon macOS and Linux x86_64. For work in a Git checkout, use Docker, Apple
-Containers or the builtin microVM. Docker Sandboxes cannot provide the nested
-mounts needed for [Git protection](#git-protection-by-runtime).
+The Docker Sandboxes runtime (`sbx`, also spelled `docker-sbx-experimental`) was
+removed after an experimental period. A configuration file, an
+`AWMAN_RUNTIME_KIND` environment variable, a `--set runtime.kind=…` override or
+an `awman config set` that names either spelling is refused before awman starts
+a runtime, with exit code 2. awman never maps the old value to another runtime
+for you, because that would silently change the isolation your agents run in.
 
-These commands select Docker Sandboxes globally and check readiness for Claude.
+Choose a runtime explicitly. This command works even though your current
+configuration is invalid, and does not need any runtime installed:
 
 ```sh
-awman config set runtime.kind sbx --global
-awman ready --agent claude
+awman config set runtime.kind builtin --global   # microVM isolation, see below
+# or
+awman config set runtime.kind docker --global
 ```
 
-Restart an already-running awman process after changing runtimes. Unsupported
-hosts and options fail explicitly; awman never substitutes another runtime.
+It rewrites only `runtime.kind` in `$HOME/.awman/config.json` and keeps your other
+settings. It saves the choice without starting it: if the host cannot run it, the
+next launch reports why. `awman config unset runtime.kind --global` returns to the
+default, Docker.
 
-### Hosts
+If `AWMAN_RUNTIME_KIND` is set to a removed value, clear it: the environment
+overrides every config file, so launches stay refused until you do. The command
+above warns when it finds the variable.
 
-| Host | Support |
+What to check on your host:
+
+| Replacement | Host requirements |
 |---|---|
-| macOS on Apple silicon | Supported |
-| macOS on Intel | Refused: Docker Sandboxes supports macOS on Apple silicon only |
-| Linux x86_64 | Supported |
-| Linux arm64 | Refused: not qualified |
-| Windows | Refused: not qualified |
+| `builtin` (closest to a microVM per session) | macOS on Apple Silicon, or Linux x86_64 (GNU/glibc) with read/write access to `/dev/kvm`. See [Where it is available](#where-it-is-available). Not available on Intel Macs, Linux arm64, musl or Windows |
+| `docker` | A Docker daemon, on Linux, macOS or Windows |
+| `apple` | macOS 26 (Tahoe), see [Apple Containers](#apple-containers) |
 
-A refused host gets an explicit error; awman never substitutes another runtime.
+What does not carry over:
 
-### Prerequisites
+- **Sessions.** Changing the runtime does not migrate guest-only state or
+  active conversations. Files, caches, credentials and agent history that lived
+  only inside a Docker Sandboxes sandbox stay there. awman does not import them,
+  and a new launch never adopts or reuses an old sandbox.
+- **Your old sandboxes and files.** awman does not delete, stop or modify any
+  existing sandbox, and it leaves old awman state files in place. It no longer
+  lists them either, so `awman clean` does not touch them. A sandbox may hold
+  unexported work or credentials. If you want one gone, inspect and remove it
+  yourself, one at a time, with Docker's own `sbx` CLI (`sbx ls`, then
+  `sbx rm <name>` for each sandbox you chose). Do not bulk-prune.
+- **Commands that read history.** Old records that mention the removed runtime
+  are read as unknown history. They are never treated as a running agent, as proof
+  that nothing is left to clean up, or as another runtime.
 
-- The Docker Sandboxes CLI, `sbx`, **0.53.0 or newer** on `PATH`
-  (`brew upgrade docker/tap/sbx` updates it). An older client, or one whose
-  `sbx --version` awman cannot read, is refused with a message naming the
-  version. Newer clients are accepted.
-- You are signed in (`sbx login`). `awman ready` lists sandboxes as its
-  sign-in check and fails with
-  `Docker Sandboxes is not available or you are not signed in (…); run 'sbx login' and retry`.
-- Network access for Docker to fetch the agent workloads.
 
-### Agents
+---
 
-Six agents run on `sbx`; two are refused. Per-agent modes and credentials are in
-[Agent sessions](03-agent-sessions.md#docker-sandboxes-sbx).
+## Workspace exclusions by runtime
 
-| Agent | How it runs |
-|---|---|
-| `claude`, `codex`, `copilot` | Docker's published workload plus an awman kit |
-| `opencode` (1.x), `cline`, `antigravity` | A workload awman defines |
-| `cursor`, `opencode-v2` | Refused: they need per-execution state and credential isolation that a persistent sandbox does not provide |
-| Custom agents | Refused |
+[Workspace exclusions](07-configuration.md#workspace-exclusions) need the runtime to put empty, container-private storage over a directory of the mounted checkout. A runtime is listed as supported only after that behavior has been verified on a real daemon or VM. Where it is not, the launch is refused before any container or VM starts, with a message naming the runtime, the guest path, the reason and the config key; awman never tries another runtime or exposes the host path.
 
-`awman ready --agent <name>` checks the matrix, the `sbx` version and sign-in,
-prepares the kit and validates it locally. It does not create a sandbox, pull an
-image or check a provider credential, so a successful `ready` does not mean the
-agent is authenticated.
+| Runtime | Existing directory, writable | Existing directory, read-only | Missing directory | Files |
+|---|---|---|---|---|
+| Docker | Not yet supported | Not yet supported | Refused | Refused |
+| Apple Containers | Not yet supported | Refused | Refused | Refused |
+| Builtin microVM | Not yet supported | Not yet supported | Refused | Refused |
+| Remote runtimes | Refused | Refused | Refused | Refused |
 
-Antigravity's reuse of your completed first-run setup is delivered through private
-settings copies on Docker, Apple Containers and the builtin microVM. It is not
-delivered on `sbx`, which provides no host settings to Antigravity, and awman does not
-check Antigravity setup state there before delivering a task. See
-[First-run setup](03-agent-sessions.md#first-run-setup-theme-and-data-use).
+"Not yet supported" means the rendering is not qualified for use, so launches with an applicable rule are refused today. Reasons for the permanent refusals:
 
-### How sandboxes are used
+- **Missing directory.** The runtime would create the mount point inside your checkout, leaving a new directory on the host. Create the directory on the host first, or remove the rule. (A missing path named only by a global entry is skipped and never reaches the runtime.)
+- **Files.** A file can only be hidden by a placeholder, not true absence, which no backend provides.
 
-One sandbox is kept per workspace and agent (named `awman-<hash>-<agent>`).
-Later launches refuse both running and stopped sandboxes: SBX cannot yet
-exclude sessions started by other clients during policy apply and startup.
-Save guest files and conversations, explicitly remove the sandbox with
-`sbx rm <name>`, then launch again to create a fresh one. awman rechecks
-the approved workspace path and file identity immediately before
-creation. Before every launch awman applies the session's mode, model, tool
-rules and system prompt inside the sandbox and starts the agent only after that
-succeeded; it writes nothing into your workspace. If another awman session is
-using the sandbox, the launch stops with
-`sandbox '<name>' is already in use by another awman session; wait for it to finish or stop it`.
-
-Context files in the guest home are replaced or removed only when awman
-created them and their contents still match its last write. Personal files
-are preserved when no context is supplied. Supplying context over an existing
-personal file, changing an awman-owned file, or linking a configuration
-directory elsewhere causes policy apply to refuse. Save or move that file
-explicitly before retrying.
-
-### Kit migration and recreating a sandbox
-
-A sandbox made by an older awman, by hand, or from a different kit version
-cannot be reused. awman stops with `sandbox '<name>' cannot be reused: <reason>`
-and **never removes it for you**. To continue:
-
-1. Save anything you need from inside the sandbox. Files in your workspace are
-   on your machine and are kept. Agent conversations, logins and other files in
-   the sandbox's home directory are deleted with it, so finish or copy out any
-   conversation you want to keep, and commit or stash uncommitted work first.
-2. Remove it: `sbx rm <name>`.
-3. Run the command again; awman creates a new sandbox from the current kit.
-
-`awman ready` lists stale sandboxes it finds for the agent. `ready --no-cache`
-additionally lists every awman sandbox for the agent with the removal command;
-it removes nothing.
-
-### Credentials
-
-awman registers a credential for the sandbox only, from an `env(VAR)` overlay
-or the macOS Keychain, and passes the value on standard input, never in the
-command line. Surrounding whitespace is trimmed once; empty tokens and tokens
-with embedded line breaks are refused. It reports that a secret was *registered*, not that the agent is
-authenticated. If awman supplies none and none is stored it warns, names
-`sbx secret set <service> --sandbox <name>`, and continues; the agent's own
-result then decides the outcome. Workloads that awman defines (`opencode`,
-`cline`, `antigravity`) also need Docker to approve their use of the credential
-once: run `sbx run --name <name>` in a terminal if the agent reports missing
-authentication.
-
-### Known limitations
-
-- Experimental on Apple silicon macOS and Linux x86_64; other hosts are refused.
-- A mode, tool rule, model or agent flag that an agent's route cannot deliver
-  is refused before any `sbx` call rather than ignored (see the agent matrix).
-- `--read-only-workspace`, ACP launch mode, a prompt that starts with `-`,
-  directory overlays, command mounts, `docker()` and a writable Git checkout are refused.
-- `cursor` and `opencode-v2` are refused (no per-execution isolation).
-- Named [projects](#projects-and-runtimes) are refused.
-- `exec workflow` refuses a workflow with `setup` or `teardown` steps, and
-  `--worktree` or `--dynamic` runs, before any worktree, image or step is
-  prepared.
-- awman never deletes a sandbox; removal is always your `sbx rm`.
+On a supported runtime the storage is per container and memory-backed (Docker and Apple Containers: tmpfs). It is empty at start, discarded at exit, and counts against the container's memory limit. See [Security and isolation](04-security-and-isolation.md#workspace-exclusions) for what is and is not protected.
 
 ---
 
@@ -751,7 +694,6 @@ A session in a named [project](01-concepts.md#projects) needs a runtime that can
 | `docker` | Yes | Yes, on macOS and Linux |
 | `apple` | Yes | Yes |
 | `builtin` (experimental) | Yes | Yes |
-| `sbx` (experimental) | Yes | No: a sandbox takes a single workspace |
 
 Named projects are not supported on Windows.
 
@@ -785,38 +727,43 @@ Things that depend on the runtime and are reported honestly rather than assumed:
 - **Discovering what a runtime offers.** `GET /v1/status` lists `read_only_workspace` only when the daemon's runtime can enforce it, and `GET /v1/worker/sessions/{id}/agent-capabilities` names the runtime each declaration applies to, without starting an agent. Declarations are not guarantees: the per-agent status tier is established from the running agent.
 - **Native status versus OSC.** Full native lifecycle status needs the provider to emit its own lifecycle records into the automation channel. Where that is not available, the OSC 7501 reports the agent already sends supply `best_effort` status; `agents.programStatus.enabled=false` turns that off and with it OSC-based admission. Consumers see which tier applied in every turn result and command result.
 - **First-byte grace versus automation startup.** Ordinary launches use a first-output grace period; automation launches instead use `agents.automation.startupTimeout`, and a slow runtime start (for example the Apple Containers start delay) does not trigger the ordinary grace-period kill.
+- **Antigravity first-run setup.** Antigravity's reuse of your completed first-run setup is delivered through private settings copies on Docker, Apple Containers and the builtin microVM alike. See [First-run setup](03-agent-sessions.md#first-run-setup-theme-and-data-use).
 - **Credentials.** Replacing a credential inside a running agent or restarting an agent to apply one is not currently offered on any runtime.
 
-## Release smoke tests (maintainers)
+## Release checks (maintainers)
 
 You can skip this section if you only use awman. It applies to maintainers
 publishing a release with `make release`, which tests the exact release binaries
-against real runtime services before anything is published. Every selected check
-must pass: a missing, blocked or failed one stops the release, and no other
-runtime is substituted.
+on real hosts before anything is published. A release has four shipping assets
+and four required native checks. A missing, blocked or failed one stops the
+release, and no other runtime is substituted:
+
+| Check | Host | What it covers |
+|---|---|---|
+| `native.macos-arm64` | the Apple Silicon release Mac | the macOS release binary and the builtin runtime |
+| `native.macos-arm64-apple` | the Apple Silicon release Mac | Apple Containers |
+| `native.linux-x64` | the Linux x86_64 release host, over SSH | the Linux release binary, with KVM for the builtin runtime |
+| `native.linux-x64-docker` | the same Linux host | Docker |
+
+The step-by-step runbook, with recovery and timing, is the repository's
+[release runbook](../aspec/devops/release.md).
 
 ### Service prerequisites
 
 | Check | Host | What the host needs |
 |---|---|---|
 | Apple Containers | the Apple Silicon release Mac | The `container` CLI on `PATH` and its service running: `container system status` succeeds |
-| Docker | the Linux x86_64 release host, reached over SSH | A Docker Engine on that host. The SSH account runs `docker version` without a password, using `DOCKER_HOST` from its noninteractive environment or the default socket `/var/run/docker.sock`. A Docker context alone is not used |
-| Docker Sandboxes, always | the release Mac | `sbx` **0.54.0 or newer** on `PATH`, signed in (`sbx login`); `sbx ls --json` succeeds |
-| Docker Sandboxes, when selected | the Linux release host | `sbx` **0.54.0 or newer** on the SSH account's noninteractive `PATH`, signed in as that account; Git 2.32 or newer; and a Docker builder that can [export OCI images](#setting-up-the-linux-builder) |
+| Docker | the Linux x86_64 release host | A Docker Engine on that host. The SSH account runs `docker version` without a password, using `DOCKER_HOST` from its noninteractive environment or the default socket `/var/run/docker.sock`. A Docker context alone is not used |
+| Builtin | the Linux x86_64 release host | Read/write access to `/dev/kvm` |
 
-The release version requirement for `sbx` is higher than the one for
-[using the runtime](#docker-sandboxes-experimental). The Linux host also needs
-KVM for the builtin boot check. No API key, extra identity, source checkout or
-Rust toolchain is needed on it. `make release-doctor` inspects these services
-read-only: it creates no containers, sandboxes or release state, and it labels
-every operation `NOT EXERCISED`. Add `EXERCISE=1` to run the smallest real
-operation of each selected check (an owned container lifecycle, KVM access, the
-SBX kit build and, for Linux Docker Sandboxes, the OCI export), each with
-verified cleanup. `make release` runs those exercises itself before it pushes or
-builds anything, so you never need doctor as a step of a release. A doctor
-result, even an exercised one, is not release evidence. The full prerequisite
-list is in the repository's
-[release runbook](../aspec/devops/release.md#prerequisites-the-prepared-environment).
+No API key, extra identity, source checkout or Rust toolchain is needed on the
+Linux host. `make release-doctor` inspects these services read-only: it creates
+no containers or release state, and it labels every operation `NOT EXERCISED`.
+Add `EXERCISE=1` to run the smallest real operation of each check (an owned
+container lifecycle and KVM access), each with verified cleanup. `make release`
+runs those exercises itself before it pushes or builds anything, so you never
+need doctor as a step of a release. A doctor result, even an exercised one, is
+not release evidence.
 
 To record when you decided to release, before you prepare the version, notes and
 documentation, run `make release-decide VERSION=vX.Y.Z`. It prints the
@@ -824,69 +771,30 @@ documentation, run `make release-decide VERSION=vX.Y.Z`. It prints the
 
 ### Selecting the Linux release host
 
-A Linux release host is always needed for the KVM and Docker checks. Whether
-Docker Sandboxes is *also* tested there depends on how you name it when the
-release starts:
+The Linux host runs both Linux checks, always:
 
 ```sh
-make release LINUX_HOST=user@host   # KVM, Docker and Docker Sandboxes on this Linux host
-make release                        # saved Linux host for KVM and Docker; Docker Sandboxes on the Mac only
+make release LINUX_HOST=user@host   # use this host
+make release                        # use the saved Linux host
 ```
 
-| How the host is given | KVM and Docker | Docker Sandboxes |
-|---|---|---|
-| `LINUX_HOST` on the command line or in the environment | that host | the Mac and that host |
-| Only the saved host | the saved host | the Mac only |
-
-The host is saved after the first successful prerequisite check; a new clone
-needs `LINUX_HOST`, or
-`git config --local awman.release.linuxHost user@host`. A saved host never adds
-the Linux Docker Sandboxes check. An empty `LINUX_HOST` counts as not given, but
-a `LINUX_HOST` left exported in your shell counts as given.
-
-The choice is fixed for the whole release. If you started with `LINUX_HOST`,
-pass the same value each time you run the command again. You can leave it out
-only after the Linux Docker Sandboxes check has passed, and that check stays
-required. To add, remove or change the host before the release is sealed, start
-a new attempt with `SUPERSEDE=1`.
-
-`make validate-sbx LINUX_HOST=user@host` remains a quick shell-sandbox check you
-can run yourself at any time. It does not replace the release check.
-
-### Setting up the Linux builder
-
-The release checks the Linux host before it pushes or builds anything. It reads
-the account's tools, `sbx` version and sign-in, Docker and Buildx, then exports
-a tiny empty image with the account's current builder to confirm that OCI export
-works. The export leaves an entry in that builder's history and cache; nothing
-else is kept. It confirms the builder's export only, not everything
-`sbx` may do later.
-
-Docker's default `docker` builder with the classic image store cannot export OCI
-images. Choose one of these on the Linux host, as the SSH account:
-
-- Create and select a builder that runs in its own container:
-  `docker buildx create --name awman-oci --driver docker-container --use --bootstrap`.
-  This changes that account's default builder.
-- Or enable Docker Engine's containerd image store. Images in the classic store
-  are not visible while it is enabled, so check what the host relies on first.
-
-The selected builder must be running. The release never creates, starts or
-switches a builder, changes your Docker context or settings, or prunes anything.
-Confirm with `make release-doctor LINUX_HOST=user@host EXERCISE=1`. The default
-doctor only reads, so it reports that export is not yet proven; `EXERCISE=1` and
-`make release` prove it.
+`LINUX_HOST` on the command line or in the environment overrides the saved
+host. The host is saved after the first successful prerequisite check; a new
+clone needs `LINUX_HOST`, or
+`git config --local awman.release.linuxHost user@host`. How the host was given
+never changes which checks are required. The choice is fixed for the release's
+first attempt: run the command again with the same destination, or start a new
+attempt with `SUPERSEDE=1` before the release is sealed.
 
 ### What each check proves
 
 | Check | Proves | Does not prove |
 |---|---|---|
 | Apple Containers and Docker | The release binary selects the runtime, prepares images from a local test fixture without pulling, starts a real container, runs one session with a stand-in agent script and returns its output and exit code; only private test files are mounted; its containers and images are removed | Real agents or providers, authentication, registries, network policy, or other runtime features |
-| Docker Sandboxes (Mac, and Linux when selected) | The signed-in `sbx` creates, inspects, runs, stops, restarts and removes a disposable shell sandbox; the guest and a private scratch workspace share files; the release binary reports `ready` for `claude` on the `sbx` runtime | **Provider authentication, effective agent policy, or a successful provider task.** Nothing is claimed for Windows or Linux arm64 |
+| Builtin on macOS and Linux | The release binary boots its embedded microVM and runs a stand-in session | Real agents or providers, authentication, or network policy |
 
 The checks never run an agent on your machine, send no API key to the Linux
-host, and never sign `sbx` in or out. They clean up their test containers, images
-and sandboxes, and never prune other objects.
+host, and never prune objects they did not create.
 
 ### Uploads and recovery
 
@@ -899,7 +807,7 @@ is kept.
   reads the draft release back. An identical file is kept, and only an
   incomplete upload that the release itself made is replaced.
 - **Lost SSH connection.** The next step is taken only after the release has
-  confirmed that its remote process, sandboxes and temporary directory are gone.
+  confirmed that its remote process, containers and temporary directory are gone.
   If the host is unreachable, restore it and run the command again.
 - **Interrupted `SUPERSEDE=1`.** Keep `SUPERSEDE=1` while the recovery line
   includes it.
@@ -907,42 +815,25 @@ is kept.
   owns within seconds and keeps everything that finished. Builds already running
   on GitHub continue and are named; the `recovery:` line gives the exact command,
   including your `DECIDED_AT` and `LINUX_HOST`.
-- **Uploads to the Linux host.** Large files are sent in the background and
-  reused by digest, so a slow upload does not hold up other results, and a
-  repeated run does not send identical bytes again.
 - **A runner that GitHub never provided.** The release reruns those jobs once,
   then stops and names the run so you can check capacity.
-- **Docker Sandboxes builder storage fault.** If the account's kit builder store
-  is read-only, the release stops and tells you what to run yourself (stop only
-  that builder, then rerun). Automatic restart of that one builder exists but is
-  refused until the release can prove nothing else is using it, which it cannot
-  yet do; it never deletes sandboxes, caches or volumes.
+- **An attempt started by an older awman.** A release attempt that an earlier
+  version left unsealed must be replaced with `SUPERSEDE=1`, which archives its
+  records first. One that was already sealed, tagged or published is read-only:
+  use the original tooling to finish or verify it, or choose another version.
 
 ### Repairing a blocked check
 
-A selected builder exercise needs a reviewed diagnostic executable on that
-host/account. If its pin or cached bytes are missing, exercised admission stops
-before builds are dispatched. A read-only doctor report cannot replace that
-operation.
-
 `BLOCKED` means a prerequisite or infrastructure problem. Fix it, check with
-`make release-doctor` (add `LINUX_HOST=user@host` if you selected Linux Docker
-Sandboxes, and `EXERCISE=1` to run the real operations rather than only read), then
-run the same `make release` command again.
+`make release-doctor` (add `LINUX_HOST=user@host`, and `EXERCISE=1` to run the
+real operations rather than only read), then run the same `make release` command
+again.
 
 | Reported | Fix |
 |---|---|
 | `apple-service-unavailable` | Make sure `container` is installed, run `container system start`, and confirm `container system status` |
 | `docker-daemon-unavailable` | Start Docker on the Linux host, grant the SSH account access to the socket and log in again, then confirm `ssh user@host docker version`. For a non-default socket, set `DOCKER_HOST` for noninteractive SSH sessions |
-| `sbx-cli-missing` or `sbx-cli-too-old` | Install or upgrade `sbx` to 0.54.0 or newer on the named host |
-| `sbx-not-signed-in` | Run `sbx login` on the named host, as the account that runs the check |
-| `sbx-builder-unavailable` | Install or start Docker and Buildx for the SSH account, and start its current builder |
-| `sbx-oci-export-unsupported` | Give the SSH account a builder that can export OCI images ([setup](#setting-up-the-linux-builder)) |
-| `sbx-builder-storage` | The account's SBX kit builder store is failing. The release only restarts that builder itself when it can prove exclusive use, which it cannot yet do on a real host, so stop other `sbx` work for the account, run `sbx --no-input stop sbx-kit-builder`, then rerun the command |
-| `sbx-builder-busy` | A build is using the builder. Wait for it to finish and rerun the command |
-| `sbx-name-occupied` | A sandbox or remote directory already uses a name the check needs. Inspect it with `sbx ls` or on the host before removing anything |
 | `linux-host-unreachable` or `linux-host-prerequisite` | Restore noninteractive SSH, or install the tool named in the message |
-| `sbx-selection-changed` | Run the command on the `recovery:` line. It either repeats the `LINUX_HOST` choice the release started with, or, to change that choice before the release is sealed, adds `SUPERSEDE=1`. A sealed release cannot change: publish it as selected or choose a new version |
 | `network` during an upload | Check your connection and run the same command |
 | `upload-conflict` | Inspect the draft release. An existing file that does not match is never replaced for you |
 | `seal-mismatch` | The sealed release was changed on GitHub. Do not publish it; choose a new version |
@@ -950,8 +841,7 @@ run the same `make release` command again.
 `FAILED` is different: a check ran and found a defect, including a test object
 that could not be removed. Rerunning does not clear it. Inspect the evidence the
 message names, remove any leftover test objects it lists, fix the cause, commit,
-and run `make release SUPERSEDE=1`, with `LINUX_HOST` again if you want the Linux
-Docker Sandboxes check.
+and run `make release SUPERSEDE=1`.
 
 ---
 
@@ -971,8 +861,10 @@ awman ready
 awman chat --agent claude
 ```
 
-`awman ready` prepares the selected runtime. You can select `sbx` on Apple
-silicon macOS or Linux x86_64 with `awman config set runtime.kind sbx`.
+`awman ready` prepares the selected runtime. Changing `runtime.kind` does not
+move guest-only state or active conversations from one runtime to another: files
+and history that exist only inside a runtime's guest stay there. Your checkout,
+configuration and each runtime's own image store are untouched.
 
 ---
 

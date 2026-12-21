@@ -639,8 +639,8 @@ impl LocalTaskEvaluator {
         request: &EvaluationRequest,
     ) -> Result<EvaluationOutcome, CommandError> {
         // Defence in depth: the real refusal happens at daemon startup and at
-        // task creation, so reaching here under a sandbox tier means
-        // something is mis-wired.
+        // task creation, so reaching here without a container runtime handle
+        // means something is mis-wired.
         require_container_tier(&self.engines)?;
 
         let task = &request.task;
@@ -795,7 +795,6 @@ impl LocalTaskEvaluator {
         if let Some(plan) = &workspace_plan {
             crate::command::project::launch_plan::preflight_project_definition(
                 plan,
-                &launch_engine,
                 &session,
                 &agent,
                 &leader_definition,
@@ -1491,6 +1490,7 @@ impl LocalTaskEvaluator {
                 Some(collected.env_passthrough.clone())
             },
             directory_overlays: collected.directories.clone(),
+            overlay_declarations: collected.declarations.clone(),
             ssh_directories: collected.ssh_directories.clone(),
             command_mounts: vec![run_mount],
             include_all_skills: collected.include_all_skills,

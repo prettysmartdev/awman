@@ -40,6 +40,7 @@ pub mod container_view;
 mod dialog_router;
 pub mod dialogs;
 mod event_loop;
+pub mod fatal_startup;
 pub mod frame_presenter;
 pub mod git_sidebar;
 pub mod hints;
@@ -67,6 +68,7 @@ pub mod workflow_view;
 
 use app::App;
 use dialogs::Dialog;
+pub use fatal_startup::run_fatal_startup;
 use tabs::Tab;
 
 /// What the TUI opens with. The normal tab is built from `ctx.session`; squad
@@ -83,10 +85,12 @@ pub enum InitialTab {
 /// bare `awman squad` in a TTY, and (through [`ViewEntryPoint`]) for the
 /// hidden `awman view`.
 ///
-/// `fatal_runtime_error` carries the invalid-runtime config message when the
-/// global config names a runtime awman doesn't recognize. In that case the
-/// TUI presents only a fatal modal (Enter quits) on the builtin engine — no
-/// startup command runs and no daemon is contacted.
+/// `fatal_runtime_error` carries a fatal runtime message for a startup that
+/// did construct engines. In that case the TUI presents only a fatal modal
+/// (Enter quits) on the builtin engine — no startup command runs and no
+/// daemon is contacted. A config that names a removed runtime never gets
+/// this far: startup refuses it before any engine exists and `main.rs`
+/// shows [`run_fatal_startup`] instead.
 ///
 /// Otherwise the Layer 2 [`EngineHandoff`] chooses the engine (WI 0142 §1):
 /// builtin → the in-process `LocalInstanceBackend` exactly as before;
@@ -222,7 +226,7 @@ async fn run_tui(
 
     if let Some(failure) = fatal_runtime_error {
         app.active_dialog = Some(Dialog::FatalError {
-            title: "Invalid Runtime Configuration".to_string(),
+            title: failure.title().to_string(),
             body: failure.error.to_string(),
         });
         let result = event_loop::run_event_loop(&mut app);

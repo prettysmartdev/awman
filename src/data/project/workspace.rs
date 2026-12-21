@@ -126,6 +126,9 @@ pub enum ProjectWorkspaceError {
     /// A repository checkout without a supported protected Git view.
     #[error("unsupported Git layout for {path}: {reason}")]
     UnsupportedGitLayout { path: PathBuf, reason: String },
+    /// Exclusion plans that do not belong to this launch view.
+    #[error("workspace exclusion plan does not match this launch view: {reason}")]
+    WorkspaceExclusionMismatch { reason: String },
     /// A saved plan recorded without (or with another) Git protection.
     #[error("saved run was created without the current Git metadata protection; stop and recreate it (the checkout at {checkout} is kept)")]
     GitProtectionChanged { checkout: PathBuf },
@@ -448,6 +451,21 @@ impl ResolvedProjectWorkspace {
     }
     pub fn repos(&self) -> &[MountedRepo] {
         &self.repos
+    }
+    /// The repository mounts this plan or view renders (never omitted
+    /// bindings or the setup mount), for exclusion resolution.
+    pub fn exclusion_mounts(&self) -> Vec<crate::data::workspace::WorkspaceExclusionMount> {
+        self.repos
+            .iter()
+            .map(|r| {
+                crate::data::workspace::WorkspaceExclusionMount::repository(
+                    r.binding,
+                    &r.host_path,
+                    &r.guest_path,
+                    r.access,
+                )
+            })
+            .collect()
     }
     pub fn primary(&self) -> &MountedRepo {
         self.repos
@@ -1026,6 +1044,9 @@ pub struct ProjectLaunchView {
     agent: String,
     cwd: PathBuf,
     agent_dockerfile: Option<PathBuf>,
+    /// Exclusion plans for this view's selected mounts only (WI 0177).
+    /// Empty unless set through [`Self::with_workspace_exclusions`].
+    workspace_exclusions: Vec<crate::data::workspace::WorkspaceExclusionPlan>,
 }
 impl ProjectLaunchView {
     pub fn new(
@@ -1052,11 +1073,65 @@ impl ProjectLaunchView {
             agent: agent.into(),
             cwd: cwd.to_path_buf(),
             agent_dockerfile,
+            workspace_exclusions: Vec::new(),
         };
         Ok(view)
     }
     pub fn plan(&self) -> &ResolvedProjectWorkspace {
         &self.plan
+    }
+    /// The mounts this view renders, for exclusion resolution.
+    pub fn exclusion_mounts(&self) -> Vec<crate::data::workspace::WorkspaceExclusionMount> {
+        self.plan.exclusion_mounts()
+    }
+    /// Attach resolved exclusion plans. Each plan must belong to a
+    /// repository this view mounts, with that repository's exact host root,
+    /// guest root and effective access, and at most one plan per binding.
+    /// The invocation plan is never changed.
+    pub fn with_workspace_exclusions(
+        mut self,
+        plans: Vec<crate::data::workspace::WorkspaceExclusionPlan>,
+    ) -> Result<Self, ProjectWorkspaceError> {
+        let mismatch =
+            |reason: String| ProjectWorkspaceError::WorkspaceExclusionMismatch { reason };
+        for (i, plan) in plans.iter().enumerate() {
+            let Some(binding) = plan.binding() else {
+                return Err(mismatch(
+                    "a Default-session exclusion plan cannot attach to a project view".into(),
+                ));
+            };
+            if plans[..i].iter().any(|p| p.binding() == Some(binding)) {
+                return Err(mismatch(format!(
+                    "binding {binding} has more than one plan"
+                )));
+            }
+            let repo = self
+                .plan
+                .repos
+                .iter()
+                .find(|r| r.binding == binding)
+                .ok_or_else(|| {
+                    mismatch(format!("binding {binding} is not mounted by this view"))
+                })?;
+            if plan.host_root() != repo.host_path
+                || plan.guest_root() != repo.guest_path
+                || plan.access() != repo.access
+            {
+                return Err(mismatch(format!(
+                    "plan for {} does not match the mounted root, destination or access",
+                    repo.slug
+                )));
+            }
+            if plan.targets().is_empty() {
+                return Err(mismatch(format!("plan for {} has no targets", repo.slug)));
+            }
+        }
+        self.workspace_exclusions = plans;
+        Ok(self)
+    }
+    /// The exclusion plans of this view's selected mounts (may be empty).
+    pub fn workspace_exclusions(&self) -> &[crate::data::workspace::WorkspaceExclusionPlan] {
+        &self.workspace_exclusions
     }
     pub fn cwd(&self) -> &Path {
         &self.cwd
@@ -1089,6 +1164,9 @@ impl ProjectLaunchView {
     }
     pub fn verify_sources(&self) -> Result<(), ProjectWorkspaceError> {
         self.plan.verify_sources()?;
+        for plan in &self.workspace_exclusions {
+            plan.verify_sources().map_err(invalid)?;
+        }
         let repo = self
             .plan
             .repos

@@ -96,10 +96,22 @@ impl Admitted {
         let agent = self.agent.clone();
         let definition = self.definition.clone();
         let access = self.workspace_access();
-        let other_guest_paths = overlay_guest_paths(&self.collected);
+        let has_exclusions = !self
+            .launch_engine
+            .workspace_exclusion_session(&session)
+            .workspace_exclusion_declarations()
+            .map_err(crate::data::error::DataError::from)?
+            .is_empty();
+        let other_guest_paths = if has_exclusions {
+            Vec::new()
+        } else {
+            overlay_guest_paths(&session, &self.collected)?
+        };
+        let defer_targets = self.checkout.is_some() && checkouts.is_empty();
+        let collected = self.collected.clone();
         let launch_mode = self.launch_mode();
         super::off_executor(move || {
-            admit_launch_plan_for(
+            let plan = admit_launch_plan_for(
                 &session,
                 &engine,
                 &git,
@@ -111,7 +123,30 @@ impl Admitted {
                 },
                 Some(&definition),
                 launch_mode,
-            )
+            )?;
+            if has_exclusions && !defer_targets {
+                if let Some(plan) = &plan {
+                    let resolution = engine.resolve_workspace_exclusions(
+                        &session,
+                        &plan.exclusion_mounts(),
+                        &collected.declarations,
+                    )?;
+                    let paths = resolution
+                        .directories()
+                        .iter()
+                        .filter(|mapping| {
+                            !resolution
+                                .warnings()
+                                .iter()
+                                .any(|warning| warning.overlay() == *mapping)
+                        })
+                        .map(|d| d.guest().to_path_buf())
+                        .collect::<Vec<_>>();
+                    plan.validate_layout(&paths)
+                        .map_err(|e| CommandError::Other(e.to_string()))?;
+                }
+            }
+            Ok(plan)
         })
         .await
     }
@@ -151,7 +186,7 @@ pub(crate) async fn admit(
     // Mount access (WI 0070/0152): `--read-only-workspace`, and `--plan` in
     // a named project, made read-only by a read-only lease engine. Decided
     // once, here; the policy step reports it.
-    let collected = invoker.effective_config().collected_overlays(
+    let collected = invoker.collected_overlays(
         LaunchPolicy::parse_overlay_flags(&intent.flags.overlay)?,
         None,
         None,
@@ -173,12 +208,7 @@ pub(crate) async fn admit(
         &intent.flags.profile,
         intent.flags.non_interactive,
     )?;
-    workspace_access::require_runtime_hosts(
-        invoker,
-        intent.flags.session_worktree.is_some(),
-        access,
-        runtime,
-    )?;
+    workspace_access::require_runtime_hosts(invoker, access, runtime)?;
     let policy_for = LaunchPolicy::for_session(invoker);
     policy_for.require_context_scopes(&collected.context_overlays)?;
     // Mount scope: a Default session started below its Git root asks which
@@ -242,9 +272,12 @@ pub(crate) async fn admit(
             allow_docker: docker_grant,
         },
         &definition,
-        &engines.agent_engine,
     )?;
-    let launch_engine = workspace_access::agent_engine_for(access, &engines.agent_engine);
+    let launch_engine = Arc::new(
+        (*workspace_access::agent_engine_for(access, &engines.agent_engine))
+            .clone()
+            .with_workspace_exclusion_session(invoker.clone()),
+    );
     if intent.flags.automation.is_some() {
         crate::command::automation::launch::require_adapter(intent.command, &definition)?;
     }
@@ -327,6 +360,31 @@ pub(crate) async fn admit(
         None => admitted.plan = admitted.resolve_plan(engines, invoker, Vec::new()).await?,
     }
 
+    if admitted.checkout.is_none() {
+        let session = match &admitted.scoped_dir {
+            Some(dir) => invoker.scoped_to_directory(dir)?,
+            None => invoker.clone(),
+        };
+        let mut run = base_run_options(intent, admitted.plan.clone(), admitted.launch_mode());
+        crate::command::commands::launch_policy::apply_collected_overlays(
+            admitted.collected.clone(),
+            &mut run,
+        );
+        let engine = admitted.launch_engine.clone();
+        let agent = admitted.agent.clone();
+        let resolution = super::off_executor(move || {
+            Ok(engine.agent_workspace_exclusions(&session, &agent, &run)?)
+        })
+        .await?;
+        if let Err(error) = admitted
+            .launch_engine
+            .require_workspace_exclusions(&resolution)
+        {
+            resolution.report_warnings(frontend);
+            return Err(error.into());
+        }
+    }
+
     let (session, agent, definition, collected) = (
         invoker.clone(),
         admitted.agent.clone(),
@@ -364,7 +422,6 @@ pub(crate) async fn admit(
         &intent.flags.profile,
         &base_run_options(intent, admitted.plan.clone(), admitted.launch_mode()),
         &admitted.definition,
-        runtime,
     )?;
 
     for notice in &admitted.policy.notices {

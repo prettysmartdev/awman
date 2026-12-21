@@ -6,7 +6,6 @@
 
 use super::AgentArgv;
 use crate::data::config::agents::LaunchMode;
-use crate::engine::agent::definition::RunParadigm;
 use crate::engine::agent::first_party::first_party;
 use crate::engine::agent::{launch_argv_options, AgentRunOptions};
 use crate::engine::container::options::{AutoMode, PlanMode, ResolvedContainerOptions, YoloMode};
@@ -52,7 +51,7 @@ fn launch(
     run: &AgentRunOptions,
 ) -> Result<(Vec<String>, ResolvedContainerOptions), EngineError> {
     let def = first_party(agent).unwrap_or_else(|| panic!("{agent} is first-party"));
-    def.validate_run(run, RunParadigm::Container)?;
+    def.validate_run(run)?;
     let resolved = ResolvedContainerOptions::resolve(launch_argv_options(&def, run)?)?;
     let entrypoint = resolved.entrypoint.clone().expect("entrypoint").0;
     let argv = AgentArgv::from_options(&resolved)?.append_to(entrypoint);
@@ -885,10 +884,7 @@ fn automation_defaults_do_not_authorize_strict_agent_yolo() {
             non_interactive: true,
             ..Default::default()
         };
-        assert!(
-            def.validate_run(&run, RunParadigm::Container).is_err(),
-            "{agent}"
-        );
+        assert!(def.validate_run(&run).is_err(), "{agent}");
     }
 }
 
@@ -902,18 +898,8 @@ fn cursor_dash_leading_prompt_is_refused_in_both_modes() {
                 non_interactive,
                 ..Default::default()
             };
-            assert!(def.validate_run(&run, RunParadigm::Container).is_err());
+            assert!(def.validate_run(&run).is_err());
         }
-    }
-}
-
-#[test]
-fn private_state_agents_refuse_shared_sandboxes() {
-    for agent in ["cursor", "opencode-v2"] {
-        let def = first_party(agent).unwrap();
-        assert!(def
-            .validate_run(&AgentRunOptions::default(), RunParadigm::Sandbox)
-            .is_err());
     }
 }
 

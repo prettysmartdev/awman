@@ -328,7 +328,7 @@ pub async fn enter(
         .map_err(|e| CommandError::Other(format!("profile admission worker failed: {e}")))?
 }
 /// The side-effect-free refusals of [`enter`]: the agent declares a profile
-/// state layout, the runtime can mount it, and a requested native session
+/// state layout and a requested native session
 /// can be resumed on this route. A launch admits these before it creates
 /// anything; [`enter_sync`] checks them again.
 pub fn admit(
@@ -337,19 +337,12 @@ pub fn admit(
     request: &ProfileRequest,
     run: &AgentRunOptions,
     def: &AgentDefinition,
-    runtime: &dyn AgentRuntimeEngine,
 ) -> Result<(), CommandError> {
     if request.name.is_none() {
         return Ok(());
     }
     if def.profile_state.is_none() {
         return Err(unsupported(agent, "agent declares no profile state layout"));
-    }
-    if runtime.capabilities().kit_declarative || !runtime.capabilities().arbitrary_host_mounts {
-        return Err(unsupported(
-            agent,
-            "runtime cannot mount private profile state",
-        ));
     }
     if request.agent_session.is_some() {
         let resume_run = resume_run(request, run);
@@ -376,7 +369,7 @@ pub fn enter_sync(
     def: &AgentDefinition,
     runtime: Arc<dyn AgentRuntimeEngine>,
 ) -> Result<Option<ProfileSession>, CommandError> {
-    admit(session, agent, request, run, def, runtime.as_ref())?;
+    admit(session, agent, request, run, def)?;
     let (Some(name), Some(spec)) = (&request.name, &def.profile_state) else {
         return Ok(None);
     };
@@ -1049,7 +1042,7 @@ pub fn recorded_runtime(
     )
     .ok()
     .and_then(|c| crate::engine::agent_runtime::detect_effective(&c).ok())
-    .map(|r| r.engine())
+    .map(|r| r as Arc<dyn AgentRuntimeEngine>)
     .unwrap_or(current)
 }
 

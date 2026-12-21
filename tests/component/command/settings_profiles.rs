@@ -8,9 +8,7 @@ use awman::{
     },
     engine::{
         agent::{first_party::first_party, AgentRunOptions},
-        agent_runtime::{
-            AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ResolvedAgentOptions,
-        },
+        agent_runtime::{AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities},
         error::EngineError,
     },
 };
@@ -39,12 +37,8 @@ impl Runtime {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             caps: Capabilities {
-                arbitrary_host_mounts: true,
-                kit_declarative: false,
-                has_image_store: true,
                 image_acquisition: awman::engine::agent_runtime::ImageAcquisition::Build,
                 per_launch_vm_settings: false,
-                reports_resource_stats: false,
             },
             resources: Default::default(),
         })
@@ -160,16 +154,11 @@ impl AgentRuntimeEngine for Runtime {
     fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
         panic!("no attach")
     }
-    fn build(&self, _: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
-        panic!("no provider starts in lifecycle tests")
-    }
-    fn ready_agent(
+    fn build(
         &self,
-        _: &str,
-        _: awman::engine::agent_runtime::ReadyAgentOptions,
-        _: &mut dyn awman::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        panic!("no image setup")
+        _: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
+        panic!("no provider starts in lifecycle tests")
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(true)
@@ -445,6 +434,62 @@ async fn restart_after_cleanup_before_inactive_and_unavailable_runtime() {
     runtime.resources.lock().unwrap().unavailable = false;
     let p = start(&session, "review", runtime.clone()).await;
     p.leave(runtime, TurnStateAtExit::Unknown).await.unwrap();
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn retired_or_unknown_profile_runtime_never_proves_absence_or_allows_deletion() {
+    for recorded in ["sbx", "docker-sbx-experimental", "unknown-future-runtime"] {
+        let s = crate::support::sandbox("command::settings_profiles::retired_or_unknown_profile_runtime_never_proves_absence_or_allows_deletion");
+        let session = session(&s);
+        let runtime = Runtime::new();
+        let profile = start(&session, "retired-owner", runtime.clone()).await;
+        let id = profile.execution_id().clone();
+        drop(profile);
+        let l = layout(&session, "retired-owner");
+        let mut lease = l.try_lock(Duration::ZERO).unwrap().unwrap();
+        let mut manifest = lease.read_manifest().unwrap().unwrap();
+        manifest.owner.as_mut().unwrap().runtime = recorded.into();
+        lease.write_manifest(&manifest).unwrap();
+        let run = lease.run_dir(&id);
+        std::fs::write(run.join("retained-state"), "must survive").unwrap();
+        // The currently selected runtime is empty and reachable. Its absence
+        // evidence and cleanup operations have no authority over this owner.
+        let selected = recorded_runtime(&session, &manifest, runtime.clone());
+        assert_ne!(selected.runtime_name(), recorded);
+        let spec = first_party("claude").unwrap().profile_state.unwrap();
+        for mode in [ReconcileMode::VerifyOnly, ReconcileMode::StopOwned] {
+            manifest = reconcile(
+                &lease,
+                manifest,
+                mode,
+                selected.clone(),
+                &spec,
+                TurnStateAtExit::Unknown,
+            )
+            .await
+            .unwrap();
+            assert_eq!(manifest.state, ProfileState::Closing);
+            assert_eq!(manifest.owner.as_ref().unwrap().runtime, recorded);
+            assert!(lease.remove_profile().is_err());
+            lease = l.try_lock(Duration::ZERO).unwrap().unwrap();
+            assert_eq!(
+                std::fs::read_to_string(run.join("retained-state")).unwrap(),
+                "must survive"
+            );
+        }
+        // Removing a provider definition must not bypass the same boundary.
+        let manifest =
+            reconcile_retaining_previous(&lease, manifest, ReconcileMode::StopOwned, selected)
+                .await
+                .unwrap();
+        assert_eq!(manifest.state, ProfileState::Closing);
+        assert!(lease.remove_profile().is_err());
+        let resources = runtime.resources.lock().unwrap();
+        assert_eq!((resources.stops, resources.removes), (0, 0));
+        drop(resources);
+        s.finish();
+    }
 }
 
 #[tokio::test]
@@ -836,7 +881,6 @@ fn engines(
     awman::command::dispatch::Engines {
         runtime: runtime.clone(),
         container_runtime: None,
-        sandbox_runtime: None,
         git_engine: Arc::new(GitEngine::with_env(env.clone())),
         overlay_engine: overlay.clone(),
         auth_engine: Arc::new(AuthEngine::with_paths(

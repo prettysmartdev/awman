@@ -23,12 +23,8 @@ pub(super) struct DeferredBackend {
 }
 
 static CAPABILITIES: Capabilities = Capabilities {
-    arbitrary_host_mounts: true,
-    kit_declarative: false,
-    has_image_store: true,
     image_acquisition: crate::engine::agent_runtime::ImageAcquisition::Import,
     per_launch_vm_settings: true,
-    reports_resource_stats: true,
 };
 
 impl DeferredBackend {
@@ -107,6 +103,8 @@ impl ContainerBackend for DeferredBackend {
         &self,
         options: ResolvedContainerOptions,
     ) -> Result<Box<dyn AgentInstance>, EngineError> {
+        self.capabilities()
+            .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         self.get()?.build(options)
     }
     fn attach(&self, handle: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
@@ -152,6 +150,8 @@ impl ContainerBackend for DeferredBackend {
         options: ResolvedContainerOptions,
         request: &crate::engine::container::background::BackgroundLaunchRequest<'_>,
     ) -> Result<String, EngineError> {
+        self.capabilities()
+            .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         self.get()?.start_project_background(options, request)
     }
     fn remove_agent(&self, id: &str) -> Result<(), EngineError> {

@@ -194,6 +194,10 @@ pub(super) fn build(root: &Path, args: &[String]) -> Result<ExitCode> {
         .native
         .get(&a.native)
         .context("unknown native obligation")?;
+    ensure!(
+        native.required,
+        "only required release checks can build a native kit"
+    );
     for id in &native.fixtures {
         let f = &m.fixtures[id];
         ensure!(
@@ -396,7 +400,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         std::iter::once("kit-run".to_string()).chain(args.iter().cloned()),
     )?;
     std::fs::create_dir_all(&a.out)?;
-    let timing = crate::release::runtime_smoke::timing::Trace::new(
+    let timing = crate::release::native::telemetry::Trace::new(
         a.out.join("timing.json"),
         Default::default(),
         crate::release::timing::Source::HostReported,
@@ -404,7 +408,6 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
     let started = chrono::Utc::now();
     let mut result = serde_json::json!({"schema":1,"native_id":null,"commit":null,"tree":null,"artifact_sha256":a.artifact_sha256,"kit_sha256":null,"outcome":"blocked","reason":null,"reason_code":"kit-corrupt","tests":[],"host":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"os_build":null},"started":started,"finished":null});
     let mut runtime_service: Option<RuntimeService> = None;
-    let mut sbx_check = a.native.as_deref() == Some(crate::manifest::release_policy::SBX_NATIVE);
     let checked = (|| -> Result<()> {
         let root = a.kit.canonicalize()?;
         let kit: Kit = serde_json::from_slice(&std::fs::read(root.join("kit.json"))?)?;
@@ -423,7 +426,10 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         if crate::release::util::write_json(&a.out.join("timing-binding.json"), &binding).is_err() {
             eprintln!("runtime helper timing binding INCOMPLETE");
         }
-        sbx_check |= kit.native_id == crate::manifest::release_policy::SBX_NATIVE;
+        ensure!(
+            crate::release::plan::NATIVE_IDS.contains(&kit.native_id.as_str()),
+            "kit-corrupt: unsupported native check"
+        );
         ensure!(
             a.native.as_ref().is_none_or(|id| id == &kit.native_id),
             "kit-corrupt: runner check differs"
@@ -609,11 +615,6 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
                 .datum("state_source", "not-observed")
                 .datum("kit_deadline_seconds", kit.budget_seconds),
         );
-        let qualification = if sbx_check {
-            Some(crate::release::sbx::probe()?)
-        } else {
-            None
-        };
         runtime_service = RuntimeService::probe(&kit.native_id)?;
         let resources = if let Some(service) = &runtime_service {
             result["service"] = service.identity()?;
@@ -626,9 +627,6 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         } else {
             grants.join(",")
         };
-        if sbx_check {
-            crate::release::sbx::allocate(&a.out, &a.tmproot)?;
-        }
         let home = tempfile::tempdir_in(&a.tmproot)?;
         let isolation = super::isolation::Run::for_home(home.path().to_owned())?;
         let workspace = home.path().join("workspace");
@@ -672,7 +670,6 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
                 .env("AWMAN_TEST_TMPROOT", &a.tmproot)
                 .env("AWMAN_TEST_EVIDENCE_DIR", absolute(&a.out)?)
                 .env("AWMAN_TEST_HOST_RESOURCES", &resources);
-            if sbx_check { crate::release::sbx::grant(&mut command)?; }
             let log = std::fs::File::create(a.out.join("runner.log"))?;
             command.stdout(log.try_clone()?).stderr(log);
             // Its own process group, so the deadline stops every descendant.
@@ -723,19 +720,13 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
             Ok((status, records))
         })();
         let cleanup_span = timing.span("check.cleanup", "kit-reconciliation-and-process-sweep");
-        let cleaned = if sbx_check {
-            crate::release::sbx::cleanup(&a.out, &a.tmproot)
-        } else {
-            Ok(false)
-        };
         let runtime_cleaned = if let Some(service) = &runtime_service {
             reconcile_runtime(&a.out, &a.tmproot, service)
         } else {
             Ok(false)
         };
         let swept = isolation.finish();
-        enforce_cleanup(cleaned, swept)?;
-        enforce_cleanup(runtime_cleaned, Ok(()))?;
+        enforce_cleanup(runtime_cleaned, swept)?;
         cleanup_span.finish(crate::release::timing::Outcome::Succeeded);
         if let Some(service) = &runtime_service {
             ensure!(
@@ -759,9 +750,6 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
             status.success() && records.iter().all(|r| r.outcome == Outcome::Passed),
             "native tests failed"
         );
-        if let Some(q) = qualification {
-            result["sbx"] = crate::release::sbx::collect(&a.out, &q)?;
-        }
         Ok(())
     })();
     let code = match checked {
@@ -772,7 +760,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         }
         Err(e) => {
             let reason = format!("{e:#}");
-            let code = blocked_reason(sbx_check, &e);
+            let code = blocked_reason(&e);
             // A service was admitted and execution exceeded its bound: this is
             // a failed runtime check, not a retryable missing prerequisite.
             let code = if result["service"].is_object() && code == Some("timeout") {
@@ -847,23 +835,15 @@ fn capability_contract(
     m: &Manifest,
     native: &crate::manifest::schema::Native,
 ) -> serde_json::Value {
-    let grants: Vec<_> = [
-        "hypervisor",
-        "offline",
-        "docker-sbx",
-        "sbx-test-identity",
-        "public-network",
-        "apple-containers",
-        "docker",
-    ]
-    .into_iter()
-    .filter(|cap| {
-        native
-            .suites
-            .iter()
-            .any(|id| m.suites[id].requires.iter().any(|c| c == cap))
-    })
-    .collect();
+    let grants: Vec<_> = ["hypervisor", "offline", "apple-containers", "docker"]
+        .into_iter()
+        .filter(|cap| {
+            native
+                .suites
+                .iter()
+                .any(|id| m.suites[id].requires.iter().any(|c| c == cap))
+        })
+        .collect();
     serde_json::json!({"schema":1,"tier":"artifact","grants":grants,"private_home":true,
         "offline_enforced":if grants.contains(&"offline") {serde_json::json!("per-child")} else {serde_json::Value::Null}})
 }
@@ -877,17 +857,8 @@ fn enforce_cleanup(cleaned: Result<bool>, swept: Result<()>) -> Result<()> {
     swept.map_err(|e| anyhow::anyhow!("owned-process cleanup failed; result void: {e:#}"))
 }
 
-fn blocked_reason(sbx: bool, error: &anyhow::Error) -> Option<&'static str> {
-    let infrastructure = [
-        "timeout",
-        "native-blocked",
-        "no-sbx-cli",
-        "sbx-cli-incompatible",
-        "sbx-identity-missing",
-        "sbx-not-signed-in",
-        "sbx-identity-not-isolated",
-        "sbx-network",
-    ];
+fn blocked_reason(error: &anyhow::Error) -> Option<&'static str> {
+    let infrastructure = ["timeout", "native-blocked"];
     let legacy = [
         "apple-service-unavailable",
         "docker-daemon-unavailable",
@@ -899,9 +870,6 @@ fn blocked_reason(sbx: bool, error: &anyhow::Error) -> Option<&'static str> {
     ];
     if let Some(stop) = error.downcast_ref::<crate::release::error::Stop>() {
         return infrastructure.into_iter().find(|code| stop.code == *code);
-    }
-    if sbx {
-        return None;
     }
     // Existing offline-kit diagnostics retain their prefix contract.
     let reason = format!("{error:#}");
@@ -957,7 +925,7 @@ fn verify_oci_arch(path: &Path, arch: &str) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn only_the_sbx_native_kit_receives_sbx_and_network_grants() {
+    fn native_kits_receive_only_required_grants() {
         let m = crate::manifest::load(&crate::gates::root()).unwrap();
         let old = serde_json::json!({"schema":1,"tier":"artifact","grants":["hypervisor","offline"],"private_home":true,"offline_enforced":"per-child"});
         for id in ["native.macos-arm64", "native.linux-x64"] {
@@ -966,48 +934,30 @@ mod tests {
                 serde_json::to_vec_pretty(&old).unwrap()
             );
         }
-        let sbx = capability_contract(
-            &m,
-            &m.release.native[crate::manifest::release_policy::SBX_NATIVE],
-        );
-        assert_eq!(
-            sbx["grants"],
-            serde_json::json!(["docker-sbx", "sbx-test-identity", "public-network"])
-        );
-        assert!(sbx["offline_enforced"].is_null());
-    }
-    #[test]
-    fn sbx_prerequisites_and_deadlines_block_but_kit_or_product_defects_fail() {
-        for reason in [
-            "no-sbx-cli",
-            "sbx-cli-incompatible",
-            "sbx-identity-missing",
-            "sbx-not-signed-in",
-            "sbx-identity-not-isolated",
-            "sbx-network",
-            "timeout",
-            "native-blocked",
+        for (id, grant) in [
+            ("native.macos-arm64-apple", "apple-containers"),
+            ("native.linux-x64-docker", "docker"),
         ] {
             assert_eq!(
-                blocked_reason(
-                    true,
-                    &crate::release::error::Stop::new(reason, "prerequisite").into()
-                ),
+                capability_contract(&m, &m.release.native[id])["grants"],
+                serde_json::json!([grant])
+            );
+        }
+    }
+    #[test]
+    fn prerequisites_and_deadlines_block_but_kit_or_product_defects_fail() {
+        for reason in ["timeout", "native-blocked"] {
+            assert_eq!(
+                blocked_reason(&crate::release::error::Stop::new(reason, "prerequisite").into()),
                 Some(reason)
             );
         }
-        for reason in [
-            "kit-corrupt: invalid selection",
-            "artifact-digest: mismatch",
-            "native tests failed",
-            "product timeout in sbx-network diagnostic",
-            "timeout; owned SBX sandbox survived its test",
-            "owned SBX sandbox survived its test; result void",
-        ] {
-            assert_eq!(blocked_reason(true, &anyhow::anyhow!(reason)), None);
-        }
         assert_eq!(
-            blocked_reason(false, &anyhow::anyhow!("kit-corrupt: missing JUnit")),
+            blocked_reason(&anyhow::anyhow!("native tests failed")),
+            None
+        );
+        assert_eq!(
+            blocked_reason(&anyhow::anyhow!("kit-corrupt: missing JUnit")),
             Some("kit-corrupt")
         );
     }
@@ -1022,7 +972,7 @@ mod tests {
             enforce_cleanup(Ok(false), Err(anyhow::anyhow!("descendant leak"))),
         ] {
             let error = result.unwrap_err();
-            assert_eq!(blocked_reason(true, &error), None);
+            assert_eq!(blocked_reason(&error), None);
         }
     }
 
@@ -1337,7 +1287,7 @@ mod runtime_tests {
         }
         for code in ["apple-service-unavailable", "docker-daemon-unavailable"] {
             assert_eq!(
-                blocked_reason(false, &anyhow::anyhow!("{code}: absent")),
+                blocked_reason(&anyhow::anyhow!("{code}: absent")),
                 Some(code)
             );
         }
@@ -1347,7 +1297,7 @@ mod runtime_tests {
             enforce_cleanup(Ok(true), Ok(())).unwrap_err(),
             enforce_cleanup(Err(anyhow::anyhow!("unreadable listing")), Ok(())).unwrap_err(),
         ] {
-            assert_eq!(blocked_reason(false, &error), None);
+            assert_eq!(blocked_reason(&error), None);
         }
     }
     struct FakeService<'a> {

@@ -41,7 +41,7 @@ capability and either gets it or the run is `blocked`.
 |---|---|---|---|
 | `unit` | pure contract modules and doctests | pure functions and data; files in a private temp directory only | never: no sockets, no processes |
 | `component` | `tests/component/` (package `awman-cli`, target `component`) | commands, engine, daemon, squad, worker and frontends against fakes; runs both the builtin and the daemon backend | never |
-| `boundary` | `tests/boundary/` (target `boundary`) | the real Docker Engine, registry, Git transports, Apple Containers and `sbx`, to prove the fakes tell the truth | only those named in `AWMAN_TEST_HOST_RESOURCES` |
+| `boundary` | `tests/boundary/` (target `boundary`) | the real Docker Engine, registry, Git transports, and Apple Containers, to prove the fakes tell the truth | only those named in `AWMAN_TEST_HOST_RESOURCES` |
 | `guest` | `tests/guest/` (target `guest`, feature `guest-drivers`) | real builtin microVM guests: boot, exec, import, network, upgrade, builder, strategy | hypervisor, verified payload, pinned fixtures |
 | `artifact` | `tests/artifact/` (target `artifact`) | the exact signed release executables, run as a user would, with no access to library code | the executable under test |
 | `soak` | `tests/boundary/soak/`, guest soak | hosted latency, fuzz and registry runs nightly; long guest runs only in the operator-run native diagnostic | as the suite declares |
@@ -67,8 +67,6 @@ implemented as probes in `crates/awman-test-support/src/capability.rs`.
 | `local-registry` | a loopback OCI registry | `local-registry=<ip:port>` |
 | `git-transports` | loopback SSH and HTTP Git servers | `git-transports` |
 | `apple-containers` | the Apple Containers service | `apple-containers` |
-| `docker-sbx` | the Docker sandbox CLI | `docker-sbx` |
-| `sbx-test-identity` | a dedicated Docker Sandboxes identity | the host resource plus `AWMAN_TEST_SBX_HOME`, `AWMAN_TEST_SBX_IDENTITY`, `AWMAN_TEST_SBX_ANTHROPIC_KEY_FILE` |
 | `hypervisor` | Hypervisor.framework or KVM | `hypervisor` |
 | `builtin-payload` | the verified builtin payload | `builtin-payload=<dir>` |
 | `guest-fixtures` | pinned guest OCI and Docker-save archives | `AWMAN_TEST_FIXTURES` |
@@ -110,31 +108,7 @@ other artifact suite. A release native kit grants only what its suite requires
 guest fixtures are validated kit inputs. See
 [Required release checks](#required-release-checks).
 
-**The dedicated SBX identity.** The full provider boundary suite and the
-provider artifact smoke require the `sbx-test-identity` capability, never a
-developer's own login. The developer diagnostic `make validate-sbx` and the
-[release SBX smoke](#required-release-checks) instead use the host's existing
-logged-in session and run no provider tasks. The full provider suites need three operator inputs: `AWMAN_TEST_SBX_HOME` (an owned, 0700
-directory used as `HOME`), `AWMAN_TEST_SBX_IDENTITY` (a non-secret account
-label) and `AWMAN_TEST_SBX_ANTHROPIC_KEY_FILE` (an owned, 0600 file). Granting
-it sets only `HOME` for the child; `AWMAN_HOME`, XDG and Git configuration stay
-private, and the key is redacted from any debug output. An optional
-`AWMAN_TEST_SBX_PROVIDER_KEYS_DIR` (a 0700 directory of 0600 files named for the
-variable, such as `OPENAI_API_KEY` or `GH_TOKEN`) lets the boundary suite
-qualify the Codex and Copilot routes; Cline and Antigravity need a credential
-approved in the identity. A route without its credential is BLOCKED.
-
-**BLOCKED versus FAILED.** A missing capability, a host that is not Apple
-silicon macOS, an `sbx` older than 0.54.0 (boundary) or 0.53.0 (provider
-artifact smoke),
-a signed-out identity or an unprovisioned provider credential reports
-`BLOCKED[...]` and is never a pass. A wrong product behavior, a failed or
-skipped test, or a surviving owned sandbox is FAILED. Both the `boundary-sbx`
-suite (`tests/boundary/sbx/`) and the opt-in `artifact-sbx-smoke` suite
-(`tests/artifact/sbx_smoke/`) follow this rule. The latter's
-`native.macos-arm64-sbx` declaration is optional and excluded from the normal
-release plan and every hosted gate. Evidence
-files record the CLI version and identity label, never a key.
+**BLOCKED versus FAILED.** A missing capability, an unsupported host, an unavailable service or an unprovisioned input reports `BLOCKED[...]` and is never a pass. A wrong product behavior, a failed or skipped test, or a surviving owned object is FAILED. Evidence files never record a key.
 
 ## The support crate: `awman-test-support`
 
@@ -283,11 +257,10 @@ the file only when `INSTA_UPDATE=always` is set and never when `CI` is set.
 Test code reads the environment only through `awman_test_support::runtime_env`
 (`AWMAN_TEST_TIER`, `AWMAN_TEST_FIXTURES`, `AWMAN_TEST_ARTIFACT`,
 `AWMAN_TEST_ARTIFACT_SHA256`, `AWMAN_TEST_RUN_CONFIG`, `AWMAN_TEST_TMPROOT`,
-`AWMAN_TEST_EVIDENCE_DIR`, `AWMAN_TEST_HOST_RESOURCES`, the SBX identity inputs below, plus `INSTA_UPDATE` and
+`AWMAN_TEST_EVIDENCE_DIR`, `AWMAN_TEST_HOST_RESOURCES`, plus `INSTA_UPDATE` and
 `CI`). These are the `[test_env]` table in `ci/gates.toml`. The only other
 `AWMAN_TEST_*` names allowed anywhere are the `[[shipped_switch]]` entries
-(`AWMAN_TEST_ISOLATION`, `AWMAN_TEST_DOCKER`, `AWMAN_TEST_APPLE_CONTAINER`,
-`AWMAN_TEST_SBX`, `AWMAN_TEST_BUILTIN`), which exist in the shipped binary,
+(`AWMAN_TEST_ISOLATION`, `AWMAN_TEST_DOCKER`, `AWMAN_TEST_APPLE_CONTAINER`, `AWMAN_TEST_BUILTIN`), which exist in the shipped binary,
 can only *reduce* what awman may do, and are each proven by a test in the
 artifact tier. `AWMAN_TEST_DOCKER` and friends are no longer test-selection
 switches: whether a test runs is decided by the tier and the capability it
@@ -349,9 +322,9 @@ A test's id is `<package>::<target> <module path>::<test name>`, for example
 | `tests/component/command/` | `command::`, `command::builtin::`, `command::daemon::`, `command::differential::` | `component-command*` |
 | `tests/component/frontend/`, `daemon/`, `squad/`, `worker/`, `security/`, `tools/` | the directory name | `component-<name>` |
 | `tests/component/parity/` | `parity::builtin::`, `parity::daemon::`, `parity::differential::` | `component-parity-*` |
-| `tests/boundary/docker/`, `registry/`, `git/`, `apple/`, `sbx/`, `conformance/`, `templates/`, `soak/` | the directory name | `boundary-*`, `soak-*` |
+| `tests/boundary/docker/`, `registry/`, `git/`, `apple/`, `conformance/`, `templates/`, `soak/` | the directory name | `boundary-*`, `soak-*` |
 | `tests/guest/boot/`, `exec/`, `import/`, `network/`, `upgrade/`, `builder/`, `strategy/`, `soak/` | the directory name | `guest-*` |
-| `tests/artifact/entrypoints/`, `deps_scan/`, `signed_boot/`, `apple_smoke/`, `docker_smoke/`, `sbx_smoke/`, `upgrade_policy/`, `smoke/`, `switches/`, `measure/` | the directory name | `artifact-*` |
+| `tests/artifact/entrypoints/`, `deps_scan/`, `signed_boot/`, `apple_smoke/`, `docker_smoke/`, `upgrade_policy/`, `smoke/`, `switches/`, `measure/` | the directory name | `artifact-*` |
 | inline `#[cfg(test)]` in a crate | the crate's module path | `unit-<crate>` |
 
 A feature that spans domains keeps one sub-module per domain rather than a new
@@ -396,7 +369,7 @@ state, same-workflow concurrent runs, changed source identities, per-step cwd/ag
 named-project planning writes, all-binding session isolation, secondary teardown publishing, native
 same-cwd instance isolation, lifecycle-lease deletion and post-create
 audit cancellation. Exercise complete foreground/background phase mounts on Docker, Apple and builtin;
-assert SBX/WSP refusal before allocation. Use existing domain suites and registered boundary/guest
+assert WSP refusal before allocation. Use existing domain suites and registered boundary/guest
 capabilities. Missing infrastructure is blocked evidence. Design review alone does not claim runtime
 test success; implementation runs the applicable manifest gates and architecture checks.
 
@@ -521,19 +494,20 @@ entrypoint, without setting `AWMAN_TEST_TMPROOT`.
 
 `--shuffle-seed` changes suite invocation order. It does not randomize tests inside a nextest invocation. Record repeats, time and failures accurately; a single clean run is not p95 or a long-term flake-rate measurement.
 
-The Actions controller authenticates service run, attempt, job roles and artifact digests, downloads evidence independently, and compares selected compiled tests with passing JUnit. Native results, SBX smoke records and diagnostic evidence directories are operator evidence and cannot authorize CI publication. The release checks below are separate from the hosted gates.
+The Actions controller authenticates service run, attempt, job roles and artifact digests, downloads evidence independently, and compares selected compiled tests with passing JUnit. Native results and diagnostic evidence directories are operator evidence and cannot authorize CI publication. The release checks below are separate from the hosted gates.
 
 ## Native validation
 
-Required release checks, broad native diagnostics and lightweight experimental
-SBX smoke have different purposes.
+Required release checks and broad native diagnostics have different purposes.
 
 ### Required release checks
 
-`make release` runs four native checks, the Mac SBX smoke and, when an explicit
-`LINUX_HOST` selected it, the Linux SBX smoke on the attested release bytes, on
-operator machines: five or six real-host checks
-([selection](release.md#sbx-host-selection)). The native checks use a prebuilt,
+`make release` runs exactly four native checks on the attested release bytes, on
+operator machines: two on the release Mac and two on one Linux x86_64 host
+(`LINUX_HOST` or the saved Git value; the source of that value never selects an
+additional check). Attempts retained from earlier releases are read-only history
+and keep the requirements they were created with; see [release.md](release.md).
+The native checks use a prebuilt,
 digest-bound kit produced by the hosted `release.yml` build (a standalone
 `xtask`, the pinned nextest, the compiled artifact test target and its fake
 companion, and a compiled inventory):
@@ -549,8 +523,7 @@ companion, and a compiled inventory):
 non-overridable test,
 `exact_asset_runs_a_synthetic_session_in_an_owned_container` (module
 `apple_smoke` on macOS arm64, `docker_smoke` on Linux), with a 420-second suite
-budget inside a 480-second kit budget. Like `artifact-sbx-smoke`, they appear in
-no gate cell. The test loads the pinned guest fixture locally under a reserved
+budget inside a 480-second kit budget. They appear in no gate cell. The test loads the pinned guest fixture locally under a reserved
 tag (no registry pull), runs `awman ready --prepare-only --json` and one
 synthetic `exec prompt` session through the exact asset in private state,
 requires the guest output and exit 37, audits the running container's mounts and
@@ -569,26 +542,14 @@ environment contract, fixture and predecessor pins, source, tree, asset and kit
 digests all reconcile with the attested kit; the Apple and Docker results also
 need their bound service identity and ownership, session and cleanup documents.
 
-The SBX smoke is not a kit, a test suite or a capability. It is declared in
-`[release.sbx_smoke.*]` in `ci/gates.toml` (`sbx.macos-arm64` always,
-`sbx.linux-x64` on an explicit `LINUX_HOST`) and implemented in
-`xtask/src/sbx_validation/release.rs` and, on Linux, `release.sh` streamed over
-SSH. It shares the shell-sandbox lifecycle with `make validate-sbx` and adds
-`awman ready --prepare-only` through the exact asset. A selected Linux smoke
-blocks the release like any other check; a `make validate-sbx` report, with or
-without `LINUX_HOST`, never satisfies it. The release smoke needs `sbx` 0.54.0 or newer. It proves no provider authentication,
-effective agent policy or successful provider task. The provider diagnostic
-`artifact-sbx-smoke` stays optional (`required = false`) and cannot satisfy it.
-
 A missing, short, skipped, blocked or failed result of any selected check
 prevents sealing; there is no waiver. A pending fixture pin, missing capability,
 unavailable service or signed-out CLI is `BLOCKED`, never a pass. Results are
 operator evidence, not Actions attestations. See [release.md](release.md).
 
 Test coverage of the release logic itself is hermetic. Suite `unit-xtask` covers
-manifest policy, kit capability and cleanup handling, result verification, SBX
-selection, the SBX smoke (with fake `sbx`, `ssh`, `docker` and `awman`
-executables), the Linux admission, `release.sh` and `linux.sh` stdin and
+manifest policy, kit capability and cleanup handling, result verification, the native checks (with fake `ssh`, `docker` and `awman`
+executables), the retained-attempt and legacy-ledger readers, the Linux admission, `release.sh` and `linux.sh` stdin and
 interruption boundaries, bounded `gh` transfers, upload and publication
 reconciliation, and timing completeness. The fake-SSH tests that execute the
 Linux payload are Linux-only: on macOS and Windows they are absent from the
@@ -597,7 +558,7 @@ suite, not passing. Suite `xtask-pipeline` runs the fault-world scenarios of
 The image build-lease and credential-deduplication races are product contracts in
 `component-core-internals` and `component-data`; the focused release gate does
 not run them. None of this is evidence that a real Apple Containers service,
-Docker Engine, SBX login or GitHub upload works; only a run against the real
+Docker Engine or GitHub upload works; only a run against the real
 services is.
 
 On macOS the runner allocates a short private root under `/private/tmp` and
@@ -634,9 +595,8 @@ lowest useful tier, with no new suite or gate:
   gates and in every hosted exact-asset fixture entrypoint. The migration ledger
   records the move and its residual risk.
 
-None of these proves a real Apple Containers service, SBX builder, SSH
-throughput, `strip` output or kit size. Those, the real SBX builder
-coordination and the Linux predecessor pin and cache on the selected account
+None of these proves a real Apple Containers service, SSH
+throughput, `strip` output or kit size. Those and the Linux predecessor pin and cache on the selected account
 are **BLOCKED** evidence until run on the selected hosts, and fault-world
 durations (modelled virtual time and driver overhead) are never publication
 timing.
@@ -654,9 +614,8 @@ the pinned runner, fetches and verifies the builtin payload, previous
 executable and architecture-specific fixtures, compiles the native suites,
 captures their expected tests, signs the guest executables on macOS and runs the
 guest, boundary, soak and artifact breadth (see the `native-diagnostic` gate in
-[cicd.md](cicd.md)). It never runs an agent on the host. This broad diagnostic excludes the SBX
-platform override; use `make validate-sbx` for Docker Sandboxes. It does not
-run the release Apple, Docker or SBX smokes.
+[cicd.md](cicd.md)). It never runs an agent on the host. It does not
+run the release Apple or Docker smokes.
 
 It writes an evidence directory under `target/native-validation/`. Check one
 with `cargo xtask native-validation verify DIR` from a checkout of its exact
@@ -675,81 +634,3 @@ boundaries and Linux replacement coverage. Nothing schedules it. A single run
 measures execution time; it does **not** establish p95 latency or long-term
 flake rate, cannot authorize release publication and does not satisfy the
 release command's separate provenance requirements.
-
-SBX cleanup uses strict complete listings: unknown, ambiguous or partial rows
-fail verification and retain ownership. A selection whose nonpassing tests
-are all BLOCKED returns exit 2; a failure, skip, cleanup leak or unverifiable
-cleanup returns exit 1. SBX boundary policy tests provide deeper live coverage;
-arithmetic output alone does not qualify policy.
-They are not a prerequisite for experimental macOS enablement: a passing
-`make validate-sbx` is sufficient validation for that decision.
-
-### Docker Sandboxes developer validation
-
-```sh
-make validate-sbx
-```
-
-Run from the checkout on an Apple silicon Mac with sbx 0.54 or newer already
-logged in. No API keys, environment exports, separate identity, credential
-bindings or other pre-setup are required. The target reuses the normal SBX
-login and configuration. It does not install or run an agent on the host.
-
-To also validate a remote Linux host, use the same destination variable as
-release:
-
-```sh
-make validate-sbx LINUX_HOST=user@host
-```
-
-An exported `LINUX_HOST` works too. SSH must already connect non-interactively
-to that account, with sbx installed on its PATH and logged in there. No remote
-checkout, Rust toolchain or provider keys are needed. The command runs both
-the local Mac and remote Linux smoke, creates its own remote scratch workspace,
-and retains the Linux receipt and SSH log in the report's `linux/` directory.
-SSH agent forwarding is disabled. Remote failures fail the whole validation;
-an absent or unverifiable Linux result never counts as Linux evidence.
-
-This is a lightweight experimental-runtime diagnostic under grand architecture
-Tenet 4. The command itself is not a release gate; `make release` runs its own
-[release SBX smoke](#required-release-checks) (on Linux too, when selected),
-which shares this lifecycle, and
-never consumes a diagnostic report. The diagnostic checks the CLI version and
-current session, creates a randomly named disposable shell sandbox, inspects it,
-checks Linux guest execution and workspace sharing through both exec and run,
-stops it, verifies exec can restart it, then removes it and verifies absence.
-Only its private scratch workspace is shared. Existing sandboxes, credentials
-and login configuration are not modified. Cleanup is attempted on failure too.
-
-The target prints a result and saves summary.txt, proof.json and command logs
-under target/sbx-validation/run-*. Override the report parent with
-SBX_VALIDATION_DIR if desired. It verifies its report automatically; there is
-no separate verification step to perform. For later offline integrity checks,
-`cargo xtask sbx-validation verify DIR` remains available.
-
-The console prints the selected hosts and report path immediately, followed
-by each host's step start and pass/fail messages. Long-running commands print
-elapsed-time updates every ten seconds. Linux step messages are streamed live
-over SSH; full command output is retained in the logs. Without `LINUX_HOST`,
-only the local Mac smoke runs and no SSH connection is attempted. When it is
-provided, the Mac smoke runs first, followed by the Linux smoke; either failure
-fails the command.
-
-Missing host/CLI/sign-in prerequisites report BLOCKED; a failed guest check,
-unverifiable cleanup or surviving sandbox reports FAILED. Both make the Make
-recipe fail. Failed and blocked reports are retained for diagnosis. Success
-means every selected smoke step passed and cleanup was verified.
-
-This proof intentionally covers less than the provider boundary suite: no paid
-model tasks, per-agent authentication, credential-store isolation or effective
-agent-policy qualification are claimed. Those deeper suites keep their existing
-refusals and requirements and remain separately opt-in. A successful
-`make validate-sbx` is sufficient validation to enable experimental SBX on
-the tested platforms: Apple silicon macOS, plus the remote Linux architecture
-when `LINUX_HOST` was set and its smoke passed. No further provider tests,
-image-pinning exercise, credential provisioning or manual qualification are prerequisites for that
-enablement. The accepted Mac/Linux packet has enabled experimental SBX in
-shipping builds for macOS arm64 and Linux x86_64. The developer command makes
-no automatic source edits. A cheap exact-asset entrypoint
-test verifies normal SBX agent admission without test isolation or provider
-credentials; deeper SBX provider smoke remains opt-in.

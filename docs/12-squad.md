@@ -1030,13 +1030,6 @@ guardrails to every run rather than leaving them optional:
 - **Credentials are only ever injected at container startup**, the same as
   any other agent container, and are never written into a task's
   persistent directory where they'd survive across runs.
-- **A sandbox runtime (`runtime.kind` `sbx`) is refused entirely.**
-  squad's task-directory mounts, its evaluation-agent handshake, and
-  workflow setup/teardown steps all depend on a real container runtime.
-  Task management, daemon lifecycle commands and the Squad tab fail with a
-  clear error naming the configured runtime. Use `docker`, `apple` or `builtin`
-  (below) instead. Terminal viewers (`attach` and `squad attach`) connect to an
-  already-running daemon and do not probe the viewer's local runtime.
 - **The experimental builtin runtime (`runtime.kind` `builtin`; Apple Silicon, or Linux x86_64 with KVM) works with squad, with limits.** Squad runs its agents there and serves their terminals through the daemon, as on other runtimes. Its tasks need imported images. Squad imports images from the configured source. With `runtime.builtin.builder.enabled` and a local `docker-local` or `apple-local` source, it builds missing or stale task images before importing them. With the builder disabled, prepare the source images before running the task. Registry, archive and remote Docker sources are import-only. Like Apple Containers, a builtin session can be reattached only while the awman process that launched it (the squad daemon, for squad tasks) is still running; if the daemon exits, the agent VMs it launched stop with it. On macOS the squad daemon runs in the background under launchd, so macOS may ask for folder access again after every awman upgrade if a task's workspace is under `~/Desktop`, `~/Documents` or another protected folder; see [The macOS binary, Gatekeeper and permissions](11-runtimes.md#the-macos-binary-gatekeeper-and-permissions). See [Runtimes: Builtin microVM](11-runtimes.md#builtin-microvm-experimental).
 
 ---

@@ -92,9 +92,8 @@ pub enum AgentSource {
 }
 
 impl AgentSource {
-    /// Classify by name, the one identity channel every runtime tier honours
-    /// (Docker `--filter name=`, Apple client-side prefix, sandbox `sbx ls`
-    /// prefix).
+    /// Classify by name, the one identity channel every runtime honours
+    /// (Docker `--filter name=`, Apple and builtin client-side prefix).
     pub fn classify(name: &str) -> Self {
         match crate::engine::container::naming::parse_squad_task_slug(name) {
             Some(slug) => AgentSource::Squad(slug.to_string()),
@@ -475,7 +474,7 @@ pub(super) fn collect_available(
         tip_seed: 0,
     };
 
-    let fetch_stats = opts.with_stats && runtime.capabilities().reports_resource_stats;
+    let fetch_stats = opts.with_stats;
     let mut agents: Vec<AgentSnapshot> = runtime
         .list_running_all()?
         .iter()

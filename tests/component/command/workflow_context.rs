@@ -19,7 +19,6 @@ use awman::engine::{
     agent::AgentEngine,
     agent_runtime::{
         execution::AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-        ResolvedAgentOptions,
     },
     auth::AuthEngine,
     container::options::OverlayPermission,
@@ -76,14 +75,6 @@ impl AgentRuntimeEngine for Runtime {
         let _ = env;
         self.import_image_cancellable(request, sink, cancel)
     }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: awman::engine::agent_runtime::ReadyAgentOptions,
-        _: &mut dyn awman::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        Ok(())
-    }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(true)
     }
@@ -117,22 +108,18 @@ impl AgentRuntimeEngine for Runtime {
     }
     fn capabilities(&self) -> &Capabilities {
         static CAPS: Capabilities = Capabilities {
-            arbitrary_host_mounts: true,
-            kit_declarative: false,
-            has_image_store: false,
             image_acquisition: ImageAcquisition::Build,
             per_launch_vm_settings: false,
-            reports_resource_stats: false,
         };
         &CAPS
     }
     fn is_available(&self) -> bool {
         true
     }
-    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
-        let ResolvedAgentOptions::Container(options) = options else {
-            panic!("container options expected")
-        };
+    fn build(
+        &self,
+        options: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         let context = options
             .overlays
             .iter()
@@ -165,7 +152,7 @@ impl AgentRuntimeEngine for Runtime {
             std::fs::write(context.host_path.join("step-notes.md"), "shared result").unwrap();
         }
         launches.push(context.host_path.clone());
-        self.container.build(*options)
+        self.container.build(options)
     }
     fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
         panic!("runtime must not be reached")
@@ -200,7 +187,6 @@ fn engines(s: &TestSandbox, session: &Session) -> (Engines, Arc<Runtime>) {
         Engines {
             runtime: runtime.clone(),
             container_runtime: Some(container),
-            sandbox_runtime: None,
             git_engine: Arc::new(GitEngine::with_env(env.clone())),
             overlay_engine: overlay.clone(),
             auth_engine: Arc::new(AuthEngine::with_paths(

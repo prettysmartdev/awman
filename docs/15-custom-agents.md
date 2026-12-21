@@ -80,7 +80,7 @@ awman edit agent custom --amend
 
 ## Definition reference
 
-A definition is a TOML file with `schema = 1`. Unknown keys are rejected, so a typo is an error rather than silently ignored. A top-level `[sandbox]` table is reserved and rejected (custom agents do not support Docker Sandboxes yet).
+A definition is a TOML file with `schema = 1`. Unknown keys are rejected, so a typo is an error rather than silently ignored.
 
 ### Top-level keys
 
@@ -301,7 +301,6 @@ awman reports every problem it finds in one pass. The file is capped at 64 KiB a
 | `image.apt` | Each entry matches `^[a-z0-9][a-z0-9+.-]*$` |
 | `image.dockerfile` | A relative path inside the TOML's own directory (no `..`, no symlink escaping it); exclusive with `install`, `apt` and `needs_node` |
 | `[image]` | Needs either `install` or `dockerfile` |
-| `[sandbox]` | Rejected: `custom agents do not support Docker Sandboxes yet; remove [sandbox] and use runtime.kind docker, apple or builtin` |
 | `[run].output_format` | One of `text`, `claude_stream_json` or `codex_json` (default `text`) |
 
 ---
@@ -374,7 +373,7 @@ If the header is still present but the body differs from what the definition wou
 
 ## Runtimes
 
-Custom agents run on **Docker**, **Apple Containers** and **builtin**. Docker Sandboxes (`sbx`) supports only its listed first-party routes and refuses custom agents before preparation. See [Runtimes](11-runtimes.md).
+Custom agents run on **Docker**, **Apple Containers** and **builtin**. See [Runtimes](11-runtimes.md).
 
 ---
 

@@ -1,11 +1,9 @@
 //! Per-sample reports, cohort statistics and acceptance (design 3.3, 5).
 //!
-//! Cohorts are never pooled across kind (production / rehearsal-repo /
-//! prepublication / fault-world / historical / unknown), SBX selection,
-//! condition, requirement set or environment. A named selection rollup
-//! combines only the strict cold and warm cohorts of one kind, selection,
-//! requirement set and environment. Percentiles are nearest-rank, integer
-//! arithmetic, and published only for N >= 10.
+//! Current cohorts are kind × condition × requirement set × environment.
+//! Schema-2 cohorts retain their additional historical selection axis.
+//! Aggregate rollups combine only cold and warm samples of the same population;
+//! percentiles require N >= 10, and rollups also require >= 3 cold samples.
 
 use super::critical_path::{
     critical_path, ms_between, CriticalPath, CriticalSegment, DurationValue,
@@ -31,6 +29,7 @@ pub struct InvocationReport {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttemptReport {
+    pub cohort: CohortKey,
     pub attempt_id: String,
     pub supersedes_attempt_id: Option<String>,
     pub superseded_by_attempt_id: Option<String>,
@@ -49,6 +48,7 @@ pub struct AttemptReport {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SampleReport {
+    pub historical: bool,
     pub sample_id: String,
     pub attempt_ids: Vec<String>,
     pub cohort: CohortKey,
@@ -65,7 +65,7 @@ pub struct SampleReport {
     pub bindings: Vec<Binding>,
     /// Selected SBX hosts and their raw configured destinations, when the
     /// invocation recorded them.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_sbx_hosts: Vec<String>,
     #[serde(default)]
     pub unacquired_jobs: Vec<String>,
@@ -108,7 +108,10 @@ pub struct Analysis {
     pub diagnostics: Vec<Diagnostic>,
     pub samples: Vec<SampleReport>,
     pub cohorts: Vec<CohortStats>,
-    pub selection_rollups: Vec<CohortStats>,
+    /// Current contract rollups across cold and warm conditions.
+    pub rollups: Vec<CohortStats>,
+    /// Schema-2 selection populations are historical and never pooled above.
+    pub historical_selection_rollups: Vec<CohortStats>,
 }
 
 /// Exact field names of the section 3 durations.
@@ -471,10 +474,12 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
             i.event == "phase" && matches!(i.phase.as_str(), "land" | "tag" | "publish" | "verify")
         }),
     );
-    durations.insert(
-        field::ADMISSION_SBX_EXPORT.into(),
-        group(&|i| i.event == "admission.sbx-export"),
-    );
+    if s.cohort.requirement_set != REQUIREMENT_SET {
+        durations.insert(
+            field::ADMISSION_SBX_EXPORT.into(),
+            group(&|i| i.event == "admission.sbx-export"),
+        );
+    }
     for check in s.expected.iter().flat_map(|e| e.checks.iter()) {
         durations.insert(
             format!("{}{check}", field::CHECK_PREFIX),
@@ -636,6 +641,7 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
                 .collect();
             let last = a.stops.iter().map(|x| x.at).max();
             AttemptReport {
+                cohort: a.context.clone(),
                 attempt_id: a.id.clone(),
                 supersedes_attempt_id: a.supersedes.clone(),
                 superseded_by_attempt_id: a.superseded_by.clone(),
@@ -706,52 +712,7 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
         .map(|a| a.binding.clone())
         .filter(|b| b != &Binding::default())
         .collect();
-    let mut selected_sbx_hosts: Vec<String> = s
-        .events
-        .iter()
-        .filter(|event| event.name() == "check.inputs-ready")
-        .filter(|event| {
-            event
-                .input
-                .binding
-                .check_id
-                .as_deref()
-                .is_some_and(|id| id.starts_with("sbx."))
-        })
-        .map(|event| {
-            let host = event
-                .input
-                .binding
-                .host_id
-                .as_deref()
-                .unwrap_or("selected-host");
-            let destination = event
-                .data_str("destination")
-                .unwrap_or("destination unavailable");
-            format!("{host}={destination}")
-        })
-        .collect();
-    let has_pinned_selection = s.events.iter().any(|e| e.name() == "attempt.pinned");
-    for event in s.events.iter().filter(|e| {
-        e.name() == "attempt.pinned" || (!has_pinned_selection && e.name() == "attempt.opened")
-    }) {
-        if let Some(hosts) = event
-            .input
-            .data
-            .get("selected_sbx_hosts")
-            .and_then(|v| v.as_array())
-        {
-            for h in hosts {
-                selected_sbx_hosts.push(format!(
-                    "{}={}",
-                    h["id"].as_str().unwrap_or("selected-host"),
-                    h["destination"].as_str().unwrap_or("this Mac")
-                ));
-            }
-        }
-    }
-    selected_sbx_hosts.sort();
-    selected_sbx_hosts.dedup();
+    let selected_sbx_hosts = super::legacy::selected_hosts(&s.events);
     let mut unacquired_jobs: Vec<String> = s
         .events
         .iter()
@@ -776,6 +737,7 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
     unacquired_jobs.sort();
     unacquired_jobs.dedup();
     SampleReport {
+        historical: s.cohort.requirement_set != REQUIREMENT_SET,
         sample_id: s.sample_id.clone(),
         attempt_ids: s.attempts.iter().map(|a| a.id.clone()).collect(),
         cohort: s.cohort.clone(),
@@ -944,8 +906,8 @@ fn stats(
             ),
         ));
     }
-    let measured = n >= MIN_PERCENTILE_SAMPLES;
-    if !measured {
+    let measured = n >= MIN_PERCENTILE_SAMPLES && (!rollup || cold >= MIN_COLD_SAMPLES);
+    if n < MIN_PERCENTILE_SAMPLES {
         reasons.push(Diagnostic::new(
             reason::INSUFFICIENT_SAMPLES,
             format!("{n} qualified sample(s); percentiles need {MIN_PERCENTILE_SAMPLES}"),
@@ -1085,14 +1047,21 @@ pub fn cohort_stats(samples: &[SampleReport]) -> Vec<CohortStats> {
 /// mixed/unknown-condition lineages stay in its denominators and misses.
 /// Its key carries `condition: mixed`; `contributing_cohorts` lists the
 /// strict cohorts it combines.
-pub fn selection_rollups(samples: &[SampleReport]) -> Vec<CohortStats> {
-    let mut groups: BTreeMap<(CohortKind, SbxSelection, String, String), Vec<&SampleReport>> =
-        BTreeMap::new();
+fn grouped_rollups(samples: &[SampleReport], historical: bool) -> Vec<CohortStats> {
+    let mut groups: BTreeMap<
+        (CohortKind, Option<SbxSelection>, String, String),
+        Vec<&SampleReport>,
+    > = BTreeMap::new();
     for s in samples {
-        if matches!(
-            s.cohort.selection,
-            SbxSelection::MacOnly | SbxSelection::LinuxSelected
-        ) {
+        if if historical {
+            s.cohort.requirement_set != REQUIREMENT_SET
+                && matches!(
+                    s.cohort.selection,
+                    Some(SbxSelection::MacOnly | SbxSelection::LinuxSelected)
+                )
+        } else {
+            s.cohort.requirement_set == REQUIREMENT_SET && s.cohort.selection.is_none()
+        } {
             groups
                 .entry((
                     s.cohort.kind,
@@ -1122,16 +1091,31 @@ pub fn selection_rollups(samples: &[SampleReport]) -> Vec<CohortStats> {
         .collect()
 }
 
+/// Aggregate current conditions without a selection axis.
+pub fn rollups(samples: &[SampleReport]) -> Vec<CohortStats> {
+    grouped_rollups(samples, false)
+}
+
+/// Read-only historical selection rollups.
+pub fn selection_rollups(samples: &[SampleReport]) -> Vec<CohortStats> {
+    grouped_rollups(samples, true)
+}
+
 pub fn analyze(ledger: &Ledger, options: &ValidationOptions) -> Analysis {
     let validation = validate(ledger, options);
     let samples: Vec<SampleReport> = validation.samples.iter().map(sample_report).collect();
     let mut cohorts = cohort_stats(&samples);
-    let mut rollups = selection_rollups(&samples);
+    let mut rollups = rollups(&samples);
+    let mut historical_rollups = selection_rollups(&samples);
     if !ledger.complete {
         // Unreadable inputs or an unclassifiable damaged ledger may hold
         // lineages (failures included) of any cohort: statistics of the
         // readable samples stand, but no acceptance target can PASS.
-        for c in cohorts.iter_mut().chain(rollups.iter_mut()) {
+        for c in cohorts
+            .iter_mut()
+            .chain(rollups.iter_mut())
+            .chain(historical_rollups.iter_mut())
+        {
             for target in [
                 &mut c.p95_target,
                 &mut c.failure_target,
@@ -1149,14 +1133,15 @@ pub fn analyze(ledger: &Ledger, options: &ValidationOptions) -> Analysis {
         }
     }
     Analysis {
-        schema: 1,
+        schema: REPORT_SCHEMA,
         input_files: ledger.paths.clone(),
         input_digest: ledger.input_digest.clone(),
         dataset_scope: "input-ledger-set".into(),
         dataset_complete: ledger.complete,
         diagnostics: validation.diagnostics,
         cohorts,
-        selection_rollups: rollups,
+        rollups,
+        historical_selection_rollups: historical_rollups,
         samples,
     }
 }
@@ -1358,13 +1343,14 @@ mod tests {
             },
         );
         SampleReport {
+            historical: true,
             sample_id: id.into(),
             attempt_ids: vec![],
             cohort: CohortKey {
                 kind,
-                selection: sel,
+                selection: Some(sel),
                 condition: cond,
-                requirement_set: REQUIREMENT_SET.into(),
+                requirement_set: "release-current-v3".into(),
                 environment_id: "e".into(),
             },
             attempts: vec![],
@@ -1516,7 +1502,9 @@ mod tests {
             .collect();
         let r = &selection_rollups(&warm)[0];
         assert_eq!(r.n, 12);
-        assert_eq!(r.p95_target, Acceptance::Pass);
+        assert_eq!(r.p95_target, Acceptance::Unmeasured);
+        assert_eq!(r.p50_ms, None);
+        assert_eq!(r.p95_ms, None);
         assert_eq!(r.overall, Acceptance::Unmeasured);
         assert!(r
             .reasons

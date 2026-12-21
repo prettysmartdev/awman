@@ -23,7 +23,6 @@ use awman::{
         agent::AgentEngine,
         agent_runtime::{
             AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-            ReadyAgentOptions, ResolvedAgentOptions,
         },
         auth::AuthEngine,
         container::{options::ResolvedContainerOptions, runtime::ImageMetadata, BuildRequest},
@@ -50,12 +49,8 @@ impl Runtime {
         Self {
             name: "recording",
             caps: Capabilities {
-                arbitrary_host_mounts: true,
-                kit_declarative: false,
-                has_image_store: true,
                 image_acquisition: ImageAcquisition::Build,
                 per_launch_vm_settings: false,
-                reports_resource_stats: false,
             },
             launches: Default::default(),
         }
@@ -107,14 +102,6 @@ impl AgentRuntimeEngine for Runtime {
     fn is_available(&self) -> bool {
         true
     }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: ReadyAgentOptions,
-        _: &mut dyn awman::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        panic!("unexpected ready")
-    }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(true)
     }
@@ -133,14 +120,14 @@ impl AgentRuntimeEngine for Runtime {
     fn build_image(&self, _: &BuildRequest, _: &mut dyn FnMut(&str)) -> Result<(), EngineError> {
         panic!("unexpected build")
     }
-    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
-        let ResolvedAgentOptions::Container(options) = options else {
-            panic!("unexpected sandbox")
-        };
+    fn build(
+        &self,
+        options: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         if let Some(view) = &options.project_workspace {
             options.validate_project_workspace(view)?;
         }
-        self.launches.lock().unwrap().push(*options);
+        self.launches.lock().unwrap().push(options);
         Err(EngineError::Other("captured project launch".into()))
     }
     fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
@@ -173,7 +160,6 @@ pub(super) fn engines(
     Engines {
         runtime: runtime.clone(),
         container_runtime: None,
-        sandbox_runtime: None,
         git_engine: Arc::new(GitEngine::with_env(env.clone())),
         overlay_engine: overlay.clone(),
         auth_engine: Arc::new(AuthEngine::with_paths(
@@ -780,9 +766,8 @@ async fn an_admitted_definition_snapshot_survives_an_edit_before_option_resoluti
         yolo_authorized: true,
         ..Default::default()
     };
-    let mode_flags = |resolved: awman::engine::agent_runtime::ResolvedAgentOptions| match resolved {
-        ResolvedAgentOptions::Container(options) => options.agent_mode_flags,
-        _ => panic!("container options expected"),
+    let mode_flags = |resolved: awman::engine::container::options::ResolvedContainerOptions| {
+        resolved.agent_mode_flags
     };
     let from_snapshot = || {
         engines.agent_engine.resolve_agent_options_for(

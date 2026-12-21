@@ -52,7 +52,6 @@ Named projects support Docker, Apple Containers and the builtin runtime on macOS
 ## Get started
 
 You'll need a project in a git repo, an account for your chosen agent(s), and a supported runtime such as Docker, Apple Containers, or the builtin microVM runtime: [supported runtimes](docs/11-runtimes.md).
-Experimental Docker Sandboxes cannot mount a [writable Git checkout](docs/11-runtimes.md#git-protection-by-runtime).
 
 ```sh
 curl -s https://prettysmart.dev/install/awman.sh | sh

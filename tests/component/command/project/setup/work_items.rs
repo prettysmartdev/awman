@@ -106,7 +106,7 @@ fn project_engines(
             project: format!("sha256:{}", "b".repeat(64)),
             agents: [("codex".into(), format!("sha256:{}", "a".repeat(64)))].into(),
         });
-    let runtime = Arc::new(Recorder::new_for_tests(true, false));
+    let runtime = Arc::new(Recorder::new_for_tests(false));
     let auth = AuthPathResolver::at_home(s.home());
     let overlay = Arc::new(OverlayEngine::with_auth_resolver(auth.clone()));
     let engines = Engines {
@@ -114,7 +114,6 @@ fn project_engines(
         container_runtime: Some(awman::engine::container::ContainerRuntime::docker_handle(
             f.env.clone(),
         )),
-        sandbox_runtime: None,
         git_engine: Arc::new(GitEngine::with_env(f.env.clone())),
         overlay_engine: overlay.clone(),
         auth_engine: Arc::new(AuthEngine::with_paths(

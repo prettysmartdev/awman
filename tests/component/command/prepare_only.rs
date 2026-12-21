@@ -22,7 +22,6 @@ use awman::engine::{
     agent::AgentEngine,
     agent_runtime::{
         execution::AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-        ResolvedAgentOptions,
     },
     auth::AuthEngine,
     error::EngineError,
@@ -80,14 +79,6 @@ impl AgentRuntimeEngine for Runtime {
         let _ = env;
         self.import_image_cancellable(request, sink, cancel)
     }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: awman::engine::agent_runtime::ReadyAgentOptions,
-        _: &mut dyn awman::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        unreachable!("a container runtime")
-    }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(self.images_present)
     }
@@ -134,7 +125,10 @@ impl AgentRuntimeEngine for Runtime {
     fn is_available(&self) -> bool {
         true
     }
-    fn build(&self, _: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+    fn build(
+        &self,
+        _: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         panic!("ready must never launch an agent container in these cases")
     }
     fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
@@ -203,12 +197,8 @@ fn fixture(name: &'static str, images_present: bool) -> Fixture {
     let env = session.env().clone();
     let runtime = Arc::new(Runtime {
         caps: Capabilities {
-            arbitrary_host_mounts: true,
-            kit_declarative: false,
-            has_image_store: true,
             image_acquisition: ImageAcquisition::Build,
             per_launch_vm_settings: false,
-            reports_resource_stats: false,
         },
         images_present,
         builds: Default::default(),
@@ -219,7 +209,6 @@ fn fixture(name: &'static str, images_present: bool) -> Fixture {
     let engines = Engines {
         runtime: runtime.clone(),
         container_runtime: None,
-        sandbox_runtime: None,
         git_engine: Arc::new(GitEngine::with_env(env.clone())),
         overlay_engine: overlay.clone(),
         auth_engine: Arc::new(AuthEngine::new(&session).unwrap()),

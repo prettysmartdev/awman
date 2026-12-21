@@ -14,9 +14,9 @@ use crate::data::oci_identity::ImageIdentity;
 use crate::data::session::Session;
 use crate::engine::agent_runtime::{
     AgentDetail, AgentHandle, AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities,
-    ImageImportRequest, ImportedImage, ReadyAgentOptions, ResolvedAgentOptions,
+    ImageImportRequest, ImportedImage,
 };
-use crate::engine::container::options::ContainerName;
+use crate::engine::container::options::{ContainerName, ResolvedContainerOptions};
 use crate::engine::error::EngineError;
 
 /// Name prefix of every container launched for `command_id`.
@@ -54,9 +54,9 @@ pub fn stop_command_containers(
     failure.map_or(Ok(stopped), Err)
 }
 
-/// Delegates to `inner`, naming each container-paradigm launch that has no
-/// explicit name after the command. Sandbox names are deterministic per
-/// worktree and are left alone.
+/// Delegates to `inner`, naming each launch that has no explicit name after
+/// the command, and measures whether `/awman/output` was really mounted:
+/// the entrypoint acknowledges a receipt only the mounted directory can hold.
 pub struct CommandOwnedRuntime {
     inner: Arc<dyn AgentRuntimeEngine>,
     prefix: String,
@@ -180,46 +180,36 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
         self.inner.availability()
     }
 
-    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+    fn build(
+        &self,
+        mut options: ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         // The terminal records the agent under the name it was resolved as
-        // (a custom agent keeps its own name). A container launch states it
-        // with `AgentIdentity`; without one the agent is unknown, never the
-        // executable it wraps. A sandbox launch's kit selector is that name.
+        // (a custom agent keeps its own name). A launch states it with
+        // `AgentIdentity`; without one the agent is unknown, never the
+        // executable it wraps.
         use crate::engine::container::options::ModelFlagForm;
         fn model_text(model: Option<&ModelFlagForm>) -> Option<String> {
             model.map(|m| match m {
                 ModelFlagForm::Argument(s) | ModelFlagForm::Shorthand(s) => s.clone(),
             })
         }
-        let (agent, model) = match &options {
-            ResolvedAgentOptions::Container(opts) => opts
-                .agent_identity
-                .clone()
-                .unwrap_or_else(|| (String::new(), model_text(opts.model.as_ref()))),
-            ResolvedAgentOptions::Sandbox(opts) => {
-                (opts.agent_id.clone(), model_text(opts.model.as_ref()))
-            }
-        };
-        let options = match options {
-            ResolvedAgentOptions::Container(mut container)
-                if container.name.is_none()
-                    && self.owner.as_ref().is_some_and(|o| {
-                        matches!(o.owner, crate::data::terminal::TerminalOwner::Command(_))
-                    }) =>
-            {
-                let n = self.launches.fetch_add(1, Ordering::Relaxed);
-                // Unique across re-runs of the same command, whose earlier
-                // (stopped) containers may still hold a name.
-                let unique = &uuid::Uuid::new_v4().simple().to_string()[..8];
-                container.name = Some(ContainerName::new(format!("{}{n}-{unique}", self.prefix)));
-                ResolvedAgentOptions::Container(container)
-            }
-            other => other,
-        };
-        let mut options = options;
-        if let (Some(writer), ResolvedAgentOptions::Container(options)) =
-            (&self.output_writer, &mut options)
+        let (agent, model) = options
+            .agent_identity
+            .clone()
+            .unwrap_or_else(|| (String::new(), model_text(options.model.as_ref())));
+        if options.name.is_none()
+            && self.owner.as_ref().is_some_and(|o| {
+                matches!(o.owner, crate::data::terminal::TerminalOwner::Command(_))
+            })
         {
+            let n = self.launches.fetch_add(1, Ordering::Relaxed);
+            // Unique across re-runs of the same command, whose earlier
+            // (stopped) containers may still hold a name.
+            let unique = &uuid::Uuid::new_v4().simple().to_string()[..8];
+            options.name = Some(ContainerName::new(format!("{}{n}-{unique}", self.prefix)));
+        }
+        if let Some(writer) = &self.output_writer {
             let expected = writer.output_dir();
             let mounted = options.overlays.iter().any(|overlay| {
                 overlay.container_path
@@ -315,15 +305,6 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
         self.inner.remove_agent(id)
     }
 
-    fn ready_agent(
-        &self,
-        agent: &str,
-        opts: ReadyAgentOptions,
-        sink: &mut dyn crate::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        self.inner.ready_agent(agent, opts, sink)
-    }
-
     fn image_exists(&self, tag: &str) -> Result<bool, EngineError> {
         self.inner.image_exists(tag)
     }
@@ -373,5 +354,362 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
 
     fn image_matches_source(&self, request: &ImageImportRequest) -> Result<bool, EngineError> {
         self.inner.image_matches_source(request)
+    }
+}
+
+#[cfg(test)]
+mod measurement_tests {
+    //! What a launch reports is measured, never inferred from the runtime.
+    //! `outputs_mounted`: only a guest that sees the command's own output
+    //! directory at `/awman/output` can acknowledge the receipt. Resource
+    //! metrics: a stopped agent or a failed probe reports them as
+    //! unavailable, never as zero.
+    use super::*;
+    use crate::data::fs::api_command_log::CommandStateWriter;
+    use crate::data::fs::ApiPaths;
+    use crate::engine::agent_runtime::{AgentStats, ImageAcquisition};
+    use crate::engine::container::options::{Entrypoint, OverlayPermission, OverlaySpec};
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static CAPS: Capabilities = Capabilities {
+        image_acquisition: ImageAcquisition::Build,
+        per_launch_vm_settings: false,
+    };
+
+    /// Records each launch's entrypoint and fails before starting anything.
+    #[derive(Default)]
+    struct Recorder {
+        entrypoints: Mutex<Vec<Vec<String>>>,
+        running: Vec<AgentHandle>,
+        stopped: Vec<AgentHandle>,
+        /// `Some` answers every stats probe; `None` fails it.
+        stats: Option<AgentStats>,
+        stats_probes: Mutex<Vec<String>>,
+    }
+    impl AgentRuntimeEngine for Recorder {
+        fn remove_agent_checked(&self, _: &AgentHandle, _: &str) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn import_image_in(
+            &self,
+            request: &ImageImportRequest,
+            _: &crate::data::config::env::EnvSnapshot,
+            sink: &mut dyn crate::data::message::UserMessageSink,
+            cancel: &crate::engine::oci::CancelToken,
+        ) -> Result<ImportedImage, EngineError> {
+            self.import_image_cancellable(request, sink, cancel)
+        }
+        fn runtime_name(&self) -> &'static str {
+            "docker"
+        }
+        fn display_name(&self) -> &'static str {
+            "Docker"
+        }
+        fn capabilities(&self) -> &Capabilities {
+            &CAPS
+        }
+        fn protected_git_view(&self) -> bool {
+            true
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn probe_agent_cli_version(
+            &self,
+            _: &str,
+            _: &crate::engine::agent::definition::CliMajorRequirement,
+        ) -> crate::engine::container::agent_version::CliVersionStatus {
+            crate::engine::container::agent_version::CliVersionStatus::Unknown {
+                reason: "test".into(),
+            }
+        }
+        fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
+            Ok(true)
+        }
+        fn inspect_image(
+            &self,
+            _: &str,
+        ) -> Result<Option<crate::engine::container::runtime::ImageMetadata>, EngineError> {
+            Ok(None)
+        }
+        fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
+            Ok(None)
+        }
+        fn build_image(
+            &self,
+            _: &crate::engine::container::BuildRequest,
+            _: &mut dyn FnMut(&str),
+        ) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn build(
+            &self,
+            options: ResolvedContainerOptions,
+        ) -> Result<Box<dyn AgentInstance>, EngineError> {
+            self.entrypoints
+                .lock()
+                .unwrap()
+                .push(options.entrypoint.map(|e| e.0).unwrap_or_default());
+            Err(EngineError::Other("pre-launch failure".into()))
+        }
+        fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
+            Ok(vec![])
+        }
+        fn list_running_all(&self) -> Result<Vec<AgentHandle>, EngineError> {
+            Ok(self.running.clone())
+        }
+        fn list_stopped(&self) -> Result<Vec<AgentHandle>, EngineError> {
+            Ok(self.stopped.clone())
+        }
+        fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+            Ok(vec![])
+        }
+        fn stats(&self, handle: &AgentHandle) -> Result<AgentStats, EngineError> {
+            self.stats_probes.lock().unwrap().push(handle.id.clone());
+            self.stats
+                .clone()
+                .ok_or_else(|| EngineError::Other("stats probe failed".into()))
+        }
+        fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+            Ok(())
+        }
+        fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
+            Err(EngineError::Other("no attach".into()))
+        }
+    }
+
+    struct Case {
+        sandbox: awman_test_support::TestSandbox,
+        writer: CommandStateWriter,
+        recorder: Arc<Recorder>,
+        runtime: CommandOwnedRuntime,
+    }
+
+    fn case(id: &'static str, create_output_dir: bool) -> Case {
+        let sandbox =
+            awman_test_support::TestSandbox::for_test(awman_test_support::TestCase::component(id));
+        let writer =
+            CommandStateWriter::new(ApiPaths::from_root(sandbox.root().join("api")), "s1", "c1");
+        if create_output_dir {
+            std::fs::create_dir_all(writer.output_dir()).unwrap();
+        }
+        let recorder = Arc::new(Recorder::default());
+        let runtime =
+            CommandOwnedRuntime::new(recorder.clone(), "c1").with_output_writer(writer.clone());
+        Case {
+            sandbox,
+            writer,
+            recorder,
+            runtime,
+        }
+    }
+
+    fn launch(case: &Case, overlays: Vec<OverlaySpec>) {
+        let options = ResolvedContainerOptions {
+            entrypoint: Some(Entrypoint(vec!["agent".into()])),
+            overlays,
+            ..Default::default()
+        };
+        assert!(case.runtime.build(options).is_err());
+    }
+
+    fn output_overlay(host: &Path, permission: OverlayPermission) -> OverlaySpec {
+        OverlaySpec {
+            host_path: host.to_path_buf(),
+            container_path: PathBuf::from(crate::data::fs::command_outputs::OUTPUT_MOUNT_PATH),
+            permission,
+        }
+    }
+
+    fn entrypoint(case: &Case) -> Vec<String> {
+        case.recorder.entrypoints.lock().unwrap()[0].clone()
+    }
+
+    #[test]
+    fn a_mounted_output_dir_is_reported_only_once_the_guest_acknowledges_it() {
+        let case = case(
+            "command::commands::api_server::owned_runtime::measurement_tests::a_mounted_output_dir_is_reported_only_once_the_guest_acknowledges_it",
+            true,
+        );
+        launch(
+            &case,
+            vec![output_overlay(
+                &case.writer.output_dir(),
+                OverlayPermission::ReadWrite,
+            )],
+        );
+        let argv = entrypoint(&case);
+        assert_eq!(argv[..3], ["/bin/sh", "-c", argv[2].as_str()]);
+        assert_eq!(argv.last().map(String::as_str), Some("agent"));
+        // The launch failed before the agent started: nothing acknowledged
+        // the receipt, so the mount is not claimed.
+        assert_eq!(
+            case.writer.result_contributions().outputs_mounted,
+            Some(false)
+        );
+        // The guest writes the receipt it sees under `/awman/output`.
+        let guest = PathBuf::from(&argv[4]);
+        assert!(guest.starts_with(crate::data::fs::command_outputs::OUTPUT_MOUNT_PATH));
+        let host = case.writer.output_dir().join(guest.file_name().unwrap());
+        std::fs::write(host, "1").unwrap();
+        assert_eq!(
+            case.writer.result_contributions().outputs_mounted,
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn an_absent_or_unmounted_output_dir_is_reported_unmounted_and_the_agent_is_unwrapped() {
+        // The directory exists but the launch does not mount it.
+        const ID: &str = "command::commands::api_server::owned_runtime::measurement_tests::an_absent_or_unmounted_output_dir_is_reported_unmounted_and_the_agent_is_unwrapped";
+        let unmounted = case(ID, true);
+        launch(&unmounted, vec![]);
+        // The directory is absent on the host: no bind can deliver it.
+        let absent = case(ID, false);
+        launch(
+            &absent,
+            vec![output_overlay(
+                &absent.writer.output_dir(),
+                OverlayPermission::ReadWrite,
+            )],
+        );
+        // Mounted read-only, or another directory at the guest path.
+        let read_only = case(ID, true);
+        launch(
+            &read_only,
+            vec![output_overlay(
+                &read_only.writer.output_dir(),
+                OverlayPermission::ReadOnly,
+            )],
+        );
+        let elsewhere = case(ID, true);
+        let other = elsewhere.sandbox.root().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        launch(
+            &elsewhere,
+            vec![output_overlay(&other, OverlayPermission::ReadWrite)],
+        );
+        for case in [&unmounted, &absent, &read_only, &elsewhere] {
+            assert_eq!(entrypoint(case), ["agent"]);
+            assert_eq!(
+                case.writer.result_contributions().outputs_mounted,
+                Some(false)
+            );
+        }
+        let no_entrypoint = case(ID, true);
+        assert!(no_entrypoint
+            .runtime
+            .build(ResolvedContainerOptions {
+                overlays: vec![output_overlay(
+                    &no_entrypoint.writer.output_dir(),
+                    OverlayPermission::ReadWrite
+                )],
+                ..Default::default()
+            })
+            .is_err());
+        assert!(entrypoint(&no_entrypoint).is_empty());
+        assert_eq!(
+            no_entrypoint.writer.finish_output_mounts().outputs_mounted,
+            Some(false)
+        );
+        assert_eq!(
+            crate::data::fs::command_outputs::summarize_output_dir(
+                &no_entrypoint.writer.output_dir()
+            )
+            .files,
+            0
+        );
+    }
+    fn handle(id: &str) -> AgentHandle {
+        AgentHandle {
+            id: id.into(),
+            image_tag: "awman-claude:latest".into(),
+            name: format!("awman-{id}"),
+            started_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn a_stopped_agent_or_a_failed_probe_reports_metrics_as_unavailable_never_zero() {
+        let running = handle("running");
+        let stopped = handle("stopped");
+        let failing = Recorder {
+            running: vec![running.clone()],
+            stopped: vec![stopped.clone()],
+            ..Default::default()
+        };
+        // A failed probe on a running agent: unavailable, not zero.
+        let detail = failing.inspect(&running).unwrap();
+        assert!(detail.running);
+        assert_eq!((detail.cpu_percent, detail.memory_mb), (None, None));
+        // A stopped agent is never probed and reports nothing.
+        let detail = failing.inspect(&stopped).unwrap();
+        assert!(!detail.running);
+        assert_eq!((detail.cpu_percent, detail.memory_mb), (None, None));
+        assert_eq!(*failing.stats_probes.lock().unwrap(), ["running"]);
+        // A probe that answers is reported as measured, including a real zero.
+        let measured = Recorder {
+            running: vec![running.clone()],
+            stats: Some(AgentStats {
+                name: running.name.clone(),
+                cpu_percent: 0.0,
+                memory_mb: 12.5,
+            }),
+            ..Default::default()
+        };
+        let detail = measured.inspect(&running).unwrap();
+        assert_eq!(
+            (detail.cpu_percent, detail.memory_mb),
+            (Some(0.0), Some(12.5))
+        );
+    }
+
+    #[test]
+    fn completed_launch_receipts_never_become_user_outputs() {
+        const ID: &str = "command::commands::api_server::owned_runtime::measurement_tests::completed_launch_receipts_never_become_user_outputs";
+        for acknowledged in [false, true] {
+            let case = case(ID, true);
+            launch(
+                &case,
+                vec![output_overlay(
+                    &case.writer.output_dir(),
+                    OverlayPermission::ReadWrite,
+                )],
+            );
+            let argv = entrypoint(&case);
+            let receipt = case
+                .writer
+                .output_dir()
+                .join(Path::new(&argv[4]).file_name().unwrap());
+            if acknowledged {
+                std::fs::write(&receipt, "1").unwrap();
+                std::fs::write(case.writer.output_dir().join("answer.json"), "{}").unwrap();
+            }
+            let result = case.writer.finish_output_mounts();
+            assert_eq!(result.outputs_mounted, Some(acknowledged));
+            assert!(!receipt.exists());
+            assert_eq!(
+                case.writer.result_contributions().outputs_mounted,
+                Some(acknowledged)
+            );
+            assert_eq!(
+                case.writer.finish_output_mounts().outputs_mounted,
+                Some(acknowledged)
+            );
+            let summary =
+                crate::data::fs::command_outputs::summarize_output_dir(&case.writer.output_dir());
+            assert_eq!(summary.files, u64::from(acknowledged));
+            assert!(!summary.incomplete);
+            let listing = crate::data::fs::command_outputs::list_output_dir(
+                &case.writer.output_dir(),
+                &Default::default(),
+            )
+            .unwrap();
+            assert_eq!(listing.files.len(), usize::from(acknowledged));
+            if acknowledged {
+                assert_eq!(listing.files[0].path, "answer.json");
+            }
+        }
     }
 }

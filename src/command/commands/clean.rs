@@ -363,17 +363,13 @@ impl CleanCommand {
     ) {
         // ─── Categories 1 & 4: containers and images ─────────────────────────
         //
-        // Gated on the capability, not on which runtime handle happens to be
-        // `Some` (F-40). Listing and removing stopped containers and dangling
-        // images are container-paradigm operations the cross-paradigm trait
-        // deliberately does not carry, so the typed handle is still what does
-        // the work — `has_image_store` is what decides whether a runtime has
-        // anything of this kind to reclaim at all.
-        let image_store = if self.engines.runtime.capabilities().has_image_store {
-            self.engines.container_runtime.as_ref()
-        } else {
-            None
-        };
+        // Listing and removing stopped containers and dangling images are
+        // operations the runtime trait deliberately does not carry, so the
+        // typed `ContainerRuntime` handle does the work. Every backend keeps
+        // an image store. Only awman's own runtime is inspected: retired
+        // runtimes (Docker Sandboxes) are never discovered or deleted here,
+        // so an old sandbox and any unexported files in it stay untouched.
+        let image_store = self.engines.container_runtime.as_ref();
         match image_store {
             Some(runtime) if runtime.is_available() => {
                 summary.docker_available = true;

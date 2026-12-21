@@ -795,6 +795,9 @@ impl Session {
         // invoker's: a branch checkout must not redirect where drafts are
         // published or which tracker a step's references resolve against.
         layers.repo.work_items = invoker_layers.repo.work_items.clone();
+        // Workspace exclusions are the invoker's too (design.md, Workspace
+        // exclusions): a checkout cannot add or drop the rules it runs under.
+        layers.repo.workspace = invoker_layers.repo.workspace.clone();
         layers.global = invoker_layers.global.clone();
         layers.project = invoker_layers.project.clone();
         layers.mounted_repos = invoker_layers.mounted_repos.clone();

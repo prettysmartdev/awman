@@ -12,26 +12,14 @@ use crate::release::{
     util::{private_dir, valid_ssh_destination, valid_version},
     world::World,
 };
-use std::collections::BTreeMap;
 pub struct DoctorOptions {
     pub version: Option<String>,
     pub linux_host: Option<String>,
     pub rehearse: bool,
     pub exercise: bool,
-    pub repair: bool,
     pub canonical_repo: Option<String>,
 }
-pub fn validate(exercise: bool, repair: bool) -> Step {
-    if repair && !exercise {
-        return Err(Stop::new(
-            "usage",
-            "REPAIR=1 requires EXERCISE=1 (--repair requires --exercise)",
-        ));
-    }
-    Ok(())
-}
 pub fn run(w: &World, root: &StateRoot, opts: &DoctorOptions) -> Step {
-    validate(opts.exercise, opts.repair)?;
     let repo = w.forge.repo()?;
     if opts
         .canonical_repo
@@ -72,28 +60,21 @@ pub fn run(w: &World, root: &StateRoot, opts: &DoctorOptions) -> Step {
             "LINUX_HOST must be a plain SSH destination",
         ));
     }
-    let selection = crate::release::runtime_smoke::selection(opts.linux_host.as_deref())?;
     let scratch = root.root.join("doctor");
     private_dir(&scratch)?;
     let src = w.source.checkout(&head.commit, &scratch.join("src"))?;
     let result = (|| {
         let (plan, sha) = Plan::parse(&w.tools.release_plan(&src)?)?;
-        crate::release::runtime_smoke::selection_in_plan(&plan, &selection, &head.commit)?;
         let remaining = Remaining {
             phases: crate::release::journal::PHASES.iter().copied().collect(),
             natives: plan.native.iter().map(|n| n.id.as_str()).collect(),
         };
-        let records = BTreeMap::new();
         let mut command = format!("make release-doctor VERSION={version}");
-        // A saved KVM/Docker host must never become an explicit SBX selection.
         if let Some(host) = &opts.linux_host {
             command.push_str(&format!(" LINUX_HOST={host}"));
         }
         if opts.exercise {
             command.push_str(" EXERCISE=1");
-        }
-        if opts.repair {
-            command.push_str(" REPAIR=1");
         }
         if opts.rehearse {
             command.push_str(" REHEARSE=1");
@@ -101,9 +82,7 @@ pub fn run(w: &World, root: &StateRoot, opts: &DoctorOptions) -> Step {
         let report = run_checks(
             w,
             &Request {
-                mode: if opts.repair {
-                    Mode::ExerciseRepair
-                } else if opts.exercise {
+                mode: if opts.exercise {
                     Mode::Exercise
                 } else {
                     Mode::Inspect
@@ -112,8 +91,6 @@ pub fn run(w: &World, root: &StateRoot, opts: &DoctorOptions) -> Step {
                 scope: Scope {
                     plan: &plan,
                     remaining: &remaining,
-                    selection: &selection,
-                    sbx_records: &records,
                     linux_host: linux.as_deref(),
                     rehearsal: opts.rehearse,
                 },
@@ -129,7 +106,6 @@ pub fn run(w: &World, root: &StateRoot, opts: &DoctorOptions) -> Step {
                     .exercise
                     .then(|| root.root.join("readiness-cache.json"))
                     .as_deref(),
-                state_root: opts.repair.then_some(root.root.as_path()),
                 command: &command,
                 recorder: None,
             },
@@ -162,7 +138,6 @@ mod tests {
                 linux_host: Some("build@selected".into()),
                 rehearse: false,
                 exercise: false,
-                repair: false,
                 canonical_repo: None,
             },
         )
@@ -176,12 +151,5 @@ mod tests {
         assert!(report.checks.iter().all(|c| c.ownership.is_none()));
         assert!(!root.root.join("doctor/src").exists());
         s.finish();
-    }
-    #[test]
-    fn repair_requires_explicit_exercise() {
-        assert_eq!(super::validate(false, true).unwrap_err().code, "usage");
-        assert!(super::validate(false, false).is_ok());
-        assert!(super::validate(true, false).is_ok());
-        assert!(super::validate(true, true).is_ok());
     }
 }

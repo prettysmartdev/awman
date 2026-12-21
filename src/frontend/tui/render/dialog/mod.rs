@@ -90,6 +90,11 @@ pub(super) fn render_dialog(dialog: &dialogs::Dialog, area: Rect, frame: &mut Fr
     }
 }
 
+/// The `FatalError` modal's presentation, for a frame with no app behind it.
+pub(super) fn render_fatal(title: &str, body: &str, area: Rect, frame: &mut Frame) {
+    misc::render_fatal_error(title, body, area, frame)
+}
+
 mod host_settings;
 pub(super) mod input;
 mod misc;

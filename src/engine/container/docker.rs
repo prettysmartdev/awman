@@ -229,6 +229,8 @@ impl ContainerBackend for DockerBackend {
         }
         options.validate_read_only_workspace()?;
         options.require_protected_git_view(self.protected_git_view(), self.name())?;
+        self.capabilities()
+            .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         let cli = options
             .host_env
             .as_ref()
@@ -515,6 +517,8 @@ impl ContainerBackend for DockerBackend {
             options.host_env = self.env.clone();
         }
         options.require_protected_git_view(self.protected_git_view(), self.name())?;
+        self.capabilities()
+            .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         background::default_start_project_background(self.cli(), options)
     }
 
@@ -640,7 +644,8 @@ fn verify_attach_git_protection(
             subject: handle.name.clone(),
             checkout: "/workspace".into(),
         })?;
-    validate_attach_git_protection(&value, &handle.name, &cli.snapshot())
+    validate_attach_git_protection(&value, &handle.name, &cli.snapshot())?;
+    super::exclusion_mounts::validate_attach(&value, &handle.name)
 }
 
 /// Validate Docker inspection data through the same Git plan and final-union
@@ -1253,6 +1258,15 @@ pub(super) fn build_run_argv(
         args.push(format!("{key}={value}"));
     }
 
+    // Workspace exclusions (WI 0177): the plan identity and the excluded
+    // directories, so reuse and attach can tell what this container enforces.
+    // Nothing is emitted without rules.
+    let exclusions = super::exclusion_mounts::render(options)?;
+    for (key, value) in &exclusions.labels {
+        args.push("--label".into());
+        args.push(format!("{key}={value}"));
+    }
+
     // Working dir.
     if let Some(wd) = &options.working_dir {
         args.push("-w".into());
@@ -1274,9 +1288,17 @@ pub(super) fn build_run_argv(
     // inside the agent's settings directory must not be hidden by that
     // directory's later mount. Docker sorts by destination itself; the Apple
     // runtime mounts in argv order.
+    //
+    // An excluded directory is replaced after the bind that owns it and
+    // before any granted mount inside it: bind, private tmpfs, then the
+    // grant. The tmpfs is created empty by the runtime for this container
+    // only; no host path is named, so nothing is copied in or written back.
     let mut overlays: Vec<_> = options.overlays.iter().collect();
     overlays.sort_by(|a, b| a.container_path.cmp(&b.container_path));
-    for overlay in overlays {
+    let (inside, outside): (Vec<_>, Vec<_>) = overlays
+        .into_iter()
+        .partition(|overlay| exclusions.is_inside(&overlay.container_path));
+    let bind = |args: &mut Vec<String>, overlay: &OverlaySpec| {
         args.push("-v".into());
         let suffix = match overlay.permission {
             crate::engine::container::options::OverlayPermission::ReadOnly => ":ro",
@@ -1288,6 +1310,16 @@ pub(super) fn build_run_argv(
             overlay.container_path.display(),
             suffix,
         ));
+    };
+    for overlay in outside {
+        bind(&mut args, overlay);
+    }
+    for mount in &exclusions.tmpfs {
+        args.push("--tmpfs".into());
+        args.push(mount.clone());
+    }
+    for overlay in inside {
+        bind(&mut args, overlay);
     }
 
     // Env passthrough — only emit when the variable resolves on the host. Like
@@ -1424,8 +1456,9 @@ fn parse_stats_line(line: &str, fallback_name: &str) -> Result<AgentStats, Engin
     } else {
         parts[0].to_string()
     };
-    let cpu_percent = parse_cpu_percent(parts[1]);
-    let memory_mb = parse_memory_mb(parts[2]);
+    let invalid = || EngineError::Container(format!("unparseable docker stats line: {line:?}"));
+    let cpu_percent = parse_cpu_percent(parts[1]).ok_or_else(invalid)?;
+    let memory_mb = parse_memory_mb(parts[2]).ok_or_else(invalid)?;
     Ok(AgentStats {
         name,
         cpu_percent,
@@ -1433,24 +1466,64 @@ fn parse_stats_line(line: &str, fallback_name: &str) -> Result<AgentStats, Engin
     })
 }
 
-fn parse_cpu_percent(s: &str) -> f64 {
-    s.trim().trim_end_matches('%').parse::<f64>().unwrap_or(0.0)
+fn parse_cpu_percent(s: &str) -> Option<f64> {
+    let value = s.trim().trim_end_matches('%').parse::<f64>().ok()?;
+    (value.is_finite() && value >= 0.0).then_some(value)
 }
 
-fn parse_memory_mb(s: &str) -> f64 {
+fn parse_memory_mb(s: &str) -> Option<f64> {
     let raw = s.split('/').next().unwrap_or("").trim();
     let (num_str, unit) = raw
         .find(|c: char| c.is_alphabetic())
         .map(|i| raw.split_at(i))
         .unwrap_or((raw, ""));
-    let n: f64 = num_str.trim().parse().unwrap_or(0.0);
-    match unit.trim().to_ascii_uppercase().as_str() {
+    let n: f64 = num_str.trim().parse().ok()?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    let value = match unit.trim().to_ascii_uppercase().as_str() {
         "B" => n / 1_048_576.0,
         "KB" | "KIB" => n / 1024.0,
         "MB" | "MIB" => n,
         "GB" | "GIB" => n * 1024.0,
         "TB" | "TIB" => n * 1024.0 * 1024.0,
-        _ => n,
+        _ => return None,
+    };
+    value.is_finite().then_some(value)
+}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_metrics_are_not_reported_as_measured_zero() {
+        let handle = AgentHandle {
+            id: "c1".into(),
+            name: "awman-test".into(),
+            image_tag: "test".into(),
+            started_at: chrono::Utc::now(),
+        };
+        for line in [
+            "awman-test|--|--",
+            "awman-test||0B / 0B",
+            "awman-test|NaN%|0B / 0B",
+            "awman-test|inf%|0B / 0B",
+            "awman-test|-1%|0B / 0B",
+            "awman-test|0%|-1MiB / 1GiB",
+            "awman-test|0%|1unknown / 1GiB",
+            "awman-test|0%| / 1GiB",
+        ] {
+            let stats = parse_stats_line(line, &handle.name);
+            assert!(stats.is_err(), "{line}: {stats:?}");
+            let detail = crate::engine::agent_runtime::execution::default_detail(&handle, stats);
+            assert_eq!((detail.cpu_percent, detail.memory_mb), (None, None));
+        }
+        let zero = parse_stats_line("awman-test|0.0%|0B / 0B", "fallback").unwrap();
+        assert_eq!((zero.cpu_percent, zero.memory_mb), (0.0, 0.0));
+        let measured = parse_stats_line("|2.31%|123MiB / 4GiB", "fallback").unwrap();
+        assert_eq!(measured.name, "fallback");
+        assert_eq!((measured.cpu_percent, measured.memory_mb), (2.31, 123.0));
     }
 }
 

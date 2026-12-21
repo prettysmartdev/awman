@@ -114,13 +114,18 @@ pub(crate) fn render_fatal_error(title: &str, body: &str, area: Rect, frame: &mu
     let height = (body_lines + 6).min(area.height.saturating_sub(2)).max(8);
     let dialog_area = dialogs::centered_fixed(width, height, area);
     let inner = dialogs::render_dialog_frame(title, Color::Red, dialog_area, frame);
-    let mut lines: Vec<Line> = body.lines().map(Line::from).collect();
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "  [Enter] quit",
-        Style::default().fg(Color::DarkGray),
-    )));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    // Keep the acknowledgement visible even when a long path or error chain
+    // fills the body. A clipped body must never hide how to leave the modal.
+    let [body_area, hint_area] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), body_area);
+    frame.render_widget(
+        Paragraph::new(Span::styled(
+            "  [Enter] quit",
+            Style::default().fg(Color::DarkGray),
+        )),
+        hint_area,
+    );
 }
 
 pub(crate) fn render_notice(title: &str, body: &str, area: Rect, frame: &mut Frame) {

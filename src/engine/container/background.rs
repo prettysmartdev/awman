@@ -456,5 +456,13 @@ pub(super) fn default_start_project_background(
             "background launch returned no container id".into(),
         ));
     }
+    // An excluded directory deleted between the recheck above and the
+    // runtime's mount would have been recreated on the host as the mount
+    // point. Compare again now that the mounts exist: a changed target ends
+    // this container. Nothing in the checkout is removed.
+    if let Err(error) = super::exclusion_mounts::verify_sources(&options.workspace_exclusions) {
+        default_stop_and_remove(cli, &id);
+        return Err(error);
+    }
     Ok(id)
 }

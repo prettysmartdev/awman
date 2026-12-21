@@ -1,5 +1,5 @@
 //! `*-fake-cli`: the one helper executable tests install under another name
-//! (`docker`, `container`, `sbx`, `gh`, `git`, `cargo`, …) inside a test
+//! (`docker`, `container`, `gh`, `git`, `cargo`, …) inside a test
 //! sandbox's `bin/` directory. FakeCli protocol v1 (WI 0144 design 6.2).
 //!
 //! This file must use only `std`. It is compiled as a `[[bin]]` target of

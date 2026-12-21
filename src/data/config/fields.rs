@@ -172,7 +172,6 @@ pub const RESERVED_ENV: &[&str] = &[
     "AWMAN_TEST_ISOLATION",
     "AWMAN_TEST_DOCKER",
     "AWMAN_TEST_APPLE_CONTAINER",
-    "AWMAN_TEST_SBX",
     "AWMAN_TEST_BUILTIN",
     "AWMAN_TEST_LINEAR_API_URL",
 ];
@@ -384,11 +383,11 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     // runtime
     row(
         "runtime.kind",
-        ValueKind::Enum(&["docker", "apple", "sbx", "builtin"]),
+        ValueKind::Enum(&["docker", "apple", "builtin"]),
         "\"docker\"",
         Global,
         false,
-        "Agent runtime; `sbx` and `builtin` are experimental.",
+        "Agent runtime; `builtin` is experimental.",
     ),
     row(
         "runtime.baseImage",
@@ -733,6 +732,28 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
             Task,
             true,
             "Instructions the dynamic-workflow leader follows; layers add (at most 50).",
+        )
+    },
+    ConfigKey {
+        merge: Merge::Concat,
+        ..row(
+            "workspace.excludedDirs",
+            StringList,
+            "[]",
+            Repo,
+            false,
+            "Mount-root-relative directories hidden from the agent's live workspace view; layers add, none removes.",
+        )
+    },
+    ConfigKey {
+        merge: Merge::Concat,
+        ..row(
+            "workspace.excludedFiles",
+            StringList,
+            "[]",
+            Repo,
+            false,
+            "Mount-root-relative files hidden from the agent's live workspace view; layers add, none removes.",
         )
     },
     // worktree
@@ -1218,7 +1239,7 @@ pub const MOVED_KEYS: &[(&str, &str, Option<&str>)] = &[
     (
         "runtime",
         "runtime.kind",
-        Some("\"docker\" | \"apple\" | \"sbx\" | \"builtin\""),
+        Some("\"docker\" | \"apple\" | \"builtin\""),
     ),
     ("baseImage", "runtime.baseImage", None),
     ("dockerfile", "runtime.dockerfile", None),
@@ -1412,6 +1433,16 @@ pub enum KeyError {
     DuplicateName { a: String, b: String },
     #[error("`{path}` is an object; edit it in the config file")]
     ObjectNotSettable { path: String },
+    /// `runtime.kind` names the removed Docker Sandboxes runtime (either
+    /// spelling). Typed, so startup can present it as a removal (a fatal TUI
+    /// modal) rather than as a generic invalid value. `env_var` names the
+    /// environment variable it came from, which must be cleared.
+    #[error("{}", super::runtime::retired_runtime_message(.path, .value, .env_var.as_deref()))]
+    RetiredRuntime {
+        path: String,
+        value: String,
+        env_var: Option<String>,
+    },
 }
 
 impl KeyError {
@@ -1752,11 +1783,23 @@ pub fn parse_input(key: &ConfigKey, raw: &str) -> Result<Value, KeyError> {
         ValueKind::String | ValueKind::Enum(_) | ValueKind::Duration | ValueKind::Size => {
             Value::String(trimmed.to_string())
         }
-        ValueKind::StringList => Value::Array(
-            split_list(trimmed)
-                .map(|s| Value::String(s.to_string()))
-                .collect(),
-        ),
+        ValueKind::StringList => {
+            // An empty item between commas is a typo, not "nothing": the
+            // exclusion keys refuse it instead of silently dropping it.
+            if super::workspace::is_exclusion_key(key.path)
+                && !trimmed.is_empty()
+                && trimmed.split(',').any(|item| item.trim().is_empty())
+            {
+                return Err(invalid(format!(
+                    "empty entry in {trimmed:?}; remove the extra comma"
+                )));
+            }
+            Value::Array(
+                split_list(trimmed)
+                    .map(|s| Value::String(s.to_string()))
+                    .collect(),
+            )
+        }
         ValueKind::IntList => Value::Array(
             split_list(trimmed)
                 .map(|s| {
@@ -1918,6 +1961,15 @@ pub fn validate_value(key: &ConfigKey, value: &Value) -> Result<(), KeyError> {
         ValueKind::Enum(values) => {
             let s = value.as_str().unwrap_or_default();
             if !values.contains(&s) {
+                // Both spellings of the removed Docker Sandboxes runtime are
+                // refused with the removal message, never a generic list.
+                if key.path == "runtime.kind" && super::runtime::is_retired_runtime(s) {
+                    return Err(KeyError::RetiredRuntime {
+                        path: key.path.to_string(),
+                        value: s.trim().to_string(),
+                        env_var: None,
+                    });
+                }
                 let hint = if key.path == "runtime.kind" {
                     super::runtime::RuntimeSelection::hint_for(s)
                         .map(|hint| format!("; {hint}"))
@@ -1964,6 +2016,9 @@ pub fn validate_value(key: &ConfigKey, value: &Value) -> Result<(), KeyError> {
                         "workServers.*.allowSkills" => {
                             super::work_servers::validate_allow_skill_entry(s).is_ok()
                         }
+                        "workspace.excludedDirs" | "workspace.excludedFiles" => {
+                            super::workspace::WorkspaceRelativePath::parse(s).is_ok()
+                        }
                         _ => true,
                     }
                 })
@@ -1980,9 +2035,23 @@ pub fn validate_value(key: &ConfigKey, value: &Value) -> Result<(), KeyError> {
                     "workServers.*.allowSkills" => {
                         "a list of skill names such as planner or library/planner"
                     }
+                    "workspace.excludedDirs" | "workspace.excludedFiles" => {
+                        "a list of literal mount-root-relative paths (no absolute paths, `..`, backslashes, `//`, globs, `:`, `,` or `.git`)"
+                    }
                     _ => "a list of strings",
                 };
-                return Err(invalid(format!("expected {expected}, got {shown}")));
+                // Name the offending exclusion entry and why it is refused.
+                let detail = value
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+                    .and_then(|items| super::workspace::validate_key_value(key.path, &items).err())
+                    .map_or_else(String::new, |reason| format!("; {reason}"));
+                return Err(invalid(format!("expected {expected}, got {shown}{detail}")));
             }
         }
         ValueKind::IntList => {

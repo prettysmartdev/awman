@@ -14,7 +14,7 @@ pub use crate::engine::terminal_hub::{TerminalHub, TerminalHubConfig};
 use crate::engine::{
     agent::AgentEngine, agent_runtime::AgentRuntimeEngine, auth::AuthEngine,
     container::ContainerRuntime, credential_refresh::CredentialRefreshMonitor, error::EngineError,
-    git::GitEngine, overlay::OverlayEngine, sandbox::SandboxRuntime,
+    git::GitEngine, overlay::OverlayEngine,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,7 +25,6 @@ pub struct CoreDeps {
     pub daemon_paths: DaemonPaths,
     pub runtime: Arc<dyn AgentRuntimeEngine>,
     pub container_runtime: Option<Arc<ContainerRuntime>>,
-    pub sandbox_runtime: Option<Arc<SandboxRuntime>>,
     pub auth_engine: Arc<AuthEngine>,
     pub overlay_engine: Arc<OverlayEngine>,
     pub git_engine: Arc<GitEngine>,
@@ -85,9 +84,6 @@ impl Core {
     }
     pub fn container_runtime(&self) -> Option<&Arc<ContainerRuntime>> {
         self.deps.container_runtime.as_ref()
-    }
-    pub fn sandbox_runtime(&self) -> Option<&Arc<SandboxRuntime>> {
-        self.deps.sandbox_runtime.as_ref()
     }
     pub fn auth_engine(&self) -> &Arc<AuthEngine> {
         &self.deps.auth_engine

@@ -35,6 +35,10 @@ mod phase_runtime;
 mod project_mounts;
 
 #[cfg(awman_builtin)]
+#[path = "../boundary/support/workspace_exclusions.rs"]
+mod workspace_exclusions;
+
+#[cfg(awman_builtin)]
 #[path = "../boundary/support/protected_git_probe.rs"]
 mod protected_git_probe;
 
@@ -436,6 +440,33 @@ mod driver {
             println!("BLOCKED\t{error}");
             return ExitCode::from(77);
         }
+        // Exclusion qualification must refuse before importing a fixture or
+        // allocating a guest, including this driver's BLOCKED exit path.
+        if args.scenario == "workspace-exclusions" {
+            let root = args.work.join("exclusion-proof");
+            crate::workspace_exclusions::materialize(&root);
+            let env = Env::from_process();
+            crate::workspace_exclusions::prove_refusals(&crate::workspace_exclusions::Proof {
+                runtime: &runtime,
+                env: &env,
+                image: &args.tag,
+                root: &root,
+                builtin: true,
+            });
+            let plans = crate::workspace_exclusions::plans(
+                &root,
+                &root,
+                awman::data::workspace::WorkspaceAccess::ReadWrite,
+                r#"{"workspace":{"excludedDirs":["app/node_modules"]}}"#,
+            );
+            if let Err(error) = runtime
+                .capabilities()
+                .require_workspace_exclusions(&plans, runtime.runtime_name())
+            {
+                println!("BLOCKED\tworkspace-exclusion-qualification: {error}");
+                return ExitCode::from(77);
+            }
+        }
         let request = ImageImportRequest {
             labels: Default::default(),
             tag: args.tag.clone(),
@@ -489,6 +520,39 @@ mod driver {
             })
             .await;
             println!("PASS: custom project probe builtin");
+            Ok(())
+        } else if args.scenario == "workspace-exclusions" {
+            let root = args.work.join("exclusion-proof");
+            crate::workspace_exclusions::materialize(&root);
+            let env = Env::from_process();
+            let proof = crate::workspace_exclusions::Proof {
+                runtime: runtime.as_ref(),
+                env: &env,
+                image: &args.tag,
+                root: &root,
+                builtin: true,
+            };
+            crate::workspace_exclusions::prove_lifecycle(
+                &proof,
+                || {
+                    std::fs::write(
+                        root.join("app/node_modules/host-darwin-marker"),
+                        "host-reinstalled\n",
+                    )
+                    .unwrap();
+                },
+                |container| {
+                    runtime
+                        .stop(&awman::data::session::AgentHandle {
+                            id: container.container_id().to_owned(),
+                            image_tag: args.tag.clone(),
+                            name: container.container_id().to_owned(),
+                            started_at: chrono::Utc::now(),
+                        })
+                        .unwrap();
+                },
+            );
+            println!("PASS: workspace exclusions probe builtin");
             Ok(())
         } else if args.scenario == "protected-git" {
             protected_git(runtime.clone(), &args.tag, &args.work).await
@@ -580,14 +644,7 @@ mod driver {
         let mut legacy = options(tag, "awman-protected-legacy");
         legacy.overlays = vec![overlay(&main_dir, probe::WORKSPACE, true)];
         legacy.entrypoint = sh("exit 0");
-        println!(
-            "LEGACY_REFUSED\t{}",
-            runtime
-                .build(
-                    awman::engine::agent_runtime::ResolvedAgentOptions::Container(Box::new(legacy)),
-                )
-                .is_err()
-        );
+        println!("LEGACY_REFUSED\t{}", runtime.build(legacy,).is_err());
 
         let own = std::fs::canonicalize(work.join("main/.git/worktrees/main-0"))
             .map_err(|e| format!("own admin: {e}"))?;

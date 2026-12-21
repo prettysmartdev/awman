@@ -32,21 +32,14 @@ use credential::{CredentialFingerprint, CredentialReadError, RefreshableCredenti
 /// Map an awman credential env-var name to its well-known service name, or
 /// `None` when awman has no mapping for it.
 ///
-/// This is the canonical source of the credential→service table. The Docker
-/// Sandbox driver ([`crate::engine::sandbox::dsbx::auth`]) re-exports this
-/// function rather than maintaining its own copy, so all runtimes share one
-/// definition. Callers that need to detect "does this declared env var cover
+/// This is the canonical source of the credential→service table, shared by
+/// every runtime. Callers that need to detect "does this declared env var cover
 /// the same auth service as a keychain credential?" use this function to
 /// compare services by name rather than by hardcoded var pairs.
-///
-/// Service names match the Docker Sandboxes well-known service table at
-/// docs.docker.com/ai/sandboxes/security/credentials/ (June 2026).
 pub fn service_for_credential(key: &str) -> Option<&'static str> {
     match key {
-        // Anthropic — API key (all runtimes) and OAuth token (container runtimes;
-        // the sbx driver skips the OAuth token for a separate reason: sbx has no
-        // OAuth support yet, tracked at docker/sbx-releases#11).  Both vars
-        // authenticate the same provider so both map to the same service here.
+        // Anthropic — API key and OAuth token. Both vars authenticate the
+        // same provider so both map to the same service here.
         "ANTHROPIC_API_KEY" | "CLAUDE_CODE_OAUTH_TOKEN" => Some("anthropic"),
         "OPENAI_API_KEY" => Some("openai"),
         "COPILOT_GITHUB_TOKEN" | "GH_TOKEN" | "GITHUB_TOKEN" => Some("github"),
@@ -80,11 +73,11 @@ pub struct AgentCredentialStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum CredentialDelivery {
     /// Today's behaviour: values ride `-e KEY` plus the child's environment.
-    /// Every agent without a descriptor, every sandbox-class runtime, and
-    /// `auth: passthrough` / `auth: none`.
+    /// Every agent without a descriptor, and `auth: passthrough` /
+    /// `auth: none`.
     #[default]
     Env,
-    /// Claude on container-class runtimes under `auth: keychain`. The staged
+    /// Claude under `auth: keychain`. The staged
     /// credential file carries the secret; `env_vars` is empty in this case.
     ///
     /// NOTE for downstream steps: the [`RefreshableCredentialDelivery`] carried
@@ -367,19 +360,6 @@ impl AuthEngine {
             }
         }
         self.agent_keychain_credentials(agent)
-    }
-
-    /// Env-only credential resolution, ignoring refresh descriptors. The
-    /// sandbox/sbx path calls this so its behaviour is unchanged by construction
-    /// (a `File` delivery can never reach a sandbox runtime — INV-10).
-    pub fn agent_env_credentials(
-        &self,
-        agent: &AgentName,
-    ) -> Result<AgentCredentials, EngineError> {
-        Ok(AgentCredentials {
-            env_vars: keychain::agent_keychain_credentials_in(&self.env, agent),
-            delivery: CredentialDelivery::Env,
-        })
     }
 
     /// Composite resolver: keychain credentials gated on the repo `auth` mode.

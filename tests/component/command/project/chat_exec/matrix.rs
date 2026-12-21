@@ -13,11 +13,7 @@ use awman::{
         session::AgentName,
         workspace::WorkspaceAccess,
     },
-    engine::{
-        agent::AgentRunOptions,
-        agent_runtime::{ImageAcquisition, ResolvedAgentOptions},
-        auth::AgentCredentials,
-    },
+    engine::{agent::AgentRunOptions, agent_runtime::ImageAcquisition, auth::AgentCredentials},
 };
 use std::sync::Arc;
 
@@ -40,15 +36,9 @@ fn check(id: &'static str, name: &str) {
     for kind in RuntimeKind::ALL {
         let mut runtime = Runtime::new();
         runtime.name = kind.engine_name();
-        let sbx = *kind == RuntimeKind::DockerSbxExperimental;
         let builtin = *kind == RuntimeKind::BuiltinExperimental;
-        runtime.caps.arbitrary_host_mounts = !sbx;
-        runtime.caps.kit_declarative = sbx;
-        runtime.caps.has_image_store = !sbx;
         runtime.caps.per_launch_vm_settings = builtin;
-        runtime.caps.image_acquisition = if sbx {
-            ImageAcquisition::Kit
-        } else if builtin {
+        runtime.caps.image_acquisition = if builtin {
             ImageAcquisition::Import
         } else {
             ImageAcquisition::Build
@@ -66,13 +56,6 @@ fn check(id: &'static str, name: &str) {
                     checkouts: &[],
                 },
             );
-            if sbx && workspace != 0 {
-                assert!(
-                    plan.is_err(),
-                    "SBX must refuse project mounts before launch"
-                );
-                continue;
-            }
             let plan = plan.unwrap();
             let engines = engines(&world.s, session, runtime.clone());
             for mode in [LaunchMode::Stdio, LaunchMode::Acp] {
@@ -96,69 +79,48 @@ fn check(id: &'static str, name: &str) {
                     // implementation's capability predicates.
                     let project_supported =
                         matches!(name, "claude" | "codex" | "copilot" | "antigravity");
-                    let acp_supported =
-                        matches!(name, "opencode" | "cline") && !sbx && workspace == 0;
-                    let sbx_supported = !matches!(name, "opencode-v2" | "cursor");
+                    let acp_supported = matches!(name, "opencode" | "cline") && workspace == 0;
                     let supported = if mode == LaunchMode::Acp {
                         acp_supported
                     } else {
-                        (workspace == 0 || project_supported) && (!sbx || sbx_supported)
+                        workspace == 0 || project_supported
                     };
                     if !supported {
                         assert!(result.is_err(), "unexpected admission: {context}");
                         continue;
                     }
                     let resolved = result.unwrap_or_else(|e| panic!("{context}: {e}"));
-                    match resolved {
-                        ResolvedAgentOptions::Container(options) => {
-                            assert!(!sbx, "{context}");
-                            options
-                                .mount_guard
-                                .as_ref()
-                                .expect("mount identity guard")
-                                .verify()
-                                .unwrap();
-                            assert_eq!(options.interactive, !non_interactive, "{context}");
-                            assert_eq!(options.acp, mode == LaunchMode::Acp, "{context}");
-                            assert_eq!(options.builtin_launch.is_some(), builtin, "{context}");
-                            assert_eq!(
-                                options.project_workspace.is_some(),
-                                workspace != 0,
-                                "{context}"
+                    let options = resolved;
+                    options
+                        .mount_guard
+                        .as_ref()
+                        .expect("mount identity guard")
+                        .verify()
+                        .unwrap();
+                    assert_eq!(options.interactive, !non_interactive, "{context}");
+                    assert_eq!(options.acp, mode == LaunchMode::Acp, "{context}");
+                    assert_eq!(options.builtin_launch.is_some(), builtin, "{context}");
+                    assert_eq!(
+                        options.project_workspace.is_some(),
+                        workspace != 0,
+                        "{context}"
+                    );
+                    assert!(options.host_env.is_some(), "{context}");
+                    for overlay in &options.overlays {
+                        assert!(
+                            overlay.host_path.exists(),
+                            "missing launch input: {context}"
+                        );
+                    }
+                    if workspace != 0 {
+                        for guest in ["/workspace/repos/api", "/workspace/repos/web"] {
+                            assert!(
+                                options
+                                    .overlays
+                                    .iter()
+                                    .any(|o| o.container_path == std::path::Path::new(guest)),
+                                "{context}: missing {guest}"
                             );
-                            assert!(options.host_env.is_some(), "{context}");
-                            for overlay in &options.overlays {
-                                assert!(
-                                    overlay.host_path.exists(),
-                                    "missing launch input: {context}"
-                                );
-                            }
-                            if workspace != 0 {
-                                for guest in ["/workspace/repos/api", "/workspace/repos/web"] {
-                                    assert!(
-                                        options.overlays.iter().any(
-                                            |o| o.container_path == std::path::Path::new(guest)
-                                        ),
-                                        "{context}: missing {guest}"
-                                    );
-                                }
-                            }
-                        }
-                        ResolvedAgentOptions::Sandbox(options) => {
-                            assert!(sbx, "{context}");
-                            options
-                                .mount_guard
-                                .as_ref()
-                                .expect("mount identity guard")
-                                .verify()
-                                .unwrap();
-                            assert_eq!(options.agent_id, name, "{context}");
-                            assert_eq!(
-                                options.seeded_prompt.as_deref(),
-                                Some("Review this workspace"),
-                                "{context}"
-                            );
-                            assert_eq!(options.interactive, !non_interactive, "{context}");
                         }
                     }
                 }

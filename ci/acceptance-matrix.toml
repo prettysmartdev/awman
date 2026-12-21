@@ -110,7 +110,7 @@ platform = "all-hosted"
 feature = "default"
 status = "covered"
 gate = "pr"
-tests = ["awman-cli::component squad::refusal::sandbox_refusal_precedes_task_allocation_and_every_runtime_call"]
+tests = ["awman-cli::component squad::refusal::runtime_refusal_precedes_task_allocation_and_every_runtime_call"]
 
 [[cell]]
 subsystem = "worker"

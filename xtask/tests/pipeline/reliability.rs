@@ -17,10 +17,10 @@ fn exercised_admission_stops_before_push_claim_or_dispatch_and_doctor_shares_it(
     let w = W::new("pipeline::reliability::admission");
     fault(
         &w,
-        json!({"linux.sbx.oci-export":{"outcome":"blocked","code":"sbx-oci-export-unsupported"}}),
+        json!({"linux.kvm.access":{"outcome":"blocked","code":"linux-host-prerequisite"}}),
     );
     w.release_linux(&[])
-        .stopped(2, "BLOCKED", "sbx-oci-export-unsupported");
+        .stopped(2, "BLOCKED", "linux-host-prerequisite");
     for op in ["push", "write_claim", "dispatch"] {
         assert_eq!(w.calls(op), 0, "{op}");
     }
@@ -33,7 +33,7 @@ fn exercised_admission_stops_before_push_claim_or_dispatch_and_doctor_shares_it(
         LINUX_HOST,
         "--exercise",
     ]);
-    out.stopped(2, "BLOCKED", "sbx-oci-export-unsupported");
+    out.stopped(2, "BLOCKED", "linux-host-prerequisite");
     let inspected = w.xtask(&[
         "release",
         "doctor",
@@ -51,50 +51,19 @@ fn exercised_admission_stops_before_push_claim_or_dispatch_and_doctor_shares_it(
 }
 
 #[test]
-fn builder_repair_is_wired_before_dispatch_and_is_bounded_across_invocations() {
+fn repair_is_removed_even_with_exercise() {
     let w = W::new("pipeline::reliability::repair");
-    fault(&w, json!({"mac.sbx.kit-build":{"outcome":"readonly"}}));
-    let first = w.release_linux(&["--decided-at", DECISION]);
-    first.stopped(2, "BLOCKED", "sbx-builder-storage");
-    assert!(
-        first.stderr.contains(&format!(
-            "make release VERSION={VERSION} DECIDED_AT={DECISION} LINUX_HOST={LINUX_HOST}"
-        )),
-        "{}",
-        first.stderr
-    );
-    assert!(!first.stderr.contains("SUPERSEDE=1"));
-    w.release_linux(&[])
-        .stopped(2, "BLOCKED", "sbx-builder-storage");
-    assert_eq!(
-        std::fs::read_to_string(w.world.join("preflight-calls.log"))
-            .unwrap()
-            .lines()
-            .filter(|l| *l == "restart mac.sbx.kit-build")
-            .count(),
-        1
-    );
-    assert_eq!(w.calls("dispatch"), 0);
-    let restored = W::new("pipeline::reliability::repair-restored");
-    fault(
-        &restored,
-        json!({"mac.sbx.kit-build":{"outcome":"readonly-then-ok"}}),
-    );
-    restored.release_linux(&[]).passed();
-    let report: Value = serde_json::from_slice(
-        &std::fs::read(
-            restored
-                .world
-                .join(format!("state/{VERSION}/preflight/report.json")),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert!(report["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c["id"] == "mac.sbx.kit-build" && c["repair"]["result"] == "restored"));
+    let out = w.xtask(&[
+        "release",
+        "doctor",
+        "--exercise",
+        "--repair",
+        "--world",
+        w.world.to_str().unwrap(),
+    ]);
+    out.stopped(2, "BLOCKED", "usage");
+    assert!(out.stderr.contains("removed"));
+    assert!(!w.world.join("preflight-calls.log").exists());
 }
 
 #[test]
@@ -112,9 +81,12 @@ fn decision_helper_preserves_raw_identity_and_rejects_replacement_before_admissi
         DECISION,
     ])
     .passed();
-    fault(&w, json!({"mac.sbx.kit-build":{"outcome":"readonly"}}));
+    fault(
+        &w,
+        json!({"mac.apple.lifecycle":{"outcome":"blocked","code":"apple-service-unavailable"}}),
+    );
     let run = w.release_linux(&[]);
-    run.stopped(2, "BLOCKED", "sbx-builder-storage");
+    run.stopped(2, "BLOCKED", "apple-service-unavailable");
     assert!(run.stderr.contains(DECISION));
     let before = std::fs::read(w.world.join("preflight-calls.log")).unwrap();
     w.release_linux(&["--decided-at", "2026-10-01T09:56:00Z"])

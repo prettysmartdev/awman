@@ -26,7 +26,6 @@ pub mod edit_target;
 pub mod git_metadata;
 pub mod hash;
 pub mod id_migration;
-pub mod kit_paths;
 pub mod log_dirs;
 pub mod overlay_paths;
 pub mod panic_log;
@@ -59,7 +58,6 @@ pub use daemon_env::{
 pub use daemon_paths::DaemonPaths;
 pub use daemon_process::{DaemonProcess, ServerMeta};
 pub use data_paths::DataPaths;
-pub use kit_paths::SandboxKitPaths;
 pub use log_dirs::WorkflowLogPaths;
 pub use overlay_paths::OverlayPathResolver;
 pub use panic_log::PanicLog;

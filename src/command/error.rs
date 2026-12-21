@@ -76,8 +76,6 @@ pub enum CommandError {
     ProjectSetupNotProjectOwned,
     #[error("runtime {runtime} cannot mount a project workspace; select a runtime that supports named projects, such as Docker or builtin, and restart awman if the runtime setting changed")]
     ProjectRuntimeUnsupported { runtime: String },
-    #[error("the {runtime} runtime cannot run workflow setup or teardown containers; remove the workflow's setup and teardown entries, or select a container runtime with `awman config set runtime.kind docker`")]
-    WorkflowPhasesUnsupported { runtime: String },
     /// A workflow `repo`/`repos` selector or an entry's overlays reach a
     /// repository the entry may not use.
     #[error("workflow: {location}: {reason}")]
@@ -1033,7 +1031,6 @@ impl CommandError {
         | CommandError::CredentialsLost
         | CommandError::CommandSecretsLost => 1,
         CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::ProfileOwnerRequired => 1,
-        CommandError::WorkflowPhasesUnsupported { .. } => 1,
         CommandError::WorkflowRepoScope { .. } => 2,
         CommandError::LeaseWorkflowRefused { .. }
         | CommandError::WorkflowAcpFallbackRefused { .. }
@@ -1253,8 +1250,7 @@ impl CommandError {
             CommandError::SettingsProfileBusy(_)
             | CommandError::NativeSessionNotFound
             | CommandError::ProfileOwnerRequired => PREFLIGHT,
-            CommandError::WorkflowPhasesUnsupported { .. }
-            | CommandError::WorkflowRepoScope { .. }
+            CommandError::WorkflowRepoScope { .. }
             | CommandError::LeaseWorkflowRefused { .. }
             | CommandError::WorkflowAcpFallbackRefused { .. }
             | CommandError::WorkflowAcpUnsupported { .. }
@@ -1472,7 +1468,6 @@ impl CommandError {
                 crate::data::agent_failure::NATIVE_SESSION_NOT_FOUND
             }
             CommandError::ProfileOwnerRequired => "forbidden",
-            CommandError::WorkflowPhasesUnsupported { .. } => "workflow_phases_unsupported",
             CommandError::WorkflowRepoScope { .. } => "workflow_repo_scope",
             CommandError::LeaseWorkflowRefused { .. } => "lease_workflow_refused",
             CommandError::WorkflowAcpFallbackRefused { .. } => "workflow_acp_fallback_refused",
@@ -1732,7 +1727,9 @@ impl From<crate::command::commands::squad::supervisor::SquadStartError> for Comm
     fn from(error: crate::command::commands::squad::supervisor::SquadStartError) -> Self {
         use crate::command::commands::squad::supervisor::SquadStartError;
         match error {
-            SquadStartError::SandboxRuntime(message) => Self::NativeCapabilityUnavailable(message),
+            SquadStartError::RuntimeUnavailable(message) => {
+                Self::NativeCapabilityUnavailable(message)
+            }
             SquadStartError::Other(message) => Self::Other(message),
             SquadStartError::Command(error) => *error,
         }
@@ -1746,7 +1743,7 @@ mod propagation_tests {
     #[test]
     fn squad_sources_keep_their_classification() {
         let error = CommandError::from(
-            crate::command::commands::squad::supervisor::SquadStartError::SandboxRuntime(
+            crate::command::commands::squad::supervisor::SquadStartError::RuntimeUnavailable(
                 "select a container runtime".into(),
             ),
         );

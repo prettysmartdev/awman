@@ -306,12 +306,8 @@ impl AgentRuntimeEngine for Store {
     }
     fn capabilities(&self) -> &Capabilities {
         static CAPS: Capabilities = Capabilities {
-            arbitrary_host_mounts: true,
-            kit_declarative: false,
-            has_image_store: true,
             image_acquisition: ImageAcquisition::Import,
             per_launch_vm_settings: true,
-            reports_resource_stats: false,
         };
         &CAPS
     }
@@ -426,7 +422,10 @@ impl AgentRuntimeEngine for Store {
             user: None,
         })
     }
-    fn build(&self, _: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+    fn build(
+        &self,
+        _: crate::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         panic!("no agents")
     }
     fn build_image(
@@ -452,14 +451,6 @@ impl AgentRuntimeEngine for Store {
             .unwrap()
             .insert(request.reference.clone(), metadata);
         Ok(())
-    }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: ReadyAgentOptions,
-        _: &mut dyn UserMessageSink,
-    ) -> Result<(), EngineError> {
-        panic!("no agents")
     }
     fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
         panic!("no agents")

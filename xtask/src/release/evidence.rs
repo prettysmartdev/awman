@@ -17,6 +17,7 @@ pub struct Owner {
 
 /// `claim.json` on `awman-release-state/<key>`: inert metadata only.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ClaimDoc {
     pub schema: u32,
     pub repository_id: u64,
@@ -32,8 +33,6 @@ pub struct ClaimDoc {
     pub nonce: String,
     pub push_ref: String,
     pub owner: Owner,
-    #[serde(default)]
-    pub(crate) sbx_selection: Option<super::runtime_smoke::sbx::SbxSelection>,
     #[serde(default)]
     pub(crate) linux_host: Option<String>,
     #[serde(default)]
@@ -72,9 +71,16 @@ pub fn host_name() -> String {
 
 impl ClaimDoc {
     pub fn from_journal(j: &Journal, previous: Vec<Owner>) -> ClaimDoc {
+        let mut doc = Self::identity(j);
+        doc.owner.host = host_name();
+        doc.owner.pid = std::process::id();
+        doc.previous_owners = previous;
+        doc
+    }
+
+    pub(super) fn identity(j: &Journal) -> ClaimDoc {
         ClaimDoc {
-            schema: 1,
-            sbx_selection: j.sbx_selection.clone(),
+            schema: j.schema,
             linux_host: j.linux_host.clone(),
             repository_id: j.repository_id,
             version: j.version.clone(),
@@ -90,10 +96,10 @@ impl ClaimDoc {
             push_ref: j.push_ref.clone(),
             owner: Owner {
                 id: j.owner.clone(),
-                host: host_name(),
-                pid: std::process::id(),
+                host: String::new(),
+                pid: 0,
             },
-            previous_owners: previous,
+            previous_owners: vec![],
             ci_run: j.ci.dispatch.run_id,
             build_runs: j
                 .builds
@@ -128,7 +134,7 @@ pub fn parse_sha256sums(text: &str) -> Option<BTreeMap<String, String>> {
     Some(out)
 }
 
-/// `release-evidence.json` (schema 1). Only executed, verified obligations
+/// `release-evidence.json` (schema 2). Only executed, verified obligations
 /// appear; every required gate id is listed with an explicit outcome.
 pub fn release_evidence(j: &Journal) -> serde_json::Value {
     let assets: Vec<_> = j
@@ -166,36 +172,13 @@ pub fn release_evidence(j: &Journal) -> serde_json::Value {
             },
         );
     }
-    for id in [
-        crate::manifest::release_policy::SBX_SMOKE_MAC,
-        crate::manifest::release_policy::SBX_SMOKE_LINUX,
-    ] {
-        let selected = j
-            .sbx_selection
-            .as_ref()
-            .is_some_and(|s| s.hosts.iter().any(|h| h.id == id));
-        gates.insert(
-            id.into(),
-            if selected {
-                j.sbx_smoke
-                    .get(id)
-                    .map(|r| r.outcome.as_str())
-                    .unwrap_or("pending")
-            } else {
-                "not-selected"
-            },
-        );
-    }
     serde_json::json!({
-        "schema": 1,
-        "sbx_selection": j.sbx_selection,
+        "schema": super::journal::SCHEMA,
         "linux_host": j.linux_host,
         "native_ssh_destinations": j.native.keys()
             .filter(|id| id.starts_with("native.linux-"))
             .map(|id| (id.clone(), j.linux_host.clone()))
             .collect::<BTreeMap<_, _>>(),
-        "sbx_smoke": j.sbx_smoke,
-        "sbx_limits": super::runtime_smoke::sbx::LIMITS,
         "version": j.version,
         "repository": j.repo,
         "repository_id": j.repository_id,

@@ -108,9 +108,9 @@ pub struct AgentDefinitionFile {
     #[serde(default)]
     pub auth: Option<AuthTable>,
     pub image: ImageTable,
-    /// Reserved. Accepted by serde only so `validate()` can emit the dedicated
-    /// "custom agents do not support Docker Sandboxes yet" message instead of the
-    /// generic unknown-field error. Always a validation failure when `Some`.
+    /// Reserved. Accepted by serde only so `validate()` can emit a dedicated
+    /// message instead of the generic unknown-field error. Always a
+    /// validation failure when `Some`; it never selects a runtime.
     #[serde(default)]
     pub sandbox: Option<toml::Value>,
 }
@@ -771,7 +771,11 @@ impl AgentDefinitionFile {
             problems.push("image.install: required unless image.dockerfile is set".into());
         }
         if self.sandbox.is_some() {
-            problems.push("custom agents do not support Docker Sandboxes yet; remove [sandbox] and use runtime.kind docker, apple or builtin".into());
+            problems.push(
+                "sandbox: the [sandbox] table is not supported; remove it (every runtime \
+                 runs a custom agent from its [image] recipe)"
+                    .into(),
+            );
         }
         problems
     }
@@ -942,9 +946,7 @@ pub fn load_agent_definition_with_scope(
         let problems = problems
             .into_iter()
             .map(|problem| {
-                let field = if problem.starts_with("custom agents do not support") {
-                    "sandbox"
-                } else if problem.starts_with("schema ") {
+                let field = if problem.starts_with("schema ") {
                     "schema"
                 } else {
                     problem.split(':').next().unwrap_or("")
@@ -1070,6 +1072,20 @@ mod native_plan_tests {
             .into_iter()
             .filter(|p| p.starts_with("modes"))
             .collect()
+    }
+
+    #[test]
+    fn a_sandbox_table_is_refused_on_its_own_field_and_never_selects_a_runtime() {
+        let file = parse("[sandbox]\nkit = \"x\"\n").unwrap();
+        let problems = file.validate();
+        assert_eq!(
+            problems
+                .iter()
+                .filter(|p| p.starts_with("sandbox: "))
+                .count(),
+            1,
+            "{problems:?}"
+        );
     }
 
     #[test]

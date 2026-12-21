@@ -971,7 +971,7 @@ impl TaskGateway for LocalTaskGateway {
     async fn create(&self, req: CreateTask) -> Result<Task, CommandError> {
         tracing::info!(task = %req.name, "squad administrator requested task creation");
         // Must remain first: changing a runtime must never mutate existing
-        // task state before the sandbox refusal is reported.
+        // task state before the runtime refusal is reported.
         require_container_tier(&self.engines)?;
         let resolved = self.validate_create(&req)?;
         // Only now, with every check passed, does anything reach the disk.

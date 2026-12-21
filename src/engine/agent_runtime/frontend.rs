@@ -1,8 +1,7 @@
 //! `AgentFrontend` trait — defined by Layer 1, implemented by Layer 3.
 //!
-//! Shared by both runtime tiers (container-class and sandbox-class): the
-//! engine calls back into the frontend for PTY size, stdin, and status
-//! reporting regardless of the underlying isolation paradigm.
+//! Shared by every backend: the engine calls back into the frontend for PTY
+//! size, stdin, and status reporting regardless of the underlying isolation.
 
 use std::time::Duration;
 
@@ -22,8 +21,7 @@ use crate::engine::container::timing::{DEFAULT_GRACE_TIMEOUT, DEFAULT_STUCK_TIME
 ///   emits, and the only one a frontend may rely on.
 /// - Everything else is advisory. Builtin additionally reports `Starting`
 ///   (sandbox boot, before `Running`) and a terminal `Exited(code)` or
-///   `Failed(reason)` from its exec event stream. Docker, Apple and the
-///   sandbox tier do not: their frontend is consumed by `take_io` and dropped
+///   `Failed(reason)` from its exec event stream. Docker and Apple do not: their frontend is consumed by `take_io` and dropped
 ///   when `run_with_frontend` returns, and their exit status comes from the
 ///   host CLI child, which only [`AgentExecution::wait`] observes.
 /// - The authoritative end of an execution is `AgentExecution::wait()` (an

@@ -68,19 +68,18 @@ impl AgentRuntimeEngine for Runtime {
     }
     fn capabilities(&self) -> &Capabilities {
         static CAPS: Capabilities = Capabilities {
-            arbitrary_host_mounts: true,
-            kit_declarative: false,
-            has_image_store: true,
             image_acquisition: ImageAcquisition::Build,
             per_launch_vm_settings: false,
-            reports_resource_stats: false,
         };
         &CAPS
     }
     fn is_available(&self) -> bool {
         true
     }
-    fn build(&self, _: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+    fn build(
+        &self,
+        _: crate::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         panic!("no agents run")
     }
     fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
@@ -99,14 +98,6 @@ impl AgentRuntimeEngine for Runtime {
         panic!("no agents run")
     }
     fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
-        panic!("no agents run")
-    }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: ReadyAgentOptions,
-        _: &mut dyn crate::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
         panic!("no agents run")
     }
     fn probe_agent_cli_version(
@@ -267,7 +258,7 @@ fn lease(db: &Arc<SqliteSessionStore>, id: &str) -> LeaseRecord {
 }
 fn engines(session: &Session, runtime: Arc<Runtime>) -> crate::command::dispatch::Engines {
     let mut engines = crate::command::dispatch::Engines::from_detected(
-        DetectedRuntime::Container(Arc::new(ContainerRuntime::docker_in(session.env().clone()))),
+        Arc::new(ContainerRuntime::docker_in(session.env().clone())),
         session,
     )
     .unwrap();
@@ -551,9 +542,7 @@ async fn cleanup_never_removes_a_retagged_image_and_capability_follows_build_sup
     assert!(store.records(&key, None).unwrap().is_empty());
     let settings =
         crate::data::config::daemon::DaemonSettings::from_merged(&Default::default()).worker;
-    let support = crate::engine::worker::lease_workspace::LeaseRuntimeSupport::from_capabilities(
-        runtime.capabilities(),
-    );
+    let support = crate::engine::worker::lease_workspace::LeaseRuntimeSupport::full();
     let caps = super::capabilities::for_runtime(support, &settings, &runtime);
     assert!(caps.contains(&"lease_image_reuse"));
     assert!(

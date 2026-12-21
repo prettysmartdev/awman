@@ -413,7 +413,7 @@ shape — OCI images, ephemeral lifecycle, host mounts — not isolation
 technology) implements them through the embedded SDK and
 microVM worker; it has no host runtime CLI, and operations that do not apply
 are reported as unsupported. Command orchestration chooses operations from
-backend capabilities (including build, import, or kit image acquisition), and
+backend capabilities (including build or import image acquisition), and
 frontends render shared outcomes. Docker-shaped argv is private to the CLI
 backends and is not the general runtime contract.
 
@@ -557,8 +557,7 @@ an image failure. Squad passes a fresh token, because `squad cancel` drops
 the evaluation's future. It is keyed on the session's image setup root
 (`image_prep::image_setup_root`), the one rule every recipe read, provision,
 hash and build uses (the Dockerfile checks and the workflow refresh
-included): recipes are read from the root the image is built from. A kit runtime is skipped (the kit `awman
-ready` prepared runs); a lease session runs its provisioned content-keyed
+included): recipes are read from the root the image is built from. A lease session runs its provisioned content-keyed
 images and refuses an agent outside them. Otherwise the agent's generated
 Dockerfile is synchronized (a changed custom definition whose image was
 already installed warns, naming `awman ready --agent <name> --build`). A
@@ -658,7 +657,7 @@ identify the image, backend and failed field.
 The builtin runtime itself is process-wide (state directory, embedded runtime,
 ambient-override check), while network policy, vCPUs and memory are per-launch
 settings taken from each session's effective config. Backends do not
-silently switch sources or substitute Docker, Apple containers, SBX, an
+silently switch sources or substitute Docker, Apple containers, an
 installed Microsandbox runtime, a host agent, or a downloaded/extracted helper
 when an operation is unavailable.
 
@@ -767,7 +766,7 @@ Every agent launch is assembled from the same Layer 2 steps in
   second resolution. Chat, `exec prompt`, authoring, audits and squad and
   dynamic leaders never refresh at launch; a live session is kept fresh by
   the monitor's tick (trigger (b)).
-- **Build** (`launch::build_agent`): resolve the paradigm options from the
+- **Build** (`launch::build_agent`): resolve the container options from the
   caller's run options and credentials, stamp a squad identity, then the same
   launch notices, read-only and native-mode reports, the build, and the
   launch facts only after the build (facts describe what was built, never
@@ -816,9 +815,10 @@ pipeline as one module. A caller describes *what* it wants as a
    plan, a queued job's whole re-verification
    (project, sources and worktrees, definition and admitted image; once,
    here), and the settings profile's checks that need nothing on disk
-   (`settings_profile::admit`). Every refusal happens before a worktree,
-   lease, profile, image, credential or container exists. Launch plans, the
-   job's re-verification and (in Prepare) context resolution read Git and
+   (`settings_profile::admit`). These admission checks precede worktree,
+   lease, profile, image, credential and container creation. Exclusions that
+   depend on a new checkout are resolved once that checkout exists. Launch
+   plans, the job's re-verification and (in Prepare) context resolution read Git and
    the filesystem, so they run on the blocking pool (`launch::off_executor`).
 2. **Prepare** (`Admitted -> Prepared`). Side effects in this fixed order,
    each owned by the tail or a guard that undoes it if a later stage fails:
@@ -834,7 +834,7 @@ pipeline as one module. A caller describes *what* it wants as a
    it. A cancel shows the shared `cancelled_message` once and is `Aborted`
    (130); the tail undoes the worktrees, leases and profile already made.
 3. **Start** (`Prepared -> Started`). Checks for cancellation (a launch
-   cancelled while preparing starts nothing), then resolves the paradigm
+   cancelled while preparing starts nothing), then resolves the container
    options from the admitted definition, checks a queued job's mount union
    against them, and builds. The build is never raced against cancellation:
    it runs to completion, and only then does the start gate
@@ -865,14 +865,14 @@ resolved at launch and judged there by the same validator.
 **Admission capability validator.** Whether a definition can deliver what a
 launch asks for is decided by one pure function,
 `AgentDefinition::validate_capabilities`, over the launch's capabilities
-(paradigm, runtime, launch mode, non-interactive, model, plan, yolo, auto,
+(runtime, launch mode, non-interactive, model, plan, yolo, auto,
 the effective `docker()` grant, workspace access). `resolve_agent_policy` ends with it, so
 every admission (chat, `exec prompt`, workflow steps and remediations, dynamic
 leaders and their pool, squads, audits, authoring) refuses before any
 worktree, lease, profile, image, credential, setup command or container
 exists. The runtime-boundary check the option builders still run is the same
 function plus checks that need the final argv. Refusals are typed: ACP on a
-sandbox runtime is `UnsupportedOnRuntime`, and a mode a definition cannot
+runtime that does not support it is `UnsupportedOnRuntime`, and a mode a definition cannot
 deliver is `AgentModeUnsupported`.
 
 **Project context fallback for custom agents.** The project section is
@@ -1148,6 +1148,74 @@ the dynamic leader the read-only form of it. The linked-checkout view is
 mounted at its host-absolute path, so only a Unix host does this: a Windows
 host's path has no spelling in a Linux guest, and its agents run without it.
 
+#### Workspace exclusions
+
+`workspace.excludedDirs` and `workspace.excludedFiles` are optional string
+lists, both empty by default. They filter the live workspace presented to
+one container. They are independent of HOME-relative settings copies
+(`agents.hostSettings.overrides.<agent>.exclude`), Git ignore rules and
+the image build context. A launch with no applicable rules keeps the same
+mounts, reuse identity and output.
+
+**Layer 0 owns resolution.** Keep the invoking session's declarations when
+switching to a subdirectory or linked worktree. Keep all bindings' rules in
+the invocation plan. For each launch, use the authorized checkout, guest
+mount root and effective access of each selected binding. A workflow's
+`repos` view selects bindings before any exclusion lookup. Changing the
+primary, `repo` or guest working directory never rebases a rule. The base is
+normally `/workspace` or `/workspace/repos/<slug>`. A phase mounted elsewhere
+uses its actual mount root. Setup and context mounts are outside this set.
+
+1. Evaluate global entries afresh under each selected root, even without
+   repository or project configuration. Silently discard valid entries
+   absent from that mount or outside the selected set before merging,
+   conflict detection or capability checks. Never widen a mount or probe
+   omitted checkouts for matches. A miss produces no target, placeholder,
+   allocation, message or refusal.
+2. Add each repository's own `.awman/config.json` entries to its mount
+   only. Use the per-binding policy inputs for **every** bound repository
+   in both `primaryRepo` and `project` setup. Missing files contribute nothing.
+3. Add project entries to each selected repository, then environment and
+   `--set` additions in order. All non-global entries apply even to
+   missing paths. Empty lists, resets and unsets affect only their own layer.
+
+Validate literal relative components before joining. Within and after each
+addition deduplicate by owning mount and normalized relative path, retaining
+first position and all contributing sources. Reject conflicting kinds before
+collapsing descendants under an excluded directory. Each `WorkspaceExclusionPlan`
+records the binding, host and guest roots, access, relative and guest targets,
+kinds, presence, identities and sources.
+
+Resolve directory overlay conflicts against these targets before rendering
+mounts or checking support. Compare normalized host sources for exposure and
+guest destinations for coverage, including ancestor and descendant overlaps.
+Keep each mapping's sources through deduplication. A direct `-o`/`--overlay`
+request (including its TUI or API equivalent) wins for that mapping for this
+launch only, even if also configured. Override only the overlap. Otherwise
+keep the exclusion and omit the conflicting mapping, regardless of file or
+layer order. Preserve sibling rules, other mounts and read-only restrictions.
+Return one warning per distinct conflict naming the path, sources and decision.
+No exception is saved. Independent mount checks apply to the final union.
+
+**Layer 2 coordinates launches.** Use the same resolver for chat, prompt,
+workflow leaders, steps, setup, teardown, remediation, retries, resume and
+recovery, including squad and worker launches where admitted. Preflight all
+known views before any setup or agent executes and re-evaluate for each
+actual launch. Deliver warnings once via `UserMessageSink` at
+`MessageLevel::Warning`. Layer 3 displays the shared settings and diagnostics.
+
+**Layer 1 enforces the plan.** An excluded directory starts empty at its
+usual path. An excluded file starts absent and can be created privately.
+Writable storage supports the unprivileged image user, executables and
+symlinks. Read-only access covers exclusions too. Other workspace edits stay
+live. Each target gets private storage outside the checkout for one container,
+shared only by its processes and discarded on exit, including forced stops.
+Each new container starts fresh, including a second container in one workflow.
+Never rename, delete, move or create host content to implement an exclusion.
+Refuse any surviving rule the selected runtime cannot enforce before execution.
+See [workspace isolation](security.md#workspace-exclusions) for validation,
+qualification, cleanup and reuse.
+
 #### Protected Git view (WI 0148)
 
 Every launch that mounts a Git checkout, whether the main checkout or a
@@ -1183,7 +1251,7 @@ metadata protection". The layering is:
   That validation runs on every backend create, read-only or not. A runtime
   reports `AgentRuntimeEngine::protected_git_view` when it requests nested
   read-only directory and file mounts for best-effort protection, never inferred from
-  `arbitrary_host_mounts` or `read_only_workspace`. Each backend emits the
+  another capability. Each backend emits the
   plan's mounts parent-first and labels the container with the plan
   identity.
 - **Layer 2.** `command::commands::worktree_overlay` admits a typed plan for a verified
@@ -1421,7 +1489,7 @@ repository directories (all bindings, or the subset a workflow entry selects wit
 paths from that snapshot. Mounts, system prompt,
 ACP and phase containers consume that same view. Membership without a pin, or a mismatched project/run
 plan, is an error. Runtime support includes foreground/background phases and immutable image launch;
-arbitrary-mount capability alone is not evidence. SBX project launches and WSP project leases fail
+arbitrary-mount capability alone is not evidence. WSP project leases fail
 explicitly before allocation. Default retains existing workspace, native-plan and context behavior.
 
 Queue admission stores a target-owned snapshot token, not a recipe to reread project config at start.
@@ -1573,6 +1641,8 @@ Lowest to highest:
   name and, inside an entry, setting by setting, each with its own provenance.
 - Only the primary repository contributes ordinary repo settings and artifacts; sibling repositories
   are never merged.
+- [Workspace exclusions](#workspace-exclusions) use a separate additive order
+  per mount, global → owning repository → project → environment → `--set`.
 - The checkout naming settings (`worktree.naming.prefix`, `prefixSeparator`, `partSeparator`) are
   ordinary settings and follow the first three rows, each leaf independently: a layer may override
   only a separator and inherit the prefix. With project-owned setup the project file therefore
@@ -1585,7 +1655,8 @@ Lowest to highest:
   preflight instead of being bypassed by the choice of primary or setup source.
 - The `project` section is metadata, not an effective setting. It is accepted only in a project
   file and cannot come from a global, repo or task file, the environment or `--set`.
-- Path-valued settings resolve against the directory of the layer that supplied them, except
+- Workspace exclusions resolve against each actual workspace mount. Other path-valued
+  settings resolve against the directory of the layer that supplied them, except
   `workItems` paths and `skills.setupDir`, whose relative paths always use the primary root.
   `skills.setupDir` is ignored with project-owned setup. Work-item project settings
   override the primary setting in both setup modes; task, environment and `--set` retain
@@ -1633,7 +1704,7 @@ Lowest to highest:
   receives the roots as the session's `cwd` and `additionalDirectories`.
   First-party adapters keep their own `additional_dirs` support.
 - A session in a named project that reaches the engine without a plan is refused. A runtime that
-  cannot mount the complete selected set (currently Docker Sandboxes) refuses the launch before any
+  cannot mount the complete selected set refuses the launch before any
   agent starts; awman never drops a repository on its own and no common ancestor is mounted. Only
   an explicit workflow `repos` selection reduces the set.
 - Worktree-isolated runs create one worktree per writable Git binding at the same slug path and
@@ -1837,8 +1908,8 @@ leader always uses the full set; a workflow it generates may use `repos`.
   empty list, a duplicate, an unknown slug, any `repos` in a Default session, and a working
   directory outside the set (the `repo` value, or the primary when `repo` is absent) are errors.
 - **One view.** Layer 0 narrows the invocation plan to the selected bindings and the entry's
-  working directory. Mounts, auxiliary Git directories, the read-only policy, the prompt's
-  repository list, `context(repo)` mounts and the working directory all come from that one
+  working directory. Mounts, workspace exclusions, auxiliary Git directories, the read-only
+  policy, the prompt's repository list, `context(repo)` mounts and the working directory all come from that one
   narrowed view; nothing else may add a repository mount. A read-only step narrows every
   repository it mounts. An omitted repository has no workspace mount, no Git metadata mount and no
   `/awman/context/repos/<slug>` mount (for the primary, no `/awman/context/repo`), and any other
@@ -1890,9 +1961,10 @@ Everything else is session-scoped and is resolved from each session's
 `EffectiveConfig` at launch (builtin network, vCPUs, memory, disks, image
 sources, agent selection and flags, workflow and automation settings).
 
-`runtime.kind` is global-only and accepts `docker` (default), `apple`, `sbx`
-and `builtin`. `sbx` is enabled experimentally on macOS arm64 and Linux x86_64
-after the accepted native smoke; untested hosts are refused. `builtin` is experimental. The builtin microVM is an
+`runtime.kind` is global-only and accepts `docker` (default), `apple`
+and `builtin`. The retired values `sbx` and `docker-sbx-experimental` are refused
+from every source with a removal message and exit 2 (see
+[docs/11-runtimes.md](../../docs/11-runtimes.md)); `builtin` is experimental. The builtin microVM is an
 experimental preview on macOS Apple Silicon and Linux x86_64 GNU with KVM;
 Linux ARM64 remains gated. Unsupported platforms fail explicitly. Builtin
 session settings use the `runtime.builtin` object; `stateDir` is process-scoped
@@ -2173,8 +2245,7 @@ copied intact on the ordinary route. `AgentEngine::build_container_options` then
 entered profile's run tree) and raises `EngineError::AntigravitySetupRequired` when a
 task-supplying interactive launch on the default consumer sign-in route has known
 incomplete setup; unrecognized state is not treated as complete and no marker is
-written or inferred. Docker Sandboxes (`kit_declarative`) bypasses this path and its
-managed-file restrictions are unchanged.
+written or inferred.
 Mount guards transfer staged settings ownership to the launch.
 
 #### Copy policy: budgets and exclusions

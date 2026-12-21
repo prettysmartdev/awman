@@ -91,14 +91,12 @@ fn every_release_target_is_a_thin_call_into_cargo_xtask_release() {
         assert!(!make.contains(gone), "Makefile still has {gone}");
     }
     assert!(recipe(&make, "validate-native").contains("native-validation run"));
-    let sbx = recipe(&make, "validate-sbx");
-    assert!(sbx.contains("cargo xtask sbx-validation run"));
+    assert!(!make.contains("validate-sbx"));
     assert!(
         make.contains("export LINUX_HOST"),
         "Make command-line Linux destinations must reach xtask unchanged"
     );
     assert!(make.contains("$(if $(LINUX_HOST),--linux-host $(LINUX_HOST))"));
-    assert!(!sbx.contains("release run") && !sbx.contains("--tier boundary"));
 }
 
 fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -206,9 +204,9 @@ fn the_checked_in_plan_fixture_is_a_complete_consumer_contract() {
         "xtask/tests/release_contract/fixtures/release-plan.json",
     ))
     .unwrap();
-    assert_eq!(plan["schema"], 1);
+    assert_eq!(plan["schema"], 2);
     assert_eq!(plan["assets"].as_array().unwrap().len(), 4);
-    assert_eq!(plan["sbx_smoke"].as_array().unwrap().len(), 2);
+    assert!(plan.get("sbx_smoke").is_none());
     let natives = plan["native"].as_array().unwrap();
     assert_eq!(natives.len(), 4);
     assert!(natives

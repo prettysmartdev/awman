@@ -63,6 +63,8 @@ pub struct ConfigFile {
     pub work_servers: Option<BTreeMap<String, WorkServerConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<crate::data::config::workspace::WorkspaceConfig>,
 }
 
 /// Repository-relative setup skill selection.
@@ -77,6 +79,11 @@ pub struct SkillsConfig {
 pub fn key_error(error: KeyError, path: &Path) -> DataError {
     match error {
         e @ KeyError::Unknown { .. } => DataError::Other(e.in_file(path).to_string()),
+        // Typed, so startup presents a removal rather than a parse failure.
+        e @ KeyError::RetiredRuntime { .. } => DataError::RetiredRuntime {
+            file: Some(path.to_path_buf()),
+            error: Box::new(e),
+        },
         other => DataError::Other(format!("{}: {other}", path.display())),
     }
 }
@@ -168,6 +175,23 @@ impl ConfigFile {
         }
         file.validate_semantics()
             .map_err(|e| DataError::Other(format!("{}: {e}", path.display())))?;
+        if let Some(workspace) = &file.workspace {
+            use crate::data::config::effective::Layer;
+            let layer = match kind {
+                FileKind::Global => Layer::Global,
+                FileKind::Repo => Layer::Repo,
+                FileKind::Project => Layer::Project,
+                FileKind::Task => Layer::Task,
+            };
+            let mut source = crate::data::config::workspace::WorkspaceExclusionSource::new(layer);
+            // `from_value` has no real file; never show its placeholder.
+            if path != Path::new("<config>") {
+                source = source.with_file(path);
+            }
+            workspace
+                .validated(&source)
+                .map_err(|e| DataError::Other(e.to_string()))?;
+        }
         Ok(file)
     }
 

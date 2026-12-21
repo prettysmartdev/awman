@@ -170,7 +170,7 @@ one policy from the metadata Layer 2 publishes for the launch it shows:
 
 - Title: the configured agent name, or the setup/teardown step title; then the
   isolation of that launch's runtime: `(containerized)` (docker, apple),
-  `(sandboxed)` (sbx) or `(microvm)` (builtin). ACP is a separate `[ACP]`
+  `(microvm)` (builtin). ACP is a separate `[ACP]`
   indicator, never a runtime label. Unknown facts stay visibly unknown (`agent`,
   no isolation label) and are never filled from the previous launch or the
   viewer's configuration.
@@ -755,18 +755,13 @@ code-keyed table to the relayed code and message.
   needed. The CLI omits phase transitions and relies on work progress and the
   final readiness summary. Raw build output is shown without a `running` suffix
   on every line; there is no additional debug-style completion dump.
-- When Docker Sandboxes support is restored, sandbox readiness uses
-  `Preparing <agent> kit (sbx)`. Successful `version`,
-  `ls` and `kit validate` probes omit command announcements and stdout, while
-  stderr warnings and failed commands' diagnostics remain visible. Mutating
-  sandbox commands retain their announcements. General networking guidance
-  belongs in the runtime guide, not in every preparation log.
+- General networking guidance belongs in the runtime guide, not in every preparation log.
 - Human-readable output goes to stdout, diagnostics to stderr. A
   machine-readable output mode replaces the human renderer entirely rather
   than appending structured data alongside it.
 - The TUI takes over the terminal via Ratatui; a container's own PTY
   output is forwarded through it, ANSI escapes and all.
-- Configuration resolves in one order, highest precedence first: an
+- Ordinary configuration resolves in one order, highest precedence first: an
   explicit flag, then an environment override, then task config where a
   task exists, then repo-scoped config, then project config, then global
   config, then the catalogue's built-in default. A command never reads
@@ -792,6 +787,81 @@ select `interactive` or `headless` mode through their respective
 `daemon.features.*.interaction` setting. `allowOverride` controls whether a
 run can request a different mode; the default is `true`. Configuration
 accepts the pull-worker interaction setting, but no pull worker runs currently.
+
+### Workspace exclusions
+
+Use `workspace.excludedDirs` and `workspace.excludedFiles` in global,
+repository or project configuration. Both are optional string lists with
+default `[]`. They control the mounted workspace independently of
+`agents.hostSettings.overrides.<agent>.exclude`, Git ignore rules and the
+image build context.
+
+```json
+{
+  "workspace": {
+    "excludedDirs": ["app/node_modules"],
+    "excludedFiles": ["app/local.override.json"]
+  }
+}
+```
+
+- Use literal paths relative to the root of each actual mount, even for a
+  subdirectory checkout or worktree. With this example the directory is
+  `/workspace/app/node_modules` in a normal session or
+  `/workspace/repos/web/app/node_modules` in the `web` repository of a named
+  project. Changing the guest working directory has no effect. Spaces within
+  names are valid. Reject absolute paths, traversal, empty or dot components,
+  ambiguous separators, patterns and protected Git paths. Errors name the
+  key, entry, scope and affected binding.
+- Add matching global entries first, separately on each launch for each
+  selected mount. Silently ignore global paths missing there or outside the
+  selection. They cause no placeholder, mount, notice or runtime requirement.
+  Next add that repository's own rules, including every secondary's in
+  either setup mode, then add project rules to each repository. These rules
+  also apply to missing targets. A workflow's `repos` only selects which
+  mounts participate in that step.
+- `AWMAN_WORKSPACE_EXCLUDED_DIRS` and `AWMAN_WORKSPACE_EXCLUDED_FILES`,
+  then `--set`, add entries using the usual comma-separated list syntax.
+  These additions also apply to missing targets. An empty item (`a,,b`)
+  is an error rather than being dropped.
+  Deduplicate within and across sources per mount in first-seen order.
+  Conflicting file and directory kinds are errors. A directory covers its
+  descendants. `config show` and `config get` list each configuration
+  file's entries and the combined list, which includes environment and
+  `--set` additions. `config set` edits the chosen layer's list. An empty list, reset
+  or `config unset` clears only that layer. Remove a rule at each source
+  that supplies it.
+
+A directory overlay conflicts when its host source exposes an excluded
+path or its guest destination overlaps the excluded target. Each distinct
+conflict produces one `MessageLevel::Warning` through the launch's
+`UserMessageSink` in CLI, TUI and API. Name the path, contributing sources
+and decision.
+
+| Overlay source | Result for this launch |
+| --- | --- |
+| Explicit `-o` or `--overlay`, or equivalent direct TUI/API request, even if also configured | Honor the requested mapping and warn that it overrides only the conflicting part of the exclusion for this launch. |
+| Configuration, in the same file or any other layer in either order | Keep the exclusion, skip the conflicting overlay and warn which mapping was skipped. |
+
+For a checkout at `/foo` excluding `bar`, `-o 'dir(/foo/bar:/foo/bar)'`
+overrides the exclusion for that mapping. Only the overlap is overridden:
+a mapping onto the excluded path's own guest location (`/workspace/bar`
+in a normal session) replaces that target for the launch, while a mapping
+that exposes the host path elsewhere is added and the target stays
+excluded at its usual location. The next launch without the flag
+honors the saved rule. Other exclusions, read-only restrictions and all
+independent mount checks still apply. Neither decision changes configuration.
+
+On a writable mount, the directory starts empty and the file starts absent.
+The agent can run `cd app && npm ci && npm test` and create the file privately.
+Processes in that container share these writes until it exits. Every new
+container starts fresh, including retries and later steps of one workflow.
+Run installation and tests in the same container. Other edits, including
+lockfile changes, remain shared. Read-only access also prevents writes to
+excluded paths. awman never renames, moves, deletes or creates host content
+to enforce a rule. If the selected runtime cannot deliver the resulting
+view, refuse before execution with the runtime, path and reason. Never
+switch runtimes or expose an excluded host path as a fallback.
 
 ## Projects
 
@@ -822,8 +892,7 @@ writable. A primary-repository project audit mounts the primary writable and
 other repositories read-only; a Default audit sees only its repository. Failed
 launches, agents and rebuilds are distinct, visible failures, never successful
 skips. Docker and Apple build directly; builtin uses its source/builder policy
-and reports unavailable rebuilding explicitly. SBX refuses Dockerfile refresh
-because its runtime uses agent kits.
+and reports unavailable rebuilding explicitly.
 
 Setup audits (`init`, `ready --refresh`, and `project setup --audit`) select
 the agent definition's auto/edit mode when it declares one. For Codex this is
@@ -963,7 +1032,8 @@ unsupported-attachment error; named sessions are never relabeled Default.
   the shared schema; an existing name edits that member, a name from another layer creates an
   explicit project override, collisions are refused with the input kept) and then a value. Member
   values are a comma list or a JSON array of strings; `null` removes the override. Additive lists
-  (`workflows.dynamic.guidance`, `overlays`) show a header plus one row per project entry. Enter/e
+  (`workflows.dynamic.guidance`, `overlays`, `workspace.excludedDirs`,
+  `workspace.excludedFiles`) show a header plus one row per project entry. Enter/e
   edits one entry, Ctrl+N appends, u/Delete removes. An entry is one string kept verbatim, typed
   on one line with `\n` for a line break and `\\` for a backslash, and is never split on commas.
   Removing the last entry stores an explicit `[]`; u on the header removes the override. u on a
@@ -1352,13 +1422,27 @@ User-facing labels and explanations call the embedded backend the "builtin
 runtime". Dependency names belong in internal implementation details and the attribution at the bottom of the runtimes documentation. The
 guest hostname for explicitly allowed host ports is `host.builtin.internal`.
 
-`runtime.kind` selects `docker` (default), `apple`, `sbx`, or `builtin`.
-`sbx` is enabled experimentally on Apple silicon macOS and Linux x86_64;
-unsupported hosts fail explicitly without fallback. `builtin` is experimental. The builtin microVM is an experimental
+`runtime.kind` selects `docker` (default), `apple` or `builtin`. `builtin` is
+experimental. The builtin microVM is an experimental
 preview on macOS Apple Silicon and Linux x86_64 GNU builds with read/write
 `/dev/kvm` access; Linux ARM64 remains gated. Unsupported hosts fail explicitly
 without substituting another runtime. Unknown values are rejected, never
-silently mapped to Docker. Configuration uses the nested `runtime` object:
+silently mapped to Docker. The removed Docker Sandboxes spellings `sbx` and
+`docker-sbx-experimental` are refused from every source (config file,
+`AWMAN_RUNTIME_KIND`, `--set`, `config set`) before any runtime, daemon or
+agent work, with exit code 2 and one removal message that names the file or
+variable, the key and the value and points at the global repair command. They
+are never mapped to another runtime. The TUI shows the same message in a fatal
+startup modal; headless, API and worker launches report it as a startup error.
+
+`awman config set runtime.kind <value> --global` (and `config unset runtime.kind
+--global`) is a configuration-only path: it starts no session, runtime, daemon,
+host-agent ping or credential refresh, so it repairs a file holding a removed
+value. It validates the whole candidate global file, changes only
+`runtime.kind`, keeps other settings, saves a valid choice without booting it,
+refuses and writes nothing when the value or any other setting is invalid, and
+warns when `AWMAN_RUNTIME_KIND` is set (it is never overridden). Configuration
+uses the nested `runtime` object:
 
 ```json
 {
@@ -1462,11 +1546,9 @@ Fresh dynamic workflows include the leader and every agent offered to it;
 resume checks the saved workflow's agents. Continuing the review approves
 preparation of the listed images before any agent starts. Hosts with nobody
 to ask use their headless profile. Building runtimes provision missing agent
-Dockerfiles and require the project image; importing and sandbox runtimes keep
+Dockerfiles and require the project image; the importing runtime keeps
 their own image preparation. There is no separate image dialog or post-leader
 build pass. Generation may only narrow the prepared scope.
-Sandbox tool lists also require a supported native settings delivery path;
-currently only Claude's sandbox startup script applies them.
 
 The internal `awman machine …` first-argument route is reserved for the
 same-executable microVM worker and is not a public command. Existing runtime
@@ -1494,7 +1576,7 @@ overrides instead of loading an installed runtime.
   stay available. An explicit `--plan` conflicts with explicit `--auto` and
   `--yolo`; an inherited yolo/auto level is suppressed with a notice.
   A route that cannot deliver the mode (custom agent without a `[modes]`
-  delivery, an ACP agent that cannot select a mode, a sandbox kit that cannot
+  delivery, an ACP agent that cannot select a mode, a runtime that cannot
   carry it) is refused with `native_capability_unavailable` before image setup;
   a contradictory provider selector in `--agent-flag`, `agents.flags` or mounted
   configuration is `agent_mode_conflict` (usage error), and a mode the agent
@@ -1590,7 +1672,7 @@ not refused by the marker; partial, empty, future-only or conflicting records, e
 Antigravity's own behavior; they are never reported complete, and a task-supplying
 interactive launch on the consumer route logs a warning that setup could not be confirmed.
 A malformed record is a settings error on every route, naming its source (host path or
-profile) without its contents. Docker Sandboxes does not run this check.
+profile) without its contents.
 The check runs once in shared engine preparation against the effective private
 settings; no host agent is started and no consent is supplied.
 
