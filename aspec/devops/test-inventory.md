@@ -13,9 +13,8 @@ its counts as an acceptance threshold. The Git history preserves that history.
 
 Some registered suites belong to no gate cell because only a real host can run
 them. `artifact-apple-smoke` and `artifact-docker-smoke` are release-critical
-and run through `make release` native kits; `artifact-sbx-smoke` is the optional
-provider diagnostic. The release SBX smoke is declared in the manifest's
-`[release.sbx_smoke.*]` table rather than as a suite. See
+and run through `make release` native kits, alongside the macOS and Linux
+offline boot checks. These are the four required native checks. See
 [testing.md](testing.md#required-release-checks).
 
 For a new behavior, update its contract test and manifest suite. For a new

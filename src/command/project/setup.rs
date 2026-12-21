@@ -553,14 +553,7 @@ impl ProjectSetupCommand {
         frontend: &mut dyn InitFrontend,
     ) -> Result<ProjectSetupOutcome, CommandError> {
         require_project_owned(&self.session)?;
-        // Every project container needs the complete multi-mount layout; a
-        // runtime without it (sbx) is refused before anything is built.
         let runtime = self.engines.runtime.clone();
-        if !runtime.capabilities().project_workspace() {
-            return Err(CommandError::ProjectRuntimeUnsupported {
-                runtime: runtime.display_name().into(),
-            });
-        }
         let agent = AgentName::new(
             self.flags
                 .agent

@@ -60,7 +60,6 @@ fn fixture(id: &'static str) -> Fixture {
     let engines = Engines {
         runtime: runtime.clone(),
         container_runtime: Some(runtime.clone()),
-        sandbox_runtime: None,
         git_engine: Arc::new(GitEngine::with_env(env.clone())),
         overlay_engine: overlay.clone(),
         auth_engine: Arc::new(AuthEngine::with_paths(

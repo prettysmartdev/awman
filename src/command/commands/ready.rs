@@ -474,10 +474,8 @@ impl Command for ReadyCommand {
             text: "Checking agent image…".into(),
         });
 
-        // The active runtime, whatever its paradigm: ReadyEngine branches on
-        // its capabilities itself (kit-declarative sandboxes emit a kit), and
-        // refuses a custom agent on a runtime that cannot run one as a failed
-        // step, before any kit or image work.
+        // The active runtime: ReadyEngine branches on its capabilities
+        // (build or import) itself.
         let runtime = self.engines.runtime.clone();
         let resolved_builtin = resolve_builtin_inputs(
             &mut session,

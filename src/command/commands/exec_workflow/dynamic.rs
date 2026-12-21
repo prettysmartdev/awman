@@ -1437,11 +1437,7 @@ impl ExecWorkflowCommand {
         // directory, as every step gets. The leader only designs the
         // workflow, so it may read history but never commit.
         let _ = worktree_git_mount; // The engine derives the read-only plan.
-        let system_prompt = match self
-            .output_dir
-            .as_ref()
-            .filter(|_| self.engines.runtime.capabilities().arbitrary_host_mounts)
-        {
+        let system_prompt = match self.output_dir.as_ref() {
             Some(dir) => {
                 crate::data::fs::command_outputs::prepare_output_dir(dir, false).map_err(
                     |source| crate::data::error::DataError::Io {

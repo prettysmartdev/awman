@@ -10,13 +10,11 @@ use awman::command::{
 use awman::data::{
     config::{env::EnvSnapshot, ConfigFile, ConfigOverrides, EffectiveConfig, FileKind},
     daemon_state::StopMode,
-    message::UserMessageSink,
     session::{AgentHandle, Session, SessionOpenOptions},
 };
 use awman::engine::{
     agent_runtime::{
         execution::AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-        ReadyAgentOptions, ResolvedAgentOptions,
     },
     container::BuildRequest,
     daemon::core::{TerminalHub, TerminalHubConfig},
@@ -70,19 +68,18 @@ impl AgentRuntimeEngine for Runtime {
     }
     fn capabilities(&self) -> &Capabilities {
         static CAPS: Capabilities = Capabilities {
-            arbitrary_host_mounts: true,
-            kit_declarative: false,
-            has_image_store: true,
             image_acquisition: ImageAcquisition::Build,
             per_launch_vm_settings: true,
-            reports_resource_stats: false,
         };
         &CAPS
     }
     fn is_available(&self) -> bool {
         true
     }
-    fn build(&self, _: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+    fn build(
+        &self,
+        _: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         panic!("refusal must precede agent allocation")
     }
     fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
@@ -102,14 +99,6 @@ impl AgentRuntimeEngine for Runtime {
     }
     fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
         panic!("no agent")
-    }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: ReadyAgentOptions,
-        _: &mut dyn UserMessageSink,
-    ) -> Result<(), EngineError> {
-        panic!("no image allocation")
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         panic!("no image probe")
@@ -149,7 +138,7 @@ fn write_config(s: &TestSandbox, kind: &str) {
 }
 fn fake_engines(config: &EffectiveConfig) -> Result<Engines, EngineError> {
     let name = config.runtime_selection().unwrap().as_str();
-    Engines::with_process_runtime(config, Arc::new(Runtime(name)), None, None)
+    Engines::with_process_runtime(config, Arc::new(Runtime(name)), None)
 }
 async fn startup_override(s: &TestSandbox, from: &str, to: &'static str) {
     write_config(s, from);
@@ -251,7 +240,7 @@ async fn invalid_config_unavailable_or_mismatched_backend_allocates_no_daemon() 
     ));
     let mismatch =
         DaemonRuntime::bootstrap_with_engine_factory(bootstrap(env.clone(), &[]), |config| {
-            Engines::with_process_runtime(config, Arc::new(Runtime("builtin")), None, None)
+            Engines::with_process_runtime(config, Arc::new(Runtime("builtin")), None)
         })
         .await;
     assert!(mismatch

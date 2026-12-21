@@ -219,7 +219,6 @@ fn engines(s: &TestSandbox, session: &Session, store: Arc<Store>) -> Engines {
     Engines {
         runtime: store.clone(),
         container_runtime: None,
-        sandbox_runtime: None,
         git_engine: Arc::new(GitEngine::with_env(env.clone())),
         overlay_engine: overlay.clone(),
         auth_engine: Arc::new(AuthEngine::with_paths(

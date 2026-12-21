@@ -67,7 +67,6 @@ and reproduce tests. Locally:
 | `make test-boundary AWMAN_TEST_HOST_RESOURCES=…` | the `boundary` tier against the real engines and services you name | the named resources |
 | `make test-guest` | fetches the pinned guest fixtures, then the `guest` tier | Apple Silicon or KVM, verified payload (`make payloads`), Docker or Apple Containers for the fixtures |
 | `make test-artifact ARTIFACT=/abs/path/awman` | this host's declared release artifact contracts | the executable and offline isolation; macOS also needs HVF and guest fixtures |
-| `make validate-sbx [LINUX_HOST=user@host]` | lightweight experimental SBX smoke on this Mac and optionally Linux over SSH, with a saved report ([details](testing.md#docker-sandboxes-developer-validation)) | sbx >= 0.54, already logged in on each host; no API keys or setup |
 | `make gates` | `cargo xtask gates check`: manifest, generated files, Makefile contract and these documents | none |
 | `make architecture-lint` | the layering lint and `cargo xtask lint hygiene` | none |
 
@@ -90,7 +89,7 @@ and reproduce tests. Locally:
   `cargo xtask test list` prints the expected test set.
 - `AWMAN_TEST_HOST_RESOURCES` is a comma-separated list of `docker=<DOCKER_HOST>`,
   `local-registry=<ip:port>`, `git-transports`, `docker-base-image=<reference>`,
-  `apple-containers`, `docker-sbx`, `hypervisor`, `builtin-payload=<dir>`,
+  `apple-containers`, `hypervisor`, `builtin-payload=<dir>`,
   `offline`, `public-network`, `registry-credentials=<file>` and
   `private-registry-reference=<repository>:<tag>`. Example:
   `make test-boundary AWMAN_TEST_HOST_RESOURCES=docker=unix:///var/run/docker.sock,git-transports`.
@@ -171,14 +170,12 @@ fixtures and an owned loopback registry, runs the registered guest, boundary and
 artifact suites, and removes its registry even on failure. Missing prerequisites
 fail the run; they never count as passing skips.
 
-The release itself does not use this diagnostic or `make validate-sbx` reports.
-`make release` runs its required native checks from prebuilt kits and its own
-SBX smoke on the Mac and, with an explicit `LINUX_HOST`, on that Linux host. The
-Linux host needs SSH, KVM, Git, a Docker Engine usable by that login, the offline
-enforcement primitives and enough disk (plus a signed-in `sbx`, Git 2.32 or newer
-and an OCI-capable builder for the Linux SBX smoke); no Rust toolchain, checkout
-or GitHub credential. The release Mac also needs the Apple Containers service and
-a signed-in `sbx`. See [release.md](release.md#prerequisites-the-prepared-environment).
+The release itself does not use this diagnostic.
+`make release` runs its four required native checks from prebuilt kits: two on
+the release Mac and two on the Linux host. The
+Linux host needs SSH, KVM, a Docker Engine usable by that login, the offline
+enforcement primitives and enough disk; no Rust toolchain, checkout
+or GitHub credential. The release Mac also needs the Apple Containers service. See [release.md](release.md#prerequisites-the-prepared-environment).
 
 The first Linux release proves atomic executable replacement and cached restart.
 It does not claim migration from a previous Linux builtin release, because none

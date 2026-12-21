@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use super::error::WorkerEngineError;
 use crate::data::checkout_paths::{lease_dir, leases_dir};
 use crate::data::ids::LeaseId;
-use crate::engine::agent_runtime::Capabilities;
 
 fn io(path: &Path, e: impl std::fmt::Display) -> WorkerEngineError {
     WorkerEngineError::Io(format!("{}: {e}", path.display()))
@@ -196,7 +195,10 @@ pub fn remove_orphaned_lease_dirs(work_root: &Path, active: &[LeaseId]) -> usize
         .count()
 }
 
-/// What the run's runtime can honour for a lease, read off its capabilities.
+/// What the run's runtime can honour for a lease. Every runtime awman
+/// ships (Docker, Apple Containers, builtin) honours all of it, so
+/// production always uses [`Self::full`]; [`Self::check`] stays the
+/// fail-closed gate between a work item's requirements and that support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LeaseRuntimeSupport {
     /// `exec.read_only` (`lease_read_only`).
@@ -214,12 +216,14 @@ pub struct LeaseRuntimeSupport {
 pub struct Ineligible(pub String);
 
 impl LeaseRuntimeSupport {
-    pub fn from_capabilities(caps: &Capabilities) -> Self {
+    /// Full support: a read-only workspace mount, `/awman/output`, skill
+    /// mounts and per-command secret environment.
+    pub const fn full() -> Self {
         Self {
-            read_only_workspace: caps.read_only_workspace(),
-            outputs_mount: caps.mounts_outputs(true),
-            skill_mounts: caps.arbitrary_host_mounts,
-            secret_env: !caps.kit_declarative,
+            read_only_workspace: true,
+            outputs_mount: true,
+            skill_mounts: true,
+            secret_env: true,
         }
     }
 
@@ -360,12 +364,6 @@ impl CheckoutOutcome {
 // after all overlays have been collected, independent of its source.
 use crate::engine::container::options::ContainerOption;
 use crate::engine::error::EngineError;
-
-pub(crate) fn read_only_unsupported(runtime: &str) -> EngineError {
-    EngineError::Config(format!(
-        "the {runtime} runtime cannot mount the workspace read-only; this run requires a read-only workspace"
-    ))
-}
 
 /// Include linked-worktree administrative state, which can live outside the
 /// checkout and is often mounted as a sidecar so Git works in the guest.

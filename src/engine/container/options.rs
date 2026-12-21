@@ -396,9 +396,7 @@ pub enum ContainerOption {
 /// in `env_passthrough` or `env_literal`, **and whose host value is actually
 /// resolvable**.
 ///
-/// Mirrors the rationale of the sbx path's `CLAUDE_CODE_OAUTH_TOKEN` silent
-/// skip ([`crate::engine::sandbox::dsbx::auth::inject_credentials`]):
-/// when the harness has **declared** an env var (via `env(VAR)`) that already
+/// When the harness has **declared** an env var (via `env(VAR)`) that already
 /// authenticates the same provider, the keychain OAuth token is redundant and
 /// its presence causes the container to receive two conflicting credentials for
 /// the same service.

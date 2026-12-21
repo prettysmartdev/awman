@@ -337,6 +337,20 @@ pub fn close_preparation(root: &Path, d: &Decision, now: DateTime<Utc>) -> Step<
     let _lock = store_lock(root)?;
     let prior = super::load_ledgers(std::slice::from_ref(&ledger))
         .map_err(|e| Stop::new("state-corrupt", format!("read preparation ledger: {e:#}")))?;
+    // The old preparation span belongs to its recorded contract. A successor
+    // retains it as historical evidence rather than appending a new-schema end.
+    // Undecodable lines of another schema (future, or historical with an
+    // invalid value) stay for the report's diagnostics. The recorder refuses
+    // such a ledger, and a timing gap must never stop the release.
+    if !prior.legacy.is_empty()
+        || foreign_schema_line(&ledger)
+        || prior
+            .events
+            .iter()
+            .any(|event| event.schema != EVENT_SCHEMA)
+    {
+        return Ok(());
+    }
     let span = format!("prep-{}", d.sample_id);
     if prior.events.iter().any(|e| {
         e.name() == "preparation"
@@ -372,6 +386,17 @@ pub fn close_preparation(root: &Path, d: &Decision, now: DateTime<Utc>) -> Step<
     recorder.record(now, end);
     let _ = recorder.checkpoint(now);
     Ok(())
+}
+
+/// Whether a parseable line names a schema other than the current one: the
+/// condition under which [`Recorder::open`] treats the ledger as read only.
+fn foreign_schema_line(ledger: &Path) -> bool {
+    std::fs::read(ledger).is_ok_and(|bytes| {
+        bytes.split(|b| *b == b'\n').any(|line| {
+            serde_json::from_slice::<serde_json::Value>(line)
+                .is_ok_and(|v| v["schema"].as_u64() != Some(u64::from(EVENT_SCHEMA)))
+        })
+    })
 }
 
 /// Resolve invocation identity without ever inferring a missing decision from

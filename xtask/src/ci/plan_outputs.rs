@@ -151,7 +151,6 @@ mod tests {
         let o = outputs(&m, &plan).unwrap();
         let jobs: BTreeSet<String> = serde_json::from_value(o["jobs"].clone()).unwrap();
         assert!(jobs.iter().all(|job| !job.contains("ci-guest")));
-        assert!(jobs.iter().all(|job| !job.contains("macos-arm64-sbx")));
         let shards = o["shards"].as_object().unwrap();
         for job in &jobs {
             let entries = shards[job].as_array().unwrap();

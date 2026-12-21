@@ -69,7 +69,7 @@ pub fn require_adapter(command: &[&str], definition: &AgentDefinition) -> Result
 
 /// Create the execution-private native lifecycle channel for an
 /// interactive automation launch when the selected adapter has a guest
-/// lifecycle source and the runtime mounts host directories. Its options
+/// lifecycle source. Its options
 /// go into the launch's `AgentRunOptions::automation_channel` before
 /// option resolution; the same mount is passed to [`start`]. Without a
 /// channel the native source simply stays unestablished.
@@ -77,12 +77,11 @@ pub fn prepare_channel(
     session: &Session,
     definition: &AgentDefinition,
     profile: &ProfileSession,
-    container_runtime: bool,
 ) -> Result<Option<ChannelMount>, CommandError> {
     let Some(adapter) = adapter_for(definition) else {
         return Ok(None);
     };
-    if adapter.native_lifecycle() != NativeLifecycle::GuestChannel || !container_runtime {
+    if adapter.native_lifecycle() != NativeLifecycle::GuestChannel {
         return Ok(None);
     }
     ChannelMount::create(&session.env().temp_dir(), profile.execution_id().clone())

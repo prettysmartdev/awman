@@ -559,7 +559,7 @@ mod engine_boundary {
     use awman::engine::agent::definition::{AdditionalDirsMode, PROJECT_CONTEXT_SEPARATOR};
     use awman::engine::agent::registry::AgentRegistry;
     use awman::engine::agent::AgentRunOptions;
-    use awman::engine::agent_runtime::ResolvedAgentOptions;
+
     use awman::engine::error::EngineError;
     use std::path::Path;
     use std::sync::Arc;
@@ -591,12 +591,9 @@ mod engine_boundary {
     }
 
     fn container(
-        resolved: ResolvedAgentOptions,
+        resolved: awman::engine::container::options::ResolvedContainerOptions,
     ) -> awman::engine::container::options::ResolvedContainerOptions {
-        match resolved {
-            ResolvedAgentOptions::Container(options) => *options,
-            _ => panic!("container options expected"),
-        }
+        resolved
     }
 
     fn mounted(

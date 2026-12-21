@@ -620,28 +620,20 @@ fn preparation_rejects_config_read_only_and_unsupported_mounts_before_creating_a
     use awman::command::work_item::edit::prepare_draft_edit;
     use awman::data::config::overlays::CollectedOverlays;
     use awman::data::message::RecordingMessageSink;
-    for (config, global) in [
-        (
-            r#"{"overlays":["context(repo:rw)","context(repo:ro)"]}"#,
-            false,
-        ),
-        (r#"{"runtime":{"kind":"sbx"}}"#, true),
-    ] {
-        let sandbox = TestSandbox::for_test(TestCase::component("command::draft_sync::preparation_rejects_config_read_only_and_unsupported_mounts_before_creating_a_draft"));
-        let directory = if global {
-            sandbox.awman_home()
-        } else {
-            sandbox.work().join(".awman")
-        };
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("config.json"), config).unwrap();
-        let session = session(&sandbox);
-        let mut collected = CollectedOverlays::default();
-        let mut sink = RecordingMessageSink::new();
-        assert!(prepare_draft_edit(&session, None, &mut collected, "raw body", &mut sink).is_err());
-        assert!(sink.all().is_empty());
-        assert!(collected.context_overlays.is_empty());
-    }
+    // A global `runtime.kind` naming the removed Docker Sandboxes runtime no
+    // longer reaches preparation: opening the session refuses it (covered by
+    // `command::config::retired_runtime_*`).
+    let config = r#"{"overlays":["context(repo:rw)","context(repo:ro)"]}"#;
+    let sandbox = TestSandbox::for_test(TestCase::component("command::draft_sync::preparation_rejects_config_read_only_and_unsupported_mounts_before_creating_a_draft"));
+    let directory = sandbox.work().join(".awman");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("config.json"), config).unwrap();
+    let session = session(&sandbox);
+    let mut collected = CollectedOverlays::default();
+    let mut sink = RecordingMessageSink::new();
+    assert!(prepare_draft_edit(&session, None, &mut collected, "raw body", &mut sink).is_err());
+    assert!(sink.all().is_empty());
+    assert!(collected.context_overlays.is_empty());
 }
 
 // ---------------------------------------------------------------------------

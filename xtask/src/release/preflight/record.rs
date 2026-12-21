@@ -9,15 +9,11 @@ pub const REPORT_SCHEMA: u32 = 1;
 pub enum Mode {
     Inspect,
     Exercise,
-    ExerciseRepair,
     Admission,
 }
 impl Mode {
     pub fn exercises(self) -> bool {
         self != Self::Inspect
-    }
-    pub fn repairs(self) -> bool {
-        matches!(self, Self::ExerciseRepair | Self::Admission)
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,14 +64,6 @@ pub enum Cleanup {
     Unverified { detail: String },
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RepairRecord {
-    pub action: String,
-    pub attempted: bool,
-    pub refused: Option<String>,
-    pub result: String,
-    pub evidence: Option<String>,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckRecord {
     pub schema: u32,
     pub id: String,
@@ -89,7 +77,6 @@ pub struct CheckRecord {
     pub outcome: CheckOutcome,
     pub code: Option<String>,
     pub original_error: Option<String>,
-    pub repair: Option<RepairRecord>,
     pub ownership: Option<Ownership>,
     pub cleanup: Cleanup,
     pub proves: String,
@@ -102,7 +89,6 @@ pub struct PreflightReport {
     pub version: String,
     pub commit: String,
     pub plan_sha256: String,
-    pub selection_sha256: String,
     pub linux_host: Option<String>,
     pub started: DateTime<Utc>,
     pub finished: Option<DateTime<Utc>>,
@@ -157,7 +143,7 @@ mod tests {
             assert_eq!(safe(value), "[redacted]");
         }
         assert!(!safe("ok\x1b[2J\nnext").contains('\x1b'));
-        assert!(Mode::Admission.exercises() && Mode::Admission.repairs());
-        assert!(!Mode::Inspect.exercises() && !Mode::Exercise.repairs());
+        assert!(Mode::Admission.exercises() && Mode::Exercise.exercises());
+        assert!(!Mode::Inspect.exercises());
     }
 }

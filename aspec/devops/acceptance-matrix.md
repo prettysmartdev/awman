@@ -15,7 +15,7 @@ them; it is not a claim that those tests have passed on that platform.
 | command | contract | both | declared by suite | all-hosted | default | covered | `awman-cli::component command::workflow::concurrent_idempotent_submissions_have_exactly_one_owner` (gate `pr`) |
 | daemon | contract | both | declared by suite | all-hosted | default | covered | `awman-cli::component daemon::lifecycle::regression_585680c3_f23e75a4_9eac9cda_two_ready_daemons_have_distinct_state` (gate `pr`) |
 | frontend | contract | both | declared by suite | all-hosted | default | covered | `awman::awman frontend::tui::contracts::command_edit_validation_and_resize_preserve_user_input` (gate `pr`) |
-| squad | contract | both | declared by suite | all-hosted | default | covered | `awman-cli::component squad::refusal::sandbox_refusal_precedes_task_allocation_and_every_runtime_call` (gate `pr`) |
+| squad | contract | both | declared by suite | all-hosted | default | covered | `awman-cli::component squad::refusal::runtime_refusal_precedes_task_allocation_and_every_runtime_call` (gate `pr`) |
 | worker | contract | both | declared by suite | all-hosted | default | covered | `awman-cli::component worker::protocol::wsp_conformance_covers_auth_affinity_events_epoch_and_wire` (gate `pr`) |
 | security | contract | both | declared by suite | all-hosted | default | covered | `awman-cli::component security::trust::hostile_workflow_agent_definitions_are_refused_before_any_host_or_container_launch` (gate `pr`) |
 | templates | contract | both | declared by suite | all-hosted | default | covered | `awman-cli::boundary templates::shipped_templates_equal_the_files_under_templates` (gate `pr`) |

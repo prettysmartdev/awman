@@ -721,10 +721,10 @@ the admitted agent. Skill folders the agent could only discover in a repository
 do not cause a refusal. A queued job delivers no skills, so it reports no
 [skill collisions](03-agent-sessions.md#skill-collisions-and-warnings).
 Changes to project settings, bindings or the prepared image
-before execution invalidate the admission. Docker Sandboxes and unsupported
+before execution invalidate the admission. Unsupported
 runtime or binding changes are refused too. Ordinary worker command
 submissions without project admission cannot run a named-project job. Windows
-named projects, Docker Sandboxes, and WSP project leases remain unsupported.
+named projects and WSP project leases remain unsupported.
 
 ---
 

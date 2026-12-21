@@ -57,9 +57,7 @@ existing config. Copies are bounded and private, and never written back.
 
 Built-in OpenCode 2 and Cursor require explicit caller authorization for yolo;
 frontend defaults and implied dynamic/squad automation are not authorization.
-They are refused on Docker Sandboxes until per-execution state and credential
-scope isolation exists. Docker Sandboxes is experimental on macOS arm64 and
-Linux x86_64. Version observations are diagnostics, not a launch gate:
+Version observations are diagnostics, not a launch gate:
 an unreadable, unknown or newer version only warns, and only a confirmed wrong
 OpenCode major refuses. No exact-version pin or tested-build approval exists.
 Resolved env grants and secret overrides are registered before runtime output is
@@ -138,7 +136,8 @@ The daemon sends no CORS headers.
 - **Credential material in transit** — Replacement credentials travel only as request-only secret carriers (`SecretString`/`CommandSecrets`) with a strict duplicate-rejecting decoder, bounded bodies, static error text, constant-time equality and zeroing; they are never stored, hashed for deduplication or echoed. Metadata persisted for idempotency is non-secret and canonical. Helper payloads are written atomically through held directory descriptors with no-follow opens and hard-link/symlink rejection; a rename never counts as the agent consuming a credential. Each agent credential has one refresh owner and awman never runs a second refresher. Credential live-update and restart capabilities are withheld until real native consumption is evidenced.
 - **Builtin microVM boundary** — The builtin runtime executes untrusted agent code inside a Linux microVM. Its worker is the same awman executable re-executed in a private internal mode; the kernel and guest-agent payloads are embedded build inputs with pinned provenance and verified hashes. Runtime execution must not extract or download a host executable, firmware DSO, or helper bundle. KVM on Linux or the required Hypervisor.framework entitlement on Apple Silicon is mandatory; missing access is a clear startup error, never a host-execution or weaker-backend fallback. Explicit `builtin.builder.enabled` is an image preparation exception, owned by the Layer 1 `AgentImagePreparer`: it may invoke only the local Docker or Apple Containers CLI selected by the resolved `docker-local` (Unix socket) or `apple-local` source, reached only through the `LocalImageBuilder` build handle, and the built image is imported from that same source. Only callers whose `BuildPolicy` permits it may build. With an enabled compatible local builder, `awman ready` (`Ready`), API session setup, the `chat`/`exec prompt` launch check, workflow prerequisite solves (including dynamic workflows and worker leases), and squad evaluation compare source input hashes and may build missing or stale images, even when an older copy is installed. This follows the image freshness contract in the architecture design and WI 0163. Installed images therefore still permit read-only source metadata inspection when that builder is enabled; a failed session preparation retains the previous image with a stale-image warning so the session can repair its build inputs. Explicit `ready --build` fails on a preparation error. `ImportOnly` and `CheckOnly` policies never build or probe a builder; launches with the builder disabled or without a buildable source retain check-only behavior for installed images. These CLIs do not execute agents or start/manage VMs, and agent execution never leaves the builtin runtime; other sources never cause a host build, and a disabled builder, an incompatible source or a missing builder fails closed to normal source import rather than to another source or runtime.
 - **Per-session builtin launch settings** — The builtin guest network policy, vCPU count and memory are resolved from each session's effective config at every launch (foreground and background alike), never fixed once per process, so a repo's narrowing of the global network policy applies wherever an agent for that repo runs. A repo block that would widen the global policy is a configuration error at launch. The builtin state directory is process-wide: a repo-level `builtin.stateDir` that resolves to a different directory than the process's is rejected, naming both paths, and is never silently ignored or followed.
-- **Tool restrictions fail closed** — An agent that lacks an allowed/disallowed-tools flag is a configuration error on every available runtime (Docker, Apple Containers and builtin); a tool restriction is never silently dropped. The configured `yoloDisallowedTools` list is one: `AgentEngine` adds it to every `--yolo` launch and refuses an agent that cannot deliver it. Docker Sandboxes is experimental on macOS arm64 and Linux x86_64; sandbox restrictions require a verified synchronous apply before agent startup. The engine retains the admitted mount authority and pinned source identity through SBX creation. Existing SBX sandboxes are refused until exclusion across policy apply and agent startup is qualified; an idle inspection and an awman-only lock are insufficient. Agent-home context files require a root-owned last-content digest before replacement or removal, and policy destinations must have no symlink ancestors.
+- **Retired runtime values fail closed** — The Docker Sandboxes (`sbx`) runtime was removed; see docs/11-runtimes.md. `sbx` and `docker-sbx-experimental` are refused from every config and environment source with exit 2 before any runtime, daemon, host-agent ping or credential refresh starts, and are never mapped to another runtime. `awman config set runtime.kind <docker|apple|builtin> --global` repairs the file without constructing a runtime. Old SBX sandboxes are never discovered, adopted or deleted by awman.
+- **Tool restrictions fail closed** — An agent that lacks an allowed/disallowed-tools flag is a configuration error on every available runtime (Docker, Apple Containers and builtin); a tool restriction is never silently dropped. The configured `yoloDisallowedTools` list is one: `AgentEngine` adds it to every `--yolo` launch and refuses an agent that cannot deliver it.
 - **Builtin memory accounting** — The configured memory is the requested RAM allocation passed to the VMM. Guest-visible `MemTotal` reflects the platform boot layout and excludes Linux-reserved pages. The pinned x86_64 bundled-kernel layout below the MMIO gap adds low RAM and the kernel extent to that allocation. Native acceptance must bound the observed total using the pinned layout and prove that a per-launch memory increase changes guest RAM accordingly. Host memory budgeting must also cover VM overhead and concurrent sessions; guest OOM handling is not a host-process memory limit.
 
 - **Private runtime state** — Builtin state, worker control sockets, locks, logs, and writable disk images live under a user-private runtime directory with restrictive permissions and collision-safe ownership. Unix socket paths must fit the platform limit; configuration must leave room for derived paths. Do not use predictable world-writable socket locations or place credentials in worker argv, logs, or persistent runtime metadata.
@@ -304,11 +303,11 @@ Project membership is organization, not authorization: it never grants filesyste
   or the setup folder. A read-only run mounts **every** repository and the setup folder read-only;
   a writable overlay overlapping any of them or their Git directories is refused.
 - A runtime that cannot mount the complete selected set refuses the launch before any agent starts
-  with a capability error (Docker Sandboxes, which accepts one workspace directory). A `repos`
+  with a capability error. A `repos`
   selection of one repository does not turn a project launch into a single-workspace launch: the
   capability requirement is unchanged. Reuse keys and labels
-  of project launches include the project ID and a digest of its bindings, so a persistent sandbox
-  or container can never be reused with a different workspace.
+  of project launches include the project ID and a digest of its bindings, so a persistent
+  VM or container can never be reused with a different workspace.
 - Remote and queued execution carries identifiers plus a target-owned admission/snapshot token (never client paths). The
   executing daemon resolves its own stored project with that ID under its own authorization and
   fails preflight when it is absent, unapproved or has different bindings. A client-supplied path is
@@ -492,8 +491,7 @@ A queued or remote named-project job runs only under an admission the executing 
 - **Refusals.** Forged, unknown, replayed, expired, revoked and mismatched tokens and changed
   sources or images fail before any agent starts, with stable codes that do not echo the token.
   Custom definitions without frozen delivery and secret values without provider references are
-  refused at issue until those deliveries exist. Windows named projects, Docker Sandboxes project
-  launches and WSP project leases remain refused. Frontend selection and client paths grant nothing.
+  refused at issue until those deliveries exist. Windows named projects and WSP project leases remain refused. Frontend selection and client paths grant nothing.
 - **Journal.** Lookups (including every queued job's dequeue) never rewrite the journal; a journal
   over 16 MiB is refused, never truncated or reset. Terminal, revoked and expired-unstarted records
   are pruned 7 days after they stop being usable, with their private run state. Revocation applies
@@ -945,8 +943,8 @@ authorized to mount, publish or delete.
   repositories may contain skills, but awman selects only the one setup source and never merges
   another repository's skills into what it delivers.
   Custom ACP delivery uses the same selected source, the same warnings and the same project
-  roots/context delivery as stdio. Adapters without project roots/context delivery, and sandbox
-  runtimes without project mounts, remain capability refusals.
+  roots/context delivery as stdio. Adapters without project roots/context delivery, and runtimes
+  without project mounts, remain capability refusals.
 - **Skill warnings.** For each named-project agent launch, aggregate all observed collision
   records into exactly one `Warning` UserMessage, prefixed `skill collision:`, before agent start
   through the shared sink. Group all names and affected sources, paths and repository labels;
@@ -1063,7 +1061,7 @@ Keep the read-only policy and refuse missing or invalid mount plans.
 - **No fallback to the old mount.** A runtime or layout that cannot express
   the plan refuses before any agent starts, with an error naming the
   runtime or layout. A linked checkout never receives a writable mount of
-  the whole common directory. Docker Sandboxes cannot nest mounts and refuses a
+  the whole common directory. A runtime that cannot nest mounts refuses a
   checkout whose Git common directory would be writable in the guest. A
   Windows host cannot spell a linked worktree's host-absolute Git path in a
   Linux guest: Default workflow agents there keep running without Git
@@ -1165,8 +1163,8 @@ worktrees' Git metadata.
   other argument is a parse error. It never becomes a directory overlay,
   and a `dir()` overlay naming a Docker socket or control path stays
   refused. The Docker backend's bridge (socket or named pipe, host
-  `docker` group) is unchanged; builtin, Apple Containers and Docker
-  Sandboxes have no bridge and refuse the grant.
+  `docker` group) is unchanged; builtin and Apple Containers
+  have no bridge and refuse the grant.
 - **Explicit grant only.** The grant takes effect only when it is declared
   by the caller or the trusted user: `--overlay 'docker()'` on the
   invocation (CLI/TUI, or an API request where the retired flag was
@@ -1328,19 +1326,8 @@ never mounted. Apple Containers and Docker objects are removed only by names,
 tags and an owner label reserved for that run, never by pruning, and a leaked or
 unverifiable object voids the result.
 
-The release SBX smoke uses the operator's existing `sbx` login on the Mac and,
-only when explicitly selected, on the Linux host. It never logs in or out, reads
-no provider key or keychain, passes no secret to a sandbox and runs no agent or
-provider task: a disposable shell sandbox on a private scratch workspace, then
-preparation-only readiness through the exact asset with authentication mode
-`none`, credential refresh disabled, private `AWMAN_HOME` and a private empty
-repository. The Linux host receives a fixed script and the asset bytes over SSH
-with agent forwarding disabled. Ownership is recorded before the first mutation
-and cleanup removes only what that record names. It does not establish provider
-authentication or effective agent policy.
-
 The `HostAgentPinger` exception above is unchanged: the release command adds no
-trigger and no second host-agent mechanism. Native and SBX results are operator
+trigger and no second host-agent mechanism. Native results are operator
 evidence, not Actions attestations; the build provenance of every asset is
 an Actions attestation, and publication requires both. Native kill and
 containment behavior on macOS and Windows must be validated on the real

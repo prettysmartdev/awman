@@ -74,7 +74,12 @@ fn add_measurement_labels(value: &mut serde_json::Value) {
                     "legacy" => "unavailable",
                     _ => "unavailable",
                 };
-                object.insert("label".into(), serde_json::Value::String(label.into()));
+                // Segments already have a semantic `label` (step/check/wait
+                // name). Preserve it alongside the measurement classification.
+                object.insert(
+                    "measurement_label".into(),
+                    serde_json::Value::String(label.into()),
+                );
             }
             for child in object.values_mut() {
                 add_measurement_labels(child);
@@ -120,37 +125,13 @@ pub fn lineage_summary(root: &Path, sample_id: &str) -> String {
         .find_map(|b| b.generation)
         .map(|g| g.to_string())
         .unwrap_or_else(|| "unknown".into());
-    let mut selected_hosts: Vec<String> = ledger
-        .events
-        .iter()
-        .filter(|event| event.sample_id == sample_id && event.name() == "check.inputs-ready")
-        .filter(|event| {
-            event
-                .input
-                .binding
-                .check_id
-                .as_deref()
-                .is_some_and(|id| id.starts_with("sbx."))
-        })
-        .map(|event| {
-            let host = event
-                .input
-                .binding
-                .host_id
-                .as_deref()
-                .unwrap_or("selected-host");
-            let destination = event
-                .data_str("destination")
-                .unwrap_or("destination unavailable");
-            format!("{host}={destination}")
-        })
-        .collect();
-    selected_hosts.sort();
-    selected_hosts.dedup();
-    let selected_hosts = if selected_hosts.is_empty() {
-        "unavailable".into()
+    let inventory = if sample.cohort.selection.is_some() {
+        format!(
+            "historical-selected-SBX={}",
+            sample.selected_sbx_hosts.join(",")
+        )
     } else {
-        selected_hosts.join(",")
+        "checks=native.macos-arm64,native.macos-arm64-apple,native.linux-x64,native.linux-x64-docker".into()
     };
     let decision = duration(
         sample
@@ -178,7 +159,7 @@ pub fn lineage_summary(root: &Path, sample_id: &str) -> String {
         )
     };
     format!(
-        "timing: version={version}; source={commit}; generation={generation}; selected-SBX={selected_hosts}; outcome={}; decision-to-verified={decision}; critical-path={critical}; lineage-breakdown={:?}; cohort={}",
+        "timing: version={version}; source={commit}; generation={generation}; {inventory}; outcome={}; decision-to-verified={decision}; critical-path={critical}; lineage-breakdown={:?}; cohort={}",
         sample.outcome,
         sample.breakdown,
         if sample.percentile_eligible {
@@ -236,7 +217,12 @@ fn relativize_paths(a: &mut Analysis, roots: &[PathBuf]) {
             }
         }
     }
-    for c in a.cohorts.iter_mut().chain(a.selection_rollups.iter_mut()) {
+    for c in a
+        .cohorts
+        .iter_mut()
+        .chain(a.rollups.iter_mut())
+        .chain(a.historical_selection_rollups.iter_mut())
+    {
         diagnostics.extend(c.reasons.iter_mut());
     }
     for d in diagnostics {
@@ -329,10 +315,14 @@ fn acceptance(a: super::timing::Acceptance) -> &'static str {
 }
 
 fn cohort_key(c: &super::timing::CohortKey) -> String {
+    let historical = c
+        .selection
+        .map(|selection| format!("historical/{}/", selection.kebab()))
+        .unwrap_or_default();
     format!(
-        "{}/{}/{}; requirement={}; environment={}",
+        "{}/{}{}/{}; environment={}",
         c.kind.kebab(),
-        c.selection.kebab(),
+        historical,
         c.condition.kebab(),
         c.requirement_set,
         c.environment_id
@@ -392,12 +382,25 @@ pub(super) fn render_text(a: &Analysis) -> String {
 
     for s in &a.samples {
         writeln!(out, "\nSample {} [{}]", s.sample_id, label(s)).unwrap();
+        if s.historical {
+            writeln!(
+                out,
+                "  historical requirements (excluded from current-contract populations)"
+            )
+            .unwrap();
+        }
+        let historical = s
+            .cohort
+            .selection
+            .map(|selection| format!("; historical SBX: {}", selection.kebab()))
+            .unwrap_or_default();
         writeln!(
             out,
-            "  cohort: {}; SBX: {}; condition: {}; outcome: {}",
+            "  cohort: {}; condition: {}; requirement: {}{}; outcome: {}",
             s.cohort.kind.kebab(),
-            s.cohort.selection.kebab(),
             s.cohort.condition.kebab(),
+            s.cohort.requirement_set,
+            historical,
             s.outcome
         )
         .unwrap();
@@ -453,32 +456,34 @@ pub(super) fn render_text(a: &Analysis) -> String {
             None => writeln!(out, "  release: unknown (no pinned attempt binding)"),
         }
         .unwrap();
-        let sbx: Vec<&str> = s
-            .durations
-            .keys()
-            .filter_map(|k| k.strip_prefix(super::timing::stats::field::CHECK_PREFIX))
-            .filter(|c| c.starts_with("sbx."))
-            .collect();
-        writeln!(
-            out,
-            "  SBX obligations: {}",
-            if sbx.is_empty() {
-                "unknown (no pinned inventory)".to_string()
-            } else {
-                sbx.join(", ")
-            }
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "  selected SBX hosts: {}",
-            if s.selected_sbx_hosts.is_empty() {
-                "unavailable".to_string()
-            } else {
-                s.selected_sbx_hosts.join(", ")
-            }
-        )
-        .unwrap();
+        if s.cohort.selection.is_some() {
+            let sbx: Vec<&str> = s
+                .durations
+                .keys()
+                .filter_map(|k| k.strip_prefix(super::timing::stats::field::CHECK_PREFIX))
+                .filter(|c| c.starts_with("sbx."))
+                .collect();
+            writeln!(
+                out,
+                "  SBX obligations: {}",
+                if sbx.is_empty() {
+                    "unknown (no pinned inventory)".to_string()
+                } else {
+                    sbx.join(", ")
+                }
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "  selected SBX hosts: {}",
+                if s.selected_sbx_hosts.is_empty() {
+                    "unavailable".to_string()
+                } else {
+                    s.selected_sbx_hosts.join(", ")
+                }
+            )
+            .unwrap();
+        }
         if !s.stops.is_empty() {
             writeln!(out, "  stops (in order): {}", s.stops.join(" -> ")).unwrap();
             for attempt in &s.attempts {
@@ -540,7 +545,11 @@ pub(super) fn render_text(a: &Analysis) -> String {
                 super::timing::stats::field::TIME_TO_STOP,
             ),
         ] {
-            writeln!(out, "  {title}: {}", duration(s.durations.get(key))).unwrap();
+            if key != super::timing::stats::field::ADMISSION_SBX_EXPORT
+                || s.durations.contains_key(key)
+            {
+                writeln!(out, "  {title}: {}", duration(s.durations.get(key))).unwrap();
+            }
         }
         for (key, d) in &s.durations {
             if let Some(check) = key.strip_prefix(super::timing::stats::field::CHECK_PREFIX) {
@@ -569,7 +578,11 @@ pub(super) fn render_text(a: &Analysis) -> String {
                 super::timing::stats::field::DECISION_TO_VERIFIED,
             ),
         ] {
-            writeln!(out, "  {title}: {}", duration(s.durations.get(key))).unwrap();
+            if key != super::timing::stats::field::ADMISSION_SBX_EXPORT
+                || s.durations.contains_key(key)
+            {
+                writeln!(out, "  {title}: {}", duration(s.durations.get(key))).unwrap();
+            }
         }
         // Per-release targets from decision-to-verification. One sample is a
         // pass or miss for this release only; cohort percentiles are below.
@@ -898,5 +911,46 @@ mod tests {
             a.cohorts[0].percentile_status,
             super::super::timing::Acceptance::Pass
         );
+    }
+}
+
+#[cfg(test)]
+mod json_labels_tests {
+    use super::*;
+    use crate::release::timing::validate::testkit;
+
+    #[test]
+    fn measurement_labels_preserve_critical_path_and_component_names() {
+        let analysis = analyze(
+            &testkit::current_verified().ledger(),
+            &ValidationOptions::default(),
+        );
+        let original = serde_json::to_value(analysis).unwrap();
+        let mut labelled = original.clone();
+        add_measurement_labels(&mut labelled);
+        let before = &original["samples"][0];
+        let after = &labelled["samples"][0];
+        for (a, b) in before["critical_path"]["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(after["critical_path"]["segments"].as_array().unwrap())
+        {
+            assert_eq!(a["label"], b["label"]);
+            assert!(b["measurement_label"].is_string());
+        }
+        for (key, group) in before["components"].as_object().unwrap() {
+            for (a, b) in group
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(after["components"][key].as_array().unwrap())
+            {
+                assert_eq!(a["label"], b["label"]);
+                assert!(b["measurement_label"].is_string());
+                assert!(b["duration"]["label"].is_string());
+            }
+        }
+        assert!(after["durations"]["decision_to_verified_ms"]["label"].is_string());
     }
 }

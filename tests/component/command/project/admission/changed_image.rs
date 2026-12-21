@@ -56,14 +56,6 @@ impl AgentRuntimeEngine for ChangedImage {
     fn is_available(&self) -> bool {
         true
     }
-    fn ready_agent(
-        &self,
-        image: &str,
-        options: ReadyAgentOptions,
-        sink: &mut dyn awman::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        self.inner.ready_agent(image, options, sink)
-    }
     fn image_exists(&self, image: &str) -> Result<bool, EngineError> {
         self.inner.image_exists(image)
     }
@@ -86,7 +78,10 @@ impl AgentRuntimeEngine for ChangedImage {
     ) -> Result<(), EngineError> {
         self.inner.build_image(request, sink)
     }
-    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+    fn build(
+        &self,
+        options: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         self.inner.build(options)
     }
     fn list_running(&self, session: &Session) -> Result<Vec<AgentHandle>, EngineError> {

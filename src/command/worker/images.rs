@@ -27,13 +27,12 @@ use crate::{
     },
 };
 
-/// Import-only and kit runtimes retain their existing acquisition path.
+/// Import-only runtimes retain their existing acquisition path.
 /// They must not advertise lease_image_reuse until source builds/imports use
 /// these same reservations and content tags.
 pub(crate) fn supported(runtime: &dyn AgentRuntimeEngine) -> bool {
     runtime.capabilities().image_acquisition
         == crate::engine::agent_runtime::ImageAcquisition::Build
-        && runtime.capabilities().has_image_store
         && matches!(runtime.runtime_name(), "docker" | "apple-containers")
 }
 

@@ -477,7 +477,7 @@ Dynamic mode always enforces `--yolo`, `--worktree`, and `--overlay context(work
 | Agent image build fails | Hard error with build output; workflow does not start; repair loop is not entered |
 | `cursor` or `opencode-v2` leader without an explicit `--yolo` | Refused before the worktree is created |
 | `agents.launchMode` is `acp` and the leader or an offered agent supports ACP | Refused before the leader runs; see [Workflows and unsupported agents](03-agent-sessions.md#workflows-and-unsupported-agents) |
-| Runtime cannot build the protected Git layout (for example, Docker Sandboxes) | Refused before the worktree is created |
+| Runtime cannot build the protected Git layout | Refused before the worktree is created |
 | Leader modifies source files outside the context directory | Dynamic run aborts before executing the generated workflow; changed paths are reported |
 | User restarts the leader via WCB | Current leader container killed, `workflow.toml` deleted, fresh leader launched |
 | Esc during the leader yolo countdown | Countdown cancelled; leader stays running for further interaction |

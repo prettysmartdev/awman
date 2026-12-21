@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 /// Phases in order (design 3.1). `pin` … `confirm` are reconcilable; `land`,
 /// `tag` and `publish` are the only irreversible steps.
@@ -139,6 +139,7 @@ pub struct BuildRecord {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct NativeRecord {
     pub outcome: String,
     pub result_sha256: String,
@@ -150,8 +151,6 @@ pub struct NativeRecord {
     pub finished: Option<DateTime<Utc>>,
     #[serde(default)]
     pub host: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sbx: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<serde_json::Value>,
 }
@@ -186,6 +185,7 @@ pub struct ReleaseRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Journal {
     pub schema: u32,
     pub version: String,
@@ -229,13 +229,9 @@ pub struct Journal {
     pub builds: BTreeMap<String, BuildRecord>,
     #[serde(default)]
     pub native: BTreeMap<String, NativeRecord>,
-    #[serde(default)]
-    pub(crate) sbx_selection: Option<super::runtime_smoke::sbx::SbxSelection>,
-    /// Frozen KVM/Docker SSH destination; separate from explicit SBX selection.
+    /// Frozen KVM/Docker SSH destination.
     #[serde(default)]
     pub(crate) linux_host: Option<String>,
-    #[serde(default)]
-    pub(crate) sbx_smoke: BTreeMap<String, super::runtime_smoke::sbx::SbxSmokeRecord>,
     #[serde(default)]
     pub release: ReleaseRecord,
     /// Timing ledger identity (WI 0097); absent in older journals.
@@ -399,14 +395,7 @@ impl Store {
     pub fn open(dir: &Path) -> Step<Store> {
         private_dir(dir).map_err(|e| Stop::new("state-corrupt", format!("{e:#}")))?;
         for sub in [
-            "assets",
-            "kits",
-            "native",
-            "sbx-smoke",
-            "evidence",
-            "logs",
-            "ci",
-            "fixtures",
+            "assets", "kits", "native", "evidence", "logs", "ci", "fixtures",
         ] {
             private_dir(&dir.join(sub))
                 .map_err(|e| Stop::new("state-corrupt", format!("{e:#}")))?;
@@ -494,21 +483,21 @@ impl Store {
 
     pub fn load(&self) -> Step<Option<Journal>> {
         let path = self.journal_path();
-        if !path.exists() {
+        if !path.try_exists().map_err(anyhow::Error::from)? {
             return Ok(None);
         }
-        let j: Journal =
-            read_json(&path).map_err(|e| Stop::new("state-corrupt", format!("{e:#}")))?;
-        if j.schema != SCHEMA {
-            return Err(Stop::new(
-                "state-corrupt",
-                format!("{} has unsupported schema {}", path.display(), j.schema),
-            ));
-        }
+        let j = super::legacy::journal(
+            read_json(&path)
+                .map_err(|e| Stop::new("state-corrupt", format!("{}: {e:#}", path.display())))?,
+        )?;
+        super::legacy::retained_files(self, &super::evidence::ClaimDoc::identity(&j))?;
         Ok(Some(j))
     }
 
     pub fn save(&self, j: &Journal) -> Step {
+        if j.schema != SCHEMA {
+            return Err(Stop::new("state-corrupt", "cannot write legacy state"));
+        }
         write_json(&self.journal_path(), j)
             .map_err(|e| Stop::new("state-corrupt", format!("{e:#}")))
     }
@@ -575,11 +564,11 @@ impl Store {
     }
 
     /// Compatibility adapter for the original `{at, phase, event, detail}`
-    /// call shape (design 8). With a recorder this is a schema-2
+    /// call shape (design 8). With a recorder this is a schema-3
     /// `legacy.compat` diagnostic carrying the original strings in `data`;
-    /// it never satisfies a required boundary. Without one (read-only
-    /// views) the original pre-schema line is appended, which marks that
-    /// ledger legacy/incomplete. A failed write is counted, never silent.
+    /// it never satisfies a required boundary. Without a recorder the
+    /// observation is counted as lost; historical ledgers stay read only
+    /// and no new pre-schema records are emitted.
     pub fn timing(&self, now: DateTime<Utc>, phase: &str, event: &str, detail: &str) {
         if let Some(r) = self.timing_recorder() {
             let input = super::timing::EventInput::instant(phase, "legacy.compat")
@@ -589,21 +578,10 @@ impl Store {
             r.record(now, input);
             return;
         }
-        use std::io::Write;
-        let line = serde_json::json!({"at": now.to_rfc3339(), "phase": phase, "event": event, "detail": detail});
-        let written = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.timing_path())
-            .and_then(|mut f| writeln!(f, "{line}"));
-        if let Err(e) = written {
-            if self.unrecorded.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-                eprintln!(
-                    "release: warning: timing ledger write failed ({e}); timing is INCOMPLETE"
-                );
-            }
-            self.note_unrecorded();
+        if self.unrecorded.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            eprintln!("release: warning: timing observation has no recorder; timing is INCOMPLETE");
         }
+        self.note_unrecorded();
     }
 
     pub fn log(&self, phase: &str, text: &str) {
@@ -642,12 +620,12 @@ mod tests {
         use crate::release::timing::{EventInput, Identity, Recorder, RecorderConfig};
         let s = awman_test_support::TestSandbox::named("release::journal::compat_timing");
         let now: DateTime<Utc> = "2026-11-28T10:00:00Z".parse().unwrap();
-        // Without a recorder: the original pre-schema line (legacy).
+        // Without a recorder: record a loss, never a new pre-schema line.
         let view = Store::view(&s.root().join("v"));
         std::fs::create_dir_all(&view.dir).unwrap();
         view.timing(now, "target", "missed", "61 min");
-        let text = std::fs::read_to_string(view.timing_path()).unwrap();
-        assert!(text.contains("\"event\":\"missed\"") && !text.contains("schema"));
+        assert!(!view.timing_path().exists());
+        assert_eq!(view.timing_health().loss_count, 1);
         assert!(view
             .timing_event(now, EventInput::instant("x", "decision"))
             .is_none());
@@ -655,12 +633,12 @@ mod tests {
             view.timing_health().dirty,
             "a typed event with no recorder is a gap"
         );
-        // A failed legacy write is counted, never silent.
+        // An unavailable ledger still counts its unrecorded observation.
         let broken = Store::view(&s.root().join("b"));
         std::fs::create_dir_all(broken.timing_path()).unwrap();
         broken.timing(now, "p", "e", "");
         assert_eq!(broken.timing_health().loss_count, 1);
-        // With a recorder: a schema-2 diagnostic keeping the original strings.
+        // With a recorder: a schema-3 diagnostic keeping the original strings.
         let store = Store::view(&s.root().join("r"));
         let r = Recorder::open(RecorderConfig {
             ledger: store.timing_path(),
@@ -679,7 +657,10 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!(
             (v["schema"].as_u64(), v["event"].as_str()),
-            (Some(2), Some("legacy.compat"))
+            (
+                Some(u64::from(crate::release::timing::EVENT_SCHEMA)),
+                Some("legacy.compat")
+            )
         );
         assert_eq!(v["data"]["event"], "missed");
         assert!(!store.timing_health().dirty);

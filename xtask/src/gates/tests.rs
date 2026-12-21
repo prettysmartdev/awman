@@ -562,7 +562,7 @@ fn empty_prefix_suite_is_detected_without_a_compiled_inventory() {
 }
 
 #[test]
-fn nightly_is_hosted_and_sbx_is_blocked_visible_in_diagnostics() {
+fn nightly_is_hosted_and_native_diagnostics_stay_operator_owned() {
     let m = manifest();
     let nightly = plan::create(&m, "nightly", request("schedule", &[]), today()).unwrap();
     assert!(nightly.tests.iter().all(|job| !job.self_hosted));
@@ -570,15 +570,10 @@ fn nightly_is_hosted_and_sbx_is_blocked_visible_in_diagnostics() {
         .builds
         .iter()
         .all(|build| build.blocked_reason.is_none()));
-    let candidate = plan::create(&m, "native-diagnostic", request("local", &[]), today()).unwrap();
-    assert!(candidate
-        .cells
-        .iter()
-        .any(|cell| cell.cell.suite == "boundary-sbx"));
-    assert!(candidate
-        .tests
-        .iter()
-        .any(|job| job.suites.contains("boundary-sbx") && job.blocked_reason.is_some()));
+    assert_eq!(
+        m.gates["native-diagnostic"].execution.as_deref(),
+        Some("operator")
+    );
 }
 
 #[test]
@@ -643,20 +638,11 @@ fn root_resolves_this_checkout() {
 fn release_plan_freezes_assets_smoke_and_native_test_inventory() {
     let m = manifest();
     let p = super::release_plan::create(&m).unwrap();
-    assert_eq!(p["schema"], 1);
+    assert_eq!(p["schema"], 2);
     assert_eq!(p["gate"], "release");
     assert_eq!(p["assets"].as_array().unwrap().len(), 4);
     assert_eq!(p["native"].as_array().unwrap().len(), 4);
-    assert_eq!(p["sbx_smoke"].as_array().unwrap().len(), 2);
-    assert_eq!(
-        p["sbx_smoke"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|s| s["id"] == "sbx.linux-x64")
-            .unwrap()["selection"],
-        "explicit-linux-host"
-    );
+    assert!(p.get("sbx_smoke").is_none());
     let (plan, _) = crate::release::plan::Plan::parse(&serde_json::to_vec(&p).unwrap()).unwrap();
     let native = [
         "native.linux-x64",
@@ -664,46 +650,19 @@ fn release_plan_freezes_assets_smoke_and_native_test_inventory() {
         "native.macos-arm64",
         "native.macos-arm64-apple",
     ];
-    for (selection, linux_selected) in [
-        (crate::release::timing::SbxSelection::MacOnly, false),
-        (crate::release::timing::SbxSelection::LinuxSelected, true),
-    ] {
-        let inventory = crate::release::timing::expected_path(&plan, selection);
-        let mut expected: Vec<_> = native.into_iter().collect();
-        expected.push("sbx.macos-arm64");
-        if linux_selected {
-            expected.push("sbx.linux-x64");
-        }
-        expected.sort_unstable();
-        let mut actual = inventory.checks.clone();
-        actual.sort_unstable();
-        assert_eq!(actual, expected, "exact selected inventory");
-        assert_eq!(
-            inventory.check_dependencies,
-            if linux_selected {
-                BTreeMap::from([(
-                    "sbx.linux-x64".into(),
-                    vec!["native.linux-x64-docker".into()],
-                )])
-            } else {
-                BTreeMap::new()
-            }
-        );
-        for id in &actual {
-            let linux = id.contains("linux");
-            assert_eq!(
-                inventory.check_hosts[id],
-                if linux { "ssh" } else { "local" }
-            );
-            assert_eq!(
-                inventory.check_assets[id],
-                if linux {
-                    "awman-linux-amd64"
-                } else {
-                    "awman-macos-arm64"
-                }
-            );
-        }
+    assert_eq!(
+        plan.native
+            .iter()
+            .map(|n| n.id.as_str())
+            .collect::<Vec<_>>(),
+        native
+    );
+    let inventory = crate::release::timing::expected_path(&plan);
+    assert_eq!(inventory.checks, native);
+    assert!(inventory.check_dependencies.is_empty());
+    for n in &plan.native {
+        assert_eq!(inventory.check_hosts[&n.id], n.host);
+        assert_eq!(inventory.check_assets[&n.id], n.asset);
     }
     for asset in p["assets"].as_array().unwrap() {
         assert_eq!(asset["builder"], "hosted");
@@ -767,16 +726,6 @@ fn release_policy_refuses_added_cells_removed_obligations_and_waivers() {
         .unwrap()
         .required = false;
     assert!(error(&m).contains("required native"));
-    let mut m = manifest();
-    m.release
-        .native
-        .get_mut(manifest::release_policy::SBX_NATIVE)
-        .unwrap()
-        .required = true;
-    assert!(
-        error(&m).contains("opt-in SBX diagnostic"),
-        "provider credentials must not re-enter the release critical path"
-    );
     let mut m = manifest();
     m.gates.get_mut("release").unwrap().cells[0]
         .suites
@@ -868,55 +817,4 @@ fn release_verify_credits_each_shard_to_its_own_producer_across_attempts() {
     for conclusion in ["skipped", "cancelled", "timed_out"] {
         assert!(producer_job(&[job(10, 0, 1, conclusion)], title, 0, 42, 1, 1).is_err());
     }
-}
-
-#[test]
-fn sbx_smoke_is_exact_bounded_and_absent_from_every_hosted_gate() {
-    let m = manifest();
-    let p = super::release_plan::create(&m).unwrap();
-    assert!(
-        !p["native"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|n| n["id"] == manifest::release_policy::SBX_NATIVE),
-        "experimental SBX must not require provider credentials for release"
-    );
-    let n = &m.release.native[manifest::release_policy::SBX_NATIVE];
-    assert_eq!(n.asset, "awman-macos-arm64");
-    assert_eq!(n.host, "local");
-    assert!(!n.required);
-    assert_eq!(n.budget_seconds, 1500);
-    assert!(n.fixtures.is_empty());
-    for gate in m.gates.keys() {
-        assert!(!manifest::validate::cells(&m, gate)
-            .unwrap()
-            .iter()
-            .any(|c| c.suite == manifest::release_policy::SBX_SUITE));
-    }
-}
-
-#[test]
-fn nightly_sbx_executes_the_registered_cell_only_when_the_platform_has_labels() {
-    let mut m = manifest();
-    let rendered = super::render::workflows::outputs(&m)
-        .unwrap()
-        .into_iter()
-        .find(|(p, _)| p.ends_with("nightly.yml"))
-        .unwrap()
-        .1;
-    assert!(rendered.contains("BLOCKED [infrastructure]: macos-arm64-sbx has no runs_on labels"));
-    assert!(!rendered.contains("blocked until issue 86"));
-    m.platforms.get_mut("macos-arm64-sbx").unwrap().runs_on = vec!["sbx-qualified-mac".into()];
-    let rendered = super::render::workflows::outputs(&m)
-        .unwrap()
-        .into_iter()
-        .find(|(p, _)| p.ends_with("nightly.yml"))
-        .unwrap()
-        .1;
-    assert!(rendered.contains("runs-on: sbx-qualified-mac"));
-    assert!(rendered.contains(
-        "cargo xtask test run --suite boundary-sbx --build macos-arm64-ci-guest-builtin"
-    ));
-    assert!(!rendered.contains("BLOCKED [infrastructure]"));
 }

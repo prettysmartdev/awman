@@ -73,8 +73,9 @@ pub struct ResultContributions {
 }
 
 impl CommandStateWriter {
-    /// Record whether `/awman/output` was mounted (see
-    /// `Capabilities::mounts_outputs`). A later call replaces an earlier one.
+    /// Record whether `/awman/output` was mounted. A later call replaces an
+    /// earlier one; an acknowledged mount receipt
+    /// ([`Self::output_mount_receipt`]) reports `true` regardless.
     pub fn record_outputs_mounted(&self, mounted: bool) {
         self.contributions().outputs_mounted = Some(mounted);
     }
@@ -224,6 +225,23 @@ impl CommandStateWriter {
             result.outputs_mounted = Some(true);
         }
         result
+    }
+
+    /// Finalize mount measurement after the command's launches have ended,
+    /// before listing or exporting user outputs. A launch that failed before
+    /// its entrypoint ran leaves an empty internal receipt; remove it here
+    /// while retaining any acknowledged mount fact across later snapshots.
+    pub fn finish_output_mounts(&self) -> ResultContributions {
+        let mut receipts = self.mount_receipts.lock().unwrap();
+        if receipts
+            .iter()
+            .any(|receipt| receipt.as_file().metadata().is_ok_and(|m| m.len() > 0))
+        {
+            self.record_outputs_mounted(true);
+        }
+        receipts.clear();
+        drop(receipts);
+        self.result_contributions()
     }
 
     fn contributions(&self) -> std::sync::MutexGuard<'_, ResultContributions> {

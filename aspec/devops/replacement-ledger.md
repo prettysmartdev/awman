@@ -17,7 +17,7 @@ removed; Git history is the historical record.
 | Daemon and parity | Actual listeners and request routing, local/remote authentication, lifecycle teardown, shared behavior through builtin and daemon backends | `tests/component/daemon`, `tests/component/parity` |
 | Frontends | CLI parsing/output, real API requests and event delivery, TUI key handling, rendering and session switching | `tests/component/frontend`, `src/frontend/tui/contracts.rs` |
 | Squad and worker | Refusal before resource allocation, task leases and epochs, duplicate events, queue ownership, authenticated transport, interrupted/idempotent Git publishing | `tests/component/squad`, `tests/component/worker`, WSP state model |
-| External boundaries | Docker, registry, Git transports, template builds, Apple image-store export/cache and sbx | `tests/boundary` |
+| External boundaries | Docker, registry, Git transports, template builds, Apple image-store export/cache | `tests/boundary` |
 | Native guest and artifact | Boot/exec/import/network, persistent upgrade, builders/strategy, signed offline asset boot, dependency and byte-integrity checks | `tests/guest`, `tests/artifact`; the release-required native checks (boot, Apple Containers and Docker smokes) run in `make release`, the rest in the operator-run native diagnostic |
 | CI and release | Conservative selection, exact compiled inventory/results, authenticated Actions artifacts/jobs, verified release evidence, sealing and publication guards, resume and recovery, operator interaction | `xtask` unit, CI, pipeline and release contracts |
 
@@ -55,8 +55,7 @@ and where it runs is in [cicd.md](cicd.md#gates); the accepted residual risks
 are in [release.md](release.md#residual-risks).
 
 Retained as release blockers: the four-cell `release` gate, exact-byte smoke of
-all four assets, four native checks, the Mac SBX smoke and Linux SBX when
-explicitly selected. Moved to
+all four assets and four native checks. Moved to
 `pr`/`main`/`nightly`: the other Linux unit, component, boundary and xtask suites,
 macOS and Windows host suites, lint, web, musl and arm64 builtin units. Moved to
 `nightly-artifacts` and `nightly-kit`: artifact dependency, helper and policy
@@ -104,7 +103,12 @@ and the builtin library suite. Pure project checks remain in `unit-awman`.
 The manifest filters remain disjoint and complete; no coverage, deadline or
 retry policy is removed or relaxed.
 
-## Linux SBX release selection restored (WI 0112)
+## Historical Linux SBX release selection (WI 0112)
+
+The following record describes coverage before WI 0157. All SBX runtime,
+provider, lifecycle and export obligations below are now **runtime retired**;
+their names and decisions remain here as history, not active requirements.
+The WI 0157 reconciliation below identifies the retained boundaries.
 
 The current plan declares both Mac and conditional Linux SBX. An explicit Linux
 host selects six real-host checks; a saved KVM/Docker host selects five. Current
@@ -177,6 +181,29 @@ No WI 0165 Markdown work item was found in the checkout. Tracker lookup and
 historical commit comparison remain unavailable in this environment; no tracker
 closure or native/publication qualification is claimed. Fake-world timing is
 behavioral evidence and never publication latency evidence.
+
+## Docker Sandboxes retirement (WI 0157)
+
+| Removed obligation | Disposition and retained coverage |
+|---|---|
+| `boundary-sbx` on the operator Mac platform; nightly `sandbox-coverage` | Runtime retired. Remove the cell, platform and job, dedicated identity and provider grants; Docker, Apple, registry, Git, protected Git and read-only project boundaries remain registered. |
+| `artifact-sbx-smoke`, optional SBX native check and both release SBX smokes | Runtime retired. Four assets, exact-byte entrypoint/access-reduction checks and four required native checks remain. Explicit and saved Linux destinations select identical obligations. |
+| SBX engine component suite, test-support identity, CLI capability, cleanup parser and overrides | Runtime retired. Shared chat/exec/workflow, attach/cancel, prepare-only, independent native plan, owner cancellation, daemon/WSP parity, Build/Import and builtin settings stay in their existing suites. |
+| Ten SBX prefixes in `unit-awman` and `component-core-internals` | Runtime retired. Remove those prefixes from both complementary selectors; preserve every other term. All 702 historical baseline and migration rows and their original filters remain. Append this narrowing to the 30 existing NARROW decisions, preserving prior WI 0160 decisions. No historical cell named either dedicated SBX suite, so no synthetic DELETE row is invented. |
+| SBX lifecycle, provider task, export and builder repair scenarios | Runtime retired. Native cleanup moved to `release/native/cleanup.rs`; Apple/Docker validation stays in `release/plan.rs`. Existing pipeline/kit/seal contracts preserve missing/failed evidence, identity tampering, cancellation, lost responses, interrupted upload, retries and anonymous verification. |
+| Current SBX host/timing selection | Runtime retired. Isolated legacy readers/fixtures preserve schema-1 Mac/Linux plans, claims/journals, sealed/unsealed and interrupted recovery, schema-2 and pre-schema ledgers, malformed/future data and mixed state roots. Historical evidence never admits current work, rewrites history, pools cohorts or supplies an invented measured finish. |
+
+Removal refusal and global configuration repair are covered through registered
+`component-command` and `component-core-internals` contracts, with narrow
+shipped executable checks in `artifact-entrypoints`. Unknown historical runtime
+metadata remains unknown. Outputs are measured at launch; failed/stopped stats
+remain unavailable. The squad acceptance-matrix row follows its surviving
+runtime-unavailable test rather than referring to its retired SBX-specific name.
+
+Real Docker/Apple/builtin execution and host process containment still require
+explicit grants on the applicable native hosts. Linux component fakes certify
+contracts only. Missing infrastructure is BLOCKED evidence, never a passing skip;
+fault-world and prepublication rehearsals do not measure publication latency.
 
 ## Continuing policy
 

@@ -23,12 +23,8 @@ pub(super) struct DeferredBackend {
 }
 
 static CAPABILITIES: Capabilities = Capabilities {
-    arbitrary_host_mounts: true,
-    kit_declarative: false,
-    has_image_store: true,
     image_acquisition: crate::engine::agent_runtime::ImageAcquisition::Import,
     per_launch_vm_settings: true,
-    reports_resource_stats: true,
 };
 
 impl DeferredBackend {

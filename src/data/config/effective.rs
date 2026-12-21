@@ -41,7 +41,7 @@ use crate::data::config::builtin_network::{BuiltinNetworkConfig, BuiltinNetworkS
 use crate::data::config::builtin_runtime::{BuiltinRuntimeConfig, DEFAULT_STATE_SUBDIR};
 use crate::data::config::daemon::{DaemonSettings, Interaction};
 use crate::data::config::env::EnvSnapshot;
-use crate::data::config::fields::{self, ConfigKey, Merge, CONFIG_KEYS};
+use crate::data::config::fields::{self, ConfigKey, KeyError, Merge, CONFIG_KEYS};
 use crate::data::config::file::ConfigFile;
 use crate::data::config::flags::FlagConfig;
 use crate::data::config::overrides::ConfigOverrides;
@@ -273,8 +273,31 @@ pub fn env_overrides(
     env: &EnvSnapshot,
     files: &[&ConfigFile],
 ) -> Result<ConfigOverrides, DataError> {
-    ConfigOverrides::from_env(env, |section| map_names(files, section))
-        .map_err(|e| DataError::Other(e.to_string()))
+    ConfigOverrides::from_env(env, |section| map_names(files, section)).map_err(|e| match e {
+        // A retired runtime from the environment names its variable, which
+        // must be cleared: no file edit can override it.
+        KeyError::RetiredRuntime { path, value, .. } => DataError::RetiredRuntime {
+            file: None,
+            error: Box::new(KeyError::RetiredRuntime {
+                env_var: runtime_kind_env_var(env),
+                path,
+                value,
+            }),
+        },
+        e => DataError::Other(e.to_string()),
+    })
+}
+
+/// The `AWMAN_*` variable that sets `runtime.kind` in `env`, if any is set.
+pub fn runtime_kind_env_var(env: &EnvSnapshot) -> Option<String> {
+    env.config_vars()
+        .into_iter()
+        .filter(|(_, raw)| !raw.trim().is_empty())
+        .map(|(var, _)| var)
+        .find(|var| {
+            fields::resolve_env(var, &|_: &str| Vec::new())
+                .is_some_and(|resolved| resolved.path == "runtime.kind")
+        })
 }
 
 /// Where an effective value came from.
@@ -841,8 +864,10 @@ impl EffectiveConfig {
         self.flags.headless.unwrap_or(false)
     }
 
-    /// `runtime.kind`. Serde has already rejected an unknown spelling, so
-    /// this is always `Ok`; the `Result` keeps the engine's error path.
+    /// `runtime.kind`. The key table has already refused an unknown spelling
+    /// and both retired Docker Sandboxes spellings (from files, environment
+    /// and `--set`) before any layer reached here, so this is always `Ok`;
+    /// the `Result` keeps the engine's error path.
     pub fn runtime_selection(&self) -> Result<RuntimeSelection, UnknownRuntimeValue> {
         Ok(self
             .merged

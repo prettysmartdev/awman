@@ -161,7 +161,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
         self.shared.paths.data_paths()
     }
     fn support(&self) -> LeaseRuntimeSupport {
-        LeaseRuntimeSupport::from_capabilities(self.shared.engines.runtime.capabilities())
+        LeaseRuntimeSupport::full()
     }
     /// The worker's `workflows.prerequisites` policy from its global config,
     /// env and no request flags, resolved by push's `policy_for`. The session
@@ -218,16 +218,12 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
     ) -> Result<awman_wsp::labels::WorkerLabels, WorkerError> {
         let settings = self.settings();
         let interaction = interaction.unwrap_or(settings.pull_interaction);
-        let runtime = self.shared.engines.runtime.runtime_name();
-        let kind = if runtime.contains("sbx") || runtime.contains("sandbox") {
-            RuntimeKind::Sbx
-        } else if runtime.contains("apple") {
-            RuntimeKind::Apple
-        } else if runtime.contains("builtin") {
-            RuntimeKind::Builtin
-        } else {
-            RuntimeKind::Docker
-        };
+        let kind = self
+            .shared
+            .engines
+            .runtime
+            .runtime_kind()
+            .map(RuntimeKind::from_backend);
         HostFacts::for_this_build(
             kind,
             WorkerHostKind::Daemon,
@@ -1517,9 +1513,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullHandle for PullHandleAdapter<F>
             run.active.control.cancelled().cancel();
         }
         run.record_outputs_mounted(result.completion.outputs_mounted);
-        let result = run
-            .complete(&self.0.shared.engines, result.completion.result)
-            .await;
+        let result = run.complete(result.completion.result).await;
         run.active.done.cancel();
         self.0.active.lock().unwrap().remove(id.as_str());
         result.map_err(WorkerError::Upstream)

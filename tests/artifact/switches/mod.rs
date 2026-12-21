@@ -2,7 +2,6 @@ use crate::support;
 const OPT_INS: &[&str] = &[
     "AWMAN_TEST_DOCKER",
     "AWMAN_TEST_APPLE_CONTAINER",
-    "AWMAN_TEST_SBX",
     "AWMAN_TEST_BUILTIN",
 ];
 fn observe(

@@ -429,8 +429,7 @@ impl<'a> LaunchPolicy<'a> {
     ///
     /// One helper for every launch path (`chat`, `exec prompt`, workflow
     /// steps, API sessions that go through them) so the same agent shows the
-    /// same notes regardless of runtime. Sandbox runtimes receive them through
-    /// the same frontend, so nothing is shown twice.
+    /// same notes regardless of runtime, so nothing is shown twice.
     pub fn launch_notices(
         agent: &AgentName,
         run: &crate::engine::agent::AgentRunOptions,
@@ -1036,25 +1035,14 @@ pub(crate) fn resolve_agent_policy_pure(
 
 /// The facts [`AgentDefinition::validate_capabilities`] judges for one
 /// admitted policy: the effective modes the outcome decided, the transport,
-/// the requested model, and the engine's runtime and access.
+/// the requested model, and the workspace access.
 ///
 /// [`AgentDefinition::validate_capabilities`]: crate::engine::agent::definition::AgentDefinition::validate_capabilities
 pub(crate) fn launch_capabilities(
     req: &AgentPolicyRequest<'_>,
     outcome: &AgentPolicyOutcome,
-    engine: &crate::engine::agent::AgentEngine,
 ) -> crate::engine::agent::definition::LaunchCapabilities {
-    use crate::engine::agent::definition::RunParadigm;
-    let runtime = engine.runtime();
-    let caps = runtime.capabilities();
     crate::engine::agent::definition::LaunchCapabilities {
-        paradigm: if caps.kit_declarative {
-            RunParadigm::Sandbox
-        } else {
-            RunParadigm::Container
-        },
-        runtime: runtime.display_name(),
-        read_only_supported: caps.read_only_workspace(),
         launch_mode: outcome.policy.launch_mode,
         non_interactive: req.non_interactive,
         model_requested: req.model_requested,
@@ -1074,7 +1062,7 @@ impl LaunchPolicy<'_> {
     /// The only place a launch's native start mode, workspace mount access
     /// and transport are decided (WI 0070). Runs before image preparation,
     /// credentials or mounts. A route that cannot deliver a requested
-    /// `--plan` (headless/interactive/ACP/sandbox kit) fails here too, by the
+    /// `--plan` (headless/interactive/ACP) fails here too, by the
     /// same Layer 1 rule `validate_run` applies again at launch.
     pub fn resolve_agent_policy(
         &self,
@@ -1082,7 +1070,7 @@ impl LaunchPolicy<'_> {
         engine: &crate::engine::agent::AgentEngine,
     ) -> Result<AgentPolicyOutcome, CommandError> {
         let resolved = engine.resolve_definition(self.session, req.agent)?;
-        Self::resolve_agent_policy_for(req, &resolved, engine)
+        Self::resolve_agent_policy_for(req, &resolved)
     }
     /// [`Self::resolve_agent_policy`] for a caller that already resolved the
     /// agent's definition (`AgentEngine::resolve_definition`).
@@ -1097,7 +1085,6 @@ impl LaunchPolicy<'_> {
     pub(crate) fn resolve_agent_policy_for(
         req: AgentPolicyRequest<'_>,
         resolved: &crate::engine::agent::registry::ResolvedAgent,
-        engine: &crate::engine::agent::AgentEngine,
     ) -> Result<AgentPolicyOutcome, CommandError> {
         let mut outcome = resolve_agent_policy_pure(&PureRequest {
             agent: req.agent.as_str(),
@@ -1114,7 +1101,7 @@ impl LaunchPolicy<'_> {
             auto_gap: resolved.mode_gap(crate::engine::agent::PermissionMode::Auto),
             strict: resolved.strict_modes,
         })?;
-        let capabilities = launch_capabilities(&req, &outcome, engine);
+        let capabilities = launch_capabilities(&req, &outcome);
         resolved.validate_capabilities(&capabilities)?;
         if req.plan {
             let probe = crate::engine::agent::AgentRunOptions {
@@ -1125,7 +1112,7 @@ impl LaunchPolicy<'_> {
                 ..Default::default()
             };
             outcome.acp_mode_id = resolved
-                .native_plan_delivery(&probe, capabilities.paradigm)?
+                .native_plan_delivery(&probe)?
                 .and_then(|delivery| delivery.acp_mode_id);
         }
         Ok(outcome)

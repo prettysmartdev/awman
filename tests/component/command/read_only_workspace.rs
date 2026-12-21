@@ -30,7 +30,6 @@ use awman::engine::{
     agent::AgentEngine,
     agent_runtime::{
         execution::AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-        ResolvedAgentOptions,
     },
     auth::AuthEngine,
     container::options::OverlayPermission,
@@ -84,24 +83,16 @@ struct Runtime {
     builds: Mutex<usize>,
 }
 
-fn capabilities(arbitrary_host_mounts: bool) -> Capabilities {
+fn capabilities() -> Capabilities {
     Capabilities {
-        arbitrary_host_mounts,
-        kit_declarative: !arbitrary_host_mounts,
-        has_image_store: arbitrary_host_mounts,
-        image_acquisition: if arbitrary_host_mounts {
-            ImageAcquisition::Build
-        } else {
-            ImageAcquisition::Kit
-        },
+        image_acquisition: ImageAcquisition::Build,
         per_launch_vm_settings: false,
-        reports_resource_stats: false,
     }
 }
 
 impl AgentRuntimeEngine for Runtime {
     fn protected_git_view(&self) -> bool {
-        self.caps.arbitrary_host_mounts
+        true
     }
     fn probe_agent_cli_version(
         &self,
@@ -132,14 +123,6 @@ impl AgentRuntimeEngine for Runtime {
     {
         let _ = env;
         self.import_image_cancellable(request, sink, cancel)
-    }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: awman::engine::agent_runtime::ReadyAgentOptions,
-        _: &mut dyn awman::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        Ok(())
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(true)
@@ -178,48 +161,49 @@ impl AgentRuntimeEngine for Runtime {
     fn is_available(&self) -> bool {
         true
     }
-    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+    fn build(
+        &self,
+        options: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         *self.builds.lock().unwrap() += 1;
-        if let ResolvedAgentOptions::Container(options) = options {
-            let mut prompt_text = options.seeded_prompt.clone().unwrap_or_default();
-            if let Some((_, text)) = &options.system_prompt_inline {
-                prompt_text.push('\n');
-                prompt_text.push_str(text);
-            }
-            for host in options
-                .system_prompt_file
-                .iter()
-                .map(|(host, _, _)| host)
-                .chain(
-                    options
-                        .system_prompt_env_file
-                        .iter()
-                        .map(|(_, host, _)| host),
-                )
-            {
-                prompt_text.push('\n');
-                prompt_text.push_str(&std::fs::read_to_string(host).unwrap_or_default());
-            }
-            self.launches.lock().unwrap().push(Launch {
-                git: options.git_plans().into_iter().cloned().collect(),
-                git_identity: options.git_protection_identity(),
-                overlays: options
-                    .overlays
-                    .iter()
-                    .map(|o| (o.container_path.display().to_string(), o.permission))
-                    .collect(),
-                tmpfs: options.tmpfs.clone(),
-                read_only_workspace: options.read_only_workspace,
-                allow_docker: options.allow_docker,
-                prompt_text,
-                tmpdir: options
-                    .env_literal
-                    .iter()
-                    .find(|e| e.key == "TMPDIR")
-                    .map(|e| e.value.clone()),
-                mode_flags: options.agent_mode_flags.clone(),
-            });
+        let mut prompt_text = options.seeded_prompt.clone().unwrap_or_default();
+        if let Some((_, text)) = &options.system_prompt_inline {
+            prompt_text.push('\n');
+            prompt_text.push_str(text);
         }
+        for host in options
+            .system_prompt_file
+            .iter()
+            .map(|(host, _, _)| host)
+            .chain(
+                options
+                    .system_prompt_env_file
+                    .iter()
+                    .map(|(_, host, _)| host),
+            )
+        {
+            prompt_text.push('\n');
+            prompt_text.push_str(&std::fs::read_to_string(host).unwrap_or_default());
+        }
+        self.launches.lock().unwrap().push(Launch {
+            git: options.git_plans().into_iter().cloned().collect(),
+            git_identity: options.git_protection_identity(),
+            overlays: options
+                .overlays
+                .iter()
+                .map(|o| (o.container_path.display().to_string(), o.permission))
+                .collect(),
+            tmpfs: options.tmpfs.clone(),
+            read_only_workspace: options.read_only_workspace,
+            allow_docker: options.allow_docker,
+            prompt_text,
+            tmpdir: options
+                .env_literal
+                .iter()
+                .find(|e| e.key == "TMPDIR")
+                .map(|e| e.value.clone()),
+            mode_flags: options.agent_mode_flags.clone(),
+        });
         Err(EngineError::Other("captured by test runtime".into()))
     }
     fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
@@ -257,9 +241,9 @@ impl Fixture {
     }
 }
 
-/// A repository, session and engines over a runtime that can (`true`) or
-/// cannot (`false`, the sbx shape) mount host paths read-only.
-fn fixture(s: &TestSandbox, name: &str, workflow: &str, can_mount: bool) -> Fixture {
+/// A repository, session and engines over a runtime that mounts host paths
+/// read-only (every supported runtime does).
+fn fixture(s: &TestSandbox, name: &str, workflow: &str) -> Fixture {
     let repo = RepoBuilder::new(s, name)
         .file("README.md", "fixture\n")
         .file("workflow.toml", workflow)
@@ -278,7 +262,7 @@ fn fixture(s: &TestSandbox, name: &str, workflow: &str, can_mount: bool) -> Fixt
     .unwrap();
     let env = session.env().clone();
     let runtime = Arc::new(Runtime {
-        caps: capabilities(can_mount),
+        caps: capabilities(),
         launches: Default::default(),
         builds: Default::default(),
     });
@@ -287,7 +271,6 @@ fn fixture(s: &TestSandbox, name: &str, workflow: &str, can_mount: bool) -> Fixt
     let engines = Engines {
         runtime: runtime.clone(),
         container_runtime: None,
-        sandbox_runtime: None,
         git_engine: Arc::new(GitEngine::with_env(env.clone())),
         overlay_engine: overlay.clone(),
         auth_engine: Arc::new(AuthEngine::with_paths(
@@ -430,12 +413,11 @@ fn drain(log: &mut tokio::sync::mpsc::UnboundedReceiver<impl serde::Serialize>) 
 
 /// The one sentence every read-only launch tells the agent.
 const PROMPT_LINE: &str = "The workspace at /workspace is mounted read-only";
-const REFUSAL: &str = "cannot mount the workspace read-only";
 
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_prompt_read_only_launch_mounts_ro_tmpfs_keeps_output_writable_and_tells_the_agent() {
     let s = support::sandbox("command::read_only_workspace::exec_prompt_read_only_launch_mounts_ro_tmpfs_keeps_output_writable_and_tells_the_agent");
-    let f = fixture(&s, "prompt-ro", ONE_STEP, true);
+    let f = fixture(&s, "prompt-ro", ONE_STEP);
     let output = s.root().join("api-output");
     let (_, events) = run_prompt(&f, WorkspaceAccess::ReadOnly, false, Some(output.clone())).await;
 
@@ -469,7 +451,7 @@ async fn exec_prompt_read_only_launch_mounts_ro_tmpfs_keeps_output_writable_and_
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_prompt_default_launch_stays_read_write_without_tmpfs_or_prompt_line() {
     let s = support::sandbox("command::read_only_workspace::exec_prompt_default_launch_stays_read_write_without_tmpfs_or_prompt_line");
-    let f = fixture(&s, "prompt-rw", ONE_STEP, true);
+    let f = fixture(&s, "prompt-rw", ONE_STEP);
     let (_, events) = run_prompt(&f, WorkspaceAccess::ReadWrite, false, None).await;
     let launches = f.launches();
     assert_eq!(launches.len(), 1, "{events}");
@@ -494,35 +476,9 @@ async fn exec_prompt_default_launch_stays_read_write_without_tmpfs_or_prompt_lin
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn exec_prompt_is_refused_before_any_effect_on_a_runtime_that_cannot_mount_read_only() {
-    let s = support::sandbox("command::read_only_workspace::exec_prompt_is_refused_before_any_effect_on_a_runtime_that_cannot_mount_read_only");
-    let f = fixture(&s, "prompt-sbx", ONE_STEP, false);
-    let output = s.root().join("never-created");
-    let (result, events) =
-        run_prompt(&f, WorkspaceAccess::ReadOnly, false, Some(output.clone())).await;
-    let err = result.expect_err("a read-only run on sbx must be refused");
-    assert!(
-        matches!(err, CommandError::ReadOnlyWorkspaceUnsupported { .. }),
-        "{err:?}"
-    );
-    assert!(err.to_string().contains(REFUSAL), "{err}");
-    assert_eq!(err.code(), "read_only_workspace_unsupported");
-    assert_eq!(f.builds(), 0, "a refused run launched: {events}");
-    assert!(!output.exists(), "preflight must precede the output dir");
-    // Writable Git checkouts also require the protected-view capability.
-    let (result, _) = run_prompt(&f, WorkspaceAccess::ReadWrite, false, None).await;
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("cannot protect Git"));
-    assert_eq!(f.builds(), 0);
-    s.finish();
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn exec_prompt_refuses_allow_docker_and_never_launches_read_write() {
     let s = support::sandbox("command::read_only_workspace::exec_prompt_refuses_allow_docker_and_never_launches_read_write");
-    let f = fixture(&s, "prompt-docker", ONE_STEP, true);
+    let f = fixture(&s, "prompt-docker", ONE_STEP);
     let (result, _) = run_prompt(&f, WorkspaceAccess::ReadOnly, true, None).await;
     let err = result.expect_err("docker() defeats the read-only mount");
     assert!(
@@ -538,7 +494,7 @@ async fn exec_workflow_command_flag_makes_every_step_read_only() {
     let s = support::sandbox(
         "command::read_only_workspace::exec_workflow_command_flag_makes_every_step_read_only",
     );
-    let f = fixture(&s, "wf-flag", ONE_STEP, true);
+    let f = fixture(&s, "wf-flag", ONE_STEP);
     let (_, events) = run_workflow(&f, WorkspaceAccess::ReadOnly, false, false).await;
     let launches = f.launches();
     assert!(!launches.is_empty(), "{events}");
@@ -553,7 +509,7 @@ async fn exec_workflow_command_flag_makes_every_step_read_only() {
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_workflow_step_option_applies_to_that_step_without_the_command_flag() {
     let s = support::sandbox("command::read_only_workspace::exec_workflow_step_option_applies_to_that_step_without_the_command_flag");
-    let marked = fixture(&s, "wf-step-marked", STEP_MARKED, true);
+    let marked = fixture(&s, "wf-step-marked", STEP_MARKED);
     let (_, events) = run_workflow(&marked, WorkspaceAccess::ReadWrite, false, false).await;
     let launches = marked.launches();
     assert!(!launches.is_empty(), "{events}");
@@ -561,7 +517,7 @@ async fn exec_workflow_step_option_applies_to_that_step_without_the_command_flag
     assert_eq!(launches[0].tmpfs, [PathBuf::from("/tmp")]);
     assert!(launches[0].prompt_text.contains(PROMPT_LINE));
 
-    let plain = fixture(&s, "wf-step-plain", ONE_STEP, true);
+    let plain = fixture(&s, "wf-step-plain", ONE_STEP);
     let (_, events) = run_workflow(&plain, WorkspaceAccess::ReadWrite, false, false).await;
     let launches = plain.launches();
     assert!(!launches.is_empty(), "{events}");
@@ -575,31 +531,9 @@ async fn exec_workflow_step_option_applies_to_that_step_without_the_command_flag
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn exec_workflow_with_a_read_only_step_is_refused_up_front_on_a_runtime_that_cannot() {
-    let s = support::sandbox("command::read_only_workspace::exec_workflow_with_a_read_only_step_is_refused_up_front_on_a_runtime_that_cannot");
-    // Step 1 is writable and would run fine; step 2 needs read-only. The
-    // whole run is refused before step 1 launches, not midway.
-    let f = fixture(&s, "wf-late-ro-sbx", LATE_RO_STEP, false);
-    let (result, events) = run_workflow(&f, WorkspaceAccess::ReadWrite, false, false).await;
-    let err = result.expect_err("the read-only step cannot be honoured");
-    assert!(err.to_string().contains(REFUSAL), "{err}\n{events}");
-    assert_eq!(f.builds(), 0, "step 1 ran before the refusal: {events}");
-
-    // Command-level flag on the same runtime: refused as well.
-    let f = fixture(&s, "wf-flag-sbx", ONE_STEP, false);
-    let (result, _) = run_workflow(&f, WorkspaceAccess::ReadOnly, false, false).await;
-    assert!(matches!(
-        result,
-        Err(CommandError::ReadOnlyWorkspaceUnsupported { .. })
-    ));
-    assert_eq!(f.builds(), 0);
-    s.finish();
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn exec_workflow_read_only_step_after_a_writable_step_is_accepted_on_a_capable_runtime() {
     let s = support::sandbox("command::read_only_workspace::exec_workflow_read_only_step_after_a_writable_step_is_accepted_on_a_capable_runtime");
-    let f = fixture(&s, "wf-late-ro", LATE_RO_STEP, true);
+    let f = fixture(&s, "wf-late-ro", LATE_RO_STEP);
     let (_, events) = run_workflow(&f, WorkspaceAccess::ReadWrite, false, false).await;
     let launches = f.launches();
     assert!(!launches.is_empty(), "{events}");
@@ -620,21 +554,21 @@ async fn exec_workflow_refuses_incompatible_combinations_before_launch() {
         "command::read_only_workspace::exec_workflow_refuses_incompatible_combinations_before_launch",
     );
     // --read-only-workspace with setup/teardown steps.
-    let f = fixture(&s, "wf-setup", WITH_SETUP, true);
+    let f = fixture(&s, "wf-setup", WITH_SETUP);
     let (result, _) = run_workflow(&f, WorkspaceAccess::ReadOnly, false, false).await;
     let err = result.expect_err("setup steps run with a writable workspace");
     assert!(err.to_string().contains("setup or teardown"), "{err}");
     assert_eq!(f.builds(), 0);
 
     // --read-only-workspace with --dynamic.
-    let f = fixture(&s, "wf-dynamic", ONE_STEP, true);
+    let f = fixture(&s, "wf-dynamic", ONE_STEP);
     let (result, _) = run_workflow(&f, WorkspaceAccess::ReadOnly, false, true).await;
     let err = result.expect_err("--dynamic cannot be checked up front");
     assert!(err.to_string().contains("--dynamic"), "{err}");
     assert_eq!(f.builds(), 0);
 
     // --read-only-workspace with docker().
-    let f = fixture(&s, "wf-docker", ONE_STEP, true);
+    let f = fixture(&s, "wf-docker", ONE_STEP);
     let (result, _) = run_workflow(&f, WorkspaceAccess::ReadOnly, true, false).await;
     assert!(matches!(
         result,
@@ -732,7 +666,7 @@ async fn run_chat(
 #[tokio::test(flavor = "multi_thread")]
 async fn chat_read_only_launch_mounts_ro_tells_the_agent_and_adds_no_plan_tokens() {
     let s = support::sandbox("command::read_only_workspace::chat_read_only_launch_mounts_ro_tells_the_agent_and_adds_no_plan_tokens");
-    let f = fixture(&s, "chat-ro", ONE_STEP, true);
+    let f = fixture(&s, "chat-ro", ONE_STEP);
     let (_, events) = run_chat(&f, WorkspaceAccess::ReadOnly, false).await;
     let launches = f.launches();
     assert_eq!(launches.len(), 1, "{events}");
@@ -761,25 +695,6 @@ async fn chat_read_only_launch_mounts_ro_tells_the_agent_and_adds_no_plan_tokens
         Some(OverlayPermission::ReadWrite)
     );
     assert!(!launch.prompt_text.contains(PROMPT_LINE));
-    s.finish();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn chat_read_only_is_refused_before_any_effect_where_it_cannot_be_enforced() {
-    let s = support::sandbox("command::read_only_workspace::chat_read_only_is_refused_before_any_effect_where_it_cannot_be_enforced");
-    let f = fixture(&s, "chat-sbx", ONE_STEP, false);
-    let (result, events) = run_chat(&f, WorkspaceAccess::ReadOnly, false).await;
-    let err = result.expect_err("refused on a runtime without read-only mounts");
-    assert_eq!(err.code(), "read_only_workspace_unsupported", "{err}");
-    assert_eq!(f.builds(), 0, "{events}");
-
-    let f = fixture(&s, "chat-docker", ONE_STEP, true);
-    let (result, _) = run_chat(&f, WorkspaceAccess::ReadOnly, true).await;
-    assert!(
-        matches!(&result, Err(CommandError::InvalidFlagValue { flag, .. }) if flag == READ_ONLY_WORKSPACE_FLAG),
-        "{result:?}"
-    );
-    assert_eq!(f.builds(), 0);
     s.finish();
 }
 

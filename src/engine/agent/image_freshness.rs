@@ -1558,12 +1558,8 @@ mod project_tag_tests {
 #[cfg(test)]
 pub(crate) mod test_runtime {
     use super::*;
-    use crate::data::message::UserMessageSink;
     use crate::data::session::Session;
-    use crate::engine::agent_runtime::{
-        AgentHandle, AgentInstance, AgentStats, Capabilities, ReadyAgentOptions,
-        ResolvedAgentOptions,
-    };
+    use crate::engine::agent_runtime::{AgentHandle, AgentInstance, AgentStats, Capabilities};
     use std::collections::{HashMap, HashSet};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Condvar, Mutex};
@@ -1684,12 +1680,8 @@ pub(crate) mod test_runtime {
         }
         fn capabilities(&self) -> &Capabilities {
             static CAPS: Capabilities = Capabilities {
-                arbitrary_host_mounts: true,
-                kit_declarative: false,
-                has_image_store: true,
                 image_acquisition: ImageAcquisition::Build,
                 per_launch_vm_settings: false,
-                reports_resource_stats: false,
             };
             &CAPS
         }
@@ -1793,15 +1785,10 @@ pub(crate) mod test_runtime {
             );
             Ok(())
         }
-        fn ready_agent(
+        fn build(
             &self,
-            _: &str,
-            _: ReadyAgentOptions,
-            _: &mut dyn UserMessageSink,
-        ) -> Result<(), EngineError> {
-            panic!("no agents")
-        }
-        fn build(&self, _: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+            _: crate::engine::container::options::ResolvedContainerOptions,
+        ) -> Result<Box<dyn AgentInstance>, EngineError> {
             panic!("no agents")
         }
         fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {

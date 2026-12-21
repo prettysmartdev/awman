@@ -2,7 +2,7 @@
 //!
 //! First-party agents build it in Rust (`first_party.rs`); custom agents
 //! convert a validated `.awman/agents/<name>.toml` into the same struct.
-//! Option builders, overlays, sbx and launch policy never care which.
+//! Option builders, overlays and launch policy never care which.
 
 use std::path::PathBuf;
 
@@ -226,17 +226,6 @@ pub enum InteractiveSeedDelivery {
     Flag(String),
 }
 
-/// Arguments following `--` on `sbx run`. Managed policy never travels here.
-pub struct SbxTailRequest<'a> {
-    pub interactive: bool,
-    pub model: Option<&'a crate::engine::container::options::ModelFlagForm>,
-    pub mode_flags: &'a [String],
-    pub agent_flags: &'a [String],
-    /// (flag, text) from `SandboxOption::SystemPromptInline`.
-    pub system_prompt: Option<(&'a str, &'a str)>,
-    pub seeded_prompt: Option<&'a str>,
-}
-
 /// How an agent starts in its native plan (or read-only) mode on each
 /// launch route (WI 0070). Replaces the single `plan_flags` array, which
 /// could not say that one route has no delivery while another does.
@@ -310,8 +299,6 @@ pub enum PlanRoute {
     InteractiveModelFallback,
     Headless,
     Acp,
-    SandboxAgentKit,
-    SandboxMixin,
 }
 
 impl PlanRoute {
@@ -321,8 +308,6 @@ impl PlanRoute {
             Self::InteractiveModelFallback => "interactive (model fallback)",
             Self::Headless => "headless",
             Self::Acp => "acp",
-            Self::SandboxAgentKit => "sandbox agent kit",
-            Self::SandboxMixin => "sandbox mixin kit",
         }
     }
 }
@@ -330,37 +315,22 @@ impl PlanRoute {
 /// What one launch must do to start in the native plan mode.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NativePlanDelivery {
-    /// Tokens for the mode-flag region (empty for settings/ACP/mixin delivery).
+    /// Tokens for the mode-flag region (empty for settings/ACP delivery).
     pub argv: Vec<String>,
     /// Private settings patch (opencode-v2 full TUI).
     pub settings: Option<NativeSettingsPatch>,
     /// ACP session mode to select before the first prompt.
     pub acp_mode_id: Option<String>,
-    /// Mixin kit: render the plan permission mode in `session.json`.
-    pub sandbox_permission_mode: bool,
-}
-
-/// Which option-builder is asking. The two paradigms share every validation
-/// rule except ACP, which is container-only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RunParadigm {
-    Container,
-    Sandbox,
 }
 
 /// The effective launch facts [`AgentDefinition::validate_capabilities`]
 /// judges: transport, permission modes (as resolved and as authorized),
-/// model, the runtime's paradigm and capabilities, and workspace access.
+/// model, and workspace access.
 /// Admission builds it from the policy outcome
 /// (`LaunchPolicy::resolve_agent_policy_for`); the runtime boundary builds it
 /// from the prepared run ([`Self::of_run`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LaunchCapabilities {
-    pub paradigm: RunParadigm,
-    /// The runtime's display name, for an actionable refusal.
-    pub runtime: &'static str,
-    /// The runtime can mount the workspace read-only.
-    pub read_only_supported: bool,
     pub launch_mode: LaunchMode,
     pub non_interactive: bool,
     pub model_requested: bool,
@@ -379,15 +349,9 @@ pub struct LaunchCapabilities {
 impl LaunchCapabilities {
     /// The facts of a prepared run, as the runtime boundary sees them. The
     /// engine's own workspace access was already checked by the option
-    /// builder, so read-only support is not judged again here.
-    pub fn of_run(run: &super::AgentRunOptions, paradigm: RunParadigm) -> Self {
+    /// builder.
+    pub fn of_run(run: &super::AgentRunOptions) -> Self {
         Self {
-            paradigm,
-            runtime: match paradigm {
-                RunParadigm::Sandbox => "Docker Sandboxes",
-                RunParadigm::Container => "container",
-            },
-            read_only_supported: true,
             launch_mode: run.launch_mode,
             non_interactive: run.non_interactive,
             model_requested: run.model.is_some(),
@@ -550,29 +514,17 @@ pub struct AgentDefinition {
     /// the binary is called `agy`; correcting it is a behaviour change and
     /// needs its own work item.
     pub ping_argv: Option<Vec<String>>,
-    /// Environment variables always set for this agent, on every paradigm.
+    /// Environment variables always set for this agent, on every launch.
     pub static_env: Vec<(String, String)>,
     /// Host env vars passed through when set (a custom definition's
     /// `auth.env`). Empty for every first-party agent.
     pub auth_env: Vec<String>,
-    /// Allowlist of provider auth env vars accepted via `env(VAR)` overlays
-    /// for launch-time auto-auth under a sandbox-class runtime. An empty list
-    /// requires independently approved sandbox credentials for that agent.
-    ///
-    /// Each var satisfies two constraints, both verified against the Docker
-    /// Sandboxes credentials docs: it maps to an sbx well-known service
-    /// (`engine::auth::service_for_credential`), and the agent's base kit
-    /// routes that service through the host proxy (the kit template's
-    /// `network.allowedDomains` / `environment.proxyManaged`).
-    pub sandbox_auth_env_vars: Vec<String>,
     /// Warning surfaced once per launch for an agent its vendor has
     /// deprecated. `None` for every supported agent.
     pub deprecation_note: Option<String>,
     /// A requested `--yolo` or `--auto` with no flags is
     /// [`EngineError::AgentModeUnsupported`] rather than a silent no-op.
     pub strict_modes: bool,
-    /// Requires disposable per-execution state and credential scope.
-    pub requires_private_session: bool,
     /// Agent-specific refusal text for a strict mode it has no flags for.
     /// A mode without an entry gets a generic sentence.
     pub mode_refusals: Vec<ModeRefusal>,
@@ -679,69 +631,6 @@ impl AgentDefinition {
         roots
     }
 
-    /// Reviewed first-party SBX route, including explicit refused dispositions.
-    pub fn sbx_route(&self) -> Option<super::sbx_contract::SbxRoute> {
-        if self.is_custom() {
-            None
-        } else {
-            super::sbx_contract::sbx_route(&self.name)
-        }
-    }
-
-    /// Render only argv deliveries from the SBX matrix. This preserves the
-    /// published workload entrypoint and never repeats its executable.
-    pub fn sbx_launch_tail(&self, request: &SbxTailRequest<'_>) -> Vec<String> {
-        use super::sbx_contract::SbxDelivery;
-        use crate::engine::container::options::ModelFlagForm;
-        let Some(route) = self.sbx_route().filter(|r| r.is_supported()) else {
-            return Vec::new();
-        };
-        let mut args = if route.is_owned_workload() {
-            self.launch_shape(!request.interactive, request.model.is_some(), false)
-                .into_iter()
-                .skip(self.interactive_entrypoint.len())
-                .collect::<Vec<_>>()
-        } else {
-            let mut args = Vec::new();
-            if !request.interactive {
-                args.extend(self.non_interactive_flag.iter().cloned());
-                args.extend(self.headless_only_flags.iter().cloned());
-                args.extend(self.headless_text_flags.iter().cloned());
-            }
-            args
-        };
-        if route.mode == SbxDelivery::Argv {
-            args.extend_from_slice(request.mode_flags);
-        }
-        if route.model == SbxDelivery::Argv {
-            if let Some(model) = request.model {
-                match model {
-                    ModelFlagForm::Argument(name) => args.extend(["--model".into(), name.clone()]),
-                    ModelFlagForm::Shorthand(flag) => args.push(flag.clone()),
-                }
-            }
-        }
-        if route.agent_flags == SbxDelivery::Argv {
-            args.extend_from_slice(request.agent_flags);
-        }
-        if route.system_prompt == SbxDelivery::Argv {
-            if let Some((flag, text)) = request.system_prompt {
-                args.extend([flag.into(), text.into()]);
-            }
-        }
-        if let Some(prompt) = request.seeded_prompt {
-            if request.interactive {
-                if let InteractiveSeedDelivery::Flag(flag) = &self.interactive_seed_delivery {
-                    args.push(flag.clone());
-                }
-            } else {
-                args.extend(self.headless_prompt_flag.iter().cloned());
-            }
-            args.push(prompt.into());
-        }
-        args
-    }
-
     /// `true` for a definition loaded from a custom TOML file.
     pub fn is_custom(&self) -> bool {
         !matches!(self.origin, AgentOrigin::FirstParty)
@@ -755,37 +644,21 @@ impl AgentDefinition {
         }
     }
 
-    /// Up-front validation shared by `AgentEngine::build_options_with_credentials`
-    /// and `AgentEngine::build_sandbox_options`, so a run rejected on one
-    /// paradigm is rejected identically on the other. This is the defensive
+    /// Up-front validation run by `AgentEngine::build_options_with_credentials`.
+    /// This is the defensive
     /// runtime-boundary check: the capability half is
     /// [`Self::validate_capabilities`], which admission runs on the same facts
     /// before anything is prepared; the rest needs the prepared run (prompt
     /// text, overlays and mounts, tool restrictions).
-    pub fn validate_run(
-        &self,
-        run: &super::AgentRunOptions,
-        paradigm: RunParadigm,
-    ) -> Result<(), EngineError> {
-        self.validate_tool_restrictions(&run.allowed_tools, &run.disallowed_tools, paradigm)?;
-        self.validate_capabilities(&LaunchCapabilities::of_run(run, paradigm))?;
+    pub fn validate_run(&self, run: &super::AgentRunOptions) -> Result<(), EngineError> {
+        self.validate_tool_restrictions(&run.allowed_tools, &run.disallowed_tools)?;
+        self.validate_capabilities(&LaunchCapabilities::of_run(run))?;
         let option_prompt = run
             .initial_prompt
             .as_deref()
             .is_some_and(|p| p.trim_start().starts_with('-'));
-        if paradigm == RunParadigm::Sandbox {
-            if option_prompt {
-                return Err(EngineError::Config("prompts must not start with '-' on Docker Sandboxes; prefix the prompt with a sentence".into()));
-            }
-            if !run.directory_overlays.is_empty()
-                || !run.ssh_directories.is_empty()
-                || !run.command_mounts.is_empty()
-            {
-                return Err(self.sbx_option_refusal("directory overlays or command mounts"));
-            }
-        }
         // Until the pinned CLI's end-of-options behaviour has runtime proof,
-        // refuse option-shaped prompt operands on both paradigms.
+        // refuse option-shaped Cursor prompt operands.
         if self.output_format
             == crate::data::agent_output_format::AgentOutputFormat::CursorStreamJson
             && option_prompt
@@ -806,10 +679,6 @@ impl AgentDefinition {
     /// [`Self::validate_run`] runs it again at the runtime boundary. Reads
     /// nothing but its arguments.
     pub fn validate_capabilities(&self, req: &LaunchCapabilities) -> Result<(), EngineError> {
-        let sandbox = req.paradigm == RunParadigm::Sandbox;
-        if req.workspace_access.is_read_only() && !req.read_only_supported {
-            return Err(crate::engine::worker::lease_workspace::read_only_unsupported(req.runtime));
-        }
         if req.plan && self.native_plan.is_none() {
             return Err(EngineError::PlanModeUnsupported {
                 agent: self.name.clone(),
@@ -818,59 +687,15 @@ impl AgentDefinition {
         // Every launch path funnels through admission and an option builder,
         // so this guard keeps an agent that does not speak ACP out of a
         // container with JSON-RPC framing regardless of the caller.
-        if req.launch_mode == LaunchMode::Acp {
-            if !self.supports_acp {
-                return Err(EngineError::AcpUnsupported {
-                    agent: self.name.clone(),
-                });
-            }
-            // A sandbox-class runtime carries no ACP-piping option: refused
-            // rather than silently launched in the wrong (stdio) mode.
-            if sandbox {
-                return Err(EngineError::UnsupportedOnRuntime {
-                    runtime: req.runtime,
-                    operation: "the ACP launch mode",
-                });
-            }
+        if req.launch_mode == LaunchMode::Acp && !self.supports_acp {
+            return Err(EngineError::AcpUnsupported {
+                agent: self.name.clone(),
+            });
         }
         if req.plan && req.yolo {
             return Err(EngineError::ConflictingOptions(
                 "plan and yolo modes are mutually exclusive".into(),
             ));
-        }
-        if sandbox {
-            use super::sbx_contract::{SbxDelivery, SbxDisposition};
-            if self.requires_private_session {
-                return Err(EngineError::Config(format!("agent '{}' requires per-execution state and credential isolation unavailable on Docker Sandboxes; select a container runtime", self.name)));
-            }
-            let route =
-                self.sbx_route()
-                    .ok_or_else(|| EngineError::CustomAgentRuntimeUnsupported {
-                        name: self.name.clone(),
-                        runtime: "Docker Sandboxes".into(),
-                    })?;
-            if let SbxDisposition::Refused { reason } = route.disposition {
-                return Err(EngineError::Config(format!(
-                    "agent '{}' {reason}; select a container runtime",
-                    self.name
-                )));
-            }
-            if req.model_requested && route.model == SbxDelivery::Refused {
-                return Err(self.sbx_option_refusal("--model"));
-            }
-            if req.agent_flags && route.agent_flags == SbxDelivery::Refused {
-                return Err(
-                    self.sbx_option_refusal("agent flags (`--agent-flag` or `agents.flags`)")
-                );
-            }
-            for (requested, option) in [(req.yolo, "--yolo"), (req.auto, "--auto")] {
-                if requested && route.mode == SbxDelivery::Refused {
-                    return Err(self.sbx_option_refusal(option));
-                }
-            }
-            if req.allow_docker {
-                return Err(self.sbx_option_refusal("docker()"));
-            }
         }
         let (yolo, auto, plan) = (req.yolo, req.auto, req.plan);
         if self.strict_modes && yolo && !req.yolo_authorized {
@@ -914,7 +739,7 @@ impl AgentDefinition {
         }
         // Each route proves its own delivery; a requested plan that this
         // route cannot deliver is refused here, before anything is prepared.
-        self.native_plan_delivery(&req.plan_probe(), req.paradigm)?;
+        self.native_plan_delivery(&req.plan_probe())?;
         Ok(())
     }
 
@@ -950,16 +775,9 @@ impl AgentDefinition {
     }
 
     /// Which route this run takes for native plan delivery. Pure.
-    pub fn plan_route(&self, run: &super::AgentRunOptions, paradigm: RunParadigm) -> PlanRoute {
+    pub fn plan_route(&self, run: &super::AgentRunOptions) -> PlanRoute {
         if matches!(run.launch_mode, LaunchMode::Acp) {
             return PlanRoute::Acp;
-        }
-        if paradigm == RunParadigm::Sandbox {
-            return if self.sbx_route().is_some_and(|r| r.is_owned_workload()) {
-                PlanRoute::SandboxAgentKit
-            } else {
-                PlanRoute::SandboxMixin
-            };
         }
         if self.uses_model_fallback(run.non_interactive, run.model.is_some()) {
             return PlanRoute::InteractiveModelFallback;
@@ -985,7 +803,6 @@ impl AgentDefinition {
     pub fn native_plan_delivery(
         &self,
         run: &super::AgentRunOptions,
-        paradigm: RunParadigm,
     ) -> Result<Option<NativePlanDelivery>, EngineError> {
         if !matches!(run.plan, Some(PlanMode::Enabled)) {
             return Ok(None);
@@ -995,7 +812,7 @@ impl AgentDefinition {
                 agent: self.name.clone(),
             });
         };
-        let route = self.plan_route(run, paradigm);
+        let route = self.plan_route(run);
         let refuse = |reason: &str| EngineError::NativePlanRouteUnsupported {
             agent: self.name.clone(),
             route: route.as_str(),
@@ -1044,35 +861,6 @@ impl AgentDefinition {
             }
             PlanRoute::Interactive => stdio(false)?,
             PlanRoute::Headless => stdio(true)?,
-            PlanRoute::SandboxAgentKit => {
-                if !self.sbx_route().is_some_and(|r| {
-                    r.is_supported() && r.mode == super::sbx_contract::SbxDelivery::Argv
-                }) {
-                    return Err(refuse(
-                        "the agent has no admitted SBX argv route; select a container runtime",
-                    ));
-                }
-                let delivery = stdio(run.non_interactive)?;
-                if delivery.settings.is_some() {
-                    return Err(refuse(
-                        "the plan mode is delivered through private settings, which a sandbox kit cannot stage; select a container runtime",
-                    ));
-                }
-                delivery
-            }
-            PlanRoute::SandboxMixin => {
-                if !self.sbx_route().is_some_and(|r| {
-                    r.is_supported() && r.mode == super::sbx_contract::SbxDelivery::ManagedFile
-                }) {
-                    return Err(refuse(
-                        "the published workload owns its launch arguments and the agent has no awman-managed settings file; select a container runtime with `awman config set runtime.kind docker` (or `apple`), or launch without --plan",
-                    ));
-                }
-                NativePlanDelivery {
-                    sandbox_permission_mode: true,
-                    ..Default::default()
-                }
-            }
         };
         Ok(Some(delivery))
     }
@@ -1258,8 +1046,8 @@ impl AgentDefinition {
     /// either the interactive model fallback subcommand (interactive with a
     /// model), or the headless form plus `headless_only_flags` (and
     /// `headless_text_flags` unless a structured format is in use), or the
-    /// `interactive_only_flags`. Every option builder (container and sbx)
-    /// derives its launch shape from here so they cannot drift.
+    /// `interactive_only_flags`. Every launch path derives
+    /// its launch shape from here so they cannot drift.
     pub fn entrypoint_for_run(&self, run: &super::AgentRunOptions) -> Entrypoint {
         Entrypoint(self.launch_shape(
             run.non_interactive,
@@ -1268,8 +1056,8 @@ impl AgentDefinition {
         ))
     }
 
-    /// The raw parts behind [`Self::entrypoint_for_run`], for callers (the
-    /// sbx tail) that hold resolved options rather than `AgentRunOptions`.
+    /// The raw parts behind [`Self::entrypoint_for_run`], for callers that
+    /// hold resolved options rather than `AgentRunOptions`.
     pub fn launch_shape(
         &self,
         non_interactive: bool,
@@ -1297,13 +1085,12 @@ impl AgentDefinition {
         parts
     }
 
-    /// Check the matrix's tool delivery before provisioning, including direct
-    /// backend option callers. The current matrix manages Claude tools only.
+    /// Refuse a tool restriction the agent declares no flag for, before
+    /// provisioning, including direct backend option callers.
     pub(crate) fn validate_tool_restrictions(
         &self,
         allowed: &[String],
         disallowed: &[String],
-        paradigm: RunParadigm,
     ) -> Result<(), EngineError> {
         use crate::engine::error::ToolRestriction;
         for (tools, flag, restriction) in [
@@ -1314,13 +1101,7 @@ impl AgentDefinition {
             ),
             (allowed, &self.allowed_tools_flag, ToolRestriction::Allowed),
         ] {
-            if !tools.is_empty()
-                && (flag.is_none()
-                    || (paradigm == RunParadigm::Sandbox
-                        && !self
-                            .sbx_route()
-                            .is_some_and(|r| r.tools != super::sbx_contract::SbxDelivery::Refused)))
-            {
+            if !tools.is_empty() && flag.is_none() {
                 return Err(EngineError::ToolRestrictionFlagMissing { restriction });
             }
         }
@@ -1332,36 +1113,8 @@ impl AgentDefinition {
     /// used before F-32. Empty when the agent declares no flag for any
     /// requested mode (a silent no-op, by design — see `yolo_flags`). The
     /// plan part is the argv of this route's [`Self::native_plan_delivery`]
-    /// (empty for a settings, ACP or mixin delivery).
-    pub fn mode_flags(
-        &self,
-        run: &super::AgentRunOptions,
-        paradigm: RunParadigm,
-    ) -> Result<Vec<String>, EngineError> {
-        if paradigm == RunParadigm::Sandbox {
-            use super::sbx_contract::SbxDelivery;
-            let delivery = self
-                .sbx_route()
-                .map(|r| r.mode)
-                .unwrap_or(SbxDelivery::Refused);
-            if delivery == SbxDelivery::Refused {
-                // Retain the typed plan-route refusal for existing callers.
-                self.native_plan_delivery(run, paradigm)?;
-                for (requested, option) in [
-                    (matches!(run.yolo, Some(YoloMode::Enabled)), "--yolo"),
-                    (matches!(run.auto, Some(AutoMode::Enabled)), "--auto"),
-                ] {
-                    if requested {
-                        return Err(self.sbx_option_refusal(option));
-                    }
-                }
-                return Ok(Vec::new());
-            }
-            if delivery == SbxDelivery::ManagedFile {
-                self.native_plan_delivery(run, paradigm)?;
-                return Ok(Vec::new());
-            }
-        }
+    /// (empty for a settings or ACP delivery).
+    pub fn mode_flags(&self, run: &super::AgentRunOptions) -> Result<Vec<String>, EngineError> {
         let mut flags = Vec::new();
         if matches!(run.yolo, Some(YoloMode::Enabled)) {
             flags.extend(self.yolo_flags.iter().cloned());
@@ -1369,19 +1122,10 @@ impl AgentDefinition {
         if matches!(run.auto, Some(AutoMode::Enabled)) {
             flags.extend(self.auto_flags.iter().cloned());
         }
-        if let Some(delivery) = self.native_plan_delivery(run, paradigm)? {
+        if let Some(delivery) = self.native_plan_delivery(run)? {
             flags.extend(delivery.argv);
         }
         Ok(flags)
-    }
-
-    pub(crate) fn sbx_option_refusal(&self, option: &str) -> EngineError {
-        EngineError::Config(format!(
-            "{option} cannot be delivered to '{}' on Docker Sandboxes through its reviewed \
-             workload and policy route; select a container runtime with \
-             `awman config set runtime.kind docker` (or `apple`), or launch without it",
-            self.name
-        ))
     }
 
     /// The sanctioned host ping's `(binary, argv)` for this agent, with the
@@ -1487,14 +1231,12 @@ mod native_plan_tests {
         Argv(Vec<String>),
         Settings(&'static str, serde_json::Value),
         Acp(&'static str),
-        PermissionMode,
         RouteRefused,
         ModelFallbackRefused,
     }
 
-    fn outcome(agent: &str, run: &AgentRunOptions, paradigm: RunParadigm) -> Expect {
-        match def(agent).native_plan_delivery(run, paradigm) {
-            Ok(Some(d)) if d.sandbox_permission_mode => Expect::PermissionMode,
+    fn outcome(agent: &str, run: &AgentRunOptions) -> Expect {
+        match def(agent).native_plan_delivery(run) {
             Ok(Some(d)) if d.acp_mode_id.is_some() => {
                 Expect::Acp(if d.acp_mode_id.as_deref() == Some("plan") {
                     "plan"
@@ -1538,24 +1280,20 @@ mod native_plan_tests {
                 serde_json::json!({"default_agent": "plan"}),
             )
         };
-        // (agent, interactive, headless, interactive+model, acp, sandbox interactive, sandbox headless)
-        let table: Vec<(&str, Expect, Expect, Expect, Expect, Expect, Expect)> = vec![
+        // (agent, interactive, headless, interactive+model, acp)
+        let table: Vec<(&str, Expect, Expect, Expect, Expect)> = vec![
             (
                 "claude",
                 argv(&["--permission-mode", "plan"]),
                 argv(&["--permission-mode", "plan"]),
                 argv(&["--permission-mode", "plan"]),
                 RouteRefused,
-                PermissionMode,
-                PermissionMode,
             ),
             (
                 "codex",
                 argv(&["--sandbox", "read-only"]),
                 argv(&["--sandbox", "read-only"]),
                 argv(&["--sandbox", "read-only"]),
-                RouteRefused,
-                RouteRefused,
                 RouteRefused,
             ),
             (
@@ -1564,16 +1302,12 @@ mod native_plan_tests {
                 argv(&["--agent", "plan"]),
                 argv(&["--agent", "plan"]),
                 Acp("plan"),
-                argv(&["--agent", "plan"]),
-                argv(&["--agent", "plan"]),
             ),
             (
                 "opencode-v2",
                 v2_settings(),
                 argv(&["--agent", "plan"]),
                 ModelFallbackRefused,
-                RouteRefused,
-                RouteRefused,
                 RouteRefused,
             ),
             (
@@ -1582,16 +1316,12 @@ mod native_plan_tests {
                 argv(&["--mode", "plan"]),
                 argv(&["--mode", "plan"]),
                 RouteRefused,
-                RouteRefused,
-                RouteRefused,
             ),
             (
                 "copilot",
                 argv(&["--plan"]),
                 argv(&["--plan"]),
                 argv(&["--plan"]),
-                RouteRefused,
-                RouteRefused,
                 RouteRefused,
             ),
             (
@@ -1600,8 +1330,6 @@ mod native_plan_tests {
                 argv(&["--plan"]),
                 argv(&["--plan"]),
                 Acp("plan"),
-                argv(&["--plan"]),
-                argv(&["--plan"]),
             ),
             (
                 "antigravity",
@@ -1609,46 +1337,30 @@ mod native_plan_tests {
                 argv(&["--mode", "plan"]),
                 argv(&["--mode", "plan"]),
                 RouteRefused,
-                argv(&["--mode", "plan"]),
-                argv(&["--mode", "plan"]),
             ),
         ];
         assert_eq!(table.len(), FIRST_PARTY_AGENTS.len());
-        for (agent, interactive, headless, model, acp, sbx_i, sbx_h) in table {
+        for (agent, interactive, headless, model, acp) in table {
             assert_eq!(
-                outcome(agent, &plan_run(false), RunParadigm::Container),
+                outcome(agent, &plan_run(false)),
                 interactive,
                 "{agent} interactive"
             );
             assert_eq!(
-                outcome(agent, &plan_run(true), RunParadigm::Container),
+                outcome(agent, &plan_run(true)),
                 headless,
                 "{agent} headless"
             );
             let mut with_model = plan_run(false);
             with_model.model = Some("m".into());
             assert_eq!(
-                outcome(agent, &with_model, RunParadigm::Container),
+                outcome(agent, &with_model),
                 model,
                 "{agent} interactive --model"
             );
             let mut over_acp = plan_run(false);
             over_acp.launch_mode = LaunchMode::Acp;
-            assert_eq!(
-                outcome(agent, &over_acp, RunParadigm::Container),
-                acp,
-                "{agent} acp"
-            );
-            assert_eq!(
-                outcome(agent, &plan_run(false), RunParadigm::Sandbox),
-                sbx_i,
-                "{agent} sandbox interactive"
-            );
-            assert_eq!(
-                outcome(agent, &plan_run(true), RunParadigm::Sandbox),
-                sbx_h,
-                "{agent} sandbox headless"
-            );
+            assert_eq!(outcome(agent, &over_acp), acp, "{agent} acp");
         }
     }
 
@@ -1672,16 +1384,8 @@ mod native_plan_tests {
                     non_interactive: headless,
                     ..Default::default()
                 };
-                assert_eq!(
-                    def(agent)
-                        .native_plan_delivery(&run, RunParadigm::Sandbox)
-                        .unwrap(),
-                    None
-                );
-                assert!(def(agent)
-                    .mode_flags(&run, RunParadigm::Container)
-                    .unwrap()
-                    .is_empty());
+                assert_eq!(def(agent).native_plan_delivery(&run).unwrap(), None);
+                assert!(def(agent).mode_flags(&run).unwrap().is_empty());
             }
         }
     }
@@ -1708,12 +1412,10 @@ mod native_plan_tests {
             yolo: Some(YoloMode::Enabled),
             ..Default::default()
         };
-        def("opencode")
-            .validate_run(&run, RunParadigm::Container)
-            .unwrap();
+        def("opencode").validate_run(&run).unwrap();
         run.yolo_authorized = true;
         assert!(matches!(
-            def("opencode").validate_run(&run, RunParadigm::Container),
+            def("opencode").validate_run(&run),
             Err(EngineError::AgentModeUnsupported { mode: "yolo", .. })
         ));
     }
@@ -1724,25 +1426,13 @@ mod native_plan_tests {
         let mut acp = plan_run(false);
         acp.launch_mode = LaunchMode::Acp;
         assert!(matches!(
-            def("claude").validate_run(&acp, RunParadigm::Container),
+            def("claude").validate_run(&acp),
             Err(EngineError::AcpUnsupported { .. })
         ));
-        // Docker Sandboxes keep refusing private-session agents.
-        for agent in ["opencode-v2", "cursor"] {
-            let err = def(agent)
-                .validate_run(&plan_run(true), RunParadigm::Sandbox)
-                .unwrap_err();
-            assert!(
-                err.to_string().contains("requires per-execution state"),
-                "{err}"
-            );
-        }
         // PR #71's --model + mode refusal text is unchanged.
         let mut model = plan_run(false);
         model.model = Some("m".into());
-        let err = def("opencode-v2")
-            .validate_run(&model, RunParadigm::Container)
-            .unwrap_err();
+        let err = def("opencode-v2").validate_run(&model).unwrap_err();
         assert!(
             err.to_string()
                 .contains("cannot combine --model with --plan"),
@@ -1750,21 +1440,12 @@ mod native_plan_tests {
         );
         assert!(err.to_string().contains("opencode mini"), "{err}");
         assert!(err.is_native_capability_unavailable());
-        // A mixin without a managed route is refused, never noted.
-        let err = def("codex")
-            .validate_run(&plan_run(false), RunParadigm::Sandbox)
-            .unwrap_err();
-        assert!(
-            matches!(err, EngineError::NativePlanRouteUnsupported { .. }),
-            "{err:?}"
-        );
-        assert!(err.is_native_capability_unavailable());
         // plan + yolo stays a conflict.
         let mut both = plan_run(false);
         both.yolo = Some(YoloMode::Enabled);
         both.yolo_authorized = true;
         assert!(matches!(
-            def("claude").validate_run(&both, RunParadigm::Container),
+            def("claude").validate_run(&both),
             Err(EngineError::ConflictingOptions(_))
         ));
     }
@@ -1778,7 +1459,7 @@ mod native_plan_tests {
             ..Default::default()
         };
         assert_eq!(
-            d.mode_flags(&run, RunParadigm::Container).unwrap(),
+            d.mode_flags(&run).unwrap(),
             s(&["--mode", "accept-edits", "--mode", "plan"])
         );
         let yolo = AgentRunOptions {
@@ -1786,14 +1467,14 @@ mod native_plan_tests {
             ..Default::default()
         };
         assert_eq!(
-            d.mode_flags(&yolo, RunParadigm::Container).unwrap(),
+            d.mode_flags(&yolo).unwrap(),
             s(&["--dangerously-skip-permissions"])
         );
     }
 
     fn full_argv(agent: &str, run: &AgentRunOptions) -> Vec<String> {
         let d = def(agent);
-        d.validate_run(run, RunParadigm::Container).unwrap();
+        d.validate_run(run).unwrap();
         let resolved =
             ResolvedContainerOptions::resolve(launch_argv_options(&d, run).unwrap()).unwrap();
         let entrypoint = resolved.entrypoint.clone().unwrap().0;
@@ -2104,11 +1785,11 @@ mod native_plan_tests {
         let mut acp = plan_run(false);
         acp.launch_mode = LaunchMode::Acp;
         assert!(matches!(
-            custom.native_plan_delivery(&acp, RunParadigm::Container),
+            custom.native_plan_delivery(&acp),
             Err(EngineError::NativePlanRouteUnsupported { route: "acp", .. })
         ));
         assert!(matches!(
-            custom.native_plan_delivery(&plan_run(true), RunParadigm::Container),
+            custom.native_plan_delivery(&plan_run(true)),
             Err(EngineError::NativePlanRouteUnsupported {
                 route: "headless",
                 ..
@@ -2116,13 +1797,13 @@ mod native_plan_tests {
         ));
         custom.native_plan = None;
         assert!(matches!(
-            custom.native_plan_delivery(&plan_run(false), RunParadigm::Container),
+            custom.native_plan_delivery(&plan_run(false)),
             Err(EngineError::PlanModeUnsupported { .. })
         ));
         // Mount-only needs no native plan.
         assert_eq!(
             custom
-                .native_plan_delivery(&AgentRunOptions::default(), RunParadigm::Container)
+                .native_plan_delivery(&AgentRunOptions::default())
                 .unwrap(),
             None
         );
@@ -2435,203 +2116,6 @@ impl AgentDefinition {
     }
 }
 
-#[cfg(test)]
-mod sbx_tests {
-    use super::super::{
-        first_party::first_party,
-        sbx_contract::{SbxDelivery, SBX_AGENTS},
-        AgentRunOptions,
-    };
-    use super::*;
-    use crate::engine::container::options::ModelFlagForm;
-
-    #[test]
-    fn every_sbx_workload_refuses_the_docker_grant() {
-        for name in SBX_AGENTS {
-            let definition = first_party(name).unwrap();
-            let error = definition
-                .validate_run(
-                    &AgentRunOptions {
-                        allow_docker: true,
-                        ..Default::default()
-                    },
-                    RunParadigm::Sandbox,
-                )
-                .unwrap_err();
-            assert!(
-                error.to_string().contains("docker()")
-                    || error.to_string().contains("select a container runtime"),
-                "{name}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn published_workload_tails_preserve_entrypoints_and_deliver_headless_prompts() {
-        let model = ModelFlagForm::Argument("chosen".into());
-        for (agent, interactive, expected) in [
-            ("claude", true, vec!["--", "hello"]),
-            ("claude", false, vec!["--print", "--", "hello"]),
-            ("codex", true, vec!["--model", "chosen", "hello"]),
-            ("codex", false, vec!["exec", "--model", "chosen", "hello"]),
-            ("copilot", true, vec!["-i", "hello"]),
-            ("copilot", false, vec!["-p", "hello"]),
-        ] {
-            let def = first_party(agent).unwrap();
-            let args = def.sbx_launch_tail(&SbxTailRequest {
-                interactive,
-                model: Some(&model),
-                mode_flags: &["forbidden-mode".into()],
-                agent_flags: &["forbidden-extra".into()],
-                system_prompt: Some(("forbidden-context-flag", "context")),
-                seeded_prompt: Some("hello"),
-            });
-            assert_eq!(args, expected, "{agent}, interactive={interactive}");
-        }
-    }
-
-    #[test]
-    fn owned_tails_include_only_matrix_argv_options() {
-        let model = ModelFlagForm::Argument("chosen".into());
-        for (agent, interactive, expected) in [
-            (
-                "opencode",
-                true,
-                vec![
-                    "--agent", "plan", "--model", "chosen", "extra", "--prompt", "hello",
-                ],
-            ),
-            (
-                "opencode",
-                false,
-                vec![
-                    "run", "--agent", "plan", "--model", "chosen", "extra", "hello",
-                ],
-            ),
-            (
-                "cline",
-                true,
-                vec![
-                    "--tui", "--plan", "--model", "chosen", "extra", "--system", "context", "hello",
-                ],
-            ),
-            (
-                "cline",
-                false,
-                vec![
-                    "--plan", "--model", "chosen", "extra", "--system", "context", "hello",
-                ],
-            ),
-            (
-                "antigravity",
-                true,
-                vec![
-                    "--mode",
-                    "plan",
-                    "--model",
-                    "chosen",
-                    "extra",
-                    "--prompt-interactive",
-                    "hello",
-                ],
-            ),
-            (
-                "antigravity",
-                false,
-                vec![
-                    "--print", "--mode", "plan", "--model", "chosen", "extra", "hello",
-                ],
-            ),
-        ] {
-            let def = first_party(agent).unwrap();
-            let run = AgentRunOptions {
-                plan: Some(PlanMode::Enabled),
-                non_interactive: !interactive,
-                ..Default::default()
-            };
-            let args = def.sbx_launch_tail(&SbxTailRequest {
-                interactive,
-                model: Some(&model),
-                mode_flags: &def.mode_flags(&run, RunParadigm::Sandbox).unwrap(),
-                agent_flags: &["extra".into()],
-                system_prompt: Some(("--system", "context")),
-                seeded_prompt: Some("hello"),
-            });
-            assert_eq!(args, expected, "{agent}, interactive={interactive}");
-        }
-    }
-
-    #[test]
-    fn matrix_admission_refuses_private_sessions_unsupported_options_and_option_shaped_prompts() {
-        for agent in SBX_AGENTS {
-            let def = first_party(agent).unwrap();
-            let route = def.sbx_route().unwrap();
-            assert_eq!(
-                def.validate_run(&AgentRunOptions::default(), RunParadigm::Sandbox)
-                    .is_ok(),
-                route.is_supported(),
-                "{agent}"
-            );
-            for interactive in [true, false] {
-                let run = AgentRunOptions {
-                    initial_prompt: Some("  --looks-like-a-flag".into()),
-                    non_interactive: !interactive,
-                    ..Default::default()
-                };
-                assert!(
-                    def.validate_run(&run, RunParadigm::Sandbox).is_err(),
-                    "{agent}"
-                );
-            }
-            for run in [
-                AgentRunOptions {
-                    model: Some("chosen".into()),
-                    ..Default::default()
-                },
-                AgentRunOptions {
-                    agent_flags: Some(vec!["--extra".into()]),
-                    ..Default::default()
-                },
-                AgentRunOptions {
-                    yolo: Some(YoloMode::Enabled),
-                    yolo_authorized: true,
-                    ..Default::default()
-                },
-                AgentRunOptions {
-                    auto: Some(AutoMode::Enabled),
-                    ..Default::default()
-                },
-            ] {
-                let delivery = if run.model.is_some() {
-                    route.model
-                } else if run.agent_flags.is_some() {
-                    route.agent_flags
-                } else {
-                    route.mode
-                };
-                if delivery == SbxDelivery::Refused {
-                    assert!(
-                        def.validate_run(&run, RunParadigm::Sandbox).is_err(),
-                        "{agent}"
-                    );
-                }
-            }
-            if !route.is_supported() {
-                assert!(def
-                    .sbx_launch_tail(&SbxTailRequest {
-                        interactive: true,
-                        model: None,
-                        mode_flags: &[],
-                        agent_flags: &[],
-                        system_prompt: None,
-                        seeded_prompt: Some("hello")
-                    })
-                    .is_empty());
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum AdditionalDirsMode {
     /// The CLI takes one validated long flag per additional directory.
@@ -2686,11 +2170,8 @@ mod capability_tests {
     use super::super::{first_party::first_party, AgentRunOptions};
     use super::*;
 
-    fn caps(paradigm: RunParadigm) -> LaunchCapabilities {
+    fn caps() -> LaunchCapabilities {
         LaunchCapabilities {
-            paradigm,
-            runtime: "test runtime",
-            read_only_supported: true,
             launch_mode: LaunchMode::Stdio,
             non_interactive: false,
             model_requested: false,
@@ -2711,7 +2192,7 @@ mod capability_tests {
             model_requested: true,
             yolo: true,
             yolo_authorized: true,
-            ..caps(RunParadigm::Container)
+            ..caps()
         };
         let error = def.validate_capabilities(&req).unwrap_err();
         assert!(
@@ -2729,9 +2210,7 @@ mod capability_tests {
             ..Default::default()
         };
         assert_eq!(
-            def.validate_run(&run, RunParadigm::Container)
-                .unwrap_err()
-                .to_string(),
+            def.validate_run(&run).unwrap_err().to_string(),
             error.to_string()
         );
         // Headless takes no fallback interface; without --model neither.
@@ -2750,50 +2229,29 @@ mod capability_tests {
     }
 
     #[test]
-    fn acp_on_a_sandbox_runtime_is_a_typed_runtime_refusal() {
-        let def = first_party("opencode").unwrap();
-        assert!(def.supports_acp);
-        let acp = |paradigm| LaunchCapabilities {
+    fn acp_is_admitted_only_for_agents_that_speak_it() {
+        let acp = LaunchCapabilities {
             launch_mode: LaunchMode::Acp,
-            ..caps(paradigm)
+            ..caps()
         };
-        def.validate_capabilities(&acp(RunParadigm::Container))
-            .unwrap();
-        let error = def
-            .validate_capabilities(&acp(RunParadigm::Sandbox))
-            .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                EngineError::UnsupportedOnRuntime {
-                    runtime: "test runtime",
-                    operation: "the ACP launch mode"
-                }
-            ),
-            "{error:?}"
-        );
-        let run = AgentRunOptions {
-            launch_mode: LaunchMode::Acp,
-            ..Default::default()
-        };
+        let opencode = first_party("opencode").unwrap();
+        assert!(opencode.supports_acp);
+        opencode.validate_capabilities(&acp).unwrap();
+        let claude = first_party("claude").unwrap();
         assert!(matches!(
-            def.validate_run(&run, RunParadigm::Sandbox),
-            Err(EngineError::UnsupportedOnRuntime { .. })
+            claude.validate_capabilities(&acp),
+            Err(EngineError::AcpUnsupported { .. })
         ));
     }
 
     #[test]
-    fn read_only_access_needs_a_runtime_that_can_mount_it() {
+    fn read_only_access_is_admitted_on_every_runtime() {
+        // Every remaining backend mounts the workspace read-only; the
+        // validator no longer carries a runtime-support fact to refuse on.
         let def = first_party("codex").unwrap();
-        let read_only = LaunchCapabilities {
-            workspace_access: crate::data::workspace::WorkspaceAccess::ReadOnly,
-            read_only_supported: false,
-            ..caps(RunParadigm::Container)
-        };
-        assert!(def.validate_capabilities(&read_only).is_err());
         def.validate_capabilities(&LaunchCapabilities {
-            read_only_supported: true,
-            ..read_only
+            workspace_access: crate::data::workspace::WorkspaceAccess::ReadOnly,
+            ..caps()
         })
         .unwrap();
     }

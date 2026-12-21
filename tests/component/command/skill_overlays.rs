@@ -30,7 +30,6 @@ use awman::engine::{
     agent::{first_party::first_party, AgentEngine, AgentRunOptions},
     agent_runtime::{
         execution::AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-        ResolvedAgentOptions,
     },
     auth::AuthEngine,
     container::options::{OverlayPermission, ResolvedContainerOptions},
@@ -94,14 +93,6 @@ impl AgentRuntimeEngine for Runtime {
     ) -> Result<awman::engine::agent_runtime::ImportedImage, EngineError> {
         self.import_image_cancellable(request, sink, cancel)
     }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: awman::engine::agent_runtime::ReadyAgentOptions,
-        _: &mut dyn awman::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        panic!("unexpected ready")
-    }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         Ok(true)
     }
@@ -136,10 +127,11 @@ impl AgentRuntimeEngine for Runtime {
     fn is_available(&self) -> bool {
         true
     }
-    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
-        if let ResolvedAgentOptions::Container(options) = options {
-            self.launches.lock().unwrap().push(*options);
-        }
+    fn build(
+        &self,
+        options: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
+        self.launches.lock().unwrap().push(options);
         Err(EngineError::Other("captured by test runtime".into()))
     }
     fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
@@ -227,12 +219,8 @@ fn fixture(s: &TestSandbox, name: &str) -> Fixture {
     let env = session.env().clone();
     let runtime = Arc::new(Runtime {
         caps: Capabilities {
-            arbitrary_host_mounts: true,
-            kit_declarative: false,
-            has_image_store: true,
             image_acquisition: ImageAcquisition::Build,
             per_launch_vm_settings: false,
-            reports_resource_stats: false,
         },
         launches: Default::default(),
     });
@@ -241,7 +229,6 @@ fn fixture(s: &TestSandbox, name: &str) -> Fixture {
     let engines = Engines {
         runtime: runtime.clone(),
         container_runtime: None,
-        sandbox_runtime: None,
         git_engine: Arc::new(GitEngine::with_env(env.clone())),
         overlay_engine: overlay.clone(),
         auth_engine: Arc::new(AuthEngine::with_paths(

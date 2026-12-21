@@ -219,7 +219,7 @@ mod work_item_execution {
         agent::AgentEngine,
         agent_runtime::{
             execution::AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities,
-            ImageAcquisition, ResolvedAgentOptions,
+            ImageAcquisition,
         },
         auth::AuthEngine,
         error::EngineError,
@@ -280,14 +280,6 @@ mod work_item_execution {
             let _ = env;
             self.import_image_cancellable(request, sink, cancel)
         }
-        fn ready_agent(
-            &self,
-            _: &str,
-            _: awman::engine::agent_runtime::ReadyAgentOptions,
-            _: &mut dyn awman::data::message::UserMessageSink,
-        ) -> Result<(), EngineError> {
-            Ok(())
-        }
         fn image_exists(&self, tag: &str) -> Result<bool, EngineError> {
             self.image_checks.lock().unwrap().push(tag.to_owned());
             Ok(!self
@@ -327,12 +319,8 @@ mod work_item_execution {
         }
         fn capabilities(&self) -> &Capabilities {
             static CAPS: Capabilities = Capabilities {
-                arbitrary_host_mounts: true,
-                kit_declarative: false,
-                has_image_store: false,
                 image_acquisition: ImageAcquisition::Build,
                 per_launch_vm_settings: false,
-                reports_resource_stats: false,
             };
             &CAPS
         }
@@ -341,25 +329,22 @@ mod work_item_execution {
         }
         fn build(
             &self,
-            options: ResolvedAgentOptions,
+            options: awman::engine::container::options::ResolvedContainerOptions,
         ) -> Result<Box<dyn AgentInstance>, EngineError> {
-            let prompt = match options {
-                ResolvedAgentOptions::Container(options) => {
-                    for overlay in &options.overlays {
-                        if overlay.container_path.starts_with("/awman/work-items") {
-                            assert_eq!(
-                                overlay.permission,
-                                awman::engine::container::options::OverlayPermission::ReadOnly
-                            );
-                            self.inputs.lock().unwrap().push((
-                                overlay.host_path.clone(),
-                                std::fs::read_to_string(&overlay.host_path).unwrap(),
-                            ));
-                        }
+            let prompt = {
+                for overlay in &options.overlays {
+                    if overlay.container_path.starts_with("/awman/work-items") {
+                        assert_eq!(
+                            overlay.permission,
+                            awman::engine::container::options::OverlayPermission::ReadOnly
+                        );
+                        self.inputs.lock().unwrap().push((
+                            overlay.host_path.clone(),
+                            std::fs::read_to_string(&overlay.host_path).unwrap(),
+                        ));
                     }
-                    options.seeded_prompt
                 }
-                ResolvedAgentOptions::Sandbox(options) => options.seeded_prompt,
+                options.seeded_prompt
             };
             self.prompts
                 .lock()
@@ -396,7 +381,6 @@ mod work_item_execution {
             Engines {
                 runtime: runtime.clone(),
                 container_runtime: None,
-                sandbox_runtime: None,
                 git_engine: Arc::new(GitEngine::with_env(env.clone())),
                 overlay_engine: overlay.clone(),
                 auth_engine: Arc::new(AuthEngine::with_paths(

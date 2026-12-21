@@ -1,6 +1,5 @@
 use crate::support;
 use awman::data::ids::LeaseId;
-use awman::engine::agent_runtime::{Capabilities, ImageAcquisition};
 use awman::engine::worker::lease_workspace::{
     remove_orphaned_lease_dirs, LeaseRuntimeSupport, LeaseWorkspace,
 };
@@ -47,26 +46,26 @@ fn private_lease_body_is_never_in_clone_and_active_owner_cannot_be_reaped() {
     sandbox.finish();
 }
 #[test]
-fn sandbox_refuses_read_only_lease_and_never_advertises_it() {
+fn every_runtime_honours_and_advertises_read_only_leases_and_outputs_while_check_fails_closed() {
     let sandbox = support::sandbox(
-        "worker::security::sandbox_refuses_read_only_lease_and_never_advertises_it",
+        "worker::security::every_runtime_honours_and_advertises_read_only_leases_and_outputs_while_check_fails_closed",
     );
-    let caps = Capabilities {
-        arbitrary_host_mounts: false,
-        kit_declarative: true,
-        has_image_store: false,
-        image_acquisition: ImageAcquisition::Kit,
-        per_launch_vm_settings: false,
-        reports_resource_stats: false,
-    };
     let mut work = awman_wsp::conformance::work_item("read-only");
     work.exec.read_only = true;
-    let support = LeaseRuntimeSupport::from_capabilities(&caps);
-    assert!(support.check(&work, "docker-sbx").is_err());
-    assert!(!support
+    let full = LeaseRuntimeSupport::full();
+    assert!(full.check(&work, "docker").is_ok());
+    let features = full.features();
+    assert!(features.contains(&awman_wsp::features::LEASE_READ_ONLY));
+    assert!(features.contains(&awman_wsp::features::OUTPUTS));
+    // The gate still fails closed for a support that lacks the requirement.
+    let without = LeaseRuntimeSupport {
+        read_only_workspace: false,
+        ..full
+    };
+    assert!(without.check(&work, "test").is_err());
+    assert!(!without
         .features()
         .contains(&awman_wsp::features::LEASE_READ_ONLY));
-    assert!(!caps.mounts_outputs(true));
     sandbox.finish();
 }
 

@@ -3,17 +3,11 @@ use super::{
     record::{HostRef, Mode},
     Remaining,
 };
-use crate::release::{
-    plan::Plan,
-    runtime_smoke::sbx::{SbxSelection, SbxSmokeRecord},
-};
-use std::collections::BTreeMap;
+use crate::release::plan::Plan;
 
 pub struct Scope<'a> {
     pub plan: &'a Plan,
     pub remaining: &'a Remaining<'a>,
-    pub selection: &'a SbxSelection,
-    pub sbx_records: &'a BTreeMap<String, SbxSmokeRecord>,
     pub linux_host: Option<&'a str>,
     pub rehearsal: bool,
 }
@@ -28,18 +22,12 @@ pub struct CheckSpec {
     pub host: HostRef,
     pub budget: Budget,
     pub native: Option<String>,
-    pub sbx: Option<String>,
 }
 impl CheckSpec {
     pub fn operation(&self) -> bool {
         matches!(
             self.id,
-            "source.fixture-configs"
-                | "mac.apple.lifecycle"
-                | "linux.kvm.access"
-                | "linux.sbx.oci-export"
-                | "mac.sbx.kit-build"
-                | "linux.sbx.kit-build"
+            "source.fixture-configs" | "mac.apple.lifecycle" | "linux.kvm.access"
         )
     }
 }
@@ -54,7 +42,6 @@ pub fn select(s: &Scope<'_>, _mode: Mode) -> Vec<CheckSpec> {
         op: u64,
         cleanup: u64,
         native: Option<&str>,
-        sbx: Option<&str>,
     ) {
         let destination = (role == "linux")
             .then(|| s.linux_host.map(str::to_owned))
@@ -74,31 +61,12 @@ pub fn select(s: &Scope<'_>, _mode: Mode) -> Vec<CheckSpec> {
                 cleanup,
             },
             native: native.map(str::to_owned),
-            sbx: sbx.map(str::to_owned),
         });
     }
     let any = |p: &[&str]| p.iter().any(|p| s.remaining.phases.contains(p));
-    add(
-        &mut out,
-        s,
-        "controller.tools",
-        "controller",
-        20,
-        0,
-        None,
-        None,
-    );
+    add(&mut out, s, "controller.tools", "controller", 20, 0, None);
     if any(&["dispatch", "collect"]) {
-        add(
-            &mut out,
-            s,
-            "github.workflows",
-            "github",
-            120,
-            0,
-            None,
-            None,
-        );
+        add(&mut out, s, "github.workflows", "github", 120, 0, None);
     }
     if !s.rehearsal && any(&["land", "tag", "publish"]) {
         add(
@@ -109,30 +77,11 @@ pub fn select(s: &Scope<'_>, _mode: Mode) -> Vec<CheckSpec> {
             120,
             0,
             None,
-            None,
         );
     }
     if any(&["dispatch"]) {
-        add(
-            &mut out,
-            s,
-            "github.runner-capacity",
-            "github",
-            30,
-            0,
-            None,
-            None,
-        );
-        add(
-            &mut out,
-            s,
-            "source.kit-manifest",
-            "controller",
-            5,
-            0,
-            None,
-            None,
-        );
+        add(&mut out, s, "github.runner-capacity", "github", 30, 0, None);
+        add(&mut out, s, "source.kit-manifest", "controller", 5, 0, None);
         add(
             &mut out,
             s,
@@ -140,7 +89,6 @@ pub fn select(s: &Scope<'_>, _mode: Mode) -> Vec<CheckSpec> {
             "controller",
             420,
             0,
-            None,
             None,
         );
     }
@@ -162,7 +110,6 @@ pub fn select(s: &Scope<'_>, _mode: Mode) -> Vec<CheckSpec> {
                 60,
                 0,
                 Some(&n.id),
-                None,
             );
         }
         if local {
@@ -170,16 +117,7 @@ pub fn select(s: &Scope<'_>, _mode: Mode) -> Vec<CheckSpec> {
                 .iter()
                 .find(|n| n.id == crate::manifest::release_policy::APPLE_NATIVE)
             {
-                add(
-                    &mut out,
-                    s,
-                    "mac.apple.service",
-                    "mac",
-                    20,
-                    0,
-                    Some(&n.id),
-                    None,
-                );
+                add(&mut out, s, "mac.apple.service", "mac", 20, 0, Some(&n.id));
                 add(
                     &mut out,
                     s,
@@ -188,7 +126,6 @@ pub fn select(s: &Scope<'_>, _mode: Mode) -> Vec<CheckSpec> {
                     120,
                     120,
                     Some(&n.id),
-                    None,
                 );
             }
         } else {
@@ -201,7 +138,6 @@ pub fn select(s: &Scope<'_>, _mode: Mode) -> Vec<CheckSpec> {
                     60,
                     60,
                     Some(&n.id),
-                    None,
                 );
             }
             if let Some(n) = selected
@@ -216,80 +152,7 @@ pub fn select(s: &Scope<'_>, _mode: Mode) -> Vec<CheckSpec> {
                     20,
                     0,
                     Some(&n.id),
-                    None,
                 );
-            }
-        }
-        for h in &s.selection.hosts {
-            if h.host != host
-                || s.sbx_records
-                    .get(&h.id)
-                    .is_some_and(|r| matches!(r.outcome.as_str(), "passed" | "failed"))
-            {
-                continue;
-            }
-            if local {
-                add(
-                    &mut out,
-                    s,
-                    "mac.sbx.identity",
-                    "mac",
-                    20,
-                    0,
-                    None,
-                    Some(&h.id),
-                );
-                add(
-                    &mut out,
-                    s,
-                    "mac.sbx.kit-build",
-                    "mac",
-                    240,
-                    60,
-                    None,
-                    Some(&h.id),
-                );
-            } else {
-                add(
-                    &mut out,
-                    s,
-                    "linux.sbx.identity",
-                    "linux",
-                    200,
-                    0,
-                    None,
-                    Some(&h.id),
-                );
-                add(
-                    &mut out,
-                    s,
-                    "linux.sbx.oci-export",
-                    "linux",
-                    180,
-                    60,
-                    None,
-                    Some(&h.id),
-                );
-                add(
-                    &mut out,
-                    s,
-                    "linux.sbx.kit-build",
-                    "linux",
-                    240,
-                    60,
-                    None,
-                    Some(&h.id),
-                );
-            }
-            // SBX may use a destination distinct from the saved native host.
-            let count = if local { 2 } else { 3 };
-            let len = out.len();
-            for spec in &mut out[len - count..] {
-                spec.host.destination = h.destination.clone();
-                spec.host.account = h
-                    .destination
-                    .as_deref()
-                    .and_then(|d| d.split_once('@').map(|(u, _)| u.to_owned()));
             }
         }
     }
@@ -305,8 +168,6 @@ mod tests {
         let plan = crate::release::plan::Plan::parse(&crate::release::plan::tests::fixture_bytes())
             .unwrap()
             .0;
-        let selection = crate::release::runtime_smoke::selection(None).unwrap();
-        let records = BTreeMap::new();
         let remaining = Remaining {
             phases: ["native"].into(),
             natives: vec![crate::manifest::release_policy::DOCKER_NATIVE],
@@ -315,8 +176,6 @@ mod tests {
             &Scope {
                 plan: &plan,
                 remaining: &remaining,
-                selection: &selection,
-                sbx_records: &records,
                 linux_host: Some("build@host"),
                 rehearsal: true,
             },
@@ -326,24 +185,10 @@ mod tests {
         assert!(!checks.iter().any(|c| c.id == "linux.kvm.access"));
     }
     #[test]
-    fn completed_resume_never_requires_native_or_sbx_hosts_to_verify_publication() {
+    fn completed_resume_never_requires_native_hosts_to_verify_publication() {
         let plan = crate::release::plan::Plan::parse(&crate::release::plan::tests::fixture_bytes())
             .unwrap()
             .0;
-        let selection = crate::release::runtime_smoke::selection(Some("build@offline")).unwrap();
-        let records = selection
-            .hosts
-            .iter()
-            .map(|h| {
-                (
-                    h.id.clone(),
-                    crate::release::runtime_smoke::sbx::SbxSmokeRecord {
-                        outcome: "passed".into(),
-                        ..SbxSmokeRecord::default()
-                    },
-                )
-            })
-            .collect();
         let remaining = Remaining {
             phases: ["publish", "verify"].into(),
             natives: vec![],
@@ -352,8 +197,6 @@ mod tests {
             &Scope {
                 plan: &plan,
                 remaining: &remaining,
-                selection: &selection,
-                sbx_records: &records,
                 linux_host: None,
                 rehearsal: false,
             },

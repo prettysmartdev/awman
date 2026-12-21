@@ -208,13 +208,10 @@ pub(crate) fn resolve_workflow_plan(
     else {
         return Ok(None);
     };
-    let engine =
-        crate::command::commands::workspace_access::agent_engine_for(access, &engines.agent_engine);
     // Workflow agents run over stdio (workflow admission).
     for (agent, definition) in definitions.iter() {
         crate::command::project::launch_plan::preflight_project_definition(
             &plan,
-            &engine,
             session,
             agent,
             definition,

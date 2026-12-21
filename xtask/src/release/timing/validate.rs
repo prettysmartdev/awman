@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// The pinned required inventory of one attempt (`attempt.pinned`
 /// `data.inventory`). Validation never infers it from the events present.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpectedPath {
     pub requirement_set: String,
     pub assets: Vec<String>,
@@ -20,7 +21,8 @@ pub struct ExpectedPath {
     pub kits: BTreeMap<String, Vec<String>>,
     pub checks: Vec<String>,
     pub sealed_files: Vec<String>,
-    pub selection: SbxSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SbxSelection>,
     /// asset -> its primary native kit (the plan's `assets[].native`).
     #[serde(default)]
     pub primary_kits: BTreeMap<String, String>,
@@ -35,8 +37,7 @@ pub struct ExpectedPath {
     pub check_dependencies: BTreeMap<String, Vec<String>>,
 }
 
-pub fn expected_path(plan: &crate::release::plan::Plan, selection: SbxSelection) -> ExpectedPath {
-    use crate::manifest::release_policy::DOCKER_NATIVE;
+pub fn expected_path(plan: &crate::release::plan::Plan) -> ExpectedPath {
     let mut kits = BTreeMap::new();
     let mut primary_kits = BTreeMap::new();
     for a in &plan.assets {
@@ -56,24 +57,11 @@ pub fn expected_path(plan: &crate::release::plan::Plan, selection: SbxSelection)
     let mut checks = Vec::new();
     let mut check_hosts = BTreeMap::new();
     let mut check_assets = BTreeMap::new();
-    let mut check_dependencies = BTreeMap::new();
+    let check_dependencies = BTreeMap::new();
     for n in &plan.native {
         checks.push(n.id.clone());
         check_hosts.insert(n.id.clone(), n.host.clone());
         check_assets.insert(n.id.clone(), n.asset.clone());
-    }
-    for s in &plan.sbx_smoke {
-        let selected = s.selection == "always"
-            || (s.selection == "explicit-linux-host" && selection == SbxSelection::LinuxSelected);
-        if !selected {
-            continue;
-        }
-        checks.push(s.id.clone());
-        check_hosts.insert(s.id.clone(), s.host.clone());
-        check_assets.insert(s.id.clone(), s.asset.clone());
-        if s.host == "ssh" {
-            check_dependencies.insert(s.id.clone(), vec![DOCKER_NATIVE.to_string()]);
-        }
     }
     let mut sealed_files: Vec<String> = plan.assets.iter().map(|a| a.asset.clone()).collect();
     sealed_files.push(plan.checksums.clone());
@@ -84,7 +72,7 @@ pub fn expected_path(plan: &crate::release::plan::Plan, selection: SbxSelection)
         kits,
         checks,
         sealed_files,
-        selection,
+        selection: None,
         primary_kits,
         check_hosts,
         check_assets,
@@ -92,48 +80,89 @@ pub fn expected_path(plan: &crate::release::plan::Plan, selection: SbxSelection)
     }
 }
 
-/// The recognized `release-current-v2` policy minimum. A pinned inventory
+/// The reduced current policy, or the frozen historical policy. A pinned inventory
 /// that is shorter is never trusted.
 fn policy_problems(e: &ExpectedPath) -> Vec<String> {
-    use crate::manifest::release_policy::{
-        APPLE_NATIVE, DOCKER_NATIVE, SBX_SMOKE_LINUX, SBX_SMOKE_MAC,
-    };
-    let mut out = Vec::new();
     if e.requirement_set != REQUIREMENT_SET {
-        out.push(format!(
-            "requirement set {} is not supported",
-            e.requirement_set
-        ));
-        return out;
+        return super::legacy::policy_problems(e);
     }
-    let mut required = vec![APPLE_NATIVE, DOCKER_NATIVE, SBX_SMOKE_MAC];
-    match e.selection {
-        SbxSelection::LinuxSelected => required.push(SBX_SMOKE_LINUX),
-        SbxSelection::MacOnly => {}
-        other => out.push(format!("SBX selection {} is not frozen", other.kebab())),
+    let mut out = Vec::new();
+    let native = [
+        ("native.macos-arm64", "local", "awman-macos-arm64"),
+        ("native.macos-arm64-apple", "local", "awman-macos-arm64"),
+        ("native.linux-x64", "ssh", "awman-linux-amd64"),
+        ("native.linux-x64-docker", "ssh", "awman-linux-amd64"),
+    ];
+    let assets: BTreeSet<_> = [
+        "awman-macos-arm64",
+        "awman-linux-amd64",
+        "awman-linux-arm64",
+        "awman-windows-amd64.exe",
+    ]
+    .into_iter()
+    .collect();
+    let checks: BTreeSet<_> = native.iter().map(|(id, _, _)| *id).collect();
+    if e.selection.is_some() || !e.check_dependencies.is_empty() {
+        out.push("current inventory carries retired selection or dependencies".into());
     }
-    for id in required {
-        if !e.checks.iter().any(|c| c == id) {
-            out.push(format!("pinned inventory lacks {id}"));
+    if e.assets.len() != 4
+        || e.assets.iter().map(String::as_str).collect::<BTreeSet<_>>() != assets
+        || e.checks.len() != 4
+        || e.checks.iter().map(String::as_str).collect::<BTreeSet<_>>() != checks
+    {
+        out.push(
+            "current inventory must pin the four shipping assets and four native checks".into(),
+        );
+    }
+    for (id, host, asset) in native {
+        if e.check_hosts.get(id).map(String::as_str) != Some(host)
+            || e.check_assets.get(id).map(String::as_str) != Some(asset)
+        {
+            out.push(format!("check {id} has an incorrect host or asset"));
         }
     }
-    if e.selection == SbxSelection::MacOnly && e.checks.iter().any(|c| c == SBX_SMOKE_LINUX) {
-        out.push("Linux SBX pinned without an explicit selection".into());
+    if e.check_hosts.len() != 4 || e.check_assets.len() != 4 {
+        out.push("current inventory has unexpected host or asset bindings".into());
     }
-    let kit_count: usize = e.kits.values().map(Vec::len).sum();
-    let want_checks = 5 + usize::from(e.selection == SbxSelection::LinuxSelected);
-    if e.assets.len() != 4 || kit_count != 4 || e.checks.len() != want_checks {
-        out.push(format!(
-            "pinned inventory has {} assets, {kit_count} kits, {} checks (want 4, 4, {want_checks})",
-            e.assets.len(),
-            e.checks.len()
-        ));
+    let expected_kits: BTreeMap<String, Vec<String>> = [
+        (
+            "awman-macos-arm64".into(),
+            vec![
+                "native.macos-arm64".into(),
+                "native.macos-arm64-apple".into(),
+            ],
+        ),
+        (
+            "awman-linux-amd64".into(),
+            vec!["native.linux-x64".into(), "native.linux-x64-docker".into()],
+        ),
+    ]
+    .into();
+    let mut kits = e.kits.clone();
+    for ids in kits.values_mut() {
+        ids.sort();
     }
-    if e.sealed_files.len() != e.assets.len() + 2 {
-        out.push(format!(
-            "pinned inventory seals {} files",
-            e.sealed_files.len()
-        ));
+    if kits != expected_kits
+        || e.primary_kits
+            != BTreeMap::from([
+                ("awman-macos-arm64".into(), "native.macos-arm64".into()),
+                ("awman-linux-amd64".into(), "native.linux-x64".into()),
+            ])
+    {
+        out.push("current inventory must pin all four native kits and the two primary kits".into());
+    }
+    let mut sealed = assets;
+    sealed.extend(["SHA256SUMS", "release-evidence.json"]);
+    if e.sealed_files.len() != 6
+        || e.sealed_files
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+            != sealed
+    {
+        out.push(
+            "current inventory must seal exactly the four assets, checksums and evidence".into(),
+        );
     }
     out
 }
@@ -331,6 +360,7 @@ pub struct Validation {
 /// Informational or cohort-eligibility reasons that do not make the
 /// breakdown itself incomplete.
 const NON_BREAKDOWN: &[&str] = &[
+    reason::MIXED_REQUIREMENTS,
     reason::CONTEXT_UNKNOWN,
     reason::NOT_PUBLICATION_COHORT,
     reason::NORMALIZED_WITHIN_RESOLUTION,
@@ -434,7 +464,8 @@ fn legacy_sample(
         final_attempt: None,
         expected: None,
         cohort: CohortKey {
-            kind: CohortKind::Unknown,
+            kind: CohortKind::HistoricalPreGate,
+            requirement_set: "pre-schema".into(),
             ..Default::default()
         },
         outcome: SampleOutcome::Historical,
@@ -540,10 +571,18 @@ fn validate_sample(
     // ── per-event checks ───────────────────────────────────────────────
     for e in &events {
         let id = || vec![e.event_id.clone()];
-        match shape(e.name()) {
+        match if e.schema == 2 {
+            super::legacy::shape(e.name(), &e.context.requirement_set)
+        } else {
+            shape(e.name())
+        } {
             None => r.add(
                 reason::UNKNOWN_REQUIRED_EVENT,
-                format!("event `{}` is not in catalogue {REQUIREMENT_SET}", e.name()),
+                format!(
+                    "event `{}` is not in catalogue {}",
+                    e.name(),
+                    e.context.requirement_set
+                ),
                 id(),
             ),
             Some(Shape::Instant) if matches!(e.input.edge, Edge::Begin | Edge::End) => r.add(
@@ -1137,6 +1176,30 @@ fn validate_sample(
         }
     };
 
+    for attempt in &attempts {
+        if let Some(inventory) = &attempt.inventory {
+            for problem in policy_problems(inventory) {
+                r.add(
+                    reason::REQUIRED_BINDING_MISSING,
+                    format!("attempt {}: {problem}", attempt.id),
+                    vec![],
+                );
+            }
+            if inventory.requirement_set != attempt.context.requirement_set
+                || inventory.selection != attempt.context.selection
+            {
+                r.add(
+                    reason::REQUIRED_BINDING_MISSING,
+                    format!(
+                        "attempt {}: inventory differs from frozen context",
+                        attempt.id
+                    ),
+                    vec![],
+                );
+            }
+        }
+    }
+
     // ── cohort ─────────────────────────────────────────────────────────
     let contexts: Vec<&CohortKey> = attempts.iter().map(|a| &a.context).collect();
     let mut cohort = fin_attempt
@@ -1144,7 +1207,21 @@ fn validate_sample(
         .or_else(|| events.last().map(|e| e.context.clone()))
         .unwrap_or_default();
     if contexts.iter().any(|c| c.selection != cohort.selection) {
-        cohort.selection = SbxSelection::Mixed;
+        cohort.selection = Some(SbxSelection::Mixed);
+    }
+    if contexts
+        .iter()
+        .any(|c| c.requirement_set != cohort.requirement_set)
+        || events
+            .iter()
+            .any(|e| e.context.requirement_set != cohort.requirement_set)
+    {
+        cohort.requirement_set = "mixed/historical".into();
+        r.add(
+            reason::MIXED_REQUIREMENTS,
+            "lineage spans historical and current requirement sets",
+            vec![],
+        );
     }
     if contexts.iter().any(|c| c.condition != cohort.condition) {
         cohort.condition = Condition::Mixed;
@@ -1192,7 +1269,16 @@ fn validate_sample(
             for p in policy_problems(e) {
                 r.add(reason::REQUIRED_BINDING_MISSING, p, vec![]);
             }
-            if cohort.selection != SbxSelection::Mixed && e.selection != cohort.selection {
+            if e.requirement_set != cohort.requirement_set
+                && cohort.requirement_set != "mixed/historical"
+            {
+                r.add(
+                    reason::REQUIRED_BINDING_MISSING,
+                    "pinned requirement set differs from context",
+                    vec![],
+                );
+            }
+            if cohort.selection != Some(SbxSelection::Mixed) && e.selection != cohort.selection {
                 r.add(
                     reason::REQUIRED_BINDING_MISSING,
                     "pinned selection differs from the context",
@@ -1438,12 +1524,14 @@ fn finalize(s: &mut ValidatedSample) {
         && s.breakdown == Verdict::Complete
         && s.endpoint_valid
         && s.cohort.kind.publication()
+        && s.cohort.environment_id != "mixed"
         && matches!(s.cohort.condition, Condition::Cold | Condition::Warm)
-        && matches!(
-            s.cohort.selection,
-            SbxSelection::MacOnly | SbxSelection::LinuxSelected
-        )
-        && s.cohort.requirement_set == REQUIREMENT_SET
+        && ((s.cohort.requirement_set == REQUIREMENT_SET && s.cohort.selection.is_none())
+            || (s.cohort.requirement_set == "release-current-v3"
+                && matches!(
+                    s.cohort.selection,
+                    Some(SbxSelection::MacOnly | SbxSelection::LinuxSelected)
+                )))
         && !s.has_reason(reason::NOT_PUBLICATION_COHORT);
 }
 
@@ -1459,8 +1547,8 @@ fn binding_problems(
     let mut missing = Vec::new();
     let mut conflicts = Vec::new();
     // A check outside the pinned inventory never belongs to this sample: a
-    // Linux SBX trace under a Mac-only pin (or any unselected obligation) is
-    // unbound work, so the breakdown cannot be COMPLETE.
+    // Any obligation outside the pinned inventory is unbound work, so the
+    // breakdown cannot be COMPLETE.
     let unexpected: BTreeSet<&str> = events
         .iter()
         .map(|ev| &ev.input.binding)
@@ -1471,7 +1559,7 @@ fn binding_problems(
     for id in unexpected {
         missing.push(format!(
             "check {id} is outside the pinned {} inventory",
-            e.selection.kebab()
+            e.requirement_set.clone()
         ));
     }
     let mut require = |what: String, fields: &[(&str, bool)]| {
@@ -1599,28 +1687,10 @@ fn required_missing(
         all_ivs.iter().any(|i| i.event == "admission" && i.closed()),
         "admission interval".into(),
     );
-    // A Linux-selected attempt proves its disposable OCI export before pin
-    // (requirement set v3). The interval must have succeeded, name the Linux
-    // obligation and sit inside an admission interval of this attempt. A
-    // reused admission is still timed by the controller under its own span.
-    if e.selection == SbxSelection::LinuxSelected {
-        use crate::manifest::release_policy::SBX_SMOKE_LINUX;
-        let admissions: Vec<&SpanId> = all_ivs
-            .iter()
-            .filter(|i| i.event == "admission" && i.closed())
-            .map(|i| &i.span_id)
-            .collect();
-        need(
-            all_ivs.iter().any(|i| {
-                i.event == "admission.sbx-export"
-                    && i.closed()
-                    && i.ok()
-                    && i.data.get("obligation").and_then(serde_json::Value::as_str)
-                        == Some(SBX_SMOKE_LINUX)
-                    && i.parent.as_ref().is_some_and(|p| admissions.contains(&p))
-            }),
-            format!("admission.sbx-export {SBX_SMOKE_LINUX} inside an admission interval"),
-        );
+    if e.requirement_set != REQUIREMENT_SET {
+        if let Some(missing) = super::legacy::export_missing(e, all_ivs) {
+            need(false, missing);
+        }
     }
     for p in DRIVER_PHASES {
         if !publication && PUBLICATION_PHASES.contains(p) {
@@ -1847,32 +1917,21 @@ fn required_missing(
     for name in ["seal.policy", "seal.generate", "seal.freeze"] {
         need(closed(name, &anyi) || reuse(name, &any), name.into());
     }
-    // Every re-authentication group, not any one of them.
-    let reauth = |why: &str| {
-        closed("seal.reauthenticate", &|i| {
-            i.data.get("reason").and_then(|v| v.as_str()) == Some(why)
-        })
-    };
-    for why in ["sbx-raw-results", "hosted-records", "native-results"] {
+    // Current releases authenticate hosted and native results independently.
+    for why in ["hosted-records", "native-results"] {
         need(
-            reauth(why) || reuse("seal.reauthenticate", &any),
+            closed("seal.reauthenticate", &|i| {
+                i.data.get("reason").and_then(|v| v.as_str()) == Some(why)
+            }) || reuse("seal.reauthenticate", &any),
             format!("seal.reauthenticate {why}"),
         );
     }
     if closed("seal.generate", &anyi) {
-        // A draft is always found or created through the API.
         need(closed("seal.draft-api", &anyi), "seal.draft-api".into());
     }
-    if reauth("sbx-raw-results") {
-        // Each selected SBX host's live CLI identity is rechecked.
-        let natives = e.kits.values().flatten().collect::<Vec<_>>();
-        for check in e.checks.iter().filter(|c| !natives.contains(c)) {
-            need(
-                closed("seal.sbx-identity", &|i| {
-                    i.binding.check_id.as_deref() == Some(check.as_str())
-                }),
-                format!("seal.sbx-identity {check}"),
-            );
+    if e.requirement_set != REQUIREMENT_SET {
+        for missing in super::legacy::seal_missing(e, events, ivs) {
+            need(false, missing);
         }
     }
     for file in &e.sealed_files {
@@ -1930,589 +1989,8 @@ fn required_missing(
 }
 
 #[cfg(test)]
-pub(crate) mod testkit {
-    //! A synthetic, fully instrumented verified release trace (synthetic
-    //! seconds, MODELLED-free for structure tests; not a measurement).
-    use super::*;
-    use crate::release::timing::ledger::Ledger;
-    use serde_json::json;
-
-    pub const T0: &str = "2026-11-28T10:00:00Z";
-
-    pub fn t(sec: i64) -> DateTime<Utc> {
-        T0.parse::<DateTime<Utc>>().unwrap() + chrono::Duration::seconds(sec)
-    }
-
-    pub fn inventory(selection: SbxSelection) -> ExpectedPath {
-        let (plan, _) =
-            crate::release::plan::Plan::parse(&crate::release::plan::tests::fixture_bytes())
-                .unwrap();
-        expected_path(&plan, selection)
-    }
-
-    /// Builder of schema-2 events for one lineage.
-    pub struct Trace {
-        pub events: Vec<Event>,
-        pub sample: String,
-        pub attempt: String,
-        pub supersedes: Option<String>,
-        pub invocation: String,
-        pub seq: BTreeMap<String, u64>,
-        pub context: CohortKey,
-        /// How `opening` records the Linux export admission.
-        pub export: ExportFixture,
-        spans: u64,
-    }
-
-    /// The Linux export-admission interval a synthetic trace carries.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum ExportFixture {
-        /// Succeeded, inside the admission interval (the controller shape).
-        Bound,
-        /// Never emitted.
-        Absent,
-        /// Ended with a failure.
-        Failed,
-        /// Succeeded with no admission parent.
-        Unbound,
-    }
-
-    impl Trace {
-        pub fn new(selection: SbxSelection, condition: Condition) -> Trace {
-            Trace {
-                events: Vec::new(),
-                sample: "S1".into(),
-                attempt: "A1".into(),
-                supersedes: None,
-                invocation: "I1".into(),
-                seq: BTreeMap::new(),
-                context: CohortKey {
-                    kind: CohortKind::Production,
-                    selection,
-                    condition,
-                    requirement_set: REQUIREMENT_SET.into(),
-                    environment_id: "env-a".into(),
-                },
-                export: ExportFixture::Bound,
-                spans: 0,
-            }
-        }
-
-        pub fn push(&mut self, at: i64, mut input: EventInput) -> EventId {
-            let seq = self.seq.entry(self.invocation.clone()).or_default();
-            let id = format!("{}-{:06}", self.invocation, *seq);
-            if input.stamp.is_none() {
-                input.stamp = Some(Stamp {
-                    at: Some(t(at)),
-                    monotonic_ns: None,
-                    clock_id: format!("controller:{}", self.invocation),
-                    source: Source::ControllerMonotonic,
-                    measurement: Measurement::Measured,
-                    precision_ms: 1,
-                    uncertainty_ms: None,
-                    source_ref: None,
-                });
-            }
-            let observed = input
-                .stamp
-                .as_ref()
-                .and_then(|s| s.at)
-                .unwrap_or(t(at))
-                .max(t(at));
-            self.events.push(Event {
-                schema: EVENT_SCHEMA,
-                event_id: id.clone(),
-                sequence: *seq,
-                sample_id: self.sample.clone(),
-                attempt_id: self.attempt.clone(),
-                invocation_id: self.invocation.clone(),
-                supersedes_attempt_id: self.supersedes.clone(),
-                context: self.context.clone(),
-                observed_at: observed,
-                observed_monotonic_ns: 0,
-                input,
-            });
-            *seq += 1;
-            id
-        }
-
-        pub fn instant(&mut self, at: i64, phase: &str, event: &str, binding: Binding) -> EventId {
-            self.push(at, EventInput::instant(phase, event).with_binding(binding))
-        }
-
-        /// A closed interval [a, b] with a terminal outcome.
-        #[allow(clippy::too_many_arguments)]
-        pub fn span(
-            &mut self,
-            a: i64,
-            b: i64,
-            phase: &str,
-            event: &str,
-            binding: Binding,
-            outcome: Outcome,
-            data: Data,
-        ) -> SpanId {
-            self.spans += 1;
-            let span = format!("{}-s{}", self.invocation, self.spans);
-            let mut begin = EventInput::interval(phase, event, binding.clone()).with_data(data);
-            begin.span_id = Some(span.clone());
-            self.push(a, begin.clone());
-            let mut end = begin;
-            end.edge = Edge::End;
-            end.outcome = Some(outcome);
-            end.data = Data::new();
-            self.push(b, end);
-            span
-        }
-
-        pub fn pass(
-            &mut self,
-            a: i64,
-            b: i64,
-            phase: &str,
-            event: &str,
-            binding: Binding,
-        ) -> SpanId {
-            self.span(a, b, phase, event, binding, Outcome::Succeeded, Data::new())
-        }
-
-        pub fn role(&mut self, a: i64, b: i64, asset: &str, kit: Option<&str>, role: &str) {
-            let mut bnd = Binding::asset(asset);
-            bnd.kit_id = kit.map(str::to_string);
-            let mut d = Data::new();
-            d.insert("role".into(), role.into());
-            self.span(a, b, "collect", "hosted.step", bnd, Outcome::Succeeded, d);
-        }
-
-        pub fn ledger(&self) -> Ledger {
-            ledger_of(&self.events)
-        }
-    }
-
-    /// An in-memory ledger whose final checkpoint is verified.
-    pub fn ledger_of(events: &[Event]) -> Ledger {
-        let mut l = Ledger {
-            complete: true,
-            ..Default::default()
-        };
-        let file = std::path::PathBuf::from("mem/timings.jsonl");
-        for (i, e) in events.iter().enumerate() {
-            l.origins
-                .entry(e.event_id.clone())
-                .or_default()
-                .push((file.clone(), i as u64 + 1));
-            if e.name() == "ledger.checkpoint" {
-                l.verified_checkpoints.insert(e.event_id.clone());
-            }
-            l.events.push(e.clone());
-        }
-        l.paths.push(file);
-        l
-    }
-
-    pub fn host(check: &str, inv: &ExpectedPath) -> Binding {
-        let mut b = Binding::check(check);
-        b.host_id = Some(if inv.check_hosts[check] == "ssh" {
-            "kvm".into()
-        } else {
-            "mac".into()
-        });
-        b.asset_sha256 = Some(asset_sha(&inv.check_assets[check]));
-        b.kit_metadata_sha256 = Some(format!("kit-{check}"));
-        b
-    }
-
-    /// The synthetic digest of an asset's validated bytes.
-    pub fn asset_sha(asset: &str) -> String {
-        format!("sha-{asset}")
-    }
-
-    /// One executed hosted job with its API queue record (queued at `q`).
-    pub fn job(tr: &mut Trace, q: i64, a: i64, b: i64, binding: Binding) {
-        tr.instant(q, "collect", "hosted.job.queued", binding.clone());
-        tr.pass(q, a, "collect", "hosted.job.queue", binding.clone());
-        tr.pass(a, b, "collect", "hosted.job", binding);
-    }
-
-    /// A hosted job binding with run, attempt and job identity.
-    pub fn job_binding(asset: Option<&str>, role: &str, run: u64, id: u64) -> Binding {
-        Binding {
-            job_role: Some(role.into()),
-            run_id: Some(run),
-            run_attempt: Some(1),
-            job_id: Some(id),
-            ..asset.map(Binding::asset).unwrap_or_default()
-        }
-    }
-
-    /// Lifecycle up to the start of hosted work: decision at 0, invocation
-    /// at 5, admission 10–20, pin/push/dispatch.
-    pub fn opening(tr: &mut Trace, inv: &ExpectedPath) {
-        tr.push(
-            0,
-            EventInput::instant("admission", "decision").datum("decision_source", "DECIDED_AT"),
-        );
-        let mut b = EventInput::interval("invocation", "invocation", Binding::default());
-        b.span_id = Some(format!("{}-inv", tr.invocation));
-        tr.push(5, b);
-        tr.instant(5, "admission", "sample.context", Binding::default());
-        tr.instant(9, "admission", "attempt.opened", Binding::default());
-        let admission = tr.pass(10, 20, "admission", "admission", Binding::default());
-        if inv.selection == SbxSelection::LinuxSelected {
-            match tr.export {
-                ExportFixture::Bound => {
-                    export_admission(tr, Some(&admission), 12, 18, Outcome::Succeeded)
-                }
-                ExportFixture::Failed => {
-                    export_admission(tr, Some(&admission), 12, 18, Outcome::Failed)
-                }
-                ExportFixture::Unbound => export_admission(tr, None, 12, 18, Outcome::Succeeded),
-                ExportFixture::Absent => {}
-            }
-        }
-        tr.push(
-            21,
-            EventInput::instant("pin", "attempt.pinned").datum("inventory", json!(inv)),
-        );
-        tr.pass(21, 22, "pin", "phase", Binding::default());
-        tr.pass(22, 23, "push", "phase", Binding::default());
-    }
-
-    /// The Linux disposable export, timed under `admission` as the
-    /// controller emits it (`runtime_smoke::admit`).
-    pub fn export_admission(
-        tr: &mut Trace,
-        admission: Option<&SpanId>,
-        a: i64,
-        b: i64,
-        outcome: Outcome,
-    ) {
-        use crate::manifest::release_policy::SBX_SMOKE_LINUX;
-        tr.spans += 1;
-        let span = format!("{}-s{}-export", tr.invocation, tr.spans);
-        let mut begin =
-            EventInput::interval("admission", "admission.sbx-export", Binding::default())
-                .datum("obligation", SBX_SMOKE_LINUX)
-                .datum("destination", "build@kvm1");
-        begin.span_id = Some(span);
-        begin.parent_span_id = admission.cloned();
-        tr.push(a, begin.clone());
-        let mut end = begin;
-        end.edge = Edge::End;
-        end.outcome = Some(outcome);
-        end.data = Data::new();
-        tr.push(b, end);
-    }
-
-    pub fn close_invocation(tr: &mut Trace, at: i64, outcome: Outcome) {
-        let mut e = EventInput::interval("invocation", "invocation", Binding::default());
-        e.edge = Edge::End;
-        e.span_id = Some(format!("{}-inv", tr.invocation));
-        e.outcome = Some(outcome);
-        tr.push(at, e);
-    }
-
-    pub fn checkpoint(tr: &mut Trace, at: i64) {
-        tr.push(
-            at,
-            EventInput::instant("measurement", "ledger.checkpoint").datum("loss_count", 0),
-        );
-    }
-
-    /// A complete synthetic verified release (synthetic seconds).
-    /// Hosted: dispatch 23–25, produce 30–600 (macOS slower: 30–900),
-    /// validate after produce, inputs released; checks on two hosts;
-    /// seal, confirm, land, tag, publish, verify, receipt.
-    pub fn verified(selection: SbxSelection) -> Trace {
-        verified_with(selection, 0)
-    }
-
-    /// Like `verified`, with every Linux-host check started `linux_delay` s later.
-    pub fn verified_with(selection: SbxSelection, linux_delay: i64) -> Trace {
-        verified_full(selection, linux_delay, ExportFixture::Bound)
-    }
-
-    /// Like `verified_with`, with the given Linux export admission.
-    pub fn verified_full(
-        selection: SbxSelection,
-        linux_delay: i64,
-        export: ExportFixture,
-    ) -> Trace {
-        let inv = inventory(selection);
-        let mut tr = Trace::new(selection, Condition::Cold);
-        tr.export = export;
-        opening(&mut tr, &inv);
-        tr.pass(23, 30, "dispatch", "phase", Binding::default());
-        let ci = Binding {
-            job_role: Some("ci".into()),
-            ..Default::default()
-        };
-        tr.pass(23, 24, "dispatch", "hosted.dispatch", ci.clone());
-        job(&mut tr, 30, 40, 700, job_binding(None, "ci", 1, 1));
-        let mut released = BTreeMap::new();
-        let mut cursor = 0; // controller collection is serial
-        for (n, asset) in inv.assets.iter().enumerate() {
-            let n = n as i64;
-            tr.pass(
-                24 + n / 2,
-                25 + n / 2,
-                "dispatch",
-                "hosted.dispatch",
-                Binding::asset(asset),
-            );
-            let slow = asset.contains("macos");
-            let produce_end = if slow { 800 } else { 500 };
-            let run = 100 + n as u64;
-            job(
-                &mut tr,
-                26,
-                35,
-                produce_end,
-                job_binding(Some(asset), "produce", run, run * 10),
-            );
-            for role in PRODUCE_ROLES {
-                tr.role(40, 300, asset, None, role);
-            }
-            for kit in inv.kits.get(asset).into_iter().flatten() {
-                let roles = if inv.primary_kits.get(asset) == Some(kit) {
-                    PRIMARY_KIT_ROLES
-                } else {
-                    ADDITIONAL_KIT_ROLES
-                };
-                for role in roles {
-                    tr.role(300, 400, asset, Some(kit), role);
-                }
-            }
-            let v = job_binding(Some(asset), "validate", run, run * 10 + 1);
-            let validate_end = produce_end + 60;
-            tr.pass(
-                produce_end - 1,
-                produce_end,
-                "collect",
-                "hosted.job.dependency-wait",
-                v.clone(),
-            );
-            job(&mut tr, produce_end, produce_end + 10, validate_end, v);
-            for role in VALIDATE_ROLES {
-                tr.role(produce_end + 15, validate_end - 5, asset, None, role);
-            }
-            let start = cursor.max(validate_end + 1);
-            for (i, name) in [
-                "artifact.download",
-                "artifact.hash",
-                "artifact.authenticate",
-                "artifact.record-verify",
-            ]
-            .iter()
-            .enumerate()
-            {
-                tr.pass(
-                    start + i as i64,
-                    start + i as i64 + 1,
-                    "collect",
-                    name,
-                    Binding::asset(asset),
-                );
-            }
-            let mut end = start + 4;
-            for kit in inv.kits.get(asset).into_iter().flatten() {
-                let mut k = Binding::asset(asset);
-                k.kit_id = Some(kit.clone());
-                for name in [
-                    "artifact.download",
-                    "artifact.authenticate",
-                    "artifact.unpack",
-                ] {
-                    tr.pass(end, end + 1, "collect", name, k.clone());
-                    end += 1;
-                }
-            }
-            let available = Binding {
-                asset_sha256: Some(asset_sha(asset)),
-                ..Binding::asset(asset)
-            };
-            tr.instant(end, "collect", "artifact.available", available);
-            tr.instant(
-                end,
-                "collect",
-                "asset.inputs-released",
-                Binding::asset(asset),
-            );
-            released.insert(asset.clone(), end);
-            cursor = end + 1;
-        }
-        // Checks: two slots per host; Linux SBX after Docker.
-        let mut schedule: Vec<(String, i64, i64, &str)> = Vec::new();
-        for check in &inv.checks {
-            let ready = released[&inv.check_assets[check]];
-            let (a, b, slot) = match check.as_str() {
-                "native.macos-arm64" => (ready, ready + 40, "0"),
-                "native.macos-arm64-apple" => (ready, ready + 60, "1"),
-                "sbx.macos-arm64" => (ready + 40, ready + 80, "0"),
-                "native.linux-x64-docker" => (ready, ready + 60, "0"),
-                "native.linux-x64" => (ready, ready + 80, "1"),
-                "sbx.linux-x64" => (ready + 60, ready + 90, "0"),
-                other => panic!("{other}"),
-            };
-            let shift = if inv.check_hosts[check] == "ssh" {
-                linux_delay
-            } else {
-                0
-            };
-            let (a, b) = (a + shift, b + shift);
-            schedule.push((check.clone(), a, b, slot));
-        }
-        let mut barrier = 0;
-        for (check, a, b, slot) in &schedule {
-            let ready = released[&inv.check_assets[check]];
-            let bnd = host(check, &inv);
-            tr.instant(ready, "native", "check.inputs-ready", bnd.clone());
-            if inv.check_dependencies.contains_key(check) {
-                tr.pass(ready, *a, "native", "check.dependency-wait", bnd.clone());
-            }
-            tr.pass(ready, *a, "native", "check.slot-wait", bnd.clone());
-            tr.spans += 1;
-            let span = format!("{}-s{}", tr.invocation, tr.spans);
-            let mut cb = EventInput::interval("native", "check", bnd.clone()).with_lane(slot);
-            cb.span_id = Some(span.clone());
-            tr.push(*a, cb.clone());
-            cb.edge = Edge::End;
-            cb.outcome = Some(Outcome::Succeeded);
-            tr.push(*b, cb);
-            let pk = |tr: &mut Trace, x: i64, y: i64, name: &str| {
-                tr.spans += 1;
-                let id = format!("{}-s{}", tr.invocation, tr.spans);
-                let mut bi =
-                    EventInput::interval("native", name, bnd.clone()).with_parent(Some(&span));
-                bi.span_id = Some(id);
-                tr.push(x, bi.clone());
-                bi.edge = Edge::End;
-                bi.outcome = Some(Outcome::Succeeded);
-                tr.push(y, bi);
-            };
-            tr.instant(*a + 1, "native", "check.start", bnd.clone());
-            pk(&mut tr, *a + 1, *a + 10, "check.ready");
-            pk(&mut tr, *a + 10, *b - 5, "check.run");
-            pk(&mut tr, *b - 5, *b - 2, "check.cleanup");
-            pk(&mut tr, *b - 2, *b, "check.result");
-            tr.instant(*b, "native", "check.slot-released", bnd.clone());
-            barrier = barrier.max(*b);
-        }
-        tr.pass(30, barrier + 1, "collect", "phase", Binding::default());
-        tr.pass(
-            barrier + 1,
-            barrier + 2,
-            "native",
-            "phase",
-            Binding::default(),
-        );
-        let s0 = barrier + 2;
-        tr.pass(s0, s0 + 100, "seal", "phase", Binding::default());
-        for name in ["seal.policy", "seal.generate", "seal.draft-api"] {
-            tr.pass(s0 + 1, s0 + 2, "seal", name, Binding::default());
-        }
-        for why in ["sbx-raw-results", "hosted-records", "native-results"] {
-            let mut d = Data::new();
-            d.insert("reason".into(), why.into());
-            tr.span(
-                s0 + 1,
-                s0 + 2,
-                "seal",
-                "seal.reauthenticate",
-                Binding::default(),
-                Outcome::Succeeded,
-                d,
-            );
-        }
-        let natives = inv.kits.values().flatten().collect::<Vec<_>>();
-        for check in inv.checks.iter().filter(|c| !natives.contains(c)) {
-            tr.pass(
-                s0 + 1,
-                s0 + 2,
-                "seal",
-                "seal.sbx-identity",
-                Binding::check(check),
-            );
-        }
-        for file in &inv.sealed_files {
-            for name in ["seal.hash", "seal.reconcile-file", "seal.readback"] {
-                tr.pass(s0 + 3, s0 + 4, "seal", name, Binding::asset(file));
-            }
-        }
-        let sealed = Binding {
-            seal_sha256: Some("seal-digest".into()),
-            ..Default::default()
-        };
-        tr.pass(s0 + 90, s0 + 99, "seal", "seal.freeze", sealed.clone());
-        let c0 = s0 + 100;
-        tr.pass(c0, c0 + 30, "confirm", "phase", Binding::default());
-        tr.pass(
-            c0 + 1,
-            c0 + 29,
-            "confirm",
-            "confirm.prompt",
-            Binding::default(),
-        );
-        tr.pass(c0 + 30, c0 + 31, "land", "phase", Binding::default());
-        tr.pass(c0 + 30, c0 + 31, "land", "publish.land", Binding::default());
-        tr.pass(c0 + 31, c0 + 32, "tag", "phase", Binding::default());
-        tr.pass(c0 + 31, c0 + 32, "tag", "publish.tag", Binding::default());
-        tr.pass(c0 + 32, c0 + 33, "publish", "phase", Binding::default());
-        tr.pass(
-            c0 + 32,
-            c0 + 33,
-            "publish",
-            "publish.promote",
-            Binding::default(),
-        );
-        let v0 = c0 + 33;
-        for file in &inv.sealed_files {
-            for name in ["verify.public-download", "verify.hash"] {
-                tr.pass(v0 + 1, v0 + 2, "verify", name, Binding::asset(file));
-            }
-        }
-        for asset in &inv.assets {
-            tr.pass(
-                v0 + 2,
-                v0 + 3,
-                "verify",
-                "verify.attestation",
-                Binding::asset(asset),
-            );
-        }
-        for name in [
-            "verify.checksums",
-            "verify.identity",
-            "verify.receipt-write",
-        ] {
-            tr.pass(v0 + 3, v0 + 4, "verify", name, Binding::default());
-        }
-        tr.instant(
-            v0 + 5,
-            "verify",
-            "receipt.created",
-            Binding {
-                receipt_sha256: Some("receipt-digest".into()),
-                ..sealed
-            },
-        );
-        tr.pass(v0, v0 + 6, "verify", "phase", Binding::default());
-        close_invocation(&mut tr, v0 + 7, Outcome::Succeeded);
-        checkpoint(&mut tr, v0 + 8);
-        tr
-    }
-
-    pub fn finish_at(tr: &Trace) -> i64 {
-        let at = tr
-            .events
-            .iter()
-            .find(|e| e.name() == "receipt.created")
-            .unwrap()
-            .at()
-            .unwrap();
-        (at - t(0)).num_seconds()
-    }
-}
+#[path = "testkit.rs"]
+pub(crate) mod testkit;
 
 #[cfg(test)]
 mod tests {
@@ -2717,7 +2195,7 @@ mod tests {
             assert_eq!(s.outcome, SampleOutcome::Verified);
             assert_eq!(s.breakdown, Verdict::Complete, "{sel:?} {:#?}", s.reasons);
             assert!(s.endpoint_valid && s.percentile_eligible, "{sel:?}");
-            assert_eq!(s.cohort.selection, sel);
+            assert_eq!(s.cohort.selection, Some(sel));
         }
     }
 
@@ -3117,11 +2595,11 @@ mod tests {
         // A successor changing the SBX selection makes the lineage mixed.
         for e in &mut all {
             if e.attempt_id == "A2" {
-                e.context.selection = SbxSelection::LinuxSelected;
+                e.context.selection = Some(SbxSelection::LinuxSelected);
             }
         }
         let s = one(&ledger_of(&all));
-        assert_eq!(s.cohort.selection, SbxSelection::Mixed);
+        assert_eq!(s.cohort.selection, Some(SbxSelection::Mixed));
         assert!(!s.percentile_eligible);
         // A changed DECIDED_AT is rejected for measurement.
         let i = all

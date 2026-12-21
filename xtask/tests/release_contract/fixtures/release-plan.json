@@ -253,55 +253,5 @@
   ],
   "policy_sha256": "526396b2495684225b81306fd3b7f32f3ffd43b67bda5db38edca1e69337a84a",
   "release_workflow": "release.yml",
-  "sbx_smoke": [
-    {
-      "asset": "awman-linux-amd64",
-      "budget_seconds": 1080,
-      "host": "ssh",
-      "id": "sbx.linux-x64",
-      "lifecycle_budget_seconds": 600,
-      "min_cli_version": "0.54.0",
-      "ready_agent": "claude",
-      "ready_budget_seconds": 420,
-      "selection": "explicit-linux-host",
-      "steps": [
-        "version",
-        "session",
-        "create",
-        "inspect",
-        "exec",
-        "run",
-        "stop",
-        "restart",
-        "remove",
-        "cleanup"
-      ],
-      "triple": "x86_64-unknown-linux-gnu"
-    },
-    {
-      "asset": "awman-macos-arm64",
-      "budget_seconds": 1080,
-      "host": "local",
-      "id": "sbx.macos-arm64",
-      "lifecycle_budget_seconds": 600,
-      "min_cli_version": "0.54.0",
-      "ready_agent": "claude",
-      "ready_budget_seconds": 420,
-      "selection": "always",
-      "steps": [
-        "version",
-        "session",
-        "create",
-        "inspect",
-        "exec",
-        "run",
-        "stop",
-        "restart",
-        "remove",
-        "cleanup"
-      ],
-      "triple": "aarch64-apple-darwin"
-    }
-  ],
-  "schema": 1
+  "schema": 2
 }

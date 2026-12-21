@@ -569,12 +569,9 @@ fn junit_reads_blocked_from_the_panic_payload_of_real_nextest_failures() {
     };
     let xml = format!(
         "<testsuites><testsuite>{}{}{}</testsuite></testsuites>",
-        case("blocked", "BLOCKED[docker-sbx]: `docker-sbx` is not named"),
+        case("blocked", "BLOCKED[docker]: `docker` is not named"),
         case("failed", "assertion failed: exit.success()"),
-        case(
-            "mentions",
-            "expected BLOCKED[docker-sbx] but the test passed"
-        ),
+        case("mentions", "expected BLOCKED[docker] but the test passed"),
     );
     let rs = junit::parse(&xml).unwrap();
     assert_eq!(

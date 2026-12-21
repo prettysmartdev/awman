@@ -15,15 +15,14 @@ use crate::data::session::{AgentName, Session};
 use crate::data::setup_step::{AgentSetupStep, SetupStep};
 use crate::data::step_status::StepStatus;
 use crate::data::workspace::{WorkspaceAccess, WorkspaceMountSpec};
-use crate::engine::agent_runtime::{AgentRuntimeEngine, ResolvedAgentOptions};
+use crate::engine::agent_runtime::AgentRuntimeEngine;
 use crate::engine::auth::{AgentCredentials, CredentialDelivery, RefreshableCredentialDelivery};
 use crate::engine::container::options::{
-    ContainerOption, EnvLiteral, EnvVar, ImageRef, PlanMode, YoloMode,
+    ContainerOption, EnvLiteral, EnvVar, ImageRef, PlanMode, ResolvedContainerOptions, YoloMode,
 };
 use crate::engine::error::EngineError;
 use crate::engine::overlay::{ContextOverlay, DirectorySpec, OverlayEngine, OverlayRequest};
-use crate::engine::sandbox::options::SandboxOption;
-use crate::engine::worker::lease_workspace::{read_only_unsupported, validate_workspace_mounts};
+use crate::engine::worker::lease_workspace::validate_workspace_mounts;
 
 pub mod audit;
 pub mod automation;
@@ -37,7 +36,6 @@ pub mod image_freshness;
 pub mod opencode_plan_guard;
 pub mod profile_state;
 pub mod registry;
-pub mod sbx_contract;
 mod seeded_prompt;
 pub mod session_seed;
 mod workspace_trust;
@@ -215,34 +213,20 @@ pub enum ImageReadiness {
     WorkflowStep,
 }
 
-/// Resolve `agent` for `session` on `runtime`: trust first, then the
-/// runtime paradigm, before options, kits, Dockerfiles or images can be
-/// prepared. Reads definition and trust files.
-fn resolve_for_runtime(
-    runtime: &dyn AgentRuntimeEngine,
-    session: &Session,
-    agent: &AgentName,
-) -> Result<ResolvedAgent, EngineError> {
-    let kit = runtime.capabilities().kit_declarative;
-    let def = AgentRegistry::resolve_for_session(session, agent).map_err(|error| {
+/// Resolve `agent` for `session`: trust first, before options, Dockerfiles
+/// or images can be prepared. Reads definition and trust files.
+fn resolve_for_runtime(session: &Session, agent: &AgentName) -> Result<ResolvedAgent, EngineError> {
+    AgentRegistry::resolve_for_session(session, agent).map_err(|error| {
         if matches!(error, EngineError::UnknownAgent { .. }) {
             AgentRegistry::unknown(
                 session.env(),
                 agent.as_str(),
                 Some(session.definition_root()),
-                kit,
             )
         } else {
             error
         }
-    })?;
-    if kit && def.is_custom() {
-        return Err(EngineError::CustomAgentRuntimeUnsupported {
-            name: def.name.clone(),
-            runtime: runtime.runtime_name().to_string(),
-        });
-    }
-    Ok(def)
+    })
 }
 
 /// [`AgentEngine::check_agent_cli`]'s rule for `runtime`. Runs the runtime
@@ -360,9 +344,7 @@ pub struct AgentRunOptions {
     pub native_session: Option<crate::data::settings_profile::NativeSessionId>,
     pub profile_state: Option<profile_state::ProfileRunState>,
     /// WI 0070: the execution-private native lifecycle channel mounted at
-    /// `/awman/automation` for an interactive automation launch. Container
-    /// runtimes only; a sandbox runtime launches without it (native
-    /// facility then stays unknown, never claimed).
+    /// `/awman/automation` for an interactive automation launch.
     pub automation_channel: Option<crate::engine::agent::automation::observer::ChannelMount>,
     /// Caller values are used only for explicit env overlay names.
     pub command_secrets: Option<Arc<crate::data::secret::CommandSecrets>>,
@@ -534,7 +516,7 @@ pub(crate) fn launch_argv_options(
 
     // Resolve per-agent mode flags into literal argv strings. The plan part
     // is this route's native plan delivery (WI 0070).
-    let mode_flags = def.mode_flags(run, RunParadigm::Container)?;
+    let mode_flags = def.mode_flags(run)?;
     if !mode_flags.is_empty() {
         options.push(ContainerOption::AgentModeFlags(mode_flags));
     }
@@ -615,9 +597,8 @@ fn plan_global_config_dir(
 
 /// The definition's Plan-profile guard over the configuration a launch
 /// delivers (WI 0070): `global` is the global directory the guest is given
-/// (`None` when it is given none, e.g. a sandbox VM), the workspace is
-/// `session.git_root()`, and the environment is exactly what the launch
-/// passes. Shared by the container and sandbox builders. A no-op for a
+/// (`None` when it is given none), the workspace is `session.git_root()`,
+/// and the environment is exactly what the launch passes. A no-op for a
 /// definition without a guard.
 fn verify_plan_config(
     session: &Session,
@@ -680,7 +661,7 @@ fn prepare_native_plan(
     env_pass: &[String],
     private_dirs: &[(String, std::path::PathBuf)],
 ) -> Result<(), EngineError> {
-    let Some(delivery) = def.native_plan_delivery(run, RunParadigm::Container)? else {
+    let Some(delivery) = def.native_plan_delivery(run)? else {
         return Ok(());
     };
     verify_plan_config(
@@ -902,9 +883,7 @@ fn verify_plan_config_mounts(
     options: &[ContainerOption],
 ) -> Result<(), EngineError> {
     if def.plan_config_guard == definition::PlanConfigGuard::None
-        || def
-            .native_plan_delivery(run, RunParadigm::Container)?
-            .is_none()
+        || def.native_plan_delivery(run)?.is_none()
     {
         return Ok(());
     }
@@ -1078,7 +1057,7 @@ pub fn resolve_agent_flags(
 /// disallowed-tools list when the run is a `--yolo` launch. Any other run, or
 /// an empty configured list, is returned unchanged (borrowed).
 ///
-/// An agent that cannot deliver a disallowed-tools list on `paradigm` is
+/// An agent that cannot deliver a disallowed-tools list is
 /// refused with [`EngineError::YoloDisallowedToolsUnsupported`] — the same
 /// fail-closed rule as an explicit list, but naming the config key the list
 /// came from.
@@ -1086,7 +1065,6 @@ fn with_yolo_disallowed_tools<'a>(
     session: &Session,
     def: &AgentDefinition,
     run: &'a AgentRunOptions,
-    paradigm: RunParadigm,
 ) -> Result<std::borrow::Cow<'a, AgentRunOptions>, EngineError> {
     use std::borrow::Cow;
     if !matches!(run.yolo, Some(YoloMode::Enabled)) {
@@ -1096,7 +1074,7 @@ fn with_yolo_disallowed_tools<'a>(
     if configured.is_empty() {
         return Ok(Cow::Borrowed(run));
     }
-    def.validate_tool_restrictions(&[], &configured, paradigm)
+    def.validate_tool_restrictions(&[], &configured)
         .map_err(|_| EngineError::YoloDisallowedToolsUnsupported {
             agent: def.name.clone(),
             tools: configured.clone(),
@@ -1241,9 +1219,6 @@ impl AgentEngine {
         );
         check_workspace_authority(session, &spec.host_path)?;
         let permission = if spec.access.is_read_only() {
-            if !self.runtime.capabilities().read_only_workspace() {
-                return Err(read_only_unsupported(self.runtime.display_name()));
-            }
             OverlayPermission::ReadOnly
         } else {
             OverlayPermission::ReadWrite
@@ -1337,7 +1312,6 @@ impl AgentEngine {
     /// ([`crate::engine::image_prep::image_setup_root`]): its git root, or
     /// its project-owned setup folder.
     ///
-    /// A kit runtime launches the kit `awman ready` prepared and is skipped.
     /// A lease session runs the content-keyed images lease provisioning
     /// prepared (an agent outside them is refused). Otherwise the agent's
     /// generated Dockerfile is synchronized first; a building runtime then
@@ -1384,9 +1358,6 @@ impl AgentEngine {
     {
         use crate::engine::agent_runtime::ImageAcquisition;
         let acquisition = self.runtime.capabilities().image_acquisition;
-        if acquisition == ImageAcquisition::Kit {
-            return Ok(());
-        }
         if cancel.is_cancelled() {
             return Err(EngineError::ImageAcquisitionCancelled);
         }
@@ -1558,8 +1529,7 @@ impl AgentEngine {
         agent: &AgentName,
     ) -> Result<ResolvedAgent, EngineError> {
         let (session, agent) = (session.clone(), agent.clone());
-        let runtime = self.runtime.clone();
-        on_blocking_pool(move || resolve_for_runtime(runtime.as_ref(), &session, &agent)).await?
+        on_blocking_pool(move || resolve_for_runtime(&session, &agent)).await?
     }
 
     /// [`Self::check_agent_cli`] on the blocking pool: the probe runs the
@@ -1600,14 +1570,14 @@ impl AgentEngine {
         Ok(Some(session.effective_config().builtin_launch_settings()?))
     }
 
-    /// The common launch boundary: trust first, then the runtime paradigm,
-    /// before options, kits, Dockerfiles or images can be prepared.
+    /// The common launch boundary: trust first, before options, Dockerfiles
+    /// or images can be prepared.
     pub(crate) fn resolve_definition(
         &self,
         session: &Session,
         agent: &AgentName,
     ) -> Result<ResolvedAgent, EngineError> {
-        resolve_for_runtime(self.runtime.as_ref(), session, agent)
+        resolve_for_runtime(session, agent)
     }
 
     /// Discovery alone is insufficient: deleted, unapproved and unsupported agents
@@ -1738,15 +1708,11 @@ impl AgentEngine {
         {
             return Err(EngineError::Config(format!("agent '{agent}' was not provisioned for this lease; include it in the workflow agent pool")));
         }
-        if self.read_only_workspace {
-            if !self.runtime.capabilities().read_only_workspace() {
-                return Err(read_only_unsupported(self.runtime.display_name()));
-            }
-            if run.allow_docker {
-                return Err(EngineError::Config(
-                    "docker() gives the agent the host Docker daemon, which can write to the workspace".into(),
-                ));
-            }
+        if self.read_only_workspace && run.allow_docker {
+            return Err(EngineError::Config(
+                "docker() gives the agent the host Docker daemon, which can write to the workspace"
+                    .into(),
+            ));
         }
         if let Some(v) = &view {
             Self::preflight_project_definition(v, &def, run.launch_mode)?;
@@ -1792,7 +1758,7 @@ impl AgentEngine {
         }
         let run = &project_run;
         // A `--yolo` launch carries the configured `yoloDisallowedTools`.
-        let yolo_run = with_yolo_disallowed_tools(session, &def, run, RunParadigm::Container)?;
+        let yolo_run = with_yolo_disallowed_tools(session, &def, run)?;
         let run: &AgentRunOptions = &yolo_run;
         if run.allow_docker
             && self
@@ -1811,8 +1777,8 @@ impl AgentEngine {
             ));
         }
         // Plan-mode support, ACP support and the plan/yolo conflict are all
-        // definition facts, checked identically on both paradigms.
-        def.validate_run(run, RunParadigm::Container)?;
+        // definition facts.
+        def.validate_run(run)?;
         // Resolved first so a repo block that cannot be honoured (a widening
         // network policy, a foreign state directory) fails this launch before
         // anything else is prepared for it.
@@ -2426,39 +2392,21 @@ impl AgentEngine {
         agent: &AgentName,
         definition: &ResolvedAgent,
     ) -> Result<AgentCredentials, EngineError> {
-        let credentials = auth.resolve_agent_auth_for(session, agent, definition)?;
-        // Agent kits retain their env-only delivery; staged files are only
-        // supported by container-class runtimes.
-        if self.runtime.capabilities().kit_declarative
-            && matches!(credentials.delivery, CredentialDelivery::File(_))
-        {
-            auth.agent_env_credentials(agent)
-        } else {
-            Ok(credentials)
-        }
+        auth.resolve_agent_auth_for(session, agent, definition)
     }
 
-    /// Cross-paradigm option builder. Maps a single `AgentRunOptions` (the same
-    /// flag/config inputs the container path consumes) into the
-    /// `ResolvedAgentOptions` variant matching the active runtime's paradigm,
-    /// branching on `AgentRuntimeEngine::capabilities()` rather than on concrete
-    /// runtime types. Resolved credential env-vars are folded in as the
-    /// paradigm-appropriate option so each command no longer hand-builds its own
-    /// option list.
-    ///
-    /// - container-class runtimes → `ResolvedAgentOptions::Container`
-    /// - sandbox-class (kit-declarative) runtimes → `ResolvedAgentOptions::Sandbox`
-    ///
-    /// Credential **values** only ever reach the runtime as `AgentCredentials`;
-    /// for the sandbox paradigm they are routed to `sbx secret set` by the dsbx
-    /// driver and never written to `session.json`.
+    /// Option builder. Maps a single `AgentRunOptions` (the flag/config
+    /// inputs every launch consumes) into resolved container options for the
+    /// engine's runtime. Resolved credential env-vars are folded in as an
+    /// option so each command no longer hand-builds its own option list.
+    /// Credential **values** only ever reach the runtime as `AgentCredentials`.
     pub fn resolve_agent_options(
         &self,
         session: &Session,
         agent: &AgentName,
         run: &AgentRunOptions,
         credentials: &AgentCredentials,
-    ) -> Result<ResolvedAgentOptions, EngineError> {
+    ) -> Result<ResolvedContainerOptions, EngineError> {
         let definition = self.resolve_definition(session, agent)?;
         self.resolve_agent_options_for(session, agent, &definition, run, credentials)
     }
@@ -2475,299 +2423,47 @@ impl AgentEngine {
         definition: &ResolvedAgent,
         run: &AgentRunOptions,
         credentials: &AgentCredentials,
-    ) -> Result<ResolvedAgentOptions, EngineError> {
-        // The runtime is the engine's own (F-40b): a caller passing a
-        // *different* one than the engine was built with could resolve
-        // sandbox options and then build them on a container runtime.
-        if self.runtime.capabilities().kit_declarative {
-            if !run.secret_env().is_empty() {
-                return Err(EngineError::Config(
-                    "command secrets require a container runtime".into(),
-                ));
-            }
-            let mut pins = LaunchMountPins::default();
-            pins.pin(session, session.git_root())?;
-            let mut options = self.build_sandbox_options_for(session, agent, definition, run)?;
-            if !credentials.env_vars.is_empty() {
-                options.push(SandboxOption::AgentCredentials {
-                    env_vars: credentials.env_vars.clone(),
-                });
-            }
-            let mut resolved =
-                crate::engine::sandbox::options::ResolvedSandboxOptions::resolve(options);
-            resolved.host_env = Some(session.env().clone());
+    ) -> Result<ResolvedContainerOptions, EngineError> {
+        let mut pins = LaunchMountPins::default();
+        let mut options =
+            self.build_container_options(session, agent, definition, run, credentials, &mut pins)?;
+        if matches!(&credentials.delivery, CredentialDelivery::Env)
+            && !credentials.env_vars.is_empty()
+        {
+            options.push(ContainerOption::AgentCredentials {
+                env_vars: credentials.env_vars.clone(),
+            });
+        }
+        if let Some(channel) = &run.automation_channel {
+            options.extend(channel.container_options());
+        }
+        let mut resolved = crate::engine::container::options::ResolvedContainerOptions::resolve_in(
+            options,
+            session.env(),
+        )?;
+        resolved.validate_read_only_workspace()?;
+        resolved.require_protected_git_view(
+            self.runtime.protected_git_view(),
+            self.runtime.display_name(),
+        )?;
+        if let Some(view) = &resolved.project_workspace {
+            resolved.validate_project_workspace(view)?;
+            resolved.mount_guard = Some(view.plan().mount_guard());
+        } else {
             pins.verify(
                 session,
-                [(
-                    session.git_root(),
-                    Path::new(crate::data::workspace::WORKSPACE_GUEST_PATH),
-                )],
+                resolved
+                    .overlays
+                    .iter()
+                    .map(|o| (o.host_path.as_path(), o.container_path.as_path())),
             )?;
             resolved.mount_guard = Some(crate::data::mount_authority::MountSourceGuard {
                 additional: Vec::new(),
                 authority: launch_authority(session)?.clone(),
                 sources: pins.sources,
             });
-            Ok(ResolvedAgentOptions::Sandbox(Box::new(resolved)))
-        } else {
-            let mut pins = LaunchMountPins::default();
-            let mut options = self.build_container_options(
-                session,
-                agent,
-                definition,
-                run,
-                credentials,
-                &mut pins,
-            )?;
-            if matches!(&credentials.delivery, CredentialDelivery::Env)
-                && !credentials.env_vars.is_empty()
-            {
-                options.push(ContainerOption::AgentCredentials {
-                    env_vars: credentials.env_vars.clone(),
-                });
-            }
-            if let Some(channel) = &run.automation_channel {
-                options.extend(channel.container_options());
-            }
-            let mut resolved =
-                crate::engine::container::options::ResolvedContainerOptions::resolve_in(
-                    options,
-                    session.env(),
-                )?;
-            resolved.validate_read_only_workspace()?;
-            resolved.require_protected_git_view(
-                self.runtime.protected_git_view(),
-                self.runtime.display_name(),
-            )?;
-            if let Some(view) = &resolved.project_workspace {
-                resolved.validate_project_workspace(view)?;
-                resolved.mount_guard = Some(view.plan().mount_guard());
-            } else {
-                pins.verify(
-                    session,
-                    resolved
-                        .overlays
-                        .iter()
-                        .map(|o| (o.host_path.as_path(), o.container_path.as_path())),
-                )?;
-                resolved.mount_guard = Some(crate::data::mount_authority::MountSourceGuard {
-                    additional: Vec::new(),
-                    authority: launch_authority(session)?.clone(),
-                    sources: pins.sources,
-                });
-            }
-            Ok(ResolvedAgentOptions::Container(Box::new(resolved)))
         }
-    }
-
-    /// Build the `SandboxOption` list for launching an agent under a
-    /// sandbox-class runtime. Mirrors `build_options` (same agent definition, same
-    /// up-front validation) but emits sandbox-paradigm options: a kit selector
-    /// instead of an image ref, a workspace dir instead of arbitrary mounts, and
-    /// system prompts delivered through managed guest files or an approved
-    /// argv route (sandbox VMs see only the workspace).
-    pub fn build_sandbox_options(
-        &self,
-        session: &Session,
-        agent: &AgentName,
-        run: &AgentRunOptions,
-    ) -> Result<Vec<SandboxOption>, EngineError> {
-        let definition = self.resolve_definition(session, agent)?;
-        self.build_sandbox_options_for(session, agent, &definition, run)
-    }
-
-    /// [`Self::build_sandbox_options`] from an admitted `definition`.
-    pub fn build_sandbox_options_for(
-        &self,
-        session: &Session,
-        agent: &AgentName,
-        definition: &ResolvedAgent,
-        run: &AgentRunOptions,
-    ) -> Result<Vec<SandboxOption>, EngineError> {
-        if session.project_membership().is_some() || run.workspace_plan.is_some() {
-            return Err(EngineError::UnsupportedOnRuntime {
-                runtime: self.runtime.display_name(),
-                operation: "project workspace (multiple host mounts)",
-            });
-        }
-        if self.read_only_workspace {
-            return Err(read_only_unsupported(self.runtime.display_name()));
-        }
-        let def = definition.clone();
-
-        // Parity validation with the container path so a sandbox-configured
-        // user gets the same up-front errors for unsupported mode
-        // combinations. The one asymmetry — ACP is a container-paradigm-only
-        // launch mode, so a sandbox launch that clears the `supports_acp`
-        // check is still refused as `NotImplemented` (WI 0089) rather than
-        // silently launching in the wrong (stdio) mode — lives in
-        // `validate_run` behind the `RunParadigm` it is given.
-        let yolo_run = with_yolo_disallowed_tools(session, &def, run, RunParadigm::Sandbox)?;
-        let run: &AgentRunOptions = &yolo_run;
-        def.validate_run(run, RunParadigm::Sandbox)?;
-        self.protected_workspace_options(
-            session,
-            session.git_root(),
-            crate::data::workspace::WorkspaceAccess::ReadWrite,
-        )?;
-        check_workspace_authority(session, session.git_root())?;
-
-        let mut options = vec![
-            SandboxOption::AgentId(agent.as_str().to_string()),
-            SandboxOption::WorkspaceDir(session.git_root().to_path_buf()),
-            SandboxOption::Interactive(!run.non_interactive),
-            SandboxOption::ProgramStatus(
-                crate::engine::agent_runtime::program_status::ProgramStatusBridgeConfig {
-                    enabled: session.effective_config().program_status_enabled(),
-                    answer_queries: false,
-                },
-            ),
-        ];
-
-        use sbx_contract::SbxDelivery;
-        let route = def
-            .sbx_route()
-            .expect("validate_run admitted a first-party route");
-        if let Some(prompt) = &run.initial_prompt {
-            options.push(SandboxOption::SeededPrompt(prompt.clone()));
-        }
-        if let Some(model) = run.model.as_deref() {
-            if route.model == SbxDelivery::Refused {
-                return Err(def.sbx_option_refusal("--model"));
-            }
-            options.push(SandboxOption::Model {
-                flag: def.model_flag_for(model)?,
-            });
-        }
-        let plan_delivery = def.native_plan_delivery(run, RunParadigm::Sandbox)?;
-        let mode_flags = def.mode_flags(run, RunParadigm::Sandbox)?;
-        match route.mode {
-            SbxDelivery::ManagedFile => {
-                let mode = if matches!(run.plan, Some(PlanMode::Enabled)) {
-                    Some("plan")
-                } else if matches!(run.yolo, Some(YoloMode::Enabled)) {
-                    Some("yolo")
-                } else if matches!(
-                    run.auto,
-                    Some(crate::engine::container::options::AutoMode::Enabled)
-                ) {
-                    Some("auto")
-                } else {
-                    None
-                };
-                if let Some(mode) = mode {
-                    options.push(SandboxOption::PermissionMode(mode.into()));
-                }
-            }
-            SbxDelivery::Argv if !mode_flags.is_empty() => {
-                options.push(SandboxOption::AgentModeFlags(mode_flags))
-            }
-            _ => {}
-        }
-        let mut agent_flags = resolve_agent_flags(session, agent, run);
-        // Refuse configured flags before filtering managed tokens: even a
-        // seemingly redundant flag has no reviewed published-workload route.
-        if !agent_flags.is_empty() && route.agent_flags != SbxDelivery::Argv {
-            return Err(def.sbx_option_refusal("agent flags (`--agent-flag` or `agents.flags`)"));
-        }
-        if route.agent_flags == SbxDelivery::Argv {
-            let managed = def.entrypoint_managed_flags(run.non_interactive);
-            agent_flags.retain(|flag| !managed.contains(flag));
-            let agent_flags =
-                def.reconcile_agent_flags_for_plan(run, agent_flags, agent_flags_origin(run))?;
-            if !agent_flags.is_empty() {
-                options.push(SandboxOption::AgentFlags(agent_flags));
-            }
-        }
-
-        if run.structured_output && run.non_interactive && def.output_format.is_structured() {
-            options.push(SandboxOption::UnsupportedNote(format!(
-                "structured output ({}) cannot be delivered under the sandbox runtime; continuing with text output",
-                def.output_format,
-            )));
-        }
-
-        // Tool allow/deny lists.
-        if !run.allowed_tools.is_empty() {
-            options.push(SandboxOption::AllowedTools(run.allowed_tools.clone()));
-        }
-        if !run.disallowed_tools.is_empty() {
-            options.push(SandboxOption::DisallowedTools(run.disallowed_tools.clone()));
-        }
-
-        // Only non-credential environment reaches the agent session. The
-        // runtime registers provider credentials through sandbox-scoped secrets.
-        let env_pass = plan_env_passthrough(&def, run)?;
-        // The Plan-profile guard verifies what the sandbox VM is given: the
-        // workspace and the passed environment. No host-global configuration
-        // directory reaches the VM, so none is inspected (WI 0070).
-        if let Some(delivery) = &plan_delivery {
-            verify_plan_config(
-                session,
-                &def,
-                run,
-                &env_pass,
-                None,
-                delivery.settings.is_some(),
-            )?;
-        }
-        for name in &env_pass {
-            options.push(SandboxOption::EnvPassthrough(EnvVar(name.clone())));
-        }
-
-        // Per-agent static env vars (mirrors the container path).
-        for (key, value) in &def.static_env {
-            options.push(SandboxOption::EnvLiteral(EnvLiteral {
-                key: key.clone(),
-                value: value.clone(),
-            }));
-        }
-        // Workflow identity values remain non-secret session environment.
-        for (key, value) in grant_env_values(run) {
-            options.push(SandboxOption::EnvLiteral(EnvLiteral { key, value }));
-        }
-
-        if run.allow_docker {
-            return Err(def.sbx_option_refusal("docker()"));
-        }
-        if !run.directory_overlays.is_empty()
-            || !run.ssh_directories.is_empty()
-            || !run.command_mounts.is_empty()
-        {
-            return Err(def.sbx_option_refusal("directory overlays or command mounts"));
-        }
-        if run.include_all_skills || !run.named_skills.is_empty() {
-            options.push(SandboxOption::UnsupportedNote(
-                "skill mounts (--include-all-skills / skill(...) overlays) are not \
-                 supported under the sandbox runtime; continuing without them"
-                    .into(),
-            ));
-        }
-        if !run.context_overlays.is_empty() {
-            // LaunchPolicy automatically adds repo context for a staged repo.
-            // That default still supplies rendered text; explicit directory
-            // mounts have no supported SBX delivery and must be refused.
-            let default_repo_context = matches!(
-                session.repo_context(),
-                crate::data::session::RepoContextBinding::Staged(_)
-            ) && run
-                .context_overlays
-                .iter()
-                .all(|overlay| overlay.scope == crate::data::config::overlays::ContextScope::Repo);
-            if !default_repo_context {
-                return Err(def.sbx_option_refusal("context directory mounts"));
-            }
-            options.push(SandboxOption::UnsupportedNote(
-                "the default staged repository context directory cannot be mounted on Docker Sandboxes; rendered context text is delivered, but /awman/context/repo is unavailable".into(),
-            ));
-        }
-
-        // The runtime renders managed context files or an approved argv tail.
-        if let Some(ref prompt_text) = run.system_prompt {
-            emit_sandbox_system_prompt_options(&def, prompt_text, &mut options);
-        }
-
-        Ok(options)
+        Ok(resolved)
     }
 
     /// How a named-project launch of `def` in `launch_mode` delivers the
@@ -2954,12 +2650,6 @@ impl AgentEngine {
                         "project launch plan differs from session pin".into(),
                     ));
                 }
-                if !self.runtime.capabilities().project_workspace() {
-                    return Err(EngineError::UnsupportedOnRuntime {
-                        runtime: self.runtime.display_name(),
-                        operation: "project workspace (multiple host mounts)",
-                    });
-                }
                 if matches!(run.plan, Some(PlanMode::Enabled)) && !plan.access().is_read_only() {
                     return Err(EngineError::Config(
                         "planning a named project requires a read-only project launch plan".into(),
@@ -3123,27 +2813,6 @@ fn write_prompt_temp_dir(
         crate::engine::container::options::PromptFileGuard::new_dir(dir),
         container_path,
     ))
-}
-
-/// Deliver context through the matrix's managed file or argv route.
-fn emit_sandbox_system_prompt_options(
-    def: &AgentDefinition,
-    prompt_text: &str,
-    options: &mut Vec<SandboxOption>,
-) {
-    use sbx_contract::SbxDelivery;
-    match def.sbx_route().map(|r| r.system_prompt) {
-        Some(SbxDelivery::ManagedFile) => options.push(SandboxOption::SystemPromptInline {
-            flag: String::new(), text: prompt_text.into(),
-        }),
-        Some(SbxDelivery::Argv) => options.push(SandboxOption::SystemPromptInline {
-            flag: "--system".into(), text: prompt_text.into(),
-        }),
-        Some(SbxDelivery::NotedOnly) => options.push(SandboxOption::UnsupportedNote(format!(
-            "system prompt cannot be delivered to '{}' on Docker Sandboxes; continuing without this context", def.name
-        ))),
-        _ => {}
-    }
 }
 
 /// Write `AGENTS.md` into a context dir, skipping the write when the existing
@@ -3711,111 +3380,6 @@ mod native_plan_option_tests {
         assert_eq!(user, ["--verbose"], "duplicate normalised once");
     }
 
-    #[test]
-    fn sandbox_plan_is_delivered_or_refused_never_noted() {
-        let sb = sandbox("sandbox_plan_is_delivered_or_refused_never_noted");
-        let session = session(&sb);
-        let engine = engine(&session);
-        let claude = engine
-            .build_sandbox_options(&session, &agent("claude"), &plan(false))
-            .unwrap();
-        assert!(claude
-            .iter()
-            .any(|o| matches!(o, SandboxOption::PermissionMode(m) if m == "plan")));
-        assert!(!claude
-            .iter()
-            .any(|o| matches!(o, SandboxOption::UnsupportedNote(n) if n.contains("plan"))));
-        for name in ["codex", "copilot"] {
-            assert!(
-                matches!(
-                    engine.build_sandbox_options(&session, &agent(name), &plan(false)),
-                    Err(EngineError::NativePlanRouteUnsupported { .. })
-                ),
-                "{name}"
-            );
-        }
-        let kit = engine
-            .build_sandbox_options(&session, &agent("opencode"), &plan(true))
-            .unwrap();
-        assert!(kit
-            .iter()
-            .any(|o| matches!(o, SandboxOption::AgentModeFlags(f) if f == &["--agent", "plan"])));
-        // Published Codex has no reviewed mode-delivery route.
-        let yolo = AgentRunOptions {
-            yolo: Some(YoloMode::Enabled),
-            ..Default::default()
-        };
-        assert!(matches!(
-            engine.build_sandbox_options(&session, &agent("codex"), &yolo),
-            Err(EngineError::Config(_))
-        ));
-    }
-
-    #[test]
-    fn sandbox_matrix_options_deliver_or_refuse_without_policy_downgrades() {
-        let sb = sandbox("sandbox_matrix_options_deliver_or_refuse_without_policy_downgrades");
-        let session = session(&sb);
-        let engine = engine(&session);
-        for name in sbx_contract::SBX_AGENTS {
-            let def = first_party::first_party(name).unwrap();
-            let route = def.sbx_route().unwrap();
-            for non_interactive in [true, false] {
-                let run = AgentRunOptions {
-                    non_interactive,
-                    initial_prompt: Some("hello".into()),
-                    system_prompt: Some("context".into()),
-                    ..Default::default()
-                };
-                let result = engine.build_sandbox_options(&session, &agent(name), &run);
-                if !route.is_supported() {
-                    assert!(result.is_err(), "{name}");
-                    continue;
-                }
-                let options = result.unwrap();
-                assert!(!options.iter().any(|o| matches!(o, SandboxOption::UnsupportedNote(n) if n.contains("headless") || n.contains("agentFlags") || n.contains("--model") || n.contains("--plan"))));
-                if name != "antigravity" {
-                    assert!(options.iter().any(|o| matches!(o, SandboxOption::SystemPromptInline { text, .. } if text == "context")), "{name}");
-                }
-            }
-        }
-        for name in ["claude", "codex", "copilot"] {
-            let flags = AgentRunOptions {
-                agent_flags: Some(vec!["--extra".into()]),
-                ..Default::default()
-            };
-            assert!(engine
-                .build_sandbox_options(&session, &agent(name), &flags)
-                .is_err());
-        }
-        let model = AgentRunOptions {
-            model: Some("chosen".into()),
-            ..Default::default()
-        };
-        assert!(engine
-            .build_sandbox_options(&session, &agent("copilot"), &model)
-            .is_err());
-        for name in ["claude", "codex", "opencode", "cline", "antigravity"] {
-            assert!(
-                engine
-                    .build_sandbox_options(&session, &agent(name), &model)
-                    .unwrap()
-                    .iter()
-                    .any(|o| matches!(o, SandboxOption::Model { .. })),
-                "{name}"
-            );
-        }
-        let yolo = AgentRunOptions {
-            yolo: Some(YoloMode::Enabled),
-            ..Default::default()
-        };
-        assert!(engine
-            .build_sandbox_options(&session, &agent("claude"), &yolo)
-            .unwrap()
-            .iter()
-            .any(|o| matches!(o, SandboxOption::PermissionMode(mode) if mode == "yolo")));
-        sb.finish();
-    }
-
     fn session_with_env(sandbox: &TestSandbox, extra: &[(&str, &str)]) -> Session {
         let mut env: std::collections::BTreeMap<String, String> = sandbox
             .env()
@@ -4005,12 +3569,13 @@ mod native_plan_option_tests {
         }
     }
 
-    /// WI 0070 review finding 5: the Docker Sandboxes builder runs the same
-    /// Plan-profile guard over what the VM is given (workspace and passed
-    /// environment) before emitting `--agent plan`.
+    /// WI 0070 review finding 5: the option builder runs the Plan-profile
+    /// guard over what the guest is given (workspace and passed environment)
+    /// before emitting `--agent plan`.
     #[test]
-    fn sandbox_plan_runs_the_opencode_configuration_guard() {
-        let sb = sandbox("sandbox_plan_runs_the_opencode_configuration_guard");
+    fn plan_runs_the_opencode_configuration_guard_over_workspace_and_environment() {
+        let sb =
+            sandbox("plan_runs_the_opencode_configuration_guard_over_workspace_and_environment");
         let session = session(&sb);
         std::fs::write(
             session.git_root().join("opencode.json"),
@@ -4018,7 +3583,7 @@ mod native_plan_option_tests {
         )
         .unwrap();
         assert_eq!(
-            conflict_origin(engine(&session).build_sandbox_options(
+            conflict_origin(engine(&session).build_options(
                 &session,
                 &agent("opencode"),
                 &plan(true)
@@ -4026,9 +3591,6 @@ mod native_plan_option_tests {
             "settings"
         );
         std::fs::remove_file(session.git_root().join("opencode.json")).unwrap();
-        engine(&session)
-            .build_sandbox_options(&session, &agent("opencode"), &plan(true))
-            .unwrap();
         for (name, value, origin) in [
             ("OPENCODE_CONFIG", "/elsewhere/opencode.json", "environment"),
             (
@@ -4043,32 +3605,11 @@ mod native_plan_option_tests {
                 ..plan(true)
             };
             assert_eq!(
-                conflict_origin(engine(&session).build_sandbox_options(
-                    &session,
-                    &agent("opencode"),
-                    &run
-                )),
-                origin,
-                "{name}"
-            );
-            // The container route refuses the same input.
-            assert_eq!(
                 conflict_origin(engine(&session).build_options(&session, &agent("opencode"), &run)),
                 origin,
                 "{name}"
             );
         }
-        // A host-global file the VM never receives is not inspected.
-        let host = sb.home().join(".config/opencode");
-        std::fs::create_dir_all(&host).unwrap();
-        std::fs::write(
-            host.join("opencode.json"),
-            "{\"agent\": {\"plan\": {\"disable\": true}}}",
-        )
-        .unwrap();
-        engine(&session)
-            .build_sandbox_options(&session, &agent("opencode"), &plan(true))
-            .unwrap();
     }
 
     use definition::PlanConfigGuard;

@@ -133,14 +133,6 @@ pub fn close_invocation(w: &World, inv: &Invocation, result: &Step) {
     let _ = r.checkpoint(now);
 }
 
-pub fn selection_of(j: &Journal) -> SbxSelection {
-    match &j.sbx_selection {
-        Some(s) if s.hosts.iter().any(|h| h.host == "ssh") => SbxSelection::LinuxSelected,
-        Some(_) => SbxSelection::MacOnly,
-        None => SbxSelection::Unknown,
-    }
-}
-
 pub fn binding_of(j: &Journal, controller_sha256: Option<&str>) -> Binding {
     Binding {
         repository: Some(j.repo.clone()),
@@ -182,7 +174,8 @@ pub fn new_meta(kind: CohortKind, previous: Option<&TimingMeta>) -> Step<TimingM
             invocation_ids: Vec::new(),
             context: CohortKey {
                 kind,
-                selection: SbxSelection::Unknown,
+                selection: None,
+                requirement_set: REQUIREMENT_SET.into(),
                 ..p.context.clone()
             },
             context_sha256: p.context_sha256.clone(),
@@ -232,7 +225,7 @@ pub fn close_preparation(
 /// Snapshot the operator-declared context (design 1.3) beside the ledger
 /// and return the `sample.context` event. It may declare the environment
 /// and cold/warm condition with evidence; it can never set the cohort
-/// kind, SBX selection, outcome, digests or completeness. Missing or
+/// kind, requirement set, outcome, digests or completeness. Missing or
 /// unproven context is `unknown`, never warm.
 pub fn snapshot_context(w: &World, store: &Store, meta: &mut TimingMeta) -> EventInput {
     let mut input = EventInput::instant("admission", "sample.context");
@@ -311,7 +304,10 @@ pub fn recover_meta(store: &Store, operation: &str) -> Option<TimingMeta> {
     let text = std::fs::read_to_string(store.timing_path()).ok()?;
     let mut found: Option<Event> = None;
     for line in text.lines() {
-        let Ok(e) = serde_json::from_str::<Event>(line) else {
+        let Ok(e) = serde_json::from_str(line)
+            .map_err(anyhow::Error::from)
+            .and_then(super::ledger::decode_event)
+        else {
             continue;
         };
         if !e.sample_id.is_empty()
@@ -370,9 +366,8 @@ mod tests {
             Some(first.attempt_id.as_str())
         );
         assert_eq!(
-            next.context.selection,
-            SbxSelection::Unknown,
-            "selection is re-frozen at pin"
+            next.context.selection, None,
+            "current attempts have no selection"
         );
     }
 

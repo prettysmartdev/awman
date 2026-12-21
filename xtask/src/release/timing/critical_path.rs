@@ -5,8 +5,8 @@
 //! the catalogue/policy edges: the controller's serial lane; per asset
 //! dispatch -> produce -> validate -> controller artifact checks ->
 //! `asset.inputs-released`; CI jobs; per check inputs-ready, previous
-//! occupant of the same (host, slot) token, Docker-before-Linux-SBX, and the
-//! seal barrier over all hosted evidence and selected checks. Observed time
+//! occupant of the same (host, slot) token, Docker-before-Linux-SBX (historical
+//! selections only), and the seal barrier over all hosted evidence and checks. Observed time
 //! is authoritative: `F(v) = end(v)`, the lag before `v` is
 //! `start(v) - max F(pred)`, and a start earlier than a mandatory
 //! predecessor beyond tolerance is invalid, never negative lag. A wait is
@@ -223,7 +223,7 @@ pub(crate) fn build(s: &ValidatedSample) -> (Graph, Vec<Diagnostic>) {
     if let Some(mut n) =
         first_adm.and_then(|i| node_of(i, "admission".into(), wait::PREPARATION, clip))
     {
-        // Admission work (the disposable Linux SBX export) refines the node
+        // Admission work (historically the disposable Linux SBX export) refines the node
         // instead of hiding inside it.
         n.children = s
             .intervals
@@ -1018,7 +1018,7 @@ mod tests {
     fn a_linux_sbx_trace_under_a_mac_only_pin_is_incomplete() {
         let mut tr = verified_with(SbxSelection::LinuxSelected, 300);
         for e in &mut tr.events {
-            e.context.selection = SbxSelection::MacOnly;
+            e.context.selection = Some(SbxSelection::MacOnly);
             if e.name() == "attempt.pinned" {
                 e.input.data.insert(
                     "inventory".into(),

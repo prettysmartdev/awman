@@ -23,7 +23,6 @@ pub const REQUIRED_SUITES: &[&str] = &[
     "boundary-registry",
     "boundary-git",
     "boundary-apple",
-    "boundary-sbx",
     "boundary-conformance",
     "boundary-offline",
     "boundary-templates",

@@ -69,7 +69,7 @@ The warning goes to stderr (status log in the TUI, a warning event over the API,
 
 **Where it takes effect.** Only you grant it: `--overlay`/`-o` on the command, `--set overlays=…`, `AWMAN_OVERLAYS`, or `overlays` in your global `~/.awman/config.json`. A grant applies to every agent in that command. In a repository's or project's config, a workflow file, a dynamic workflow or a squad task, `docker()` is only a request, so a cloned repository cannot give itself the Docker daemon. Without your grant the run continues without it and warns `docker() in <source> does not grant host Docker access; pass --overlay 'docker()' or set it in ~/.awman/config.json`. Work-server leases and worker-run workflows never accept it.
 
-**Refusals.** It is refused with `--read-only-workspace` (or a named project's `--plan`) because the daemon can write to the workspace, and on runtimes with no Docker bridge: Apple Containers, Docker Sandboxes and the builtin runtime, whichever source declared it.
+**Refusals.** It is refused with `--read-only-workspace` (or a named project's `--plan`) because the daemon can write to the workspace, and on runtimes with no Docker bridge: Apple Containers and the builtin runtime, whichever source declared it.
 
 **Migrating from `--allow-docker`.** The flag is removed everywhere, including API requests. Using it fails before anything launches with `--allow-docker has been removed. Pass --overlay 'docker()' instead (or add "docker()" to `overlays` in ~/.awman/config.json).` Replace it in scripts, aliases and CI with `--overlay 'docker()'`, or add `"docker()"` to your global `overlays` if you always want it.
 

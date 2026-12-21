@@ -687,7 +687,6 @@ pub async fn agent_version_readiness_contract(kind: BackendKind, id: &'static st
     }
     let docs = include_str!("../../../docs/03-agent-sessions.md");
     assert!(docs.contains("skips the former host authentication ping"));
-    assert!(docs.contains("Docker Sandboxes is experimental on macOS arm64 and Linux x86_64"));
     backend.shutdown().await;
     s.finish();
     json!(trace)

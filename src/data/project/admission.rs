@@ -247,7 +247,7 @@ pub enum AdmissionRefusal {
     Unauthorized,
     /// A capability this target does not offer (custom definitions without
     /// frozen delivery, secret values without provider references, Windows
-    /// named projects, Docker Sandboxes, WSP project leases).
+    /// named projects, WSP project leases).
     Unsupported,
 }
 impl AdmissionRefusal {

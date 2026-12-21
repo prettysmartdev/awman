@@ -1,4 +1,5 @@
-//! Sandbox admission must refuse before any runtime method is reached.
+//! Squad admission without a container runtime handle must refuse before any
+//! runtime method is reached.
 use crate::support;
 use awman::{
     command::{
@@ -17,7 +18,7 @@ use awman::{
         agent::AgentEngine,
         agent_runtime::{
             execution::AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities,
-            ImageAcquisition, ResolvedAgentOptions,
+            ImageAcquisition,
         },
         auth::AuthEngine,
         error::EngineError,
@@ -66,14 +67,6 @@ impl AgentRuntimeEngine for ForbiddenRuntime {
         let _ = env;
         self.import_image_cancellable(request, sink, cancel)
     }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: awman::engine::agent_runtime::ReadyAgentOptions,
-        _: &mut dyn awman::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        panic!("refusal must precede agent setup")
-    }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         panic!("refusal must precede image lookup")
     }
@@ -88,26 +81,25 @@ impl AgentRuntimeEngine for ForbiddenRuntime {
         panic!("refusal must precede image build")
     }
     fn runtime_name(&self) -> &'static str {
-        "docker-sbx-experimental"
+        "no-container-handle"
     }
     fn display_name(&self) -> &'static str {
         "refusal sentinel"
     }
     fn capabilities(&self) -> &Capabilities {
         static CAPS: Capabilities = Capabilities {
-            arbitrary_host_mounts: false,
-            kit_declarative: true,
-            has_image_store: false,
-            image_acquisition: ImageAcquisition::Kit,
+            image_acquisition: ImageAcquisition::Build,
             per_launch_vm_settings: false,
-            reports_resource_stats: false,
         };
         &CAPS
     }
     fn is_available(&self) -> bool {
         panic!("refusal must precede runtime probing")
     }
-    fn build(&self, _: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+    fn build(
+        &self,
+        _: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         panic!("refusal must precede runtime launch")
     }
     fn list_running(&self, _: &Session) -> Result<Vec<AgentHandle>, EngineError> {
@@ -131,9 +123,9 @@ impl AgentRuntimeEngine for ForbiddenRuntime {
 }
 
 #[tokio::test]
-async fn sandbox_refusal_precedes_task_allocation_and_every_runtime_call() {
+async fn runtime_refusal_precedes_task_allocation_and_every_runtime_call() {
     let sandbox = support::sandbox(
-        "squad::refusal::sandbox_refusal_precedes_task_allocation_and_every_runtime_call",
+        "squad::refusal::runtime_refusal_precedes_task_allocation_and_every_runtime_call",
     );
     let env = support::env_snapshot(&sandbox);
     let runtime = Arc::new(ForbiddenRuntime);
@@ -142,7 +134,6 @@ async fn sandbox_refusal_precedes_task_allocation_and_every_runtime_call() {
     let engines = Engines {
         runtime: runtime.clone(),
         container_runtime: None,
-        sandbox_runtime: None,
         git_engine: Arc::new(GitEngine::with_env(env.clone())),
         overlay_engine: overlay.clone(),
         auth_engine: Arc::new(AuthEngine::with_paths(
@@ -157,7 +148,7 @@ async fn sandbox_refusal_precedes_task_allocation_and_every_runtime_call() {
         lease_workflow_review: None,
     };
     let error = require_container_tier(&engines).unwrap_err().to_string();
-    assert_eq!(error, "squad requires a container runtime. The configured runtime \"docker-sbx-experimental\" cannot mount squad's task directories or run workflow setup/teardown steps. Set runtime to \"docker\" or \"apple-containers\" to use squad.");
+    assert_eq!(error, "squad needs a container runtime handle for the runtime \"no-container-handle\", and this engine bundle was not given one.");
     let store = Arc::new(TaskStore::open(std::path::Path::new(":memory:")).unwrap());
     store.migrate().unwrap();
     let now = chrono::Utc::now();

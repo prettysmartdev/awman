@@ -172,7 +172,7 @@ impl InterruptWatch {
         let thread = std::thread::spawn(move || loop {
             if flag.load(std::sync::atomic::Ordering::SeqCst) {
                 line("interrupt received; stopping. Completed work is kept.");
-                line("cleanup: stopping owned native workers (10 s drain deadline); reconciling owned admission/SBX resources within their recorded cleanup deadlines; uncertain ownership is retained for resume");
+                line("cleanup: stopping owned native workers (10 s drain deadline); reconciling owned admission resources within their recorded cleanup deadlines; uncertain ownership is retained for resume");
                 if let Ok(dirs) = std::fs::read_dir(root) {
                     for dir in dirs.flatten() {
                         let store = super::journal::Store::view(&dir.path());
@@ -198,24 +198,6 @@ impl InterruptWatch {
                             for (id, n) in &j.native_stage {
                                 if !j.native.contains_key(id) && n.stage != "done" {
                                     line(&format!("cleanup: native {} {} on {}; original allocation {} reconciles on resume", safe(id), safe(&n.stage), safe(n.host.as_deref().unwrap_or("recorded host")), safe(n.allocation.as_deref().unwrap_or("retained intent"))));
-                                }
-                            }
-                            for id in j
-                                .sbx_selection
-                                .iter()
-                                .flat_map(|s| &s.hosts)
-                                .filter(|h| !j.sbx_smoke.contains_key(&h.id))
-                            {
-                                let intent =
-                                    store.path(&format!("sbx-smoke/{}/intent.json", id.id));
-                                if intent.exists() {
-                                    line(&format!("cleanup: {} on {}: owned worker/intent reconciliation (cleanup commands bounded at 60 s each); {}", id.id, id.destination.as_deref().unwrap_or("this Mac"), intent.display()));
-                                } else {
-                                    line(&format!(
-                                        "{} on {}: queued; no owned allocation recorded",
-                                        id.id,
-                                        id.destination.as_deref().unwrap_or("this Mac")
-                                    ));
                                 }
                             }
                             for (item, dispatch) in std::iter::once(("release CI", &j.ci.dispatch))

@@ -61,7 +61,7 @@ and `cursor` do not offer ACP and refuse it before launch. Other agents use the
 standard stdio launch mode.
 
 ACP is available with the Docker and Apple Containers runtimes.
-The `sbx` runtime refuses ACP launch mode. The `builtin` runtime carries ACP over its own binary-clean stream: frames reach the agent byte-for-byte, and closing the client's stdin ends the agent's input as it does on Docker.
+The `builtin` runtime carries ACP over its own binary-clean stream: frames reach the agent byte-for-byte, and closing the client's stdin ends the agent's input as it does on Docker.
 
 The interactive ACP experience currently ships in the **CLI**. See
 [ACP in the TUI](#acp-in-the-tui) and [Workflows](#workflows-and-unsupported-agents)
@@ -251,15 +251,13 @@ Per-agent translation and expected `<NAME>` format:
 | `opencode-v2` | `--model <NAME>` | `provider/model`, as for `opencode`. Interactive sessions with `--model` use OpenCode 2.x's minimal interface (`opencode mini`); see [OpenCode 1.x and 2.x](#opencode-1x-and-2x) |
 | `cursor` | `--model <NAME>` | model name as listed by `cursor-agent models` |
 | `cline` | `--model <NAME>` | model ID for the selected provider; use `--agent-flag --provider` to select a provider for one run |
-| `copilot` | `--model <NAME>` | bare model ID; refused under the `sbx` runtime (use the `/model` slash command there) |
+| `copilot` | `--model <NAME>` | bare model ID |
 
 For agents that support multiple providers (`opencode`, for example), the `provider/model` slash form lets you target a specific provider when more than one is configured. awman passes the value through verbatim — the agent does the routing.
 
 An agent with no model flag (a custom agent whose definition declares none) refuses `--model` with `agent '<name>' does not support a model flag`.
 
 `--model` can be combined freely with `--agent`, `--yolo`, `--auto`, and all other flags. When used with `exec workflow`, the flag value acts as the default model for every workflow step that does not define its own `model` field. See [Per-step model overrides](05-workflows.md#per-step-model-overrides).
-
-The `sbx` runtime has per-agent `--model` support; see [Docker Sandboxes (`sbx`)](#docker-sandboxes-sbx).
 
 ### `--headless` / `-n`
 
@@ -277,8 +275,6 @@ Run the agent in print/batch mode — no interactivity required. The agent execu
 | Cline | positional prompt (one-shot) |
 
 Useful for CI pipelines, scripting, or when you want the output captured rather than live.
-
-The `sbx` runtime supports headless execution for its supported agents; see [Docker Sandboxes (`sbx`)](#docker-sandboxes-sbx).
 
 ### `--interactive`
 
@@ -453,7 +449,7 @@ Every agent-launching command (`chat`, `exec prompt`, `exec workflow`, and their
 
 When both `--yolo` and `--auto` are passed, `--yolo` wins. `--plan` together with an explicit `--yolo` or `--auto` is refused (`plan and yolo modes are mutually exclusive`).
 
-Not every agent implements every level. `--plan` on a custom agent with no native plan delivery is refused before launch, so a plan request never silently runs at the agent's default level. For `--auto` and `--yolo`, a mode you pass yourself that the agent has no equivalent for is refused before launch, naming the alternative. A mode that only comes from a default (for example the API and worker `--yolo` default) is not applied: the session launches at the agent's own default permission level and awman shows a warning saying so. Check the tables below before relying on a mode. Docker Sandboxes (`sbx`) is experimental; see its [mode matrix](#docker-sandboxes-sbx).
+Not every agent implements every level. `--plan` on a custom agent with no native plan delivery is refused before launch, so a plan request never silently runs at the agent's default level. For `--auto` and `--yolo`, a mode you pass yourself that the agent has no equivalent for is refused before launch, naming the alternative. A mode that only comes from a default (for example the API and worker `--yolo` default) is not applied: the session launches at the agent's own default permission level and awman shows a warning saying so. Check the tables below before relying on a mode.
 
 ### `--plan`
 
@@ -490,9 +486,7 @@ Things to know:
 - An agent or route that cannot deliver its starting mode is refused with
   `native_capability_unavailable` (HTTP 409) rather than launching with write
   permissions. This covers custom agents without a plan delivery, ACP launches
-  for agents that cannot select a mode, and Docker Sandboxes for agents whose
-  sandbox kit cannot carry the mode (`codex`, `copilot`; `cursor` and `opencode-v2`
-  are refused there for their own reasons). On `opencode-v2`, `--plan` combined with
+  for agents that cannot select a mode. On `opencode-v2`, `--plan` combined with
   `--model` in an interactive session is refused (that interface has no plan mode).
 - Copilot's one-shot prompt flag moved to directly before the prompt, so headless
   Copilot now runs `copilot --yolo -p <prompt>` rather than `copilot -p --yolo <prompt>`.
@@ -599,7 +593,7 @@ Every `--yolo` launch — `chat`, `exec prompt`, each `exec workflow` step, and 
 
 | Agent | How the list is applied |
 |-------|-------------------------|
-| `claude` | `--disallowedTools Bash,computer` (under Docker Sandboxes, its sandbox settings) |
+| `claude` | `--disallowedTools Bash,computer` |
 | every other agent | No disallowed-tools mechanism: the `--yolo` launch is refused |
 
 A tool restriction is never dropped silently. When the agent cannot enforce the list, awman refuses to start it:
@@ -623,43 +617,6 @@ Commands submitted through the API (`POST /v1/worker/commands`) run with `--yolo
 - Cline's `--auto` enables tool auto-approval; its `--yolo` skips confirmations and exits after the turn.
 
 ---
-
-## Docker Sandboxes (`sbx`)
-
-Docker Sandboxes is experimental on macOS arm64 and Linux x86_64. See
-[Runtimes](11-runtimes.md#docker-sandboxes-experimental) for hosts, prerequisites
-and kit recreation. awman refuses, before any `sbx` call, an option the agent's
-route cannot deliver; it never launches with a weaker setting.
-
-| Agent | Mode (`--plan`/`--auto`/`--yolo`) | Tool allow/deny | `--model` | `--agent-flag` | Credential service |
-|---|---|---|---|---|---|
-| `claude` | Supported | Supported | Supported | Refused | `anthropic` |
-| `codex` | Refused | Refused | Supported | Refused | `openai` |
-| `copilot` | Refused | Refused | Refused | Refused | `github` |
-| `opencode` (1.x) | Supported | Refused | Supported | Supported | `anthropic` |
-| `cline` | Supported | Refused | Supported | Supported | `anthropic` |
-| `antigravity` | Supported | Refused | Supported | Supported | `google` |
-| `cursor`, `opencode-v2` | Agent refused | | | | |
-
-- Credentials are registered for the sandbox from `env(VAR)` or the macOS
-  Keychain. A credential-like literal is withheld, never passed. A registered
-  secret is not proof the agent is signed in.
-- System prompts are delivered for every agent except `antigravity`, where they
-  are noted but not applied. Existing personal instruction files are preserved;
-  conflicting or modified context files cause launch to refuse.
-- Running and stopped sandbox reuse is refused until session exclusion is
-  qualified. Save guest state, explicitly remove the sandbox, then recreate it.
-- Prompts must not start with `-`; `--read-only-workspace` and ACP launch mode
-  are refused.
-- `cursor` and `opencode-v2` are refused because they need per-execution state
-  and credential isolation that a persistent sandbox cannot provide. Use
-  `docker`, `apple` or `builtin`.
-
-A refusal reads like:
-
-```
---yolo cannot be delivered to 'codex' on Docker Sandboxes …; select a container runtime or launch without it
-```
 
 ## Custom agents
 
@@ -749,7 +706,7 @@ The first folder that exists is selected, even if it is empty: awman does not mo
 
 When delivering skills for a launch, awman leaves repository skill folders visible and unchanged. Each repository is mounted as it is, so an agent may discover skills there by itself, including in sibling repositories and in folders between a repository root and the working directory. awman cannot control which copy an agent prefers. When a skill awman delivers has the same name as one in such a folder, awman [reports the overlap](#skill-collisions-and-warnings) and starts the agent. A repository folder on its own, with no shared name, is not reported. Authoring commands such as `new skill` still create files in the selected setup folder.
 
-Built-in agents cannot use ACP in a named project. [Custom agents](#which-agents-work-in-a-project) can use it when their definition supports the required directory and project-description delivery. Docker Sandboxes do not support named-project launches.
+Built-in agents cannot use ACP in a named project. [Custom agents](#which-agents-work-in-a-project) can use it when their definition supports the required directory and project-description delivery.
 
 Agent settings are copied into private session directories. Changes in a session
 do not modify your host settings. Awman copies supported configuration and
@@ -932,7 +889,7 @@ How an edit reaches its destination depends on where the artifact lives:
 - **Global, library, or outside the mounted checkout.** The agent works on a staged copy under the repo context (`scratch/edit/<id>/`), and awman publishes the validated files back to the real location when it finishes. Only the artifact's own files are published; any other file the agent created is reported as "not saved". For a skill, the whole skill directory may be edited. This needs a writable `context(repo)` overlay, which awman adds when you have not configured one. An explicit read-only `--overlay context(repo:ro)` is refused before anything is staged, even when a read-write context is also configured.
 - **A remote work item.** The agent edits a private draft of the issue body, and awman uploads changes to the tracker *while the agent runs*. GitHub and Linear edits use the same live-save behavior; see [GitHub and Linear integration](10-github-integration.md#edit-an-existing-work-item).
 
-`edit` and `new` (except `new skill --pull`) run their agent in a container, so on the Docker Sandboxes runtime they stop before asking anything; select a container runtime with `awman config set runtime.kind docker`.
+`edit` and `new` (except `new skill --pull`) run their agent in a container.
 
 Every edit, and every `new` authoring session, mounts the whole repository. Run from a subdirectory, awman asks the usual mount-scope question before it asks for a title or summary; choosing to mount only the current directory stops the command before anything is created, staged or launched.
 
@@ -1353,8 +1310,6 @@ Your original files are never modified. The copies are created in a temporary di
 
 Or per command: `awman chat --agent cursor --overlay "env(CURSOR_API_KEY)"`. awman reads the value from your host shell and injects it into the container; it is masked (`***`) in agent output, terminal replay and failure logs, and never appears in the launch arguments. awman does not mount a host `~/.cursor/` directory and does not run `cursor-agent login` for you.
 
-Cursor is refused on `sbx`: that runtime reuses state and credential scopes between executions. Use `docker`, `apple` or `builtin` with `env(CURSOR_API_KEY)`.
-
 ---
 
 ## OpenCode 1.x and 2.x
@@ -1374,11 +1329,11 @@ awman has two separate OpenCode agents. They are installed, selected, ready-chec
 
 Existing `--agent opencode` users keep OpenCode 1.x; adding `opencode-v2` never changes which version `opencode` runs. To try 2.x, run `awman chat --agent opencode-v2` (awman offers to download `Dockerfile.opencode-v2` and build it on first use) or `awman init --agent opencode-v2`.
 
-OpenCode readiness now checks the image only and skips the former host authentication ping. Both versions receive private configuration copies; OpenCode 1.x has no `--yolo`: an explicit one is refused (use `--auto`), and a defaulted one is not applied, with a warning. Docker Sandboxes uses its own per-agent kit and readiness checks; see [Docker Sandboxes (`sbx`)](#docker-sandboxes-sbx).
+OpenCode readiness now checks the image only and skips the former host authentication ping. Both versions receive private configuration copies; OpenCode 1.x has no `--yolo`: an explicit one is refused (use `--auto`), and a defaulted one is not applied, with a warning.
 
 OpenCode 2 and Cursor require an explicit `--yolo` to authorize their broad approval modes. API and worker defaults, dynamic mode and squad leaders do not grant this authorization. A launch with only an implied yolo mode is refused; dynamic workflows using these agents need an explicit `--yolo`. Squad evaluation leaders and their workflows currently cannot use these agents with their automatic yolo mode.
 
-OpenCode 2 is refused on `sbx` until per-execution state and credential isolation is available. Its host config copy refuses symlinks (including intermediate directories), hard links, protected paths and special files, so policy files are never silently omitted. Make linked policy files regular files before launching. On platforms without secure descriptor-relative copying, an existing host config is refused; a missing config starts empty.
+Its host config copy refuses symlinks (including intermediate directories), hard links, protected paths and special files, so policy files are never silently omitted. Make linked policy files regular files before launching. On platforms without secure descriptor-relative copying, an existing host config is refused; a missing config starts empty.
 
 If an image holds the wrong major version, `awman ready` and launch refuse it, for example: `does not contain OpenCode 2: expected opencode 2.x, found 1.19.6. Update .awman/Dockerfile.opencode-v2 to install opencode 2.x and run 'awman ready --build'.`
 
@@ -1577,7 +1532,7 @@ repository and provider (OpenCode 1.x and 2.x are separate providers). In a
 workflow, steps inherit the command's `--settings-profile`; a step can choose its own
 with `settings_profile = "NAME"`. Two parallel steps of the same provider need
 different profile names, otherwise the second is refused with
-`settings_profile_busy`. ACP launches and runtimes that use declarative agent kits (Docker Sandboxes) do not support
+`settings_profile_busy`. ACP launches do not support
 profiles.
 
 ```sh

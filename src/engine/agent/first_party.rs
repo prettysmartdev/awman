@@ -124,10 +124,8 @@ fn base(name: &str, display_name: &str) -> AgentDefinition {
         ping_argv: None,
         static_env: Vec::new(),
         auth_env: Vec::new(),
-        sandbox_auth_env_vars: Vec::new(),
         deprecation_note: None,
         strict_modes: false,
-        requires_private_session: false,
         mode_refusals: Vec::new(),
         headless_only_flags: Vec::new(),
         headless_text_flags: Vec::new(),
@@ -168,7 +166,6 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             // The cheapest Claude model is pinned so the refresh ping never
             // uses the account default (which may be a premium model).
             ping_argv: Some(strings(&["claude", "--model", "haiku", "--print"])),
-            sandbox_auth_env_vars: strings(&["ANTHROPIC_API_KEY"]),
             ..base("claude", "Claude Code")
         },
         "codex" => AgentDefinition {
@@ -235,7 +232,6 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             // Git repository. `codex exec` otherwise rejects that cwd before
             // it can check authentication.
             ping_argv: Some(strings(&["codex", "exec", "--skip-git-repo-check"])),
-            sandbox_auth_env_vars: strings(&["OPENAI_API_KEY"]),
             ..base("codex", "Codex")
         },
         "opencode" => AgentDefinition {
@@ -285,7 +281,6 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             ping_argv: None,
             // A mixin kit cannot guarantee the major or the headless
             // subcommand; awman owns the kit.
-            sandbox_auth_env_vars: strings(&["ANTHROPIC_API_KEY"]),
             cli_version: Some(CliMajorRequirement {
                 binary: "opencode".into(),
                 required_major: 1,
@@ -327,7 +322,6 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             plan_env_drop: strings(&["OPENCODE_PERMISSION"]),
             plan_config_guard: PlanConfigGuard::OpenCodeV2,
             strict_modes: true,
-            requires_private_session: true,
             mode_refusals: vec![ModeRefusal {
                 mode: PermissionMode::Auto,
                 reason: "agent 'opencode-v2' has no equivalent of --auto: OpenCode 2.x either \
@@ -379,7 +373,6 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
                 ".agents/skills",
             ])),
             ping_argv: None,
-            sandbox_auth_env_vars: Vec::new(),
             cli_version: Some(CliMajorRequirement {
                 binary: "opencode".into(),
                 required_major: 2,
@@ -419,7 +412,6 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
                 conflicting_switch(&["--yolo"]),
             ],
             strict_modes: true,
-            requires_private_session: true,
             mode_refusals: vec![ModeRefusal {
                 mode: PermissionMode::Auto,
                 reason: "agent 'cursor' has no verified equivalent of --auto. Launch without a \
@@ -449,7 +441,6 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
             // CURSOR_API_KEY only when the user names it with env()/a secret.
             auth_env: Vec::new(),
             ping_argv: None,
-            sandbox_auth_env_vars: Vec::new(),
             ..base("cursor", "Cursor Agent")
         },
         "copilot" => AgentDefinition {
@@ -492,7 +483,6 @@ pub fn first_party(name: &str) -> Option<AgentDefinition> {
                 ".copilot/skills",
             ])),
             ping_argv: Some(strings(&["copilot", "-p"])),
-            sandbox_auth_env_vars: strings(&["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]),
             ..base("copilot", "GitHub Copilot CLI")
         },
         "cline" => AgentDefinition {
@@ -906,36 +896,5 @@ fn host_settings_spec(name: &str) -> super::host_settings::HostSettingsSpec {
         } else {
             vec![]
         },
-    }
-}
-
-#[cfg(test)]
-mod sbx_matrix_tests {
-    use super::*;
-    use crate::engine::agent::sbx_contract::{SbxDisposition, SBX_AGENTS};
-
-    #[test]
-    fn definitions_agree_with_every_matrix_disposition_and_policy_delivery() {
-        assert_eq!(SBX_AGENTS.len(), FIRST_PARTY_AGENTS.len());
-        for agent in FIRST_PARTY_AGENTS {
-            let def = first_party(agent).unwrap();
-            let route = def.sbx_route().unwrap();
-            assert!(SBX_AGENTS.contains(agent));
-            assert_eq!(route.agent, *agent);
-            assert_eq!(
-                def.requires_private_session,
-                !route.is_supported(),
-                "{agent}"
-            );
-            if route.is_supported() {
-                assert_eq!(
-                    route.is_owned_workload(),
-                    ["opencode", "cline", "antigravity"].contains(agent)
-                );
-            } else {
-                assert!(matches!(route.disposition, SbxDisposition::Refused { .. }));
-                assert!(route.kit_handle().is_none());
-            }
-        }
     }
 }

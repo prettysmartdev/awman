@@ -312,9 +312,9 @@ impl App {
             self.needs_redraw = true;
             return;
         }
-        // The runtime refusal comes first: a sandbox-class runtime cannot back
-        // squad at all, so asking whether to start a daemon would be asking a
-        // question whose "yes" could not be honoured.
+        // The runtime refusal comes first: an engine bundle that cannot back
+        // squad at all is refused before asking whether to start a daemon,
+        // whose "yes" could not be honoured.
         if let Err(error) = self.backend.squad_admission() {
             self.status_bar.text = error.to_string();
             return;

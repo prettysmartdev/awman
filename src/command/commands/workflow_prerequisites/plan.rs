@@ -153,7 +153,7 @@ impl WorkflowPreflightPlan {
         sink: &mut dyn UserMessageSink,
     ) -> Result<(), CommandError> {
         let acquisition = engines.runtime.capabilities().image_acquisition;
-        if images_prepared || acquisition == ImageAcquisition::Kit {
+        if images_prepared {
             for check in &mut report.checks {
                 Self::record_image_readiness(check, engines, session).await;
             }

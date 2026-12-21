@@ -11,13 +11,12 @@ use crate::data::config::{ConfigFile, ConfigLayers, ConfigOverrides, EffectiveCo
 use crate::data::fs::{ApiPaths, AuthPathResolver};
 use crate::data::session::Session;
 use crate::engine::agent::AgentEngine;
-use crate::engine::agent_runtime::{self, AgentRuntimeEngine, DetectedRuntime};
+use crate::engine::agent_runtime::{self, AgentRuntimeEngine};
 use crate::engine::auth::AuthEngine;
 use crate::engine::container::ContainerRuntime;
 use crate::engine::error::EngineError;
 use crate::engine::git::GitEngine;
 use crate::engine::overlay::OverlayEngine;
-use crate::engine::sandbox::SandboxRuntime;
 
 /// Build the live credential monitor this engine bundle's launches register
 /// leases with, or `None` when `authRefresh.enabled` is false.
@@ -70,21 +69,18 @@ pub struct Engines {
     pub lease_workflow_review: Option<Arc<crate::command::worker::policy::LeaseWorkflowReview>>,
 
     pub ephemeral_secrets: Arc<super::ephemeral_secrets::EphemeralSecrets>,
-    /// Cross-paradigm trait-object handle. Used for build(), list_running(),
-    /// stats(), stop(), attach(), is_available(), capabilities() and
-    /// other operations that exist on both paradigms.
+    /// Trait-object handle. Used for build(), list_running(), stats(),
+    /// stop(), attach(), is_available(), capabilities() and the image
+    /// operations every runtime carries.
     pub runtime: Arc<dyn AgentRuntimeEngine>,
 
-    /// Container-paradigm-specific handle, set when `runtime` is a
-    /// ContainerRuntime. None when the active runtime is a SandboxRuntime.
-    /// Used for image-paradigm operations (build_image, image_exists,
-    /// image_home_dir, start_background) that only exist on the container
-    /// side. Points at the same underlying object as `runtime`.
+    /// The concrete `ContainerRuntime` behind `runtime`, for the inherent
+    /// operations the trait does not carry (start_background and friends).
+    /// Points at the same underlying object as `runtime`. `None` only for an
+    /// engine bundle assembled around a runtime that is not a
+    /// `ContainerRuntime` (an embedded host's injected runtime or a test
+    /// double).
     pub container_runtime: Option<Arc<ContainerRuntime>>,
-
-    /// Sandbox-paradigm-specific handle, mirror of `container_runtime` for
-    /// sandbox-only operations. None when running under a ContainerRuntime.
-    pub sandbox_runtime: Option<Arc<SandboxRuntime>>,
 
     pub git_engine: Arc<GitEngine>,
     pub overlay_engine: Arc<OverlayEngine>,
@@ -160,12 +156,7 @@ impl Engines {
         for notice in detected.take_notices() {
             tracing::info!("{notice}");
         }
-        Self::with_process_runtime(
-            config,
-            detected.engine(),
-            detected.container_runtime(),
-            detected.sandbox_runtime(),
-        )
+        Self::with_process_runtime(config, detected.clone(), Some(detected))
     }
 
     /// Assemble a process graph around an explicitly supplied backend. Embedded
@@ -174,7 +165,6 @@ impl Engines {
         config: &EffectiveConfig,
         runtime: Arc<dyn AgentRuntimeEngine>,
         container_runtime: Option<Arc<ContainerRuntime>>,
-        sandbox_runtime: Option<Arc<SandboxRuntime>>,
     ) -> Result<Self, EngineError> {
         let binding = ProcessBinding::from_config(config)?;
         Self::check_runtime_identity(&binding, runtime.as_ref())?;
@@ -190,10 +180,8 @@ impl Engines {
         // from the global config it just loaded plus the process env.
         let credential_monitor = credential_refresh_monitor(config);
         // The *detected* runtime, not a fresh Docker handle: `AgentEngine`
-        // branches on `runtime.capabilities()` to decide which paradigm's
-        // options to resolve (F-40b), so handing it a Docker handle under a
-        // sandbox-class runtime resolves container options that the sandbox
-        // runtime then refuses to build.
+        // reads `runtime.capabilities()` (image acquisition, per-launch VM
+        // settings), so it must hold the backend the process actually uses.
         let agent_engine = Arc::new(
             AgentEngine::new(overlay_engine.clone(), runtime.clone())
                 .with_lease_factory(lease_factory_for(credential_monitor.as_ref())),
@@ -205,7 +193,6 @@ impl Engines {
             lease_workflow_review: None,
             runtime,
             container_runtime,
-            sandbox_runtime,
             git_engine: Arc::new(GitEngine::with_env(config.env().clone())),
             overlay_engine,
             auth_engine: Arc::new(AuthEngine::with_paths(auth_paths, api_paths)),
@@ -245,7 +232,6 @@ impl Engines {
                 .with_hub(core.terminal_hub().clone()),
             ),
             container_runtime: core.container_runtime().cloned(),
-            sandbox_runtime: core.sandbox_runtime().cloned(),
             git_engine: core.git_engine().clone(),
             overlay_engine: core.overlay_engine().clone(),
             auth_engine: core.auth_engine().clone(),
@@ -258,30 +244,25 @@ impl Engines {
         }
     }
     pub(crate) fn from_detected(
-        detected: DetectedRuntime,
+        detected: Arc<ContainerRuntime>,
         session: &Session,
     ) -> Result<Self, EngineError> {
         Self::from_detected_with_config(detected, session, &session.effective_config())
     }
 
     pub(crate) fn from_detected_with_config(
-        detected: DetectedRuntime,
+        detected: Arc<ContainerRuntime>,
         session: &Session,
         config: &EffectiveConfig,
     ) -> Result<Self, EngineError> {
         let binding = ProcessBinding::from_config(config)?;
-        let runtime = detected.engine();
+        let runtime: Arc<dyn AgentRuntimeEngine> = detected.clone();
         Self::check_runtime_identity(&binding, runtime.as_ref())?;
-        let container_runtime = detected.container_runtime();
-        let sandbox_runtime = detected.sandbox_runtime();
+        let container_runtime = Some(detected);
         let overlay_engine = Arc::new(OverlayEngine::new(session)?);
         let auth_engine = Arc::new(AuthEngine::new(session)?);
-        // `AgentEngine` is given the *detected* runtime, whatever its
-        // paradigm. It is no longer container-specific: `resolve_agent_options`
-        // branches on `self.runtime.capabilities().kit_declarative` (F-40b), so
-        // the handle it holds decides which paradigm's options come out.
-        // Container-paradigm flows that genuinely need the concrete type still
-        // go through `Engines::require_container_runtime()`.
+        // `AgentEngine` is given the *detected* runtime. Flows that need the
+        // concrete type go through `Engines::require_container_runtime()`.
         //
         // A disabled `authRefresh` leaves the monitor unbuilt, making lease
         // registration a no-op and preserving legacy env-var delivery — the
@@ -297,7 +278,6 @@ impl Engines {
             lease_workflow_review: None,
             runtime,
             container_runtime,
-            sandbox_runtime,
             git_engine: Arc::new(GitEngine::with_env(session.env().clone())),
             overlay_engine,
             auth_engine,
@@ -312,35 +292,23 @@ impl Engines {
         })
     }
 
-    /// The container-paradigm runtime handle, or — when the active runtime is
-    /// sandbox-class — a `NotImplemented` error. Container-paradigm flows
-    /// (agent setup, image builds, background containers) call this instead
-    /// of unwrapping `container_runtime` so a sandbox-configured user gets an
+    /// The concrete `ContainerRuntime` handle, or a `NotImplemented` error
+    /// for an engine bundle assembled around a runtime that is not one (an
+    /// embedded host's injected runtime or a test double). Flows that need
+    /// inherent `ContainerRuntime` operations (background containers) call
+    /// this instead of unwrapping `container_runtime`.
     pub fn require_container_runtime(&self) -> Result<&Arc<ContainerRuntime>, EngineError> {
         self.container_runtime
             .as_ref()
             .ok_or(EngineError::NotImplemented(
-                "this command does not yet route to the sandbox runtime \
-                 (sbx); select a container runtime with \
-                 `awman config set runtime.kind docker` (or `apple`) to use it here",
-            ))
-    }
-
-    /// The typed sandbox-tier handle, for the paradigm-specific operations
-    /// the cross-paradigm trait deliberately does not carry. Errors when the
-    /// active runtime is not sandbox-class.
-    pub fn require_sandbox_runtime(&self) -> Result<&Arc<SandboxRuntime>, EngineError> {
-        self.sandbox_runtime
-            .as_ref()
-            .ok_or(EngineError::NotImplemented(
-                "this operation is specific to the sandbox runtime \
-                 (docker-sbx-experimental)",
+                "this operation needs a container runtime handle, \
+                 which this engine bundle was not given",
             ))
     }
 
     /// Drain notices the container runtime has queued since the last call
-    /// (startup, or a deferred backend opening later). A sandbox-class bundle
-    /// has no container runtime and so no notices.
+    /// (startup, or a deferred backend opening later). A bundle without a
+    /// container runtime handle has no notices.
     pub fn take_runtime_notices(&self) -> Vec<String> {
         self.container_runtime
             .as_ref()
@@ -354,7 +322,7 @@ impl Engines {
         catalogue: &CommandCatalogue,
         config: &ConfigFile,
         command_path: &[&str],
-    ) -> Result<(DetectedRuntime, Option<RuntimeStartupFailure>), EngineError> {
+    ) -> Result<(Arc<ContainerRuntime>, Option<RuntimeStartupFailure>), EngineError> {
         Self::detect_result(catalogue, agent_runtime::detect(config), command_path)
     }
 
@@ -363,7 +331,7 @@ impl Engines {
         catalogue: &CommandCatalogue,
         config: &EffectiveConfig,
         command_path: &[&str],
-    ) -> Result<(DetectedRuntime, Option<RuntimeStartupFailure>), EngineError> {
+    ) -> Result<(Arc<ContainerRuntime>, Option<RuntimeStartupFailure>), EngineError> {
         Self::detect_result(
             catalogue,
             agent_runtime::detect_effective(config),
@@ -373,9 +341,9 @@ impl Engines {
 
     fn detect_result(
         _catalogue: &CommandCatalogue,
-        result: Result<DetectedRuntime, EngineError>,
+        result: Result<Arc<ContainerRuntime>, EngineError>,
         _command_path: &[&str],
-    ) -> Result<(DetectedRuntime, Option<RuntimeStartupFailure>), EngineError> {
+    ) -> Result<(Arc<ContainerRuntime>, Option<RuntimeStartupFailure>), EngineError> {
         result.map(|detected| (detected, None))
     }
 

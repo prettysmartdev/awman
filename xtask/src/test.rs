@@ -1117,7 +1117,7 @@ mod tests {
 
     #[test]
     fn all_blocked_suites_exit_as_infrastructure_but_failures_and_skips_do_not() {
-        let xml = r#"<testsuites><testsuite><testcase classname="sbx" name="blocked"><failure message="BLOCKED[docker-sbx]: absent"/></testcase></testsuite></testsuites>"#;
+        let xml = r#"<testsuites><testsuite><testcase classname="docker" name="blocked"><failure message="BLOCKED[docker]: absent"/></testcase></testsuite></testsuites>"#;
         let blocked = crate::evidence::junit::parse(xml).unwrap();
         assert!(only_blocked_failures(&blocked));
         let mut mixed = blocked;

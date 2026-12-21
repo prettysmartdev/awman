@@ -66,7 +66,7 @@ fn try_plan_for(
 ) -> Result<Arc<ResolvedProjectWorkspace>, CommandError> {
     resolve_launch_plan(
         &f.session,
-        &Runtime::new(true),
+        &Runtime::new(),
         &f.git,
         LaunchPlanRequest {
             access: WorkspaceAccess::ReadWrite,
@@ -133,7 +133,7 @@ fn two_writable_bindings_get_isolated_worktrees_at_stable_slug_paths() {
         assert_eq!(repo.original_root, checkout.original_root);
         assert!(repo.git_dirs.contains(&checkout.git_common_dir));
     }
-    reverify_launch_plan(&plan, &Runtime::new(true), &f.git).unwrap();
+    reverify_launch_plan(&plan, &Runtime::new(), &f.git).unwrap();
 
     // Setup, step, retry and recovery all see the same binding map.
     let setup = ProjectLaunchView::new(

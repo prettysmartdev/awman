@@ -107,18 +107,23 @@ fn covers(reported: &str, path: &str) -> bool {
 /// `server.json`, reached over its local listener.
 pub struct LocalDaemons;
 
+/// The running daemon for `env`'s data root, found through its live pidfile
+/// and `server.json` alone: nothing is started or asked. The configuration
+/// repair path (no session) uses this directly.
+pub fn running_in(env: &crate::data::config::env::EnvSnapshot) -> Option<RunningDaemon> {
+    let paths = crate::data::fs::DataPaths::from_env(env).ok()?.daemon();
+    crate::engine::remote::local::discover(&paths)
+        .ok()
+        .flatten()
+        .map(|endpoint| RunningDaemon {
+            pid: endpoint.pid,
+            local_endpoint: endpoint.address,
+        })
+}
+
 impl DaemonReloader for LocalDaemons {
     fn running(&self, session: &Session) -> Option<RunningDaemon> {
-        let paths = crate::data::fs::DataPaths::from_env(session.env())
-            .ok()?
-            .daemon();
-        crate::engine::remote::local::discover(&paths)
-            .ok()
-            .flatten()
-            .map(|endpoint| RunningDaemon {
-                pid: endpoint.pid,
-                local_endpoint: endpoint.address,
-            })
+        running_in(session.env())
     }
 
     fn reload(&self, daemon: &RunningDaemon) -> Result<ReloadReply, String> {

@@ -94,17 +94,12 @@ impl AdmittedProjectJob {
     /// fail closed; an engine-generated temporary mount must carry its owner guard.
     pub fn validate_mount_union(
         &self,
-        options: &crate::engine::agent_runtime::ResolvedAgentOptions,
+        options: &crate::engine::container::options::ResolvedContainerOptions,
     ) -> Result<(), CommandError> {
         if self.admission.is_none() {
             return Ok(());
         }
         use crate::data::config::overlays::OverlayPermission;
-        let crate::engine::agent_runtime::ResolvedAgentOptions::Container(options) = options else {
-            return Err(refused(
-                "project admission runtime cannot deliver sealed mounts",
-            ));
-        };
         let view = options
             .project_workspace
             .as_ref()
@@ -184,7 +179,7 @@ impl AdmittedProjectJob {
             system_prompt_inline: _,
             startup_grace: _,
             full_transcript: _,
-        } = &**options;
+        } = options;
         // A credential-refresh lease delivers live credentials.
         if lease_factory.is_some() || !private_git.is_empty() {
             return Err(refused("unsealed credential delivery is unsupported"));

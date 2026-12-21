@@ -86,16 +86,6 @@ impl PrerequisitePreflight {
                 vec![],
             ),
             AgentImage { tag, agent } => {
-                if self.options.runtime.capabilities().image_acquisition
-                    == crate::engine::agent_runtime::ImageAcquisition::Kit
-                {
-                    return vec![Self::check(
-                        need,
-                        PrerequisiteStatus::Satisfied,
-                        "agent image managed by the runtime kit",
-                        vec![],
-                    )];
-                }
                 let readiness = if let Some(session) = &self.options.image_session {
                     crate::engine::image_prep::workflow_image_preparation(
                         self.options.runtime.clone(),
@@ -397,11 +387,6 @@ impl PrerequisitePreflight {
                 reason: "phase image has not been resolved".into(),
             };
         };
-        if self.options.runtime.capabilities().kit_declarative {
-            return PhaseToolsStatus::Unknown {
-                reason: "runtime has no phase-container probe".into(),
-            };
-        }
         let mut names = vec!["git", "gh", "ssh"];
         for need in &self.options.prerequisites.needs {
             if let WorkflowPrerequisite::ContainerTool { name } = &need.prerequisite {

@@ -1,7 +1,6 @@
-//! Cross-paradigm exec-into-running-agent abstractions.
+//! Exec-into-running-agent abstractions.
 //!
-//! `AgentExec` is implemented by `BackgroundContainer` (container tier) and,
-//! once WI 0090 lands, by the sandbox tier's exec wrapper. It also enables
+//! `AgentExec` is implemented by `BackgroundContainer`. It also enables
 //! mock testing of `WorkflowEngine::run_setup` / `run_teardown` without a
 //! live runtime.
 
@@ -17,7 +16,7 @@ pub struct ExecOutput {
     pub exit_code: i32,
 }
 
-/// Abstraction over exec-into-running-agent. Both paradigms support exec.
+/// Abstraction over exec-into-running-agent.
 pub trait AgentExec: Send + Sync {
     /// Full private transcript retained by a foreground phase after failure.
     fn failure_transcript(&self) -> Option<std::path::PathBuf> {

@@ -172,7 +172,6 @@ pub const RESERVED_ENV: &[&str] = &[
     "AWMAN_TEST_ISOLATION",
     "AWMAN_TEST_DOCKER",
     "AWMAN_TEST_APPLE_CONTAINER",
-    "AWMAN_TEST_SBX",
     "AWMAN_TEST_BUILTIN",
     "AWMAN_TEST_LINEAR_API_URL",
 ];
@@ -384,11 +383,11 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     // runtime
     row(
         "runtime.kind",
-        ValueKind::Enum(&["docker", "apple", "sbx", "builtin"]),
+        ValueKind::Enum(&["docker", "apple", "builtin"]),
         "\"docker\"",
         Global,
         false,
-        "Agent runtime; `sbx` and `builtin` are experimental.",
+        "Agent runtime; `builtin` is experimental.",
     ),
     row(
         "runtime.baseImage",
@@ -1218,7 +1217,7 @@ pub const MOVED_KEYS: &[(&str, &str, Option<&str>)] = &[
     (
         "runtime",
         "runtime.kind",
-        Some("\"docker\" | \"apple\" | \"sbx\" | \"builtin\""),
+        Some("\"docker\" | \"apple\" | \"builtin\""),
     ),
     ("baseImage", "runtime.baseImage", None),
     ("dockerfile", "runtime.dockerfile", None),
@@ -1412,6 +1411,16 @@ pub enum KeyError {
     DuplicateName { a: String, b: String },
     #[error("`{path}` is an object; edit it in the config file")]
     ObjectNotSettable { path: String },
+    /// `runtime.kind` names the removed Docker Sandboxes runtime (either
+    /// spelling). Typed, so startup can present it as a removal (a fatal TUI
+    /// modal) rather than as a generic invalid value. `env_var` names the
+    /// environment variable it came from, which must be cleared.
+    #[error("{}", super::runtime::retired_runtime_message(.path, .value, .env_var.as_deref()))]
+    RetiredRuntime {
+        path: String,
+        value: String,
+        env_var: Option<String>,
+    },
 }
 
 impl KeyError {
@@ -1918,6 +1927,15 @@ pub fn validate_value(key: &ConfigKey, value: &Value) -> Result<(), KeyError> {
         ValueKind::Enum(values) => {
             let s = value.as_str().unwrap_or_default();
             if !values.contains(&s) {
+                // Both spellings of the removed Docker Sandboxes runtime are
+                // refused with the removal message, never a generic list.
+                if key.path == "runtime.kind" && super::runtime::is_retired_runtime(s) {
+                    return Err(KeyError::RetiredRuntime {
+                        path: key.path.to_string(),
+                        value: s.trim().to_string(),
+                        env_var: None,
+                    });
+                }
                 let hint = if key.path == "runtime.kind" {
                     super::runtime::RuntimeSelection::hint_for(s)
                         .map(|hint| format!("; {hint}"))

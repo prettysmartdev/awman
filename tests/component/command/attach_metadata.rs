@@ -43,6 +43,21 @@ fn ordinary_and_follow_attach_use_the_recorded_custom_agent_model_and_target_run
         assert_eq!(slot.launch.runtime, Some(RuntimeKind::BuiltinExperimental));
         assert_ne!(slot.launch.runtime, Some(viewer_runtime));
     }
+    // A terminal an older daemon retained on the removed Docker Sandboxes
+    // runtime: readable, runtime unknown, never the viewer's or another.
+    for retired in ["sbx", "docker-sbx-experimental"] {
+        let mut wire = serde_json::to_value(&record).unwrap();
+        wire["runtime"] = serde_json::json!(retired);
+        let retained: TerminalRecord = serde_json::from_value(wire).unwrap();
+        assert_eq!(retained.runtime, None, "{retired}");
+        assert_eq!(
+            AttachSlot::from_record("attach".into(), &retained)
+                .launch
+                .runtime,
+            None,
+            "{retired}"
+        );
+    }
     let mut older = serde_json::to_value(record).unwrap();
     older.as_object_mut().unwrap().remove("runtime");
     let older: TerminalRecord = serde_json::from_value(older).unwrap();

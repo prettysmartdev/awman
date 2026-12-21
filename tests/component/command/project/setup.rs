@@ -20,7 +20,6 @@ use awman::data::WorkflowStateStore;
 use awman::engine::agent::AgentEngine;
 use awman::engine::agent_runtime::{
     execution::AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-    ResolvedAgentOptions,
 };
 use awman::engine::auth::AuthEngine;
 use awman::engine::container::BuildRequest;
@@ -60,15 +59,11 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
-    pub(super) fn new_for_tests(project_workspace: bool, fail_builds: bool) -> Self {
+    pub(super) fn new_for_tests(fail_builds: bool) -> Self {
         Self {
             caps: Capabilities {
-                arbitrary_host_mounts: project_workspace,
-                kit_declarative: false,
-                has_image_store: true,
                 image_acquisition: ImageAcquisition::Build,
                 per_launch_vm_settings: false,
-                reports_resource_stats: false,
             },
             builds: Default::default(),
             launches: Default::default(),
@@ -111,14 +106,6 @@ impl AgentRuntimeEngine for Recorder {
     {
         let _ = env;
         self.import_image_cancellable(request, sink, cancel)
-    }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: awman::engine::agent_runtime::ReadyAgentOptions,
-        _: &mut dyn UserMessageSink,
-    ) -> Result<(), EngineError> {
-        Ok(())
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         self.image_probes
@@ -176,10 +163,10 @@ impl AgentRuntimeEngine for Recorder {
     fn is_available(&self) -> bool {
         true
     }
-    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
-        let ResolvedAgentOptions::Container(options) = options else {
-            panic!("the audit uses the container paradigm");
-        };
+    fn build(
+        &self,
+        options: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         self.launches.lock().unwrap().push(Launch {
             mounts: options
                 .overlays
@@ -298,7 +285,7 @@ pub(super) struct World {
 
 impl World {
     pub fn new(id: &'static str, source: SetupSource) -> Self {
-        Self::with_runtime(id, source, Recorder::new_for_tests(true, false))
+        Self::with_runtime(id, source, Recorder::new_for_tests(false))
     }
 
     pub fn with_runtime(id: &'static str, source: SetupSource, runtime: Recorder) -> Self {
@@ -372,7 +359,6 @@ impl World {
         Engines {
             runtime: runtime.clone(),
             container_runtime: None,
-            sandbox_runtime: None,
             git_engine: Arc::new(GitEngine::with_env(self.env.clone())),
             overlay_engine: overlay.clone(),
             auth_engine: Arc::new(AuthEngine::with_paths(

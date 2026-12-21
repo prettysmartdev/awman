@@ -6,8 +6,8 @@
 //! no sample may ever become a production or rehearsal-repo percentile.
 
 use crate::release::timing::{
-    cohort_stats, load_ledgers, sample_report, selection_rollups, validate, Analysis, Kebab,
-    Ledger, SampleReport, ValidatedSample, ValidationOptions,
+    cohort_stats, load_ledgers, rollups, sample_report, selection_rollups, validate, Analysis,
+    Kebab, Ledger, SampleReport, ValidatedSample, ValidationOptions,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -29,9 +29,7 @@ pub struct Sample {
     pub version: String,
     pub source_commit: String,
     pub generations: Vec<u32>,
-    pub selected_sbx_hosts: Vec<String>,
     pub kind: String,
-    pub selection: String,
     pub outcome: String,
     pub breakdown: String,
     pub endpoint_valid: bool,
@@ -88,15 +86,14 @@ impl Summary {
 
     pub fn to_json(&self) -> Value {
         json!({
+            "schema": crate::release::timing::REPORT_SCHEMA,
             "error": self.error,
             "samples": self.samples.iter().map(|s| json!({
                 "sample_id": s.sample_id,
                 "version": s.version,
                 "source_commit": s.source_commit,
                 "generations": s.generations,
-                "selected_sbx_hosts": s.selected_sbx_hosts,
                 "cohort_kind": s.kind,
-                "selection": s.selection,
                 "outcome": s.outcome,
                 "breakdown": s.breakdown,
                 "endpoint_valid": s.endpoint_valid,
@@ -148,14 +145,15 @@ pub fn summarize_ledger(ledger: &Ledger) -> Summary {
     // The same analysis `release timings` renders (stats::analyze, without
     // validating twice).
     let analysis = Analysis {
-        schema: 1,
+        schema: crate::release::timing::REPORT_SCHEMA,
         input_files: ledger.paths.clone(),
         input_digest: ledger.input_digest.clone(),
         dataset_scope: "input-ledger-set".into(),
         dataset_complete: ledger.complete,
         diagnostics: validation.diagnostics.clone(),
         cohorts: stats.clone(),
-        selection_rollups: selection_rollups(&reports),
+        rollups: rollups(&reports),
+        historical_selection_rollups: selection_rollups(&reports),
         samples: reports.clone(),
     };
     let report = crate::release::timing_report::render_text(&analysis);
@@ -226,9 +224,7 @@ fn sample(v: &ValidatedSample, s: &SampleReport) -> Sample {
             .find_map(|b| b.commit.clone())
             .unwrap_or_else(|| "unavailable".into()),
         generations,
-        selected_sbx_hosts: s.selected_sbx_hosts.clone(),
         kind: s.cohort.kind.kebab(),
-        selection: s.cohort.selection.kebab(),
         outcome: s.outcome.clone(),
         breakdown: s.breakdown.kebab(),
         endpoint_valid: s.endpoint_valid,
@@ -745,14 +741,6 @@ pub fn complete(s: &Sample, checks: usize, fresh_seal: bool) -> Vec<String> {
             );
         }
     }
-    if s.checks.iter().any(|k| k == "sbx.linux-x64") {
-        need(
-            has(c("checks"), |l| {
-                l.starts_with("check.dependency-wait") && l.ends_with("sbx.linux-x64")
-            }),
-            "Linux SBX has no Docker dependency wait".into(),
-        );
-    }
     let fresh: &[&str] = if fresh_seal {
         &["seal.draft-api", "seal.upload"]
     } else {
@@ -805,7 +793,7 @@ mod tests {
     //! relabelled as a fault world passes it and the full-path check.
     use super::*;
     use crate::release::timing::validate::testkit;
-    use crate::release::timing::{CohortKind, Condition, Measurement, SbxSelection};
+    use crate::release::timing::{CohortKind, Condition, Measurement};
 
     fn as_fault_world(mut tr: testkit::Trace) -> testkit::Trace {
         for e in &mut tr.events {
@@ -818,8 +806,8 @@ mod tests {
         tr
     }
 
-    fn cold(selection: SbxSelection) -> testkit::Trace {
-        let mut tr = testkit::verified(selection);
+    fn cold() -> testkit::Trace {
+        let mut tr = testkit::current_verified();
         for e in &mut tr.events {
             e.context.condition = Condition::Cold;
         }
@@ -828,7 +816,7 @@ mod tests {
 
     #[test]
     fn a_real_cohort_sample_fails_the_fault_world_guard() {
-        let t = summarize_ledger(&cold(SbxSelection::MacOnly).ledger());
+        let t = summarize_ledger(&cold().ledger());
         let errors = universal(&t).join("\n");
         for needle in [
             "cohort production is not fault-world",
@@ -845,59 +833,58 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_fault_world_trace_passes_for_both_selections() {
-        for (selection, checks) in [(SbxSelection::MacOnly, 5), (SbxSelection::LinuxSelected, 6)] {
-            let t = summarize_ledger(&as_fault_world(cold(selection)).ledger());
-            assert_eq!(universal(&t), Vec::<String>::new(), "{selection:?}");
-            let s = t.release().expect("one lineage");
-            assert_eq!(s.kind, "fault-world");
-            assert!(!s.percentile_eligible);
-            assert!(t.cohorts.iter().all(|c| c.n == 0 && c.p95_ms.is_none()));
-            // The synthetic trace freezes a retained draft (no create/upload).
-            let want = Want {
-                fresh_seal: false,
-                ..Want::complete(checks)
-            };
-            let errors = check(
-                &t,
-                &want,
-                &Run {
-                    elapsed_ms: u64::MAX,
-                    ..Run::default()
-                },
-            );
-            assert_eq!(errors, Vec::<String>::new(), "{selection:?}");
-            // The wrong selection's obligation count is caught.
-            let other = if checks == 6 { 5 } else { 6 };
-            let wrong = Want {
-                full_path: Some(other),
-                ..want
-            };
-            assert!(!check(
-                &t,
-                &wrong,
-                &Run {
-                    elapsed_ms: u64::MAX,
-                    ..Run::default()
-                }
-            )
-            .is_empty());
-            // A fresh-upload expectation is not met by a retained seal.
-            assert!(!check(
-                &t,
-                &Want::complete(checks),
-                &Run {
-                    elapsed_ms: u64::MAX,
-                    ..Run::default()
-                }
-            )
-            .is_empty());
-        }
+    fn a_complete_four_check_fault_world_trace_passes() {
+        let checks = 4;
+        let t = summarize_ledger(&as_fault_world(cold()).ledger());
+        assert_eq!(universal(&t), Vec::<String>::new());
+        let s = t.release().expect("one lineage");
+        assert_eq!(s.kind, "fault-world");
+        assert!(!s.percentile_eligible);
+        assert!(t.cohorts.iter().all(|c| c.n == 0 && c.p95_ms.is_none()));
+        // The synthetic trace freezes a retained draft (no create/upload).
+        let want = Want {
+            fresh_seal: false,
+            ..Want::complete(checks)
+        };
+        let errors = check(
+            &t,
+            &want,
+            &Run {
+                elapsed_ms: u64::MAX,
+                ..Run::default()
+            },
+        );
+        assert_eq!(errors, Vec::<String>::new());
+        // An extra obligation is caught.
+        let other = 5;
+        let wrong = Want {
+            full_path: Some(other),
+            ..want
+        };
+        assert!(!check(
+            &t,
+            &wrong,
+            &Run {
+                elapsed_ms: u64::MAX,
+                ..Run::default()
+            }
+        )
+        .is_empty());
+        // A fresh-upload expectation is not met by a retained seal.
+        assert!(!check(
+            &t,
+            &Want::complete(checks),
+            &Run {
+                elapsed_ms: u64::MAX,
+                ..Run::default()
+            }
+        )
+        .is_empty());
     }
 
     #[test]
     fn a_stopped_lineage_with_a_duration_or_a_second_decision_is_rejected() {
-        let tr = as_fault_world(cold(SbxSelection::LinuxSelected));
+        let tr = as_fault_world(cold());
         let t = summarize_ledger(&tr.ledger());
         // The same verified ledger cannot satisfy a stopped expectation.
         let want = Want::new("failed", "incomplete", Resume::Stopped);
@@ -919,7 +906,7 @@ mod tests {
         // A pause longer than the modelled duration cannot be inside it.
         let errors = check(
             &t,
-            &Want::complete(6),
+            &Want::complete(4),
             &Run {
                 resumes: 1,
                 delay_ms: 10 * 3_600_000,

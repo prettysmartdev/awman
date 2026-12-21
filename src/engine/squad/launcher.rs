@@ -22,9 +22,9 @@ use crate::engine::agent_runtime::execution::{
     AgentExecution, AgentExitInfo, AgentInstance, StuckEvent, KILLED_EXIT_CODE,
 };
 use crate::engine::agent_runtime::frontend::AgentFrontend;
-use crate::engine::agent_runtime::ResolvedAgentOptions;
 use crate::engine::container::naming::{generate_squad_container_name, validate_task_slug};
 use crate::engine::container::options::ContainerName;
+use crate::engine::container::options::ResolvedContainerOptions;
 use crate::engine::error::EngineError;
 use crate::engine::workflow::actions::CountdownKind;
 use crate::engine::workflow::program_status::{
@@ -66,37 +66,26 @@ impl SquadContainerIdentity {
     }
 
     /// Stamp a fresh `awman-squad-<slug>-<8 hex>` name and the `awman.session` /
-    /// `awman.squad.task` labels onto resolved options. Rejects the sandbox
-    /// variant, exactly as `run_leader` did before this was extracted: squad is
-    /// container-only, so a mis-wired caller fails loudly rather than launching
-    /// an unlabelled, undiscoverable container.
+    /// `awman.squad.task` labels onto resolved options, so every squad
+    /// container is labelled and discoverable.
     pub fn stamp(
         &self,
-        resolved: ResolvedAgentOptions,
-    ) -> Result<ResolvedAgentOptions, EngineError> {
+        mut options: ResolvedContainerOptions,
+    ) -> Result<ResolvedContainerOptions, EngineError> {
         // `naming.rs` documents slug validation as the caller's
         // responsibility. Checked here so every stamped container (leader or
         // step) keeps the container-name guarantee whatever the insertion path.
         validate_task_slug(&self.task_name)
             .map_err(|error| EngineError::Config(error.to_string()))?;
-        match resolved {
-            ResolvedAgentOptions::Container(mut options) => {
-                let container_name = generate_squad_container_name(&self.task_name);
-                options.name = Some(ContainerName::new(container_name));
-                options
-                    .labels
-                    .push((SESSION_LABEL_KEY.to_string(), self.session_id.clone()));
-                options
-                    .labels
-                    .push((TASK_LABEL_KEY.to_string(), self.task_name.clone()));
-                Ok(ResolvedAgentOptions::Container(options))
-            }
-            ResolvedAgentOptions::Sandbox(_) => Err(EngineError::Config(
-                "squad requires a container runtime; the sandbox tier cannot host \
-                 task evaluation"
-                    .to_string(),
-            )),
-        }
+        let container_name = generate_squad_container_name(&self.task_name);
+        options.name = Some(ContainerName::new(container_name));
+        options
+            .labels
+            .push((SESSION_LABEL_KEY.to_string(), self.session_id.clone()));
+        options
+            .labels
+            .push((TASK_LABEL_KEY.to_string(), self.task_name.clone()));
+        Ok(options)
     }
 }
 

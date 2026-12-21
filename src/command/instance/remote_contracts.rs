@@ -775,7 +775,7 @@ async fn remote_preserves_launch_identity_metadata_and_reconnect_clear() {
         AgentName::new("resolved-leader").unwrap(),
         Some("actual".into()),
     )
-    .on_runtime(Some(RuntimeKind::DockerSbxExperimental));
+    .on_runtime(Some(RuntimeKind::BuiltinExperimental));
     unit.delta(InstanceDelta::SlotLaunchDescribed {
         tab_id: tab_id.clone(),
         slot_id: leader.slot_id,

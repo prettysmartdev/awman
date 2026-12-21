@@ -23,8 +23,9 @@ use crate::data::session::{AgentName, Session};
 use crate::data::skill_warning::SkillReport;
 use crate::data::workspace::WorkspaceAccess;
 use crate::engine::agent::{AgentEngine, AgentRunOptions, ResolvedAgent};
-use crate::engine::agent_runtime::{AgentInstance, ResolvedAgentOptions};
+use crate::engine::agent_runtime::AgentInstance;
 use crate::engine::auth::AgentCredentials;
+use crate::engine::container::options::ResolvedContainerOptions;
 use crate::engine::error::EngineError;
 use crate::engine::squad::launcher::SquadContainerIdentity;
 use tokio_util::sync::CancellationToken;
@@ -155,7 +156,7 @@ pub(crate) async fn build_agent_gated(
 pub(crate) async fn build_agent_checked<E>(
     engines: &Engines,
     request: BuildRequest,
-    check: impl Fn(&Engines, &ResolvedAgentOptions) -> Result<(), E> + Send + Sync + 'static,
+    check: impl Fn(&Engines, &ResolvedContainerOptions) -> Result<(), E> + Send + Sync + 'static,
     cancel: &CancellationToken,
     frontend: &mut dyn LaunchReports,
 ) -> Result<StartGate, E>
@@ -197,7 +198,7 @@ async fn build_unreported<E, C>(
 ) -> Result<(Box<dyn AgentInstance>, LaunchFacts), E>
 where
     E: From<EngineError> + From<CommandError> + Send + 'static,
-    C: Fn(&Engines, &ResolvedAgentOptions) -> Result<(), E> + Send + Sync + 'static,
+    C: Fn(&Engines, &ResolvedContainerOptions) -> Result<(), E> + Send + Sync + 'static,
 {
     let check = Arc::new(check);
     let definition = request.definition.definition();
@@ -315,7 +316,7 @@ enum Attempt<E> {
 fn resolve_and_build<E: From<EngineError>>(
     engines: &Engines,
     request: BuildRequest,
-    check: &dyn Fn(&Engines, &ResolvedAgentOptions) -> Result<(), E>,
+    check: &dyn Fn(&Engines, &ResolvedContainerOptions) -> Result<(), E>,
     reports: &mut dyn LaunchReports,
 ) -> Attempt<E> {
     let resolved = match request.launch_engine.resolve_agent_options_for(
@@ -340,8 +341,8 @@ fn resolve_and_build<E: From<EngineError>>(
 fn build_resolved<E: From<EngineError>>(
     engines: &Engines,
     request: BuildRequest,
-    resolved: ResolvedAgentOptions,
-    check: &dyn Fn(&Engines, &ResolvedAgentOptions) -> Result<(), E>,
+    resolved: ResolvedContainerOptions,
+    check: &dyn Fn(&Engines, &ResolvedContainerOptions) -> Result<(), E>,
     reports: &mut dyn LaunchReports,
 ) -> Result<Box<dyn AgentInstance>, E> {
     let BuildRequest {
@@ -358,12 +359,10 @@ fn build_resolved<E: From<EngineError>>(
         None => resolved,
     };
     check(engines, &resolved)?;
-    if let ResolvedAgentOptions::Container(options) = &resolved {
-        // Advisory only: at most one aggregated collision report per launch,
-        // never a refusal or a prompt.
-        for message in SkillReport::partition(&options.skill_warnings).messages() {
-            reports.write_message(message);
-        }
+    // Advisory only: at most one aggregated collision report per launch,
+    // never a refusal or a prompt.
+    for message in SkillReport::partition(&resolved.skill_warnings).messages() {
+        reports.write_message(message);
     }
     if run_opts.allow_docker {
         reports.write_message(crate::command::commands::launch_policy::docker_warning(

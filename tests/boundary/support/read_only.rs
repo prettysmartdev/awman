@@ -10,7 +10,7 @@
 //! intent), so the runtime's real argv/mount planning is what is proven.
 
 use awman::command::commands::api_server::event_bus::EventBus;
-use awman::engine::agent_runtime::{AgentRuntimeEngine, ResolvedAgentOptions};
+use awman::engine::agent_runtime::AgentRuntimeEngine;
 use awman::engine::container::options::{
     ContainerOption, Entrypoint, ImageRef, OverlayPermission, OverlaySpec, ResolvedContainerOptions,
 };
@@ -118,7 +118,7 @@ fn options(proof: &Proof<'_>, host: &Host, read_only: bool) -> ResolvedContainer
 async fn run(proof: &Proof<'_>, options: ResolvedContainerOptions) -> i32 {
     let instance = proof
         .runtime
-        .build(ResolvedAgentOptions::Container(Box::new(options)))
+        .build(options)
         .unwrap_or_else(|e| panic!("the runtime refused the launch: {e}"));
     let bus = EventBus::new(1024);
     let frontend = ApiDispatchFrontend::new(

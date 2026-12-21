@@ -237,7 +237,6 @@ mod tests {
         let cases = [
             (RuntimeKind::Docker, "containerized"),
             (RuntimeKind::AppleContainers, "containerized"),
-            (RuntimeKind::DockerSbxExperimental, "sandboxed"),
             (RuntimeKind::BuiltinExperimental, "microvm"),
         ];
         assert_eq!(cases.len(), RuntimeKind::ALL.len());
@@ -259,8 +258,17 @@ mod tests {
                 Some(*runtime)
             );
         }
-        // Config spellings and test doubles are not engine names.
-        for name in ["", "apple", "sbx", "test", "Docker", "docker "] {
+        // Config spellings, test doubles and the removed Docker Sandboxes
+        // engine name are not engine names of any backend.
+        for name in [
+            "",
+            "apple",
+            "sbx",
+            "docker-sbx-experimental",
+            "test",
+            "Docker",
+            "docker ",
+        ] {
             assert_eq!(RuntimeKind::from_engine_name(name), None, "{name:?}");
         }
     }
@@ -317,7 +325,7 @@ mod tests {
             id(),
             LaunchFacts {
                 subject: LaunchSubject::recorded_agent("claude", None),
-                runtime: Some(RuntimeKind::DockerSbxExperimental),
+                runtime: Some(RuntimeKind::BuiltinExperimental),
                 transport: Some(LaunchMode::Acp),
                 step: Some("review".into()),
             },
@@ -328,7 +336,7 @@ mod tests {
             json!({
                 "launch_id": ID,
                 "subject": { "kind": "agent", "name": "claude" },
-                "runtime": "sbx",
+                "runtime": "builtin",
                 "transport": "acp",
                 "step": "review",
             })
@@ -352,6 +360,11 @@ mod tests {
                 "later_field": true,
             }),
             json!({ "launch_id": ID, "subject": { "kind": "agent" }, "runtime": 7 }),
+            // A launch an older awman recorded on the removed Docker
+            // Sandboxes runtime stays readable; its runtime is unknown,
+            // never another backend.
+            json!({ "launch_id": ID, "runtime": "sbx" }),
+            json!({ "launch_id": ID, "runtime": "docker-sbx-experimental" }),
         ];
         for wire in cases {
             let launch: LaunchMetadata = serde_json::from_value(wire.clone()).unwrap();
@@ -381,7 +394,7 @@ mod tests {
         let launch = LaunchMetadata::new(
             id(),
             LaunchFacts::agent(AgentName::new("codex").unwrap(), Some("gpt-5".into()))
-                .on_runtime(Some(RuntimeKind::DockerSbxExperimental))
+                .on_runtime(Some(RuntimeKind::BuiltinExperimental))
                 .for_step("review"),
         );
         let slot =
@@ -395,7 +408,8 @@ mod tests {
             ),
             ("review", "codex", Some("gpt-5"))
         );
-        assert!(slot.sandboxed);
+        // No selectable runtime is sandboxed: the legacy bool stays false.
+        assert!(!slot.sandboxed);
         let phase = SlotSnapshot::for_launch(
             SlotId(id().0),
             LaunchMetadata::new(id(), LaunchFacts::phase("[setup] install")),

@@ -16,7 +16,7 @@ use awman::data::config::env::EnvSnapshot;
 use awman::data::project::{ProjectId, ProjectLaunchView, ProjectStore, RepoCheckout, SetupSource};
 use awman::data::session::{Session, SessionOpenOptions};
 use awman::data::workspace::WorkspaceAccess;
-use awman::engine::agent_runtime::{AgentRuntimeEngine, ResolvedAgentOptions};
+use awman::engine::agent_runtime::AgentRuntimeEngine;
 use awman::engine::container::options::{
     project_workspace_options, ContainerOption, Entrypoint, ImageRef, ResolvedContainerOptions,
 };
@@ -181,7 +181,7 @@ fn options(
 async fn run(proof: &Proof<'_>, options: ResolvedContainerOptions) -> i32 {
     let instance = proof
         .runtime
-        .build(ResolvedAgentOptions::Container(Box::new(options)))
+        .build(options)
         .unwrap_or_else(|e| panic!("the runtime refused the launch: {e}"));
     let bus = EventBus::new(1024);
     let frontend = ApiDispatchFrontend::new(
@@ -663,16 +663,14 @@ pub async fn prove_custom_agent_async(proof: &Proof<'_>) {
             &Default::default(),
         )
         .unwrap_or_else(|e| panic!("the custom project launch was refused: {e}"));
-    let ResolvedAgentOptions::Container(mut options) = resolved else {
-        panic!("a container-class runtime resolves container options");
-    };
+    let mut options = resolved;
     assert!(options.agent_add_dirs.is_empty(), "no directory flag");
     if proof.builtin && options.builtin_launch.is_none() {
         options.builtin_launch = Some(Box::new(
             awman::data::config::builtin_launch::BuiltinLaunchSettings::default(),
         ));
     }
-    let code = run(proof, *options).await;
+    let code = run(proof, options).await;
     let why = match code {
         60 => "awman passed the custom CLI an argument its definition never declared",
         61 => "the custom agent did not start in the admitted working directory",

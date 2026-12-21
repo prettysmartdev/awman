@@ -36,39 +36,31 @@ async fn status_advertises_read_only_workspace_once_on_a_runtime_that_enforces_i
     s.finish();
 }
 
-fn caps(arbitrary_host_mounts: bool) -> Capabilities {
+fn caps(image_acquisition: ImageAcquisition) -> Capabilities {
     Capabilities {
-        arbitrary_host_mounts,
-        kit_declarative: !arbitrary_host_mounts,
-        has_image_store: arbitrary_host_mounts,
-        image_acquisition: if arbitrary_host_mounts {
-            ImageAcquisition::Build
-        } else {
-            ImageAcquisition::Kit
-        },
-        per_launch_vm_settings: false,
-        reports_resource_stats: false,
+        image_acquisition,
+        per_launch_vm_settings: image_acquisition == ImageAcquisition::Import,
     }
 }
 
 #[test]
-fn the_capability_follows_the_runtime_and_leaves_lease_read_only_unchanged() {
+fn every_runtime_advertises_the_capability_and_leaves_lease_read_only_unchanged() {
     let s = support::sandbox(
-        "daemon::read_only_status::the_capability_follows_the_runtime_and_leaves_lease_read_only_unchanged",
+        "daemon::read_only_status::every_runtime_advertises_the_capability_and_leaves_lease_read_only_unchanged",
     );
     let pull = capabilities::PULL_CAPABILITIES;
-    let container = capabilities::advertised_for_runtime(&caps(true), pull);
-    let sandbox = capabilities::advertised_for_runtime(&caps(false), pull);
     let has = |list: &[String], name: &str| list.iter().any(|c| c == name);
-
-    assert!(has(&container, READ_ONLY_WORKSPACE_CAPABILITY));
-    assert!(
-        !has(&sandbox, READ_ONLY_WORKSPACE_CAPABILITY),
-        "sbx cannot enforce it, so it must not advertise it"
-    );
-    // `lease_read_only` is a pull-worker capability, independent of the
-    // runtime-derived one, and is still advertised exactly once.
-    for list in [&container, &sandbox] {
+    // Docker and Apple build; builtin imports. Every one enforces a
+    // read-only workspace and mounts `/awman/output`.
+    for acquisition in [ImageAcquisition::Build, ImageAcquisition::Import] {
+        let list = capabilities::advertised_for_runtime(&caps(acquisition), pull);
+        assert!(
+            has(&list, READ_ONLY_WORKSPACE_CAPABILITY),
+            "{acquisition:?}"
+        );
+        assert!(has(&list, "outputs"), "{acquisition:?}");
+        // `lease_read_only` is a pull-worker capability, independent of the
+        // runtime-derived one, and is still advertised exactly once.
         assert_eq!(list.iter().filter(|c| *c == "lease_read_only").count(), 1);
     }
     assert!(pull.contains(&"lease_read_only"));

@@ -210,7 +210,6 @@ mod contracts {
         let engines = Engines {
             runtime: runtime.clone(),
             container_runtime: None,
-            sandbox_runtime: None,
             git_engine: Arc::new(GitEngine::with_env(env.clone())),
             overlay_engine: overlay.clone(),
             auth_engine: Arc::new(AuthEngine::with_paths(
@@ -578,7 +577,6 @@ mod contracts {
         let engines = Engines {
             runtime: runtime.clone(),
             container_runtime: None,
-            sandbox_runtime: None,
             git_engine: Arc::new(GitEngine::with_env(env.clone())),
             overlay_engine: overlay.clone(),
             auth_engine: Arc::new(AuthEngine::with_paths(
@@ -708,7 +706,6 @@ mod contracts {
         let engines = Engines {
             runtime: runtime.clone(),
             container_runtime: None,
-            sandbox_runtime: None,
             git_engine: Arc::new(GitEngine::with_env(env.clone())),
             overlay_engine: overlay.clone(),
             auth_engine: Arc::new(AuthEngine::with_paths(

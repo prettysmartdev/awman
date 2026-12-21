@@ -15,7 +15,7 @@ use crate::engine::agent_runtime::execution::{
 };
 use crate::engine::agent_runtime::frontend::{AgentFrontend, AgentIo};
 use crate::engine::agent_runtime::{
-    AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition, ResolvedAgentOptions,
+    AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
 };
 use crate::engine::container::BuildRequest;
 use awman_test_support::fixtures::{ConfigTree, RepoBuilder};
@@ -190,14 +190,6 @@ impl AgentRuntimeEngine for Runtime {
         let _ = env;
         self.import_image_cancellable(request, sink, cancel)
     }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: crate::engine::agent_runtime::ReadyAgentOptions,
-        _: &mut dyn UserMessageSink,
-    ) -> Result<(), EngineError> {
-        Ok(())
-    }
     fn probe_agent_cli_version(
         &self,
         _tag: &str,
@@ -274,10 +266,10 @@ impl AgentRuntimeEngine for Runtime {
     fn is_available(&self) -> bool {
         true
     }
-    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
-        let ResolvedAgentOptions::Container(options) = options else {
-            panic!("container paradigm");
-        };
+    fn build(
+        &self,
+        options: crate::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         self.argv.lock().unwrap().push(
             crate::engine::container::AgentArgv::from_options(&options)
                 .unwrap()
@@ -578,16 +570,12 @@ fn world_for_setup(
     }
     let runtime = Arc::new(Runtime {
         caps: Capabilities {
-            arbitrary_host_mounts: true,
-            kit_declarative: false,
-            has_image_store: true,
             image_acquisition: if source.is_some() {
                 ImageAcquisition::Import
             } else {
                 ImageAcquisition::Build
             },
             per_launch_vm_settings: false,
-            reports_resource_stats: false,
         },
         exit,
         succeed_builds,
@@ -617,7 +605,6 @@ fn world_for_setup(
     let engines = Engines {
         runtime: dyn_runtime.clone(),
         container_runtime: None,
-        sandbox_runtime: None,
         git_engine: Arc::new(git),
         overlay_engine: overlay.clone(),
         auth_engine: Arc::new(crate::engine::auth::AuthEngine::with_paths(
@@ -1196,98 +1183,6 @@ async fn import_only_sources_never_claim_to_have_rebuilt_audited_images() {
         assert!(store.built.lock().unwrap().is_empty());
         assert_eq!(store.imports.lock().unwrap().len(), 1);
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn kit_runtime_refuses_dockerfile_refresh_before_preparation_or_launch() {
-    use crate::command::commands::{
-        init::{InitCommand, InitCommandFlags},
-        ready::{ReadyCommand, ReadyCommandFlags},
-        Command,
-    };
-    let mut w = world("command::project::setup::orchestration_tests::kit_runtime_refuses_dockerfile_refresh_before_preparation_or_launch", 0, usize::MAX);
-    let runtime = Arc::new(Runtime {
-        caps: Capabilities {
-            arbitrary_host_mounts: false,
-            kit_declarative: true,
-            has_image_store: false,
-            image_acquisition: ImageAcquisition::Kit,
-            per_launch_vm_settings: false,
-            reports_resource_stats: false,
-        },
-        exit: 0,
-        succeed_builds: 0,
-        builds: Default::default(),
-        launches: Default::default(),
-        argv: Default::default(),
-        credential_files: Default::default(),
-        source_store: None,
-        audit_edit: Default::default(),
-        terminal: Default::default(),
-        cancel_wait: Default::default(),
-        cancel_on_start: Default::default(),
-        cleanup: Default::default(),
-        failure: Default::default(),
-    });
-    w.engines.runtime = runtime.clone();
-    w.engines.agent_engine = Arc::new(crate::engine::agent::AgentEngine::new(
-        w.engines.overlay_engine.clone(),
-        runtime.clone(),
-    ));
-    let error = ProjectSetupCommand::new(
-        ProjectSetupFlags {
-            audit: Some(true),
-            ..Default::default()
-        },
-        w.engines.clone(),
-        w.session.clone(),
-    )
-    .run_with_frontend(&mut Accept::default())
-    .await
-    .unwrap_err();
-    assert!(matches!(
-        error,
-        CommandError::ProjectRuntimeUnsupported { .. }
-    ));
-    w.session = Session::open_at_directory_root(
-        w.session.git_root().to_path_buf(),
-        SessionOpenOptions {
-            env: Some(w.session.env().clone()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let error = ReadyCommand::new(
-        ReadyCommandFlags {
-            refresh: true,
-            agent: Some("claude".into()),
-            ..Default::default()
-        },
-        w.engines.clone(),
-        w.session.clone(),
-    )
-    .with_host_ping(Arc::new(Ping))
-    .run_with_frontend(Box::new(Accept::default()))
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("Dockerfile refresh"), "{error}");
-    let error = InitCommand::new(
-        InitCommandFlags {
-            agent: "claude".into(),
-            aspec: false,
-        },
-        w.engines.clone(),
-        w.session.clone(),
-    )
-    .run_with_frontend(Box::new(Accept::default()))
-    .await
-    .unwrap_err();
-    assert!(
-        error.to_string().contains("Dockerfile initialization"),
-        "{error}"
-    );
-    assert!(runtime.builds.lock().unwrap().is_empty());
-    assert!(runtime.launches.lock().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

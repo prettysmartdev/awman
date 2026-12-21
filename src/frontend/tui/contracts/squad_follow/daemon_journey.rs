@@ -476,12 +476,12 @@ async fn squad_dispatch_follows_one_run_through_handoff_detach_reconnect_and_rep
         .as_mut()
         .unwrap()
         .current_phase = WorkflowPhase::Main;
-    // Siblings recorded with different agents and runtimes: the viewer shows
+    // Siblings recorded with different agents: the viewer shows
     // each terminal's own record, never its own runtime or a placeholder.
     let (build, mut build_input) = f.gateway.register_as(
         Some("build"),
         "my-reviewer",
-        Some(crate::data::config::runtime::RuntimeKind::DockerSbxExperimental),
+        Some(crate::data::config::runtime::RuntimeKind::BuiltinExperimental),
     );
     let (review, _review_input) = f.gateway.register_as(
         Some("review"),
@@ -506,7 +506,7 @@ async fn squad_dispatch_follows_one_run_through_handoff_detach_reconnect_and_rep
         ] {
             app.active_tab_mut().container_window_state = window;
             let screen = draw_rows(app, 160, 40);
-            assert!(screen.contains("🔒 my-reviewer (sandboxed)"), "{screen}");
+            assert!(screen.contains("🔒 my-reviewer (microvm)"), "{screen}");
             assert!(screen.contains("🔒 codex (microvm)"), "{screen}");
             assert!(!screen.contains("(containerized)"), "{screen}");
             assert!(!screen.contains("attached agent"), "{screen}");

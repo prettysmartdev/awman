@@ -215,8 +215,7 @@ impl ReadyEngine {
         let setup = crate::engine::image_prep::image_setup_root(&self.session);
         let git_root = setup.path().to_path_buf();
 
-        // Resolve the agent once, before any phase (the kit branch included)
-        // reads it. An unknown agent fails here, before anything is built or
+        // Resolve the agent once, before any phase reads it. An unknown agent fails here, before anything is built or
         // run on the host.
         if self.definition.is_none() {
             let resolved = self
@@ -224,20 +223,6 @@ impl ReadyEngine {
                 .resolve_definition(&self.session, &self.options.agent);
             let resolved = match resolved {
                 Ok(def) => def,
-                Err(e @ EngineError::CustomAgentRuntimeUnsupported { .. }) => {
-                    self.summary.dockerfile = StepStatus::Skipped;
-                    self.summary.base_image = StepStatus::Skipped;
-                    self.summary.local_agent = StepStatus::Skipped;
-                    self.summary.audit = StepStatus::Skipped;
-                    self.summary.agent_image = StepStatus::Failed(e.to_string());
-                    frontend.report_step_status(
-                        &ReadyStep::ApplyAgentKit.into(),
-                        self.summary.agent_image.clone(),
-                    );
-                    self.phase = ReadyPhase::Complete;
-                    frontend.report_summary(&self.summary);
-                    return Err(e);
-                }
                 Err(e) => {
                     if matches!(
                         e,
@@ -285,52 +270,6 @@ impl ReadyEngine {
             }
             self.preparer.set_definition(resolved.clone());
             self.definition = Some(resolved);
-        }
-
-        // A kit-declarative runtime prepares an agent by emitting and
-        // validating a kit, not by building Docker images. The whole
-        // container phase machine is skipped in one step. F-40b moved this
-        // branch down here from `commands/ready.rs`: it is a paradigm
-        // decision, and Layer 1 is where paradigm decisions on
-        // `capabilities()` belong.
-        if self.runtime.capabilities().kit_declarative
-            && !matches!(self.phase, ReadyPhase::Complete)
-        {
-            if self.options.refresh.is_some() {
-                return Err(EngineError::UnsupportedOnRuntime {
-                    runtime: self.runtime.display_name(),
-                    operation: "Dockerfile refresh (this runtime uses agent kits)",
-                });
-            }
-            let result = self.runtime.ready_agent(
-                self.options.agent.as_str(),
-                ReadyAgentOptions {
-                    no_cache: self.options.image_policy.no_cache(),
-                    build: self.options.image_policy.forces_build(),
-                },
-                frontend,
-            );
-            // Every container-tier step is genuinely not applicable here, so
-            // the summary reports Skipped rather than a misleading Done.
-            self.summary.dockerfile = StepStatus::Skipped;
-            self.summary.base_image = StepStatus::Skipped;
-            self.summary.local_agent = StepStatus::Skipped;
-            self.summary.audit = StepStatus::Skipped;
-            if !self.options.preparation.checks_authentication() {
-                self.summary.agent_credentials.clear();
-            }
-            self.summary.agent_image = match &result {
-                Ok(()) => StepStatus::Done,
-                Err(e) => StepStatus::Failed(e.to_string()),
-            };
-            frontend.report_step_status(
-                &ReadyStep::ApplyAgentKit.into(),
-                self.summary.agent_image.clone(),
-            );
-            self.phase = ReadyPhase::Complete;
-            frontend.report_summary(&self.summary);
-            result?;
-            return Ok(self.phase.clone());
         }
 
         let next = match &self.phase {

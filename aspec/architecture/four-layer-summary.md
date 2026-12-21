@@ -74,13 +74,12 @@ The TUI uses the completed daemon contract and never chooses execution roots fro
 - **No business logic. No containers. No git. No network.**
 
 ### Layer 1: Engine (`src/engine/`)
-- ContainerRuntime (container tier: Docker, Apple containers and the builtin
-  microVM backend) and SandboxRuntime (sandbox tier: Docker Sandboxes). Tiers
-  are defined by capability shape, not isolation technology: OCI images,
-  ephemeral lifecycle and host mounts make a container-tier runtime; a
-  persistent per-session VM with its own lifecycle makes a sandbox-tier one.
-  `runtime.kind` is global-only and accepts `docker` (default), `apple`,
-  `sbx` and `builtin`; `sbx` and `builtin` are experimental. Builtin is an
+- ContainerRuntime (Docker, Apple containers and the builtin microVM backend).
+  The tier is defined by capability shape, not isolation technology: OCI
+  images, ephemeral lifecycle and host mounts.
+  `runtime.kind` is global-only and accepts `docker` (default), `apple`
+  and `builtin`; `builtin` is experimental. The retired `sbx` values are
+  refused (the Docker Sandboxes runtime was removed; see docs/11-runtimes.md). Builtin is an
   experimental preview on macOS Apple Silicon and Linux x86_64 GNU/KVM, with
   Linux ARM64 still gated. Unsupported platforms fail without runtime
   substitution. `agent_runtime::detect_effective(&EffectiveConfig)` selects
@@ -132,8 +131,8 @@ The TUI uses the completed daemon contract and never chooses execution roots fro
 - Other current Layer 1 modules: `acp` owns ACP transport and session driving;
   `agent_output` translates structured agent streams; `aspec` fetches the
   canonical template; `credential_refresh` tracks live credential leases;
-  `daemon` supervises daemon processes; `host_cli.rs` resolves container and
-  sandbox CLI programs under test isolation; `image_prep` owns source-matched
+  `daemon` supervises daemon processes; `host_cli.rs` resolves container
+  CLI programs under test isolation; `image_prep` owns source-matched
   builds/imports; `issue` routes issue providers; `oci` acquires and verifies
   OCI images; `remote` owns shared HTTP transport and typed daemon clients;
   `context_prompt.rs` builds context-overlay prompts; `message.rs` defines

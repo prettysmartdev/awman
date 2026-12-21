@@ -10,7 +10,6 @@ use awman::{
     engine::{
         agent_runtime::{
             AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-            ReadyAgentOptions, ResolvedAgentOptions,
         },
         container::BuildRequest,
         error::EngineError,
@@ -171,7 +170,7 @@ pub(super) fn fixture_settings(
     }
 }
 pub(super) fn plan(f: &Fixture, access: WorkspaceAccess) -> Arc<ResolvedProjectWorkspace> {
-    let runtime = Runtime::new(true);
+    let runtime = Runtime::new();
     resolve_launch_plan(
         &f.session,
         &runtime,
@@ -191,19 +190,11 @@ pub(super) struct Runtime {
     pub calls: AtomicUsize,
 }
 impl Runtime {
-    pub fn new(mounts: bool) -> Self {
+    pub fn new() -> Self {
         Self {
             caps: Capabilities {
-                arbitrary_host_mounts: mounts,
-                kit_declarative: !mounts,
-                has_image_store: mounts,
-                image_acquisition: if mounts {
-                    ImageAcquisition::Build
-                } else {
-                    ImageAcquisition::Kit
-                },
+                image_acquisition: ImageAcquisition::Build,
                 per_launch_vm_settings: false,
-                reports_resource_stats: false,
             },
             calls: AtomicUsize::new(0),
         }
@@ -255,14 +246,6 @@ impl AgentRuntimeEngine for Runtime {
     fn is_available(&self) -> bool {
         true
     }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: ReadyAgentOptions,
-        _: &mut dyn awman::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        panic!("preflight must precede preparation")
-    }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(true)
@@ -285,7 +268,10 @@ impl AgentRuntimeEngine for Runtime {
     fn build_image(&self, _: &BuildRequest, _: &mut dyn FnMut(&str)) -> Result<(), EngineError> {
         panic!("preflight must precede image builds")
     }
-    fn build(&self, _: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
+    fn build(
+        &self,
+        _: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         panic!("no agent starts in this component suite")
     }
@@ -350,27 +336,6 @@ fn two_repositories_have_exact_mounts_and_primary_subdirectory() {
     );
 }
 #[test]
-fn missing_second_repository_and_unsupported_backend_fail_before_start() {
-    let s=crate::support::sandbox("command::project::launch_plan::missing_second_repository_and_unsupported_backend_fail_before_start");
-    let f = fixture(&s, false, false);
-    let unsupported = Runtime::new(false);
-    let request = || LaunchPlanRequest {
-        access: WorkspaceAccess::ReadWrite,
-        agent: None,
-        other_guest_paths: vec![],
-        checkouts: &[],
-    };
-    assert!(matches!(
-        resolve_launch_plan(&f.session, &unsupported, &f.git, request()),
-        Err(awman::command::error::CommandError::ProjectRuntimeUnsupported { .. })
-    ));
-    assert_eq!(unsupported.calls.load(Ordering::SeqCst), 0);
-    let runtime = Runtime::new(true);
-    std::fs::rename(&f.pin.bindings[1].host_root, s.work().join("removed")).unwrap();
-    assert!(resolve_launch_plan(&f.session, &runtime, &f.git, request()).is_err());
-    assert_eq!(runtime.calls.load(Ordering::SeqCst), 0);
-}
-#[test]
 fn denied_second_binding_and_overlays_are_not_partial_launches() {
     let s=crate::support::sandbox("command::project::launch_plan::denied_second_binding_and_overlays_are_not_partial_launches");
     let f = fixture(&s, true, false);
@@ -384,7 +349,7 @@ fn denied_second_binding_and_overlays_are_not_partial_launches() {
         other_guest_paths: &[]
     })
     .is_err());
-    let runtime = Runtime::new(true);
+    let runtime = Runtime::new();
     for guest in ["/workspace", "/workspace/repos/web/src", "/awman/project"] {
         let result = resolve_launch_plan(
             &f.session,
@@ -477,7 +442,7 @@ fn unreadable_second_repository_refuses_the_whole_launch() {
     let root = &f.pin.bindings[1].host_root;
     let original = std::fs::metadata(root).unwrap().permissions();
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let runtime = Runtime::new(true);
+    let runtime = Runtime::new();
     let result = resolve_launch_plan(
         &f.session,
         &runtime,
@@ -521,7 +486,7 @@ fn verified_worktrees_keep_slug_paths_and_pin_git_metadata_read_only() {
             created_by_run: true,
         });
     }
-    let runtime = Runtime::new(true);
+    let runtime = Runtime::new();
     let result = resolve_launch_plan(
         &f.session,
         &runtime,

@@ -9,8 +9,7 @@
 //! merged, so even an overlay that asks for one of these names gets a notice
 //! and no variable. It is pure and not configurable.
 //!
-//! Lives in the container tier (the WI names this path); the sandbox tier
-//! imports it the same way it already imports `io_bridge::QuietPtyWriter`.
+//! Lives in the container tier (the WI names this path).
 
 /// What every container sees as `TERM`, whatever the host's is.
 pub const CONTAINER_TERM: &str = "xterm-256color";

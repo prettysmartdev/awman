@@ -25,12 +25,15 @@ impl WorkerHostKind {
 }
 
 /// 0139 runtime kinds used by reported worker labels.
+///
+/// The retired Docker Sandboxes spelling `sbx` is not a kind: a peer that
+/// still reports it does not deserialize into any of these, and is never
+/// read as another backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeKind {
     Docker,
     Apple,
-    Sbx,
     Builtin,
 }
 impl RuntimeKind {
@@ -38,23 +41,19 @@ impl RuntimeKind {
         match self {
             Self::Docker => "docker",
             Self::Apple => "apple",
-            Self::Sbx => "sbx",
             Self::Builtin => "builtin",
         }
     }
 }
 
-// Compatibility for existing configuration callers; the stored fact is typed.
-impl From<&'static str> for RuntimeKind {
-    /// Accept a 0139 runtime.kind spelling. Internal callers must use one of the
-    /// four supported values; unsupported spellings panic before registration.
-    fn from(kind: &'static str) -> Self {
+impl RuntimeKind {
+    /// The label kind of the backend that runs this worker's agents.
+    pub const fn from_backend(kind: crate::data::config::runtime::RuntimeKind) -> Self {
+        use crate::data::config::runtime::RuntimeKind as Backend;
         match kind {
-            "docker" => Self::Docker,
-            "apple" => Self::Apple,
-            "sbx" => Self::Sbx,
-            "builtin" => Self::Builtin,
-            _ => panic!("unsupported runtime.kind: {kind}"),
+            Backend::Docker => Self::Docker,
+            Backend::AppleContainers => Self::Apple,
+            Backend::BuiltinExperimental => Self::Builtin,
         }
     }
 }
@@ -65,8 +64,10 @@ pub struct HostFacts {
     pub os: &'static str,
     pub arch: &'static str,
     pub version: &'static str,
-    /// `docker | apple | sbx | builtin` (0139's `runtime.kind`).
-    pub runtime_kind: RuntimeKind,
+    /// `docker | apple | builtin` (0139's `runtime.kind`). `None` for a
+    /// runtime that is none of awman's backends: no `awman/runtime` label
+    /// is reported rather than a guessed one.
+    pub runtime_kind: Option<RuntimeKind>,
     pub host: WorkerHostKind,
     /// Agents with a working image.
     pub agents_with_images: Vec<String>,
@@ -77,10 +78,8 @@ pub struct HostFacts {
 
 impl HostFacts {
     /// OS, architecture and version of this build.
-    /// Accepts 0139's runtime.kind spelling for existing configuration callers.
-    /// Panics if an internal caller passes an unsupported runtime kind.
     pub fn for_this_build(
-        runtime_kind: impl Into<RuntimeKind>,
+        runtime_kind: Option<RuntimeKind>,
         host: WorkerHostKind,
         agents_with_images: Vec<String>,
         interactive_allowed: bool,
@@ -90,7 +89,7 @@ impl HostFacts {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             version: env!("CARGO_PKG_VERSION"),
-            runtime_kind: runtime_kind.into(),
+            runtime_kind,
             host,
             agents_with_images,
             skills: Vec::new(),
@@ -113,7 +112,9 @@ impl HostFacts {
         put("os".into(), self.os);
         put("arch".into(), self.arch);
         put("version".into(), self.version);
-        put("runtime".into(), self.runtime_kind.as_str());
+        if let Some(kind) = self.runtime_kind {
+            put("runtime".into(), kind.as_str());
+        }
         put("host".into(), self.host.as_str());
         for agent in &self.agents_with_images {
             // Agent names allow characters label keys do not (such as `_`).
@@ -154,7 +155,7 @@ mod lease_skill_tests {
     #[test]
     fn reviewed_skills_have_reserved_labels_and_invalid_label_keys_are_omitted() {
         let facts = HostFacts::for_this_build(
-            RuntimeKind::Docker,
+            Some(RuntimeKind::Docker),
             WorkerHostKind::Daemon,
             vec![],
             false,
@@ -175,5 +176,47 @@ mod lease_skill_tests {
             Some("true")
         );
         assert!(!labels.contains_key("awman/skill.BAD_NAME"));
+    }
+}
+
+#[cfg(test)]
+mod runtime_label_tests {
+    use super::*;
+    use crate::data::config::runtime::RuntimeKind as Backend;
+
+    #[test]
+    fn every_backend_has_its_own_label_and_the_retired_sbx_spelling_is_no_kind() {
+        for (backend, label) in [
+            (Backend::Docker, "docker"),
+            (Backend::AppleContainers, "apple"),
+            (Backend::BuiltinExperimental, "builtin"),
+        ] {
+            assert_eq!(RuntimeKind::from_backend(backend).as_str(), label);
+        }
+        // A peer still reporting the removed Docker Sandboxes kind reads as
+        // unknown: an error, never a panic and never another backend.
+        for retired in ["sbx", "docker-sbx-experimental", "sandbox"] {
+            assert!(serde_json::from_value::<RuntimeKind>(serde_json::json!(retired)).is_err());
+        }
+    }
+
+    #[test]
+    fn an_unknown_runtime_reports_no_runtime_label_rather_than_a_guess() {
+        let facts = HostFacts::for_this_build(None, WorkerHostKind::Tui, vec![], true, true);
+        assert!(!facts.reported_labels().contains_key("awman/runtime"));
+        let facts = HostFacts::for_this_build(
+            Some(RuntimeKind::Builtin),
+            WorkerHostKind::Tui,
+            vec![],
+            true,
+            true,
+        );
+        assert_eq!(
+            facts
+                .reported_labels()
+                .get("awman/runtime")
+                .map(String::as_str),
+            Some("builtin")
+        );
     }
 }

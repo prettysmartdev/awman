@@ -31,7 +31,6 @@ use awman::{
         agent::AgentEngine,
         agent_runtime::{
             AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-            ReadyAgentOptions, ResolvedAgentOptions,
         },
         container::{options::ResolvedContainerOptions, runtime::ImageMetadata, BuildRequest},
         error::EngineError,
@@ -188,12 +187,8 @@ impl FailingRuntime {
     fn new() -> Self {
         Self {
             capabilities: Capabilities {
-                arbitrary_host_mounts: true,
-                kit_declarative: false,
-                has_image_store: true,
                 image_acquisition: ImageAcquisition::Build,
                 per_launch_vm_settings: false,
-                reports_resource_stats: false,
             },
             images_fail: false,
             image_gate: None,
@@ -272,14 +267,6 @@ impl AgentRuntimeEngine for FailingRuntime {
     fn is_available(&self) -> bool {
         true
     }
-    fn ready_agent(
-        &self,
-        _: &str,
-        _: ReadyAgentOptions,
-        _: &mut dyn awman::data::message::UserMessageSink,
-    ) -> Result<(), EngineError> {
-        panic!("unexpected ready")
-    }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
         self.image_lookups.fetch_add(1, Ordering::SeqCst);
         if let Some(fault) = self.image_fault.lock().unwrap().take() {
@@ -318,10 +305,10 @@ impl AgentRuntimeEngine for FailingRuntime {
     fn build_image(&self, _: &BuildRequest, _: &mut dyn FnMut(&str)) -> Result<(), EngineError> {
         Err(EngineError::Other("injected image failure".into()))
     }
-    fn build(&self, options: ResolvedAgentOptions) -> Result<Box<dyn AgentInstance>, EngineError> {
-        let ResolvedAgentOptions::Container(options) = options else {
-            panic!("unexpected sandbox")
-        };
+    fn build(
+        &self,
+        options: awman::engine::container::options::ResolvedContainerOptions,
+    ) -> Result<Box<dyn AgentInstance>, EngineError> {
         if let Some(hold) = &self.build_hold {
             self.builds.fetch_add(1, Ordering::SeqCst);
             hold.hold();
@@ -1617,51 +1604,6 @@ async fn interactive_opencode_v2_with_model_and_explicit_yolo_refuses_at_admissi
     assert_eq!(runtime.builds.load(Ordering::SeqCst), 0);
     assert_eq!(runtime.image_lookups.load(Ordering::SeqCst), 0, "{output}");
     assert_eq!((linked(&git, &f, 0), linked(&git, &f, 1)), (0, 0));
-}
-
-/// ACP on a sandbox-class runtime is refused at admission with the typed
-/// "unsupported on this runtime" capability error, before any image or
-/// credential work.
-#[tokio::test(flavor = "multi_thread")]
-async fn acp_on_a_sandbox_runtime_refuses_at_admission() {
-    let s = crate::support::sandbox(
-        "command::project::prelaunch_worktrees::acp_on_a_sandbox_runtime_refuses_at_admission",
-    );
-    let f = project(&s);
-    let session = default_session(&f, &["opencode"]);
-    let mut runtime = FailingRuntime::new();
-    runtime.capabilities.kit_declarative = true;
-    runtime.capabilities.arbitrary_host_mounts = false;
-    runtime.capabilities.image_acquisition = ImageAcquisition::Kit;
-    let runtime = Arc::new(runtime);
-    let mut flags = chat_exec::flags();
-    flags.overlay = vec![];
-    flags.agent = Some("opencode".into());
-    flags.launch_mode = Some(LaunchMode::Acp);
-    let bus = EventBus::new(1024);
-    let mut log = bus.subscribe_log();
-    let frontend = ApiDispatchFrontend::new("chat", &[], bus.sender());
-
-    let error = ChatCommand::new(flags, engines_for(&s, &session, runtime.clone()), session)
-        .run_with_frontend(Box::new(frontend))
-        .await
-        .unwrap_err();
-    let output = drain(&mut log);
-
-    assert!(
-        matches!(
-            error,
-            CommandError::Engine(EngineError::UnsupportedOnRuntime {
-                operation: "the ACP launch mode",
-                ..
-            })
-        ),
-        "{error:?}\n{output}"
-    );
-    assert!(error.to_string().contains("change `runtime`"), "{error}");
-    assert_eq!(runtime.builds.load(Ordering::SeqCst), 0);
-    assert_eq!(runtime.image_lookups.load(Ordering::SeqCst), 0, "{output}");
-    assert!(!output.contains("Resolving agent credentials"), "{output}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
