@@ -529,3 +529,211 @@ async fn static_and_dynamic_launches_resolve_dirty_secondary_sources() {
             .contains("include this"));
     }
 }
+
+/// Regression tests for #169: when a daemon-hosted named-project workflow
+/// fails before setup completes or mid-step (after a container has launched),
+/// it must not block on an unanswered post-workflow dialog while holding the
+/// project run lease. A second invocation must be admitted right away while
+/// the daemon frontend stays alive.
+#[cfg(unix)] // named-project Git metadata mounts are Unix-only
+async fn run_daemon_workflow_and_assert_lease_released(
+    sandbox_name: &'static str,
+    setup_exec_exit: i32,
+    expect_setup_completed: bool,
+) {
+    use awman::command::commands::worktree_lifecycle::{
+        ExistingWorktreeDecision, ProjectWorktreePlan,
+    };
+    use awman::command::dispatch::catalogue::{CommandCatalogue, FrontendKind};
+    use awman::command::dispatch::parsed_input;
+    use awman::command::instance::feeds::TabCommandFeeds;
+    use awman::command::instance::frontend::{DialogChannels, InstanceCommandFrontend};
+    use awman::data::workflow_state::WorkflowPhase;
+    use awman::data::workspace::WorkspaceAccess;
+    use awman::engine::agent_runtime::frontend::AgentIo;
+    use awman::engine::container::runtime::ContainerRuntime;
+    use awman::engine::git::GitEngine;
+    use std::time::Duration;
+
+    let mut s = crate::support::sandbox(sandbox_name);
+    s.env_mut().set("AWMAN_TEST_DOCKER", "1");
+    let fake_docker = s.install_fake(crate::support::fake_cli_exe(), "docker");
+    awman_test_support::fakes::docker_cli_baseline(&fake_docker);
+    fake_docker
+        .on(&["run"])
+        .stdout("awman-setup-ctr\n")
+        .exit(setup_exec_exit);
+    fake_docker.on(&["exec"]).exit(setup_exec_exit);
+    fake_docker.on(&["stop"]);
+    fake_docker.on(&["rm"]);
+
+    let f = project(&s);
+    let workflow_body = r#"
+title = "integration"
+
+[[setup]]
+type = "run_shell"
+command = "echo setup"
+abort_on_failure = true
+
+[[step]]
+name = "first"
+prompt = "do work"
+"#;
+    let workflow_path = write(
+        f.pin.setup_root.path(),
+        ".awman/workflows/integration.toml",
+        workflow_body,
+    );
+    let mut options = flags(&workflow_path, true);
+    options.non_interactive = false;
+
+    let runtime = Arc::new(chat_exec::Runtime::new());
+    let mut engines = chat_exec::engines(&s, &f.session, runtime);
+    engines.container_runtime = Some(Arc::new(ContainerRuntime::docker_in(f.env.clone())));
+
+    let (dialog_req_tx, dialog_req_rx) = std::sync::mpsc::channel();
+    // Keep the sender alive across the command just like TabRelay in the daemon.
+    let (dialog_resp_tx, dialog_resp_rx) = std::sync::mpsc::channel();
+    let (stdout, _stdout_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+    let feeds = TabCommandFeeds::new();
+    let frontend = InstanceCommandFrontend::new(
+        parsed_input::parse(
+            "exec workflow integration.toml --worktree",
+            CommandCatalogue::get(),
+        )
+        .unwrap(),
+        DialogChannels::new(dialog_req_tx, dialog_resp_rx),
+        AgentIo {
+            stdout: stdout.clone(),
+            stderr: stdout,
+            stdin_tx,
+            stdin_rx,
+            resize: None,
+            initial_size: None,
+        },
+        feeds,
+    )
+    .with_kind(FrontendKind::ENGINE_LOCAL)
+    .with_input_available(true);
+
+    let post_workflow_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen_flag = Arc::clone(&post_workflow_seen);
+    let _responder = std::thread::spawn(move || {
+        while let Ok(req) = dialog_req_rx.recv() {
+            let desc = format!("{req:?}");
+            if desc.contains("Keep") && desc.contains("Discard") {
+                seen_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Intentionally leave the post-workflow Keep/Discard/Merge dialog
+                // unanswered, keeping dialog_resp_tx alive like TabRelay does.
+                let _keep = dialog_resp_tx;
+                loop {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+            match &req {
+                awman::data::dialog::DialogRequest::Custom { keys, .. } => {
+                    if let Some((key, _)) = keys.first() {
+                        let _ = dialog_resp_tx.send(awman::data::dialog::DialogResponse::Char(*key));
+                    }
+                }
+                awman::data::dialog::DialogRequest::Review(review) => {
+                    if let Some((key, _)) = review.keys.first() {
+                        let _ = dialog_resp_tx.send(awman::data::dialog::DialogResponse::Char(*key));
+                    }
+                }
+                _ => {
+                    let _ = dialog_resp_tx.send(awman::data::dialog::DialogResponse::Dismissed);
+                }
+            }
+        }
+    });
+
+    let first = tokio::time::timeout(
+        Duration::from_secs(10),
+        ExecWorkflowCommand::new(options.clone(), engines.clone(), f.session.clone())
+            .run_with_frontend(Box::new(frontend)),
+    )
+    .await
+    .expect("daemon-hosted failed workflow must not hang on a post-workflow dialog while holding the run lease");
+
+    assert!(
+        !post_workflow_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "failed named-project workflow must not emit a blocking post-workflow dialog"
+    );
+    assert!(
+        !matches!(first.as_ref().map(|o| o.exit_code), Ok(Some(0))),
+        "failed workflow must not succeed: {first:?}"
+    );
+
+    // The run lease must already be released so a second invocation is admitted
+    // while the daemon frontend/relay stays alive.
+    let naming = awman::command::commands::checkout_naming::CheckoutNameInputs::workflow(
+        None,
+        &workflow_path,
+        Default::default(),
+    );
+    let plan = ProjectWorktreePlan::new(
+        Arc::new(GitEngine::with_env(f.env.clone())),
+        &f.pin,
+        uuid::Uuid::new_v4(),
+        &naming,
+        WorkspaceAccess::ReadWrite,
+    )
+    .unwrap();
+    let worktree_root = plan.primary().unwrap().worktree_path().to_path_buf();
+    let state = WorkflowStateStore::at_git_root(
+        project_state_root(&f.env, &f.pin, &worktree_root).unwrap(),
+    )
+    .load_for_key(None, "integration")
+    .unwrap()
+    .expect("saved workflow state for worktree run");
+    assert_eq!(state.current_phase, WorkflowPhase::Done);
+    assert_eq!(state.setup_completed, expect_setup_completed);
+    assert!(state.completed_steps.is_empty());
+
+    let lease = plan.lease();
+    assert!(
+        lease.is_ok(),
+        "second invocation must be admitted after failure: {:?}",
+        lease.err()
+    );
+    drop(lease);
+
+    // Also verify a second command invocation is not refused with WorkflowRunInProgress.
+    let mut resume_options = options;
+    resume_options.on_existing_worktree = Some(ExistingWorktreeDecision::Resume);
+    let (second, _, _) = run(&s, &f, resume_options).await;
+    assert!(
+        !matches!(
+            &second,
+            Err(CommandError::ProjectUnavailable { code, .. })
+                if *code == awman::data::project::ProjectErrorCode::WorkflowRunInProgress
+        ),
+        "second invocation must not fail with WorkflowRunInProgress: {second:?}"
+    );
+    s.finish();
+}
+
+#[cfg(unix)] // named-project Git metadata mounts are Unix-only
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_failed_workflow_before_setup_completes_releases_run_lease() {
+    run_daemon_workflow_and_assert_lease_released(
+        "command::project::workflow::integration::daemon_failed_workflow_before_setup_completes_releases_run_lease",
+        1,
+        false,
+    )
+    .await;
+}
+
+#[cfg(unix)] // named-project Git metadata mounts are Unix-only
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_failed_workflow_mid_step_releases_run_lease() {
+    run_daemon_workflow_and_assert_lease_released(
+        "command::project::workflow::integration::daemon_failed_workflow_mid_step_releases_run_lease",
+        0,
+        true,
+    )
+    .await;
+}

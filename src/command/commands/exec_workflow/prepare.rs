@@ -1433,6 +1433,7 @@ impl ExecWorkflowCommand {
         let mut repository_finalization =
             crate::command::commands::worktree_lifecycle::ProjectFinalizeOutcome::default();
         let paused = matches!(engine_result, Ok(WorkflowOutcome::Paused));
+        let skip_primary_finalize = had_error && project_worktrees.is_some();
         if let Some(set) = project_worktrees
             .as_ref()
             .filter(|_| !cleaned_up && !paused)
@@ -1461,56 +1462,65 @@ impl ExecWorkflowCommand {
             .as_ref()
             .filter(|_| !cleaned_up && !paused)
         {
-            let result = match frontend
-                .finalize_worktree(lifecycle, had_error, finalize_policy)
-                .await
-            {
-                Ok(FinalizeOutcome::Done) => Ok(()),
-                Ok(FinalizeOutcome::MergeFixRequested(failure)) => {
-                    // The frontend lock is released here: the agent reports
-                    // through the same frontend (see `finalize_worktree`).
-                    // A named project's plan mounts the run worktrees, not the
-                    // parent checkout holding the merge, so no merge-fix agent is
-                    // launched there: the worktree is kept for the user.
-                    // Say so instead of silently ignoring the accepted repair
-                    // (behaviour review F18).
-                    if project_plan.is_some() {
-                        frontend.with(|frontend| {
-                        frontend.write_message(UserMessage {
-                            level: MessageLevel::Warning,
-                            text: format!(
-                                "the merge-fix agent is not available in a project; resolve the conflict in the kept worktree {} and merge it yourself",
-                                lifecycle.worktree_path().display()
-                            ),
-                        });
-                    });
-                    }
-                    let agent_ran = project_plan.is_none()
-                        && run_merge_fix_agent(
-                            &mut engine,
-                            flags,
-                            merge_fix_invoker.as_ref(),
-                            &failure,
-                            merge_fix_work_item.as_ref(),
-                            &frontend,
-                        )
-                        .await;
-                    frontend
-                        .complete_merge_after_fix(lifecycle, &failure, agent_ran)
-                        .await
-                }
-                Err(e) => Err(e),
-            };
-            if let Err(e) = result {
+            if skip_primary_finalize {
+                // Keep a failed, aborted or cancelled named-project run's
+                // primary worktree without waiting on a post-workflow dialog,
+                // so a daemon-hosted run drops ProjectRunLease immediately.
                 frontend.with(|frontend| {
-                    frontend.write_message(UserMessage {
-                        level: MessageLevel::Error,
-                        text: format!("exec workflow: worktree finalize failed: {e}"),
-                    })
+                    frontend.report_worktree_kept(lifecycle.worktree_path(), lifecycle.branch())
                 });
-                return Err(e);
+            } else {
+                let result = match frontend
+                    .finalize_worktree(lifecycle, had_error, finalize_policy)
+                    .await
+                {
+                    Ok(FinalizeOutcome::Done) => Ok(()),
+                    Ok(FinalizeOutcome::MergeFixRequested(failure)) => {
+                        // The frontend lock is released here: the agent reports
+                        // through the same frontend (see `finalize_worktree`).
+                        // A named project's plan mounts the run worktrees, not the
+                        // parent checkout holding the merge, so no merge-fix agent is
+                        // launched there: the worktree is kept for the user.
+                        // Say so instead of silently ignoring the accepted repair
+                        // (behaviour review F18).
+                        if project_plan.is_some() {
+                            frontend.with(|frontend| {
+                            frontend.write_message(UserMessage {
+                                level: MessageLevel::Warning,
+                                text: format!(
+                                    "the merge-fix agent is not available in a project; resolve the conflict in the kept worktree {} and merge it yourself",
+                                    lifecycle.worktree_path().display()
+                                ),
+                            });
+                        });
+                        }
+                        let agent_ran = project_plan.is_none()
+                            && run_merge_fix_agent(
+                                &mut engine,
+                                flags,
+                                merge_fix_invoker.as_ref(),
+                                &failure,
+                                merge_fix_work_item.as_ref(),
+                                &frontend,
+                            )
+                            .await;
+                        frontend
+                            .complete_merge_after_fix(lifecycle, &failure, agent_ran)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = result {
+                    frontend.with(|frontend| {
+                        frontend.write_message(UserMessage {
+                            level: MessageLevel::Error,
+                            text: format!("exec workflow: worktree finalize failed: {e}"),
+                        })
+                    });
+                    return Err(e);
+                }
+                frontend.replay_queued();
             }
-            frontend.replay_queued();
         }
 
         if let Some(plan) = &project_plan {
