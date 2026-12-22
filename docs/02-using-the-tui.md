@@ -193,7 +193,9 @@ A session that uses the [ACP launch mode](03-agent-sessions.md#acp-launch-mode) 
 
 A workflow step's name follows the label: `— implement` in a maximized window, `[implement]` on a minimized bar. A setup or teardown window is titled with its phase and step description instead of an agent name, for example `🔒 [setup] Install dependencies (containerized)`.
 
-Each workflow step, retry and dynamic-workflow leader or repair run gets the title of the agent and runtime it was actually launched with. An attached window (`awman attach`, `awman squad attach`) shows the target's agent (or, for a workflow setup or teardown step, that step's title) and runtime, whatever your own configuration says. Attaching replaces the window the command opened with the target's window; no empty placeholder window stays behind.
+During a [dynamic workflow](06-dynamic-workflows.md), the window and tab show `leader` while the agent designs the workflow, then `leader-repair-1`, `leader-repair-2`, and so on if it needs to correct the plan. Each attempt has its own status. Once the workflow starts, the tab shows the current step and its position in the workflow.
+
+An attached window (`awman attach`, `awman squad attach`) shows the target's agent (or, for a workflow setup or teardown step, that step's title) and runtime, whatever your own configuration says. Attaching replaces the window the command opened with the target's window; no empty placeholder window stays behind.
 
 When awman does not know which agent a window runs, it is titled `agent`; when it does not know the runtime, there is no isolation label. You can see this with a launch reported by an older awman daemon.
 
@@ -547,9 +549,10 @@ The tab bar shows each tab's project name, current or last command, and an arrow
 | *(none)* | Idle. | Green |
 | *(none)* | No status report. | Usual tab colour |
 
-These indicators also appear for agents launched by `new spec`, `new workflow`
-and `new skill`, and by `edit spec|workflow|skill|agent`,
-including specs stored in a remote tracker.
+These indicators also appear when dynamic workflow leaders or agents creating
+or editing specs, workflows, skills and agent definitions report their status.
+When an agent repairs a failed step or merge, the tab and window show its
+reports even with yolo off.
 
 A yolo countdown overrides these tab colours; container windows keep their
 status colour. A reporting agent is never marked
@@ -703,7 +706,9 @@ Creating a project never moves your existing tabs.
 
 ### The project strip
 
-The strip is always shown down the left side. Its top centers `awman` beside the tab bar; project squares start beside the execution window. **Default** is always first. Each project is a rounded square with a centered single initial, even when projects share the same initial. Press **Ctrl+P** to see their full names. **Squad** is pinned as the last entry, shown as `S` when compact and `Squad` when expanded, and it stays at the bottom of the strip however many projects you have.
+The project strip is always visible on the left. Its top centers `awman` beside the tab bar. Project squares start beside the execution window. **Default** comes first and groups tabs that don't belong to a named project. Each square shows a single initial, even when projects share the same initial. **Squad** stays pinned at the bottom, shown as `S` when compact and `Squad` when expanded.
+
+Press **Ctrl+P** to see full project names. The bar above the command box shows the **Ctrl+P** hint only when the tab is idle. You can still use **Ctrl+P** while a command runs.
 
 - Cyan marks the active project (or Squad, when Squad is selected).
 - `!` means a tab in that project is stuck or waiting for an answer, or the project itself cannot be used right now.

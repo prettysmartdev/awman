@@ -22,9 +22,9 @@ use awman::data::workflow_state::PhaseKind;
 use awman::engine::agent_runtime::frontend::{AgentFrontend, AgentIo, AgentStatus};
 use awman::engine::workflow::frontend::WorkflowFrontend;
 
-struct Harness {
-    frontend: InstanceCommandFrontend,
-    feeds: TabCommandFeeds,
+pub(super) struct Harness {
+    pub(super) frontend: InstanceCommandFrontend,
+    pub(super) feeds: TabCommandFeeds,
     // Keep the dialog ends alive for the frontend's lifetime.
     _dialogs: (
         std::sync::mpsc::Receiver<awman::data::dialog::DialogRequest>,
@@ -33,7 +33,7 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(command: &str) -> Self {
+    pub(super) fn new(command: &str) -> Self {
         let feeds = TabCommandFeeds::new();
         let (requests, requests_rx) = std::sync::mpsc::channel();
         let (responses, responses_rx) = std::sync::mpsc::channel();

@@ -266,7 +266,7 @@ impl WorkflowEngine {
 
     /// Advance exactly one step, reporting status through the frontend.
     pub async fn step_once(&mut self) -> Result<StepOutcome, EngineError> {
-        let step_name = self.launch_step().await?;
+        let (step_name, _) = self.launch_step().await?;
         let exit = {
             let exec = self
                 .active_steps
@@ -282,7 +282,9 @@ impl WorkflowEngine {
         self.finalize_step(&step_name, exit)
     }
 
-    pub(super) async fn launch_step(&mut self) -> Result<String, EngineError> {
+    pub(super) async fn launch_step(
+        &mut self,
+    ) -> Result<(String, tokio::sync::broadcast::Receiver<StuckEvent>), EngineError> {
         let ready = self.state.next_ready(&self.dag);
         let step_name = ready
             .first()
@@ -319,6 +321,7 @@ impl WorkflowEngine {
             model: resolved_model,
         } = launch;
 
+        let events = frontend::watch_sequential_agent(self.frontend.as_mut(), &execution);
         let container_name = execution.handle().name.clone();
         let handle = execution.handle().clone();
         let output_tail = execution.output_tail();
@@ -347,7 +350,7 @@ impl WorkflowEngine {
         self.current_step_name = Some(step.name.clone());
         self.current_step_agent = Some(resolved_agent);
         self.current_step_model = resolved_model;
-        Ok(step.name)
+        Ok((step.name, events))
     }
 
     pub(super) fn finalize_step(
@@ -427,18 +430,9 @@ impl WorkflowEngine {
     pub(super) async fn step_once_interruptible(
         &mut self,
     ) -> Result<InterruptibleStepResult, EngineError> {
-        let step_name = self.launch_step().await?;
-
+        let (step_name, events) = self.launch_step().await?;
+        let mut stuck_rx = Some(events);
         let cancel_handle = self.focused_execution().and_then(|e| e.cancel_handle());
-
-        // Subscribe to stuck/unstuck events from the container's io_bridge.
-        let mut stuck_rx = self.focused_execution().map(|e| e.subscribe_stuck());
-
-        // Publish the stuck sender to the frontend (TUI uses it for tab coloring).
-        if let Some(exec) = self.focused_execution() {
-            self.frontend
-                .attach_engine(EngineHandles::stuck(exec.stuck_sender()));
-        }
 
         let mut exec = self
             .take_focused_execution()

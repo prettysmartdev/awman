@@ -1172,7 +1172,7 @@ async fn continue_in_current_container_refuses_a_workspace_access_change() {
             },
         )
         .unwrap();
-        assert_eq!(engine.launch_step().await.unwrap(), "build");
+        assert_eq!(engine.launch_step().await.unwrap().0, "build");
         engine.state.set_status("build", StepState::Succeeded);
         let actions = engine.compute_available_actions().unwrap();
         assert_eq!(actions.can_continue_in_current_container, expect_offered);
@@ -2250,6 +2250,12 @@ impl UserMessageSink for PhaseOrderFrontend {
 }
 
 impl WorkflowFrontend for PhaseOrderFrontend {
+    fn attach_engine(&mut self, handles: EngineHandles) {
+        if handles.stuck.is_some() {
+            assert!(handles.step.is_none());
+            self.events.lock().unwrap().push("agent-status".into());
+        }
+    }
     fn show_workflow_control_board(
         &mut self,
         _: &WorkflowState,
@@ -2399,11 +2405,13 @@ async fn teardown_remediation_hands_the_window_over_in_event_order() {
         "attempt-failed:3".into(),
         "fixing:1".into(),
         "launch:__on_failure__".into(),
+        "agent-status".into(),
         "exited:0".into(),
         format!("started:{shell}"),
         "attempt-failed:4".into(),
         "fixing:2".into(),
         "launch:__on_failure__".into(),
+        "agent-status".into(),
         "exited:0".into(),
         format!("started:{shell}"),
         format!("completed:{shell}"),

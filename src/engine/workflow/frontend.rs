@@ -393,6 +393,18 @@ impl EngineHandles {
     }
 }
 
+/// Give the workflow driver and the window independent subscriptions to the
+/// same launch. Subscribe first: the frontend may send events during attachment.
+/// A driver without countdowns can drop its receiver without silencing the UI.
+pub(crate) fn watch_sequential_agent(
+    frontend: &mut dyn WorkflowFrontend,
+    execution: &crate::engine::agent_runtime::AgentExecution,
+) -> broadcast::Receiver<StuckEvent> {
+    let events = execution.subscribe_stuck();
+    frontend.attach_engine(EngineHandles::stuck(execution.stuck_sender()));
+    events
+}
+
 /// Forward a shared, mutex-guarded frontend to the frontend it wraps.
 ///
 /// Layer 2 shares one frontend between the workflow engine and its execution
