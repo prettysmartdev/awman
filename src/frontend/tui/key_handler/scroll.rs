@@ -12,7 +12,7 @@ pub(super) fn handle(app: &mut App, action: Action, ctx: FocusContext) {
             if ctx == FocusContext::Dialog {
                 dialog_router::handle_dialog_scroll(app, -1);
             } else if ctx == FocusContext::SquadList {
-                if let Some(state) = app.active_tab_mut().squad.as_mut() {
+                if let Some(state) = app.active_dashboard_mut() {
                     state.move_selection(-1);
                 }
             } else {
@@ -24,7 +24,7 @@ pub(super) fn handle(app: &mut App, action: Action, ctx: FocusContext) {
             if ctx == FocusContext::Dialog {
                 dialog_router::handle_dialog_scroll(app, 1);
             } else if ctx == FocusContext::SquadList {
-                if let Some(state) = app.active_tab_mut().squad.as_mut() {
+                if let Some(state) = app.active_dashboard_mut() {
                     state.move_selection(1);
                 }
             } else {

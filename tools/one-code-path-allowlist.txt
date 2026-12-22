@@ -1,0 +1,293 @@
+# WI 0180. Exact reviewed source occurrences, including repeats.
+# First column identifies the corresponding decision. See the work item handoff.
+# A1 dashboard wire spelling; A3 legacy health shape; A4 resident owner and index.
+# A7 neutral index projection; A8 dashboard/sidebar and command entry points.
+# A9 test fixtures; A10 task selector; A11 existing network feature admission.
+A2|src/data/config/flags.rs|#[serde(default, alias = "squad_task_prerequisites")]
+A10|src/command/commands/attach.rs|crate::command::commands::squad::run_resolver::TaskRunResolver::shared(
+A11|src/command/terminals/policy.rs|TerminalOwner::Run(_) => self.network_serves(viewer, FeatureName::Squad),
+A1|src/data/frontend_protocol.rs|#[serde(alias = "squad")]
+A3|src/command/instance/host.rs|InstanceSnapshot, InstanceSummary, PendingDialog, SquadHealthWire, TabSnapshot,
+A3|src/command/instance/host.rs|squad_health: SquadHealthWire::Unknown,
+A3|src/command/instance/remote.rs|InstanceDelta::SquadHealth(_) => {}
+A3|src/command/instance/remote.rs|| InstanceDelta::SquadHealth(_)
+A3|src/command/instance/remote.rs|| InstanceDelta::SquadHealth(_)
+A3|src/data/instance_snapshot.rs|SquadHealth(SquadHealthWire),
+A3|src/data/instance_snapshot.rs|pub enum SquadHealthWire {
+A3|src/data/instance_snapshot.rs|pub squad_health: SquadHealthWire,
+A3|src/data/instance_snapshot.rs|| Self::SquadHealth(_)
+A4|src/command/instance/host.rs|#[path = "squad_tab_set.rs"]
+A4|src/command/instance/host.rs|pub mod squad_tab_set;
+A4|src/command/instance/host.rs|resident: Option<squad_tab_set::ResidentTabs>,
+A4|src/command/instance/host.rs|snapshot.squad = None;
+A4|src/command/instance/host.rs|squad: state.resident.as_ref().map(|s| s.wire.clone()),
+A4|src/command/instance/host.rs|squad: state.resident.as_ref().map(|tabs| tabs.wire.clone()),
+A4|src/command/instance/mod.rs|pub use host::squad_tab_set;
+A4|src/data/instance_snapshot.rs|SquadTabSet(SquadTabSetWire),
+A4|src/data/instance_snapshot.rs|let set = InstanceDelta::SquadTabSet(SquadTabSetWire {
+A4|src/data/instance_snapshot.rs|mod squad_wire_tests {
+A4|src/data/instance_snapshot.rs|pub squad: Option<SquadTabSetWire>,
+A4|src/data/instance_snapshot.rs|pub squad: Option<crate::data::squad_tabs::SquadTabSetWire>,
+A4|src/data/instance_snapshot.rs|runs: vec![SquadRunTab {
+A4|src/data/instance_snapshot.rs|squad_tabs::SquadTabSetWire,
+A4|src/data/instance_snapshot.rs|use crate::data::squad_tabs::{SquadRunTab, SquadTabSetWire};
+A4|src/data/instance_snapshot.rs|| Self::SquadTabSet(_)
+A7|src/command/instance/remote.rs|InstanceDelta::SquadTabSet(index) => state.tab_order = Some(engine_tab_order(&index)),
+A7|src/command/instance/remote.rs|fn engine_tab_order(index: &crate::data::squad_tabs::SquadTabSetWire) -> EngineTabOrder {
+A7|src/command/instance/remote.rs|state.tab_order = snapshot.squad.as_ref().map(engine_tab_order);
+A7|src/command/instance/remote.rs|| InstanceDelta::SquadTabSet(_)
+A7|src/command/instance/remote.rs|| InstanceDelta::SquadTabSet(_)
+A8|src/command/dispatch/frontend_action.rs|CancelSquadRun,
+A8|src/command/dispatch/frontend_action.rs|EditSquadTask,
+A8|src/command/dispatch/frontend_action.rs|FrontendAction::CancelSquadRun => ActionSpec {
+A8|src/command/dispatch/frontend_action.rs|FrontendAction::EditSquadTask => ActionSpec {
+A8|src/command/dispatch/frontend_action.rs|FrontendAction::NewSquadTask => ActionSpec {
+A8|src/command/dispatch/frontend_action.rs|FrontendAction::PauseSquadTask => ActionSpec {
+A8|src/command/dispatch/frontend_action.rs|FrontendAction::RemoveSquadTask => ActionSpec {
+A8|src/command/dispatch/frontend_action.rs|FrontendAction::ResumeSquadTask => ActionSpec {
+A8|src/command/dispatch/frontend_action.rs|FrontendAction::TriggerSquadTask => ActionSpec {
+A8|src/command/dispatch/frontend_action.rs|NewSquadTask,
+A8|src/command/dispatch/frontend_action.rs|PauseSquadTask,
+A8|src/command/dispatch/frontend_action.rs|RemoveSquadTask,
+A8|src/command/dispatch/frontend_action.rs|ResumeSquadTask,
+A8|src/command/dispatch/frontend_action.rs|TriggerSquadTask,
+A8|src/command/dispatch/frontend_action.rs|path: &["squad", "add"],
+A8|src/command/dispatch/frontend_action.rs|path: &["squad", "cancel"],
+A8|src/command/dispatch/frontend_action.rs|path: &["squad", "edit"],
+A8|src/command/dispatch/frontend_action.rs|path: &["squad", "pause"],
+A8|src/command/dispatch/frontend_action.rs|path: &["squad", "remove"],
+A8|src/command/dispatch/frontend_action.rs|path: &["squad", "resume"],
+A8|src/command/dispatch/frontend_action.rs|path: &["squad", "trigger"],
+A8|src/command/dispatch/resolved.rs|)) as Box<dyn TaskGateway>
+A8|src/command/dispatch/resolved.rs|Box::new(crate::command::commands::squad::gateway::SharedTaskGateway(
+A8|src/command/dispatch/resolved.rs|pub fn boxed_gateway(&self) -> Option<Box<dyn TaskGateway>> {
+A8|src/command/dispatch/resolved.rs|pub gateway: Option<Arc<dyn TaskGateway>>,
+A8|src/command/dispatch/resolved.rs|use crate::command::commands::squad::gateway::TaskGateway;
+A8|src/command/instance/backend.rs|fn set_squad_gateway(&self, gateway: std::sync::Arc<dyn TaskGateway>);
+A8|src/command/instance/backend.rs|fn squad_admission(&self) -> Result<(), SquadStartError>;
+A8|src/command/instance/backend.rs|fn squad_daemon_is_running(&self) -> Result<bool, CommandError>;
+A8|src/command/instance/backend.rs|fn squad_enabled_in_config(&self) -> Result<bool, CommandError>;
+A8|src/command/instance/backend.rs|fn start_squad_gateway(&self) -> std::sync::mpsc::Receiver<SquadStartupResult>;
+A8|src/command/instance/backend.rs|use crate::command::commands::squad::gateway::TaskGateway;
+A8|src/command/instance/backend.rs|use crate::command::commands::squad::supervisor::{SquadStartError, SquadStartupResult};
+A8|src/command/instance/local.rs|fn set_squad_gateway(&self, gateway: Arc<dyn TaskGateway>) {
+A8|src/command/instance/local.rs|fn squad_admission(&self) -> Result<(), SquadStartError> {
+A8|src/command/instance/local.rs|fn squad_daemon_is_running(&self) -> Result<bool, CommandError> {
+A8|src/command/instance/local.rs|fn squad_enabled_in_config(&self) -> Result<bool, CommandError> {
+A8|src/command/instance/local.rs|fn start_squad_gateway(&self) -> std::sync::mpsc::Receiver<SquadStartupResult> {
+A8|src/command/instance/local.rs|self.instance.set_squad_gateway(gateway);
+A8|src/command/instance/local.rs|self.instance.squad_admission()
+A8|src/command/instance/local.rs|self.instance.squad_daemon_is_running()
+A8|src/command/instance/local.rs|self.instance.squad_enabled_in_config()
+A8|src/command/instance/local.rs|self.instance.start_squad_gateway()
+A8|src/command/instance/local.rs|use crate::command::commands::squad::gateway::TaskGateway;
+A8|src/command/instance/local.rs|use crate::command::commands::squad::supervisor::{SquadStartError, SquadStartupResult};
+A8|src/command/instance/mod.rs|DaemonResolver, SquadStartError, SquadStartupResult,
+A8|src/command/instance/mod.rs|DaemonResolver::from_env(&(self.env)())?.squad_enabled_in_config()
+A8|src/command/instance/mod.rs|if let Ok(mut slot) = self.squad_gateway.lock() {
+A8|src/command/instance/mod.rs|if let Some(gateway) = self.squad_gateway() {
+A8|src/command/instance/mod.rs|pub fn set_squad_gateway(&self, gateway: Arc<dyn TaskGateway>) {
+A8|src/command/instance/mod.rs|pub fn squad_admission(&self) -> Result<(), SquadStartError> {
+A8|src/command/instance/mod.rs|pub fn squad_daemon_is_running(&self) -> Result<bool, CommandError> {
+A8|src/command/instance/mod.rs|pub fn squad_enabled_in_config(&self) -> Result<bool, CommandError> {
+A8|src/command/instance/mod.rs|pub fn squad_gateway(&self) -> Option<Arc<dyn TaskGateway>> {
+A8|src/command/instance/mod.rs|pub fn start_squad_gateway(&self) -> std::sync::mpsc::Receiver<SquadStartupResult> {
+A8|src/command/instance/mod.rs|self.squad_gateway.lock().ok().and_then(|slot| slot.clone())
+A8|src/command/instance/mod.rs|squad_gateway: Mutex::new(None),
+A8|src/command/instance/mod.rs|squad_gateway: Mutex<Option<Arc<dyn TaskGateway>>>,
+A8|src/command/instance/mod.rs|use crate::command::commands::squad::gateway::TaskGateway;
+A8|src/command/instance/mod.rs|use crate::command::commands::squad::supervisor::{
+A8|src/command/instance/per_command/mod.rs|mod squad;
+A8|src/command/instance/projects.rs|squad: Default::default(),
+A8|src/command/instance/remote.rs|.map_err(|e| SquadStartError::Other(e.to_string()))
+A8|src/command/instance/remote.rs|crate::command::commands::squad::supervisor::SquadStartup {
+A8|src/command/instance/remote.rs|fn set_squad_gateway(&self, _gateway: Arc<dyn TaskGateway>) {}
+A8|src/command/instance/remote.rs|fn squad_admission(&self) -> Result<(), SquadStartError> {
+A8|src/command/instance/remote.rs|fn squad_daemon_is_running(&self) -> Result<bool, CommandError> {
+A8|src/command/instance/remote.rs|fn squad_enabled_in_config(&self) -> Result<bool, CommandError> {
+A8|src/command/instance/remote.rs|fn start_squad_gateway(&self) -> std::sync::mpsc::Receiver<SquadStartupResult> {
+A8|src/command/instance/remote.rs|let gateway = crate::command::commands::squad::client::DaemonSquadClient::new(
+A8|src/command/instance/remote.rs|use crate::command::commands::squad::gateway::TaskGateway;
+A8|src/command/instance/remote.rs|use crate::command::commands::squad::supervisor::{SquadStartError, SquadStartupResult};
+A8|src/data/instance_snapshot.rs|"The Squad dashboard cannot be closed."
+A8|src/data/instance_snapshot.rs|Squad,
+A8|src/data/instance_snapshot.rs|StripTarget::Squad
+A8|src/data/instance_snapshot.rs|assert!(!StripTarget::Squad.in_ctrl_p_cycle());
+A8|src/data/instance_snapshot.rs|assert!(!StripTarget::Squad.manageable());
+A8|src/data/instance_snapshot.rs|assert_eq!(parsed.squad, SquadEntry::default());
+A8|src/data/instance_snapshot.rs|assert_eq!(projection.squad.status, SquadEntryStatus::Unknown);
+A8|src/data/instance_snapshot.rs|fn dashboard_kind_accepts_the_old_squad_spelling() {
+A8|src/data/instance_snapshot.rs|fn projection_without_squad_parses_and_squad_round_trips() {
+A8|src/data/instance_snapshot.rs|fn squad_entry_is_outside_entries_and_has_no_management_actions() {
+A8|src/data/instance_snapshot.rs|json.as_object_mut().unwrap().remove("squad");
+A8|src/data/instance_snapshot.rs|let kind: TabKindWire = serde_json::from_str("\"squad\"").unwrap();
+A8|src/data/instance_snapshot.rs|let refused = tab_close_rule(&tab(false, Some("The Squad dashboard cannot be closed.")));
+A8|src/data/instance_snapshot.rs|pub enum SquadEntryStatus {
+A8|src/data/instance_snapshot.rs|pub squad: SquadEntry,
+A8|src/data/instance_snapshot.rs|pub status: SquadEntryStatus,
+A8|src/data/instance_snapshot.rs|pub struct SquadEntry {
+A8|src/data/instance_snapshot.rs|squad: SquadEntry {
+A8|src/data/instance_snapshot.rs|squad: SquadEntry::default(),
+A8|src/data/instance_snapshot.rs|status: SquadEntryStatus::Disconnected {
+A8|src/data/instance_snapshot.rs|targets.push(StripTarget::Squad);
+A8|src/frontend/tui/app.rs|.is_some_and(|tab| self.is_dashboard(tab))
+A8|src/frontend/tui/app.rs|if let (Some(Dialog::SquadTaskDetail(detail)), Some(snapshot)) =
+A8|src/frontend/tui/app.rs|if let (Some(Dialog::SquadTaskHistory(history)), Some(snapshot)) =
+A8|src/frontend/tui/app.rs|if matches!(self.active_dialog, Some(Dialog::SquadTaskDetail(_))) {
+A8|src/frontend/tui/app.rs|if matches!(self.active_dialog, Some(Dialog::SquadTaskHistory(_))) {
+A8|src/frontend/tui/app.rs|pub squad: crate::frontend::tui::squad_project::SquadProject,
+A8|src/frontend/tui/app.rs|self.tick_squad_project();
+A8|src/frontend/tui/app.rs|squad: Default::default(),
+A8|src/frontend/tui/dialog_router.rs|FrontendAction::PauseSquadTask,
+A8|src/frontend/tui/dialog_router.rs|FrontendAction::ResumeSquadTask,
+A8|src/frontend/tui/dialog_router.rs|FrontendAction::TriggerSquadTask,
+A8|src/frontend/tui/dialog_router.rs|Some(Dialog::SquadActionConfirm {
+A8|src/frontend/tui/dialog_router.rs|Some(Dialog::SquadRemoveConfirm { task_id, .. }) => {
+A8|src/frontend/tui/dialog_router.rs|Some(Dialog::SquadStartConfirm { .. }) => match c {
+A8|src/frontend/tui/dialog_router.rs|Some(Dialog::SquadTaskDetail(state)) => {
+A8|src/frontend/tui/dialog_router.rs|Some(Dialog::SquadTaskHistory(_))
+A8|src/frontend/tui/dialog_router.rs|Some(Dialog::SquadTaskHistory(_)) => open_squad_run_detail(app),
+A8|src/frontend/tui/dialog_router.rs|Some(Dialog::SquadTaskHistory(state)) => {
+A8|src/frontend/tui/dialog_router.rs|app.active_dialog = Some(Dialog::SquadRemoveConfirm {
+A8|src/frontend/tui/dialog_router.rs|app.mutate_dashboard_task(task_id, FrontendAction::RemoveSquadTask);
+A8|src/frontend/tui/dialog_router.rs|app.start_squad_daemon();
+A8|src/frontend/tui/dialog_router.rs|app.decline_squad_start();
+A8|src/frontend/tui/dialog_router.rs|app.decline_squad_start();
+A8|src/frontend/tui/dialog_router.rs|if matches!(app.active_dialog, Some(Dialog::SquadStartConfirm { .. })) {
+A8|src/frontend/tui/dialog_router.rs|apply_squad_confirm(app, action, task_id, run_id, Some(decision));
+A8|src/frontend/tui/dialog_router.rs|apply_squad_confirm(app, action, task_id, run_id, decision);
+A8|src/frontend/tui/dialog_router.rs|if let Some(Dialog::SquadActionConfirm {
+A8|src/frontend/tui/dialog_router.rs|key_handler::squad::open_squad_history(app, &task, true);
+A8|src/frontend/tui/dialog_router.rs|key_handler::squad::squad_cancel_action(app, &task);
+A8|src/frontend/tui/dialog_router.rs|key_handler::squad::squad_edit_task(app, &task.id);
+A8|src/frontend/tui/dialog_router.rs|key_handler::squad::squad_task_action(
+A8|src/frontend/tui/dialog_router.rs|key_handler::squad::squad_task_action(
+A8|src/frontend/tui/dialog_router.rs|key_handler::squad::squad_task_action(
+A8|src/frontend/tui/dialog_router.rs|use super::key_handler::squad::{apply_squad_confirm, open_squad_run_detail};
+A8|src/frontend/tui/dialogs/mod.rs|SquadActionConfirm {
+A8|src/frontend/tui/dialogs/mod.rs|SquadRemoveConfirm {
+A8|src/frontend/tui/dialogs/mod.rs|SquadStartConfirm {
+A8|src/frontend/tui/dialogs/mod.rs|SquadTaskDetail(SquadDetailState),
+A8|src/frontend/tui/dialogs/mod.rs|SquadTaskHistory(SquadHistoryState),
+A8|src/frontend/tui/dialogs/mod.rs|prompt: Prompt<SquadConfirmDecision>,
+A8|src/frontend/tui/dialogs/mod.rs|pub run_detail: Option<SquadRunDetailState>,
+A8|src/frontend/tui/dialogs/mod.rs|pub struct SquadDetailState {
+A8|src/frontend/tui/dialogs/mod.rs|pub struct SquadHistoryState {
+A8|src/frontend/tui/dialogs/mod.rs|pub struct SquadRunDetailState {
+A8|src/frontend/tui/dialogs/mod.rs|use crate::command::commands::squad::commands::SquadConfirmDecision;
+A8|src/frontend/tui/key_handler.rs|Action::OpenNewTabDialog if app.active_dialog.is_none() && app.squad_selected() => {
+A8|src/frontend/tui/key_handler.rs|Action::SquadShowDetail
+A8|src/frontend/tui/key_handler.rs|FocusContext::SquadList
+A8|src/frontend/tui/key_handler.rs|if let Some(Dialog::SquadTaskHistory(history)) = &mut app.active_dialog {
+A8|src/frontend/tui/key_handler.rs|if matches!(app.active_dialog, Some(Dialog::SquadTaskHistory(_))) {
+A8|src/frontend/tui/key_handler.rs|pub(super) mod squad;
+A8|src/frontend/tui/key_handler.rs|squad::new_task(app)
+A8|src/frontend/tui/key_handler.rs|| Action::SquadCancel
+A8|src/frontend/tui/key_handler.rs|| Action::SquadDelete
+A8|src/frontend/tui/key_handler.rs|| Action::SquadEdit
+A8|src/frontend/tui/key_handler.rs|| Action::SquadMoveLeft
+A8|src/frontend/tui/key_handler.rs|| Action::SquadMoveRight => squad::handle(app, action),
+A8|src/frontend/tui/key_handler.rs|| Action::SquadNew
+A8|src/frontend/tui/key_handler.rs|| Action::SquadPause
+A8|src/frontend/tui/key_handler.rs|| Action::SquadResume
+A8|src/frontend/tui/key_handler.rs|| Action::SquadShowHistory
+A8|src/frontend/tui/key_handler.rs|| Action::SquadTrigger
+A8|src/frontend/tui/key_handler/dialog.rs|if !(from_detail && squad::reopen_squad_detail(app, &task_id)) {
+A8|src/frontend/tui/key_handler/dialog.rs|if let Some(Dialog::SquadTaskHistory(state)) = &app.active_dialog {
+A8|src/frontend/tui/key_handler/dialog.rs|if let Some(Dialog::SquadTaskHistory(state)) = &mut app.active_dialog {
+A8|src/frontend/tui/key_handler/scroll.rs|} else if ctx == FocusContext::SquadList {
+A8|src/frontend/tui/key_handler/scroll.rs|} else if ctx == FocusContext::SquadList {
+A8|src/frontend/tui/keymap.rs|FocusContext::SquadList => map_squad_list_key(key, ctrl),
+A8|src/frontend/tui/keymap.rs|FocusContext::SquadList,
+A8|src/frontend/tui/keymap.rs|KeyCode::Char('c') if !ctrl => Action::SquadCancel,
+A8|src/frontend/tui/keymap.rs|KeyCode::Char('d') if !ctrl => Action::SquadDelete,
+A8|src/frontend/tui/keymap.rs|KeyCode::Char('e') if !ctrl => Action::SquadEdit,
+A8|src/frontend/tui/keymap.rs|KeyCode::Char('h') if !ctrl => Action::SquadShowHistory,
+A8|src/frontend/tui/keymap.rs|KeyCode::Char('n') if !ctrl => Action::SquadNew,
+A8|src/frontend/tui/keymap.rs|KeyCode::Char('p') if !ctrl => Action::SquadPause,
+A8|src/frontend/tui/keymap.rs|KeyCode::Char('r') if !ctrl => Action::SquadResume,
+A8|src/frontend/tui/keymap.rs|KeyCode::Char('t') if !ctrl => Action::SquadTrigger,
+A8|src/frontend/tui/keymap.rs|KeyCode::Enter => Action::SquadShowDetail,
+A8|src/frontend/tui/keymap.rs|KeyCode::Left if !ctrl => Action::SquadMoveLeft,
+A8|src/frontend/tui/keymap.rs|KeyCode::Right if !ctrl => Action::SquadMoveRight,
+A8|src/frontend/tui/keymap.rs|SquadCancel,
+A8|src/frontend/tui/keymap.rs|SquadDelete,
+A8|src/frontend/tui/keymap.rs|SquadEdit,
+A8|src/frontend/tui/keymap.rs|SquadList,
+A8|src/frontend/tui/keymap.rs|SquadMoveLeft,
+A8|src/frontend/tui/keymap.rs|SquadMoveRight,
+A8|src/frontend/tui/keymap.rs|SquadNew,
+A8|src/frontend/tui/keymap.rs|SquadPause,
+A8|src/frontend/tui/keymap.rs|SquadResume,
+A8|src/frontend/tui/keymap.rs|SquadShowDetail,
+A8|src/frontend/tui/keymap.rs|SquadShowHistory,
+A8|src/frontend/tui/keymap.rs|SquadTrigger,
+A8|src/frontend/tui/keymap.rs|fn map_squad_list_key(key: KeyEvent, ctrl: bool) -> Action {
+A8|src/frontend/tui/mod.rs|#[path = "tabs/squad_state.rs"]
+A8|src/frontend/tui/mod.rs|(InitialTab::Normal | InitialTab::SelectSquad, false) => {
+A8|src/frontend/tui/mod.rs|.ok_or_else(|| "the daemon's squad feature is not running".to_string())?;
+A8|src/frontend/tui/mod.rs|.squad_instance_id
+A8|src/frontend/tui/mod.rs|Ok(squad_project::SquadLink { backend, gateway })
+A8|src/frontend/tui/mod.rs|SelectSquad,
+A8|src/frontend/tui/mod.rs|app.discover_squad();
+A8|src/frontend/tui/mod.rs|app.enter_squad_project(false);
+A8|src/frontend/tui/mod.rs|app.squad.set_connector(Arc::new(DaemonSquadConnector::new(
+A8|src/frontend/tui/mod.rs|app.squad.set_dashboard_backend(dashboard_backend);
+A8|src/frontend/tui/mod.rs|crate::command::commands::squad::supervisor::DaemonResolver::from_env(self.session.env())
+A8|src/frontend/tui/mod.rs|fn connect(&self) -> Result<squad_project::SquadLink, squad_project::SquadConnectError> {
+A8|src/frontend/tui/mod.rs|if select_squad {
+A8|src/frontend/tui/mod.rs|impl DaemonSquadConnector {
+A8|src/frontend/tui/mod.rs|impl squad_project::SquadConnector for DaemonSquadConnector {
+A8|src/frontend/tui/mod.rs|let select_squad = matches!(initial_tab, InitialTab::SelectSquad);
+A8|src/frontend/tui/mod.rs|let squad_session = session.clone();
+A8|src/frontend/tui/mod.rs|pub mod squad_poll;
+A8|src/frontend/tui/mod.rs|pub mod squad_project;
+A8|src/frontend/tui/mod.rs|pub mod squad_state;
+A8|src/frontend/tui/mod.rs|pub struct DaemonSquadConnector {
+A8|src/frontend/tui/mod.rs|return Err(squad_project::SquadConnectError::Disabled);
+A8|src/frontend/tui/mod.rs|squad_session,
+A8|src/frontend/tui/mod.rs|use crate::command::commands::squad::supervisor::DaemonResolver;
+A8|src/frontend/tui/mouse_handler.rs|keymap::FocusContext::Dialog | keymap::FocusContext::SquadList
+A8|src/frontend/tui/render.rs|mod squad;
+A8|src/frontend/tui/render.rs|squad::render_dashboard_hint_bar(app, chunks[4], frame);
+A8|src/frontend/tui/render.rs|squad::render_squad_body(app, chunks[1], frame);
+A8|src/frontend/tui/render/command_box.rs|let mut indicator = super::squad::indicator_spans(app, area.width);
+A8|src/frontend/tui/render/dialog/mod.rs|dialogs::Dialog::SquadActionConfirm { prompt, .. } => {
+A8|src/frontend/tui/render/dialog/mod.rs|dialogs::Dialog::SquadRemoveConfirm { name, .. } => {
+A8|src/frontend/tui/render/dialog/mod.rs|dialogs::Dialog::SquadStartConfirm {
+A8|src/frontend/tui/render/dialog/mod.rs|dialogs::Dialog::SquadTaskDetail(state) => {
+A8|src/frontend/tui/render/dialog/mod.rs|dialogs::Dialog::SquadTaskHistory(state) => {
+A8|src/frontend/tui/render/dialog/mod.rs|mod squad;
+A8|src/frontend/tui/render/dialog/mod.rs|render_squad_detail(state, area, frame);
+A8|src/frontend/tui/render/dialog/mod.rs|render_squad_history(state, area, frame);
+A8|src/frontend/tui/render/dialog/mod.rs|squad::render_action_confirm(prompt, area, frame)
+A8|src/frontend/tui/render/dialog/mod.rs|squad::render_remove_confirm(name, area, frame)
+A8|src/frontend/tui/render/dialog/mod.rs|use squad::{render_squad_detail, render_squad_history};
+A8|src/frontend/tui/render/dialog/mod.rs|} => squad::render_start_confirm(*enable_config, *start_daemon, area, frame),
+A9|src/command/commands/exec_workflow/dockerfile_preflight_contracts.rs|"squad.agentsToModels",
+A9|src/command/commands/exec_workflow/dockerfile_preflight_contracts.rs|"squad.agentsToModels",
+A9|src/command/commands/exec_workflow/dockerfile_preflight_contracts.rs|"squad.agentsToModels",
+A9|src/command/headless.rs|"row `{name}` as [api, squad, cli]"
+A8|src/command/dispatch/mod.rs|use crate::command::commands::squad::commands::{SquadCommand, SquadCommandFrontend};
+A8|src/command/dispatch/mod.rs|use crate::command::commands::squad::gateway::TaskGateway;
+A8|src/command/dispatch/mod.rs|use crate::command::commands::squad::runtime_guard::require_container_tier;
+A8|src/command/dispatch/mod.rs|use crate::command::commands::squad::supervisor::DaemonResolver;
+A8|src/command/dispatch/mod.rs|+ SquadCommandFrontend
+A8|src/command/dispatch/mod.rs|+ SquadCommandFrontend
+A8|src/command/dispatch/mod.rs|Squad(SquadCommand),
+A8|src/command/dispatch/mod.rs|squad_gateway: Option<Arc<dyn TaskGateway>>,
+A8|src/command/dispatch/mod.rs|squad_gateway: None,
+A8|src/command/dispatch/mod.rs|pub fn with_task_gateway(mut self, gateway: Arc<dyn TaskGateway>) -> Self {
+A8|src/command/dispatch/mod.rs|self.squad_gateway = Some(gateway);
+A8|src/command/dispatch/mod.rs|_ => self.squad_gateway.clone(),
+A8|src/command/dispatch/mod.rs|gateway: self.squad_gateway.clone(),
+A8|src/command/dispatch/mod.rs|if spec.gateway_need == GatewayNeed::None || self.squad_gateway.is_some() {
+A8|src/command/dispatch/mod.rs|self.squad_gateway = resolver.gateway_for(spec.gateway_need).await?;
+A8|src/command/dispatch/mod.rs|Squad => SquadCommandFrontend,
+A8|src/command/dispatch/mod.rs|pub(crate) fn parse_squad_interval(command: &[&str], raw: &str) -> Result<u64, CommandError> {
+A8|src/command/dispatch/mod.rs|pub(crate) fn parse_squad_agent_models(
+A8|src/command/dispatch/mod.rs|crate::command::commands::squad::gateway::parse_agent_models_specs(specs).map_err(|reason| {
+A8|src/command/dispatch/build.rs|use crate::command::commands::squad::commands::SquadCommand;
+A8|src/command/dispatch/build.rs|pub fn squad(ctx: &BuildContext) -> Result<BuiltCommand, CommandError> {
+A8|src/command/dispatch/build.rs|Ok(BuiltCommand::Squad(SquadCommand::from_input(ctx)?))
+A8|src/command/dispatch/build.rs|pub fn squad_attach(ctx: &BuildContext) -> Result<BuiltCommand, CommandError> {

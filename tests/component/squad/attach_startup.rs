@@ -1,12 +1,14 @@
-//! Shared task-terminal startup decisions through the production gateway interface.
+//! Task-target startup decisions: generic attach resolution (`attach::resolve`)
+//! with the Squad task resolver over the production gateway interface.
 use crate::support;
 use async_trait::async_trait;
+use awman::command::commands::attach::resolve::{
+    resolve_run_terminal, AttachEnd as TaskAttachEnd, AttachStartupPolicy,
+    RunTerminalResolution as TaskTerminalResolution, TerminalSelector, WAITING_FOR_TERMINAL,
+};
 use awman::command::commands::squad::{
-    attach::{
-        resolve_task_terminal, AttachStartupPolicy, TaskAttachEnd, TaskTerminalResolution,
-        WAITING_FOR_TERMINAL,
-    },
     gateway::{CreateTask, DaemonStatus, TaskGateway, UpdateTask},
+    run_resolver::TaskRunResolver,
 };
 use awman::command::error::CommandError;
 use awman::data::{
@@ -202,11 +204,13 @@ impl Fixture {
     ) -> Result<TaskTerminalResolution, CommandError> {
         tokio::time::timeout(
             self.budget.remaining(),
-            resolve_task_terminal(
-                self.gateway.clone(),
+            resolve_run_terminal(
+                TaskRunResolver::shared(
+                    Some(self.gateway.clone()),
+                    awman::data::config::env::EnvSnapshot::default(),
+                ),
                 "task",
-                None,
-                container,
+                TerminalSelector::new(None, container.map(str::to_owned)),
                 self.policy,
                 &self.cancel,
                 progress,

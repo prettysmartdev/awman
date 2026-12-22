@@ -365,6 +365,12 @@ pub struct TaskStore {
 }
 
 impl TaskStore {
+    /// A cheap invalidation hint for live readers. A shared database can
+    /// also invalidate us on unrelated writes. Never stall a relay on SQL.
+    pub fn change_counter(&self) -> Option<u64> {
+        self.conn.try_lock().ok().map(|conn| conn.total_changes())
+    }
+
     /// Open the shared database file and enable WAL. Opening performs no schema
     /// work: the daemon startup order is `open` → [`migrate`](Self::migrate) →
     /// `reconcile_orphaned_runs`, so the migration step is separately callable
@@ -645,7 +651,9 @@ impl TaskStore {
                     agent,
                     model,
                     encode_overlays(&overlays)?,
-                    timestamp(Utc::now()),
+                    timestamp(
+                        Utc::now().max(existing.updated_at + chrono::Duration::milliseconds(1))
+                    ),
                     name,
                     encode_prerequisites(
                         req.prerequisites
@@ -659,10 +667,20 @@ impl TaskStore {
     }
 
     pub fn set_status(&self, name: &str, status: TaskStatus) -> Result<bool, DataError> {
+        let Some(existing) = self.get(name)? else {
+            return Ok(false);
+        };
+        if existing.status == status {
+            return Ok(true);
+        }
         let conn = self.lock();
         Ok(conn.execute(
             "UPDATE squad_tasks SET status = ?1, updated_at = ?2 WHERE name = ?3",
-            params![status.as_db(), timestamp(Utc::now()), name],
+            params![
+                status.as_db(),
+                timestamp(Utc::now().max(existing.updated_at + chrono::Duration::milliseconds(1))),
+                name
+            ],
         )? > 0)
     }
 
@@ -913,6 +931,16 @@ impl TaskStore {
             runs.push(run_from_raw(row?)?);
         }
         Ok(runs)
+    }
+
+    pub fn run_status(&self, id: &RunId) -> Result<Option<RunStatus>, DataError> {
+        let value: Option<String> = self
+            .lock()
+            .query_row("SELECT status FROM squad_runs WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        value.as_deref().map(RunStatus::from_db).transpose()
     }
 
     pub fn task_name_for_run(&self, id: &RunId) -> Result<Option<String>, DataError> {

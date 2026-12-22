@@ -102,6 +102,7 @@ impl Tab {
             match rx.try_recv() {
                 Ok(Ok(outcome)) => {
                     completed = true;
+                    self.owner_view_request = outcome.workflow_owner_view();
                     let cmd_name = self.execution_phase.command_name().to_string();
                     // One exit-code policy, and it is Layer 2's
                     // (`CommandOutcome::exit_code`, F-42). The TUI used to
@@ -192,16 +193,8 @@ impl Tab {
             self.command_result_rx = None;
             // The receiver and the view are replaced together on submit.
             // An old command owns neither this receiver nor a newer generation.
-            let view = self
-                .squad
-                .as_mut()
-                .and_then(|state| state.attach_view.take());
-            if let Some(view) = view {
-                self.squad
-                    .as_ref()
-                    .unwrap()
-                    .attach_session
-                    .end_if_current(view.generation);
+            // A finished viewer clears its marker; its final status stays.
+            if self.viewer.take().is_some() {
                 let phase = self.execution_phase.clone();
                 let status = self
                     .shared

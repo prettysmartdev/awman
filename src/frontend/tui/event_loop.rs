@@ -515,6 +515,7 @@ impl HostTerminalBridge {
             mut stdout_rx,
             stdin_tx,
             resize_tx,
+            claim_tx: _,
         } = io;
 
         let open = Arc::clone(&output_open);
@@ -612,9 +613,12 @@ fn emit_input(app: &App) -> EmitInput {
                 };
                 let dialog = if index == app.active_tab {
                     match app.active_dialog.as_ref() {
-                        Some(Dialog::Loading { .. } | Dialog::WorkflowYoloCountdown(_)) | None => {
-                            None
-                        }
+                        Some(
+                            Dialog::Loading { .. }
+                            | Dialog::WorkflowYoloCountdown(_)
+                            | Dialog::TabClosing(_),
+                        )
+                        | None => None,
                         Some(Dialog::FatalError { .. }) => Some(AwmanState::CommandFailed),
                         Some(_) => Some(AwmanState::DialogWaiting),
                     }
@@ -656,13 +660,23 @@ fn emit_input(app: &App) -> EmitInput {
 
 fn handle_resize(app: &mut App, cols: u16, rows: u16) {
     let cols = cols.saturating_sub(app.project_strip_width(cols));
-    for tab in &mut app.tabs {
+    let active = app.active_tab;
+    for (index, tab) in app.tabs.iter_mut().enumerate() {
         tab.mouse_selection = None;
         if tab.container_window_state != ContainerWindowState::Hidden {
             let sidebar = git_sidebar::sidebar_width(cols, tab.git_sidebar_state);
             let left_cols = cols.saturating_sub(sidebar);
             let (inner_cols, inner_rows) = compute_container_inner_size(left_cols, rows);
             resize_slots(tab, inner_cols, inner_rows);
+            if index == active {
+                if let Some(tx) = tab
+                    .container_slots
+                    .get(tab.focused_slot_idx)
+                    .and_then(|slot| slot.container_claim_tx.as_ref())
+                {
+                    let _ = tx.send(Some((inner_cols, inner_rows)));
+                }
+            }
         }
     }
 }

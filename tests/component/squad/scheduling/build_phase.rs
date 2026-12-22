@@ -4,15 +4,13 @@
 //! leader or host agent is ever launched.
 use super::task;
 use crate::support;
-use awman::command::commands::mount_scope::MountScopeDecision;
 use awman::command::commands::squad::evaluation::{
     ImageSource, LocalTaskEvaluator, SquadBuildLogs, SquadRunFrontends,
 };
 use awman::command::commands::squad::gateway::{LocalTaskGateway, TaskGateway};
-use awman::command::commands::workflow_prerequisites::TaskPrerequisitePlan;
+use awman::command::commands::squad::task_policy::TaskPrerequisitePlan;
 use awman::command::dispatch::Engines;
 use awman::command::error::CommandError;
-use awman::command::interaction::InteractionDecision;
 use awman::data::clock::{Clock, ManualClock};
 use awman::data::config::env::EnvSnapshot;
 use awman::data::fs::task_store::{Run, RunPhase, RunStatus, TaskStore};
@@ -185,24 +183,9 @@ impl Fixture {
 
 struct NoFrontends;
 impl SquadRunFrontends for NoFrontends {
-    fn leader_frontend(
+    fn run_frontend(
         &self,
-        _: &str,
-        _: &RunId,
-        _: &Path,
-        _: &str,
-        _: MountScopeDecision,
-        _: InteractionDecision,
-    ) -> Result<Box<dyn awman::engine::agent_runtime::frontend::AgentFrontend>, CommandError> {
-        panic!("these runs end before a leader is launched")
-    }
-    fn workflow_frontend(
-        &self,
-        _: &str,
-        _: &RunId,
-        _: &Path,
-        _: MountScopeDecision,
-        _: InteractionDecision,
+        _: &awman::command::commands::squad::evaluation::SquadRunStart,
     ) -> Result<
         Box<dyn awman::command::commands::exec_workflow::ExecWorkflowCommandFrontend>,
         CommandError,

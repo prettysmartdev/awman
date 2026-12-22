@@ -2,11 +2,9 @@
 //! (`interactive`) or piped (`headless`) — is a setting of each daemon
 //! feature, overridable per command or work item where the feature allows.
 //!
-//! This is the one place the rule lives. The push admission path
-//! (`command::commands::api_server::admission`), the squad evaluation
-//! (`command::commands::squad::evaluation`) and 0143's pull worker all call
-//! [`resolve_interaction`]; frontends only build the `AgentIo` the decision
-//! asks for. `engine` has no setting: it is always interactive.
+//! The worker push admission path and pull worker call [`resolve_interaction`];
+//! frontends build the `AgentIo` the decision asks for. Engine and Squad are
+//! always interactive.
 
 use crate::data::config::daemon::{DaemonSettings, Interaction};
 
@@ -16,8 +14,6 @@ pub const INTERACTION_OVERRIDE_REFUSED: &str = "interaction_override_refused";
 /// Which feature setting governs a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InteractionSlot {
-    /// `daemon.features.squad.interaction` (default `interactive`).
-    Squad,
     /// `daemon.features.worker.push.interaction` (default `headless`).
     WorkerPush,
     /// `daemon.features.worker.pull.interaction` (default `interactive`).
@@ -28,7 +24,6 @@ impl InteractionSlot {
     /// The config key path, for messages.
     pub fn key(self) -> &'static str {
         match self {
-            Self::Squad => "daemon.features.squad.interaction",
             Self::WorkerPush => "daemon.features.worker.push.interaction",
             Self::WorkerPull => "daemon.features.worker.pull.interaction",
         }
@@ -37,7 +32,6 @@ impl InteractionSlot {
     /// The configured default and whether overrides are allowed.
     pub fn configured(self, settings: &DaemonSettings) -> (Interaction, bool) {
         match self {
-            Self::Squad => (settings.squad.interaction, settings.squad.allow_override),
             Self::WorkerPush => (
                 settings.worker.push_interaction,
                 settings.worker.push_allow_override,
@@ -164,5 +158,36 @@ pub fn requested_from_flags(
         (Some(false), None) => Some(Interaction::Headless),
         (None, Some(false)) => Some(Interaction::Interactive),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod retired_squad_setting_tests {
+    //! The retired Squad interaction settings left the worker slots alone.
+    use super::*;
+    use crate::data::config::daemon::{DaemonSettings, Interaction};
+    use crate::data::config::file::{ConfigFile, FileKind};
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn worker_push_and_pull_can_still_run_headless() {
+        let file = ConfigFile::parse(
+            &json!({"daemon": {"features": {"worker": {
+                "push": {"interaction": "headless", "allowOverride": false},
+                "pull": {"interaction": "headless", "allowOverride": false}
+            }}}})
+            .to_string(),
+            FileKind::Global,
+            Path::new("config.json"),
+        )
+        .unwrap();
+        let settings = DaemonSettings::from_merged(file.daemon.as_ref().unwrap());
+        for slot in [InteractionSlot::WorkerPush, InteractionSlot::WorkerPull] {
+            let decision = resolve_interaction(slot, None, &settings).unwrap();
+            assert_eq!(decision.interaction, Interaction::Headless);
+            assert_eq!(decision.pty_size, None);
+            assert!(resolve_interaction(slot, Some(Interaction::Interactive), &settings).is_err());
+        }
     }
 }

@@ -326,7 +326,7 @@ async fn stdio_and_acp_launches_share_reported_status_and_fallback() {
         },
     )
     .unwrap();
-    let mut tab = tabs::Tab::new_squad(session);
+    let mut tab = tabs::Tab::new_pinned(session, "fixture".into(), "pinned".into());
     for acp in [false, true] {
         for state in [
             None,

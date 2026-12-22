@@ -44,6 +44,9 @@ impl AgentFrontend for InstanceCommandFrontend {
                 self.announce_pending_launch();
                 self.container.running(container_name.clone());
             }
+            if let Some(logs) = &self.logs {
+                logs.launch.running(container_name);
+            }
         }
         self.messages.info(format!("Container: {status:?}"));
     }
@@ -90,6 +93,7 @@ impl AgentFrontend for InstanceCommandFrontend {
 ///   PTY commands like `chat` so their output renders inside the TUI's
 ///   container overlay.
 pub struct InstanceContainerProxy {
+    pub(crate) output_log: Option<crate::command::instance::run_logs::LaunchLog>,
     log: SharedStatusLog,
     container_io: Option<crate::engine::agent_runtime::frontend::AgentIo>,
     container: Option<crate::command::instance::feeds::ContainerLifecycle>,
@@ -153,6 +157,7 @@ impl InstanceContainerProxy {
 
         Self {
             log,
+            output_log: None,
             container_io: Some(io),
             container: None,
         }
@@ -168,6 +173,7 @@ impl InstanceContainerProxy {
     ) -> Self {
         Self {
             log,
+            output_log: None,
             container_io: Some(io),
             container,
         }
@@ -191,6 +197,9 @@ impl UserMessageSink for InstanceContainerProxy {
 impl AgentFrontend for InstanceContainerProxy {
     fn report_status(&mut self, status: AgentStatus) {
         if let AgentStatus::Running { ref container_name } = status {
+            if let Some(log) = &self.output_log {
+                log.running(container_name);
+            }
             if let Some(ref shared) = self.container {
                 shared.running(container_name.clone());
             }

@@ -91,6 +91,7 @@ fn execution_outcomes_preserve_nonzero_and_absent_agent_exit_codes() {
     }
     for exit in [None, Some(0), Some(1), Some(17), Some(130), Some(255)] {
         let outcome = CommandOutcome::ExecWorkflow(ExecWorkflowOutcome {
+            leader_verdict: None,
             prerequisites: None,
             workflow: "flow".into(),
             exit_code: exit,

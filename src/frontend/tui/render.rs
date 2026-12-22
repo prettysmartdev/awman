@@ -21,14 +21,14 @@ mod command_box;
 mod dialog;
 mod execution_window;
 mod project_editor;
-mod projects;
+pub(crate) mod projects;
 mod sidebar;
 mod squad;
 mod status_bar;
 mod tab_bar;
 
 /// Rows the tab bar occupies at the top of the frame.
-const TAB_BAR_HEIGHT: u16 = 3;
+pub(crate) const TAB_BAR_HEIGHT: u16 = 3;
 /// Rows the bottom chrome occupies: status bar + command box + suggestion row.
 const BOTTOM_CHROME_HEIGHT: u16 = 5;
 /// Rows the execution window keeps for itself once the Workflow Overview has
@@ -74,7 +74,12 @@ pub fn render_frame(app: &mut App, frame: &mut Frame) {
         projects::render_empty(app, content_area, frame);
         projects::render_modal(app, area, frame);
         if let Some(dialog) = &app.active_dialog {
-            dialog::render_dialog(dialog, content_area, frame);
+            dialog::render_dialog_in_view(
+                dialog,
+                content_area,
+                frame,
+                super::viewer::viewer_mode(app),
+            );
         }
         return;
     }
@@ -188,12 +193,11 @@ pub fn render_frame(app: &mut App, frame: &mut Frame) {
     .split(main_area);
 
     tab_bar::render_tab_bar(app, chunks[0], frame);
-    // WI 0102: the squad tab replaces the execution-window body with the
-    // task list. While an attach session owns the tab's slots the normal
-    // execution/container rendering applies unchanged, which is what makes
-    // attach reproduce the `exec workflow --dynamic` UX with no renderer
-    // changes (see WI 0102 §0.3).
-    if app.squad_grid_active() {
+    // WI 0102: the Squad dashboard replaces the execution-window body with
+    // its task grid. Every other tab, Squad task tabs included, renders
+    // through the ordinary execution/container code.
+    let dashboard = app.dashboard_active();
+    if dashboard {
         squad::render_squad_body(app, chunks[1], frame);
     } else {
         execution_window::render_execution_window(app, chunks[1], frame);
@@ -207,7 +211,7 @@ pub fn render_frame(app: &mut App, frame: &mut Frame) {
         }
     }
 
-    // A squad attach may observe another invocation without spawning a new
+    // A viewer may observe another invocation without spawning a new
     // command on this tab. Give that run a fresh horizontal viewport.
     let invocation_id = workflow_snapshot.invocation_id;
     if let Some(id) = invocation_id {
@@ -258,7 +262,11 @@ pub fn render_frame(app: &mut App, frame: &mut Frame) {
         tab.last_overview_hlayout = None;
     }
 
-    status_bar::render_status_bar(app, chunks[4], frame, sidebar_area.is_some());
+    if dashboard {
+        squad::render_dashboard_hint_bar(app, chunks[4], frame);
+    } else {
+        status_bar::render_status_bar(app, chunks[4], frame, sidebar_area.is_some());
+    }
     if let Some(highlight) = app.projects.highlight {
         frame.render_widget(
             Paragraph::new(
@@ -305,7 +313,7 @@ pub fn render_frame(app: &mut App, frame: &mut Frame) {
     projects::render_modal(app, area, frame);
     // Active dialog (rendered on top of everything).
     if let Some(dialog) = &app.active_dialog {
-        dialog::render_dialog(dialog, area, frame);
+        dialog::render_dialog_in_view(dialog, area, frame, super::viewer::viewer_mode(app));
     }
 }
 

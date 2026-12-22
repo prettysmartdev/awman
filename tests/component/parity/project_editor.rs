@@ -39,6 +39,7 @@ pub async fn journey(kind: BackendKind, id: &'static str) {
                 .unwrap()
                 .unwrap();
             let hello = Hello {
+                access: Default::default(),
                 protocol: FRONTEND_SUBPROTOCOL.into(),
                 build: "test".into(),
                 kind: FrontendKindWire::Tui,

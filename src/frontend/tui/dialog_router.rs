@@ -3,7 +3,7 @@
 //! ConfigShow dialog's inline-edit and add-mapping flows.
 
 use super::app::App;
-use crate::command::commands::squad::commands::SquadConfirmDecision;
+use super::key_handler::squad::{apply_squad_confirm, open_squad_run_detail};
 use crate::command::dispatch::FrontendAction;
 
 use super::dialogs::{self, workflow_choice_for_key, Dialog, DialogResponse, WorkflowChoice};
@@ -11,18 +11,28 @@ use super::key_handler;
 
 /// Dismiss the active dialog, sending Dismissed to the command thread if needed.
 pub(super) fn dismiss_dialog(app: &mut App) {
+    if matches!(app.active_dialog, Some(Dialog::SquadStartConfirm { .. })) {
+        app.decline_squad_start();
+        return;
+    }
     // A confirmation carries what walking away from it means
     // (`Prompt::default_on_dismiss`), so Esc is answered out of the prompt
     // rather than assumed to be "no" here (WI 0114 F-19/F-55).
     if let Some(Dialog::SquadActionConfirm {
         action,
-        name,
+        task_id,
+        run_id,
         prompt,
     }) = &app.active_dialog
     {
-        let (action, name, decision) = (*action, name.clone(), prompt.default_on_dismiss);
+        let (action, task_id, decision, run_id) = (
+            *action,
+            task_id.clone(),
+            prompt.default_on_dismiss,
+            run_id.clone(),
+        );
         app.active_dialog = None;
-        apply_squad_confirm(app, action, &name, decision);
+        apply_squad_confirm(app, action, task_id, run_id, decision);
         return;
     }
     if app.command_dialog_active {
@@ -130,43 +140,6 @@ pub(super) fn handle_dialog_submit(app: &mut App) {
         Some(Dialog::SquadTaskHistory(_)) => open_squad_run_detail(app),
 
         _ => {}
-    }
-}
-
-/// Open the detail modal for the run-history row that is selected. A no-op
-/// when the history is empty or a run's detail is already open.
-fn open_squad_run_detail(app: &mut App) {
-    let request = if let Some(Dialog::SquadTaskHistory(state)) = &mut app.active_dialog {
-        if state.run_detail.is_some() {
-            return;
-        }
-        state.runs.get(state.selected).map(|run| {
-            state.run_detail = Some(dialogs::SquadRunDetailState {
-                run: run.clone(),
-                scroll: 0,
-                max_scroll: std::cell::Cell::new(0),
-                workflow: dialogs::RunWorkflowLoad::Loading,
-                hscroll: 0,
-                max_hscroll: std::cell::Cell::new(0),
-            });
-            (state.name.clone(), run.id.clone())
-        })
-    } else {
-        None
-    };
-    if let Some((task, run)) = request {
-        if let Some(squad) = app.active_tab_mut().squad.as_mut() {
-            // Drop any cached result so a stale error (or another run's graph)
-            // is never shown for the detail that is opening; the poller
-            // fetches it afresh.
-            if let Ok(mut snapshot) = squad.snapshot.lock() {
-                snapshot.run_workflow = None;
-            }
-            if let Ok(mut request) = squad.run_workflow_request.lock() {
-                *request = Some((task, run));
-                squad.poll_wake.notify_one();
-            }
-        }
     }
 }
 
@@ -743,8 +716,9 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
         }
         Some(Dialog::WorkflowCancelConfirm) => match c {
             'y' | 'Y' => {
-                // Tell the engine to abort via the dialog response channel.
-                app.send_dialog_response(DialogResponse::Workflow(WorkflowChoice::Abort));
+                // This is a local confirmation, not an engine question.
+                // Cancel the command through its owner, as closing the tab does.
+                app.active_tab().shared.command_cancel.cancel();
                 app.active_dialog = None;
                 app.command_dialog_active = false;
             }
@@ -759,30 +733,20 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
         Some(Dialog::SquadStartConfirm { .. }) => match c {
             'y' | 'Y' => {
                 app.active_dialog = None;
-                app.build_and_install_squad_tab();
+                app.start_squad_daemon();
             }
             'n' | 'N' => {
-                app.active_dialog = None;
-                app.status_bar.text = "squad tab was not opened.".to_string();
+                app.decline_squad_start();
             }
             _ => {}
         },
-        // WI 0102: `y` confirms removal by dispatching `squad remove <name>`
-        // through the ordinary Layer-2 path; `n`/`Esc` dismisses. This dialog
-        // decides nothing itself — it only collects the confirmation.
-        Some(Dialog::SquadRemoveConfirm { name }) => {
-            let name = name.clone();
+        // The confirmation is pinned to the displayed task identity.
+        Some(Dialog::SquadRemoveConfirm { task_id, .. }) => {
+            let task_id = task_id.clone();
             match c {
                 'y' | 'Y' => {
                     app.active_dialog = None;
-                    // This dialog IS the confirmation; the action carries the
-                    // catalogue's "assume yes" flag so Layer 2 does not ask
-                    // again.
-                    let parsed = app.catalogue.action_input(
-                        crate::command::dispatch::FrontendAction::RemoveSquadTask,
-                        Some(&name),
-                    );
-                    app.spawn_command(parsed);
+                    app.mutate_dashboard_task(task_id, FrontendAction::RemoveSquadTask);
                 }
                 'n' | 'N' => {
                     app.active_dialog = None;
@@ -795,14 +759,15 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
         // press (case-insensitively, as it always has) and applies the answer.
         Some(Dialog::SquadActionConfirm {
             action,
-            name,
+            task_id,
+            run_id,
             prompt,
         }) => {
             let answer = prompt.answer_for_key(c.to_ascii_lowercase());
-            let (action, name) = (*action, name.clone());
+            let (action, task_id, run_id) = (*action, task_id.clone(), run_id.clone());
             if let Some(decision) = answer {
                 app.active_dialog = None;
-                apply_squad_confirm(app, action, &name, Some(decision));
+                apply_squad_confirm(app, action, task_id, run_id, Some(decision));
             }
         }
 
@@ -882,7 +847,7 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
         // The countdown is modal: the agent beneath it takes no input while
         // it is up. A character is swallowed and the dialog stays; only Esc,
         // Ctrl-W and the navigation carve-outs act on it.
-        Some(Dialog::WorkflowYoloCountdown { .. }) => {}
+        Some(Dialog::WorkflowYoloCountdown { .. }) | Some(Dialog::TabClosing(_)) => {}
 
         Some(Dialog::WorkflowStepConfirm(_)) => {
             // Only Ctrl+W is handled as a char here — it escalates to the full WCB.
@@ -927,42 +892,54 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
         // moved since the modal was opened). Esc still dismisses.
         Some(Dialog::SquadTaskDetail(state)) => {
             let name = state.name.clone();
+            let task = state.task.clone();
             match c {
                 // The history replaces this modal rather than stacking over
                 // it, and Esc there comes straight back here.
                 'h' => {
-                    key_handler::open_squad_history(app, &name, true);
-                }
-                'a' => {
-                    app.active_dialog = None;
-                    crate::frontend::tui::squad_attach::start_squad_attach(app, &name);
+                    key_handler::squad::open_squad_history(app, &task, true);
                 }
                 'p' => {
-                    key_handler::squad_task_action(app, FrontendAction::PauseSquadTask, name);
+                    key_handler::squad::squad_task_action(
+                        app,
+                        FrontendAction::PauseSquadTask,
+                        &task,
+                    );
                 }
                 'r' => {
                     app.active_dialog = None;
-                    key_handler::squad_task_action(app, FrontendAction::ResumeSquadTask, name);
+                    key_handler::squad::squad_task_action(
+                        app,
+                        FrontendAction::ResumeSquadTask,
+                        &task,
+                    );
                 }
                 // Evaluate this task on the next tick regardless of its
                 // schedule — the modal's counterpart to `t` on the grid, and
                 // scoped to the modal's task like every other key here.
                 't' => {
-                    key_handler::squad_task_action(app, FrontendAction::TriggerSquadTask, name);
+                    key_handler::squad::squad_task_action(
+                        app,
+                        FrontendAction::TriggerSquadTask,
+                        &task,
+                    );
                 }
                 // Stop this task's in-progress run — the modal's counterpart
                 // to `c` on the grid.
                 'c' => {
-                    key_handler::squad_task_action(app, FrontendAction::CancelSquadRun, name);
+                    key_handler::squad::squad_cancel_action(app, &task);
                 }
                 // WI 0110: edit the task the modal is showing, not the list's
                 // current selection — the same scoping the other four keys use.
                 'e' => {
-                    key_handler::squad_edit_by_name(app, &name);
+                    key_handler::squad::squad_edit_task(app, &task.id);
                     app.active_dialog = None;
                 }
                 'd' => {
-                    app.active_dialog = Some(Dialog::SquadRemoveConfirm { name });
+                    app.active_dialog = Some(Dialog::SquadRemoveConfirm {
+                        name,
+                        task_id: task.id,
+                    });
                 }
                 _ => {}
             }
@@ -982,20 +959,6 @@ pub(super) fn handle_dialog_char(app: &mut App, c: char) {
         | Some(Dialog::FatalError { .. }) => {}
 
         None => {}
-    }
-}
-
-/// Act on a squad confirmation's answer. `Dispatch` sends the action Layer 2
-/// resolves to a command; `Dismiss` — and a prompt with no dismissal default —
-/// does nothing.
-fn apply_squad_confirm(
-    app: &mut App,
-    action: FrontendAction,
-    name: &str,
-    decision: Option<SquadConfirmDecision>,
-) {
-    if decision == Some(SquadConfirmDecision::Dispatch) {
-        key_handler::squad_dispatch(app, action, name);
     }
 }
 

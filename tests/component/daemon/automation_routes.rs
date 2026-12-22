@@ -351,7 +351,6 @@ async fn restart_publishes_committed_automation_once_and_never_requeues_input() 
         awman::command::daemon_runtime::DaemonBootstrap {
             env: support::env_snapshot(&sandbox),
             set: Default::default(),
-            squad_run_frontends: awman::frontend::squad::unattended::UnattendedFrontends::shared(),
             push_frontend_factory: awman::frontend::api::ApiFrontendFactory,
             terminal_hub: std::sync::Arc::new(awman::engine::daemon::core::TerminalHub::new(
                 Default::default(),

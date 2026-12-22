@@ -95,7 +95,7 @@ impl AuditLauncher for CommandAuditLauncher {
                 policy: outcome.policy,
                 step: None,
                 facts: facts.clone(),
-                squad: None,
+                identity: None,
                 host_settings: Default::default(),
                 recovery: super::RecoveryContext {
                     command: &[],

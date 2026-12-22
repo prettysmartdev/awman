@@ -17,18 +17,13 @@ impl Tab {
             let max = (tab_width as usize).saturating_sub(6).max(1);
             return truncate_with_ellipsis(label, max);
         }
-        let name = if self.is_squad {
-            // Fixed label: `AWMAN_SQUAD_ROOT` may point at a directory whose
-            // basename has nothing to do with squad.
-            "squad".to_string()
-        } else {
-            self.session
-                .working_dir()
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("?")
-                .to_string()
-        };
+        let name = self
+            .session
+            .working_dir()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("?")
+            .to_string();
         let max = (tab_width as usize).saturating_sub(6).max(1);
         truncate_with_ellipsis(&name, max)
     }

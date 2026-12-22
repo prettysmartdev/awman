@@ -1,5 +1,14 @@
 //! Squad feature over Core's shared task store and executor.
-use crate::command::{commands::squad::gateway::LocalTaskGateway, dispatch::Engines};
+use crate::command::{
+    commands::{
+        api_server::queue_worker::DaemonSettingsSource,
+        squad::{evaluation::LocalTaskEvaluator, gateway::LocalTaskGateway},
+    },
+    dispatch::Engines,
+    instance::{
+        frontend::InstancePresentation, host::EngineInstanceHost, squad_tab_set::SquadTabSet,
+    },
+};
 use crate::data::{
     config::daemon::SquadSettings,
     fs::{
@@ -14,7 +23,6 @@ use crate::engine::{
         env_state::DaemonEnvState,
         env_store,
         scheduler::{SchedulerStatus, SquadScheduler},
-        TaskEvaluator,
     },
 };
 use std::sync::{Arc, Mutex, RwLock};
@@ -27,7 +35,9 @@ pub struct SquadShared {
 pub struct SquadFeature {
     shared: Arc<SquadShared>,
     engines: Engines,
-    evaluator: Arc<dyn TaskEvaluator>,
+    host: Arc<EngineInstanceHost>,
+    presentation: Arc<dyn InstancePresentation>,
+    live: DaemonSettingsSource,
     settings: RwLock<SquadSettings>,
     stop: Mutex<Option<CancellationToken>>,
     done: Mutex<Option<CancellationToken>>,
@@ -41,7 +51,9 @@ impl SquadFeature {
     pub fn new(
         core: &Core,
         engines: Engines,
-        evaluator: Arc<dyn TaskEvaluator>,
+        host: Arc<EngineInstanceHost>,
+        presentation: Arc<dyn InstancePresentation>,
+        live: DaemonSettingsSource,
         settings: SquadSettings,
     ) -> Result<Arc<Self>, EngineError> {
         let paths = SquadPaths::from_env(core.env())?;
@@ -55,7 +67,8 @@ impl SquadFeature {
                 paths.clone(),
                 env_state.clone(),
             )
-            .with_env(core.env().clone()),
+            .with_env(core.env().clone())
+            .with_instance_host(Arc::downgrade(&host)),
         );
         Ok(Arc::new(Self {
             shared: Arc::new(SquadShared {
@@ -64,7 +77,9 @@ impl SquadFeature {
                 scheduler_status: status,
             }),
             engines,
-            evaluator,
+            host,
+            presentation,
+            live,
             settings: RwLock::new(settings),
             stop: Mutex::new(None),
             done: Mutex::new(None),
@@ -156,6 +171,18 @@ impl DaemonFeature for SquadFeature {
         Ok(())
     }
     async fn start(&self, core: &Core) -> Result<FeatureTask, EngineError> {
+        let tabs = SquadTabSet::start(
+            self.host.clone(),
+            self.engines.clone(),
+            core.env().clone(),
+            self.presentation.clone(),
+            self.store.clone(),
+        )
+        .map_err(|e| EngineError::Other(e.to_string()))?;
+        let evaluator = Arc::new(
+            LocalTaskEvaluator::new(self.engines.clone(), core.env().clone(), tabs.clone())
+                .with_daemon_settings(self.live.clone()),
+        );
         let stop = CancellationToken::new();
         *self.stop.lock().unwrap() = Some(stop.clone());
         let done = CancellationToken::new();
@@ -164,7 +191,7 @@ impl DaemonFeature for SquadFeature {
         let scheduler = SquadScheduler::new(
             core.task_store().clone(),
             self.paths.clone(),
-            self.evaluator.clone(),
+            evaluator,
             core.env().clone(),
         )
         .with_runtime(core.runtime().clone())
@@ -174,6 +201,7 @@ impl DaemonFeature for SquadFeature {
         Ok(tokio::spawn(async move {
             let _done = done_guard;
             scheduler.run(stop).await;
+            tabs.stop();
             Ok(())
         }))
     }
@@ -198,6 +226,7 @@ impl DaemonFeature for SquadFeature {
             queued: status.pending_runs.len(),
             oldest_queued_age: None,
             detail: Some(serde_json::json!({
+                "squad_instance_id": self.host.resident_id(),
                 "scheduler_last_tick_at": status.last_tick,
                 "tick_count": status.tick_count,
                 "config_error": status.config_error,

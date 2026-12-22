@@ -5,14 +5,12 @@
 //! labels and a new id), with private sandbox state only. No leader is
 //! launched: preparation is the part of a run that happens before one.
 use crate::support;
-use awman::command::commands::mount_scope::MountScopeDecision;
 use awman::command::commands::squad::evaluation::{
     ImageSource, LocalTaskEvaluator, PreparedImages, PreparedOutcome, SquadBuildLogs,
     SquadRunFrontends,
 };
 use awman::command::dispatch::Engines;
 use awman::command::error::CommandError;
-use awman::command::interaction::InteractionDecision;
 use awman::data::config::env::EnvSnapshot;
 use awman::data::fs::squad_paths::TaskImageContext;
 use awman::data::fs::task_store::{MountScope, Task, TaskStatus};
@@ -133,24 +131,9 @@ impl UserMessageSink for Messages {
 
 struct NoFrontends;
 impl SquadRunFrontends for NoFrontends {
-    fn leader_frontend(
+    fn run_frontend(
         &self,
-        _: &str,
-        _: &RunId,
-        _: &Path,
-        _: &str,
-        _: MountScopeDecision,
-        _: InteractionDecision,
-    ) -> Result<Box<dyn awman::engine::agent_runtime::frontend::AgentFrontend>, CommandError> {
-        panic!("image preparation launches no leader")
-    }
-    fn workflow_frontend(
-        &self,
-        _: &str,
-        _: &RunId,
-        _: &Path,
-        _: MountScopeDecision,
-        _: InteractionDecision,
+        _: &awman::command::commands::squad::evaluation::SquadRunStart,
     ) -> Result<
         Box<dyn awman::command::commands::exec_workflow::ExecWorkflowCommandFrontend>,
         CommandError,
@@ -190,6 +173,7 @@ async fn prepare_pool(
     let run_log_dir = f.sandbox.work().join(format!("runs/{}", run_id.as_str()));
     std::fs::create_dir_all(&run_log_dir).unwrap();
     let request = EvaluationRequest {
+        cancel: tokio_util::sync::CancellationToken::new(),
         task: task.clone(),
         run_id: run_id.clone(),
         task_dir: f.paths.task_dir(&task.name).unwrap(),
@@ -198,7 +182,7 @@ async fn prepare_pool(
         progress: recorder.clone(),
     };
     let mut session =
-        awman::command::commands::workflow_prerequisites::TaskPrerequisitePlan::for_task(task)
+        awman::command::commands::squad::task_policy::TaskPrerequisitePlan::for_task(task)
             .open_session(&f.engines, Some(f.env.clone()))
             .unwrap();
     if let Some(pool) = agents_to_models {

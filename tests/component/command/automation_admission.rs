@@ -108,6 +108,23 @@ impl Rig {
     fn new(name: &'static str, options: Options) -> Self {
         let sandbox = crate::support::sandbox(name);
         let db = Arc::new(SqliteSessionStore::open(&sandbox.root().join("api")).unwrap());
+        let released = db.clone();
+        sandbox.on_finish(
+            "automation database released",
+            Box::new(move || {
+                // Timer/writer tasks can briefly upgrade their weak execution
+                // reference. Join their release after the rig's fields drop.
+                // This probe then drops the final database owner synchronously,
+                // before the sandbox removes its files.
+                awman_test_support::wait_for_with(
+                    "automation tasks to release the database",
+                    Duration::from_secs(5),
+                    || (Arc::strong_count(&released) == 1).then_some(()),
+                    || format!("database owners: {}", Arc::strong_count(&released)),
+                );
+                Vec::new()
+            }),
+        );
         let session = WorkerSessionId::new();
         let command = CommandId::new();
         db.insert_session(

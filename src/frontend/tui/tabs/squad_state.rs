@@ -1,8 +1,9 @@
-//! State for the squad tab's task list and its background poller.
+//! State for the Squad dashboard's task list and its background poller.
 //!
-//! `SquadTabState` is `Some` exactly when a `Tab` is the squad tab. It owns the
-//! shared snapshot the poller publishes and the renderer reads, plus the
-//! focus/cancel/attach handles that drive polling and the attach session. It
+//! The one `SquadTabState` belongs to the Squad pseudo-project
+//! (`squad_project.rs`), not to any `Tab`. It owns the shared snapshot the
+//! poller publishes and the renderer reads, plus the focus/cancel handles
+//! that drive polling. It
 //! holds NO business logic: every value in `SquadSnapshot` comes from a
 //! `TaskGateway` call, and every field here is UI/lifecycle state.
 
@@ -12,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 use crate::data::fs::task_store::{Run, Task};
-use crate::frontend::tui::squad_attach::SquadAttachSession;
 
 /// Snapshot the poller publishes; the renderer only ever reads this.
 #[derive(Debug, Clone, Default)]
@@ -22,9 +22,14 @@ pub struct SquadSnapshot {
     /// Runs for the currently selected task. Populated whenever a
     /// selection exists, so the detail modal opens with history already there.
     pub runs: Vec<Run>,
+    /// Identity of the task whose history was fetched, including an empty history.
+    pub runs_task: Option<crate::data::ids::TaskId>,
     /// `Some` when the last poll failed. Rendered verbatim as the
     /// "daemon not reachable" state — never replaced by an empty list.
     pub error: Option<String>,
+    /// Whether the task list itself could not be fetched. Detail/history
+    /// lookup errors must not change the daemon's aggregate task health.
+    pub list_failed: bool,
     /// False until the first poll (success or failure) has completed.
     pub loaded: bool,
     /// Historical workflow result tagged with its run identity.
@@ -32,6 +37,12 @@ pub struct SquadSnapshot {
         crate::data::fs::task_store::RunId,
         Result<crate::data::fs::RunWorkflow, String>,
     )>,
+}
+
+impl SquadSnapshot {
+    pub fn runs_for(&self, task_id: &crate::data::ids::TaskId) -> Option<&[Run]> {
+        (self.runs_task.as_ref() == Some(task_id)).then_some(self.runs.as_slice())
+    }
 }
 
 /// Cross-thread snapshot handle: the poll task writes, the renderer reads.
@@ -42,14 +53,7 @@ pub type SharedSquadSnapshot = Arc<Mutex<SquadSnapshot>>;
 /// poll task reads it, so the poller never touches UI state directly.
 pub type SharedSelected = Arc<Mutex<Option<String>>>;
 
-/// The presenter owns the view even when the engine lives in the daemon.
-pub struct SquadAttachView {
-    pub generation: u64,
-    pub task: String,
-}
-
-/// Squad sub-view state (selection, polled tasks, daemon reachability).
-/// `Some` exactly when the owning `Tab` is the squad tab.
+/// Dashboard selection, refreshed tasks, and viewer-owned refresh lifecycle.
 pub struct SquadTabState {
     /// Index into `snapshot.tasks`. Clamped on read/move, never by the
     /// poller. Lives on the `Tab`, so it survives a tab switch.
@@ -70,28 +74,13 @@ pub struct SquadTabState {
     pub grid_columns: usize,
     /// Shared snapshot published by the poll task.
     pub snapshot: SharedSquadSnapshot,
-    /// Set by `App::tick_all_tabs` each tick: `true` only while this tab is
-    /// active. The poll loop skips its fetch while `false` and resumes when it
-    /// flips back — it never exits.
+    /// True while the dashboard is active, so a visible live history graph
+    /// can receive periodic updates between task-store revisions.
     pub focused: Arc<AtomicBool>,
-    /// Cancels the poll task (and any attach driver) on tab close.
+    /// Cancels the poll task on tab close.
     pub cancel: CancellationToken,
     /// Handle to the poll task, aborted on `Drop`.
     poll_handle: Option<tokio::task::JoinHandle<()>>,
-    /// Cancels *only* the current attach session — its local
-    /// attach clients and its workflow poller. A child of [`cancel`], so
-    /// closing the tab still stops it, but detaching (WI 0110) stops the
-    /// attach session without also stopping the task-list poller that shares
-    /// the tab.
-    ///
-    /// [`cancel`]: Self::cancel
-    /// Shared with the command frontend so Dispatch can own the attach loop
-    /// while the tab retains presentation-level detach/close control.
-    pub attach_session: Arc<SquadAttachSession>,
-    pub attach_view: Option<SquadAttachView>,
-    /// Written by the attach driver; drives the "daemon not reachable"
-    /// indicator without tearing down live slots.
-    pub daemon_reachable: Arc<AtomicBool>,
     /// Selected task name, published by `tick_all_tabs` and read by the
     /// poll task (see [`SharedSelected`]).
     pub poll_selected: SharedSelected,
@@ -109,9 +98,6 @@ impl SquadTabState {
             focused: Arc::new(AtomicBool::new(false)),
             cancel: cancel.clone(),
             poll_handle: None,
-            attach_session: Arc::new(SquadAttachSession::new(cancel.clone())),
-            attach_view: None,
-            daemon_reachable: Arc::new(AtomicBool::new(true)),
             poll_selected: Arc::new(Mutex::new(None)),
             run_workflow_request: Arc::new(Mutex::new(None)),
             poll_wake: Arc::new(tokio::sync::Notify::new()),
@@ -120,28 +106,23 @@ impl SquadTabState {
 
     /// Store the poll task handle so `Drop` can abort it.
     pub fn set_poll_handle(&mut self, handle: tokio::task::JoinHandle<()>) {
+        self.stop_poll();
         self.poll_handle = Some(handle);
     }
 
-    /// Open an attach session: mint its cancellation token (a child of the
-    /// tab's) and record the task it is attached to. Any previous session's
-    /// token is cancelled first, so two attaches can never share slots.
-    pub fn begin_attach(&self, task: &str) -> CancellationToken {
-        self.attach_session.begin(task)
-    }
-
-    /// End the current attach session, if any, and report whether there was
-    /// one. Cancels only the attach-scoped token — the local attach clients
-    /// and the workflow poller — so the containers themselves and the tab's
-    /// task-list poller are untouched. Returns the task that was attached.
-    pub fn end_attach(&self) -> Option<String> {
-        self.daemon_reachable
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.attach_session.end()
-    }
-
-    pub fn attached_task(&self) -> Option<String> {
-        self.attach_session.task()
+    pub fn stop_poll(&mut self) {
+        if let Some(handle) = self.poll_handle.take() {
+            handle.abort();
+            // A result already past its last await can still publish while
+            // abort takes effect. Preserve the last task list, but give the
+            // next connection its own presentation snapshot.
+            let snapshot = self
+                .snapshot
+                .lock()
+                .map(|value| value.clone())
+                .unwrap_or_default();
+            self.snapshot = Arc::new(Mutex::new(snapshot));
+        }
     }
 
     /// Name of the currently selected task, if the list is non-empty.
@@ -225,5 +206,22 @@ impl Drop for SquadTabState {
         if let Some(handle) = self.poll_handle.take() {
             handle.abort();
         }
+    }
+}
+
+impl SquadTabState {
+    /// Freeze the task list with `reason` instead of blanking it: the
+    /// daemon is gone, so the last known tasks stay on screen, marked stale.
+    pub fn mark_unreachable(&self, reason: &str) {
+        if let Ok(mut snapshot) = self.snapshot.lock() {
+            snapshot.error = Some(reason.to_string());
+            snapshot.list_failed = true;
+            snapshot.loaded = true;
+        }
+    }
+
+    /// The daemon answers again; the next poll replaces the stale state.
+    pub fn mark_reachable(&self) {
+        self.poll_wake.notify_one();
     }
 }

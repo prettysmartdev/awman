@@ -283,11 +283,14 @@ live terminal interaction. It conflicts with `--headless`. In a local CLI run
 where interactive mode is already the default, it makes no change. The remote
 `exec` commands forward this flag to the server.
 
-Daemon-managed runs have feature-specific defaults: squad runs use
-`daemon.features.squad.interaction` (`interactive` by default), and pushed
-worker jobs use `daemon.features.worker.push.interaction` (`headless` by
-default). Each feature's `allowOverride` (default `true`) controls whether an
-individual run can choose the other mode. The configuration also accepts
+Daemon-managed runs have feature-specific defaults. Squad runs are always
+interactive: each runs in a terminal-sized PTY that you can watch from its
+[task tab](12-squad.md#squad-in-the-tui), and there is no setting to change that
+(a leftover `daemon.features.squad.interaction` or `allowOverride` value in your
+config is ignored with a warning). Pushed worker jobs use
+`daemon.features.worker.push.interaction` (`headless` by default), and the
+worker's `allowOverride` (default `true`) controls whether an individual run can
+choose the other mode. The configuration also accepts
 `daemon.features.worker.pull.interaction`, but awman does not currently run
 pulled jobs. See [Configuration](07-configuration.md#daemon-terminal-size-and-interaction).
 
@@ -1185,14 +1188,16 @@ open terminal, or its most recent terminal if none remain open; use
 active squad run. `awman squad attach <task>` is a shortcut for the same task
 target.
 
-In the CLI, press **Ctrl-C** to detach the viewer and leave the agent running. With
+In the CLI, press **Ctrl-C** or **Ctrl-\\** to detach the viewer and leave the agent running. With
 `--read-only`, the viewer never requests input control or resizes the agent's
-terminal. By default, the first local viewer gets control; other viewers can
-watch but cannot type or resize until control is released. When a TTY is
+terminal. For ordinary terminals, the first local viewer gets control; other
+viewers can watch until it is released. Squad task terminals let authorized
+local viewers transfer control by typing or explicitly resizing the terminal.
+When a TTY is
 present, agent output is filtered before it reaches your host terminal: unsafe
 control strings are removed and program-status reports are sanitised and
-re-encoded. The TUI's squad task attach action opens the terminal in its
-container window.
+re-encoded. In the TUI, a command or task target is followed as a whole run:
+every terminal of the run appears in container windows, with the workflow overview alongside (see [Attaching to a running workflow](05-workflows.md#attaching-to-a-running-workflow)). A squad run also has its own [task tab](12-squad.md#squad-in-the-tui) that needs no attach. **Ctrl-C** or **Ctrl-\\** detaches a TUI viewer without ever cancelling the run, whatever it is showing.
 
 If control is refused, attach prints one notice and continues watching read-only.
 `--step` applies to command and task targets; a terminal ID already selects one

@@ -19,7 +19,6 @@ pub(crate) mod host_settings;
 pub mod osc7501;
 pub mod program_status_text;
 pub mod render_helpers;
-pub mod squad;
 pub mod terminal_output_filter;
 pub mod tui;
 

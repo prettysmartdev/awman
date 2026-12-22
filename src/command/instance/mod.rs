@@ -1,8 +1,8 @@
 //! awman instances (WI 0142 Part A §2): everything one TUI process holds today
 //! minus rendering and input. `EngineInstance` owns the `SessionManager`, the
 //! ordered tabs with their command threads and dialog channels, the producer
-//! side of the container lifecycle feeds, the git-poll source, the squad
-//! indicator, the squad gateway and the active-tab hint. Builtin (`local`) and
+//! side of the container lifecycle feeds, the git-poll source, the task
+//! gateway and the active-tab hint. Builtin (`local`) and
 //! daemon (`remote`, `host`) frontends use the same Layer 2 contracts; every
 //! command is built through `Dispatch` against the Layer 0 `Session` the
 //! instance's `SessionManager` owns.
@@ -25,11 +25,13 @@
 //! thread it spawned.
 
 pub mod admission;
+pub mod authority;
 pub mod backend;
 pub(crate) mod capacity;
 pub mod feeds;
 pub mod frontend;
 pub mod host;
+pub use host::squad_tab_set;
 pub mod lifecycle;
 pub mod local;
 pub mod output;
@@ -38,6 +40,7 @@ pub mod projects;
 mod queue;
 pub mod relay;
 pub mod remote;
+mod run_logs;
 
 use crate::data::project::ProjectErrorCode;
 use std::path::PathBuf;
@@ -47,9 +50,6 @@ use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 
 use crate::command::commands::squad::gateway::TaskGateway;
-use crate::command::commands::squad::indicator::{
-    EnvSource, SharedSquadHealth, SquadIndicatorPoller,
-};
 use crate::command::commands::squad::supervisor::{
     DaemonResolver, SquadStartError, SquadStartupResult,
 };
@@ -60,13 +60,16 @@ use crate::command::error::CommandError;
 use crate::command::git_summary::GitSummaryPoller;
 use crate::command::stats_sampler::ContainerStatsSampler;
 use crate::data::annotations::Annotations;
+use crate::data::config::env::EnvSnapshot;
 use crate::data::dialog::{DialogRequest, DialogResponse};
 use crate::data::ids::{InstanceId, TabId};
 use crate::data::session::{Session, SessionId, SessionOpenOptions};
 use crate::data::session_manager::SessionManager;
 
-use feeds::{ContainerSlotIo, SharedPtySize, SharedSquadAttach, TabCommandFeeds, TabFeeds};
+use feeds::{ContainerSlotIo, SharedPtySize, TabCommandFeeds, TabFeeds};
 use frontend::{DialogChannels, InstanceCommandFrontend, InstancePresentation};
+
+pub type EnvSource = Arc<dyn Fn() -> EnvSnapshot + Send + Sync>;
 
 /// What builds an [`EngineInstance`]. The builtin TUI supplies its process
 /// `Engines`, a session manager seeded with the startup session's environment,
@@ -105,10 +108,6 @@ pub enum InitialTabSpec {
         fatal_startup_error: bool,
         pty_size: (u16, u16),
     },
-    /// The singleton squad tab (`awman squad`). `fallback` is the cwd session
-    /// a normal tab degrades to when squad cannot open. Neither the squad tab
-    /// nor the fallback runs a startup command.
-    Squad { fallback: Session },
 }
 
 /// A request to open a directory tab (Ctrl-T in the TUI).
@@ -122,7 +121,7 @@ pub struct OpenTabRequest {
 /// What became of a tab's startup command. The instance decides whether a
 /// tab runs one and which; the presenter only binds the result.
 pub enum StartupRun {
-    /// No startup command for this tab (squad, fallback, fatal start).
+    /// No startup command for this tab.
     NotStarted,
     /// The startup command is running; bind its feeds to the tab.
     Started(SubmittedCommand),
@@ -144,18 +143,10 @@ pub struct OpenedTab {
 pub enum InitialTabOpened {
     /// A normal tab, with its startup command already submitted.
     Normal { tab: OpenedTab },
-    /// The squad tab's registered session and gateway; the presenter builds
-    /// its view (card grid and poller) over the gateway.
-    Squad {
-        session: Session,
-        gateway: Arc<dyn TaskGateway>,
-    },
-    /// Squad could not open: a normal tab on the fallback session, with no
-    /// startup command, and the error to surface.
-    SquadFailed {
-        tab: OpenedTab,
-        error: SquadStartError,
-    },
+    /// The engine could not open the first tab: a tab view over the
+    /// presenter's own session with no startup command, and the error to
+    /// surface.
+    Failed { tab: OpenedTab, error: CommandError },
 }
 
 /// One command submission for a tab: everything `App::spawn_command` used to
@@ -169,8 +160,9 @@ pub struct SubmitRequest {
     /// The agent window's PTY size `(cols, rows)`; also recorded as the
     /// tab's current size for later launches.
     pub pty_size: (u16, u16),
-    /// The squad tab's attach context, for commands run in the squad tab.
-    pub squad_attach: Option<SharedSquadAttach>,
+    /// The submission hosts an attach viewer (`attach` and its aliases):
+    /// detaching it ends only the viewer. Neutral: any workflow.
+    pub viewer: bool,
 }
 
 /// What a submission hands back to the presenting tab.
@@ -186,6 +178,14 @@ pub struct SubmittedCommand {
     pub feeds: TabFeeds,
     /// The first container slot's I/O (the N==1 slot).
     pub slot_io: ContainerSlotIo,
+}
+
+type ResultSender = std::sync::mpsc::Sender<Result<CommandOutcome, CommandError>>;
+
+struct PreparedRun {
+    frontend: InstanceCommandFrontend,
+    submitted: SubmittedCommand,
+    result_tx: ResultSender,
 }
 
 /// Outcome of closing a tab.
@@ -211,12 +211,13 @@ pub struct QuitPlan {
 /// included — so job counts and shutdown always cover it.
 struct CommandRun {
     cancel: CancellationToken,
-    task: tokio::task::JoinHandle<()>,
+    // Adopted commands are driven by their caller until explicit completion.
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl CommandRun {
     fn is_running(&self) -> bool {
-        !self.task.is_finished()
+        self.task.as_ref().is_none_or(|task| !task.is_finished())
     }
 }
 
@@ -268,7 +269,7 @@ impl Lifecycle {
     /// Cancel a run and keep it until its thread finishes.
     fn retire(&mut self, run: CommandRun) {
         run.cancel.cancel();
-        if run.is_running() {
+        if run.task.is_some() && run.is_running() {
             self.retired.push(run);
         }
     }
@@ -321,7 +322,6 @@ pub struct EngineInstance {
     env: EnvSource,
     presentation: Arc<dyn InstancePresentation>,
     squad_gateway: Mutex<Option<Arc<dyn TaskGateway>>>,
-    squad_health: SharedSquadHealth,
     lifecycle: Mutex<Lifecycle>,
     active_hint: Mutex<Option<SessionId>>,
     annotations: Mutex<Annotations>,
@@ -389,7 +389,6 @@ impl EngineInstance {
             env,
             presentation,
             squad_gateway: Mutex::new(None),
-            squad_health: Arc::new(Mutex::new(crate::engine::squad::SquadHealth::Unknown)),
             lifecycle: Mutex::new(Lifecycle::default()),
             active_hint: Mutex::new(None),
             annotations: Mutex::new(Annotations::default()),
@@ -458,19 +457,6 @@ impl EngineInstance {
                     tab: self.opened(session, !fatal_startup_error, pty_size),
                 }
             }
-            InitialTabSpec::Squad { fallback } => match self.open_squad_blocking() {
-                Ok((session, gateway)) => InitialTabOpened::Squad { session, gateway },
-                Err(error) => {
-                    // `main.rs` calls `ensure_running` before routing here, so
-                    // this should not happen; degrade to a normal tab on the
-                    // cwd session and surface the specific error.
-                    self.adopt_session(&fallback);
-                    InitialTabOpened::SquadFailed {
-                        tab: self.opened(fallback, false, SharedPtySize::DEFAULT),
-                        error,
-                    }
-                }
-            },
         }
     }
 
@@ -488,7 +474,7 @@ impl EngineInstance {
                 parsed: self.startup_command(&session),
                 feeds: feeds.clone(),
                 pty_size,
-                squad_attach: None,
+                viewer: false,
             }) {
                 Ok(submitted) => StartupRun::Started(submitted),
                 Err(error) => StartupRun::Refused(error),
@@ -714,7 +700,7 @@ impl EngineInstance {
             mut parsed,
             feeds,
             pty_size,
-            squad_attach,
+            viewer: _,
         } = request;
         let lease_execution = lease_id.is_some();
         let picked = if let Some(id) = lease_id {
@@ -733,82 +719,18 @@ impl EngineInstance {
         };
         self.admit(&parsed.path)?;
 
-        // Early refusal, before anything is built. The binding check is the
-        // one under the lifecycle lock below.
-        let (tab_pty_size, tab_id) = {
-            let mut lifecycle = self.lifecycle();
-            if lifecycle.ended {
-                return Err(instance_ended());
-            }
-            let tab = lifecycle
-                .tab_mut(&session_id)
-                .ok_or_else(|| no_tab(&session_id))?;
-            tab.pty_size.set(pty_size);
-            (tab.pty_size.clone(), tab.tab_id.clone())
-        };
-        let host_terminals = self.hub.as_ref().map(|hub| frontend::HostTerminals {
-            hub: Arc::clone(hub),
-            owner: crate::data::terminal::TerminalOwnerInfo {
-                owner: crate::data::terminal::TerminalOwner::Tab(tab_id),
-                feature: crate::data::daemon_state::FeatureName::Engine,
-                source: None,
-                attempt: 1,
-                allow_remote_input: false,
-            },
-        });
         let session = self
             .session_manager
             .get(&session_id)
             .ok_or_else(|| no_tab(&session_id))?;
-
-        // Dialog channels (std::sync::mpsc — command thread blocks on recv).
-        let (dialog_req_tx, dialog_req_rx) = std::sync::mpsc::channel::<DialogRequest>();
-        let (dialog_resp_tx, dialog_resp_rx) = std::sync::mpsc::channel::<DialogResponse>();
-
-        // Container I/O channels — tokio mpsc throughout so the engine PTY
-        // bridge can use them from async tasks. The presenter keeps a clone
-        // of the stdin sender (for user keystrokes) and the engine receives
-        // both sender and receiver for the PTY bridge plus inject_prompt.
-        let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-        let stdin_tx_for_engine = stdin_tx.clone();
-        let (resize_tx, resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u16, u16)>();
-
-        // Command result channel.
-        let (result_tx, result_rx) =
-            std::sync::mpsc::channel::<Result<CommandOutcome, CommandError>>();
-
-        let container_io = crate::engine::agent_runtime::frontend::AgentIo {
-            stdout: stdout_tx.clone(),
-            stderr: stdout_tx,
-            stdin_tx: stdin_tx_for_engine,
-            stdin_rx,
-            resize: Some(resize_rx),
-            initial_size: Some(pty_size),
-        };
-
         let command_cancel = feeds.command_cancel.clone();
         let command_bytes = feeds.command_bytes.clone();
-        let first_launch =
-            crate::data::launch_metadata::LaunchMetadata::unknown(feeds.container.launch_id());
         let wake = self.wake.lock().unwrap().clone();
-        let frontend = InstanceCommandFrontend::new(
-            parsed.clone(),
-            DialogChannels::new(dialog_req_tx, dialog_resp_rx),
-            container_io,
-            feeds,
-        )
-        .with_kind(self.kind)
-        .with_input_available(
-            self.input_available
-                .load(std::sync::atomic::Ordering::Relaxed),
-        )
-        .with_wake(wake.clone())
-        .with_host_terminals(host_terminals)
-        .with_presentation(Arc::clone(&self.presentation))
-        .with_pty_size(tab_pty_size)
-        .with_squad_attach(squad_attach);
-
+        let PreparedRun {
+            frontend,
+            mut submitted,
+            result_tx,
+        } = self.prepare_run(session_id, parsed.clone(), feeds, pty_size, None)?;
         let mut messages = frontend.messages.clone();
         let command_name = parsed.path.join(" ");
         let path_owned: Vec<String> = parsed.path.clone();
@@ -937,13 +859,129 @@ impl EngineInstance {
         if let Some(tab) = lifecycle.tab_mut(&session_id) {
             tab.run = Some(CommandRun {
                 cancel: command_cancel,
-                task,
+                task: Some(task),
             });
         }
         drop(lifecycle);
 
-        Ok(SubmittedCommand {
-            display,
+        submitted.display = display;
+        Ok(submitted)
+    }
+
+    /// Install a command driven by an external executor. Both close paths
+    /// cancel its actual token. The host holds the tab lock throughout.
+    fn adopt_run(
+        &self,
+        session: &Session,
+        parsed: ParsedCommandBoxInput,
+        feeds: TabCommandFeeds,
+        size: (u16, u16),
+        owner: crate::data::terminal::TerminalOwnerInfo,
+    ) -> Result<PreparedRun, CommandError> {
+        let id = session.id();
+        let cancel = feeds.command_cancel.clone();
+        let prepared = self.prepare_run(id, parsed, feeds, size, Some(owner))?;
+        let mut lifecycle = self.lifecycle();
+        if lifecycle.ended {
+            return Err(instance_ended());
+        }
+        let tab = lifecycle.tab_mut(&id).ok_or_else(|| no_tab(&id))?;
+        tab.run = Some(CommandRun { cancel, task: None });
+        Ok(prepared)
+    }
+
+    fn finish_adopted(&self, id: SessionId, exit_code: i32) {
+        if let Some(tab) = self.lifecycle().tab_mut(&id) {
+            tab.run.take();
+        }
+        if let Some(session) = self.session_manager.get(&id) {
+            if let Ok(mut guard) = session.try_write() {
+                guard.state_mut().finish_command(exit_code);
+            }
+        }
+    }
+
+    /// The same frontend, dialog, terminal and result channels for submitted
+    /// commands and commands driven by a feature's executor.
+    fn prepare_run(
+        &self,
+        session_id: SessionId,
+        parsed: ParsedCommandBoxInput,
+        feeds: TabCommandFeeds,
+        pty_size: (u16, u16),
+        owner: Option<crate::data::terminal::TerminalOwnerInfo>,
+    ) -> Result<PreparedRun, CommandError> {
+        // Early refusal, before anything is built. The binding check is the
+        // one under the lifecycle lock below.
+        let (tab_pty_size, tab_id) = {
+            let mut lifecycle = self.lifecycle();
+            if lifecycle.ended {
+                return Err(instance_ended());
+            }
+            let tab = lifecycle
+                .tab_mut(&session_id)
+                .ok_or_else(|| no_tab(&session_id))?;
+            tab.pty_size.set(pty_size);
+            (tab.pty_size.clone(), tab.tab_id.clone())
+        };
+        let host_terminals = self.hub.as_ref().map(|hub| frontend::HostTerminals {
+            hub: Arc::clone(hub),
+            owner: owner.unwrap_or(crate::data::terminal::TerminalOwnerInfo {
+                owner: crate::data::terminal::TerminalOwner::Tab(tab_id),
+                feature: crate::data::daemon_state::FeatureName::Engine,
+                source: None,
+                attempt: 1,
+                allow_remote_input: false,
+            }),
+        });
+
+        // Dialog channels (std::sync::mpsc — command thread blocks on recv).
+        let (dialog_req_tx, dialog_req_rx) = std::sync::mpsc::channel::<DialogRequest>();
+        let (dialog_resp_tx, dialog_resp_rx) = std::sync::mpsc::channel::<DialogResponse>();
+
+        // Container I/O channels — tokio mpsc throughout so the engine PTY
+        // bridge can use them from async tasks. The presenter keeps a clone
+        // of the stdin sender (for user keystrokes) and the engine receives
+        // both sender and receiver for the PTY bridge plus inject_prompt.
+        let (stdout_tx, stdout_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let stdin_tx_for_engine = stdin_tx.clone();
+        let (resize_tx, resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u16, u16)>();
+
+        // Command result channel.
+        let (result_tx, result_rx) =
+            std::sync::mpsc::channel::<Result<CommandOutcome, CommandError>>();
+
+        let container_io = crate::engine::agent_runtime::frontend::AgentIo {
+            stdout: stdout_tx.clone(),
+            stderr: stdout_tx,
+            stdin_tx: stdin_tx_for_engine,
+            stdin_rx,
+            resize: Some(resize_rx),
+            initial_size: Some(pty_size),
+        };
+
+        let first_launch =
+            crate::data::launch_metadata::LaunchMetadata::unknown(feeds.container.launch_id());
+        let wake = self.wake.lock().unwrap().clone();
+        let frontend = InstanceCommandFrontend::new(
+            parsed,
+            DialogChannels::new(dialog_req_tx, dialog_resp_rx),
+            container_io,
+            feeds,
+        )
+        .with_kind(self.kind)
+        .with_input_available(
+            self.input_available
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .with_wake(wake.clone())
+        .with_host_terminals(host_terminals)
+        .with_presentation(Arc::clone(&self.presentation))
+        .with_pty_size(tab_pty_size);
+
+        let submitted = SubmittedCommand {
+            display: LaunchDisplay::unknown(),
             launch: first_launch,
             feeds: TabFeeds {
                 command_result_rx: result_rx,
@@ -951,10 +989,16 @@ impl EngineInstance {
                 dialog_response_tx: dialog_resp_tx,
             },
             slot_io: ContainerSlotIo {
+                claim_tx: None,
                 stdout_rx: stdout_rx.into(),
                 stdin_tx,
                 resize_tx,
             },
+        };
+        Ok(PreparedRun {
+            frontend,
+            submitted,
+            result_tx,
         })
     }
 
@@ -969,17 +1013,6 @@ impl EngineInstance {
     }
 
     // ── Squad ────────────────────────────────────────────────────────────
-
-    /// The squad daemon health the indicator poller publishes.
-    pub fn squad_health(&self) -> SharedSquadHealth {
-        Arc::clone(&self.squad_health)
-    }
-
-    /// Start the squad indicator poller for the life of the instance.
-    pub fn start_squad_indicator(&self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
-        let _guard = self.runtime.enter();
-        SquadIndicatorPoller::new(self.squad_health(), Arc::clone(&self.env)).start(cancel)
-    }
 
     /// Whether this instance's runtime can back squad at all.
     pub fn squad_admission(&self) -> Result<(), SquadStartError> {
@@ -1008,23 +1041,6 @@ impl EngineInstance {
         rx
     }
 
-    /// Open the squad tab's synthetic session, rooted at the squad storage
-    /// root, and register its tab — the one squad-open operation both the
-    /// startup path and an in-app open use, so the squad tab is in the
-    /// instance's order as soon as it exists.
-    pub fn open_squad_session(&self) -> Result<Session, SquadStartError> {
-        if self.has_ended() {
-            return Err(SquadStartError::Other(
-                "this awman instance has ended".to_string(),
-            ));
-        }
-        let session = Session::open_squad_root(&(self.env)()).map_err(|error| {
-            SquadStartError::Other(format!("failed to open squad tab: {error}"))
-        })?;
-        self.adopt_session(&session);
-        Ok(session)
-    }
-
     /// Install the squad gateway Dispatch offers every command.
     pub fn set_squad_gateway(&self, gateway: Arc<dyn TaskGateway>) {
         if let Ok(mut slot) = self.squad_gateway.lock() {
@@ -1034,25 +1050,6 @@ impl EngineInstance {
 
     pub fn squad_gateway(&self) -> Option<Arc<dyn TaskGateway>> {
         self.squad_gateway.lock().ok().and_then(|slot| slot.clone())
-    }
-
-    /// The blocking squad open used before any event loop exists (bare
-    /// `awman squad`): admission, then the gateway, then the session.
-    fn open_squad_blocking(&self) -> Result<(Session, Arc<dyn TaskGateway>), SquadStartError> {
-        // A sandbox-class runtime cannot back squad: report the runtime error,
-        // never a generic connection failure.
-        self.squad_admission()?;
-        // Drive the async start on the runtime and block on its channel: the
-        // caller may be on a tokio worker where `Handle::block_on` panics.
-        let startup = match self.start_squad_gateway().recv() {
-            Ok(result) => result,
-            Err(_) => Err(SquadStartError::Other(
-                "squad daemon startup was interrupted".to_string(),
-            )),
-        }?;
-        let session = self.open_squad_session()?;
-        self.set_squad_gateway(Arc::clone(&startup.gateway));
-        Ok((session, startup.gateway))
     }
 }
 

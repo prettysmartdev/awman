@@ -106,11 +106,10 @@ pub(crate) fn render_squad_detail(
     // WI 0106 Part 5: the action tooltip — the same per-task actions the list
     // view's footer hints at, scoped to this modal's task and actually wired
     // up (`dialog_router::handle_dialog_char`) so a user doesn't have to
-    // close the modal to attach/pause/resume/remove. `h` is the way back to
+    // close the modal to pause/resume/remove. `h` is the way back to
     // the run history that used to sit below the fields.
-    const HINTS: [&str; 9] = [
+    const HINTS: [&str; 8] = [
         "h history",
-        "a attach",
         "e edit",
         "t trigger",
         "c cancel",
@@ -347,7 +346,11 @@ pub(crate) fn render_squad_history(
     if state.runs.is_empty() {
         frame.render_widget(
             Paragraph::new(Span::styled(
-                "This task has not run yet.",
+                if state.loaded {
+                    "This task has not run yet."
+                } else {
+                    "Loading run history…"
+                },
                 Style::default().fg(Color::DarkGray),
             )),
             body,

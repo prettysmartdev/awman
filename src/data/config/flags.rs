@@ -14,8 +14,8 @@ pub struct FlagConfig {
     /// `--leader agent::model`, resolved as the dynamic-workflow Flag source.
     pub leader: Option<String>,
     pub prerequisites: PrerequisiteFlags,
-    pub squad_prerequisites: bool,
-    pub squad_task_prerequisites: Option<super::workflows::PrerequisitePolicy>,
+    #[serde(default, alias = "squad_task_prerequisites")]
+    pub stored_prerequisite_policy: Option<super::workflows::PrerequisitePolicy>,
     /// Override the working directory.
     pub working_dir: Option<PathBuf>,
     /// Override the agent name (`--agent <name>`).

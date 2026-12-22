@@ -17,7 +17,7 @@ use crate::command::dispatch::catalogue::FrontendKind;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::data::config::env::EnvSnapshot;
-use crate::data::config::flags::PrerequisiteFlags;
+use crate::data::config::flags::{IdentityFlag, PrerequisiteFlags, SshFlag, TokenFlag};
 use crate::data::config::workflows::{
     CredentialUse, FixedIdentity, PolicySource, PrerequisitePolicy,
 };
@@ -29,9 +29,10 @@ use crate::data::workflow_prerequisites::{
 };
 use crate::engine::workflow::prerequisite_grants::{SshGrant, TokenGrantSource};
 
-use super::flow::{PrerequisiteOutcome, WorkflowPrerequisiteFlow, WorkflowPrerequisiteFlowOptions};
-use super::frontend::WorkflowPrerequisiteFrontend;
-use super::scope::{DirectoryIdentity, PrerequisiteScope};
+use crate::command::commands::workflow_prerequisites::{
+    check_flag_widening, DirectoryIdentity, PrerequisiteOutcome, PrerequisiteScope,
+    WorkflowPrerequisiteFlow, WorkflowPrerequisiteFlowOptions, WorkflowPrerequisiteFrontend,
+};
 
 /// The captured scope a squad task's prerequisite decisions are made for
 /// (WI 0088): the task's effective root and the [`MountScope`] recorded for it
@@ -212,7 +213,7 @@ pub fn collect_task_prerequisites(
     let needs = WorkflowPrerequisites::assume_all();
     let report = flow.preflight(&needs, true);
     let redaction = crate::engine::auth::redaction::RedactionSet::new();
-    let outcome = flow.resolve(&needs, report, &redaction, frontend)?;
+    let outcome = flow.resolve(report, &redaction, frontend)?;
     Ok(Some(task_policy_from_outcome(&outcome, frontend)))
 }
 
@@ -283,4 +284,38 @@ pub fn edit_task_policy(
     edit: &PrerequisitePolicy,
 ) -> PrerequisitePolicy {
     current.edited_task(edit)
+}
+/// Recheck remotely stored decisions against the operator's current ceiling.
+pub fn check_task_widening(
+    task: &PrerequisitePolicy,
+    global: &PrerequisitePolicy,
+) -> Result<(), CommandError> {
+    let mut flags = PrerequisiteFlags::default();
+    if task.git_identity.source == PolicySource::RemoteTask
+        && task.git_identity.use_ == CredentialUse::Allow
+    {
+        flags.identity = Some(match &task.git_identity.fixed {
+            Some(id) => IdentityFlag::Fixed {
+                name: id.name.clone(),
+                email: id.email.clone(),
+            },
+            None => IdentityFlag::Host,
+        });
+    }
+    if task.ssh.source == PolicySource::RemoteTask && task.ssh.use_ == CredentialUse::Allow {
+        flags.ssh = if task.ssh.whole_dir {
+            Some(SshFlag::All)
+        } else {
+            task.ssh.key.clone().map(SshFlag::Key)
+        };
+    }
+    if task.github_token.source == PolicySource::RemoteTask
+        && task.github_token.use_ == CredentialUse::Allow
+    {
+        flags.token = Some(match task.github_token.env_vars.first() {
+            Some(var) => TokenFlag::Env(var.clone()),
+            None => TokenFlag::Acquire,
+        });
+    }
+    check_flag_widening(FrontendKind::SQUAD_LOCAL, &flags, global)
 }

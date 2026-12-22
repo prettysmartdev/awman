@@ -23,7 +23,7 @@ impl InstanceCommandFrontend {
         &mut self,
         stage: &Stage,
     ) -> Result<Answer, CommandError> {
-        if self.cli_defaults().is_some() {
+        if self.preset_answers().is_some() {
             return Ok(Answer::Unavailable);
         }
         Ok(match stage {

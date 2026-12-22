@@ -1,12 +1,10 @@
-//! Real Squad key dispatch -> Dispatch -> AttachCommand -> terminal sessions
+//! Real attach dispatch in an ordinary tab -> Dispatch -> AttachCommand -> terminal sessions
 //! and WebSocket client -> production TUI bridge/emulator. Only the task
 //! gateway and the terminal producer are doubles; no host agent is invoked.
 use super::*;
-use crate::command::commands::remote_client::{SquadTaskWorkflowSource, WorkflowStateSource};
-use crate::command::commands::squad::attach::{
-    pin_current_run, AttachStartupPolicy, FollowEvent, RunFollower, TaskAttachEnd,
-};
+use crate::command::commands::attach::resolve::{read_pinned_terminals, RunResolver};
 use crate::command::commands::squad::gateway::{CreateTask, DaemonStatus, UpdateTask};
+use crate::command::commands::squad::run_resolver::TaskRunResolver;
 use crate::command::terminals::{AccessPolicy, OwnerEventLog, OwnerResolver, TerminalOperations};
 use crate::data::daemon_state::FeatureName;
 use crate::data::execution_event::{EventPayload, EventSource, EventSourcePhase};
@@ -34,6 +32,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 struct Events;
 impl OwnerEventLog for Events {
@@ -324,18 +323,10 @@ impl Fixture {
             server,
         }
     }
+    /// An ordinary tab: the viewer is a tab-hosted attach, not a Squad tab.
     fn app(&self) -> App {
-        let app = squad_app(&self.sandbox);
+        let app = super::app(&self.sandbox);
         app.backend.set_squad_gateway(self.gateway.clone());
-        app.active_tab()
-            .squad
-            .as_ref()
-            .unwrap()
-            .snapshot
-            .lock()
-            .unwrap()
-            .tasks
-            .push(self.gateway.task.clone());
         app
     }
     async fn finish(self) {
@@ -356,6 +347,16 @@ impl Fixture {
     }
 }
 
+/// The task alias of generic attach, through the production Dispatch path.
+fn attach(app: &mut App) {
+    app.spawn_command(
+        Dispatch::<TuiCommandFrontend>::parse_command_box_input("squad attach selected-task")
+            .unwrap(),
+    );
+}
+fn viewing(app: &App) -> bool {
+    app.active_tab().viewer.is_some()
+}
 fn wait(app: &mut App, label: &str, predicate: impl Fn(&App) -> bool) {
     awman_test_support::wait_for(label, Duration::from_secs(8), || {
         app.tick_all_tabs();
@@ -402,7 +403,7 @@ async fn squad_dispatch_follows_one_run_through_handoff_detach_reconnect_and_rep
         .collect::<String>();
     leader.push_output(history.as_bytes());
     let mut app = f.app();
-    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    attach(&mut app);
     wait(
         &mut app,
         "leader history in the production Squad slot",
@@ -417,7 +418,7 @@ async fn squad_dispatch_follows_one_run_through_handoff_detach_reconnect_and_rep
             })
         },
     );
-    assert!(!app.squad_grid_active());
+    assert!(viewing(&app));
     let screen = app
         .active_tab_mut()
         .focused_slot_mut()
@@ -431,15 +432,7 @@ async fn squad_dispatch_follows_one_run_through_handoff_detach_reconnect_and_rep
     );
     assert!(screen.contents().contains("leader history 0"));
     screen.set_scrollback(0);
-    let first_generation = app
-        .active_tab()
-        .squad
-        .as_ref()
-        .unwrap()
-        .attach_view
-        .as_ref()
-        .unwrap()
-        .generation;
+    assert!(viewing(&app));
     assert!(f.daemon.ops.control_holder(leader.id()).is_some());
     // The leader is not the viewer lifetime. No workflow exists yet.
     leader.exit(0);
@@ -450,15 +443,24 @@ async fn squad_dispatch_follows_one_run_through_handoff_detach_reconnect_and_rep
             app.active_tab().container_slots.is_empty() && status(app).contains("No workflow state")
         },
     );
-    assert!(!app.squad_grid_active());
+    assert!(viewing(&app));
     assert!(draw(&mut app, 160, 40).contains("No workflow state for this run yet"));
     f.gateway.state.lock().unwrap().workflow = Some(workflow(WorkflowPhase::Setup));
     wait(&mut app, "setup overview without a terminal", |app| {
         app.active_tab().shared.workflow.snapshot().view.is_some()
             && status(app).contains("Waiting for the next")
     });
-    assert!(!app.squad_grid_active());
+    assert!(viewing(&app));
     assert!(draw(&mut app, 160, 40).contains("prepare workspace"));
+    f.gateway.state.lock().unwrap().workflow = None;
+    wait(&mut app, "authoritative workflow disappearance", |app| {
+        app.active_tab().shared.workflow.snapshot().view.is_none()
+            && status(app).contains("No workflow state")
+    });
+    f.gateway.state.lock().unwrap().workflow = Some(workflow(WorkflowPhase::Setup));
+    wait(&mut app, "workflow restored", |app| {
+        app.active_tab().shared.workflow.snapshot().view.is_some()
+    });
     let (setup, _setup_input) = f.gateway.register(Some("setup"));
     setup.push_output(b"setup output\r\n");
     wait(&mut app, "setup terminal", |app| {
@@ -518,15 +520,12 @@ async fn squad_dispatch_follows_one_run_through_handoff_detach_reconnect_and_rep
     assert!(f.daemon.ops.control_holder(review.id()).is_some());
     let old_feeds = app.active_tab().shared.clone();
     let old_cancel = old_feeds.command_cancel.clone();
-    let root_poller = app.active_tab().squad.as_ref().unwrap().cancel.clone();
     app.active_tab_mut().workflow_overview_scroll_offset = 3;
     app.active_tab_mut().workflow_overview_hscroll_offset = 8;
     app.active_tab_mut().container_scroll_offset = 2;
     press(&mut app, KeyCode::Char('\\'), KeyModifiers::CONTROL);
     assert!(old_cancel.is_cancelled());
-    assert!(app.squad_grid_active());
-    assert_eq!(app.active_tab().squad.as_ref().unwrap().selected, 0);
-    assert!(!root_poller.is_cancelled());
+    assert!(!viewing(&app));
     assert_eq!(
         app.active_tab().container_window_state,
         tabs::ContainerWindowState::Hidden
@@ -566,21 +565,13 @@ async fn squad_dispatch_follows_one_run_through_handoff_detach_reconnect_and_rep
         .workflow
         .update_view(|view| *view = Some(Default::default()));
     app.active_tab_mut().drain_container_slot_events();
-    assert!(app.squad_grid_active());
+    assert!(!viewing(&app));
     // A reattach has a fresh generation and replays output written while away.
     build.push_output(b"while detached\r\n");
-    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
-    let session = app
-        .active_tab()
-        .squad
-        .as_ref()
-        .unwrap()
-        .attach_session
-        .clone();
-    let second_generation = session.current_generation().unwrap();
-    assert_ne!(first_generation, second_generation);
-    session.end_if_current(first_generation);
-    assert!(session.is_current(second_generation));
+    attach(&mut app);
+    // Immediate reattach: a fresh viewer token, the old one stays cancelled.
+    assert!(viewing(&app));
+    assert!(old_cancel.is_cancelled());
     assert!(!app.active_tab().shared.command_cancel.is_cancelled());
     wait(&mut app, "fresh replay after reattach", |app| {
         app.active_tab().container_slots.len() == 2
@@ -638,8 +629,8 @@ async fn squad_dispatch_follows_one_run_through_handoff_detach_reconnect_and_rep
     f.gateway.state.lock().unwrap().run.id = RunId::new();
     let (replacement, _replacement_input) = f.gateway.register(Some("replacement"));
     replacement.push_output(b"must not appear\r\n");
-    wait(&mut app, "run replacement returns to the grid", |app| {
-        app.squad_grid_active()
+    wait(&mut app, "run replacement ends the viewer", |app| {
+        !viewing(app)
     });
     assert!(app.active_tab().shared.workflow.snapshot().view.is_none());
     assert_eq!(f.gateway.state.lock().unwrap().opens.len(), opens_before);
@@ -689,7 +680,7 @@ async fn read_only_squad_switches_and_reattaches_without_taking_control() {
     assert_ne!(app.active_tab().focused_slot_idx, first);
     press(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
     press(&mut app, KeyCode::Char('4'), KeyModifiers::CONTROL);
-    assert!(app.squad_grid_active());
+    assert!(!viewing(&app));
     app.spawn_command(
         Dispatch::<TuiCommandFrontend>::parse_command_box_input(
             "squad attach selected-task --read-only",
@@ -705,7 +696,7 @@ async fn read_only_squad_switches_and_reattaches_without_taking_control() {
                 .all(|slot| !slot.step_name.is_empty())
     });
     press(&mut app, KeyCode::Char('\\'), KeyModifiers::CONTROL);
-    assert!(app.squad_grid_active());
+    assert!(!viewing(&app));
     awman_test_support::wait_for("read-only socket detach", Duration::from_secs(5), || {
         (f.daemon.clients.load(Ordering::SeqCst) == 0).then_some(())
     });
@@ -738,29 +729,27 @@ async fn read_only_squad_switches_and_reattaches_without_taking_control() {
 #[tokio::test]
 async fn run_and_workflow_snapshots_crossing_replacement_are_refused() {
     let f = Fixture::new("frontend::tui::contracts::squad_follow::daemon_journey::run_and_workflow_snapshots_crossing_replacement_are_refused").await;
-    let pin = pin_current_run(f.gateway.as_ref(), "selected-task")
-        .await
-        .unwrap();
-    let original = pin.run_id.clone();
+    let resolver = TaskRunResolver::new(
+        Some(f.gateway.clone()),
+        crate::data::config::env::EnvSnapshot::default(),
+    );
+    let pin = resolver.pin("selected-task").await.unwrap();
+    let original = pin.run_id.clone().unwrap();
     let (_leader, _input) = f.gateway.register(None);
-    let policy = AttachStartupPolicy {
-        window: Duration::from_millis(1),
-        check_interval: Duration::ZERO,
-    };
-    let mut follower = RunFollower::new(f.gateway.clone(), pin, policy, None, None);
     f.gateway.state.lock().unwrap().replace_during_terminals = true;
-    assert!(matches!(
-        follower.next(&CancellationToken::new()).await.unwrap(),
-        FollowEvent::RunEnded(TaskAttachEnd::RunCompleted)
-    ));
+    // A terminal listing that crossed a run replacement is never published.
+    assert!(read_pinned_terminals(&resolver, &pin)
+        .await
+        .unwrap()
+        .is_none());
     {
         let mut state = f.gateway.state.lock().unwrap();
         state.run.id = original.clone();
         state.workflow = Some(workflow(WorkflowPhase::Main));
         state.replace_during_workflow = true;
     }
-    let source = SquadTaskWorkflowSource::pinned(f.gateway.clone(), "selected-task", original);
-    assert!(source.fetch_workflow_state().await.unwrap().is_none());
+    // Nor is a workflow state read across one.
+    assert!(resolver.workflow_state(&pin).await.unwrap().is_none());
     f.finish().await;
 }
 
@@ -768,19 +757,19 @@ async fn run_and_workflow_snapshots_crossing_replacement_are_refused() {
 async fn squad_detach_while_waiting_never_opens_a_late_terminal() {
     let f = Fixture::new("frontend::tui::contracts::squad_follow::daemon_journey::squad_detach_while_waiting_never_opens_a_late_terminal").await;
     let mut app = f.app();
-    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    attach(&mut app);
     wait(&mut app, "startup wait from production dispatch", |app| {
         app.active_tab().container_slots.is_empty()
             && status(app).contains("Waiting for agent terminal")
     });
-    assert!(!app.squad_grid_active());
+    assert!(viewing(&app));
     let old = app.active_tab().shared.clone();
     press(&mut app, KeyCode::Char('\\'), KeyModifiers::CONTROL);
     let (late, _input) = f.gateway.register(None);
     late.push_output(b"late leader\r\n");
     // Reattach waits for the cancelled local command to release its session.
     // Its old end_attach/drop lease must not cancel the new generation.
-    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    attach(&mut app);
     old.workflow
         .update_view(|view| *view = Some(Default::default()));
     wait(&mut app, "new viewer survives older completion", |app| {
@@ -815,7 +804,7 @@ async fn squad_detach_while_waiting_never_opens_a_late_terminal() {
         },
     );
     app.tick_all_tabs();
-    assert!(app.squad_grid_active());
+    assert!(!viewing(&app));
     assert!(app.active_tab().shared.workflow.snapshot().view.is_none());
     assert_eq!(
         f.gateway.hub.get(late.id()).unwrap().state,
@@ -826,14 +815,29 @@ async fn squad_detach_while_waiting_never_opens_a_late_terminal() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lost_daemon_backend_keeps_squad_detachable_and_normal_tabs_fatal() {
-    let f = Fixture::new("frontend::tui::contracts::squad_follow::daemon_journey::lost_daemon_backend_keeps_squad_detachable_and_normal_tabs_fatal").await;
+async fn workflow_viewer_times_out_before_its_first_terminal() {
+    let f = Fixture::new("frontend::tui::contracts::squad_follow::daemon_journey::workflow_viewer_times_out_before_its_first_terminal").await;
+    let mut app = f.app();
+    attach(&mut app);
+    awman_test_support::wait_for("bounded startup timeout", Duration::from_secs(15), || {
+        app.tick_all_tabs();
+        (!viewing(&app) && status(&app).contains("did not start within")).then_some(())
+    });
+    assert!(app.active_tab().container_slots.is_empty());
+    assert_eq!(f.daemon.clients.load(Ordering::SeqCst), 0);
+    drop(app);
+    f.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_engine_shows_the_fatal_dialog_and_the_viewer_still_detaches_locally() {
+    let f = Fixture::new("frontend::tui::contracts::squad_follow::daemon_journey::lost_engine_shows_the_fatal_dialog_and_the_viewer_still_detaches_locally").await;
     let (leader, _input) = f.gateway.register(None);
     leader.push_output(b"last screen before loss\r\n");
     let mut app = f.app();
     let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    app.backend = Arc::new(LeaseLessBackend(app.backend.clone(), lost.clone()));
-    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    app.backend = Arc::new(LossBackend(app.backend.clone(), lost.clone()));
+    attach(&mut app);
     wait(&mut app, "viewer before complete backend loss", |app| {
         app.active_tab().container_slots.iter().any(|slot| {
             slot.step_name.starts_with("leader:")
@@ -846,36 +850,21 @@ async fn lost_daemon_backend_keeps_squad_detachable_and_normal_tabs_fatal() {
     });
     lost.store(true, Ordering::SeqCst);
     app.tick_all_tabs();
-    assert!(app.active_dialog.is_none());
-    // The loss is recorded at once (quitting from the Squad tab reports it)
-    // even though its dialog is deferred while the Squad tab presents it.
+    // A lost engine keeps today's fatal policy on every ordinary tab.
+    assert!(matches!(app.active_dialog, Some(Dialog::FatalError { .. })));
     assert!(app.remote_view.fatal_exit_code().is_some());
-    assert_eq!(app.active_tab().container_slots.len(), 1);
-    assert!(draw(&mut app, 160, 40).contains("view frozen"));
+    // The detach shortcut is routed before that dialog and ends only the
+    // local viewer: the daemon-owned terminal stays open.
     press(&mut app, KeyCode::Char('\\'), KeyModifiers::CONTROL);
     app.tick_all_tabs();
-    assert!(app.squad_grid_active());
-    assert!(app.active_dialog.is_none());
-    // The detach confirmation survives later ticks: the loss is presented
-    // once, not rewritten every tick.
-    app.tick_all_tabs();
-    app.tick_all_tabs();
-    assert!(
-        app.status_bar.text.contains("Detached from"),
-        "{}",
-        app.status_bar.text
-    );
+    assert!(!viewing(&app));
+    assert!(matches!(app.active_dialog, Some(Dialog::FatalError { .. })));
     assert!(app.active_tab().container_slots.is_empty());
     assert!(app.active_tab().shared.workflow.snapshot().view.is_none());
     assert_eq!(
         f.gateway.hub.get(leader.id()).unwrap().state,
         crate::data::terminal::TerminalState::Open
     );
-    // The existing engine-loss policy for a normal tab is unchanged.
-    app.active_tab = 0;
-    app.tick_all_tabs();
-    assert!(matches!(app.active_dialog, Some(Dialog::FatalError { .. })));
-    assert!(app.remote_view.fatal_exit_code().is_some());
     drop(app);
     f.finish().await;
 }
@@ -888,7 +877,7 @@ async fn an_undrained_slot_bounds_its_queue_and_still_detaches() {
     let (leader, _input) = f.gateway.register(None);
     leader.push_output(b"before flood\r\n");
     let mut app = f.app();
-    press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
+    attach(&mut app);
     wait(&mut app, "leader slot is live", |app| {
         app.active_tab().container_slots.iter().any(|slot| {
             slot.step_name.starts_with("leader:")
@@ -924,7 +913,7 @@ async fn an_undrained_slot_bounds_its_queue_and_still_detaches() {
     assert!(queued() <= bound, "queued {} > {bound}", queued());
     press(&mut app, KeyCode::Char('\\'), KeyModifiers::CONTROL);
     wait(&mut app, "detach while the slot was stalled", |app| {
-        app.squad_grid_active()
+        !viewing(app)
     });
     awman_test_support::wait_for("stalled viewer cleanup", Duration::from_secs(5), || {
         (f.daemon.clients.load(Ordering::SeqCst) == 0).then_some(())

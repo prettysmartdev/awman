@@ -189,7 +189,12 @@ pub enum EngineRequest {
     /// User pressed Ctrl-W. Engine should show the WCB for `step_name`
     /// (the currently-focused container in a parallel group; the single
     /// running step otherwise).
-    OpenControlBoard { step_name: String },
+    OpenControlBoard {
+        step_name: String,
+        /// The presenter launch that the user was looking at. Internal
+        /// workflow decisions and requests between launches have no slot.
+        launch_id: Option<crate::data::launch_metadata::LaunchId>,
+    },
     /// Frontend detected that `step_name`'s container is stuck
     /// (no PTY output for STUCK_TIMEOUT). Engine responds: if --yolo,
     /// start yolo countdown; if not --yolo, open WCB.

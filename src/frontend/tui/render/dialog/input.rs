@@ -77,7 +77,7 @@ pub(crate) fn render_text_input(
     );
     if hint_h > 0 {
         let hint = if title == dialogs::NEW_TAB_DIALOG_TITLE {
-            "[Enter] submit  [Esc] cancel  [Ctrl+S] open squad"
+            "[Enter] submit  [Esc] cancel"
         } else {
             "[Enter] submit  [Esc] cancel  [Ctrl-C] interrupt"
         };

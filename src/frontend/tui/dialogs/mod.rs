@@ -19,9 +19,7 @@ use crate::command::dispatch::frontend_action::FrontendAction;
 use crate::data::prompt::Prompt;
 use crate::frontend::tui::text_edit::TextEdit;
 
-/// Title of the `Ctrl-T` New Tab dialog. The key handler's `Ctrl-S` intercept
-/// and the renderer's `[Ctrl+S] open squad` hint are both keyed off this one
-/// string, so the shortcut and its advertisement can never disagree.
+/// Title of the `Ctrl-T` New Tab dialog.
 pub(crate) const NEW_TAB_DIALOG_TITLE: &str = "New Tab";
 
 /// The active dialog state stored in `App`.
@@ -54,6 +52,10 @@ pub enum Dialog {
     },
     WorkflowControlBoard(WorkflowControlBoardState),
     WorkflowYoloCountdown(WorkflowYoloCountdownState),
+    /// The engine's close grace countdown for the active tab's finished
+    /// run, shown like the yolo countdown. The engine ticks it; Esc only
+    /// hides it in this TUI.
+    TabClosing(TabClosingState),
     WorkflowStepConfirm(WorkflowStepConfirmState),
     MountScope(MountScopeState),
     /// The `Ctrl-Q` work-queue panel and its item body view (WI 0143).
@@ -72,10 +74,10 @@ pub enum Dialog {
     /// description can never push the history off the bottom of the detail
     /// modal. Opened with `h` from the card grid or from the detail modal.
     SquadTaskHistory(SquadHistoryState),
-    /// Confirmation before removing a squad task (WI 0102). `y` dispatches
-    /// `squad remove <name>`; `n`/`Esc` dismisses.
+    /// Confirmation before removing the task identified by its immutable ID.
     SquadRemoveConfirm {
         name: String,
+        task_id: crate::data::ids::TaskId,
     },
     /// Confirmation before triggering, cancelling or pausing a squad task
     /// from the card grid or the detail modal.
@@ -85,8 +87,9 @@ pub enum Dialog {
     /// `action` dispatches to. This dialog holds the two facts the frontend
     /// does own — which task, and which answer a keypress is.
     SquadActionConfirm {
+        task_id: crate::data::ids::TaskId,
+        run_id: Option<crate::data::ids::RunId>,
         action: FrontendAction,
-        name: String,
         prompt: Prompt<SquadConfirmDecision>,
     },
     /// Confirmation before enabling squad in the global config or starting
@@ -131,6 +134,12 @@ pub enum Dialog {
 /// the tab's (or focused slot's) countdown state. The engine never asks it
 /// as a question: it shows the countdown and lets the user cancel it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabClosingState {
+    /// How the run ended, as the user reads it ("Completed").
+    pub outcome: String,
+    pub remaining_secs: u64,
+}
+
 pub struct WorkflowYoloCountdownState {
     pub step_name: String,
     pub remaining_secs: u64,
@@ -206,6 +215,8 @@ pub struct SquadDetailState {
 #[derive(Debug, Clone)]
 pub struct SquadHistoryState {
     pub name: String,
+    pub task_id: crate::data::ids::TaskId,
+    pub loaded: bool,
     pub runs: Vec<crate::data::fs::task_store::Run>,
     pub selected: usize,
     pub from_detail: bool,
@@ -517,7 +528,7 @@ pub fn render_close_tab_confirm(area: Rect, frame: &mut Frame) {
 /// Render the workflow-cancel confirmation dialog (Ctrl+C while a workflow
 /// is running).
 pub fn render_workflow_cancel_confirm(area: Rect, frame: &mut Frame) {
-    let keys = "[y] cancel execution   [n / Esc] keep running";
+    let keys = "[y] cancel execution   [Ctrl-T] close tab   [n / Esc] keep running";
     render_frontend_prompt("workflow_cancel_confirm", keys, (64, 11), area, frame);
 }
 

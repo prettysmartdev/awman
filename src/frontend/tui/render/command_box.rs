@@ -18,10 +18,10 @@ use super::*;
 /// - Cursor sits at `area.x + 1 (border) + 2 ("> " prefix) + cursor_col` and
 ///   is suppressed if it would overlap the right border
 pub(super) fn render_command_box(app: &App, area: Rect, frame: &mut Frame) {
-    // WI 0112: on the squad tab's card grid the box is permanently inactive —
+    // WI 0112: on a tab that takes no typed commands the box is inactive —
     // nothing typed there does anything — so it says how to drive the tab
     // instead, and never places the cursor.
-    if app.squad_grid_active() {
+    if let Some(text) = app.inactive_command_box_text() {
         let block = Block::default()
             .title(" command (inactive) ")
             .borders(Borders::ALL)
@@ -31,7 +31,7 @@ pub(super) fn render_command_box(app: &App, area: Rect, frame: &mut Frame) {
         frame.render_widget(block, area);
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                SQUAD_INACTIVE_COMMAND_BOX_TEXT,
+                text,
                 Style::default().fg(Color::DarkGray),
             ))),
             inner,
@@ -125,10 +125,6 @@ pub(super) fn render_command_box(app: &App, area: Rect, frame: &mut Frame) {
     }
 }
 
-/// What the inactive command box says on the squad tab (WI 0112).
-pub(crate) const SQUAD_INACTIVE_COMMAND_BOX_TEXT: &str =
-    "  Use \u{2191} \u{2193} \u{2190} \u{2192} and Enter to navigate the squad tab";
-
 /// How many leading characters of the command-box input to hide so the
 /// cursor stays visible (E.1 horizontal scroll). With a zero-width box
 /// (degenerate terminal) everything scrolls off and the cursor pins to
@@ -152,7 +148,7 @@ pub(super) fn render_suggestion_row(app: &App, area: Rect, frame: &mut Frame) {
     // WI 0112: the squad indicator is pinned to the far right of this row on
     // every tab, in both of the row's modes. Whatever else the row shows is
     // fitted into what the indicator leaves, never the other way round.
-    let mut indicator = squad_indicator_spans(app, area.width);
+    let mut indicator = super::squad::indicator_spans(app, area.width);
     // WI 0143: new / for-you work items sit just left of the squad indicator.
     if let Some(text) = app.queue_badge.text() {
         let badge = format!(" {text} ");
@@ -338,56 +334,6 @@ pub(super) fn render_suggestion_row(app: &App, area: Rect, frame: &mut Frame) {
         ),
     ]));
     frame.render_widget(para, area);
-}
-
-/// The bottom-row squad indicator (WI 0112): `squad ●` with the word in grey
-/// and the circle in the state colour, plus a one-cell right margin. Below
-/// the full width only the circle (and margin) is drawn; below two cells,
-/// nothing.
-fn squad_indicator_spans(app: &App, available: u16) -> Vec<Span<'static>> {
-    use crate::engine::squad::SquadHealth as SquadIndicator;
-
-    let state = app
-        .squad_indicator
-        .lock()
-        .map(|g| *g)
-        .unwrap_or(SquadIndicator::Unknown);
-    let colour = squad_indicator_color(state);
-    let circle = Span::styled("\u{25cf}", Style::default().fg(colour));
-    let margin = Span::raw(" ");
-    // "squad " + "●" + " "
-    const FULL_WIDTH: u16 = 8;
-    if available >= FULL_WIDTH {
-        vec![
-            Span::styled("squad ", Style::default().fg(Color::DarkGray)),
-            circle,
-            margin,
-        ]
-    } else if available >= 2 {
-        vec![circle, margin]
-    } else {
-        Vec::new()
-    }
-}
-
-/// The indicator colour for each daemon-health state (WI 0112). `Unknown`
-/// renders exactly like `NotRunning`.
-///
-/// `EnvUnmet` (WI 0116 §6c) shares `Unreachable`'s yellow, and that is a
-/// decision rather than a collision: both mean "needs a look, not broken", they
-/// cannot co-occur — an unreachable daemon cannot report coverage — and
-/// `Unreachable` outranks `EnvUnmet` in `classify` anyway. An eighth colour to
-/// separate two states that never appear together would cost more than it
-/// explains.
-pub(crate) fn squad_indicator_color(state: crate::engine::squad::SquadHealth) -> Color {
-    use crate::engine::squad::SquadHealth as SquadIndicator;
-    match state {
-        SquadIndicator::Unknown | SquadIndicator::NotRunning => Color::DarkGray,
-        SquadIndicator::Unreachable | SquadIndicator::EnvUnmet => Color::Yellow,
-        SquadIndicator::Failed => Color::Red,
-        SquadIndicator::Running => Color::Blue,
-        SquadIndicator::Healthy => Color::Green,
-    }
 }
 
 /// Truncate a string to at most `max` characters, replacing the middle with an

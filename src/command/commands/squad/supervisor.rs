@@ -24,7 +24,6 @@ use crate::data::config::env::EnvSnapshot;
 use crate::data::config::file::{global_config_path, ConfigFile, FileKind};
 use crate::data::fs::DataPaths;
 use crate::engine::daemon::DaemonSupervisor;
-use crate::engine::squad::{SquadHealth, SquadSupervisor};
 
 /// How long the TUI waits for a daemon it started to answer.
 const START_TIMEOUT: Duration = Duration::from_secs(20);
@@ -145,38 +144,6 @@ impl DaemonResolver {
             GatewayNeed::IfRunning => Ok(self
                 .client()?
                 .map(|client| Arc::new(DaemonSquadClient::new(client)) as Arc<dyn TaskGateway>)),
-        }
-    }
-
-    /// Probe squad once and report its [`SquadHealth`]. Starts nothing.
-    pub async fn health(&self, timeout: Duration) -> SquadHealth {
-        tokio::time::timeout(timeout, self.probe_health())
-            .await
-            .unwrap_or(SquadHealth::Unreachable)
-    }
-
-    /// One health probe for a caller that holds no resolver (the TUI's
-    /// indicator poller). An unresolvable home is a daemon this process got
-    /// no answer from: `Unreachable`.
-    pub async fn health_from_env(env: &EnvSnapshot, timeout: Duration) -> SquadHealth {
-        match Self::from_env(env) {
-            Ok(resolver) => resolver.health(timeout).await,
-            Err(_) => SquadHealth::Unreachable,
-        }
-    }
-
-    async fn probe_health(&self) -> SquadHealth {
-        match self.daemon_is_running() {
-            Ok(true) => {}
-            Ok(false) => return SquadHealth::NotRunning,
-            Err(_) => return SquadHealth::Unreachable,
-        }
-        let Ok(Some(client)) = self.client() else {
-            return SquadHealth::Unreachable;
-        };
-        match DaemonSquadClient::new(client).list().await {
-            Ok(tasks) => SquadSupervisor::health_of_running(Some(&tasks)),
-            Err(_) => SquadSupervisor::health_of_running(None),
         }
     }
 

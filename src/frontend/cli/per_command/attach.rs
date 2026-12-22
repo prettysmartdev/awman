@@ -46,10 +46,10 @@ fn output_filter(tty: bool, policy: HostOutputPolicy) -> CliFilter {
     CliFilter(tty.then(|| (HostOutputFilter::new(policy), HostOutputFilter::new(policy))))
 }
 
-// Ctrl-C remains a viewer control even for a read-only session. Preserve the
+// Ctrl-C and Ctrl-\\ remain viewer controls even for a read-only session. Preserve the
 // input preceding it; no byte following the detach key is sent to the agent.
 fn input_before_detach(bytes: &[u8]) -> (&[u8], bool) {
-    match bytes.iter().position(|b| *b == 3) {
+    match bytes.iter().position(|b| matches!(*b, 0x03 | 0x1c)) {
         Some(at) => (&bytes[..at], true),
         None => (bytes, false),
     }
@@ -156,6 +156,7 @@ impl AttachCommandFrontend for CliFrontend {
             let mut filter = output_filter(tty, policy);
             let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
             let stop = CancellationToken::new();
+            let _stop_on_drop = stop.clone().drop_guard();
             let input = spawn_input(input_tx, stop.clone());
             let hup = hangup_signal();
             tokio::pin!(hup);
@@ -191,7 +192,13 @@ impl AttachCommandFrontend for CliFrontend {
                     }
                     Some(bytes) = input_rx.recv() => {
                         let (bytes, detach) = input_before_detach(&bytes);
-                        if writable && !bytes.is_empty() && stream.send(TerminalClientFrame::Input { bytes: bytes.to_vec() }).await.is_err() { reason = DetachReason::Hangup; break; }
+                        if !read_only && !bytes.is_empty() {
+                            if !writable {
+                                if stream.send(TerminalClientFrame::TakeControl).await.is_err() { reason = DetachReason::Hangup; break; }
+                                writable = true;
+                            }
+                            if stream.send(TerminalClientFrame::Input { bytes: bytes.to_vec() }).await.is_err() { reason = DetachReason::Hangup; break; }
+                        }
                         if detach { break; }
                     }
                     frame = stream.next() => match frame {
@@ -210,10 +217,14 @@ impl AttachCommandFrontend for CliFrontend {
                             if out.write_all(&safe).and_then(|_| out.flush()).is_err() { reason = DetachReason::Hangup; break; }
                         }
                         Ok(Some(TerminalFrame::Exit { code })) => { exit_code.store(code, std::sync::atomic::Ordering::Relaxed); break; }
+                        Ok(Some(TerminalFrame::ControlState { holder, yours })) => {
+                            if writable && !yours && holder.is_some() { eprintln!("awman: terminal control transferred; type to reclaim it"); }
+                            writable = yours && !read_only;
+                        }
                         Ok(Some(TerminalFrame::Error { code, .. })) => {
                             if writable && matches!(code.as_str(), "control_held" | "input_not_allowed") {
                                 writable = false;
-                                eprintln!("awman: terminal control unavailable; watching read-only");
+                                eprintln!("awman: terminal control unavailable; type to retry");
                             }
                         }
                         Ok(Some(TerminalFrame::AutomationState { snapshot })) => { if snapshot.status_support == crate::data::automation::StatusSupport::BestEffort { eprintln!("awman: Best-effort automation status"); } }
@@ -261,4 +272,18 @@ async fn hangup_signal() {
         return;
     }
     std::future::pending::<()>().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::input_before_detach;
+
+    #[test]
+    fn raw_detach_shortcuts_are_consumed_before_terminal_input() {
+        for shortcut in [0x03, 0x1c] {
+            let input = [b'a', shortcut, b'b'];
+            assert_eq!(input_before_detach(&input), (b"a".as_slice(), true));
+        }
+        assert_eq!(input_before_detach(b"abc"), (b"abc".as_slice(), false));
+    }
 }

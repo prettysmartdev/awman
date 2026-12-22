@@ -25,13 +25,12 @@ pub(super) fn handle(app: &mut App, action: Action) {
                     app.active_tab_mut().dismiss_on_screen_countdown();
                     app.active_dialog = None;
                 }
-                let focused_step = app
-                    .active_tab()
-                    .focused_slot()
-                    .map(|slot| slot.step_name.clone())
-                    .unwrap_or_default();
+                let focused = app.active_tab().focused_slot();
                 let _ = tx.send(crate::engine::workflow::EngineRequest::OpenControlBoard {
-                    step_name: focused_step,
+                    step_name: focused
+                        .map(|slot| slot.step_name.clone())
+                        .unwrap_or_default(),
+                    launch_id: focused.map(tabs::ContainerSlot::launch_id),
                 });
             }
         }
@@ -74,8 +73,8 @@ pub(super) fn handle(app: &mut App, action: Action) {
             // table with the same row still selected.
             if let Some(Dialog::SquadTaskHistory(state)) = &mut app.active_dialog {
                 if state.run_detail.take().is_some() {
-                    if let Some(squad) = app.active_tab().squad.as_ref() {
-                        if let Ok(mut request) = squad.run_workflow_request.lock() {
+                    if let Some(dashboard) = app.active_dashboard() {
+                        if let Ok(mut request) = dashboard.run_workflow_request.lock() {
                             *request = None;
                         }
                     }
@@ -83,10 +82,18 @@ pub(super) fn handle(app: &mut App, action: Action) {
                 }
             }
             if let Some(Dialog::SquadTaskHistory(state)) = &app.active_dialog {
-                let (name, from_detail) = (state.name.clone(), state.from_detail);
-                if !(from_detail && reopen_squad_detail(app, &name)) {
+                let (task_id, from_detail) = (state.task_id.clone(), state.from_detail);
+                if !(from_detail && squad::reopen_squad_detail(app, &task_id)) {
                     app.active_dialog = None;
                 }
+                return;
+            }
+            if matches!(app.active_dialog, Some(Dialog::TabClosing(_))) {
+                // The engine's countdown keeps running; Esc hides it here
+                // for this generation only.
+                let tab = app.active_tab_mut();
+                tab.closing_hidden = tab.closing.as_ref().map(|closing| closing.generation);
+                app.active_dialog = None;
                 return;
             }
             if matches!(app.active_dialog, Some(Dialog::WorkflowYoloCountdown(_))) {

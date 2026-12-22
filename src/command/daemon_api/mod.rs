@@ -22,6 +22,7 @@ pub use operations::{Feature, FeatureState, Operation};
 use std::sync::{Arc, Mutex};
 
 pub struct DaemonApi {
+    pub(crate) squad_mutation: tokio::sync::Mutex<()>,
     pub runtime: Arc<DaemonRuntime>,
     pub worker: Option<Arc<worker::WorkerApi>>,
     pub squad: Option<Arc<dyn TaskGateway>>,
@@ -37,6 +38,7 @@ pub struct DaemonApi {
 impl DaemonApi {
     pub fn new(runtime: Arc<DaemonRuntime>) -> Self {
         Self {
+            squad_mutation: Default::default(),
             worker: Some(runtime.worker().api.clone()),
             squad: Some(runtime.squad().gateway.clone()),
             engines: runtime.engines().clone(),

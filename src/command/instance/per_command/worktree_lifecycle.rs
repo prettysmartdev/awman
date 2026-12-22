@@ -22,7 +22,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
         files: &[String],
         suggested_message: &str,
     ) -> Result<PreWorktreeDecision, CommandError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.pre_worktree_uncommitted_files(suggested_message));
         }
         let choice =
@@ -41,7 +41,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
         path: &Path,
         branch: &str,
     ) -> Result<ExistingWorktreeDecision, CommandError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.existing_worktree());
         }
         self.pick_from_keyed_prompt(&prompts::existing_worktree(path, branch))
@@ -67,7 +67,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
         &mut self,
         prompt: &PostWorkflowWorktreePrompt,
     ) -> Result<PostWorkflowWorktreeAction, CommandError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.post_workflow_action(prompt));
         }
         self.pick_from_keyed_prompt(&prompts::post_workflow_action(prompt))
@@ -80,7 +80,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
         files: &[String],
         suggested_message: &str,
     ) -> Result<Option<String>, CommandError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.worktree_commit_before_merge(suggested_message));
         }
         if !self.pick_from_keyed_prompt(&prompts::worktree_commit_before_merge(branch, files))? {
@@ -90,7 +90,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
     }
 
     fn ask_merge_mode(&mut self, branch: &str) -> Result<WorktreeMergeMode, CommandError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.merge_mode());
         }
         self.pick_from_keyed_prompt(&prompts::merge_mode(branch))
@@ -102,7 +102,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
         files: &[String],
         suggested_message: &str,
     ) -> Result<DirtyMergeTargetDecision, CommandError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.dirty_merge_target());
         }
         let choice =
@@ -117,7 +117,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
     }
 
     fn ask_launch_merge_fix_agent(&mut self, failure: &MergeFailure) -> Result<bool, CommandError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.launch_merge_fix_agent());
         }
         self.pick_from_keyed_prompt(&prompts::merge_fix_launch(failure))
@@ -128,7 +128,7 @@ impl WorktreeLifecycleFrontend for InstanceCommandFrontend {
         branch: &str,
         path: &Path,
     ) -> Result<bool, CommandError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.confirm_worktree_cleanup());
         }
         self.pick_from_keyed_prompt(&prompts::worktree_cleanup(branch, path))

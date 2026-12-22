@@ -932,22 +932,6 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         "Run the squad scheduler.",
     ),
     row(
-        "daemon.features.squad.interaction",
-        INTERACTION,
-        "\"interactive\"",
-        Global,
-        true,
-        "How squad evaluations interact.",
-    ),
-    row(
-        "daemon.features.squad.allowOverride",
-        Bool,
-        "true",
-        Global,
-        true,
-        "Let a squad task choose its own interaction.",
-    ),
-    row(
         "daemon.features.squad.maxConcurrentJobs",
         POSITIVE,
         "1",
@@ -1599,6 +1583,12 @@ pub fn path_segments(path: &str) -> Vec<String> {
 /// Resolve a concrete dotted path (`workServers.infact.url`) to its row and
 /// the bound `*` names. Rejects names that fail [`MAP_NAME`].
 pub fn resolve(path: &str) -> Result<ResolvedKey, KeyError> {
+    if super::retired::is_retired_squad_setting(path) {
+        return Err(KeyError::Value {
+            path: path.to_string(),
+            reason: "Squad runs are always interactive".into(),
+        });
+    }
     let owned = path_segments(path);
     let segments: Vec<&str> = owned.iter().map(String::as_str).collect();
     for key in CONFIG_KEYS {

@@ -1,11 +1,25 @@
 //! Reconnect and dialog contracts against the production frame reducer.
 //! Private component state; no host environment, daemon, or network is used.
 use super::*;
+
+#[test]
+fn explicit_terminal_claim_sizes_coalesce_while_the_view_cannot_send() {
+    let (io, mut pipes) = slot_channels();
+    let sender = io.claim_tx.as_ref().unwrap();
+    for cols in 80..180 {
+        sender.send(Some((cols, 24))).unwrap();
+    }
+    assert!(pipes.claim_rx.has_changed().unwrap());
+    assert_eq!(*pipes.claim_rx.borrow_and_update(), Some((179, 24)));
+    assert!(!pipes.claim_rx.has_changed().unwrap());
+}
 use crate::data::{
     annotations::Annotations,
     dialog::DialogRequest,
     frontend_protocol::{FrontendKindWire, HelloEnv, FRONTEND_SUBPROTOCOL},
-    instance_snapshot::{LabelColorWire, SessionView, StatusLine, TabLabelWire, YoloState},
+    instance_snapshot::{
+        LabelColorWire, SessionView, SquadHealthWire, StatusLine, TabLabelWire, YoloState,
+    },
     session::{SessionType, StaticGitRootResolver},
     workflow_state::CountdownKind,
 };
@@ -43,7 +57,7 @@ fn unit(id: &'static str) -> Unit {
         stop: CancellationToken::new(),
         next_ticket: AtomicU64::new(1),
         reconnects: AtomicU64::new(0),
-        squad: Arc::new(Mutex::new(SquadHealth::Unknown)),
+        present_engine_tabs: false,
         runtime: tokio::runtime::Handle::current(),
     });
     Unit {
@@ -56,6 +70,7 @@ fn unit(id: &'static str) -> Unit {
 fn hello_for(root: &Path, role: FrontendRole) -> Hello {
     let home = root.join("home");
     Hello {
+        access: Default::default(),
         protocol: FRONTEND_SUBPROTOCOL.into(),
         build: "test-build".into(),
         kind: FrontendKindWire::Tui,
@@ -159,6 +174,7 @@ fn slot(step_name: &str, terminal: Option<TerminalId>) -> SlotSnapshot {
 fn tab_snapshot(root: &Path, tab_id: TabId, slots: Vec<SlotSnapshot>) -> TabSnapshot {
     let cwd = root.join("repo");
     TabSnapshot {
+        open_request_id: None,
         tab_id,
         session: SessionView {
             session_id: SessionId::new(),
@@ -198,10 +214,15 @@ fn tab_snapshot(root: &Path, tab_id: TabId, slots: Vec<SlotSnapshot>) -> TabSnap
         last_container_summary: None,
         annotations: Annotations::new(),
         project_id: None,
+        closable: true,
+        submittable: true,
+        close_refusal: None,
+        closing: None,
     }
 }
 fn instance_snapshot(tabs: Vec<TabSnapshot>) -> InstanceSnapshot {
     InstanceSnapshot {
+        state_seq: 0,
         instance_id: InstanceId::new(),
         created_at: chrono::Utc::now(),
         annotations: Annotations::new(),
@@ -213,6 +234,7 @@ fn instance_snapshot(tabs: Vec<TabSnapshot>) -> InstanceSnapshot {
         pending_dialogs: Vec::new(),
         running_jobs: 1,
         projects: Default::default(),
+        squad: None,
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -248,6 +270,7 @@ async fn workflow_requests_survive_sequential_container_replacement() {
     requests
         .send(EngineRequest::OpenControlBoard {
             step_name: String::new(),
+            launch_id: Some(leader.launch_metadata().launch_id),
         })
         .unwrap();
     unit.delta(InstanceDelta::SlotExited {
@@ -263,8 +286,8 @@ async fn workflow_requests_survive_sequential_container_replacement() {
     });
     assert!(
         unit.sent().iter().any(|frame| matches!(frame,
-        FrontendFrame::WorkflowRequest { tab_id: id, .. } if id == &tab_id)),
-        "a container replacement must not discard a queued Ctrl-W"
+        FrontendFrame::WorkflowRequest { tab_id: id, request: WorkflowRequestWire::OpenControlBoard { launch_id: Some(launch_id), .. } } if id == &tab_id && *launch_id == leader.launch_metadata().launch_id)),
+        "a container replacement must not retarget a queued Ctrl-W"
     );
 
     // The presenter may still hold its original sender while processing the
@@ -272,16 +295,19 @@ async fn workflow_requests_survive_sequential_container_replacement() {
     requests
         .send(EngineRequest::OpenControlBoard {
             step_name: "final".into(),
+            launch_id: None,
         })
         .expect("the running workflow must retain its request channel");
     assert!(unit.sent().iter().any(|frame| matches!(frame,
-        FrontendFrame::WorkflowRequest { request: WorkflowRequestWire::OpenControlBoard { step_name }, .. }
+        FrontendFrame::WorkflowRequest { request: WorkflowRequestWire::OpenControlBoard { step_name, .. }, .. }
             if step_name == "final")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dynamic_sequential_replacement_reattaches_workflow_requests() {
-    let mut unit = unit ("command::instance::remote::contracts::dynamic_sequential_replacement_reattaches_workflow_requests") ;
+    let mut unit = unit(
+        "command::instance::remote::contracts::dynamic_sequential_replacement_reattaches_workflow_requests",
+    );
     let tab_id = TabId::new();
     unit.welcome(instance_snapshot(vec![tab_snapshot(
         &unit.root,
@@ -308,9 +334,10 @@ async fn dynamic_sequential_replacement_reattaches_workflow_requests() {
     requests
         .send(EngineRequest::OpenControlBoard {
             step_name: "leader".into(),
+            launch_id: None,
         })
         .unwrap();
-    assert ! (unit . sent () . iter () . any (| frame | matches ! (frame , FrontendFrame :: WorkflowRequest { request : WorkflowRequestWire :: OpenControlBoard { step_name } , .. } if step_name == "leader")));
+    assert ! (unit . sent () . iter () . any (| frame | matches ! (frame , FrontendFrame :: WorkflowRequest { request : WorkflowRequestWire :: OpenControlBoard { step_name, .. } , .. } if step_name == "leader")));
     tab.feeds.signals.touch_user_for_step(Some("build"));
     assert ! (unit . sent () . iter () . any (| frame | matches ! (frame , FrontendFrame :: Activity { step_name : Some (step_name) , .. } if step_name == "build")));
     tab.feeds.signals.touch_user_for_step(Some("test"));
@@ -318,7 +345,9 @@ async fn dynamic_sequential_replacement_reattaches_workflow_requests() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attaching_mid_parallel_group_stashes_the_backbone_before_step_slots() {
-    let unit = unit ("command::instance::remote::contracts::attaching_mid_parallel_group_stashes_the_backbone_before_step_slots") ;
+    let unit = unit(
+        "command::instance::remote::contracts::attaching_mid_parallel_group_stashes_the_backbone_before_step_slots",
+    );
     let tab_id = TabId::new();
     let mut backbone = slot("", None);
     backbone.dormant = true;
@@ -350,7 +379,9 @@ async fn attaching_mid_parallel_group_stashes_the_backbone_before_step_slots() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnect_reconciles_parallel_transitions_and_cleared_reports() {
     use crate::data::program_status::{EffectiveStatus, ProgramState};
-    let unit = unit ("command::instance::remote::contracts::reconnect_reconciles_parallel_transitions_and_cleared_reports") ;
+    let unit = unit(
+        "command::instance::remote::contracts::reconnect_reconciles_parallel_transitions_and_cleared_reports",
+    );
     let tab_id = TabId::new();
     let backbone = slot("", None);
     unit.welcome(instance_snapshot(vec![tab_snapshot(
@@ -376,6 +407,7 @@ async fn reconnect_reconciles_parallel_transitions_and_cleared_reports() {
         id: None,
     });
     step.yolo = Some(YoloState {
+        generation: 0,
         step_name: "build".into(),
         remaining_secs: 5,
         kind: CountdownKind::AgentDone,
@@ -425,9 +457,106 @@ async fn reconnect_reconciles_parallel_transitions_and_cleared_reports() {
     );
     assert ! (queued . iter () . all (| event | ! matches ! (event , ContainerSlotEvent :: Launched { launch , .. } if launch.facts.step.as_deref() == Some("review"))) , "the next sequential step must not become a parallel slot");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_retires_missing_sequential_slots_and_fences_countdown_flags() {
+    let mut unit = unit("command::instance::remote::contracts::reconnect_retires_missing_sequential_slots_and_fences_countdown_flags");
+    let tab_id = TabId::new();
+    let backbone = slot("", None);
+    let mut current = tab_snapshot(&unit.root, tab_id.clone(), vec![backbone.clone()]);
+    current.yolo = Some(YoloState {
+        generation: 1,
+        step_name: "leader".into(),
+        remaining_secs: 5,
+        kind: CountdownKind::AgentDone,
+    });
+    unit.welcome(instance_snapshot(vec![current.clone()]));
+    let InitialTabOpened::Normal { tab } = unit.backend.open_initial(session_spec(&unit.root))
+    else {
+        panic!("expected daemon tab");
+    };
+    tab.feeds.container.events.lock().unwrap().clear();
+    tab.feeds.yolo_cancel_flag.store(true, Ordering::SeqCst);
+    current.yolo.as_mut().unwrap().generation = 2;
+    unit.welcome(instance_snapshot(vec![current.clone()]));
+    assert!(!tab.feeds.yolo_cancel_flag.load(Ordering::SeqCst));
+    assert!(unit
+        .sent()
+        .iter()
+        .all(|frame| !matches!(frame, FrontendFrame::CancelCountdown { .. })));
+    current.slots.clear();
+    current.yolo = None;
+    unit.welcome(instance_snapshot(vec![current]));
+    let events = tab.feeds.container.events.lock().unwrap();
+    assert!(events.iter().any(|event| matches!(event,
+        ContainerSlotEvent::SequentialRetired { launch_id } if *launch_id == backbone.launch_metadata().launch_id
+    )));
+    assert!(tab.feeds.yolo_state.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn uncertain_outbound_mutations_are_resolved_without_retransmission() {
+    let mut unit = unit("command::instance::remote::contracts::uncertain_outbound_mutations_are_resolved_without_retransmission");
+    let tab_id = TabId::new();
+    unit.welcome(instance_snapshot(vec![tab_snapshot(
+        &unit.root,
+        tab_id.clone(),
+        Vec::new(),
+    )]));
+    let InitialTabOpened::Normal { tab } = unit.backend.open_initial(session_spec(&unit.root))
+    else {
+        panic!("expected daemon tab");
+    };
+    let (reply, result) = std::sync::mpsc::channel();
+    let (run, _, _) = new_run(tab.feeds);
+    unit.backend.shared.lock().tabs[0].pending = Some(PendingSubmit {
+        run,
+        saw_yolo_mode: false,
+        expected_command: "exec workflow".into(),
+        reply,
+    });
+    // The reconnect snapshot did not confirm the attempted submission.
+    unit.welcome(instance_snapshot(vec![tab_snapshot(
+        &unit.root,
+        tab_id.clone(),
+        Vec::new(),
+    )]));
+    discard_uncertain_requests(
+        &mut unit.backend.shared.lock(),
+        [
+            Outbound::Frame(FrontendFrame::Submit {
+                tab_id: tab_id.clone(),
+                input: SubmitInput::Argv {
+                    args: vec!["exec".into(), "workflow".into()],
+                },
+                pty_size: TermSize { cols: 80, rows: 24 },
+            }),
+            Outbound::Frame(FrontendFrame::CancelCountdown {
+                tab_id,
+                step_name: None,
+                generation: Some(1),
+            }),
+        ]
+        .into_iter(),
+    );
+    assert!(result
+        .try_recv()
+        .expect("uncertain submit wakes the caller")
+        .is_err());
+    assert!(unit.backend.shared.lock().tabs[0].pending.is_none());
+    assert!(unit.backend.poll().iter().any(|event| matches!(event,
+        BackendEvent::Notice { text, .. } if text.contains("before retrying")
+    )));
+    assert!(unit.sent().iter().all(|frame| !matches!(
+        frame,
+        FrontendFrame::Submit { .. } | FrontendFrame::CancelCountdown { .. }
+    )));
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_closed_dialogs_late_response_cannot_answer_the_next_dialog() {
-    let mut unit = unit ("command::instance::remote::contracts::a_closed_dialogs_late_response_cannot_answer_the_next_dialog") ;
+    let mut unit = unit(
+        "command::instance::remote::contracts::a_closed_dialogs_late_response_cannot_answer_the_next_dialog",
+    );
     let tab_id = TabId::new();
     unit.welcome(instance_snapshot(vec![tab_snapshot(
         &unit.root,
@@ -496,7 +625,9 @@ async fn a_closed_dialogs_late_response_cannot_answer_the_next_dialog() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reconnect_acknowledges_a_submitted_workflow_from_its_snapshot_slot() {
-    let unit = unit ("command::instance::remote::contracts::reconnect_acknowledges_a_submitted_workflow_from_its_snapshot_slot") ;
+    let unit = unit(
+        "command::instance::remote::contracts::reconnect_acknowledges_a_submitted_workflow_from_its_snapshot_slot",
+    );
     let tab_id = TabId::new();
     unit.welcome(instance_snapshot(vec![tab_snapshot(
         &unit.root,
@@ -539,7 +670,9 @@ async fn reconnect_acknowledges_a_submitted_workflow_from_its_snapshot_slot() {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_exit_frame_delivers_its_final_screen_before_closing_the_slot() {
-    let unit = unit ("command::instance::remote::contracts::an_exit_frame_delivers_its_final_screen_before_closing_the_slot") ;
+    let unit = unit(
+        "command::instance::remote::contracts::an_exit_frame_delivers_its_final_screen_before_closing_the_slot",
+    );
     let tab_id = TabId::new();
     let backbone = slot("", None);
     unit.welcome(instance_snapshot(vec![tab_snapshot(
@@ -588,7 +721,9 @@ async fn an_exit_frame_delivers_its_final_screen_before_closing_the_slot() {
 
 #[tokio::test]
 async fn activity_during_a_board_bypasses_throttle_and_deferred_activity_is_retained() {
-    let mut unit = unit("command::instance::remote::contracts::activity_during_a_board_bypasses_throttle_and_deferred_activity_is_retained");
+    let mut unit = unit(
+        "command::instance::remote::contracts::activity_during_a_board_bypasses_throttle_and_deferred_activity_is_retained",
+    );
     let tab_id = TabId::new();
     unit.welcome(instance_snapshot(vec![tab_snapshot(
         &unit.root,
@@ -636,8 +771,10 @@ async fn activity_during_a_board_bypasses_throttle_and_deferred_activity_is_reta
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn squad_detach_barrier_keeps_late_deltas_and_completion_on_retired_feeds() {
-    let mut unit = unit("command::instance::remote::contracts::squad_detach_barrier_keeps_late_deltas_and_completion_on_retired_feeds");
+async fn viewer_detach_barrier_keeps_late_deltas_and_completion_on_retired_feeds() {
+    let mut unit = unit(
+        "command::instance::remote::contracts::viewer_detach_barrier_keeps_late_deltas_and_completion_on_retired_feeds",
+    );
     let tab_id = TabId::new();
     unit.welcome(instance_snapshot(vec![tab_snapshot(
         &unit.root,
@@ -652,16 +789,14 @@ async fn squad_detach_barrier_keeps_late_deltas_and_completion_on_retired_feeds(
     let retired = presenter.clone();
     presenter.detach();
     let session_id = tab.session.id();
-    // A cancelled run that was not a Squad viewer is never a barrier: the
+    // A cancelled run that was not a viewer is never a barrier: the
     // next submit is not held up and registers no completion waiter.
     unit.backend.shared.lock().tabs[0]
         .run
         .as_mut()
         .unwrap()
-        .squad_viewer = false;
-    unit.backend
-        .finish_cancelled_squad_attach(&session_id)
-        .unwrap();
+        .viewer = false;
+    unit.backend.finish_cancelled_viewer(&session_id).unwrap();
     assert!(unit.backend.shared.lock().tabs[0]
         .run
         .as_ref()
@@ -672,11 +807,22 @@ async fn squad_detach_barrier_keeps_late_deltas_and_completion_on_retired_feeds(
         .run
         .as_mut()
         .unwrap()
-        .squad_viewer = true;
+        .viewer = true;
     let backend = unit.backend.clone();
-    // The synchronous submit boundary can run while the real reducer
-    // receives the old command's final frames on the transport driver.
-    let barrier = std::thread::spawn(move || backend.finish_cancelled_squad_attach(&session_id));
+    // An ordinary command (not another viewer) must also wait for the
+    // detached viewer's final frames on the transport driver.
+    let next_feeds = presenter.clone();
+    let barrier = std::thread::spawn(move || {
+        backend.submit(SubmitRequest {
+            session_id,
+            lease_id: None,
+            parsed: crate::command::dispatch::parsed_input::parse("ready", CommandCatalogue::get())
+                .unwrap(),
+            feeds: next_feeds,
+            pty_size: (80, 24),
+            viewer: false,
+        })
+    });
     awman_test_support::wait_for(
         "the detached viewer's completion barrier",
         Duration::from_secs(5),
@@ -718,19 +864,34 @@ async fn squad_detach_barrier_keeps_late_deltas_and_completion_on_retired_feeds(
             error: None,
         },
     });
-    barrier.join().unwrap().unwrap();
+    awman_test_support::wait_for(
+        "ordinary submit after the viewer completion",
+        Duration::from_secs(5),
+        || {
+            unit.backend.shared.lock().tabs[0]
+                .pending
+                .is_some()
+                .then_some(())
+        },
+    );
+    unit.delta(InstanceDelta::YoloMode {
+        tab_id: tab_id.clone(),
+        on: false,
+    });
+    unit.delta(InstanceDelta::SlotLaunched {
+        tab_id: tab_id.clone(),
+        slot: slot("ready", None),
+    });
+    let submitted = barrier.join().unwrap().unwrap();
     assert!(unit.sent().iter().any(|frame| matches!(frame, FrontendFrame::Cancel { tab_id: id, repeat: false } if id == &tab_id)));
     // Installing a new generation's feeds after the barrier cannot inherit
     // any of those old slots, workflow state or the old command's result.
-    let (run, feeds, _) = new_run(presenter.clone());
-    {
-        let mut state = unit.backend.shared.lock();
-        state.tabs[0].feeds = presenter.clone();
-        state.tabs[0].run = Some(run);
-    }
     assert!(presenter.workflow.snapshot().view.is_none());
-    assert!(presenter.container.events.lock().unwrap().is_empty());
-    assert!(feeds.command_result_rx.try_recv().is_err());
+    assert!(presenter.container.events.lock().unwrap().iter().all(
+        |event| !matches!(event, ContainerSlotEvent::Launched { launch, .. }
+            if launch.facts.step.as_deref() == Some("late-old-step"))
+    ));
+    assert!(submitted.feeds.command_result_rx.try_recv().is_err());
     assert!(!presenter.command_cancel.is_cancelled());
 }
 
@@ -742,7 +903,9 @@ async fn remote_preserves_launch_identity_metadata_and_reconnect_clear() {
         program_status::ProgramState,
         session::AgentName,
     };
-    let unit = unit("command::instance::remote::contracts::remote_preserves_launch_identity_metadata_and_reconnect_clear");
+    let unit = unit(
+        "command::instance::remote::contracts::remote_preserves_launch_identity_metadata_and_reconnect_clear",
+    );
     let tab_id = TabId::new();
     let make_launch = |name: &str, runtime| {
         LaunchMetadata::new(
@@ -1121,7 +1284,7 @@ async fn esc_on_a_step_countdown_reaches_only_that_steps_engine_flag() {
         .collect();
     assert_eq!(cancels, [Some("build".to_string())]);
     for step in &cancels {
-        relay.cancel_countdown(step.as_deref());
+        relay.cancel_countdown(step.as_deref(), None);
     }
     assert!(engine_flags[0].load(Ordering::SeqCst), "build's countdown");
     assert!(!engine_flags[1].load(Ordering::SeqCst), "lint is untouched");
@@ -1197,5 +1360,37 @@ fn a_remote_start_refusal_keeps_its_code_and_exit_class() {
     assert_eq!(
         CommandError::from(unreachable).code(),
         crate::data::fs::api_db::failure_codes::INTERNAL
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_tab_open_waiters_ignore_another_frontends_tab() {
+    let unit = unit(
+        "command::instance::remote::contracts::keyed_tab_open_waiters_ignore_another_frontends_tab",
+    );
+    unit.welcome(instance_snapshot(vec![]));
+    let request_id = uuid::Uuid::new_v4();
+    let (reply, received) = std::sync::mpsc::channel();
+    {
+        let mut state = unit.backend.shared.lock();
+        state.open_requests_supported = true;
+        state.open_waiters.push_back(OpenWaiter {
+            request_id,
+            request_seq: None,
+            reply,
+            seed: None,
+        });
+    }
+    let mut foreign = tab_snapshot(&unit.root, TabId::new(), vec![]);
+    foreign.open_request_id = Some(uuid::Uuid::new_v4());
+    unit.delta(InstanceDelta::TabOpened(foreign));
+    assert!(received.try_recv().is_err());
+    let mut requested = tab_snapshot(&unit.root, TabId::new(), vec![]);
+    requested.open_request_id = Some(request_id);
+    unit.delta(InstanceDelta::TabOpened(requested.clone()));
+    let opened = received.try_recv().unwrap().unwrap();
+    assert_eq!(
+        unit.backend.tab_id(&opened.session.id()),
+        Some(requested.tab_id)
     );
 }

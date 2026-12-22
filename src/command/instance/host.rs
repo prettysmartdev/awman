@@ -20,16 +20,19 @@
 //! never logged (its `Debug` is redacted, and nothing here logs it), never
 //! put in an event, a frame or the store.
 
+#[path = "squad_tab_set.rs"]
+pub mod squad_tab_set;
+use super::authority::{authorize, Caller, ControlAction};
 use crate::data::project::ProjectErrorCode;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
+use super::EnvSource;
 use crate::command::commands::agents::AgentsTuiContext;
-use crate::command::commands::squad::indicator::EnvSource;
 use crate::command::dispatch::catalogue::{CommandCatalogue, FrontendKind};
 use crate::command::dispatch::parsed_input::ParsedCommandBoxInput;
 use crate::command::dispatch::Dispatch;
@@ -88,6 +91,12 @@ const ANSWERED_MEMORY: usize = 64;
 /// `{error, code}` body.
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
+    #[error("this instance is owned by a daemon feature")]
+    Resident,
+    #[error("{reason}")]
+    TabNotClosable { reason: String },
+    #[error("This tab does not accept commands.")]
+    TabNotSubmittable,
     /// 404 `not_found`.
     #[error("instance not found")]
     NotFound,
@@ -112,6 +121,9 @@ impl HostError {
         match self {
             Self::NotFound | Self::UnknownTab | Self::UnknownDialog => "not_found",
             Self::InvalidAnnotation(_) => AnnotationError::CODE,
+            Self::Resident => "instance_resident",
+            Self::TabNotClosable { .. } => "tab_not_closable",
+            Self::TabNotSubmittable => "tab_not_submittable",
             Self::Draining => "feature_disabled",
             Self::Command(error) => error.code(),
         }
@@ -180,16 +192,6 @@ pub fn set_args_from_argv(argv: &[String]) -> Vec<String> {
     values
 }
 
-/// Whether an argv is today's bare-squad TUI launch (`awman squad`).
-pub fn is_squad_launch(argv: &[String]) -> bool {
-    let positionals: Vec<&String> = argv
-        .iter()
-        .skip(1)
-        .filter(|arg| !arg.starts_with('-'))
-        .collect();
-    positionals.len() == 1 && positionals[0] == "squad"
-}
-
 fn argv_strings(env: &EnvSnapshot) -> Vec<String> {
     env.argv()
         .iter()
@@ -230,15 +232,14 @@ impl InstanceOpener for StartupOpener {
         }
         let session = outcome.session;
         let session_manager = Arc::new(SessionManager::in_memory(session.env().clone()));
-        let squad_env = env.clone();
-        let squad_source: EnvSource = Arc::new(move || squad_env.clone());
+        let env_source: EnvSource = Arc::new(move || env.clone());
         let instance = EngineInstance::new_hosted(
             InstanceParts {
                 catalogue,
                 engines: outcome.engines,
                 session_manager,
                 runtime: tokio::runtime::Handle::current(),
-                env: squad_source,
+                env: env_source,
                 presentation: Arc::clone(&self.presentation),
             },
             HostedOptions {
@@ -252,14 +253,10 @@ impl InstanceOpener for StartupOpener {
             },
         );
         instance.set_input_available(input_available);
-        let initial = if fatal.is_none() && is_squad_launch(&argv) {
-            InitialTabSpec::Squad { fallback: session }
-        } else {
-            InitialTabSpec::Session {
-                session,
-                fatal_startup_error: fatal.is_some() || kind == FrontendKindWire::Cli,
-                pty_size: (term_size.cols, term_size.rows),
-            }
+        let initial = InitialTabSpec::Session {
+            session,
+            fatal_startup_error: fatal.is_some() || kind == FrontendKindWire::Cli,
+            pty_size: (term_size.cols, term_size.rows),
         };
         Ok(OpenedInstance {
             instance,
@@ -285,7 +282,9 @@ pub struct HostParts {
 struct FrontendRecord {
     summary: FrontendSummary,
     /// `None` while the primary is reconnecting.
-    outbound: Option<tokio::sync::mpsc::Sender<EngineFrame>>,
+    outbound: Mutex<Option<tokio::sync::mpsc::Sender<EngineFrame>>>,
+    sequenced: bool,
+    lagged: tokio_util::sync::CancellationToken,
     /// The frontend's agent-window size (D8).
     term_size: TermSize,
     /// Acknowledged the `projects` capability (WI 0045). Until then the
@@ -300,6 +299,8 @@ struct Outbox {
 }
 
 struct InstanceState {
+    state_seq: std::cell::Cell<u64>,
+    resident: Option<squad_tab_set::ResidentTabs>,
     lifecycle: FrontendLifecycle,
     instance: Option<Arc<EngineInstance>>,
     /// The primary's environment, cwd and argv: memory only, dropped at end.
@@ -309,15 +310,11 @@ struct InstanceState {
     frontends: Vec<FrontendRecord>,
     tabs: Vec<TabRelay>,
     pending: Vec<PendingDialog>,
-    answered: VecDeque<(DialogId, AnsweredBy)>,
+    answered: VecDeque<(DialogId, AnsweredBy, TabId)>,
     terminal_annotations: Vec<(TerminalId, Annotations)>,
     /// Samples the instance's agent containers for `SlotStats`; built on
     /// the first pump (remote presenters have no runtime of their own).
     stats: Option<ContainerStatsSampler>,
-    /// Stops the instance's squad indicator probe (TUI instances only).
-    squad_indicator: Option<tokio_util::sync::CancellationToken>,
-    /// The squad health last broadcast, so only changes become deltas.
-    squad_health_sent: Option<SquadHealthWire>,
     /// The `agents` TUI context last handed to the tabs.
     agents_context: Option<AgentsTuiContext>,
     active_tab_hint: Option<TabId>,
@@ -334,6 +331,15 @@ impl InstanceState {
             (Some(instance), None) => Ok(Arc::clone(instance)),
             _ => Err(HostError::NotFound),
         }
+    }
+
+    fn check_close(&self, tab_id: &TabId) -> Result<(), HostError> {
+        let tab = self.tab(tab_id).ok_or(HostError::UnknownTab)?;
+        crate::data::instance_snapshot::tab_close_rule(&tab.snapshot()).map_err(|e| {
+            HostError::TabNotClosable {
+                reason: e.to_string(),
+            }
+        })
     }
 
     fn tab(&self, tab_id: &TabId) -> Option<&TabRelay> {
@@ -353,9 +359,12 @@ impl InstanceState {
     }
 
     /// Send `frame` to every connected frontend except `except`. A frontend
-    /// whose queue is full or closed misses it; its socket adapter closes
-    /// and reports the disconnect.
+    /// whose queue is full or closed loses its subscription and reconnects
+    /// from a fresh snapshot.
     fn broadcast(&self, frame: &EngineFrame, except: Option<&FrontendId>) {
+        if matches!(frame, EngineFrame::Delta(_)) {
+            self.state_seq.set(self.state_seq.get() + 1);
+        }
         let hidden = self.hidden_from_legacy(frame);
         let launch_metadata = matches!(
             frame,
@@ -366,19 +375,35 @@ impl InstanceState {
         // always understood, so its title and agent fields follow the launch.
         let mut refresh: Option<Option<EngineFrame>> = None;
         for record in &self.frontends {
-            if Some(&record.summary.frontend_id) == except || (hidden && !record.projects) {
+            if (Some(&record.summary.frontend_id) == except
+                && !(record.sequenced && matches!(frame, EngineFrame::Delta(_))))
+                || (hidden && !record.projects)
+            {
                 continue;
+            }
+            if let Some(crate::data::frontend_protocol::ViewScope::Tab(tab)) = &record.summary.view
+            {
+                let visible = match frame {
+                    EngineFrame::Detach(_) => true,
+                    EngineFrame::DialogClosed { dialog_id, .. }
+                    | EngineFrame::Delta(InstanceDelta::DialogResolved { dialog_id }) => self
+                        .answered
+                        .iter()
+                        .any(|(id, _, owner)| id == dialog_id && owner == tab),
+                    _ => frame.tab_id() == Some(tab),
+                };
+                if !visible {
+                    continue;
+                }
             }
             if launch_metadata && !record.launch_metadata {
                 let refresh = refresh.get_or_insert_with(|| self.described_slot_refresh(frame));
-                if let (Some(refresh), Some(outbound)) = (refresh.as_ref(), &record.outbound) {
-                    let _ = outbound.try_send(refresh.clone());
+                if let Some(refresh) = refresh.as_ref() {
+                    self.deliver(record, refresh);
                 }
                 continue;
             }
-            if let Some(outbound) = &record.outbound {
-                let _ = outbound.try_send(frame.clone());
-            }
+            self.deliver(record, frame);
         }
     }
 
@@ -416,8 +441,28 @@ impl InstanceState {
     }
 
     fn send_to(&self, id: &FrontendId, frame: EngineFrame) {
-        if let Some(outbound) = self.frontend(id).and_then(|f| f.outbound.as_ref()) {
-            let _ = outbound.try_send(frame);
+        if let Some(record) = self.frontend(id) {
+            self.deliver(record, &frame);
+        }
+    }
+
+    /// A queue that cannot accept an update is no longer a live subscription.
+    /// Dropping its sole sender closes the socket and fences further requests.
+    fn deliver(&self, record: &FrontendRecord, frame: &EngineFrame) {
+        let frame = match frame {
+            EngineFrame::Delta(delta) if record.sequenced => EngineFrame::SequencedDelta {
+                state_seq: self.state_seq.get(),
+                delta: delta.clone(),
+            },
+            _ => frame.clone(),
+        };
+        let mut sender = record.outbound.lock().unwrap();
+        if sender
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(frame).is_err())
+        {
+            sender.take();
+            record.lagged.cancel();
         }
     }
 
@@ -426,7 +471,14 @@ impl InstanceState {
     }
 }
 
+struct OpenRequestReceipt {
+    dir: std::path::PathBuf,
+    options: OpenTabOptions,
+    tab_id: TabId,
+}
+
 struct HostedInstance {
+    open_requests: Mutex<HashMap<uuid::Uuid, OpenRequestReceipt>>,
     id: InstanceId,
     created_at: DateTime<Utc>,
     state: Mutex<InstanceState>,
@@ -578,6 +630,14 @@ impl EngineInstanceHost {
         self.list_instances().into_iter().find(|i| &i.id == id)
     }
 
+    pub fn resident_id(&self) -> Option<InstanceId> {
+        self.list_instances().into_iter().find_map(|hosted| {
+            let state = hosted.state();
+            (state.lifecycle.is_resident() && state.lifecycle.ended().is_none())
+                .then(|| hosted.id.clone())
+        })
+    }
+
     fn forget_ended(&self) {
         self.instances
             .lock()
@@ -621,12 +681,22 @@ impl EngineInstanceHost {
             return Err(HostError::Draining);
         }
         self.ensure_pump();
-        let id = InstanceId::new();
-        let hosted = Arc::new(HostedInstance {
-            id: id.clone(),
+        let hosted = Self::new_instance(annotations, FrontendLifecycle::reserved(Instant::now()));
+        let id = hosted.id.clone();
+        self.register(hosted);
+        tracing::info!(instance = %id, "engine instance reserved");
+        Ok(id)
+    }
+
+    fn new_instance(annotations: Annotations, lifecycle: FrontendLifecycle) -> Arc<HostedInstance> {
+        Arc::new(HostedInstance {
+            open_requests: Default::default(),
+            id: InstanceId::new(),
             created_at: Utc::now(),
             state: Mutex::new(InstanceState {
-                lifecycle: FrontendLifecycle::reserved(Instant::now()),
+                state_seq: Default::default(),
+                lifecycle,
+                resident: None,
                 instance: None,
                 env: None,
                 annotations,
@@ -637,21 +707,20 @@ impl EngineInstanceHost {
                 answered: VecDeque::new(),
                 terminal_annotations: Vec::new(),
                 stats: None,
-                squad_indicator: None,
-                squad_health_sent: None,
                 agents_context: None,
                 active_tab_hint: None,
                 notices: Vec::new(),
                 projects_sent: None,
                 projects_refreshed: None,
             }),
-        });
+        })
+    }
+
+    fn register(&self, hosted: Arc<HostedInstance>) {
         self.instances
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(hosted);
-        tracing::info!(instance = %id, "engine instance reserved");
-        Ok(id)
     }
 
     fn summary_of(hosted: &HostedInstance, state: &InstanceState) -> InstanceSummary {
@@ -662,18 +731,34 @@ impl EngineInstanceHost {
             tab_count: state.tabs.len(),
             running_jobs: state.running_jobs(),
             created_at: hosted.created_at,
+            resident: state.lifecycle.is_resident(),
         }
     }
 
     /// `GET /v1/engine/instances?annotation=k=v`: every instance matching
     /// all filter pairs, oldest first, paged by offset.
     pub fn list(&self, filter: &AnnotationFilter, page: &Page) -> List<InstanceSummary> {
+        self.list_visible(filter, page, true, true)
+    }
+
+    pub fn list_visible(
+        &self,
+        filter: &AnnotationFilter,
+        page: &Page,
+        ordinary: bool,
+        resident: bool,
+    ) -> List<InstanceSummary> {
         let all: Vec<InstanceSummary> = self
             .list_instances()
             .iter()
             .filter_map(|hosted| {
                 let state = hosted.state();
-                (state.lifecycle.ended().is_none() && state.annotations.matches(filter))
+                let visible = if state.lifecycle.is_resident() {
+                    resident
+                } else {
+                    ordinary
+                };
+                (visible && state.lifecycle.ended().is_none() && state.annotations.matches(filter))
                     .then(|| Self::summary_of(hosted, &state))
             })
             .collect();
@@ -699,6 +784,7 @@ impl EngineInstanceHost {
             return None;
         }
         Some(InstanceDetail {
+            squad: state.resident.as_ref().map(|s| s.wire.clone()),
             summary: Self::summary_of(&hosted, &state),
             frontends: state.summaries(),
             tabs: state.tabs.iter().map(TabRelay::snapshot).collect(),
@@ -713,12 +799,8 @@ impl EngineInstanceHost {
     }
 
     fn snapshot_of(hosted: &HostedInstance, state: &InstanceState) -> InstanceSnapshot {
-        let squad_health = state
-            .instance
-            .as_ref()
-            .map(|i| Self::squad_health_of(i))
-            .unwrap_or(SquadHealthWire::Unknown);
         InstanceSnapshot {
+            state_seq: state.state_seq.get(),
             instance_id: hosted.id.clone(),
             created_at: hosted.created_at,
             annotations: state.annotations.clone(),
@@ -726,16 +808,20 @@ impl EngineInstanceHost {
             frontends: state.summaries(),
             tabs: state.tabs.iter().map(TabRelay::snapshot).collect(),
             active_tab_hint: state.active_tab_hint.clone(),
-            squad_health,
+            squad_health: SquadHealthWire::Unknown,
             pending_dialogs: state.pending.clone(),
             running_jobs: state.running_jobs(),
             projects: Self::projects_of(state),
+            squad: state.resident.as_ref().map(|tabs| tabs.wire.clone()),
         }
     }
 
     /// The instance's project projection; attention = pending dialogs plus
     /// stuck state per tab.
     fn projects_of(state: &InstanceState) -> crate::data::instance_snapshot::ProjectsProjection {
+        if state.lifecycle.is_resident() {
+            return Default::default();
+        }
         let Some(instance) = state.instance.as_ref() else {
             return Default::default();
         };
@@ -745,6 +831,30 @@ impl EngineInstanceHost {
             dialogs + stuck
         };
         instance.projects_projection(&attention)
+    }
+
+    fn frontend_snapshot(
+        hosted: &HostedInstance,
+        state: &InstanceState,
+        id: &FrontendId,
+    ) -> InstanceSnapshot {
+        let mut snapshot = Self::snapshot_of(hosted, state);
+        if let Some(crate::data::frontend_protocol::ViewScope::Tab(tab)) =
+            state.frontend(id).and_then(|r| r.summary.view.as_ref())
+        {
+            snapshot.tabs.retain(|t| &t.tab_id == tab);
+            snapshot.pending_dialogs.retain(|d| &d.tab_id == tab);
+            snapshot.projects = Default::default();
+            snapshot.squad = None;
+            snapshot.frontends.retain(|f| &f.frontend_id == id);
+            snapshot.active_tab_hint = Some(tab.clone());
+            return snapshot;
+        }
+        if state.frontend_supports_projects(id) {
+            snapshot
+        } else {
+            Self::legacy_snapshot(snapshot)
+        }
     }
 
     /// What a frontend without project support may see: Default tabs only,
@@ -811,30 +921,6 @@ impl EngineInstanceHost {
             relay.set_agents_context(&context);
         }
         state.agents_context = Some(context);
-    }
-
-    /// What the instance's squad indicator probe last saw.
-    fn squad_health_of(instance: &EngineInstance) -> SquadHealthWire {
-        instance
-            .squad_health()
-            .lock()
-            .map(|health| SquadHealthWire::from(*health))
-            .unwrap_or(SquadHealthWire::Unknown)
-    }
-
-    /// A `SquadHealth` delta when the probe's value changed since the last
-    /// broadcast. Frontends render the squad dot from it.
-    fn squad_health_change(
-        state: &mut InstanceState,
-        instance: &EngineInstance,
-    ) -> Option<InstanceEvent> {
-        state.squad_indicator.as_ref()?;
-        let health = Self::squad_health_of(instance);
-        if state.squad_health_sent == Some(health) {
-            return None;
-        }
-        state.squad_health_sent = Some(health);
-        Some(InstanceEvent::Delta(InstanceDelta::SquadHealth(health)))
     }
 
     /// `PATCH /v1/engine/instances/{id}` (`{annotations}` only). Keys with an
@@ -932,8 +1018,8 @@ impl EngineInstanceHost {
         by: AnsweredBy,
     ) -> Result<DialogAnswerOutcome, HostError> {
         let Some(idx) = state.pending.iter().position(|p| &p.dialog_id == dialog_id) else {
-            return match state.answered.iter().find(|(d, _)| d == dialog_id) {
-                Some((_, by)) => Ok(DialogAnswerOutcome::AlreadyAnswered { by: by.clone() }),
+            return match state.answered.iter().find(|(d, _, _)| d == dialog_id) {
+                Some((_, by, _)) => Ok(DialogAnswerOutcome::AlreadyAnswered { by: by.clone() }),
                 None => Err(HostError::UnknownDialog),
             };
         };
@@ -945,7 +1031,7 @@ impl EngineInstanceHost {
             .tab(&pending.tab_id)
             .map(|relay| relay.answer(response))
             .unwrap_or_else(|| Err(CommandError::Other("the dialog's tab is gone".into())));
-        Self::remember_answer(state, dialog_id.clone(), by.clone());
+        Self::remember_answer(state, dialog_id.clone(), by.clone(), pending.tab_id);
         let except = match &by {
             AnsweredBy::Frontend { frontend_id } => Some(frontend_id.clone()),
             _ => None,
@@ -967,8 +1053,8 @@ impl EngineInstanceHost {
         Ok(DialogAnswerOutcome::Answered)
     }
 
-    fn remember_answer(state: &mut InstanceState, dialog_id: DialogId, by: AnsweredBy) {
-        state.answered.push_back((dialog_id, by));
+    fn remember_answer(state: &mut InstanceState, dialog_id: DialogId, by: AnsweredBy, tab: TabId) {
+        state.answered.push_back((dialog_id, by, tab));
         while state.answered.len() > ANSWERED_MEMORY {
             state.answered.pop_front();
         }
@@ -991,6 +1077,20 @@ impl EngineInstanceHost {
         let (presenter, frontend) = {
             let state = hosted.state();
             state.running()?;
+            if let UiRequest::CloseTab { tab_id } = &request {
+                state.check_close(tab_id)?;
+            }
+            if state.lifecycle.is_resident() {
+                if matches!(request, UiRequest::OpenTab { .. }) {
+                    return Err(HostError::Resident);
+                }
+                drop(state);
+                return if from.is_none() {
+                    self.apply_api_ui_request(id, request, UiOutcome::unclaimed())
+                } else {
+                    Ok(UiOutcome::unclaimed())
+                };
+            }
             let frontend = match &from {
                 Some(fid) => state.frontend(fid).map(|f| f.summary.clone()),
                 None => state
@@ -1077,8 +1177,16 @@ impl EngineInstanceHost {
         outcome: UiOutcome,
     ) -> Result<UiOutcome, HostError> {
         match request {
-            UiRequest::OpenTab { dir } => {
-                self.open_tab(id, None, dir, OpenTabOptions::default())?;
+            UiRequest::OpenTab { dir, request_id } => {
+                self.open_tab(
+                    id,
+                    None,
+                    dir,
+                    OpenTabOptions {
+                        request_id,
+                        ..Default::default()
+                    },
+                )?;
                 Ok(UiOutcome {
                     detail: Some("opened by the engine".into()),
                     ..outcome
@@ -1126,6 +1234,9 @@ impl EngineInstanceHost {
         let hosted = self.find(&id).ok_or(AttachRefusal::NotFound)?;
         let admitted = {
             let mut state = hosted.state();
+            if state.lifecycle.is_resident() && api_key {
+                return Err(AttachRefusal::NotFound);
+            }
             let admitted = self.admit_locked(&mut state, &hello)?;
             if !matches!(admitted, Admitted::StartingPrimary { .. }) {
                 self.welcome_locked(&hosted, &mut state, &hello, &outbound, &admitted);
@@ -1159,12 +1270,24 @@ impl EngineInstanceHost {
             kind = ?hello.kind,
             "engine frontend attached"
         );
+        let lagged = hosted
+            .state()
+            .frontend(&frontend_id)
+            .map(|record| record.lagged.clone())
+            .unwrap_or_default();
         Ok(FrontendSession {
+            lagged,
             host: self.me.clone(),
             frontend_id,
             instance_id: id,
             role,
             api_key,
+            caller: Caller {
+                role,
+                api_key,
+                access: hello.access,
+                view: hello.view,
+            },
             done: false,
         })
     }
@@ -1175,7 +1298,7 @@ impl EngineInstanceHost {
         state: &mut InstanceState,
         hello: &Hello,
     ) -> Result<Admitted, AttachRefusal> {
-        let draining = self.draining.load(Ordering::SeqCst);
+        let draining = !state.lifecycle.is_resident() && self.draining.load(Ordering::SeqCst);
         let tab_ids: Vec<TabId> = state.tabs.iter().map(|t| t.tab_id().clone()).collect();
         if hello.resume.is_some() && state.primary_kind != Some(hello.kind) {
             return Err(AttachRefusal::ProtocolError(
@@ -1229,7 +1352,9 @@ impl EngineInstanceHost {
             // The primary back within its grace keeps its id.
             Some(record) => {
                 record.summary.reconnecting = false;
-                record.outbound = Some(outbound.clone());
+                *record.outbound.get_mut().unwrap() = Some(outbound.clone());
+                record.sequenced = false;
+                record.lagged = Default::default();
                 record.term_size = hello.term_size;
                 record.launch_metadata = false;
             }
@@ -1240,7 +1365,9 @@ impl EngineInstanceHost {
                 );
                 state.frontends.push(FrontendRecord {
                     summary,
-                    outbound: Some(outbound.clone()),
+                    outbound: Mutex::new(Some(outbound.clone())),
+                    sequenced: false,
+                    lagged: Default::default(),
                     term_size: hello.term_size,
                     projects: false,
                     launch_metadata: false,
@@ -1265,12 +1392,7 @@ impl EngineInstanceHost {
             },
         );
         // Until the frontend acknowledges `projects`, it sees Default only.
-        let snapshot = Self::snapshot_of(hosted, state);
-        let snapshot = if state.frontend_supports_projects(&frontend_id) {
-            snapshot
-        } else {
-            Self::legacy_snapshot(snapshot)
-        };
+        let snapshot = Self::frontend_snapshot(hosted, state, &frontend_id);
         match chunk_snapshot(&snapshot) {
             Ok(frames) => {
                 for frame in frames {
@@ -1323,8 +1445,7 @@ impl EngineInstanceHost {
         };
         let opener = Arc::clone(&self.opener);
         let wake = self.wake.clone();
-        // Startup and the squad open block (runtime detection, the squad
-        // daemon hand-shake): never on a runtime worker.
+        // Startup and runtime detection never block a runtime worker.
         let opened = tokio::task::spawn_blocking(move || {
             let opened = opener.open(request)?;
             opened.instance.set_wake(wake);
@@ -1346,29 +1467,10 @@ impl EngineInstanceHost {
             InitialTabOpened::Normal { tab } => {
                 events.extend(self.add_tab(&mut state, &instance, tab, TabKindWire::Normal, size));
             }
-            InitialTabOpened::SquadFailed { tab, error } => {
+            InitialTabOpened::Failed { tab, error } => {
                 state.notices.push(error.to_string());
                 events.extend(self.add_tab(&mut state, &instance, tab, TabKindWire::Normal, size));
             }
-            InitialTabOpened::Squad { session, .. } => {
-                if let Some(tab_id) = instance.tab_id_for(&session.id()) {
-                    state.tabs.push(TabRelay::new(
-                        tab_id,
-                        &session,
-                        TabKindWire::Squad,
-                        Default::default(),
-                        None,
-                        size,
-                    ));
-                }
-            }
-        }
-        // A TUI shows the squad indicator; the engine probes for it, as the
-        // builtin backend's TUI does, and relays changes as deltas.
-        if hello.kind == FrontendKindWire::Tui {
-            let cancel = tokio_util::sync::CancellationToken::new();
-            instance.start_squad_indicator(cancel.clone());
-            state.squad_indicator = Some(cancel);
         }
         state.instance = Some(instance);
         let mut outbox = Outbox::default();
@@ -1428,7 +1530,7 @@ impl EngineInstanceHost {
                     .find(|f| &f.summary.frontend_id == frontend)
                 {
                     record.summary.reconnecting = true;
-                    record.outbound = None;
+                    *record.outbound.get_mut().unwrap() = None;
                 }
                 tracing::info!(instance = %id, frontend = %frontend, "engine primary frontend lost; waiting for a reconnect");
             }
@@ -1476,15 +1578,30 @@ impl EngineInstanceHost {
             return Err(HostError::Draining);
         }
         let hosted = self.find(id).ok_or(HostError::NotFound)?;
+        // Serialize keyed admission so a retry cannot race the first open.
+        let mut opens = hosted.open_requests.lock().unwrap();
+        if let Some(receipt) = options.request_id.and_then(|key| opens.get(&key)) {
+            if receipt.dir != dir || receipt.options != options {
+                return Err(HostError::Command(CommandError::InvalidRequest(
+                    "open request ID already used for a different tab".into(),
+                )));
+            }
+            return Ok(receipt.tab_id.clone());
+        }
+        let request_dir = dir.clone();
+        let request_options = options.clone();
         let (instance, size) = {
             let state = hosted.state();
+            if state.lifecycle.is_resident() {
+                return Err(HostError::Resident);
+            }
             (state.running()?, Self::frontend_size(&state, from))
         };
         let kind = options.kind.clone();
         let opened = if let Some(project) = options.project.clone() {
             // WI 0045: the binding decides the directory; `dir` is ignored.
             let supports = from.is_none_or(|f| hosted.state().frontend_supports_projects(f));
-            if !supports || kind == TabKindWire::Squad {
+            if !supports || kind == TabKindWire::Dashboard {
                 return Err(HostError::Command(
                     CommandError::NativeCapabilityUnavailable(
                         "project tabs need a frontend that acknowledged the projects capability"
@@ -1501,9 +1618,14 @@ impl EngineInstanceHost {
                 },
                 options.startup != crate::data::frontend_protocol::StartupSpawn::None,
             )?
-        } else if kind == TabKindWire::Squad {
-            let session = instance.open_squad_session().map_err(CommandError::from)?;
-            instance.opened(session, false, size)
+        } else if kind == TabKindWire::Dashboard {
+            // Only the resident tab set owns a dashboard tab; no frontend
+            // opens one.
+            return Err(HostError::Command(
+                CommandError::NativeCapabilityUnavailable(
+                    "a dashboard tab cannot be opened by a frontend".into(),
+                ),
+            ));
         } else {
             instance.open_tab_with_startup(
                 OpenTabRequest {
@@ -1522,6 +1644,7 @@ impl EngineInstanceHost {
             .ok_or(HostError::UnknownTab)?;
         if let Some(relay) = state.tab_mut(&tab_id) {
             *relay.annotations_mut() = options.annotations;
+            relay.open_request_id = options.request_id;
         }
         let mut outbox = Outbox::default();
         self.apply_events(&hosted, &mut state, events, &mut outbox);
@@ -1530,6 +1653,17 @@ impl EngineInstanceHost {
         }
         Self::broadcast_projects(&mut state);
         drop(state);
+        if let Some(key) = request_options.request_id {
+            opens.insert(
+                key,
+                OpenRequestReceipt {
+                    dir: request_dir,
+                    options: request_options,
+                    tab_id: tab_id.clone(),
+                },
+            );
+        }
+        drop(opens);
         self.dispatch_presenter_events(id, outbox);
         Ok(tab_id)
     }
@@ -1541,6 +1675,7 @@ impl EngineInstanceHost {
         let mut outbox = Outbox::default();
         let mut state = hosted.state();
         let instance = state.running()?;
+        state.check_close(tab_id)?;
         let idx = state
             .tabs
             .iter()
@@ -1556,6 +1691,11 @@ impl EngineInstanceHost {
         self.resolve_tab_dialogs(&mut state, tab_id);
         self.apply_events(&hosted, &mut state, events, &mut outbox);
         let relay = state.tabs.remove(idx);
+        if let Some(resident) = &mut state.resident {
+            let _ = instance.session_manager.remove(&relay.session_id());
+            let delta = resident.remove(tab_id);
+            state.broadcast(&EngineFrame::Delta(delta), None);
+        }
         drop(relay);
         Self::broadcast_projects(&mut state);
         let remaining = state.tabs.len();
@@ -1576,7 +1716,12 @@ impl EngineInstanceHost {
                 .partition(|p| &p.tab_id == tab_id);
         state.pending = kept;
         for dialog in gone {
-            Self::remember_answer(state, dialog.dialog_id.clone(), AnsweredBy::Engine);
+            Self::remember_answer(
+                state,
+                dialog.dialog_id.clone(),
+                AnsweredBy::Engine,
+                dialog.tab_id,
+            );
             state.broadcast(
                 &EngineFrame::DialogClosed {
                     dialog_id: dialog.dialog_id.clone(),
@@ -1607,6 +1752,9 @@ impl EngineInstanceHost {
             return Err(HostError::Draining);
         }
         let hosted = self.find(id).ok_or(HostError::NotFound)?;
+        if hosted.state().lifecycle.is_resident() {
+            return Err(HostError::TabNotSubmittable);
+        }
         let parsed = parse_submit(self.catalogue, &input)?;
         let command_path = parsed.path.clone();
         let mut state = hosted.state();
@@ -1626,7 +1774,7 @@ impl EngineInstanceHost {
             parsed,
             feeds,
             pty_size: size,
-            squad_attach: None,
+            viewer: false,
         })?;
         events.extend(relay.bind(submitted));
         tracing::info!(
@@ -1644,17 +1792,16 @@ impl EngineInstanceHost {
         Ok(())
     }
 
-    fn with_relay(
+    fn with_relay<R>(
         &self,
         id: &InstanceId,
         tab_id: &TabId,
-        f: impl FnOnce(&mut TabRelay),
-    ) -> Result<(), HostError> {
+        f: impl FnOnce(&mut TabRelay) -> R,
+    ) -> Result<R, HostError> {
         let hosted = self.find(id).ok_or(HostError::NotFound)?;
         let mut state = hosted.state();
         let relay = state.tab_mut(tab_id).ok_or(HostError::UnknownTab)?;
-        f(relay);
-        Ok(())
+        Ok(f(relay))
     }
 
     /// Quit an instance with today's exit policy.
@@ -1663,12 +1810,24 @@ impl EngineInstanceHost {
         id: &InstanceId,
         reason: QuitReason,
     ) -> Result<QuitPlan, HostError> {
+        self.end_instance(id, reason, false)
+    }
+
+    fn end_instance(
+        &self,
+        id: &InstanceId,
+        reason: QuitReason,
+        resident: bool,
+    ) -> Result<QuitPlan, HostError> {
         let hosted = self.find(id).ok_or(HostError::NotFound)?;
         let mut outbox = Outbox::default();
         let plan = {
             let mut state = hosted.state();
             if state.lifecycle.ended().is_some() {
                 return Err(HostError::NotFound);
+            }
+            if state.lifecycle.is_resident() != resident {
+                return Err(HostError::Resident);
             }
             state.lifecycle.quit(reason);
             self.end_locked(&hosted, &mut state, reason, &mut outbox)
@@ -1713,9 +1872,6 @@ impl EngineInstanceHost {
         state.terminal_annotations.clear();
         // Memory only: the instance's environment ends with it.
         state.env = None;
-        if let Some(cancel) = state.squad_indicator.take() {
-            cancel.cancel();
-        }
         outbox.presenter_events.push(PresenterEvent::Ended);
         tracing::info!(instance = %hosted.id, reason = ?reason, "engine instance ended");
         plan
@@ -1727,6 +1883,7 @@ impl EngineInstanceHost {
     pub fn pump_at(&self, now: Instant) {
         for hosted in self.list_instances() {
             let mut outbox = Outbox::default();
+            let mut expired = Vec::new();
             {
                 let mut state = hosted.state();
                 if let LifecycleAction::Quit(reason) = state.lifecycle.poll(now) {
@@ -1738,11 +1895,21 @@ impl EngineInstanceHost {
                         events.extend(relay.pump(session.as_ref()));
                     }
                     events.extend(Self::sample_stats(&mut state, &instance));
-                    events.extend(Self::squad_health_change(&mut state, &instance));
                     Self::refresh_agents_context(&mut state);
                     self.apply_events(&hosted, &mut state, events, &mut outbox);
+                    if let Some(resident) = &mut state.resident {
+                        if let Some(delta) = resident.refresh() {
+                            state.broadcast(&EngineFrame::Delta(delta), None);
+                        }
+                        for index in 0..state.tabs.len() {
+                            if let Some(delta) = state.tabs[index].tick_close(now, &mut expired) {
+                                state.broadcast(&EngineFrame::Delta(delta), None);
+                            }
+                        }
+                    }
                     // Pick up projects created or edited elsewhere.
-                    if state.frontends.iter().any(|f| f.projects)
+                    if !state.lifecycle.is_resident()
+                        && state.frontends.iter().any(|f| f.projects)
                         && state
                             .projects_refreshed
                             .is_none_or(|at| now.duration_since(at) >= PROJECT_REFRESH_INTERVAL)
@@ -1754,6 +1921,9 @@ impl EngineInstanceHost {
                 }
             }
             self.dispatch_presenter_events(&hosted.id, outbox);
+            for tab in expired {
+                let _ = self.close_tab(&hosted.id, &tab);
+            }
         }
         self.forget_ended();
     }
@@ -2270,12 +2440,14 @@ fn presenter_event(event: &InstanceEvent) -> Option<PresenterEvent> {
 /// frame and calls [`FrontendSession::disconnected`] when the socket closes
 /// (dropping it does the same).
 pub struct FrontendSession {
+    lagged: tokio_util::sync::CancellationToken,
     host: Weak<EngineInstanceHost>,
     pub frontend_id: FrontendId,
     pub instance_id: InstanceId,
     pub role: FrontendRole,
     /// Authenticated with an API key: never the local owner for projects.
     api_key: bool,
+    caller: Caller,
     done: bool,
 }
 
@@ -2290,6 +2462,10 @@ impl std::fmt::Debug for FrontendSession {
 }
 
 impl FrontendSession {
+    pub async fn subscription_lagged(&self) {
+        self.lagged.cancelled().await;
+    }
+
     fn host(&self) -> Option<Arc<EngineInstanceHost>> {
         self.host.upgrade()
     }
@@ -2327,6 +2503,42 @@ impl FrontendSession {
         state.send_to(&self.frontend_id, frame);
     }
 
+    fn reply_control_refusal(
+        &self,
+        host: &EngineInstanceHost,
+        seq: Seq,
+        code: &str,
+        message: &str,
+    ) {
+        let Some(hosted) = host.find(&self.instance_id) else {
+            return;
+        };
+        let state = hosted.state();
+        state.send_to(
+            &self.frontend_id,
+            EngineFrame::Notice {
+                level: MessageLevel::Error,
+                text: format!("{code}: {message}"),
+            },
+        );
+        let detail = serde_json::to_string(&ErrorWire {
+            code: code.into(),
+            message: message.into(),
+            details: None,
+        })
+        .ok();
+        state.send_to(
+            &self.frontend_id,
+            EngineFrame::UiAck {
+                request_seq: seq,
+                outcome: UiOutcome {
+                    detail,
+                    ..Default::default()
+                },
+            },
+        );
+    }
+
     /// Apply one decoded inbound frame. A protocol violation is returned so
     /// Layer 3 closes the socket; operation failures go back to this
     /// frontend as frames and keep the connection.
@@ -2336,26 +2548,127 @@ impl FrontendSession {
         };
         let id = &self.instance_id;
         let me = &self.frontend_id;
-        // WI 0045: no observer and no API-key frontend may
-        // open project tabs.
-        if (self.role == FrontendRole::Secondary || self.api_key)
-            && matches!(&frame, FrontendFrame::OpenTab { options, .. } if options.project.is_some())
+        let Some(hosted) = host.find(id) else {
+            return Ok(());
+        };
         {
-            if let Some(hosted) = host.find(id) {
-                hosted.state().send_to(
+            use ControlAction as A;
+            use FrontendFrame as F;
+            let state = hosted.state();
+            if state
+                .frontend(me)
+                .is_none_or(|record| record.outbound.lock().unwrap().is_none())
+            {
+                return Err(ProtocolError::Malformed(
+                    "frontend subscription has ended".into(),
+                ));
+            }
+            let resident = state.lifecycle.is_resident();
+            let (action, tab) = match &frame {
+                F::Quit => (Some(A::Quit), None),
+                F::WorkerQueue { tab_id, .. } | F::Submit { tab_id, .. } => {
+                    (Some(A::Submit), Some(tab_id))
+                }
+                F::CloseTab { tab_id } => (Some(A::CloseTab), Some(tab_id)),
+                F::OpenTab { options, .. } => (
+                    Some(A::OpenTab {
+                        project: options.project.is_some(),
+                    }),
+                    None,
+                ),
+                F::Cancel { tab_id, .. } => (Some(A::Cancel), Some(tab_id)),
+                F::CancelCountdown { tab_id, .. } => (Some(A::CancelCountdown), Some(tab_id)),
+                F::WorkflowRequest { tab_id, .. } => (Some(A::WorkflowRequest), Some(tab_id)),
+                F::DialogResponse { dialog_id, .. } => (
+                    Some(A::DialogResponse),
+                    state
+                        .pending
+                        .iter()
+                        .find(|p| &p.dialog_id == dialog_id)
+                        .map(|p| &p.tab_id),
+                ),
+                F::UiRequest(request) => (
+                    Some(A::UiRequest),
+                    match request {
+                        UiRequest::CloseTab { tab_id }
+                        | UiRequest::OpenOverview { tab_id }
+                        | UiRequest::SetContainerWindow { tab_id, .. }
+                        | UiRequest::FocusWorkflowWindow { tab_id } => Some(tab_id),
+                        _ => None,
+                    },
+                ),
+                F::Project { .. } => (Some(A::UiRequest), None),
+                F::Activity { tab_id, .. } | F::FocusTab { tab_id } => {
+                    // A scoped viewer's activity cannot affect a different tab.
+                    if self.caller.access == super::authority::FrontendAccess::ReadOnly
+                        || matches!(&self.caller.view,Some(crate::data::frontend_protocol::ViewScope::Tab(scope)) if scope!=tab_id)
+                    {
+                        return Ok(());
+                    }
+                    (None, None)
+                }
+                F::Resize(_) if self.role == FrontendRole::Primary => {
+                    (Some(A::TerminalResize), None)
+                }
+                F::Capabilities { .. } | F::Resize(_) | F::Hello(_) => (None, None),
+            };
+            let refusal = action
+                .and_then(|a| authorize(a, tab, &self.caller, resident).err())
+                .or_else(|| {
+                    (resident && matches!(frame, F::WorkerQueue { .. } | F::Project { .. }))
+                        .then_some(super::authority::AuthorityRefusal::Resident)
+                });
+            if let Some(reason) = refusal {
+                let text = format!("{}: {}", reason.code(), reason.message());
+                state.send_to(
                     me,
                     EngineFrame::Notice {
                         level: MessageLevel::Error,
-                        text: if self.role == FrontendRole::Secondary {
-                            crate::command::project::ops::ProjectOpError::observer().message
-                        } else {
-                            crate::command::project::ops::ProjectOpError::api_key_forbidden()
-                                .message
-                        },
+                        text: text.clone(),
                     },
                 );
+                match frame {
+                    F::OpenTab { .. } | F::UiRequest(_) => {
+                        let detail = serde_json::to_string(&ErrorWire {
+                            code: reason.code().into(),
+                            message: text,
+                            details: None,
+                        })
+                        .ok();
+                        state.send_to(
+                            me,
+                            EngineFrame::UiAck {
+                                request_seq: seq,
+                                outcome: UiOutcome {
+                                    detail,
+                                    ..Default::default()
+                                },
+                            },
+                        );
+                    }
+                    F::Project { request_id, .. } => state.send_to(
+                        me,
+                        EngineFrame::ProjectResult {
+                            request_id,
+                            result: crate::data::frontend_protocol::ProjectResult::error(
+                                ProjectErrorCode::ProjectUnavailable,
+                                text,
+                            ),
+                        },
+                    ),
+                    F::WorkerQueue { request_id, .. } => state.send_to(
+                        me,
+                        EngineFrame::WorkerQueue {
+                            request_id,
+                            reply: crate::data::worker::queue::QueueReply::Error(
+                                crate::data::worker::queue::PickError::Failed(text),
+                            ),
+                        },
+                    ),
+                    _ => {}
+                }
+                return Ok(());
             }
-            return Ok(());
         }
         match frame {
             FrontendFrame::WorkerQueue {
@@ -2418,13 +2731,13 @@ impl FrontendSession {
             }
             FrontendFrame::CloseTab { tab_id } => {
                 if let Err(error) = host.close_tab(id, &tab_id) {
-                    self.reply_error(&host, None, error);
+                    self.reply_control_refusal(&host, seq, error.code(), &error.to_string());
                 }
             }
             FrontendFrame::FocusTab { tab_id } => {
                 if let Some(hosted) = host.find(id) {
                     let mut state = hosted.state();
-                    if state.tab(&tab_id).is_some() {
+                    if !state.lifecycle.is_resident() && state.tab(&tab_id).is_some() {
                         if let (Some(instance), Some(session)) = (
                             state.instance.clone(),
                             state.tab(&tab_id).map(TabRelay::session_id),
@@ -2445,7 +2758,8 @@ impl FrontendSession {
                 pty_size,
             } => {
                 if let Err(error) = host.submit(id, Some(me), &tab_id, input, pty_size) {
-                    self.reply_error(&host, Some(tab_id), error);
+                    let target = (!matches!(error, HostError::TabNotSubmittable)).then_some(tab_id);
+                    self.reply_error(&host, target, error);
                 }
             }
             FrontendFrame::DialogResponse {
@@ -2463,20 +2777,62 @@ impl FrontendSession {
                             "that answer does not fit the dialog".into(),
                         )),
                     ),
-                    Ok(_) | Err(HostError::UnknownDialog) => {}
+                    Ok(DialogAnswerOutcome::Answered) => {}
+                    Ok(DialogAnswerOutcome::AlreadyAnswered { .. })
+                    | Err(HostError::UnknownDialog) => self.reply_control_refusal(
+                        &host,
+                        seq,
+                        "already_answered",
+                        "dialog has already been resolved",
+                    ),
                     Err(error) => self.reply_error(&host, None, error),
                 }
             }
             FrontendFrame::Cancel { tab_id, repeat } => {
                 let _ = host.with_relay(id, &tab_id, |relay| relay.cancel(repeat));
             }
-            FrontendFrame::CancelCountdown { tab_id, step_name } => {
-                let _ = host.with_relay(id, &tab_id, |relay| {
-                    relay.cancel_countdown(step_name.as_deref())
-                });
+            FrontendFrame::CancelCountdown {
+                tab_id,
+                step_name,
+                generation,
+            } => {
+                let accepted = host
+                    .with_relay(id, &tab_id, |relay| {
+                        relay.cancel_countdown(step_name.as_deref(), generation)
+                    })
+                    .unwrap_or(false);
+                if !accepted {
+                    self.reply_control_refusal(
+                        &host,
+                        seq,
+                        "stale",
+                        "the requested countdown has ended, been dismissed or replaced",
+                    );
+                }
             }
             FrontendFrame::WorkflowRequest { tab_id, request } => {
-                let _ = host.with_relay(id, &tab_id, |relay| relay.request_workflow(request));
+                let Some(hosted) = host.find(id) else {
+                    return Ok(());
+                };
+                let accepted = {
+                    let mut state = hosted.state();
+                    if state.pending.iter().any(|pending| pending.tab_id == tab_id) {
+                        // All viewers are already offered the same pending decision.
+                        true
+                    } else {
+                        state
+                            .tab_mut(&tab_id)
+                            .is_some_and(|relay| relay.request_workflow(request))
+                    }
+                };
+                if !accepted {
+                    self.reply_control_refusal(
+                        &host,
+                        seq,
+                        "stale",
+                        "workflow control is no longer available for that launch",
+                    );
+                }
             }
             FrontendFrame::Activity { tab_id, step_name } => {
                 let _ = host.with_relay(id, &tab_id, |relay| {
@@ -2543,6 +2899,18 @@ impl FrontendSession {
                     let mut state = hosted.state();
                     let already = state.frontend_supports_projects(me);
                     let already_launch = state.frontend(me).is_some_and(|r| r.launch_metadata);
+                    let sequenced = state.lifecycle.is_resident()
+                        && wants
+                        && state.frontend(me).is_some_and(|record| {
+                            !matches!(
+                                record.summary.view,
+                                Some(crate::data::frontend_protocol::ViewScope::Tab(_))
+                            )
+                        })
+                        && capabilities.iter().any(|c| {
+                            c == crate::data::frontend_protocol::STATE_SEQUENCE_CAPABILITY
+                        });
+                    let already_sequenced = state.frontend(me).is_some_and(|r| r.sequenced);
                     let wants_launch = capabilities
                         .iter()
                         .any(|c| c == crate::data::frontend_protocol::LAUNCH_METADATA_CAPABILITY);
@@ -2553,16 +2921,15 @@ impl FrontendSession {
                     {
                         record.projects = wants;
                         record.launch_metadata = wants_launch;
+                        record.sequenced = sequenced;
                     }
-                    if (wants && !already) || (wants_launch && !already_launch) {
+                    if (wants && !already)
+                        || (wants_launch && !already_launch)
+                        || (sequenced && !already_sequenced)
+                    {
                         // Catch up facts published between the initial snapshot
                         // and capability acknowledgement. Preserve project visibility.
-                        let snapshot = EngineInstanceHost::snapshot_of(&hosted, &state);
-                        let snapshot = if wants {
-                            snapshot
-                        } else {
-                            EngineInstanceHost::legacy_snapshot(snapshot)
-                        };
+                        let snapshot = EngineInstanceHost::frontend_snapshot(&hosted, &state, me);
                         match chunk_snapshot(&snapshot) {
                             Ok(frames) => {
                                 for frame in frames {
@@ -2656,7 +3023,7 @@ impl EngineHost for EngineInstanceHost {
         };
         for hosted in self.list_instances() {
             let state = hosted.state();
-            if state.lifecycle.ended().is_some() {
+            if state.lifecycle.is_resident() || state.lifecycle.ended().is_some() {
                 continue;
             }
             activity.instances += 1;
@@ -2671,7 +3038,7 @@ impl EngineHost for EngineInstanceHost {
     async fn drain(&self, reason: EngineStopReason) {
         self.draining.store(true, Ordering::SeqCst);
         // Running commands finish; then every frontend is detached.
-        while self.running_jobs() > 0 {
+        while self.activity().running_jobs > 0 {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         self.end_all(quit_reason(reason)).await;
@@ -2774,6 +3141,7 @@ mod workflow_dialog_contracts {
                 dialog_response_tx,
             },
             slot_io: ContainerSlotIo {
+                claim_tx: None,
                 stdout_rx: tokio::sync::mpsc::unbounded_channel().1.into(),
                 stdin_tx: tokio::sync::mpsc::unbounded_channel().0,
                 resize_tx: tokio::sync::mpsc::unbounded_channel().0,
@@ -2857,7 +3225,9 @@ mod workflow_dialog_contracts {
                 view: None,
                 reconnecting: false,
             },
-            outbound: Some(tx),
+            outbound: Mutex::new(Some(tx)),
+            sequenced: false,
+            lagged: Default::default(),
             term_size: TermSize { cols: 80, rows: 24 },
             projects: false,
             launch_metadata: false,
@@ -2923,6 +3293,7 @@ mod workflow_dialog_contracts {
                 dialog_response_tx,
             },
             slot_io: ContainerSlotIo {
+                claim_tx: None,
                 stdout_rx: tokio::sync::mpsc::unbounded_channel().1.into(),
                 stdin_tx: tokio::sync::mpsc::unbounded_channel().0,
                 resize_tx: tokio::sync::mpsc::unbounded_channel().0,
@@ -2943,7 +3314,9 @@ mod workflow_dialog_contracts {
                     view: None,
                     reconnecting: false,
                 },
-                outbound: Some(tx),
+                outbound: Mutex::new(Some(tx)),
+                sequenced: false,
+                lagged: Default::default(),
                 term_size: TermSize { cols: 80, rows: 24 },
                 projects: false,
                 launch_metadata,

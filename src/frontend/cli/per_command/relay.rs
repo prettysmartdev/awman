@@ -276,6 +276,7 @@ pub(crate) fn decode_outcome(
             exit_code: field(payload, "exit_code")?,
         }),
         Some("ExecWorkflow") => O::ExecWorkflow(ExecWorkflowOutcome {
+            leader_verdict: field(payload, "leader_verdict")?,
             workflow: field(payload, "workflow")?,
             exit_code: field(payload, "exit_code")?,
             worktree_used: field(payload, "worktree_used")?,

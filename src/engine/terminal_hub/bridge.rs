@@ -15,9 +15,12 @@ use std::sync::{Arc, Mutex};
 
 use super::{input_channel, TerminalHandle, TerminalHub, TerminalInput, TerminalRegistration};
 
+pub type OutputObserver = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 /// A registered agent terminal and the task that feeds it.
 pub struct BridgedTerminal {
     pub handle: TerminalHandle,
+    observer: Option<OutputObserver>,
     /// Ends when `stdout_rx` closes (the agent's output ended); the terminal
     /// is then marked exited with code 0 for ordinary terminals. Controller-owned
     /// terminals seal input and await explicit finalization with the real result.
@@ -35,6 +38,9 @@ impl BridgedTerminal {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         while let Ok(bytes) = stdout.try_recv() {
+            if let Some(observe) = &self.observer {
+                observe(&bytes);
+            }
             self.handle.push_output(&bytes);
         }
     }
@@ -51,6 +57,19 @@ impl TerminalHub {
         stdin_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
         resize_tx: tokio::sync::mpsc::UnboundedSender<(u16, u16)>,
     ) -> BridgedTerminal {
+        self.bridge_observed_channels(registration, stdout_rx, stdin_tx, resize_tx, None)
+    }
+
+    /// Observe the same ordered, redacted output without a second byte queue.
+    pub fn bridge_observed_channels(
+        self: &Arc<Self>,
+        registration: TerminalRegistration,
+        stdout_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        stdin_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        resize_tx: tokio::sync::mpsc::UnboundedSender<(u16, u16)>,
+        observer: Option<OutputObserver>,
+    ) -> BridgedTerminal {
+        let on_bytes = observer.clone();
         let (input_tx, mut input_rx) = input_channel();
         let resize: Arc<dyn Fn(u16, u16) + Send + Sync> = Arc::new(move |cols, rows| {
             let _ = resize_tx.send((cols, rows));
@@ -75,6 +94,7 @@ impl TerminalHub {
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         match receiver.poll_recv(cx) {
                             std::task::Poll::Ready(Some(bytes)) => {
+                                if let Some(observe) = &on_bytes { observe(&bytes); }
                                 output.push_output(&bytes);
                                 std::task::Poll::Ready(true)
                             }
@@ -100,6 +120,7 @@ impl TerminalHub {
         });
         BridgedTerminal {
             handle,
+            observer,
             task,
             stdout,
         }

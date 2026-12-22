@@ -47,8 +47,8 @@ pub enum Action {
     CopySelection,
     ToggleStatusLog,
     /// Ctrl-\ — leave the container view without signalling any container
-    /// (WI 0110). Ends a squad attach session, or minimizes an ordinary
-    /// command's maximized container. Never kills or interrupts an agent.
+    /// (WI 0110). Ends a viewer, or minimizes an ordinary command's
+    /// maximized container. Never kills or interrupts an agent.
     DetachContainers,
 
     // ── Dialog ──────────────────────────────────────────────────────────
@@ -61,8 +61,6 @@ pub enum Action {
     SquadShowDetail,
     /// h — open the run-history modal for the selected row.
     SquadShowHistory,
-    /// a — attach to the selected task's running container(s).
-    SquadAttach,
     /// n — create a task (drives the Layer-2 interview dialog chain).
     SquadNew,
     /// e — edit the selected task (WI 0110), through the same interview
@@ -110,9 +108,8 @@ pub enum FocusContext {
     ExecutionWindow,
     Dialog,
     ContainerMaximized,
-    /// The squad tab's task list has focus (WI 0102). Only reachable when
-    /// the active tab is the squad tab, focus is on the body, and no attach
-    /// session owns the tab's container slots.
+    /// The Squad dashboard's task grid has focus (WI 0102). Only reachable
+    /// when the active tab is the dashboard showing its grid.
     SquadList,
 }
 
@@ -233,7 +230,6 @@ fn map_squad_list_key(key: KeyEvent, ctrl: bool) -> Action {
         KeyCode::PageUp => Action::ScrollPageUp,
         KeyCode::PageDown => Action::ScrollPageDown,
         KeyCode::Enter => Action::SquadShowDetail,
-        KeyCode::Char('a') if !ctrl => Action::SquadAttach,
         KeyCode::Char('n') if !ctrl => Action::SquadNew,
         KeyCode::Char('e') if !ctrl => Action::SquadEdit,
         KeyCode::Char('h') if !ctrl => Action::SquadShowHistory,

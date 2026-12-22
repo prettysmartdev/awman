@@ -50,6 +50,7 @@ async fn instance_attach_retains_startup_usage_errors() {
         build: "test".into(),
     });
     let hello = Hello {
+        access: Default::default(),
         protocol: FRONTEND_SUBPROTOCOL.into(),
         build: "test".into(),
         kind: FrontendKindWire::Tui,

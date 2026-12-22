@@ -260,6 +260,11 @@ pub enum TerminalFrame {
     Exit {
         code: i32,
     },
+    /// Current input grant for a shared run. The epoch is an opaque identity, not a capability.
+    ControlState {
+        holder: Option<u64>,
+        yours: bool,
+    },
     /// This viewer missed output; a `Snapshot` follows.
     Lagged,
     AutomationState {
@@ -422,6 +427,18 @@ pub enum AttachTarget {
     Terminal(TerminalId),
     Command(CommandId),
     Task(TaskId),
+}
+
+/// A pinned workflow whose live presentation is already published by an
+/// instance tab. The presenter connects as a secondary instead of
+/// reconstructing the workflow from individual terminal streams.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowOwnerView {
+    pub instance_id: crate::data::ids::InstanceId,
+    pub tab_id: TabId,
+    pub label: String,
+    pub read_only: bool,
+    pub annotations: Annotations,
 }
 
 impl AttachTarget {

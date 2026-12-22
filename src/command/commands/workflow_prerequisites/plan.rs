@@ -24,6 +24,8 @@ pub(crate) struct WorkflowPreflightPlan {
     pub needs: WorkflowPrerequisites,
     default_agent: String,
     pub(crate) definitions: crate::command::commands::workflow_admission::AdmittedDefinitions,
+    /// Images already prepared and verified during this invocation.
+    pub(crate) prepared_image_agents: Vec<String>,
     /// A dynamic run's leader and where it was configured: a failure to
     /// prepare its image names that origin.
     leader: Option<(
@@ -116,6 +118,7 @@ impl WorkflowPreflightPlan {
             default_agent,
             leader: None,
             definitions: Default::default(),
+            prepared_image_agents: Vec::new(),
         }
     }
 
@@ -166,7 +169,11 @@ impl WorkflowPreflightPlan {
             .checks
             .iter()
             .filter_map(|check| match &check.prerequisite {
-                WorkflowPrerequisite::AgentImage { agent, .. } => Some(agent.clone()),
+                WorkflowPrerequisite::AgentImage { agent, .. }
+                    if !self.prepared_image_agents.contains(agent) =>
+                {
+                    Some(agent.clone())
+                }
                 _ => None,
             })
             .collect();
@@ -191,6 +198,10 @@ impl WorkflowPreflightPlan {
             };
             if cancel.is_cancelled() {
                 return Err(CommandError::Aborted);
+            }
+            if self.prepared_image_agents.contains(&agent) {
+                Self::record_image_readiness(&mut report.checks[index], engines, session).await;
+                continue;
             }
             // A stale installed image is not a missing image. In particular,
             // headless missing-image policy must not block refresh or retry a

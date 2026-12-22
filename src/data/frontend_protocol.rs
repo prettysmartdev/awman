@@ -48,9 +48,28 @@ pub struct TermSize {
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloEnv(BTreeMap<String, String>);
 
+/// What a frontend may do once admitted. Fixed at admission.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrontendAccess {
+    /// Full workflow control within the role's and scope's limits.
+    #[default]
+    Control,
+    /// Inspect only: no frame below is accepted, no grant is requested.
+    ReadOnly,
+}
+
+impl FrontendAccess {
+    fn is_control(&self) -> bool {
+        *self == Self::Control
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hello {
+    #[serde(default, skip_serializing_if = "FrontendAccess::is_control")]
+    pub access: FrontendAccess,
     pub protocol: String, // must equal FRONTEND_SUBPROTOCOL
     pub build: String,    // frontend's awman version string
     pub kind: FrontendKindWire,
@@ -76,7 +95,9 @@ pub struct Hello {
 pub enum TabKindWire {
     #[default]
     Normal,
-    Squad,
+    /// The Squad dashboard tab only; Squad task tabs are `Normal`.
+    #[serde(alias = "squad")]
+    Dashboard,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,6 +109,8 @@ pub enum StartupSpawn {
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenTabOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<uuid::Uuid>,
     pub kind: TabKindWire,
     pub label: Option<String>,
     pub annotations: Annotations,
@@ -111,7 +134,11 @@ pub enum SubmitInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "snake_case")]
 pub enum WorkflowRequestWire {
-    OpenControlBoard { step_name: String },
+    OpenControlBoard {
+        step_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_id: Option<crate::data::launch_metadata::LaunchId>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -149,6 +176,8 @@ pub enum FrontendFrame {
     CancelCountdown {
         tab_id: TabId,
         step_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
     },
     WorkflowRequest {
         tab_id: TabId,
@@ -186,6 +215,8 @@ pub enum ContainerWindowStateWire {
 pub enum UiRequest {
     OpenTab {
         dir: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<uuid::Uuid>,
     },
     NextTab,
     PrevTab,
@@ -288,6 +319,11 @@ pub enum EngineFrame {
         bytes: Vec<u8>,
     },
     Delta(InstanceDelta),
+    /// Ordered state updates for frontends that negotiate state_sequence.
+    SequencedDelta {
+        state_seq: u64,
+        delta: InstanceDelta,
+    },
     CommandOutput {
         tab_id: TabId,
         stream: OutputStream,
@@ -652,8 +688,14 @@ impl SnapshotAssembler {
 pub const PROJECTS_CAPABILITY: &str = "projects";
 /// Capabilities an engine host advertises in `Welcome`.
 pub const LAUNCH_METADATA_CAPABILITY: &str = "launch_metadata";
-pub const ENGINE_FRONTEND_CAPABILITIES: &[&str] =
-    &[PROJECTS_CAPABILITY, LAUNCH_METADATA_CAPABILITY];
+pub const OPEN_REQUEST_CAPABILITY: &str = "open_request_id";
+pub const STATE_SEQUENCE_CAPABILITY: &str = "state_sequence";
+pub const ENGINE_FRONTEND_CAPABILITIES: &[&str] = &[
+    PROJECTS_CAPABILITY,
+    LAUNCH_METADATA_CAPABILITY,
+    STATE_SEQUENCE_CAPABILITY,
+    OPEN_REQUEST_CAPABILITY,
+];
 
 /// `OpenTabOptions.project`: open the tab inside a named project. The host
 /// derives the directory from the binding; `OpenTab.dir` is ignored.
@@ -981,7 +1023,7 @@ impl EngineFrame {
             | Self::CommandFinished { tab_id, .. }
             | Self::DialogRequest { tab_id, .. }
             | Self::ProgramStatus { tab_id, .. } => Some(tab_id),
-            Self::Delta(delta) => delta.tab_id(),
+            Self::Delta(delta) | Self::SequencedDelta { delta, .. } => delta.tab_id(),
             _ => None,
         }
     }

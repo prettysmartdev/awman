@@ -108,6 +108,8 @@ impl RunProgress for StoreRunProgress {
 /// once its interval has elapsed (the interval check lives in the SQL).
 pub const TICK_INTERVAL: Duration = Duration::from_secs(30);
 
+const CANCEL_STOP_GRACE: Duration = Duration::from_secs(30);
+
 /// The exponential-backoff ceiling for a repeatedly-failing task.
 const MAX_BACKOFF_SECS: u64 = 6 * 60 * 60; // 6 hours
 
@@ -769,12 +771,13 @@ async fn evaluate_task(args: EvaluateArgs) {
         run_id: run_id.clone(),
     };
 
-    let evaluation = evaluator.evaluate(EvaluationRequest {
+    let mut evaluation = evaluator.evaluate(EvaluationRequest {
         task: task.clone(),
         run_id: run_id.clone(),
         task_dir,
         run_log_dir: run_log_dir.clone(),
         guidance,
+        cancel: cancel.clone(),
         progress: Arc::new(StoreRunProgress {
             store: Arc::clone(&store),
             resolved_leaders: Arc::clone(&resolved_leaders),
@@ -785,9 +788,17 @@ async fn evaluate_task(args: EvaluateArgs) {
     // otherwise surface as a failed run racing the cancellation.
     let outcome = tokio::select! {
         biased;
-        _ = cancel.cancelled() => None,
-        outcome = evaluation => Some(outcome),
+        _ = cancel.cancelled() => {
+            if evaluator.cooperative_cancellation() {
+                let _ = tokio::time::timeout(CANCEL_STOP_GRACE, &mut evaluation).await;
+            }
+            None
+        },
+        // Closing a tab can also wake the evaluation itself. Recheck
+        // after its poll in case it observed the cancellation first.
+        outcome = &mut evaluation => (!cancel.is_cancelled()).then_some(outcome),
     };
+    drop(evaluation);
     let Some(outcome) = outcome else {
         finish_canceled_run(
             &store,
@@ -907,7 +918,10 @@ fn classify(
             workflow_state_path,
             exit_code,
         } => {
-            let workflow_failed = matches!(exit_code, Some(code) if *code != 0);
+            // No exit code means the workflow paused (a person chose Pause on
+            // a board). A scheduled run is never resumed, so it did not
+            // finish: record it as failed, never as an executed workflow.
+            let workflow_failed = *exit_code != Some(0);
             (
                 if workflow_failed {
                     RunStatus::Failed
@@ -917,12 +931,17 @@ fn classify(
                 RunDetail {
                     workflow_path: Some(workflow_path.clone()),
                     workflow_state_path: workflow_state_path.clone(),
-                    error: exit_code.filter(|code| *code != 0).map(|code| {
-                        format!(
+                    error: match exit_code {
+                        Some(0) => None,
+                        Some(code) => Some(format!(
                             "generated workflow exited with code {code}; see {}",
                             run_log_dir.display()
-                        )
-                    }),
+                        )),
+                        None => Some(format!(
+                            "the run was paused before its workflow finished; see {}",
+                            run_log_dir.display()
+                        )),
+                    },
                     reason: reason.clone(),
                 },
                 workflow_failed,
@@ -1066,5 +1085,34 @@ impl Drop for InFlightGuard {
         {
             status.cancellations.remove(&self.task_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+
+    fn executed(exit_code: Option<i32>) -> EvaluationOutcome {
+        EvaluationOutcome::WorkflowExecuted {
+            reason: None,
+            workflow_path: std::path::PathBuf::from("/runs/workflow.toml"),
+            workflow_state_path: None,
+            exit_code,
+        }
+    }
+
+    #[test]
+    fn only_a_workflow_that_exits_zero_is_recorded_as_executed() {
+        let logs = std::path::Path::new("/runs/r1");
+        let (status, detail, failed) = classify(&executed(Some(0)), logs);
+        assert_eq!(status, RunStatus::WorkflowExecuted);
+        assert!(!failed && detail.error.is_none());
+        let (status, detail, failed) = classify(&executed(Some(3)), logs);
+        assert_eq!(status, RunStatus::Failed);
+        assert!(failed && detail.error.unwrap().contains("code 3"));
+        // A run paused from a board never finished its workflow.
+        let (status, detail, failed) = classify(&executed(None), logs);
+        assert_eq!(status, RunStatus::Failed);
+        assert!(failed && detail.error.unwrap().contains("paused"));
     }
 }

@@ -11,14 +11,14 @@ use crate::engine::init::summary::InitSummary;
 
 impl InitFrontend for InstanceCommandFrontend {
     fn ask_replace_aspec(&mut self) -> Result<bool, EngineError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.replace_aspec());
         }
         Ok(self.pick_from_keyed_prompt(&crate::command::prompts::replace_aspec())?)
     }
 
     fn ask_run_audit(&mut self) -> Result<bool, EngineError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.run_audit());
         }
         Ok(self.pick_from_keyed_prompt(&crate::command::prompts::run_audit())?)
@@ -27,7 +27,7 @@ impl InitFrontend for InstanceCommandFrontend {
     fn ask_work_items_setup(&mut self) -> Result<Option<WorkItemsConfig>, EngineError> {
         // A headless or input-less relayed CLI answers as the local CLI does,
         // without sending questions nobody will see.
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.work_items_setup());
         }
         let Some(dir) = self.ask_text_prompt(&crate::command::prompts::work_items_dir())? else {
@@ -50,7 +50,7 @@ impl InitFrontend for InstanceCommandFrontend {
         _git_root: &std::path::Path,
         display_path: &str,
     ) -> Result<DockerfileSetupDecision, EngineError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.dockerfile_setup());
         }
         self.messages

@@ -1,8 +1,6 @@
 //! Keyboard event handling: focus-context detection, keymap action
 //! dispatch, PTY passthrough, clipboard, and command submission.
 
-use crate::command::commands::squad::commands::SquadCommand;
-use crate::command::dispatch::catalogue::CommandCatalogue;
 use crate::command::dispatch::FrontendAction;
 use crossterm::event::{KeyCode, KeyModifiers};
 
@@ -27,7 +25,7 @@ mod dialog;
 mod edit;
 pub(super) mod queue;
 mod scroll;
-mod squad;
+pub(super) mod squad;
 pub(super) mod tab;
 
 /// Which pane a key is aimed at, given what is on screen.
@@ -48,16 +46,12 @@ pub(super) fn focus_context(app: &App) -> FocusContext {
         // actively running.  Once the command finishes the overlay is closed, but
         // guard here too so a race can't leave the user unable to type.
         FocusContext::ContainerMaximized
-    } else if app.squad_grid_active() {
-        // WI 0102: the squad task list holds focus. While an attach session
-        // owns the tab's slots (`container_slots` non-empty) this falls through
-        // to the ordinary ContainerMaximized/ExecutionWindow handling, so
-        // Ctrl-S slot cycling and PTY passthrough behave exactly as in a normal
-        // workflow run.
+    } else if app.dashboard_active() {
+        // WI 0102: the Squad dashboard's task grid holds focus.
         //
         // WI 0112: the grid holds focus *regardless* of `app.focus`. The
-        // command box is permanently inactive on this tab, so there is no
-        // state in which a key should reach it; `App::tick_all_tabs` also
+        // command box is permanently inactive on the dashboard, so there is
+        // no state in which a key should reach it; `App::tick_all_tabs` also
         // normalises `focus` onto the grid, this is the belt to its braces.
         FocusContext::SquadList
     } else {
@@ -127,9 +121,12 @@ fn intercept_dialog_keys(app: &mut App, key: crossterm::event::KeyEvent) -> bool
 
     // TUI-2: Yolo countdown dialog allows tab switching — dismiss the dialog
     // (countdown continues in the tab label) and switch tabs. With only 1 tab
-    // the key is swallowed: the modal stays up.
-    if matches!(app.active_dialog, Some(Dialog::WorkflowYoloCountdown(_)))
-        && key.modifiers.contains(KeyModifiers::CONTROL)
+    // the key is swallowed: the modal stays up. The close countdown is the
+    // same kind of modal.
+    if matches!(
+        app.active_dialog,
+        Some(Dialog::WorkflowYoloCountdown(_) | Dialog::TabClosing(_))
+    ) && key.modifiers.contains(KeyModifiers::CONTROL)
     {
         match key.code {
             KeyCode::Char('a') | KeyCode::Char('d') => {
@@ -202,24 +199,6 @@ fn intercept_dialog_keys(app: &mut App, key: crossterm::event::KeyEvent) -> bool
         return true;
     }
 
-    // Ctrl-S inside the New Tab dialog opens the squad tab. Safe because the
-    // other Ctrl-S meanings (multiline submit, slot cycling) are gated on
-    // dialog types / no-dialog states that can never be the New Tab dialog,
-    // so the key is genuinely unclaimed here. Do NOT add a global Ctrl-S
-    // mapping for this — the binding is scoped to this one dialog.
-    if key.code == KeyCode::Char('s')
-        && key.modifiers.contains(KeyModifiers::CONTROL)
-        && matches!(
-            &app.active_dialog,
-            Some(Dialog::TextInput { title, .. }) if title == dialogs::NEW_TAB_DIALOG_TITLE
-        )
-    {
-        app.active_dialog = None;
-        app.command_dialog_active = false;
-        app.open_or_focus_squad_tab();
-        return true;
-    }
-
     false
 }
 
@@ -257,13 +236,15 @@ fn intercept_agents_watch_stop(
     true
 }
 pub(super) fn handle_key_event(app: &mut App, key: crossterm::event::KeyEvent) {
+    // Viewer detach shortcuts win over every other handler, project modals
+    // included (WI 0180 §9): they never reach a dialog, the keymap or a PTY.
+    if crate::frontend::tui::viewer::intercept_viewer_detach(app, key) {
+        return;
+    }
     if app.intercept_project_key(key) {
         return;
     }
-    if key.code == KeyCode::Char('c')
-        && key.modifiers.contains(KeyModifiers::CONTROL)
-        && crate::frontend::tui::squad_attach::detach_squad_attach(app)
-    {
+    if crate::frontend::tui::viewer::intercept_read_only_workflow_keys(app, key) {
         return;
     }
     // Active-tab suppression input: the user is interacting with this tab.
@@ -295,6 +276,11 @@ pub(super) fn handle_key_event(app: &mut App, key: crossterm::event::KeyEvent) {
 
     match action {
         Action::ProjectNavigation => app.project_shortcut(),
+        // Ctrl-T in the Squad group starts a task, as `n` does on the
+        // dashboard: the Squad has no directory tabs to open.
+        Action::OpenNewTabDialog if app.active_dialog.is_none() && app.squad_selected() => {
+            squad::new_task(app)
+        }
         Action::OpenNewTabDialog
         | Action::PreviousTab
         | Action::NextTab
@@ -334,7 +320,6 @@ pub(super) fn handle_key_event(app: &mut App, key: crossterm::event::KeyEvent) {
 
         Action::SquadShowDetail
         | Action::SquadShowHistory
-        | Action::SquadAttach
         | Action::SquadNew
         | Action::SquadEdit
         | Action::SquadPause
@@ -583,104 +568,6 @@ fn handle_command_submit(app: &mut App) {
     }
 }
 
-// ─── squad list helpers (WI 0102) ─────────────────────────────────────────────
-
-/// Dispatch an `squad <subcommand> <name>` action (pause/resume) for the
-/// selected task through the ordinary Layer-2 path. No-op when the list
-/// is empty.
-/// Dispatch `squad <subcommand> <name>` through the ordinary Layer-2 path.
-/// `pub(super)` so the detail modal's action tooltip (`dialog_router.rs`) can
-/// reuse it against the task the modal is showing, rather than the list's
-/// current selection.
-/// Raise `action` against task `name` from a key.
-///
-/// Whether the user is asked first, and in what words, is
-/// `SquadCommand::confirm_prompt`'s answer, not this module's: a prompt means
-/// the confirmation modal opens over whatever is showing (the detail modal,
-/// when pressed from there), and no prompt means the action goes straight
-/// out. Before WI 0114 F-55 the TUI made both calls — three actions routed
-/// through a confirm helper and `resume` around it.
-pub(super) fn squad_task_action(app: &mut App, action: FrontendAction, name: String) {
-    match SquadCommand::confirm_prompt(action, &name) {
-        Some(prompt) => {
-            app.active_dialog = Some(Dialog::SquadActionConfirm {
-                action,
-                name,
-                prompt,
-            })
-        }
-        None => squad_dispatch(app, action, &name),
-    }
-}
-
-/// Dispatch `action` against task `name` through the ordinary Layer-2 path.
-///
-/// The subcommand and the positional argument's name both come out of the
-/// catalogue (`CommandCatalogue::action_input`); this function knows neither.
-/// `pub(super)` so the confirmation's `y` in `dialog_router.rs` can send the
-/// action it has just had approved.
-pub(super) fn squad_dispatch(app: &mut App, action: FrontendAction, name: &str) {
-    let input = CommandCatalogue::get().action_input(action, Some(name));
-    app.spawn_command(input);
-}
-
-/// Open the run-history modal for `name`. `from_detail` is what Esc later
-/// consults: `true` reopens the detail modal the user came from, `false`
-/// closes back to the card grid. `pub(super)` so `dialog_router.rs` can open
-/// it from the detail modal's `h` key.
-///
-/// The runs come from the tab snapshot the poller publishes, which holds the
-/// history of the *selected* task — the same source the detail modal used
-/// before the history moved out of it.
-pub(super) fn open_squad_history(app: &mut App, name: &str, from_detail: bool) {
-    let runs = app
-        .active_tab()
-        .squad
-        .as_ref()
-        .and_then(|state| state.snapshot.lock().ok().map(|snap| snap.runs.clone()))
-        .unwrap_or_default();
-    app.active_dialog = Some(Dialog::SquadTaskHistory(dialogs::SquadHistoryState {
-        name: name.to_string(),
-        runs,
-        selected: 0,
-        from_detail,
-        run_detail: None,
-    }));
-}
-
-/// Reopen the detail modal for `name` from the active squad tab's snapshot —
-/// what Esc does in a history modal that was opened from the detail modal.
-/// Returns `false` when the task is no longer in the snapshot (removed while
-/// the history was up), leaving the caller to just close the modal.
-pub(super) fn reopen_squad_detail(app: &mut App, name: &str) -> bool {
-    let task = app.active_tab().squad.as_ref().and_then(|state| {
-        state
-            .snapshot
-            .lock()
-            .ok()
-            .and_then(|snap| snap.tasks.iter().find(|t| t.name == name).cloned())
-    });
-    match task {
-        Some(task) => {
-            app.active_dialog = Some(Dialog::SquadTaskDetail(dialogs::SquadDetailState {
-                name: name.to_string(),
-                task,
-            }));
-            true
-        }
-        None => false,
-    }
-}
-
-/// Dispatch `squad edit <name> --interview` through the ordinary Layer-2 path
-/// (WI 0110). `pub(super)` so the detail modal can edit the task it is showing.
-pub(super) fn squad_edit_by_name(app: &mut App, name: &str) {
-    let parsed = app
-        .catalogue
-        .action_input(FrontendAction::EditSquadTask, Some(name));
-    app.spawn_command(parsed);
-}
-
 // ─── WorkflowControlBoard special handler ────────────────────────────────────
 
 /// Handle arrow keys, Ctrl+Enter, and `[d]` for the WorkflowControlBoard dialog.
@@ -743,14 +630,10 @@ pub(super) fn handle_new_tab_path(app: &mut App, path: &str) {
         return;
     }
     let tab = app.active_tab();
-    let dir = crate::command::dispatch::frontend_action::propose_new_tab_dialog(
-        tab.new_tab_kind(),
-        tab.session.env(),
+    let proposal = crate::command::dispatch::frontend_action::propose_new_tab_dialog(
         tab.session.working_dir(),
-    )
-    .and_then(|proposal| {
-        crate::command::dispatch::frontend_action::resolve_new_tab_directory(&proposal, path)
-    });
+    );
+    let dir = crate::command::dispatch::frontend_action::resolve_new_tab_directory(&proposal, path);
     let dir = match dir {
         Ok(dir) => dir,
         Err(error) => {

@@ -63,7 +63,6 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
 use crate::command::commands::squad::gateway::TaskGateway;
-use crate::command::commands::squad::indicator::SharedSquadHealth;
 use crate::command::commands::squad::supervisor::{SquadStartError, SquadStartupResult};
 use crate::command::dispatch::catalogue::CommandCatalogue;
 use crate::command::dispatch::{CommandOutcome, LaunchDisplay};
@@ -80,8 +79,7 @@ use crate::data::frontend_protocol::{
 };
 use crate::data::ids::{DialogId, FrontendId, InstanceId, TabId, TerminalId};
 use crate::data::instance_snapshot::{
-    ExecutionPhase, InstanceDelta, InstanceSnapshot, SlotId, SlotSnapshot, SquadHealthWire,
-    TabSnapshot,
+    ExecutionPhase, InstanceDelta, InstanceSnapshot, SlotId, SlotSnapshot, TabSnapshot,
 };
 use crate::data::launch_metadata::LaunchMetadata;
 use crate::data::message::MessageLevel;
@@ -96,11 +94,11 @@ use crate::engine::remote::frontend_client::{
 };
 use crate::engine::remote::local::{LocalClient, LocalEndpoint};
 use crate::engine::remote::terminal_client::{TerminalClientOptions, TerminalStream};
-use crate::engine::squad::supervisor::SquadHealth;
 use crate::engine::workflow::EngineRequest;
 
 use super::backend::{
-    BackendEvent, BackendKind, BackendLoss, InstanceBackend, PresenterSlot, UiTicket,
+    BackendEvent, BackendKind, BackendLoss, EngineTab, EngineTabFacts, EngineTabOrder,
+    InstanceBackend, PresenterSlot, UiTicket,
 };
 use super::feeds::{
     ContainerSlotEvent, ContainerSlotIo, SharedYoloCancelFlag, TabCommandFeeds, TabFeeds,
@@ -147,6 +145,10 @@ pub struct RemoteOpen {
     /// The frontend's own environment: the presenter-side session mirrors
     /// are opened with it. Never sent anywhere except inside `hello`.
     pub env: EnvSnapshot,
+    /// Present every tab the engine has or opens later, not only the tabs
+    /// this frontend asked for: each arrives as
+    /// [`BackendEvent::TabOpenedByEngine`] (a view of a shared instance).
+    pub present_engine_tabs: bool,
 }
 
 impl RemoteOpen {
@@ -165,6 +167,7 @@ impl RemoteOpen {
             instance_id: None,
             catalogue,
             env,
+            present_engine_tabs: false,
         }
     }
 
@@ -184,7 +187,14 @@ impl RemoteOpen {
             instance_id: Some(instance_id),
             catalogue,
             env,
+            present_engine_tabs: false,
         }
+    }
+
+    /// Present every engine tab (see [`RemoteOpen::present_engine_tabs`]).
+    pub fn presenting_engine_tabs(mut self) -> Self {
+        self.present_engine_tabs = true;
+        self
     }
 }
 
@@ -362,11 +372,11 @@ impl RemoteInstanceBackend {
         }
     }
 
-    /// A detached Squad viewer's final frame is a relay barrier. Keep its
-    /// feeds installed until that barrier, before submitting a new viewer:
+    /// A detached viewer's final frame is a relay barrier. Keep its
+    /// feeds installed until that barrier, before submitting a new command:
     /// otherwise its late completion can be mistaken for the new submit's
     /// refusal, and its workflow deltas can enter the new view.
-    fn finish_cancelled_squad_attach(&self, session_id: &SessionId) -> Result<(), CommandError> {
+    fn finish_cancelled_viewer(&self, session_id: &SessionId) -> Result<(), CommandError> {
         let (rx, cancel) = {
             let mut state = self.shared.lock();
             let Some(tab) = state
@@ -379,7 +389,7 @@ impl RemoteInstanceBackend {
             let Some(run) = tab.run.as_mut() else {
                 return Ok(());
             };
-            if !run.squad_viewer || run.finished || !run.feeds.command_cancel.is_cancelled() {
+            if !run.viewer || run.finished || !run.feeds.command_cancel.is_cancelled() {
                 return Ok(());
             }
             let (tx, rx) = std::sync::mpsc::channel();
@@ -398,7 +408,7 @@ impl RemoteInstanceBackend {
         if let Some(cancel) = cancel {
             self.shared.send(cancel);
         }
-        self.wait(rx, "previous Squad detach")
+        self.wait(rx, "previous viewer detach")
     }
 }
 
@@ -426,7 +436,8 @@ struct Shared {
     stop: CancellationToken,
     next_ticket: AtomicU64,
     reconnects: AtomicU64,
-    squad: SharedSquadHealth,
+    /// Present every engine tab ([`RemoteOpen::present_engine_tabs`]).
+    present_engine_tabs: bool,
     /// The private runtime the driver runs on; hub terminal subscriptions
     /// opened on demand run here too.
     runtime: tokio::runtime::Handle,
@@ -456,6 +467,7 @@ enum Outbound {
 
 #[derive(Default)]
 struct State {
+    state_seq: u64,
     /// Pending queue requests, with the tab each was made from. An entry
     /// outlives a caller that gave up waiting, so a late answer is noticed.
     queue_waiters: HashMap<
@@ -485,11 +497,14 @@ struct State {
     assembler: SnapshotAssembler,
     /// WI 0045: the engine acknowledged the project contract.
     projects_supported: bool,
+    open_requests_supported: bool,
     /// The latest project projection from the engine.
     projects: crate::data::instance_snapshot::ProjectsProjection,
     /// Callers waiting for a `ProjectResult`.
     project_waiters:
         HashMap<uuid::Uuid, std::sync::mpsc::Sender<crate::data::frontend_protocol::ProjectResult>>,
+    /// The instance's published tab order (a resident tab set).
+    tab_order: Option<EngineTabOrder>,
 }
 
 #[derive(Default)]
@@ -499,6 +514,8 @@ struct Latency {
 }
 
 struct OpenWaiter {
+    request_id: uuid::Uuid,
+    request_seq: Option<Seq>,
     seed: Option<Session>,
     reply: std::sync::mpsc::Sender<Result<OpenedTab, CommandError>>,
 }
@@ -509,6 +526,8 @@ struct RemoteTab {
     /// The presenter-side mirror; its id is the key the presenter uses.
     session: Session,
     kind: TabKindWire,
+    /// The engine's label and close facts, kept current from deltas.
+    facts: EngineTabFacts,
     /// The feeds the presenter holds for the tab now (from `OpenedTab` or the
     /// last `SubmitRequest`).
     feeds: TabCommandFeeds,
@@ -529,6 +548,8 @@ struct RemoteTab {
 
 /// One command's producer ends.
 struct RemoteRun {
+    input_mode: SlotInputMode,
+    terminal_annotations: crate::data::annotations::Annotations,
     feeds: TabCommandFeeds,
     dialog_request_tx: std::sync::mpsc::Sender<DialogRequest>,
     dialog_response_rx: std::sync::mpsc::Receiver<DialogResponse>,
@@ -557,8 +578,8 @@ struct RemoteRun {
     finished: bool,
     finish_waiters: Vec<std::sync::mpsc::Sender<Result<(), CommandError>>>,
     submitted_at: Option<Instant>,
-    /// Submitted as a Squad viewer: only such a run is a reattach barrier.
-    squad_viewer: bool,
+    /// Submitted as an attach viewer: only such a run is a reattach barrier.
+    viewer: bool,
 }
 
 struct PendingSubmit {
@@ -585,6 +606,7 @@ struct RemoteSlot {
     container_name: String,
     output: Arc<Mutex<SlotOutput>>,
     yolo_flag: Option<SharedYoloCancelFlag>,
+    yolo_generation: u64,
     subscription: Option<CancellationToken>,
 }
 
@@ -601,6 +623,7 @@ impl SlotOutput {
 
 /// The producer ends of one slot's `ContainerSlotIo`.
 struct SlotPipes {
+    claim_rx: tokio::sync::watch::Receiver<Option<(u16, u16)>>,
     stdout_tx: crate::command::instance::feeds::SlotOutputTx,
     stdin_rx: UnboundedReceiver<Vec<u8>>,
     resize_rx: UnboundedReceiver<(u16, u16)>,
@@ -610,13 +633,16 @@ fn slot_channels() -> (ContainerSlotIo, SlotPipes) {
     let (stdout_tx, stdout_rx) = crate::command::instance::feeds::slot_output_channel();
     let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
     let (resize_tx, resize_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (claim_tx, claim_rx) = tokio::sync::watch::channel(None);
     (
         ContainerSlotIo {
+            claim_tx: Some(claim_tx),
             stdout_rx,
             stdin_tx,
             resize_tx,
         },
         SlotPipes {
+            claim_rx,
             stdout_tx,
             stdin_rx,
             resize_rx,
@@ -649,7 +675,9 @@ fn new_run(feeds: TabCommandFeeds) -> (RemoteRun, TabFeeds, ContainerSlotIo) {
             cancel_sent: false,
             finished: false,
             finish_waiters: Vec::new(),
-            squad_viewer: false,
+            viewer: false,
+            input_mode: SlotInputMode::Eager,
+            terminal_annotations: Default::default(),
             submitted_at: None,
         },
         TabFeeds {
@@ -680,6 +708,9 @@ impl Drop for RemoteRun {
 // ─── The trait ──────────────────────────────────────────────────────────────
 
 impl InstanceBackend for RemoteInstanceBackend {
+    fn viewer_only(&self) -> bool {
+        self.shared.role == FrontendRole::Secondary && !self.shared.present_engine_tabs
+    }
     fn projects(&self) -> crate::data::instance_snapshot::ProjectsProjection {
         self.shared.lock().projects.clone()
     }
@@ -727,6 +758,7 @@ impl InstanceBackend for RemoteInstanceBackend {
         &self,
         request: super::OpenProjectTabRequest,
     ) -> Result<OpenedTab, CommandError> {
+        let request_id = uuid::Uuid::new_v4();
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let mut state = self.shared.lock();
@@ -739,6 +771,8 @@ impl InstanceBackend for RemoteInstanceBackend {
                 ));
             }
             state.open_waiters.push_back(OpenWaiter {
+                request_id,
+                request_seq: None,
                 reply: tx,
                 seed: None,
             });
@@ -746,6 +780,7 @@ impl InstanceBackend for RemoteInstanceBackend {
         self.shared.send(FrontendFrame::OpenTab {
             dir: PathBuf::new(),
             options: OpenTabOptions {
+                request_id: Some(request_id),
                 startup: crate::data::frontend_protocol::StartupSpawn::Ready,
                 project: Some(crate::data::frontend_protocol::OpenTabProject {
                     project_id: request.project_id,
@@ -819,34 +854,18 @@ impl InstanceBackend for RemoteInstanceBackend {
                         pty_size,
                     }) {
                         Ok(tab) => InitialTabOpened::Normal { tab },
-                        Err(error) => InitialTabOpened::SquadFailed {
+                        Err(error) => InitialTabOpened::Failed {
                             tab: Self::placeholder_tab(session),
-                            error: SquadStartError::Command(Box::new(error)),
+                            error,
                         },
                     },
-                }
-            }
-            InitialTabSpec::Squad { fallback } => {
-                if let Some(tab) = self.claim_initial(TabKindWire::Squad, None) {
-                    if let Ok(Ok(startup)) = self.start_squad_gateway().recv() {
-                        return InitialTabOpened::Squad {
-                            session: tab.session,
-                            gateway: startup.gateway,
-                        };
-                    }
-                }
-                let tab = self
-                    .claim_initial(TabKindWire::Normal, Some(fallback.clone()))
-                    .unwrap_or_else(|| Self::placeholder_tab(fallback));
-                InitialTabOpened::SquadFailed {
-                    tab,
-                    error: SquadStartError::Other("the engine could not open the squad tab".into()),
                 }
             }
         }
     }
 
     fn open_tab(&self, request: OpenTabRequest) -> Result<OpenedTab, CommandError> {
+        let request_id = uuid::Uuid::new_v4();
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let mut state = self.shared.lock();
@@ -854,6 +873,8 @@ impl InstanceBackend for RemoteInstanceBackend {
                 return Err(CommandError::Other(loss.to_string()));
             }
             state.open_waiters.push_back(OpenWaiter {
+                request_id,
+                request_seq: None,
                 reply: tx,
                 seed: None,
             });
@@ -861,6 +882,7 @@ impl InstanceBackend for RemoteInstanceBackend {
         self.shared.send(FrontendFrame::OpenTab {
             dir: request.dir,
             options: OpenTabOptions {
+                request_id: Some(request_id),
                 startup: crate::data::frontend_protocol::StartupSpawn::Ready,
                 ..Default::default()
             },
@@ -872,14 +894,20 @@ impl InstanceBackend for RemoteInstanceBackend {
         if self.tab_id(&session.id()).is_some() {
             return;
         }
+        let request_id = uuid::Uuid::new_v4();
         let (tx, rx) = std::sync::mpsc::channel();
         self.shared.lock().open_waiters.push_back(OpenWaiter {
+            request_id,
+            request_seq: None,
             reply: tx,
             seed: Some(session.clone()),
         });
         self.shared.send(FrontendFrame::OpenTab {
             dir: session.working_dir().to_path_buf(),
-            options: OpenTabOptions::default(),
+            options: OpenTabOptions {
+                request_id: Some(request_id),
+                ..Default::default()
+            },
         });
         if let Err(error) = self.wait(rx, "adopt session") {
             self.shared.lock().events.push_back(BackendEvent::Notice {
@@ -911,7 +939,8 @@ impl InstanceBackend for RemoteInstanceBackend {
         tab.closing = true;
         let tab_id = tab.tab_id.clone();
         drop(tab);
-        let last = state.tabs.is_empty();
+        // A view of a shared instance never ends it by closing tabs.
+        let last = state.tabs.is_empty() && !self.shared.present_engine_tabs;
         if last {
             // The engine ends the instance when its last tab closes.
             state.quitting = true;
@@ -968,13 +997,7 @@ impl InstanceBackend for RemoteInstanceBackend {
     }
 
     fn submit(&self, request: SubmitRequest) -> Result<SubmittedCommand, CommandError> {
-        if request
-            .squad_attach
-            .as_ref()
-            .is_some_and(|attach| attach.generation.is_some())
-        {
-            self.finish_cancelled_squad_attach(&request.session_id)?;
-        }
+        self.finish_cancelled_viewer(&request.session_id)?;
         let path: Vec<&str> = request.parsed.path.iter().map(String::as_str).collect();
         let spec = self
             .shared
@@ -989,7 +1012,8 @@ impl InstanceBackend for RemoteInstanceBackend {
         };
         let (mut run, feeds, slot_io) = new_run(request.feeds.clone());
         run.submitted_at = Some(Instant::now());
-        run.squad_viewer = request.squad_attach.is_some();
+        run.viewer = request.viewer;
+        run.terminal_annotations = self.shared.hello.annotations.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let tab_id = {
             let mut state = self.shared.lock();
@@ -1097,6 +1121,17 @@ impl InstanceBackend for RemoteInstanceBackend {
     }
 
     fn quit(&self) -> QuitPlan {
+        if self.shared.role == FrontendRole::Secondary {
+            self.shared.stop.cancel();
+            let mut state = self.shared.lock();
+            state.quitting = true;
+            state.tabs.clear();
+            return QuitPlan {
+                detach_containers: true,
+                exit_code: 0,
+                cancel_running: false,
+            };
+        }
         let plan = QuitPlan {
             detach_containers: false,
             exit_code: 0,
@@ -1142,6 +1177,16 @@ impl InstanceBackend for RemoteInstanceBackend {
             // shown (its screen still resynchronises from the snapshot).
             Arc::new(Mutex::new(Vec::new())),
             self.shared.stop.child_token(),
+            SlotSubscriptionPolicy {
+                input_mode: if self.shared.hello.access
+                    == crate::data::frontend_protocol::FrontendAccess::ReadOnly
+                {
+                    SlotInputMode::ReadOnly
+                } else {
+                    SlotInputMode::Eager
+                },
+                annotations: self.shared.hello.annotations.clone(),
+            },
         ));
         Ok(io)
     }
@@ -1154,18 +1199,6 @@ impl InstanceBackend for RemoteInstanceBackend {
             Some(loss) => Err(loss.clone()),
             None => Ok(()),
         }
-    }
-
-    fn squad_health(&self) -> SharedSquadHealth {
-        self.shared.squad.clone()
-    }
-
-    fn start_squad_indicator(
-        &self,
-        _cancel: CancellationToken,
-    ) -> Option<tokio::task::JoinHandle<()>> {
-        // The engine runs its own probe and relays `SquadHealth` deltas.
-        None
     }
 
     fn squad_admission(&self) -> Result<(), SquadStartError> {
@@ -1208,25 +1241,35 @@ impl InstanceBackend for RemoteInstanceBackend {
         rx
     }
 
-    fn open_squad_session(&self) -> Result<Session, SquadStartError> {
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.shared.lock().open_waiters.push_back(OpenWaiter {
-            reply: tx,
-            seed: None,
-        });
-        self.shared.send(FrontendFrame::OpenTab {
-            dir: self.shared.env.cwd().to_path_buf(),
-            options: OpenTabOptions {
-                kind: TabKindWire::Squad,
-                ..Default::default()
+    fn set_squad_gateway(&self, _gateway: Arc<dyn TaskGateway>) {}
+
+    fn claim_engine_tab(&self, tab_id: &TabId) -> Option<EngineTab> {
+        let mut state = self.shared.lock();
+        let tab = state.tabs.iter_mut().find(|tab| &tab.tab_id == tab_id)?;
+        let (feeds, startup) = tab.unclaimed.take()?;
+        Some(EngineTab {
+            opened: OpenedTab {
+                session: tab.session.clone(),
+                git_summary: GitSummaryPoller::default(),
+                feeds,
+                startup,
             },
-        });
-        self.wait(rx, "open squad tab")
-            .map(|tab| tab.session)
-            .map_err(|e| SquadStartError::Other(e.to_string()))
+            facts: tab.facts.clone(),
+        })
     }
 
-    fn set_squad_gateway(&self, _gateway: Arc<dyn TaskGateway>) {}
+    fn engine_tab_facts(&self, session_id: &SessionId) -> Option<EngineTabFacts> {
+        self.shared
+            .lock()
+            .tabs
+            .iter()
+            .find(|tab| tab.session.id() == *session_id)
+            .map(|tab| tab.facts.clone())
+    }
+
+    fn engine_tab_order(&self) -> Option<EngineTabOrder> {
+        self.shared.lock().tab_order.clone()
+    }
 }
 
 impl RemoteInstanceBackend {
@@ -1282,6 +1325,7 @@ struct Connection {
     /// The engine supports the project contract and this connection
     /// acknowledged it (WI 0045).
     projects: bool,
+    open_requests_supported: bool,
 }
 
 /// Start the backend's private runtime thread; `reply` receives the backend
@@ -1347,7 +1391,7 @@ fn spawn_driver(open: RemoteOpen, reply: ConnectReply) -> Result<(), RemoteConne
                     stop: CancellationToken::new(),
                     next_ticket: AtomicU64::new(1),
                     reconnects: AtomicU64::new(0),
-                    squad: Arc::new(Mutex::new(SquadHealth::Unknown)),
+                    present_engine_tabs: open.present_engine_tabs,
                     runtime: tokio::runtime::Handle::current(),
                 });
                 let Connection {
@@ -1357,11 +1401,13 @@ fn spawn_driver(open: RemoteOpen, reply: ConnectReply) -> Result<(), RemoteConne
                     snapshot,
                     early,
                     projects,
+                    open_requests_supported,
                 } = connection;
                 {
                     let mut state = shared.lock();
                     state.frontend_id = frontend_id;
                     state.projects_supported = projects;
+                    state.open_requests_supported = open_requests_supported;
                     resync(&shared, &mut state, snapshot);
                     for frame in early {
                         handle_frame(&shared, &mut state, 0, frame);
@@ -1436,6 +1482,7 @@ async fn handshake(
     // and use the full snapshot that answers the acknowledgement; the first
     // (Default-only) snapshot is skipped so no named tab appears to end.
     let mut projects = false;
+    let mut open_requests_supported = false;
     let mut skip_snapshot = false;
     let mut awaiting_full = false;
     loop {
@@ -1461,6 +1508,9 @@ async fn handshake(
                 let has_projects = supported
                     .iter()
                     .any(|c| c == crate::data::frontend_protocol::PROJECTS_CAPABILITY);
+                open_requests_supported = supported
+                    .iter()
+                    .any(|c| c == crate::data::frontend_protocol::OPEN_REQUEST_CAPABILITY);
                 if !supported.is_empty() {
                     sender
                         .send(&FrontendFrame::Capabilities {
@@ -1483,6 +1533,7 @@ async fn handshake(
                     snapshot,
                     early: Vec::new(),
                     projects,
+                    open_requests_supported,
                 });
             }
             EngineFrame::SnapshotChunk { chunk, of, bytes } if frontend_id.is_some() => {
@@ -1499,6 +1550,7 @@ async fn handshake(
                         snapshot,
                         early: Vec::new(),
                         projects,
+                        open_requests_supported,
                     });
                 }
             }
@@ -1554,25 +1606,11 @@ async fn drive(
 ) {
     let mut tick = tokio::time::interval(INPUT_POLL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // Inputs are consumed from local flags before sending. Keep every frame
-    // not sent when a socket fails, in order, so no cancel/request disappears.
-    let mut retry: VecDeque<Outbound> = VecDeque::new();
+    // A failed transport write can have reached the owner. Reconcile its
+    // snapshot, then report uncertain requests rather than retransmit them.
+    let mut uncertain = VecDeque::new();
     loop {
-        let lost: Option<String> = if let Some(item) = retry.pop_front() {
-            match send_outbound(&shared, &mut sender, &item).await {
-                Ok(()) => continue,
-                Err(FrontendStreamError::Transport(message)) => {
-                    retry.push_front(item);
-                    Some(message)
-                }
-                Err(error) => {
-                    fail(&shared, loss_for(&error));
-                    sender.close().await;
-                    return;
-                }
-            }
-        } else {
-            tokio::select! {
+        let lost: Option<String> = tokio::select! {
                 biased;
                 _ = shared.stop.cancelled() => {
                     sender.close().await;
@@ -1603,7 +1641,7 @@ async fn drive(
                     Some(item) => match send_outbound(&shared, &mut sender, &item).await {
                         Ok(()) => None,
                         Err(FrontendStreamError::Transport(message)) => {
-                            retry.push_back(item);
+                            uncertain.push_back(item);
                             Some(message)
                         }
                         Err(error) => {
@@ -1621,8 +1659,8 @@ async fn drive(
                         if let Err(error) = send_outbound(&shared, &mut sender, &frame).await {
                             match error {
                                 FrontendStreamError::Transport(message) => {
-                                    retry.push_back(frame);
-                                    retry.extend(frames);
+                                    uncertain.push_back(frame);
+                                    uncertain.extend(frames);
                                     lost = Some(message);
                                     break;
                                 }
@@ -1636,12 +1674,17 @@ async fn drive(
                     }
                     lost
                 }
-            }
         };
         let Some(reason) = lost else {
             continue;
         };
         tracing::debug!(instance = %shared.instance_id, "engine frontend socket lost: {reason}");
+        // A secondary presenting the owner's tabs is rediscovered by its
+        // connection manager. Discard the old feeds and uncertain mutations.
+        if shared.present_engine_tabs {
+            fail(&shared, BackendLoss::Transport(reason));
+            return;
+        }
         match reconnect(&shared).await {
             Ok(connection) => {
                 shared.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -1651,18 +1694,12 @@ async fn drive(
                     let mut state = shared.lock();
                     state.frontend_id = connection.frontend_id;
                     state.projects_supported = connection.projects;
+                    state.open_requests_supported = connection.open_requests_supported;
                     resync(&shared, &mut state, connection.snapshot);
                     for frame in connection.early {
                         handle_frame(&shared, &mut state, 0, frame);
                     }
-                    retry.retain(|item| match item {
-                        Outbound::Frame(FrontendFrame::Submit { tab_id, .. }) => state
-                            .tabs
-                            .iter()
-                            .find(|tab| &tab.tab_id == tab_id)
-                            .is_some_and(|tab| tab.pending.is_some()),
-                        _ => true,
-                    });
+                    discard_uncertain_requests(&mut state, uncertain.drain(..));
                     state.fatal.is_some()
                 };
                 if fatal {
@@ -1678,6 +1715,74 @@ async fn drive(
     }
 }
 
+/// Resolve callers still waiting after the authoritative reconnect snapshot.
+/// The failed send and any remaining batch items are never sent again. A
+/// snapshot may already have confirmed a submitted command or opened tab.
+fn discard_uncertain_requests(state: &mut State, requests: impl Iterator<Item = Outbound>) {
+    const MESSAGE: &str =
+        "The engine connection was interrupted. Check the current state before retrying the action.";
+    let mut uncertain = false;
+    for request in requests {
+        uncertain = true;
+        match request {
+            Outbound::Frame(FrontendFrame::Submit { tab_id, .. }) => {
+                if let Some(pending) = state
+                    .tabs
+                    .iter_mut()
+                    .find(|tab| tab.tab_id == tab_id)
+                    .and_then(|tab| tab.pending.take())
+                {
+                    let _ = pending.reply.send(Err(CommandError::Other(MESSAGE.into())));
+                }
+            }
+            Outbound::Frame(FrontendFrame::OpenTab { options, .. }) => {
+                if let Some(index) = state
+                    .open_waiters
+                    .iter()
+                    .position(|waiter| Some(waiter.request_id) == options.request_id)
+                {
+                    if let Some(waiter) = state.open_waiters.remove(index) {
+                        let _ = waiter.reply.send(Err(CommandError::Other(MESSAGE.into())));
+                    }
+                }
+            }
+            Outbound::Frame(FrontendFrame::Project { request_id, .. }) => {
+                if let Some(waiter) = state.project_waiters.remove(&request_id) {
+                    let _ = waiter.send(crate::data::frontend_protocol::ProjectResult::failed(
+                        "delivery_uncertain",
+                        MESSAGE,
+                    ));
+                }
+            }
+            Outbound::Frame(FrontendFrame::WorkerQueue { request_id, .. }) => {
+                if let Some((_, waiter)) = state.queue_waiters.remove(&request_id) {
+                    use crate::data::worker::queue::{PickError, QueueReply};
+                    let _ = waiter.send(QueueReply::Error(PickError::Failed(MESSAGE.into())));
+                }
+            }
+            Outbound::Ui { ticket, .. } => {
+                state.tickets.retain(|_, pending| *pending != ticket);
+                state.events.push_back(BackendEvent::UiAck {
+                    ticket,
+                    outcome: UiOutcome::unclaimed(),
+                });
+            }
+            Outbound::Frame(FrontendFrame::Quit) => {
+                for waiter in state.quit_waiters.drain(..) {
+                    let _ = waiter.send(());
+                }
+            }
+            _ => {}
+        }
+    }
+    if uncertain {
+        state.events.push_back(BackendEvent::Notice {
+            level: MessageLevel::Warning,
+            text: MESSAGE.into(),
+        });
+    }
+}
+
 async fn send_outbound(
     shared: &Shared,
     sender: &mut FrontendSender,
@@ -1689,6 +1794,16 @@ async fn send_outbound(
                 FrontendFrame::Submit { tab_id, .. } => Some(tab_id.clone()),
                 _ => None,
             };
+            if let FrontendFrame::OpenTab { options, .. } = frame {
+                if let Some(waiter) = shared
+                    .lock()
+                    .open_waiters
+                    .iter_mut()
+                    .find(|waiter| Some(waiter.request_id) == options.request_id)
+                {
+                    waiter.request_seq = Some(sender.next_seq());
+                }
+            }
             sender.send(frame).await?;
             if let Some(tab_id) = submit_tab {
                 let mut state = shared.lock();
@@ -1816,7 +1931,14 @@ fn collect_inputs(shared: &Shared) -> Vec<Outbound> {
                     continue;
                 }
                 // The command thread answers one dialog at a time, oldest first.
-                if let Some((dialog_id, raised)) = run.dialogs.pop_front() {
+                let pending = if run.input_mode == SlotInputMode::ReadOnly {
+                    // The owner refuses this response. Keep the pending
+                    // identity so a later authoritative close still finds it.
+                    run.dialogs.front().cloned()
+                } else {
+                    run.dialogs.pop_front()
+                };
+                if let Some((dialog_id, raised)) = pending {
                     latency.dialog.push(raised.elapsed());
                     frames.push(Outbound::Frame(FrontendFrame::DialogResponse {
                         dialog_id,
@@ -1832,10 +1954,19 @@ fn collect_inputs(shared: &Shared) -> Vec<Outbound> {
                 }));
             }
             if run.feeds.yolo_cancel_flag.swap(false, Ordering::SeqCst) {
-                frames.push(Outbound::Frame(FrontendFrame::CancelCountdown {
-                    tab_id: tab_id.clone(),
-                    step_name: None,
-                }));
+                if let Some(generation) = run
+                    .feeds
+                    .yolo_state
+                    .lock()
+                    .ok()
+                    .and_then(|state| state.as_ref().map(|yolo| yolo.generation))
+                {
+                    frames.push(Outbound::Frame(FrontendFrame::CancelCountdown {
+                        tab_id: tab_id.clone(),
+                        step_name: None,
+                        generation: Some(generation),
+                    }));
+                }
             }
             for (slot, step) in run.slots.values().filter_map(|slot| match &slot.kind {
                 SlotKind::Step(step) => Some((slot, step)),
@@ -1849,14 +1980,22 @@ fn collect_inputs(shared: &Shared) -> Vec<Outbound> {
                     frames.push(Outbound::Frame(FrontendFrame::CancelCountdown {
                         tab_id: tab_id.clone(),
                         step_name: Some(step.clone()),
+                        generation: Some(slot.yolo_generation),
                     }));
                 }
             }
             while let Ok(request) = run.engine_requests.try_recv() {
-                if let EngineRequest::OpenControlBoard { step_name } = request {
+                if let EngineRequest::OpenControlBoard {
+                    step_name,
+                    launch_id,
+                } = request
+                {
                     frames.push(Outbound::Frame(FrontendFrame::WorkflowRequest {
                         tab_id: tab_id.clone(),
-                        request: WorkflowRequestWire::OpenControlBoard { step_name },
+                        request: WorkflowRequestWire::OpenControlBoard {
+                            launch_id,
+                            step_name,
+                        },
                     }));
                 }
                 // Stuck/unstuck reports are the engine's own detector's
@@ -1932,6 +2071,18 @@ fn handle_frame(shared: &Shared, state: &mut State, seq: Seq, frame: EngineFrame
             }
         }
         EngineFrame::Delta(delta) => apply_delta(shared, state, delta),
+        EngineFrame::SequencedDelta { state_seq, delta } => {
+            if state_seq != state.state_seq + 1 {
+                let loss = BackendLoss::Transport(
+                    "instance updates were missed; reconnecting for current state".into(),
+                );
+                state.fatal = Some(loss.clone());
+                wake_all(state, &loss);
+            } else {
+                state.state_seq = state_seq;
+                apply_delta(shared, state, delta);
+            }
+        }
         EngineFrame::CommandOutput { tab_id, .. } => {
             let State { tabs, latency, .. } = state;
             if let Some(run) = tabs
@@ -2005,7 +2156,7 @@ fn handle_frame(shared: &Shared, state: &mut State, seq: Seq, frame: EngineFrame
         EngineFrame::Notice { level, text } => {
             // An operation failure answers the frontend that asked; an open
             // waiting for its tab is the one operation answered this way.
-            if level == MessageLevel::Error {
+            if level == MessageLevel::Error && !state.open_requests_supported {
                 if let Some(waiter) = state.open_waiters.pop_front() {
                     let _ = waiter.reply.send(Err(CommandError::Other(text)));
                     return;
@@ -2017,6 +2168,28 @@ fn handle_frame(shared: &Shared, state: &mut State, seq: Seq, frame: EngineFrame
             request_seq,
             outcome,
         } => {
+            if state.open_requests_supported {
+                if let Some(index) = state
+                    .open_waiters
+                    .iter()
+                    .position(|waiter| waiter.request_seq == Some(request_seq))
+                {
+                    let waiter = state.open_waiters.remove(index).unwrap();
+                    let message = outcome
+                        .detail
+                        .as_deref()
+                        .and_then(|detail| {
+                            serde_json::from_str::<crate::data::frontend_protocol::ErrorWire>(
+                                detail,
+                            )
+                            .ok()
+                        })
+                        .map(|error| error.message)
+                        .unwrap_or_else(|| "tab open was refused".into());
+                    let _ = waiter.reply.send(Err(CommandError::Other(message)));
+                    return;
+                }
+            }
             if let Some(ticket) = state.tickets.remove(&request_seq) {
                 state
                     .events
@@ -2035,9 +2208,22 @@ fn handle_frame(shared: &Shared, state: &mut State, seq: Seq, frame: EngineFrame
     }
 }
 
-fn deliver_dialog(run: &mut RemoteRun, dialog_id: DialogId, request: DialogRequest) {
+fn deliver_dialog(run: &mut RemoteRun, dialog_id: DialogId, mut request: DialogRequest) {
     if !run.delivered.insert(dialog_id.clone()) {
         return;
+    }
+    if run.input_mode == SlotInputMode::ReadOnly {
+        let choices = match &mut request {
+            DialogRequest::WorkflowControlBoard(state) => Some(&mut state.choices),
+            DialogRequest::WorkflowStepConfirm(state) => Some(&mut state.choices),
+            _ => None,
+        };
+        for choice in choices.into_iter().flatten() {
+            if choice.available {
+                choice.available = false;
+                choice.unavailable_reason = Some("This viewer is read-only".into());
+            }
+        }
     }
     run.dialogs.push_back((dialog_id.clone(), Instant::now()));
     if run.dialog_close_barrier {
@@ -2083,6 +2269,19 @@ fn result_from_wire(result: &CommandResultWire) -> Result<CommandOutcome, Comman
     }
 }
 
+fn take_open_waiter(state: &mut State, snapshot: &TabSnapshot) -> Option<OpenWaiter> {
+    if state.open_requests_supported {
+        let request_id = snapshot.open_request_id?;
+        let index = state
+            .open_waiters
+            .iter()
+            .position(|waiter| waiter.request_id == request_id)?;
+        state.open_waiters.remove(index)
+    } else {
+        state.open_waiters.pop_front()
+    }
+}
+
 fn apply_delta(shared: &Shared, state: &mut State, delta: InstanceDelta) {
     match delta {
         InstanceDelta::Projects(projection) => state.projects = projection,
@@ -2090,7 +2289,7 @@ fn apply_delta(shared: &Shared, state: &mut State, delta: InstanceDelta) {
             if state.tabs.iter().any(|tab| tab.tab_id == snapshot.tab_id) {
                 return;
             }
-            if let Some(waiter) = state.open_waiters.pop_front() {
+            if let Some(waiter) = take_open_waiter(state, &snapshot) {
                 let opened = register_tab(shared, state, &snapshot, waiter.seed).map(
                     |(session, feeds, startup)| OpenedTab {
                         session,
@@ -2100,10 +2299,18 @@ fn apply_delta(shared: &Shared, state: &mut State, delta: InstanceDelta) {
                     },
                 );
                 let _ = waiter.reply.send(opened);
+            } else if shared.present_engine_tabs {
+                present_engine_tab(shared, state, &snapshot);
             } else {
                 state.foreign_tabs.insert(snapshot.tab_id);
             }
         }
+        InstanceDelta::TabClosing { tab_id, closing } => {
+            if let Some(tab) = state.tabs.iter_mut().find(|tab| tab.tab_id == tab_id) {
+                tab.facts.closing = closing;
+            }
+        }
+        InstanceDelta::SquadTabSet(index) => state.tab_order = Some(engine_tab_order(&index)),
         InstanceDelta::TabClosed { tab_id } => {
             state.foreign_tabs.remove(&tab_id);
             if let Some(index) = state.tabs.iter().position(|tab| tab.tab_id == tab_id) {
@@ -2111,6 +2318,7 @@ fn apply_delta(shared: &Shared, state: &mut State, delta: InstanceDelta) {
                 if !tab.closing {
                     state.events.push_back(BackendEvent::TabClosedByEngine {
                         tab_id,
+                        session_id: tab.session.id(),
                         reason: "the tab was closed by another frontend".into(),
                     });
                 }
@@ -2133,7 +2341,7 @@ fn apply_delta(shared: &Shared, state: &mut State, delta: InstanceDelta) {
         InstanceDelta::FrontendDetached { frontend_id, .. } => state
             .events
             .push_back(BackendEvent::FrontendDetached { frontend_id }),
-        InstanceDelta::SquadHealth(health) => set_squad_health(shared, &health),
+        InstanceDelta::SquadHealth(_) => {}
         // Each frontend keeps its own focus; labels and git summaries are
         // computed presenter-side as for the builtin backend; pending dialogs
         // arrive as `DialogRequest` frames.
@@ -2175,12 +2383,6 @@ fn apply_delta(shared: &Shared, state: &mut State, delta: InstanceDelta) {
     }
 }
 
-fn set_squad_health(shared: &Shared, health: &SquadHealthWire) {
-    if let Ok(mut current) = shared.squad.lock() {
-        *current = SquadHealth::from(*health);
-    }
-}
-
 fn delta_tab(delta: &InstanceDelta) -> Option<&TabId> {
     match delta {
         InstanceDelta::TabLabel { tab_id, .. }
@@ -2216,6 +2418,8 @@ fn delta_tab(delta: &InstanceDelta) -> Option<&TabId> {
         | InstanceDelta::ActiveTabHint { .. }
         | InstanceDelta::DialogPending(_)
         | InstanceDelta::Projects(_)
+        | InstanceDelta::TabClosing { .. }
+        | InstanceDelta::SquadTabSet(_)
         | InstanceDelta::DialogResolved { .. } => None,
     }
 }
@@ -2386,7 +2590,8 @@ fn apply_tab_delta(address: &Path, tab: &mut RemoteTab, delta: InstanceDelta) {
             };
             match state {
                 Some(yolo) => {
-                    if slot.yolo_flag.is_none() {
+                    if slot.yolo_flag.is_none() || slot.yolo_generation != yolo.generation {
+                        slot.yolo_generation = yolo.generation;
                         let flag: SharedYoloCancelFlag = Default::default();
                         slot.yolo_flag = Some(flag.clone());
                         run.feeds.container.push(ContainerSlotEvent::YoloStarted {
@@ -2448,6 +2653,9 @@ fn apply_tab_delta(address: &Path, tab: &mut RemoteTab, delta: InstanceDelta) {
         }
         InstanceDelta::Yolo { state, .. } => {
             if let Ok(mut yolo) = tab.feeds.yolo_state.lock() {
+                if yolo.as_ref().map(|y| y.generation) != state.as_ref().map(|y| y.generation) {
+                    tab.feeds.yolo_cancel_flag.store(false, Ordering::SeqCst);
+                }
                 *yolo = state;
             }
         }
@@ -2461,9 +2669,9 @@ fn apply_tab_delta(address: &Path, tab: &mut RemoteTab, delta: InstanceDelta) {
             }
         }
         InstanceDelta::StatusLine { line, .. } => {
-            tab.status_lines += 1;
             if let Ok(mut log) = tab.feeds.status_log.lock() {
-                log.push(line);
+                super::feeds::append_status(&mut log, line);
+                tab.status_lines = log.len();
             }
         }
         InstanceDelta::StatusLogReset { .. } => {
@@ -2504,6 +2712,8 @@ fn apply_tab_delta(address: &Path, tab: &mut RemoteTab, delta: InstanceDelta) {
         | InstanceDelta::ActiveTabHint { .. }
         | InstanceDelta::DialogPending(_)
         | InstanceDelta::Projects(_)
+        | InstanceDelta::TabClosing { .. }
+        | InstanceDelta::SquadTabSet(_)
         | InstanceDelta::DialogResolved { .. } => {}
     }
 }
@@ -2725,6 +2935,10 @@ fn launch_slot(address: &Path, run: &mut RemoteRun, slot: &SlotSnapshot, in_grou
             Arc::clone(&output),
             run.feeds.status_log.clone(),
             token.clone(),
+            SlotSubscriptionPolicy {
+                input_mode: run.input_mode,
+                annotations: run.terminal_annotations.clone(),
+            },
         ));
         token
     });
@@ -2736,6 +2950,7 @@ fn launch_slot(address: &Path, run: &mut RemoteRun, slot: &SlotSnapshot, in_grou
             container_name: slot.container_name.clone(),
             output,
             yolo_flag: None,
+            yolo_generation: 0,
             subscription,
         },
     );
@@ -2765,6 +2980,10 @@ pub(crate) fn spawn_slot_subscription(
         output,
         status_log.clone(),
         cancel,
+        SlotSubscriptionPolicy {
+            input_mode: SlotInputMode::Eager,
+            annotations: Default::default(),
+        },
     ));
     (io, status_log)
 }
@@ -2773,6 +2992,18 @@ pub(crate) fn spawn_slot_subscription(
 /// snapshot and output into `stdout`, presenter keystrokes and resizes back
 /// (after taking the input grant). 0141's terminal client and frames; the
 /// subscription survives a socket loss by reconnecting within the grace.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotInputMode {
+    Eager,
+    OnDemand,
+    ReadOnly,
+}
+
+struct SlotSubscriptionPolicy {
+    input_mode: SlotInputMode,
+    annotations: crate::data::annotations::Annotations,
+}
+
 async fn subscribe_terminal(
     address: PathBuf,
     terminal_id: TerminalId,
@@ -2780,7 +3011,9 @@ async fn subscribe_terminal(
     output: Arc<Mutex<SlotOutput>>,
     status_log: crate::command::instance::feeds::SharedStatusLog,
     cancel: CancellationToken,
+    policy: SlotSubscriptionPolicy,
 ) {
+    let input_mode = policy.input_mode;
     // Queued-bytes gauge of this slot's output: at the budget, stop reading
     // the stream so the hub resynchronises us (Lagged + Snapshot) instead of
     // this task buffering without bound for a stalled presenter.
@@ -2803,6 +3036,8 @@ async fn subscribe_terminal(
     loop {
         let options = TerminalClientOptions {
             history: !displayed,
+            read_only: input_mode == SlotInputMode::ReadOnly,
+            annotations: policy.annotations.clone(),
             ..TerminalClientOptions::default()
         };
         let mut feed = crate::command::terminals::ReplayFeed::new();
@@ -2815,18 +3050,35 @@ async fn subscribe_terminal(
                 Ok(stream) => stream,
                 Err(error) => {
                     let since = *lost_at.get_or_insert_with(Instant::now);
-                    if since.elapsed() + delay > PRIMARY_RECONNECT_GRACE {
+                    if input_mode == SlotInputMode::Eager && since.elapsed() + delay > PRIMARY_RECONNECT_GRACE {
                         tracing::debug!(terminal = %terminal_id, "slot terminal unreachable: {error}");
                         return;
                     }
-                    tokio::time::sleep(delay).await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
                     delay = (delay * 2).min(RECONNECT_BACKOFF_MAX);
                     continue;
                 }
             },
         };
+        if lost_at.take().is_some() && input_mode != SlotInputMode::Eager {
+            // These keystrokes and explicit claims belonged to the failed
+            // connection. Never deliver them after obtaining a new grant.
+            while pipes.stdin_rx.try_recv().is_ok() {}
+            drop(pipes.claim_rx.borrow_and_update());
+            terminal_notice(
+                &status_log,
+                "Terminal reconnected; current screen restored".into(),
+            );
+        }
         delay = RECONNECT_BACKOFF_INITIAL;
-        let _ = stream.send(TerminalClientFrame::TakeControl).await;
+        let mut holds_grant = input_mode == SlotInputMode::Eager;
+        let mut last_control = None;
+        if holds_grant {
+            let _ = stream.send(TerminalClientFrame::TakeControl).await;
+        }
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => {
@@ -2889,8 +3141,22 @@ async fn subscribe_terminal(
                         }
                     }
                     Ok(Some(TerminalFrame::Exit { .. })) => return,
+                    Ok(Some(TerminalFrame::ControlState { holder, yours })) => {
+                        holds_grant = yours;
+                        if last_control != Some((holder, yours)) {
+                            last_control = Some((holder, yours));
+                            let text = if input_mode == SlotInputMode::ReadOnly { "Read-only terminal viewer" }
+                                else if yours { "You hold terminal control" }
+                                else if holder.is_some() { "Another viewer holds terminal control; type to claim it" }
+                                else { "Terminal control available; type to claim it" };
+                            terminal_notice(&status_log, text.into());
+                        }
+                    }
                     Ok(Some(TerminalFrame::Error { code, error })) => {
-                        tracing::debug!(terminal = %terminal_id, code, "slot terminal refused an operation: {error}");
+                        if matches!(code.as_str(), "control_held" | "input_not_allowed" | "terminal_closed") {
+                            holds_grant = false;
+                        }
+                        terminal_notice(&status_log, format!("Terminal: {error}"));
                     }
                     Ok(Some(TerminalFrame::ExecutionReplaced { .. })) => {}
                     Ok(Some(TerminalFrame::Resize { .. } | TerminalFrame::AutomationState { .. } | TerminalFrame::TurnAccepted { .. } | TerminalFrame::TurnResult { .. } | TerminalFrame::ExecutionClosed { .. } | TerminalFrame::CredentialUpdateState { .. } | TerminalFrame::OperationError { .. })) => {}
@@ -2898,6 +3164,16 @@ async fn subscribe_terminal(
                 },
                 bytes = pipes.stdin_rx.recv() => match bytes {
                     Some(bytes) => {
+                        if input_mode == SlotInputMode::ReadOnly {
+                            terminal_notice(&status_log, "Terminal viewer is read-only".into());
+                            continue;
+                        }
+                        if !holds_grant {
+                            let _ = stream.send(TerminalClientFrame::TakeControl).await;
+                            if let Some((cols, rows)) = viewer_size {
+                                let _ = stream.send(TerminalClientFrame::Resize { cols, rows }).await;
+                            }
+                        }
                         let _ = stream.send(TerminalClientFrame::Input { bytes }).await;
                     }
                     None => return,
@@ -2906,12 +3182,41 @@ async fn subscribe_terminal(
                     if let Some((cols, rows)) = size {
                         viewer_size = Some((cols, rows));
                         feed.set_viewer_size(cols, rows);
+                        if holds_grant {
+                            let _ = stream.send(TerminalClientFrame::Resize { cols, rows }).await;
+                        }
+                    }
+                }
+                changed = pipes.claim_rx.changed(), if input_mode == SlotInputMode::OnDemand => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let size = *pipes.claim_rx.borrow_and_update();
+                    if let Some((cols, rows)) = size {
+                        viewer_size = Some((cols, rows));
+                        feed.set_viewer_size(cols, rows);
+                        let _ = stream.send(TerminalClientFrame::TakeControl).await;
                         let _ = stream.send(TerminalClientFrame::Resize { cols, rows }).await;
                     }
                 }
             }
         }
+        if input_mode != SlotInputMode::Eager {
+            terminal_notice(&status_log, "Terminal connection lost; reconnecting".into());
+        }
         lost_at = Some(Instant::now());
+    }
+}
+
+fn terminal_notice(log: &crate::command::instance::feeds::SharedStatusLog, text: String) {
+    if let Ok(mut log) = log.lock() {
+        super::feeds::append_status(
+            &mut log,
+            crate::data::instance_snapshot::StatusLine {
+                level: MessageLevel::Info,
+                text,
+            },
+        );
     }
 }
 
@@ -2966,6 +3271,50 @@ fn mirror_session(cwd: &Path, git_root: &Path, env: &EnvSnapshot) -> Result<Sess
     session.map_err(CommandError::from)
 }
 
+/// The engine's facts about a tab, from its snapshot.
+fn engine_facts(snapshot: &TabSnapshot) -> EngineTabFacts {
+    EngineTabFacts {
+        tab_id: snapshot.tab_id.clone(),
+        kind: snapshot.kind.clone(),
+        label: snapshot.label.text.clone(),
+        closable: snapshot.closable,
+        close_refusal: snapshot.close_refusal.clone(),
+        submittable: snapshot.submittable,
+        closing: snapshot.closing.clone(),
+    }
+}
+
+/// A resident tab set's published order, in neutral terms.
+fn engine_tab_order(index: &crate::data::squad_tabs::SquadTabSetWire) -> EngineTabOrder {
+    EngineTabOrder {
+        tabs: index.tab_order(),
+        revision: index.revision,
+        content_revision: index.dashboard_revision,
+    }
+}
+
+/// Register a tab this presenter did not ask for, when it presents engine
+/// tabs: the presenter claims it after [`BackendEvent::TabOpenedByEngine`].
+fn present_engine_tab(shared: &Shared, state: &mut State, snapshot: &TabSnapshot) {
+    match register_tab(shared, state, snapshot, None) {
+        Ok((_, feeds, startup)) => {
+            if let Some(tab) = state.tabs.last_mut() {
+                tab.unclaimed = Some((feeds, startup));
+            }
+            state.events.push_back(BackendEvent::TabOpenedByEngine {
+                tab_id: snapshot.tab_id.clone(),
+            });
+        }
+        Err(error) => {
+            state.foreign_tabs.insert(snapshot.tab_id.clone());
+            state.events.push_back(BackendEvent::Notice {
+                level: MessageLevel::Error,
+                text: format!("cannot show tab {}: {error}", snapshot.label.text),
+            });
+        }
+    }
+}
+
 /// Register an engine tab (from a snapshot or a `TabOpened` delta): its
 /// session mirror, presenter feeds and, when the engine already started a
 /// startup command in it, that run.
@@ -2997,6 +3346,7 @@ fn register_tab(
         tab_id: snapshot.tab_id.clone(),
         session: session.clone(),
         kind: snapshot.kind.clone(),
+        facts: engine_facts(snapshot),
         feeds: feeds.clone(),
         run: None,
         pending: None,
@@ -3010,59 +3360,82 @@ fn register_tab(
         last_activity_sent: None,
         last_activity_step: None,
     };
-    // A bound command shows as at least one slot (the engine opens the
-    // command's slot when it binds it).
-    let startup = match snapshot.slots.first() {
-        Some(first) => {
-            let (mut run, tab_feeds, slot_io) = new_run(feeds.clone());
-            // A run adopted from a snapshot may have been a Squad viewer; its
-            // origin is unknown here, so it keeps the reattach barrier.
-            run.squad_viewer = true;
-            // The bound slot is the snapshot's sequential backbone, dormant
-            // or not. A legacy snapshot without placements binds its first
-            // slot, as before.
-            let backbone = snapshot.slots.iter().find(|slot| match slot.placement {
-                Some(crate::data::instance_snapshot::SlotPlacement::Sequential) => true,
-                Some(crate::data::instance_snapshot::SlotPlacement::Step) => false,
-                None => std::ptr::eq(*slot, first),
-            });
-            let launch = match backbone {
-                Some(backbone) => {
-                    launch_slot(&shared.address, &mut run, backbone, false);
-                    backbone.launch_metadata()
-                }
-                None => {
-                    // Only step windows are live (the sequential slot before
-                    // the group already exited). The provisional bound slot
-                    // has nothing to show: retire it and drop its pipes, so
-                    // a later sequential launch opens its own window.
-                    let launch = crate::data::launch_metadata::LaunchMetadata::unknown(
-                        crate::data::launch_metadata::LaunchId::new(),
-                    );
-                    run.first_slot = None;
-                    run.feeds.container.bind_launch(launch.clone());
-                    run.feeds.container.retire();
-                    launch
-                }
+    // An active command can be between terminal launches. Its dialog and
+    // control channels must exist even if no slot is currently live.
+    let startup = if !snapshot.slots.is_empty()
+        || matches!(snapshot.execution_phase, ExecutionPhase::Running { .. })
+    {
+        let (mut run, tab_feeds, slot_io) = new_run(feeds.clone());
+        let command: Vec<_> = snapshot
+            .execution_phase
+            .command_name()
+            .split_whitespace()
+            .collect();
+        run.viewer = shared.catalogue.is_terminal_attach(&command);
+        run.terminal_annotations = shared.hello.annotations.clone();
+        run.input_mode =
+            if shared.hello.access == crate::data::frontend_protocol::FrontendAccess::ReadOnly {
+                SlotInputMode::ReadOnly
+            } else if shared.present_engine_tabs {
+                SlotInputMode::OnDemand
+            } else {
+                SlotInputMode::Eager
             };
-            if tab.in_group {
-                run.feeds.container.push(ContainerSlotEvent::GroupStarted);
+        // The bound slot is the snapshot's sequential backbone, dormant
+        // or not. A legacy snapshot without placements binds its first
+        // slot, as before.
+        let backbone = snapshot.slots.iter().find(|slot| match slot.placement {
+            Some(crate::data::instance_snapshot::SlotPlacement::Sequential) => true,
+            Some(crate::data::instance_snapshot::SlotPlacement::Step) => false,
+            None => snapshot
+                .slots
+                .first()
+                .is_some_and(|first| std::ptr::eq(*slot, first)),
+        });
+        let launch = match backbone {
+            Some(backbone) => {
+                launch_slot(&shared.address, &mut run, backbone, false);
+                backbone.launch_metadata()
             }
-            for slot in &snapshot.slots {
-                launch_slot(&shared.address, &mut run, slot, tab.in_group);
+            None => {
+                // Only step windows are live (the sequential slot before
+                // the group already exited). The provisional bound slot
+                // has nothing to show: retire it and drop its pipes, so
+                // a later sequential launch opens its own window.
+                let launch = crate::data::launch_metadata::LaunchMetadata::unknown(
+                    crate::data::launch_metadata::LaunchId::new(),
+                );
+                run.first_slot = None;
+                run.feeds.container.bind_launch(launch.clone());
+                run.feeds.container.retire();
+                run.feeds
+                    .container
+                    .push(ContainerSlotEvent::EngineAttached {
+                        launch_id: launch.launch_id,
+                        requests: Some(run.engine_requests_tx.clone()),
+                        stuck: None,
+                    });
+                launch
             }
-            let display = LaunchDisplay {
-                unattended: snapshot.yolo_mode,
-            };
-            tab.run = Some(run);
-            StartupRun::Started(SubmittedCommand {
-                display,
-                launch,
-                feeds: tab_feeds,
-                slot_io,
-            })
+        };
+        if tab.in_group {
+            run.feeds.container.push(ContainerSlotEvent::GroupStarted);
         }
-        None => StartupRun::NotStarted,
+        for slot in &snapshot.slots {
+            launch_slot(&shared.address, &mut run, slot, tab.in_group);
+        }
+        let display = LaunchDisplay {
+            unattended: snapshot.yolo_mode,
+        };
+        tab.run = Some(run);
+        StartupRun::Started(SubmittedCommand {
+            display,
+            launch,
+            feeds: tab_feeds,
+            slot_io,
+        })
+    } else {
+        StartupRun::NotStarted
     };
     restore_presentation(&shared.address, &mut tab, snapshot);
     state.foreign_tabs.remove(&snapshot.tab_id);
@@ -3073,28 +3446,34 @@ fn register_tab(
 /// Bring every tab in line with a snapshot: the first one after connecting,
 /// or the one after a reconnect (catching up on what the gap missed).
 fn resync(shared: &Shared, state: &mut State, snapshot: InstanceSnapshot) {
-    set_squad_health(shared, &snapshot.squad_health);
+    state.state_seq = snapshot.state_seq;
     state.projects = snapshot.projects.clone();
+    state.tab_order = snapshot.squad.as_ref().map(engine_tab_order);
     // Tabs that ended during the gap.
     let live: HashSet<&TabId> = snapshot.tabs.iter().map(|tab| &tab.tab_id).collect();
     let mut gone = Vec::new();
     state.tabs.retain(|tab| {
         let keep = live.contains(&tab.tab_id);
         if !keep && !tab.closing {
-            gone.push(tab.tab_id.clone());
+            gone.push((tab.tab_id.clone(), tab.session.id()));
         }
         keep
     });
-    for tab_id in gone {
+    for (tab_id, session_id) in gone {
         state.events.push_back(BackendEvent::TabClosedByEngine {
             tab_id,
+            session_id,
             reason: "the tab ended while the engine was unreachable".into(),
         });
     }
     let known: HashSet<TabId> = state.tabs.iter().map(|tab| tab.tab_id.clone()).collect();
     for tab_snapshot in &snapshot.tabs {
         if !known.contains(&tab_snapshot.tab_id) {
-            if !state.welcomed {
+            if shared.present_engine_tabs {
+                // Every tab of a shared instance is presented, at any
+                // snapshot (a late join or a re-sync after a gap).
+                present_engine_tab(shared, state, tab_snapshot);
+            } else if !state.welcomed {
                 // Tabs of the first snapshot are this presenter's to claim
                 // (`open_initial`).
                 if let Ok((_, feeds, startup)) = register_tab(shared, state, tab_snapshot, None) {
@@ -3104,7 +3483,7 @@ fn resync(shared: &Shared, state: &mut State, snapshot: InstanceSnapshot) {
                 }
             } else if state.foreign_tabs.contains(&tab_snapshot.tab_id) {
                 // Another frontend's tab; still not ours.
-            } else if let Some(waiter) = state.open_waiters.pop_front() {
+            } else if let Some(waiter) = take_open_waiter(state, tab_snapshot) {
                 // Our `OpenTab` was answered while the socket was down.
                 let opened = register_tab(shared, state, tab_snapshot, None).map(
                     |(session, feeds, startup)| OpenedTab {
@@ -3201,6 +3580,7 @@ fn resync(shared: &Shared, state: &mut State, snapshot: InstanceSnapshot) {
 
 /// Catch one known tab up with its snapshot.
 fn catch_up(address: &Path, tab: &mut RemoteTab, snapshot: &TabSnapshot) {
+    tab.facts = engine_facts(snapshot);
     // A Submit may have reached the daemon just before the socket dropped.
     // Its SlotLaunched acknowledgement was then lost, but the snapshot is
     // authoritative: bind that slot to the already-waiting presenter run.
@@ -3254,9 +3634,6 @@ fn catch_up_run(address: &Path, tab: &mut RemoteTab, snapshot: &TabSnapshot) {
     }
     tab.status_lines = snapshot.status_log.len();
     tab.yolo_mode = snapshot.yolo_mode;
-    if let Ok(mut yolo) = tab.feeds.yolo_state.lock() {
-        *yolo = snapshot.yolo.clone();
-    }
     let in_group = snapshot.slots.iter().any(|slot| slot.dormant);
     let was_in_group = tab.in_group;
     tab.in_group = in_group;
@@ -3280,11 +3657,18 @@ fn catch_up_run(address: &Path, tab: &mut RemoteTab, snapshot: &TabSnapshot) {
             if let Some(token) = &slot.subscription {
                 token.cancel();
             }
-            if let SlotKind::Step(step_name) = slot.kind {
-                run.feeds.container.push(ContainerSlotEvent::Exited {
+            match slot.kind {
+                SlotKind::Step(step_name) => run.feeds.container.push(ContainerSlotEvent::Exited {
                     step_name,
                     launch_id: Some(slot.launch.launch_id),
-                });
+                }),
+                SlotKind::Sequential => {
+                    run.feeds
+                        .container
+                        .push(ContainerSlotEvent::SequentialRetired {
+                            launch_id: slot.launch.launch_id,
+                        })
+                }
             }
         }
     }
@@ -3342,7 +3726,7 @@ fn frame_name(frame: &EngineFrame) -> &'static str {
         EngineFrame::ProjectResult { .. } => "project_result",
         EngineFrame::Snapshot(_) => "snapshot",
         EngineFrame::SnapshotChunk { .. } => "snapshot_chunk",
-        EngineFrame::Delta(_) => "delta",
+        EngineFrame::Delta(_) | EngineFrame::SequencedDelta { .. } => "delta",
         EngineFrame::CommandOutput { .. } => "command_output",
         EngineFrame::CommandFinished { .. } => "command_finished",
         EngineFrame::DialogRequest { .. } => "dialog_request",
@@ -3461,3 +3845,7 @@ impl crate::command::worker::queue_source::QueueSource for RemoteQueue {
 #[cfg(test)]
 #[path = "remote_contracts.rs"]
 mod contracts;
+
+#[cfg(test)]
+#[path = "remote_harness.rs"]
+pub(crate) mod harness;

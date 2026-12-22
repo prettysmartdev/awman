@@ -19,12 +19,12 @@
 //! `d` = `default_available`, `e` = `prompt.had_error`, `m` =
 //! `suggested_message`, `sp` = [`WorkflowResumePrompt::resume_from_stop_point`].
 //!
-//! | Question | [`api`](HeadlessDefaults::api) | [`squad`](HeadlessDefaults::squad) | [`cli`](HeadlessDefaults::cli) |
+//! | Question | [`api`](HeadlessDefaults::api) | [`captured`](HeadlessDefaults::captured) | [`cli`](HeadlessDefaults::cli) |
 //! |---|---|---|---|
 //! | [`mount_scope`](HeadlessDefaults::mount_scope) | `MountGitRoot` | *the task's captured scope* | `MountGitRoot` |
 //! | [`agent_setup`](HeadlessDefaults::agent_setup) | `d ? Setup : Abort` | `Setup` | `Setup` |
 //! | [`confirm_resume`](HeadlessDefaults::confirm_resume) | `true` | `false` | `false` |
-//! | [`workflow_next_action`](HeadlessDefaults::workflow_next_action) | `can_launch_next ? LaunchNext : can_finish_workflow ? FinishWorkflow : Abort` | `LaunchNext` | `LaunchNext` |
+//! | [`workflow_next_action`](HeadlessDefaults::workflow_next_action) | `can_launch_next ? LaunchNext : can_finish_workflow ? FinishWorkflow : Abort` | `can_finish_workflow ? FinishWorkflow : LaunchNext` | `LaunchNext` |
 //! | [`yolo_tick`](HeadlessDefaults::yolo_tick) | `Continue` | `Continue` | `Continue` |
 //! | [`pre_worktree_uncommitted_files`](HeadlessDefaults::pre_worktree_uncommitted_files) | `Commit { message: m }` | `UseLastCommit` | `UseLastCommit` |
 //! | [`existing_worktree`](HeadlessDefaults::existing_worktree) | `Fail` | `Resume` | `Resume` |
@@ -90,7 +90,7 @@
 //!   (`--on-existing-worktree resume`). Squad and the piped CLI resume it, as
 //!   they always have.
 //! - **`mount_scope`.** Squad answers with the scope captured when the task was
-//!   created rather than a constant; that is why [`HeadlessDefaults::squad`]
+//!   created rather than a constant; that is why [`HeadlessDefaults::captured`]
 //!   takes it as an argument.
 //! - **`acp_permission`.** The API fails closed (it cannot ask a human, so it
 //!   must not approve a tool call). A piped CLI approves, because reaching this
@@ -138,12 +138,12 @@ use crate::engine::workflow::actions::{AvailableActions, NextAction, YoloTickOut
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Profile {
     Api,
-    Squad,
+    Captured,
     Cli,
 }
 
 /// The headless answer policy for one host. Built by [`HeadlessDefaults::api`],
-/// [`HeadlessDefaults::squad`] or [`HeadlessDefaults::cli`]; see the module doc
+/// [`HeadlessDefaults::captured`] or [`HeadlessDefaults::cli`]; see the module doc
 /// for the full answer table.
 #[derive(Debug, Clone)]
 pub struct HeadlessDefaults {
@@ -171,9 +171,9 @@ impl HeadlessDefaults {
     /// `mount_scope` is the scope captured when the task was created, which
     /// this profile returns verbatim — squad is the one host whose answer is
     /// task data rather than a constant.
-    pub fn squad(mount_scope: MountScopeDecision) -> Self {
+    pub fn captured(mount_scope: MountScopeDecision) -> Self {
         Self {
-            profile: Profile::Squad,
+            profile: Profile::Captured,
             mount_scope,
         }
     }
@@ -228,7 +228,10 @@ impl HeadlessDefaults {
             Profile::Api if available.can_launch_next => NextAction::LaunchNext,
             Profile::Api if available.can_finish_workflow => NextAction::FinishWorkflow,
             Profile::Api => NextAction::Abort,
-            Profile::Squad | Profile::Cli => NextAction::LaunchNext,
+            Profile::Captured if available.can_finish_workflow && !available.can_launch_next => {
+                NextAction::FinishWorkflow
+            }
+            Profile::Captured | Profile::Cli => NextAction::LaunchNext,
         }
     }
 
@@ -241,7 +244,7 @@ impl HeadlessDefaults {
     /// Answer for `ExecWorkflowCommandFrontend::ask_workflow_resume`.
     pub fn workflow_resume(&self, prompt: &WorkflowResumePrompt) -> WorkflowResumeDecision {
         match self.profile {
-            Profile::Squad => WorkflowResumeDecision::Fresh,
+            Profile::Captured => WorkflowResumeDecision::Fresh,
             Profile::Api | Profile::Cli => prompt.resume_from_stop_point(),
         }
     }
@@ -254,7 +257,7 @@ impl HeadlessDefaults {
             Profile::Api => PreWorktreeDecision::Commit {
                 message: suggested_message.to_string(),
             },
-            Profile::Squad | Profile::Cli => PreWorktreeDecision::UseLastCommit,
+            Profile::Captured | Profile::Cli => PreWorktreeDecision::UseLastCommit,
         }
     }
 
@@ -266,7 +269,7 @@ impl HeadlessDefaults {
     pub fn existing_worktree(&self) -> ExistingWorktreeDecision {
         match self.profile {
             Profile::Api => ExistingWorktreeDecision::Fail,
-            Profile::Squad | Profile::Cli => ExistingWorktreeDecision::Resume,
+            Profile::Captured | Profile::Cli => ExistingWorktreeDecision::Resume,
         }
     }
 
@@ -288,7 +291,7 @@ impl HeadlessDefaults {
     pub fn worktree_commit_before_merge(&self, suggested_message: &str) -> Option<String> {
         match self.profile {
             Profile::Api => Some(suggested_message.to_string()),
-            Profile::Squad | Profile::Cli => None,
+            Profile::Captured | Profile::Cli => None,
         }
     }
 
@@ -296,7 +299,7 @@ impl HeadlessDefaults {
     pub fn merge_mode(&self) -> WorktreeMergeMode {
         match self.profile {
             Profile::Api => WorktreeMergeMode::Squash,
-            Profile::Squad | Profile::Cli => WorktreeMergeMode::LeaveBranch,
+            Profile::Captured | Profile::Cli => WorktreeMergeMode::LeaveBranch,
         }
     }
 
@@ -333,7 +336,7 @@ impl HeadlessDefaults {
     /// did not mark as an allow outcome.
     pub fn acp_permission(&self, options: &[PermissionOption]) -> PermissionDecision {
         match self.profile {
-            Profile::Api | Profile::Squad => PermissionDecision::Cancelled,
+            Profile::Api | Profile::Captured => PermissionDecision::Cancelled,
             Profile::Cli => PermissionDecision::approve(options),
         }
     }
@@ -465,7 +468,7 @@ mod tests {
     fn table() -> Vec<(&'static str, [String; 3])> {
         let profiles = [
             HeadlessDefaults::api(),
-            HeadlessDefaults::squad(MountScopeDecision::MountCurrentDirOnly),
+            HeadlessDefaults::captured(MountScopeDecision::MountCurrentDirOnly),
             HeadlessDefaults::cli(),
         ];
         let row = |name: &'static str, f: &dyn Fn(&HeadlessDefaults) -> String| {

@@ -7,6 +7,7 @@
 use super::super::*;
 use crate::data::dialog::{WorkflowChoice as C, WorkflowChoiceOption};
 use crate::frontend::tui::dialogs;
+use crate::frontend::tui::viewer::ViewerMode;
 
 /// Why an unavailable choice cannot be taken, with the TUI's key for what to
 /// do about Restart: while peers of a parallel group still run, Ctrl-S
@@ -35,11 +36,16 @@ pub(crate) fn render_control_board(
     state: &dialogs::WorkflowControlBoardState,
     area: Rect,
     frame: &mut Frame,
+    mode: ViewerMode,
 ) {
     let reason_of = |choice: C| {
-        state
-            .option(choice)
-            .and_then(|option| unavailable_reason(state, option))
+        state.option(choice).and_then(|option| {
+            if mode == ViewerMode::ReadOnly {
+                option.unavailable_reason.clone()
+            } else {
+                unavailable_reason(state, option)
+            }
+        })
     };
     let restart_reason = reason_of(C::RestartCurrent);
     let continue_reason = reason_of(C::ContinueCurrent);
@@ -191,9 +197,16 @@ pub(crate) fn render_control_board(
     lines.push(Line::from(""));
     // The TUI's keys for Abort, Pause and Esc, with Layer 2's labels. Esc
     // pauses a board that cannot be dismissed, so Pause is listed once.
-    let footer = if state.can_dismiss {
+    let abort_key = if mode == ViewerMode::Attached {
+        "[a]"
+    } else {
+        "[^C]"
+    };
+    let footer = if mode == ViewerMode::ReadOnly {
+        "  Read-only view · workflow controls unavailable".to_string()
+    } else if state.can_dismiss {
         format!(
-            "  [^C] {}   [{}] {}   [Esc] {}",
+            "  {abort_key} {}   [{}] {}   [Esc] {}",
             label(state, C::Abort),
             C::Pause.key(),
             label(state, C::Pause),
@@ -201,12 +214,18 @@ pub(crate) fn render_control_board(
         )
     } else {
         format!(
-            "  [^C] {}   [Esc] {}",
+            "  {abort_key} {}   [Esc] {}",
             label(state, C::Abort),
             state.dismiss_label
         )
     };
     lines.push(Line::from(Span::styled(footer, dimmed_style)));
+    if mode != ViewerMode::Owner {
+        lines.push(Line::from(Span::styled(
+            "  [Ctrl-C or Ctrl-\\] Detach viewer",
+            dimmed_style,
+        )));
+    }
     // The frame's borders and its padding row above and below the lines.
     let dialog_area = dialogs::centered_fixed(
         width,
@@ -226,6 +245,7 @@ pub(crate) fn render_yolo_countdown(
     state: &dialogs::WorkflowYoloCountdownState,
     area: Rect,
     frame: &mut Frame,
+    mode: ViewerMode,
 ) {
     let emoji = if state.remaining_secs.is_multiple_of(2) {
         "\u{26a0}\u{fe0f}"
@@ -243,7 +263,11 @@ pub(crate) fn render_yolo_countdown(
         .saturating_add(20)
         .max(56)
         .min(area.width.saturating_sub(4));
-    let dialog_area = dialogs::centered_fixed(width, 9, area);
+    let dialog_area = dialogs::centered_fixed(
+        width,
+        if mode == ViewerMode::Attached { 10 } else { 9 },
+        area,
+    );
     let inner = dialogs::render_dialog_frame(&title, Color::Magenta, dialog_area, frame);
     use crate::engine::workflow::actions::CountdownKind;
     let line = match state.kind {
@@ -253,9 +277,28 @@ pub(crate) fn render_yolo_countdown(
         }
         kind => crate::frontend::program_status_text::countdown_label(kind, state.remaining_secs),
     };
+    let hint = if mode == ViewerMode::ReadOnly {
+        "Read-only · [Ctrl-C] Detach viewer"
+    } else if mode == ViewerMode::Attached {
+        "[Esc] Cancel   [Ctrl-W] Control board\n  [Ctrl-C] Detach viewer"
+    } else {
+        "[Esc] Cancel   [Ctrl-W] Control board"
+    };
+    let text = format!("  Step: {}\n  {}\n\n  {hint}", state.step_name, line);
+    frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
+}
+
+/// The close grace countdown, drawn like the yolo countdown: the run is
+/// over and its tab closes when the engine's countdown reaches zero.
+pub(crate) fn render_tab_closing(state: &dialogs::TabClosingState, area: Rect, frame: &mut Frame) {
+    let title = format!("Closing in {}s", state.remaining_secs);
+    let width = 56.min(area.width.saturating_sub(4));
+    let dialog_area = dialogs::centered_fixed(width, 7, area);
+    let inner = dialogs::render_dialog_frame(&title, Color::Magenta, dialog_area, frame);
     let text = format!(
-        "  Step: {}\n  {}\n\n  [Esc] Cancel   [Ctrl-W] Control board",
-        state.step_name, line
+        "  Run {}. This tab closes in {}s.\n\n  [Esc] Hide   [Ctrl-C] Close tab",
+        state.outcome.to_lowercase(),
+        state.remaining_secs
     );
     frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
 }
@@ -264,27 +307,42 @@ pub(crate) fn render_step_confirm(
     state: &dialogs::WorkflowStepConfirmState,
     area: Rect,
     frame: &mut Frame,
+    mode: ViewerMode,
 ) {
     let question = format!("  {}", state.question);
-    let footer = format!(
-        "  [Enter] {}   [Esc] {}   [Ctrl+W] {}",
-        state.option(C::LaunchNext).map_or("", |o| o.label.as_str()),
-        state.dismiss_label,
-        state
-            .option(C::OpenControlBoard)
-            .map_or("", |o| o.label.as_str()),
-    );
+    let footer = if mode == ViewerMode::ReadOnly {
+        "  Read-only · [Ctrl-C] Detach viewer".to_string()
+    } else {
+        format!(
+            "  [Enter] {}   [Esc] {}   [Ctrl+W] {}",
+            state.option(C::LaunchNext).map_or("", |o| o.label.as_str()),
+            state.dismiss_label,
+            state
+                .option(C::OpenControlBoard)
+                .map_or("", |o| o.label.as_str()),
+        )
+    };
     let body_w = unicode_width::UnicodeWidthStr::width(question.as_str())
         .max(unicode_width::UnicodeWidthStr::width(footer.as_str())) as u16
         + 4;
     let width = body_w.max(64).min(area.width.saturating_sub(4));
-    let dialog_area = dialogs::centered_fixed(width, 8, area);
+    let dialog_area = dialogs::centered_fixed(
+        width,
+        if mode == ViewerMode::Attached { 9 } else { 8 },
+        area,
+    );
     let inner = dialogs::render_dialog_frame(&state.title, Color::Green, dialog_area, frame);
-    let lines = vec![
+    let mut lines = vec![
         Line::from(question),
         Line::from(""),
         Line::from(Span::styled(footer, Style::default().fg(Color::DarkGray))),
     ];
+    if mode == ViewerMode::Attached {
+        lines.push(Line::from(Span::styled(
+            "  [Ctrl-C] Detach viewer",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
@@ -325,7 +383,7 @@ mod contracts {
     fn rendered(state: &dialogs::WorkflowControlBoardState) -> (String, Terminal<TestBackend>) {
         let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
         terminal
-            .draw(|frame| render_control_board(state, frame.area(), frame))
+            .draw(|frame| render_control_board(state, frame.area(), frame, ViewerMode::Owner))
             .unwrap();
         let text = terminal
             .backend()
@@ -391,7 +449,7 @@ mod contracts {
         let state = crate::command::prompts::workflow_step_confirm("plan", "build");
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
         terminal
-            .draw(|frame| render_step_confirm(&state, frame.area(), frame))
+            .draw(|frame| render_step_confirm(&state, frame.area(), frame, ViewerMode::Owner))
             .unwrap();
         let text: String = terminal
             .backend()

@@ -98,6 +98,8 @@ pub struct EvaluationRequest {
     pub guidance: Option<Vec<String>>,
     /// Where the evaluator reports that the generated workflow has started.
     pub progress: Arc<dyn RunProgress>,
+    /// Shared cancellation token for the evaluation and its workflow command.
+    pub cancel: tokio_util::sync::CancellationToken,
 }
 
 /// The terminal result of evaluating one task. The scheduler maps each
@@ -121,7 +123,8 @@ pub enum EvaluationOutcome {
         /// The engine's persisted `WorkflowState` file, recorded on the run row
         /// so the daemon route can read it back without re-deriving the name.
         workflow_state_path: Option<PathBuf>,
-        /// The workflow's exit code, when one was observed.
+        /// The workflow's exit code; `None` when it paused before finishing
+        /// (recorded as a failed run, since a scheduled run is never resumed).
         exit_code: Option<i32>,
     },
     /// Evaluation failed — the agent could not run, workflow generation
@@ -139,6 +142,11 @@ pub enum EvaluationOutcome {
 /// implementation; Layer 1 only ever calls it.
 #[async_trait]
 pub trait TaskEvaluator: Send + Sync {
+    /// Implementations that stop through their command's cancellation policy.
+    fn cooperative_cancellation(&self) -> bool {
+        false
+    }
+
     /// Evaluate one task. Implementations must never panic on a bad
     /// task — every failure path returns [`EvaluationOutcome::Failed`] so
     /// the scheduler can record it and back the task off.

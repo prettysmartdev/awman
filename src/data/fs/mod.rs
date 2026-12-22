@@ -67,6 +67,7 @@ pub use run_workflow::{
 };
 pub use skill_dirs::SkillDirs;
 pub use squad_paths::{SharedSquadRunLog, SquadPaths, SquadRunLog, SquadRunLogError, SquadRunLogs};
+pub use squad_paths::{SharedSquadRunLog as SharedRunLog, SquadRunLogs as RunLogDirectory};
 pub use squad_run_paths::SquadRunPaths;
 pub use squad_verdict::{
     read_verdict, verdict_path, RunVerdict, VerdictError, RUN_DIR_CONTAINER_PATH, VERDICT_FILE_NAME,

@@ -854,7 +854,6 @@ Squad settings are ordinary keys: the daemon's behavior lives under `daemon.feat
 | `daemon.features.squad.enabled` | `false` | Whether the daemon runs the squad feature |
 | `daemon.features.squad.maxConcurrentEvaluations` | `2` | Maximum number of task evaluations running at once |
 | `daemon.features.squad.maxConcurrentJobs` | `1` | Maximum number of task runs executing at once |
-| `daemon.features.squad.interaction` | `interactive` | `interactive` or `headless` for squad runs |
 | `daemon.features.squad.envPersistence` | `keychain` | Where the daemon persists the values it holds for `env()` overlays across an OS-initiated restart (launchd/systemd). `none` opts out entirely: nothing is persisted anywhere. See [Squad: Task environment values](12-squad.md#task-environment-values) |
 | `workflows.dynamic.agentsToModels.<agent>` | unset | Models available for each agent; every map key must be a valid agent name |
 | `workflows.dynamic.defaultLeader` | unset | Default agent and model (`agent::model`) for evaluations when a task does not specify them |
@@ -1036,11 +1035,19 @@ Changing them affects new terminals; a running terminal keeps its current
 size. Network terminal viewers may send input only when
 `daemon.terminal.remoteInput=true` and the command also permits remote input.
 
-Daemon features choose whether unattended agents use a PTY (`interactive`) or
-piped print mode (`headless`). The defaults are `daemon.features.squad.interaction`
-=`interactive` and `daemon.features.worker.push.interaction`=`headless`. Each
-feature has an `allowOverride` setting, default `true`, that controls whether
-an individual run may request the other mode. These settings are global and
+Squad runs are always interactive: each runs in a terminal-sized PTY you can
+watch from its task tab, and there is no setting for it. The former
+`daemon.features.squad.interaction` and `daemon.features.squad.allowOverride`
+keys are retired. A value left in your global config, `--set` option or
+`AWMAN_DAEMON_FEATURES_SQUAD_*` environment variable is ignored with a warning
+naming the key, and awman drops it from the file the next time it saves the global
+config; `awman config set` for either key is refused.
+
+Other daemon features choose whether unattended agents use a PTY (`interactive`) or
+piped print mode (`headless`). The default for pushed worker jobs is
+`daemon.features.worker.push.interaction`=`headless`. Its `allowOverride` setting,
+default `true`, controls whether an individual run may request the other mode.
+These settings are global and
 live. A request for a disallowed override is rejected before it is queued.
 `daemon.features.worker.pull.interaction` (`interactive` by default) controls
 pulled work; `workServers.<name>.interaction` can override it for one linked
@@ -1504,8 +1511,6 @@ the obsolete entries are dropped the next time awman writes the global config.
 | `daemon.network.listeners.*.features` | list<string> | `[]` | global | no | yes | `AWMAN_DAEMON_NETWORK_LISTENERS_<NAME>_FEATURES` | Features served on the network listener. |
 | `daemon.network.listeners.*.transport` | enum `tls` | `"tls"` | global | no | yes | `AWMAN_DAEMON_NETWORK_LISTENERS_<NAME>_TRANSPORT` | Listener transport. |
 | `daemon.features.squad.enabled` | bool | `false` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_ENABLED` | Run the squad scheduler. |
-| `daemon.features.squad.interaction` | enum `interactive\|headless` | `"interactive"` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_INTERACTION` | How squad evaluations interact. |
-| `daemon.features.squad.allowOverride` | bool | `true` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_ALLOW_OVERRIDE` | Let a squad task choose its own interaction. |
 | `daemon.features.squad.maxConcurrentJobs` | int ≥ 1 | `1` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_MAX_CONCURRENT_JOBS` | Squad runs at once. |
 | `daemon.features.squad.maxConcurrentEvaluations` | int ≥ 1 | `2` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_MAX_CONCURRENT_EVALUATIONS` | Squad evaluations at once. |
 | `daemon.features.squad.envPersistence` | enum `keychain\|none` | `"keychain"` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_ENV_PERSISTENCE` | Where the squad daemon persists pushed task environment. |

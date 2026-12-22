@@ -1492,12 +1492,56 @@ pub fn build_router_for_listener(api: Arc<DaemonApi>, policy: ListenerPolicy) ->
                     if matches!(&policy, ListenerPolicy::Network { .. }) && spec.local_only {
                         return ApiError::not_found("resource not found").into_response();
                     }
-                    let state = spec
-                        .op
-                        .owner()
-                        .feature_name()
-                        .map(|name| api.runtime.feature_state(name).state)
-                        .unwrap_or(FeatureState::On);
+                    // A resident instance belongs to a different feature. Check
+                    // the decoded path, exactly as the engine handler does.
+                    let mut resident_route = false;
+                    if spec.op.owner() == Feature::Engine {
+                        use axum::RequestExt;
+                        let owner = !foreign_origin
+                            && !origin_or_forwarded
+                            && matches!(policy, ListenerPolicy::Local)
+                            && matches!(
+                                request.extensions().get::<Principal>(),
+                                Some(Principal::Owner)
+                            );
+                        if let Some(resident) = api.runtime.engine_host().resident_id() {
+                            if spec.op == Operation::EngineInstancesList {
+                                if owner {
+                                    resident_route = true;
+                                    request
+                                        .extensions_mut()
+                                        .insert(super::engine::IncludeResident);
+                                }
+                            } else {
+                                let params =
+                                    request
+                                        .extract_parts::<axum::extract::Path<
+                                            std::collections::HashMap<String, String>,
+                                        >>()
+                                        .await;
+                                let requested = params.ok().and_then(|p| {
+                                    p.get("id")
+                                        .and_then(|s| crate::data::ids::InstanceId::parse(s).ok())
+                                });
+                                if requested.as_ref() == Some(&resident) {
+                                    if !owner {
+                                        return ApiError::not_found("instance not found")
+                                            .into_response();
+                                    }
+                                    resident_route = true;
+                                }
+                            }
+                        }
+                    }
+                    let state = if resident_route {
+                        FeatureState::On
+                    } else {
+                        spec.op
+                            .owner()
+                            .feature_name()
+                            .map(|name| api.runtime.feature_state(name).state)
+                            .unwrap_or(FeatureState::On)
+                    };
                     if state == FeatureState::Degraded && spec.op.creates() {
                         return ApiError::feature_degraded("feature is recovering").into_response();
                     }
@@ -2481,6 +2525,12 @@ fn squad_error(error: crate::command::daemon_api::squad::SquadError) -> Response
         SquadError::TaskNotFound => ApiError::task_not_found("task not found"),
         SquadError::RunNotFound => ApiError::run_not_found("run not found"),
         SquadError::TaskExists => ApiError::task_exists("task already exists"),
+        SquadError::TaskChanged => ApiError {
+            status: StatusCode::CONFLICT,
+            code: "task_changed".into(),
+            message: error.to_string(),
+            details: None,
+        },
         SquadError::TaskPaused => {
             ApiError::invalid_request("task is paused; resume it before starting a run")
         }

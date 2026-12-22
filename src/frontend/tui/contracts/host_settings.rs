@@ -258,8 +258,9 @@ async fn host_settings_tables_keep_cursor_warning_and_actions_across_resize() {
     app.poll_dialog_requests();
     for (w, h) in [
         (100, 32),
-        (50, 32),
-        (50, 20),
+        // Six columns go to the project strip.
+        (56, 32),
+        (56, 20),
         (30, 12),
         (8, 5),
         (1, 1),

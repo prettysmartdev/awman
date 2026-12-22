@@ -29,6 +29,7 @@ fn io() -> ContainerSlotIo {
     let (stdin_tx, _stdin_rx) = tokio::sync::mpsc::unbounded_channel();
     let (resize_tx, _resize_rx) = tokio::sync::mpsc::unbounded_channel();
     ContainerSlotIo {
+        claim_tx: None,
         stdout_rx: stdout_rx.into(),
         stdin_tx,
         resize_tx,
