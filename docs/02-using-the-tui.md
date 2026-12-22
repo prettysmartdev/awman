@@ -746,8 +746,6 @@ The project strip is always visible on the left. Its top centers `awman` beside 
 
 Press **Ctrl+P** to see full project names. The bar above the command box shows the **Ctrl+P** hint only when the tab is idle. You can still use **Ctrl+P** while a command runs.
 
-The bar above the command box shows the **Ctrl+P** hint only when the tab is idle. You can still use **Ctrl+P** while a command runs.
-
 - Cyan marks the active project (or Squad, when Squad is selected).
 - `!` means a tab in that project is stuck or waiting for an answer, or the project itself cannot be used right now.
 
