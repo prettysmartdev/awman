@@ -104,13 +104,61 @@ impl WorkflowStateStore {
     /// Callers that persist this path (such as squad runs) must use this rather
     /// than reconstructing the filename from repository data.
     pub fn read_state_path(path: &Path) -> Result<Option<WorkflowState>, DataError> {
-        if !path.exists() {
-            return Ok(None);
-        }
-        let raw = std::fs::read_to_string(path).map_err(|e| DataError::io(path, e))?;
+        let raw = match std::fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(DataError::io(path, e)),
+        };
         serde_json::from_str(&raw)
             .map(Some)
             .map_err(|e| DataError::config_parse(path, e))
+    }
+
+    /// The root this store keeps its state under.
+    pub fn git_root(&self) -> &Path {
+        &self.git_root
+    }
+
+    /// Where [`Self::save`] writes `state`.
+    pub fn path_for(&self, state: &WorkflowState) -> Result<PathBuf, DataError> {
+        let legacy_key = state.work_item.map(|n| format!("{n:04}"));
+        self.state_path_for_key(
+            state.work_item_key.as_deref().or(legacy_key.as_deref()),
+            &state.workflow_name,
+        )
+    }
+
+    /// Every saved state directly in `<root>/.awman/workflows`, with its
+    /// path. A state that cannot be read is an error, never "no state".
+    /// `workflow.toml` copies and other non-JSON files are not states.
+    pub fn list_states(root: &Path) -> Result<Vec<(PathBuf, WorkflowState)>, DataError> {
+        let dir = Self::at_git_root(root).dir();
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(DataError::io(&dir, e)),
+        };
+        let mut states = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| DataError::io(&dir, e))?;
+            let direct = entry.path();
+            let path = if entry
+                .file_type()
+                .map_err(|e| DataError::io(&direct, e))?
+                .is_dir()
+            {
+                direct.join("state.json")
+            } else {
+                direct
+            };
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            if let Some(state) = Self::read_state_path(&path)? {
+                states.push((path, state));
+            }
+        }
+        Ok(states)
     }
 
     /// Persist a workflow's state through a sibling temp file and rename, so a
@@ -118,11 +166,7 @@ impl WorkflowStateStore {
     pub fn save(&self, state: &WorkflowState) -> Result<PathBuf, DataError> {
         let dir = self.dir();
         std::fs::create_dir_all(&dir).map_err(|e| DataError::io(&dir, e))?;
-        let legacy_key = state.work_item.map(|n| format!("{n:04}"));
-        let path = self.state_path_for_key(
-            state.work_item_key.as_deref().or(legacy_key.as_deref()),
-            &state.workflow_name,
-        )?;
+        let path = self.path_for(state)?;
         let json = serde_json::to_string_pretty(state)
             .map_err(|e| DataError::ConfigSerialize { source: e })?;
         write_config_file_atomically(&path, &json)?;

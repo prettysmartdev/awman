@@ -910,6 +910,7 @@ impl WorkflowEngine {
                         "workflow scratch is unavailable".into(),
                     ))
                 })?;
+        record_run_location(session, &state, &state_store);
         let WorkflowEngineDeps {
             mut frontend,
             agent_factory,
@@ -1438,6 +1439,24 @@ fn compute_workflow_hash(workflow: &Workflow) -> String {
 
 pub fn workflow_name_for(workflow: &Workflow) -> String {
     workflow.title.as_deref().unwrap_or("workflow").to_string()
+}
+
+/// Remember where this run keeps its state, so `awman clean` can later tell a
+/// finished or abandoned run's scratch from a resumable one. Without a record
+/// the scratch is only ever kept, so a failure does not stop the run.
+fn record_run_location(session: &Session, state: &WorkflowState, store: &WorkflowStateStore) {
+    use crate::data::context::WorkflowRunRecord;
+    let recorded = store.path_for(state).and_then(|path| {
+        crate::data::fs::context_dirs::ContextDirResolver::from_env(session.env())?
+            .record_workflow_run(&WorkflowRunRecord::new(
+                state.invocation_id,
+                store.git_root().to_path_buf(),
+                path,
+            ))
+    });
+    if let Err(error) = recorded {
+        tracing::warn!(%error, "could not record where the workflow run keeps its state");
+    }
 }
 
 #[cfg(test)]

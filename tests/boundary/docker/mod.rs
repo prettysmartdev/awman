@@ -555,3 +555,47 @@ fn failed_background_creation_is_cleaned_without_a_returned_id() {
     drop(images);
     sandbox.finish();
 }
+
+#[test]
+fn cleanup_inventory_retains_stopped_owned_container() {
+    use awman::data::cleanup::{Disposition, ProtectedImages, ReferenceRoots};
+    use awman::engine::cleanup::{
+        docker::DockerCleanup, CleanupControl, CleanupRequest, CleanupSource,
+    };
+    use std::sync::Arc;
+
+    let mut sandbox = support::sandbox("docker::cleanup_inventory_retains_stopped_owned_container");
+    let engine = Engine::grant(&mut sandbox);
+    let owned = engine::Cleanup::new(&engine);
+    let name = engine.unique_name("awman-boundary-cleanup");
+    owned.container(&name);
+    engine.run_ok(&[
+        "run",
+        "--name",
+        &name,
+        "--label",
+        "awman=true",
+        &engine.base_image(),
+        "true",
+    ]);
+    owned.created_container(&name);
+    let source = DockerCleanup::with_env(engine.docker.host.clone(), engine.snapshot());
+    let request = CleanupRequest::new(
+        Arc::new(ReferenceRoots::unknown()),
+        Arc::new(ProtectedImages::none()),
+        CleanupControl::unbounded(),
+    );
+    let inventory = source.inventory(&request);
+    if engine.docker.host.starts_with("unix:///") {
+        let item = inventory
+            .candidates
+            .iter()
+            .find(|item| item.label == name)
+            .expect("private stopped container is inventoried");
+        assert!(matches!(item.disposition, Disposition::Retained { .. }));
+        assert!(engine.container_exists(&name));
+    } else {
+        assert!(inventory.candidates.is_empty());
+        assert!(!inventory.stores.is_empty());
+    }
+}

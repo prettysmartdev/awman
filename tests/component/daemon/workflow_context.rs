@@ -759,6 +759,20 @@ fn retention_preserves_shared_invocations_and_retries_unsafe_directory_removal()
     store
         .close_session_force(sessions[0].0.as_str(), &expired)
         .unwrap();
+    // Closing a session cannot release a queued command's invocation pin.
+    assert!(store
+        .delete_closed_sessions_older_than(24)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        pins.all_for_session(sessions[0].0.as_str()).unwrap().len(),
+        1
+    );
+    for (_, command) in &sessions {
+        store
+            .update_command_finished(command.as_str(), CommandStatus::Done, Some(0), &expired)
+            .unwrap();
+    }
     assert_eq!(
         store.delete_closed_sessions_older_than(24).unwrap().len(),
         1

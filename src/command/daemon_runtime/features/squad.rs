@@ -86,6 +86,7 @@ impl SquadFeature {
     }
     async fn configure_persistence(&self, setting: EnvPersistenceSetting) {
         let state = self.shared.env_state.clone();
+        let root = self.paths.root().to_path_buf();
         let had_backend = state.persistence() != EnvPersistence::None;
         tokio::task::spawn_blocking(move || {
             // Live opt-out clears the old backend behind replace_store's write
@@ -98,10 +99,13 @@ impl SquadFeature {
                     probed: None,
                 }
             } else {
-                env_store::resolve(&crate::data::config::SquadConfig {
-                    env_persistence: Some(setting),
-                    ..Default::default()
-                })
+                env_store::resolve(
+                    &crate::data::config::SquadConfig {
+                        env_persistence: Some(setting),
+                        ..Default::default()
+                    },
+                    root,
+                )
             };
             let persistence = match resolved.fallback {
                 Some(reason) => {

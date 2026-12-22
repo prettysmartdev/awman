@@ -26,7 +26,7 @@ use crate::engine::error::EngineError;
 /// Apple's schema uses `configuration.id` as the container name/identifier
 /// (there is no separate short hex ID). Falls back to Docker-style fields
 /// for forward-compatibility.
-fn extract_apple_name(row: &serde_json::Value) -> String {
+pub(crate) fn extract_apple_name(row: &serde_json::Value) -> String {
     if let Some(id) = row
         .get("configuration")
         .and_then(|c| c.get("id"))
@@ -59,7 +59,7 @@ fn extract_apple_name(row: &serde_json::Value) -> String {
 ///
 /// Apple stores the image as `configuration.image` (an object); we serialize
 /// it for display. Falls back to Docker-style string `Image`/`image` fields.
-fn extract_apple_image(row: &serde_json::Value) -> String {
+pub(crate) fn extract_apple_image(row: &serde_json::Value) -> String {
     if let Some(img_obj) = row.get("configuration").and_then(|c| c.get("image")) {
         if let Some(s) = img_obj.as_str() {
             return s.to_string();
@@ -128,7 +128,7 @@ fn is_apple_running(row: &serde_json::Value) -> bool {
 
 /// Rows of `container list --format json` output: an array, or one object
 /// per line. Anything else is not a listing.
-fn parse_apple_listing(stdout: &str) -> Option<Vec<serde_json::Value>> {
+pub(crate) fn parse_apple_listing(stdout: &str) -> Option<Vec<serde_json::Value>> {
     let rows = match serde_json::from_str::<Vec<serde_json::Value>>(stdout) {
         Ok(rows) => rows,
         Err(_) if stdout.trim().is_empty() => return None,

@@ -101,7 +101,7 @@ pub const TIPS: &[&str] = &[
     "`awman attach <term-id>` connects to an agent's terminal; detaching never stops the agent.",
     "`awman attach <term-id>` replays recent output so you can catch up after reconnecting.",
     "`awman agents rm <id> -y` stops and removes an agent without a prompt.",
-    "`awman clean` removes stopped agents, finished workflow data and dangling images.",
+    "`awman clean` removes stopped agents, unused images, orphaned worktrees and finished workflow data.",
     "`awman clean --dry-run` shows what would be removed without deleting anything.",
     "`awman clean -y` skips the confirmation prompt, which is handy in cron jobs.",
     // ── Configuration ────────────────────────────────────────────────────────

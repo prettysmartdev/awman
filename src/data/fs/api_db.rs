@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use rusqlite::{
     params, params_from_iter,
     types::{Type, Value},
-    Connection, OptionalExtension,
+    Connection, OptionalExtension, TransactionBehavior,
 };
 
 use crate::data::command_status::{CommandCompletion, CommandStatus};
@@ -537,7 +537,62 @@ pub struct SqliteSessionStore {
     conn: std::sync::Arc<Mutex<Connection>>,
 }
 
+/// SQLite can create -wal and -shm even for read-only connections. For a
+/// checkpointed file with no journal use immutable mode. For a live WAL
+/// require both sidecars so SQLite reads committed frames.
+pub(crate) fn cleanup_reader(path: &Path) -> Result<Connection, DataError> {
+    use rusqlite::OpenFlags;
+    let sidecar = |suffix: &str| {
+        let mut file = path.as_os_str().to_owned();
+        file.push(suffix);
+        match std::fs::symlink_metadata(&file) {
+            Ok(meta) if meta.is_file() => Ok(true),
+            Ok(_) => Err(DataError::Other("unexpected database sidecar".into())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(DataError::io(&file, e)),
+        }
+    };
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    match (sidecar("-wal")?, sidecar("-shm")?, sidecar("-journal")?) {
+        (true, true, false) => Ok(Connection::open_with_flags(path, flags)?),
+        (false, false, false) => {
+            let mut uri = reqwest::Url::from_file_path(path)
+                .map_err(|_| DataError::Other("expected absolute database path".into()))?;
+            uri.set_query(Some("immutable=1"));
+            let conn =
+                Connection::open_with_flags(uri.as_str(), flags | OpenFlags::SQLITE_OPEN_URI)?;
+            conn.execute_batch("BEGIN; SELECT count(*) FROM sqlite_master;")?;
+            if sidecar("-wal")? || sidecar("-journal")? {
+                return Err(DataError::Other(
+                    "database changed during inspection".into(),
+                ));
+            }
+            Ok(conn)
+        }
+        _ => Err(DataError::Other("database journal needs recovery".into())),
+    }
+}
+
 impl SqliteSessionStore {
+    pub(crate) fn for_cleanup(path: &Path, writable: bool) -> Result<Self, DataError> {
+        use rusqlite::OpenFlags;
+        let conn = if writable {
+            Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?
+        } else {
+            cleanup_reader(path)?
+        };
+        conn.prepare("SELECT id, status FROM sessions LIMIT 0")?;
+        conn.prepare("SELECT id, session_id, status FROM commands LIMIT 0")?;
+        Ok(Self {
+            conn: std::sync::Arc::new(Mutex::new(conn)),
+        })
+    }
+
     /// Open (or create) a sqlite database at `<root>/awman.db`, run migrations,
     /// and enable WAL mode for concurrent reads.
     pub fn open(root: &Path) -> Result<Self, DataError> {
@@ -1139,10 +1194,7 @@ impl SqliteSessionStore {
 
         let mut deleted = Vec::with_capacity(session_ids.len());
         for sid in &session_ids {
-            // Keep profile cleanup ownership reachable until its final assurance
-            // confirms cleanup. Reconciliation belongs to the profile owner.
-            let unfinished: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM agent_executions e JOIN commands c ON c.id=e.command_id WHERE c.session_id=? AND (e.launch_phase!='ended' OR e.final_assurance_json IS NULL OR json_extract(e.final_assurance_json,'$.cleanup_status')!='complete'))",params![sid],|r|r.get(0))?;
-            if unfinished {
+            if session_end(&conn, sid)? != SessionEnd::Ended {
                 continue;
             }
             let cmd_count: usize = conn.query_row(
@@ -1162,11 +1214,74 @@ impl SqliteSessionStore {
             conn.execute("DELETE FROM agent_turns WHERE command_id IN (SELECT id FROM commands WHERE session_id=?)",params![sid])?;
             conn.execute("DELETE FROM agent_executions WHERE command_id IN (SELECT id FROM commands WHERE session_id=?)",params![sid])?;
             conn.execute("DELETE FROM commands WHERE session_id = ?1", params![sid])?;
+            // A missing row alone cannot distinguish a purge from a lost index.
+            conn.execute_batch("CREATE TABLE IF NOT EXISTS purged_sessions (id TEXT PRIMARY KEY)")?;
+            conn.execute(
+                "INSERT OR IGNORE INTO purged_sessions(id) VALUES (?1)",
+                params![sid],
+            )?;
             conn.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
             deleted.push((sid.clone(), cmd_count));
         }
         conn.commit()?;
         Ok(deleted)
+    }
+
+    /// Every session row with what still holds it, for read-only discovery.
+    pub fn session_ends(&self) -> Result<Vec<(SessionRecord, SessionEnd)>, DataError> {
+        let sessions = self.list_sessions()?;
+        self.with_conn(|conn| {
+            sessions
+                .into_iter()
+                .map(|session| {
+                    let end = session_end(conn, &session.id)?;
+                    Ok((session, end))
+                })
+                .collect()
+        })
+    }
+
+    /// The [`SessionEnd`] of one session.
+    pub fn session_end(&self, id: &str) -> Result<SessionEnd, DataError> {
+        self.with_conn(|conn| session_end(conn, id))
+    }
+
+    /// Image digests of agent executions that have not ended.
+    pub fn unfinished_execution_images(&self) -> Result<Vec<String>, DataError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT image_digest FROM agent_executions \
+                 WHERE launch_phase != 'ended' AND image_digest IS NOT NULL",
+            )?;
+            let digests = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(digests)
+        })
+    }
+
+    /// Run `act` with the session's current [`SessionEnd`] inside one write
+    /// transaction, so no process can admit work to the session, or reuse its
+    /// id, until `act` returns. `Ok(None)`: the database is busy. Nothing in
+    /// it is changed.
+    pub fn while_session_fenced<T>(
+        &self,
+        id: &str,
+        act: impl FnOnce(SessionEnd) -> T,
+    ) -> Result<Option<T>, DataError> {
+        self.with_conn_mut(|conn| {
+            let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+                Ok(tx) => tx,
+                Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) => {
+                    return Ok(None)
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let end = session_end(&tx, id)?;
+            let done = act(end);
+            tx.rollback()?;
+            Ok(Some(done))
+        })
     }
 
     // ─── Command operations ────────────────────────────────────────────────
@@ -1866,6 +1981,80 @@ impl SqliteSessionStore {
         )?;
         Ok(affected > 0)
     }
+}
+
+/// Whether a session is over, from its row and its commands' and executions'
+/// lifecycle state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// No row or authoritative purge receipt.
+    NoRecord,
+    /// It is open, or closed with work that is not finished.
+    Held { reason: String },
+    /// It is closed and nothing it started is still running or pending.
+    Ended,
+}
+
+fn session_end(conn: &Connection, id: &str) -> Result<SessionEnd, DataError> {
+    let held = |reason: String| Ok(SessionEnd::Held { reason });
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM sessions WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let count = |sql: &str| -> Result<i64, DataError> {
+        Ok(conn.query_row(sql, params![id], |r| r.get(0))?)
+    };
+    if count(
+        "SELECT COUNT(*) FROM idempotency_keys \
+         WHERE status IS NULL AND resource_kind = 'session' AND resource_id = ?1",
+    )? > 0
+    {
+        return held("its creation is still being admitted".into());
+    }
+    if let Some(status) = status {
+        if SessionStatus::parse(&status) != Some(SessionStatus::Closed) {
+            return held(format!("the session is {status}"));
+        }
+    } else {
+        let receipts: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='purged_sessions')", [], |r| r.get(0))?;
+        if !receipts || count("SELECT COUNT(*) FROM purged_sessions WHERE id = ?1")? == 0 {
+            return Ok(SessionEnd::NoRecord);
+        }
+    }
+    // A status this build does not know counts as unfinished.
+    let live = count(
+        "SELECT COUNT(*) FROM commands \
+         WHERE session_id = ?1 AND status NOT IN ('done','error','cancelled')",
+    )?;
+    if live > 0 {
+        return held(format!("{live} of its commands have not finished"));
+    }
+    let executions = count(
+        "SELECT COUNT(*) FROM agent_executions e JOIN commands c ON c.id = e.command_id \
+         WHERE c.session_id = ?1 AND (e.launch_phase != 'ended' \
+            OR e.pending_events_json IS NOT NULL \
+            OR e.final_assurance_json IS NULL \
+            OR json_extract(e.final_assurance_json, '$.cleanup_status') IS NOT 'complete')",
+    )?;
+    if executions > 0 {
+        return held(
+            "an agent execution or its terminal is still attached or being cleaned up".into(),
+        );
+    }
+    let profiles = count(
+        "SELECT COUNT(*) FROM agent_profile_cleanup p \
+         JOIN agent_executions e ON e.execution_id = p.execution_id \
+         JOIN commands c ON c.id = e.command_id \
+         WHERE c.session_id = ?1 AND p.outcome != 'complete'",
+    )?;
+    if profiles > 0 {
+        return held("a settings profile it used awaits cleanup".into());
+    }
+    Ok(SessionEnd::Ended)
 }
 
 /// Read a status column through its enum's `parse`. An unknown stored value is

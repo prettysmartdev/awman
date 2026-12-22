@@ -1311,7 +1311,7 @@ Gracefully closes a session. All queued commands are cancelled immediately, but 
   ```
   Poll `GET /v1/worker/sessions/{id}` to observe the transition to `closed`.
 
-Closed sessions cannot receive new commands. All command records and output files are preserved — no data is deleted. Returns HTTP 404 if the session does not exist.
+Closed sessions cannot receive new commands. Closing preserves all command records and output files; see [Session cleanup](#session-cleanup) for when they can be removed later. Returns HTTP 404 if the session does not exist.
 
 ---
 
@@ -2564,6 +2564,8 @@ $AWMAN_HOME/daemon/
   awman.pid                        # PID file for the running daemon
   api-keys.json                    # named key hashes; plaintext keys are never stored
   tls/cert.pem, tls/key.pem        # network-listener TLS certificate and key
+
+$AWMAN_HOME/api/
   sessions/
     <ses_id>/
       setup_state.json             # session setup progress
@@ -2656,9 +2658,11 @@ The network listener binds to `daemon.network.listeners.<name>.listen` and uses 
 
 ## Session cleanup
 
-At server startup, awman automatically purges sessions that were closed more than 24 hours ago. Their rows are removed from `$AWMAN_HOME/data/awman.db` along with all associated command records. The on-disk output logs and workflow snapshots in `~/.awman/daemon/sessions/<session-id>/` are **not** deleted — they remain for audit purposes, but the API no longer serves a snapshot after its command row is purged. Remove these directories separately when disk retention is no longer needed.
+At server startup, awman automatically purges sessions that were closed more than 24 hours ago once their commands and cleanup have finished. Their rows are removed from `$AWMAN_HOME/data/awman.db` along with all associated command records. The on-disk output logs and workflow snapshots in `~/.awman/api/sessions/<session-id>/` are **not** deleted — they remain for audit purposes, but the API no longer serves a snapshot after its command row is purged. To reclaim the space, run [`awman clean`](13-cleaning-up.md) on the server.
 
 The cleanup runs once, before the server accepts connections, and logs each purged session at `INFO` level. Sessions closed within the last 24 hours are not touched.
+
+[`awman clean`](13-cleaning-up.md) is separate and applies no 24-hour period. It can delete the whole directory of a closed or purged session, including its command logs and output files, after you review and confirm the list. A purged session needs a purge record. Older directories without one are kept. It keeps every session directory while a daemon is running, so stop the daemon first. It also keeps a session with unfinished commands or cleanup, a resumable workflow, or a clone holding unpublished work. Copy any records you need for audit before confirming.
 
 ---
 

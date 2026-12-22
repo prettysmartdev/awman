@@ -7,6 +7,7 @@ mod automation_admission;
 mod automation_observers;
 mod builtin;
 pub mod catalogue;
+mod clean;
 mod config;
 mod credentials;
 mod daemon;

@@ -8,15 +8,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::command::commands::clean::CleanSummary;
+use crate::data::cleanup::CleanupReport;
 use crate::data::prompt::{Choice, Prompt};
 
-/// `awman clean`: delete what the summary lists. `default_on_dismiss` is
+/// `awman clean`: delete what the plan lists as removable. `default_on_dismiss` is
 /// `false`: walking away deletes nothing.
-pub fn clean_confirm(summary: &CleanSummary) -> Prompt<bool> {
+pub fn clean_confirm(plan: &CleanupReport) -> Prompt<bool> {
     Prompt::new(
         "Confirm clean",
-        summary.render(),
+        plan.render_plan(),
         vec![
             Choice::new('y', "Delete them", true),
             Choice::new('n', "Keep everything", false),

@@ -24,7 +24,7 @@ Start with [Getting started](00-getting-started.md). Then use the guides for wha
 - [Overlays](08-overlays.md) — give an agent specific files, variables, skills, or context.
 - [Runtimes](11-runtimes.md) — choose Docker, Apple Containers, or the builtin microVM.
 - [Custom agents](15-custom-agents.md) — define an agent that is not built in.
-- [Cleaning up](13-cleaning-up.md) — remove stopped sessions and completed workflow data.
+- [Cleaning up](13-cleaning-up.md) — safely remove what earlier runs left behind.
 - [The daemon](16-daemon.md) and [engine frontends](19-engine-and-frontends.md) — run shared background services and daemon-backed TUI sessions.
 - [Workers and work servers](17-workers-and-work-servers.md) — connect to work queues and run pulled jobs.
 - [API and remote mode](09-api-and-remote-mode.md) — automate with HTTP or `awman remote`.

@@ -1185,6 +1185,8 @@ run, and a squad task's run, resume. The API fails (see
 [Existing worktrees](09-api-and-remote-mode.md#existing-worktrees)). An explicit
 value always wins.
 
+When awman removes a worktree but cannot delete its whole directory (for example because of read-only files in a dependency cache), it reports an error naming the path. Fix the cause and run [`awman clean`](13-cleaning-up.md#worktrees), which can finish removing that leftover.
+
 `recreate` is destructive: unlike resuming, it discards the branch and any work
 committed on it. If Git cannot delete the branch (for example, it is checked out
 in another worktree), the run stops with Git's error and the branch is left
@@ -1858,6 +1860,8 @@ The question is asked before the worktree is prepared, so cancelling really does
 **Resuming after names or settings change.** A saved run remembers the branch and worktree it was given. Resuming, recreating and cleaning up use those recorded names, not new ones built from the work item's current title, the project's name or your `worktree.naming.*` settings, so editing an issue title or changing the prefix between attempts never orphans the run. Names a run already has are shown as existing and cannot be edited. Work created by an earlier version is not found automatically: a saved project run that did not record its branch stops with guidance to open that work with `--branch` or `--worktree`.
 
 When the previous run completed every step there is nothing to resume, so awman says so and starts fresh rather than offering a choice with one sane answer.
+
+[`awman clean`](13-cleaning-up.md) removes the saved state and [workflow context directory](08-overlays.md#contextproject-and-repository-context-in-a-project) of finished runs. Failed, cancelled and interrupted runs keep both, so they stay resumable. Run it from a repository to include that repository's saved state.
 
 Runs with nobody at the keyboard (`--headless`, the API server) resume at the step the previous run stopped on, preserving the work already done. A squad task is the exception: each scheduled evaluation is its own run, so it always starts over. None of them can cancel — there is nobody to press Esc.
 

@@ -140,7 +140,7 @@ pub struct ImageIdentity {
 /// Installed content and its resolved acquisition source. Older identity
 /// records remain readable; a missing source requires ready to establish
 /// provenance before a builder-enabled check-only launch.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledImageIdentity {
     /// awman's attribution, without changing the acquired config digest.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]

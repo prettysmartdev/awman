@@ -176,19 +176,28 @@ pub(super) fn git_ok<S: AsRef<OsStr>>(
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+pub(super) fn observe<S: AsRef<OsStr>>(
+    snapshot: &crate::data::config::env::EnvSnapshot,
+    cwd: &Path,
+    args: &[S],
+) -> Result<Output, EngineError> {
+    host_command::bounded_output(
+        host_command::observation_command(snapshot, cwd)?
+            .args(args)
+            .current_dir(cwd),
+        crate::engine::cleanup::control::DEFAULT_PROBE_TIMEOUT,
+        "Git observation",
+    )
+}
+
 /// [`git_ok`] for a read-only status query: optional index-refresh locks are
 /// disabled so observing a worktree never replaces its index.
-fn git_observe_ok<S: AsRef<OsStr>>(
+pub(super) fn git_observe_ok<S: AsRef<OsStr>>(
     snapshot: &crate::data::config::env::EnvSnapshot,
     cwd: &Path,
     args: &[S],
 ) -> Result<String, EngineError> {
-    let output = host_command::observation_command(snapshot, cwd)?
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| EngineError::Git(format!("invoke `git {}`: {e}", describe(args))))?;
+    let output = observe(snapshot, cwd, args)?;
     if !output.status.success() {
         return Err(failed(args, &output));
     }
@@ -361,7 +370,7 @@ impl GitEngine {
     /// Paths keep their native bytes.
     pub fn list_worktree_entries(&self, repo: &Path) -> Result<Vec<WorktreeEntry>, EngineError> {
         let args = ["worktree", "list", "--porcelain", "-z"];
-        let output = run_git(self.env(), repo, &args)?;
+        let output = observe(self.env(), repo, &args)?;
         if !output.status.success() {
             return Err(failed(&args, &output));
         }
@@ -403,7 +412,7 @@ impl GitEngine {
     /// Names of the configured remotes (`git remote`). A failure is an error,
     /// never "no remotes".
     pub fn remote_names(&self, repo: &Path) -> Result<Vec<String>, EngineError> {
-        let stdout = git_ok(self.env(), repo, &["remote"])?;
+        let stdout = git_observe_ok(self.env(), repo, &["remote"])?;
         Ok(stdout
             .lines()
             .map(str::trim)
@@ -796,14 +805,10 @@ impl GitEngine {
 
     /// `git worktree remove <path>` without `--force`: git itself refuses a
     /// worktree with changes or a lock, so a file written after the inspection
-    /// is never discarded.
+    /// is never discarded. A directory that could not be deleted is an error.
     pub fn remove_clean_worktree(&self, repo: &Path, path: &Path) -> Result<(), EngineError> {
-        let args: [&OsStr; 3] = [
-            OsStr::new("worktree"),
-            OsStr::new("remove"),
-            path.as_os_str(),
-        ];
-        git_ok(self.env(), repo, &args).map(|_| ())
+        self.teardown_worktree(repo, path, super::TeardownMode::CleanOnly, None)?
+            .complete()
     }
 
     /// Delete the local `branch` only while it still points at `commit`.

@@ -482,8 +482,9 @@ pub struct CommandSpec {
     /// `config` is the recovery path when `GlobalConfig::runtime` names a
     /// runtime that cannot be constructed on this host (e.g.
     /// `apple-containers` on Linux): it only reads and writes config files, so
-    /// it must stay reachable to let the user switch the runtime back. Every
-    /// other command conservatively requires one.
+    /// it must stay reachable to let the user switch the runtime back.
+    /// Cleanup also uses inventory without opening the selected
+    /// backend. Other commands declare their own requirements.
     ///
     /// An attribute rather than a path test in
     /// [`CommandCatalogue::requires_runtime`], which used to read

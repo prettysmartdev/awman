@@ -11,8 +11,14 @@ use super::*;
 pub(super) const CLEAN: CommandSpec = CommandSpec {
     name: "clean",
     aliases: &[],
-    help: "Remove stopped awman containers, completed workflow data, and dangling images.",
-    long_help: None,
+    help: "Remove what earlier awman runs left behind in every installed runtime and in awman's own data.",
+    long_help: Some(
+        "Lists stopped awman containers, unreferenced awman images, orphaned worktrees, finished \
+         workflow data, closed API sessions and unused builtin runtime storage, whichever runtime \
+         is selected. Each entry shows its store, its size and, when it is kept, the reason. Only \
+         entries awman owns and nothing uses are deleted, after a confirmation. Exits 0 on \
+         success, 1 when a deletion failed and 2 when confirmation is needed but cannot be asked.",
+    ),
     arguments: &[],
     flags: &[
         FlagSpec {
@@ -21,7 +27,7 @@ pub(super) const CLEAN: CommandSpec = CommandSpec {
             help: "Skip the confirmation prompt (for scripting).",
             kind: FlagKind::Bool,
             default: FlagDefault::Bool(false),
-            frontends: FrontendVisibility::All,
+            frontends: FrontendVisibility::CliAndTui,
             conflicts_with: &[],
             implies: &[],
             optional: true,
@@ -32,7 +38,18 @@ pub(super) const CLEAN: CommandSpec = CommandSpec {
             help: "List what would be removed without deleting anything.",
             kind: FlagKind::Bool,
             default: FlagDefault::Bool(false),
-            frontends: FrontendVisibility::All,
+            frontends: FrontendVisibility::CliAndTui,
+            conflicts_with: &[],
+            implies: &[],
+            optional: true,
+        },
+        FlagSpec {
+            long: "squad-env",
+            short: None,
+            help: "Also remove the squad environment saved in the OS keychain. A running squad keeps its copy in memory; a restart loses it.",
+            kind: FlagKind::Bool,
+            default: FlagDefault::Bool(false),
+            frontends: FrontendVisibility::CliAndTui,
             conflicts_with: &[],
             implies: &[],
             optional: true,
@@ -44,7 +61,7 @@ pub(super) const CLEAN: CommandSpec = CommandSpec {
     build: crate::command::dispatch::build::clean,
     gateway_need: GatewayNeed::None,
     requires_container_tier: false,
-    requires_runtime: true,
+    requires_runtime: false,
     opens_tui_when_bare: false,
     internal: false,
     relay_allowed: false,

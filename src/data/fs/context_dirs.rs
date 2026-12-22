@@ -197,21 +197,43 @@ impl ContextDirResolver {
             || Ok(()),
         )
     }
+    /// Read-only preview of a run lease, without creating lock state.
+    pub(crate) fn workflow_leased(&self, invocation: uuid::Uuid) -> Result<bool, DataError> {
+        let dir = self.awman_home.join("context/.workflow-locks");
+        validate_context_path(self.awman_home(), &dir)?;
+        crate::data::image_build_lock::existing_lock_held(&dir.join(invocation.to_string()))
+    }
     fn workflow_lock_path(&self, invocation: uuid::Uuid) -> Result<PathBuf, DataError> {
         let dir = self.awman_home.join("context/.workflow-locks");
         validate_context_path(self.awman_home(), &dir)?;
         crate::data::fs::private_files::create_private_dir(&dir)?;
         Ok(dir.join(invocation.to_string()))
     }
-    pub fn remove_workflow_dir(&self, invocation: uuid::Uuid) -> Result<(), DataError> {
-        let lock_path = self.workflow_lock_path(invocation)?;
-        let _lease = crate::data::fs::private_files::lock_private_timeout(
-            &lock_path,
+    /// The exclusive side of [`Self::workflow_lease`], for removing the run's
+    /// directory. `Ok(None)` when a run still holds its lease after `wait`.
+    pub fn try_workflow_removal(
+        &self,
+        invocation: uuid::Uuid,
+        wait: std::time::Duration,
+        check: impl FnMut() -> Result<(), DataError>,
+    ) -> Result<Option<std::fs::File>, DataError> {
+        crate::data::fs::private_files::lock_private_timeout(
+            &self.workflow_lock_path(invocation)?,
             crate::data::fs::private_files::LockMode::Exclusive,
-            std::time::Duration::ZERO,
-            || Ok(()),
-        )?
-        .ok_or_else(|| DataError::Other("workflow scratch is still in use".into()))?;
+            wait,
+            check,
+        )
+    }
+
+    /// `<awman home>/context/workflows`.
+    pub fn workflow_runs_root(&self) -> PathBuf {
+        self.awman_home.join("context").join("workflows")
+    }
+
+    pub fn remove_workflow_dir(&self, invocation: uuid::Uuid) -> Result<(), DataError> {
+        let _lease = self
+            .try_workflow_removal(invocation, std::time::Duration::ZERO, || Ok(()))?
+            .ok_or_else(|| DataError::Other("workflow scratch is still in use".into()))?;
         let path = self.workflow_dir(invocation);
         validate_context_path(self.awman_home(), &path)?;
         match std::fs::remove_dir_all(&path) {
