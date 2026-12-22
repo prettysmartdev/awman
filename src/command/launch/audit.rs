@@ -1,7 +1,7 @@
 //! The audit launcher the init and ready engines run their Dockerfile audits
 //! with: the same policy, credentials and build steps as every other launch.
 
-use super::{build_agent, credentials, BuildRequest, LaunchReports};
+use super::{credentials, BuildRequest, LaunchReports};
 use crate::command::commands::launch_policy::{
     AgentPolicyRequest, LaunchModeDecision, LaunchPolicy, ModeRequest,
 };
@@ -80,10 +80,11 @@ impl AuditLauncher for CommandAuditLauncher {
             agent_engine_for(outcome.policy.workspace_access, &engines.agent_engine);
         let credentials =
             credentials::resolve(engines, &launch_engine, session, agent, &definition).await?;
-        let facts = super::launch_facts(engines, agent, &options);
         let recovery_authority =
             super::RecoveryAuthority::for_session(session, options.non_interactive);
-        let instance = build_agent(
+        // The audit frontend pairs the returned facts with the terminal at
+        // audit_session, so defer publication until that handover.
+        let (instance, facts) = super::build::build_unreported::<EngineError, _>(
             engines,
             BuildRequest {
                 agent: agent.clone(),
@@ -94,7 +95,7 @@ impl AuditLauncher for CommandAuditLauncher {
                 credentials,
                 policy: outcome.policy,
                 step: None,
-                facts: facts.clone(),
+                window_step: None,
                 squad: None,
                 host_settings: Default::default(),
                 recovery: super::RecoveryContext {
@@ -103,6 +104,8 @@ impl AuditLauncher for CommandAuditLauncher {
                     authority: recovery_authority,
                 },
             },
+            |_, _| Ok(()),
+            None,
             &mut reports,
         )
         .await?;

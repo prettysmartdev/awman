@@ -213,6 +213,8 @@ async fn acp(
     let execution = started
         .instance
         .run_with_frontend(Box::new(runtime_frontend))?;
+    // ACP owns its protocol I/O, but the launch still reports to the same window.
+    frontend.set_stuck_sender(execution.stuck_sender());
     tail.launch_marker().mark();
     let handle = execution.handle().clone();
     // Layer 2 owns the flags, so it turns them into the permission policy.

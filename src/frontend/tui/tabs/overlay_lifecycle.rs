@@ -88,6 +88,7 @@ impl Tab {
         self.stuck = false;
         for slot in &mut self.container_slots {
             slot.stuck_rx = None;
+            slot.set_program_status(None);
             slot.stuck = false;
         }
     }

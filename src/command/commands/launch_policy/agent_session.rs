@@ -102,7 +102,7 @@ fn build_request(
         credentials,
         policy: *policy,
         step: None,
-        facts: crate::command::launch::launch_facts(engines, agent, run_opts),
+        window_step: None,
         squad: None,
         host_settings: Default::default(),
         recovery: crate::command::launch::RecoveryContext {

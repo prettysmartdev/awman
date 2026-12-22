@@ -118,7 +118,7 @@ pub(super) fn render_status_bar(app: &App, area: Rect, frame: &mut Frame, sideba
             // agent.
             if workflow_active {
                 vec![Span::styled(
-                    " ctrl-m minimize  \u{00b7}  ctrl-\\ detach  \u{00b7}  ctrl-w workflow controls ",
+                    " ctrl-m minimize  \u{00b7}  ctrl-\\ detach  \u{00b7}  Ctrl-w: workflow controls ",
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
@@ -152,7 +152,7 @@ pub(super) fn render_status_bar(app: &App, area: Rect, frame: &mut Frame, sideba
         (ExecutionPhase::Running { .. }, Focus::CommandBox, _) => {
             if workflow_active {
                 vec![Span::styled(
-                    " Press ctrl-w for workflow controls ",
+                    " Ctrl-w: workflow controls ",
                     Style::default()
                         .fg(Color::Yellow)
                         .add_modifier(Modifier::BOLD),
@@ -222,20 +222,17 @@ pub(super) fn render_status_bar(app: &App, area: Rect, frame: &mut Frame, sideba
         )],
     };
 
-    let project_hint = if app.projects.projection.sidebar_visible {
-        let name = app
-            .projects
-            .projection
-            .entry(app.projects.projection.selected)
-            .map_or("Default", |e| e.name.as_str());
-        format!(" · {name} · ctrl-p projects ")
-    } else {
-        " · ctrl-p new project ".into()
-    };
-    spans.push(Span::styled(
-        project_hint,
-        Style::default().fg(Color::DarkGray),
-    ));
+    if matches!(tab.execution_phase, ExecutionPhase::Idle) {
+        let project_hint = if app.projects.projection.sidebar_visible {
+            " · ctrl-p projects "
+        } else {
+            " · ctrl-p new project "
+        };
+        spans.push(Span::styled(
+            project_hint,
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
 
     // A live workflow always has the Workflow Overview on screen, so advertise
     // the Ctrl-O min/max in whichever direction it can currently go.

@@ -722,19 +722,6 @@ impl CommandLayerFactory {
             });
         }
         let credentials = credentials.credentials;
-        // A main step names its workflow step; an `on_failure`/merge-fix
-        // agent has none (its source carries no step), so it never keys a
-        // parallel slot.
-        let facts = crate::data::launch_metadata::LaunchFacts::agent(
-            runtime.step_agent.clone(),
-            runtime.step_model.clone(),
-        )
-        .on_runtime(self.engines.runtime.runtime_kind())
-        .via(run_opts.launch_mode);
-        let facts = match runtime.source.step_name.clone() {
-            Some(step_name) => facts.for_step(step_name),
-            None => facts,
-        };
         // Buffered, then replayed under one lock, so parallel steps' output
         // is never blocked behind this step's build.
         let mut workspace = WorkflowWorkspace {
@@ -769,7 +756,7 @@ impl CommandLayerFactory {
                 credentials,
                 policy,
                 step: Some(step.name.clone()),
-                facts,
+                window_step: runtime.source.step_name.clone(),
                 squad: self.squad_identity.clone(),
                 host_settings: self.host_settings.clone(),
                 recovery: crate::command::launch::RecoveryContext::workflow(

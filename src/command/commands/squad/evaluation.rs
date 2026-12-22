@@ -1029,12 +1029,7 @@ impl LocalTaskEvaluator {
                 crate::command::launch::BuildRequest {
                     agent: agent.clone(),
                     definition: leader_definition.clone(),
-                    facts: crate::data::launch_metadata::LaunchFacts::agent(
-                        agent.clone(),
-                        run_options.model.clone(),
-                    )
-                    .on_runtime(self.engines.runtime.runtime_kind())
-                    .via(run_options.launch_mode),
+                    window_step: Some(label.clone()),
                     run_opts: run_options,
                     session: session.clone(),
                     launch_engine: launch_engine.clone(),
