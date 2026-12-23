@@ -310,6 +310,9 @@ pub fn render_frame(app: &mut App, frame: &mut Frame) {
         sidebar::render_git_sidebar(frame, sidebar_area, &summary);
     }
 
+    if let Some(editor) = app.task_editor() {
+        squad::task_editor::render(editor, area, frame);
+    }
     projects::render_modal(app, area, frame);
     // Active dialog (rendered on top of everything).
     if let Some(dialog) = &app.active_dialog {

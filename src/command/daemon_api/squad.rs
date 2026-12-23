@@ -221,56 +221,7 @@ pub async fn env_clear(api: &DaemonApi) -> Result<bool, CommandError> {
 }
 
 /// Wire projection while the scheduler retains seconds internally.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskResponse(pub Task);
-impl Serialize for TaskResponse {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut value = serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)?;
-        let o = value.as_object_mut().expect("task object");
-        let secs = o.remove("interval_secs").expect("interval");
-        o.insert(
-            "interval_ms".into(),
-            serde_json::json!(secs.as_u64().unwrap() * 1000),
-        );
-        for key in [
-            "created_at",
-            "updated_at",
-            "backoff_until",
-            "last_run_at",
-            "trigger_requested_at",
-        ] {
-            if let Some(raw) = o.get(key).and_then(|v| v.as_str()) {
-                let at = chrono::DateTime::parse_from_rfc3339(raw)
-                    .map_err(serde::ser::Error::custom)?
-                    .with_timezone(&chrono::Utc);
-                o.insert(
-                    key.into(),
-                    serde_json::json!(crate::data::wire::format_timestamp(at)),
-                );
-            }
-        }
-        value.serialize(s)
-    }
-}
-impl<'de> Deserialize<'de> for TaskResponse {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let mut value = serde_json::Value::deserialize(d)?;
-        let ms = value
-            .as_object_mut()
-            .and_then(|o| o.remove("interval_ms"))
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| serde::de::Error::custom("missing interval_ms"))?;
-        if ms % 1000 != 0 {
-            return Err(serde::de::Error::custom(
-                "interval_ms must be a multiple of 1000 milliseconds (the scheduler interval has one-second granularity)",
-            ));
-        }
-        value["interval_secs"] = serde_json::json!(ms / 1000);
-        serde_json::from_value(value)
-            .map(Self)
-            .map_err(serde::de::Error::custom)
-    }
-}
+pub use crate::data::fs::task_store::TaskResponse;
 
 /// Treat every HTTP policy as remote input regardless of the source tags it carries.
 /// Credential commands are operator config; clients select allowed sources, never install argv.
@@ -376,15 +327,7 @@ impl<'de> Deserialize<'de> for RunResponse {
 }
 
 /// CLI outcomes and HTTP resources share the same wire projection.
-pub mod task_wire {
-    use super::*;
-    pub fn serialize<S: serde::Serializer>(task: &Task, s: S) -> Result<S::Ok, S::Error> {
-        TaskResponse(task.clone()).serialize(s)
-    }
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Task, D::Error> {
-        TaskResponse::deserialize(d).map(|v| v.0)
-    }
-}
+pub use crate::data::fs::task_store::task_wire;
 pub fn task_list_wire<S: serde::Serializer>(tasks: &[Task], s: S) -> Result<S::Ok, S::Error> {
     crate::data::wire::List {
         items: tasks.iter().cloned().map(TaskResponse).collect::<Vec<_>>(),
@@ -405,4 +348,70 @@ pub mod run_list_wire {
         crate::data::wire::List::<RunResponse>::deserialize(d)
             .map(|v| v.items.into_iter().map(|v| v.0).collect())
     }
+}
+
+use crate::data::squad_task_editor::*;
+
+#[derive(Debug, Deserialize)]
+pub struct TaskEditorOpenRequest {
+    pub target: TaskEditorTarget,
+}
+
+pub async fn task_editor_open(
+    api: &DaemonApi,
+    request: TaskEditorOpenRequest,
+) -> Result<TaskEditorBaseline, SquadError> {
+    Ok(gateway(api).editor_open(&request.target).await?)
+}
+
+fn editor_policy_issue(
+    api: &DaemonApi,
+    request: &mut TaskEditorCandidate,
+) -> Option<TaskEditorIssue> {
+    if let Change::Set(policy) = &mut request.prerequisites {
+        if let Err(error) = admit_policy(api, policy) {
+            return Some(TaskEditorIssue {
+                code: TaskEditorIssueCode::Invalid,
+                field: TaskEditorField::Prerequisites,
+                message: error.to_string(),
+            });
+        }
+    }
+    None
+}
+
+pub async fn task_editor_preview(
+    api: &DaemonApi,
+    mut request: TaskEditorCandidate,
+) -> Result<TaskEditorPreview, SquadError> {
+    let policy_issue = editor_policy_issue(api, &mut request);
+    let mut preview = gateway(api).editor_preview(&request).await?;
+    if let Some(issue) = policy_issue {
+        preview.issues.push(issue);
+        preview.ok = false;
+    }
+    Ok(preview)
+}
+
+pub async fn task_editor_save(
+    api: &DaemonApi,
+    mut request: TaskEditorSave,
+) -> Result<TaskSaveOutcome, SquadError> {
+    let _mutation = api.squad_mutation.lock().await;
+    if let Some(issue) = editor_policy_issue(api, &mut request.candidate) {
+        return Ok(TaskSaveOutcome::Refused {
+            issues: vec![issue],
+        });
+    }
+    Ok(gateway(api).editor_save(&request).await?)
+}
+
+pub async fn task_editor_reconcile(
+    api: &DaemonApi,
+    request: TaskSaveProbe,
+) -> Result<TaskSaveReconciliation, SquadError> {
+    // Wait behind a save that is still queued after its client gave up, so
+    // "not applied" is never answered for a save that commits afterwards.
+    let _mutation = api.squad_mutation.lock().await;
+    Ok(gateway(api).editor_reconcile(&request).await?)
 }

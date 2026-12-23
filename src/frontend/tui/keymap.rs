@@ -61,10 +61,10 @@ pub enum Action {
     SquadShowDetail,
     /// h — open the run-history modal for the selected row.
     SquadShowHistory,
-    /// n — create a task (drives the Layer-2 interview dialog chain).
+    /// n — create a task in the sectioned task editor.
     SquadNew,
-    /// e — edit the selected task (WI 0110), through the same interview
-    /// dialog chain, prefilled with the task as it stands.
+    /// e — edit the selected task (WI 0110), in the same editor opened on
+    /// the task as it stands.
     SquadEdit,
     /// p — pause the selected task.
     SquadPause,

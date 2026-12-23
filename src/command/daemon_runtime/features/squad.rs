@@ -157,6 +157,12 @@ impl DaemonFeature for SquadFeature {
                 runtime: core.runtime().runtime_name().to_string(),
             });
         }
+        {
+            let _guard = self.store.definition_guard();
+            if let Err(error) = self.store.recover_definition_saves(&self.paths) {
+                tracing::warn!(%error, "squad: task definition recovery incomplete");
+            }
+        }
         core.task_store()
             .reconcile_orphaned_runs(chrono::Utc::now())?;
         let mut initialized = self.initialized.lock().await;

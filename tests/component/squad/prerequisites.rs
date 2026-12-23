@@ -1272,6 +1272,7 @@ abort_on_failure = false
             Arc::new(WorkflowFrontends { bus: bus.clone() }),
         );
         let mut request = EvaluationRequest {
+            task_config: Box::default(),
             cancel: tokio_util::sync::CancellationToken::new(),
             task: task(&format!("task-{index}"), &root, MountScope::Directory),
             run_id: awman::data::ids::RunId::new(),

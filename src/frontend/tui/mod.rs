@@ -58,6 +58,7 @@ mod region_scroll;
 pub mod queue;
 pub mod remote_tab;
 pub mod render;
+pub mod sectioned_editor;
 pub mod squad_poll;
 pub mod squad_project;
 /// The dashboard's task-grid state. Lives beside the tab views but belongs
@@ -198,7 +199,7 @@ async fn run_tui(
                 )
             }
             Chosen::Remote(backend) => {
-                // Task interviews use the ordinary command frontend. Their local
+                // The task editor's command uses the ordinary command frontend. Its local
                 // dashboard session must not create an API tab in this TUI's
                 // ordinary daemon instance.
                 let session_manager = Arc::new(SessionManager::in_memory(session.env().clone()));

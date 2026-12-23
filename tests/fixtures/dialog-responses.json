@@ -101,5 +101,6 @@
   {
     "kind": "host_settings_exclusions",
     "value": "Add"
-  }
+  },
+  {"kind": "squad_task_editor", "value": {"action": "close"}}
 ]

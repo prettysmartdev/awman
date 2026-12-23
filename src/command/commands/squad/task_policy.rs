@@ -196,6 +196,17 @@ pub fn collect_task_prerequisites(
     env: Option<EnvSnapshot>,
     frontend: &mut dyn WorkflowPrerequisiteFrontend,
 ) -> Result<Option<PrerequisitePolicy>, CommandError> {
+    collect_task_prerequisites_with_persistence(engines, frontend_kind, plan, env, frontend, true)
+}
+
+pub(super) fn collect_task_prerequisites_with_persistence(
+    engines: &Engines,
+    frontend_kind: FrontendKind,
+    plan: &TaskPrerequisitePlan,
+    env: Option<EnvSnapshot>,
+    frontend: &mut dyn WorkflowPrerequisiteFrontend,
+    persist_repo_identity: bool,
+) -> Result<Option<PrerequisitePolicy>, CommandError> {
     if !frontend.can_ask_prerequisites() {
         return Ok(None);
     }
@@ -209,9 +220,20 @@ pub fn collect_task_prerequisites(
         None,
     );
     options.scope = plan.interview_scope();
+    options.persist_repo_identity = persist_repo_identity;
     let mut flow = WorkflowPrerequisiteFlow::new(engines, &session, options);
     let needs = WorkflowPrerequisites::assume_all();
-    let report = flow.preflight(&needs, true);
+    let mut report = flow.preflight(&needs, true);
+    if !persist_repo_identity {
+        for check in &mut report.checks {
+            check.remediations.retain(|remediation| {
+                !matches!(
+                    remediation,
+                    crate::data::workflow_prerequisites::Remediation::SetLocalIdentity { .. }
+                )
+            });
+        }
+    }
     let redaction = crate::engine::auth::redaction::RedactionSet::new();
     let outcome = flow.resolve(report, &redaction, frontend)?;
     Ok(Some(task_policy_from_outcome(&outcome, frontend)))
@@ -285,6 +307,19 @@ pub fn edit_task_policy(
 ) -> PrerequisitePolicy {
     current.edited_task(edit)
 }
+
+/// A whole prerequisite review replaces every stored credential decision.
+/// Unlike a flag edit, it also decides the token command: a stored one must
+/// neither survive another choice nor hide a newly chosen one.
+pub(super) fn reviewed_task_policy(
+    current: &PrerequisitePolicy,
+    review: &PrerequisitePolicy,
+) -> PrerequisitePolicy {
+    let mut merged = current.edited_task(review);
+    merged.github_token.acquire = review.github_token.acquire.clone();
+    merged
+}
+
 /// Recheck remotely stored decisions against the operator's current ceiling.
 pub fn check_task_widening(
     task: &PrerequisitePolicy,
@@ -318,4 +353,37 @@ pub fn check_task_widening(
         });
     }
     check_flag_widening(FrontendKind::SQUAD_LOCAL, &flags, global)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::config::workflows::{AcquirePolicy, AcquireRefresh, UnresolvedMode};
+
+    #[test]
+    fn a_review_replaces_the_stored_token_source_and_keeps_other_settings() {
+        let mut by_command = PrerequisitePolicy::default();
+        by_command.git_identity.source = PolicySource::Task;
+        by_command.ssh.source = PolicySource::Task;
+        by_command.github_token.source = PolicySource::Task;
+        by_command.github_token.use_ = CredentialUse::Allow;
+        by_command.github_token.env_vars.clear();
+        by_command.github_token.acquire = Some(AcquirePolicy {
+            argv: vec!["print-token".into()],
+            timeout_secs: 5,
+            refresh: AcquireRefresh::Start,
+            scope: AcquireScope::Global,
+            sha256: "digest".into(),
+        });
+        let mut by_env = by_command.clone();
+        by_env.github_token.acquire = None;
+        by_env.github_token.env_vars = vec!["GH_TOKEN".into()];
+        by_env.unresolved = Some(UnresolvedMode::Fail);
+
+        let to_command = reviewed_task_policy(&by_env, &by_command);
+        assert_eq!(to_command.github_token, by_command.github_token);
+        assert_eq!(to_command.unresolved, by_env.unresolved);
+        let to_env = reviewed_task_policy(&by_command, &by_env);
+        assert_eq!(to_env.github_token, by_env.github_token);
+    }
 }

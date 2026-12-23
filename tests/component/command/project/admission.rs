@@ -1028,6 +1028,7 @@ async fn squad_custom_leader_uses_the_target_admitted_project_view() {
         .1,
     );
     let request = EvaluationRequest {
+        task_config: Box::new(task_seed.effective_config().layers().task.clone().unwrap()),
         cancel: tokio_util::sync::CancellationToken::new(),
         task,
         run_id: RunId::new(),

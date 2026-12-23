@@ -123,3 +123,5 @@ pub mod skill_warning;
 
 pub mod host_settings_recovery;
 pub mod host_settings_report;
+
+pub mod squad_task_editor;

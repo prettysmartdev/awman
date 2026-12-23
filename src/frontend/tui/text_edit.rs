@@ -12,6 +12,8 @@ pub struct TextEdit {
     pub multiline: bool,
     /// Published by the renderer, which knows the actual inner field width.
     wrap_width: Cell<usize>,
+    /// Visible wrapped rows in the last textarea frame.
+    page_rows: Cell<usize>,
     preferred_column: Option<usize>,
 }
 impl TextEdit {
@@ -21,6 +23,7 @@ impl TextEdit {
             cursor: 0,
             multiline,
             wrap_width: Cell::new(usize::MAX),
+            page_rows: Cell::new(11),
             preferred_column: None,
         }
     }
@@ -35,6 +38,12 @@ impl TextEdit {
         self.preferred_column = None;
         self.text.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
+    }
+
+    pub fn insert_text(&mut self, text: &str) {
+        self.preferred_column = None;
+        self.text.insert_str(self.cursor, text);
+        self.cursor += text.len();
     }
 
     pub fn insert_newline(&mut self) {
@@ -113,6 +122,15 @@ impl TextEdit {
         WrappedText::new(&self.text, width.max(1))
     }
 
+    pub(super) fn set_page_rows(&self, rows: usize) {
+        self.page_rows.set(rows.max(1));
+    }
+
+    pub(super) fn move_page(&mut self, down: bool) {
+        let rows = self.page_rows.get().saturating_sub(1).max(1) as i32;
+        self.move_vertical(if down { rows } else { -rows });
+    }
+
     /// Move by displayed rows, retaining the desired column across short rows.
     pub(super) fn move_vertical(&mut self, direction: i32) {
         if !self.multiline {
@@ -146,27 +164,21 @@ impl TextEdit {
     }
 
     fn word_boundary_left(&self) -> usize {
-        let bytes = self.text.as_bytes();
-        let mut pos = self.cursor;
-        while pos > 0 && bytes[pos - 1] == b' ' {
-            pos -= 1;
-        }
-        while pos > 0 && bytes[pos - 1] != b' ' {
-            pos -= 1;
-        }
-        pos
+        self.text[..self.cursor]
+            .trim_end_matches(char::is_whitespace)
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace())
+            .map_or(0, |(index, ch)| index + ch.len_utf8())
     }
 
     fn word_boundary_right(&self) -> usize {
-        let bytes = self.text.as_bytes();
-        let mut pos = self.cursor;
-        while pos < bytes.len() && bytes[pos] != b' ' {
-            pos += 1;
-        }
-        while pos < bytes.len() && bytes[pos] == b' ' {
-            pos += 1;
-        }
-        pos
+        let suffix = &self.text[self.cursor..];
+        let space = suffix.find(char::is_whitespace).unwrap_or(suffix.len());
+        self.text.len()
+            - suffix[space..]
+                .trim_start_matches(char::is_whitespace)
+                .len()
     }
 }
 
@@ -240,5 +252,36 @@ mod tests {
         editor.wrapped(1);
         editor.move_vertical(-1);
         assert_eq!(editor.cursor, 0);
+    }
+
+    #[test]
+    fn word_navigation_respects_newlines_and_unicode_whitespace() {
+        let mut editor = TextEdit::new(true);
+        editor.set_text("α\u{2003}β\n日本");
+        editor.move_word_left();
+        assert_eq!(&editor.text[editor.cursor..], "日本");
+        editor.move_word_left();
+        assert_eq!(&editor.text[editor.cursor..], "β\n日本");
+        editor.move_word_right();
+        assert_eq!(&editor.text[editor.cursor..], "日本");
+        editor.backspace_word();
+        assert_eq!(editor.text, "α\u{2003}日本");
+        assert_eq!(&editor.text[editor.cursor..], "日本");
+    }
+
+    #[test]
+    fn page_navigation_uses_the_current_visible_wrapped_rows() {
+        let mut editor = TextEdit::new(true);
+        editor.set_text("0\n1\n2\n3\n4\n5\n6");
+        editor.wrapped(20);
+        editor.move_home();
+        editor.set_page_rows(3);
+        editor.move_page(true);
+        assert_eq!(&editor.text[editor.cursor..], "2\n3\n4\n5\n6");
+        editor.set_page_rows(5);
+        editor.move_page(true);
+        assert_eq!(&editor.text[editor.cursor..], "6");
+        editor.move_page(false);
+        assert_eq!(&editor.text[editor.cursor..], "2\n3\n4\n5\n6");
     }
 }

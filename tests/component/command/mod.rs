@@ -43,3 +43,4 @@ mod credential_rotation;
 pub(crate) mod project;
 
 mod attach_metadata;
+mod squad_editor;

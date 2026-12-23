@@ -267,7 +267,11 @@ fn main_loop(
                 Event::Resize(cols, rows) => {
                     handle_resize(app, cols, rows);
                 }
-                Event::Paste(_) | Event::FocusLost => app.projects.cancel_cycle(),
+                Event::Paste(text) => {
+                    app.projects.cancel_cycle();
+                    app.paste_task_editor(&text);
+                }
+                Event::FocusLost => app.projects.cancel_cycle(),
                 _ => {}
             }
         }

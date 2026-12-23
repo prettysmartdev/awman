@@ -340,6 +340,16 @@ repository mounts plus the `/awman/project` setup mount, and the explicit refusa
 on a runtime without that capability) belongs to the existing `boundary` and
 `guest` directories and requests the matching capability; it adds no tier.
 
+The Squad task editor (WI 0150) follows the same rule. Pure candidate,
+revision and diff tests are inline and listed in `unit-awman`; task-store
+journal and recovery tests are inline in `component-core-internals`; gateway
+journeys are `squad::task_editor::` (`component-squad`); the command loop is
+`command::` and `command::daemon::` (`component-command`,
+`component-command-daemon`); the dispatched TUI journey and its real-terminal
+smoke are `frontend::` (`component-frontend`). A save interrupted between the
+task file and the row is tested by fault injection in the store and by
+starting the daemon over a leftover journal entry, never by timing.
+
 Project workflow regression registration:
 
 | Contract | Existing suite / selection |

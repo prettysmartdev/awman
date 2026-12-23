@@ -308,3 +308,79 @@ async fn the_frontend_socket_refuses_retired_web_hellos_and_admits_legacy_thin_c
     server.shutdown().await;
     sandbox.finish();
 }
+
+/// The editor answers with the operator's own configuration, so it is
+/// owner-only like `/v1/config`, while the task resources stay served. Its
+/// reconcile waits behind a save that was queued first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn squad_task_editor_is_owner_only_and_reconcile_waits_for_a_queued_save() {
+    use awman::command::daemon_api::squad;
+    use awman::data::squad_task_editor::*;
+    let sandbox = support::sandbox(
+        "daemon::api::squad_task_editor_is_owner_only_and_reconcile_waits_for_a_queued_save",
+    );
+    let server = Api::with_config(
+        &sandbox,
+        serde_json::json!({"overlays":["env(OPERATOR_ONLY)"],
+            "daemon":{"features":{"squad":{"enabled":true}},
+            "network":{"listeners":{"component":{"features":["engine","squad"]}}}}}),
+    )
+    .await;
+    let created = keys::keys_create(&server.api, "squad").unwrap();
+    sandbox.redact(&created.key);
+    let (code, tasks) = server.get("/v1/squad/tasks", Some(&created.key)).await;
+    assert_eq!(code, 200, "{tasks}");
+    for step in ["open", "preview", "save", "reconcile"] {
+        let (code, body) = server
+            .request(
+                "POST",
+                &format!("/v1/squad/task-editor/{step}"),
+                Some(&created.key),
+                None,
+                Some(serde_json::json!({"target":{"kind":"new"}})),
+            )
+            .await;
+        assert_eq!(code, 404, "{step}: {body}");
+    }
+
+    let api = &server.api;
+    let baseline = squad::task_editor_open(
+        api,
+        squad::TaskEditorOpenRequest {
+            target: TaskEditorTarget::New,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(baseline.inherited_overlays, ["env(OPERATOR_ONLY)"]);
+    let draft = |name: &str| {
+        let mut candidate = candidate_from_baseline(&baseline);
+        candidate.create.as_mut().unwrap().name = name.into();
+        candidate.description = Change::Set("queued".into());
+        TaskEditorSave {
+            save_id: TaskSaveId::new(),
+            candidate,
+        }
+    };
+    // `join!` polls in order: the first save holds the mutation gate, the
+    // second queues behind it and the probe arrives last.
+    let (first, second) = (draft("first"), draft("second"));
+    let probe = TaskSaveProbe {
+        save_id: second.save_id.clone(),
+        target: TaskEditorTarget::New,
+    };
+    let (first, second, probed) = tokio::join!(
+        squad::task_editor_save(api, first),
+        squad::task_editor_save(api, second),
+        squad::task_editor_reconcile(api, probe),
+    );
+    assert!(matches!(first.unwrap(), TaskSaveOutcome::Saved { .. }));
+    assert!(matches!(second.unwrap(), TaskSaveOutcome::Saved { .. }));
+    let probed = probed.unwrap();
+    assert!(
+        matches!(&probed, TaskSaveReconciliation::Applied { task, .. } if task.name == "second"),
+        "{probed:?}"
+    );
+    server.shutdown().await;
+    sandbox.finish();
+}

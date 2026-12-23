@@ -632,7 +632,7 @@ code-keyed table to the relayed code and message.
   commits nothing. A text question prints its title once, its body, the
   default an empty line takes, and the CLI's own dismissal key; Layer 2 text
   names no key.
-- Init's Dockerfile question, `new spec`'s kind, the squad interview's
+- Init's Dockerfile question, `new spec`'s kind, the CLI squad interview's
   workspace, mount-scope and yes/no steps, `squad remove`'s directory
   question, `clean`'s confirmation and `ready`'s
   image-source questions are all such keyed prompts. Dismissing init's
@@ -1744,19 +1744,19 @@ singleton squad tab exists.
   There is no daemon-less Squad. Bare `awman squad` starts the daemon without
   asking and opens the TUI with Squad selected.
 - **The dashboard** is always Squad's first tab: the task grid, task detail,
-  run history, and task creation and editing through their existing entry
-  points. It cannot be closed. Every close route (the close-tab key, a close
+  run history, and task creation and editing in the task editor (see "Squad
+  task editor"). It cannot be closed. Every close route (the close-tab key, a close
   confirmation, `ui.request`, the tab API) refuses with the same Layer 2
   reason, "The Squad dashboard cannot be closed.", and changes nothing. The
   dashboard has no attach action, in the grid or the task detail, and no hint
   for one: a running task is reached by switching to its tab.
   The edit action supplies the selected task's immutable ID to the existing
   edit command. `squad edit` accepts a task name or full task ID. A removed
-  task ID fails before the interview, even if its name has been reused.
+  task ID fails before the editor opens, even if its name has been reused.
 - **Ctrl-T while Squad is selected** starts a new Squad task through the same
   catalogue action as the dashboard's `n` key
-  (`FrontendAction::NewSquadTask`); it never opens a directory-bound tab.
-  Whatever creation flow that action opens is the flow the user gets.
+  (`FrontendAction::NewSquadTask`); it never opens a directory-bound tab. It
+  opens the task editor.
 - **Task tabs.** Every running task run has its own tab after the dashboard,
   titled with the task name. The tab opens when the run's leader starts,
   without user action and without moving focus, including while another
@@ -1796,6 +1796,75 @@ singleton squad tab exists.
   tabs are shown as disconnected, never as live, with a notice that says so;
   the TUI reconnects in the background and restores current state. The user's
   other projects are unaffected.
+
+### Squad task editor
+
+Creating and editing a Squad task in the TUI use one sectioned editor in the
+dashboard tab. It opens from the dashboard's `n` (new) and `e` (edit) keys, `e`
+in the task detail, Ctrl-T while Squad is selected, and `squad add
+--interview` / `squad edit <task> --interview` typed in a TUI command box. All
+of them go through `FrontendAction::NewSquadTask` / `EditSquadTask`. The CLI
+keeps its sequential `--interview` and its scripted flags.
+
+- **Navigation.** An overview lists the sections; Enter opens one, Esc backs
+  out one level (input, then section, then overview, then close). Sections can
+  be opened in any order and revisited; no field forces another. The sections
+  are task details (name, description, interval), workspace (workspace and
+  mount scope), leader and agent pool, overlays, prerequisite policy, and
+  review and save.
+- **One draft.** The editor keeps one complete draft across sections,
+  previews, refusals and terminal resizes. Nothing is saved until Save in the
+  review. Leaving with unsaved changes asks whether to discard them or keep
+  editing.
+- **Rows and inspector.** A section is a list of fixed-height rows with a
+  separate inspector that shows the selected row's full value (long
+  descriptions, paths, list entries), its help and its problems. The list keeps
+  its selection and scroll position; ↑/↓, PageUp/PageDown and Home/End move in
+  it. On a narrow or short terminal the same content is shown as one scrolling
+  screen with the input on its own row. The description is edited as multiline
+  text; other inputs are single-line with the usual editing keys.
+- **Inherited and own values.** The leader agent, leader model and agent pool
+  show the task's own value separately from the value that applies without
+  one, and where that comes from. Each can be kept, set, or cleared back to the
+  inherited value. The pool is either inherited whole or the task's own list.
+  Overlays are an ordered list that can be added to, edited, removed from and
+  reordered; overlays the daemon adds to every run are listed read-only.
+  Changing one field never writes the others.
+- **Fields fixed at creation.** On an existing task, name, workspace and mount
+  scope are shown read-only with the reason: they are captured once and define
+  the task's identity and isolation. A new task chooses the default task
+  workspace or a custom folder or repository, and the mount scope for a custom
+  repository root. A custom workspace that is a parent of the current
+  directory, or that is not a repository root, needs an explicit confirmation
+  in the editor before the task can be saved; changing the path asks again.
+- **Prerequisites.** The section shows the stored decisions and offers to
+  decide them through the workflow prerequisite questions. Esc during a
+  draft's questions returns to the editor and keeps its previous policy. A
+  new task whose prerequisites were never decided is saved with none, and
+  unattended runs then deny credentials.
+- **Review and save.** The review shows Layer 2's validation of the whole
+  draft: problems by field, every pending change, and for a new task the
+  workspace and scope that will be captured. Save is offered only for a changed
+  draft that validated. It commits the task and its agent pool together or not
+  at all.
+- **Refusals.** Invalid input, a refused save and a daemon or connection
+  failure keep the draft and say what to fix. If the TUI's primary engine
+  fails while an editor has unsaved changes, the fatal acknowledgement waits
+  until the editor is closed. If the task's definition changed
+  elsewhere, nothing is overwritten: the editor loads the latest version, keeps
+  the draft, and offers Save again only after the user reviews the draft
+  against it. If the task was removed, the editor says so and never recreates
+  it. Pausing, resuming, triggering or running the task is not a conflict.
+- **Uncertain saves.** When the answer to a save is lost, the editor reports
+  the result as unknown, not as saved, checks what the daemon recorded, and
+  then shows either the saved task or the kept draft. While the command can
+  reconcile the save, the draft is locked until the outcome is known. If a
+  create command itself ends with an unknown save outcome, the draft remains
+  readable and cannot be submitted through a new conversation that lacks
+  the original save receipt. The user can check the dashboard before
+  starting another task.
+- **Running tasks.** Saving changes what later evaluations and runs use. A run
+  in progress, its tab and its terminals are not changed.
 
 ### Attaching to a running workflow
 

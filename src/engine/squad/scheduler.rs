@@ -339,14 +339,10 @@ impl SquadScheduler {
     /// is why the dynamic-workflow and concurrency keys are `live`.
     fn resolve_squad_config(
         &self,
-        task: Option<&str>,
+        task_file: Option<ConfigFile>,
     ) -> Result<crate::data::config::SquadConfig, crate::data::error::DataError> {
         use crate::data::config::{ConfigLayers, EffectiveConfig, FlagConfig};
         let global = self.load_global_config()?;
-        let task_file = match task {
-            Some(name) => crate::data::config::squad::load_task_file(&self.paths, name)?,
-            None => None,
-        };
         let env_layer = crate::data::config::effective::env_overrides(&self.env, &[&global])?;
         let layers = ConfigLayers {
             project: None,
@@ -461,6 +457,24 @@ impl SquadScheduler {
             // task is excluded from the very next tick's SQL selection by
             // its own `running` row. Opening it inside the task would let a
             // queued evaluation be selected a second time.
+            let (task, effective) = {
+                let _guard = self.store.definition_guard();
+                let recovery = self.store.recover_saves_for(&self.paths, Some(&task.name));
+                let task = match self.store.get_by_id(&task.id) {
+                    Ok(Some(task)) => task,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::warn!(task = %task.name, %error, "squad: failed to refresh task");
+                        continue;
+                    }
+                };
+                let effective = recovery.and_then(|_| {
+                    let file = crate::data::config::squad::load_task_file(&self.paths, &task.name)?;
+                    let effective = self.resolve_squad_config(file.clone())?;
+                    Ok((effective, file.unwrap_or_default()))
+                });
+                (task, effective)
+            };
             let started_at = self.clock.now_utc();
             let task_dir = match self.paths.task_dir(&task.name) {
                 Ok(dir) => dir,
@@ -549,7 +563,7 @@ impl SquadScheduler {
             // task file fails that task's run with a named error rather than
             // being ignored — it is scoped to one task, so one run can say what
             // is wrong with it.
-            let effective = match self.resolve_squad_config(Some(&task.name)) {
+            let (effective, task_config) = match effective {
                 Ok(effective) => effective,
                 Err(error) => {
                     let detail = RunDetail {
@@ -607,6 +621,7 @@ impl SquadScheduler {
                     status,
                     failures,
                     task,
+                    task_config: Box::new(task_config),
                     task_dir,
                     run_log_dir,
                     run_id,
@@ -729,6 +744,7 @@ struct EvaluateArgs {
     status: Arc<Mutex<SchedulerStatus>>,
     failures: Arc<Mutex<HashMap<String, u32>>>,
     task: Task,
+    task_config: Box<ConfigFile>,
     task_dir: std::path::PathBuf,
     run_log_dir: std::path::PathBuf,
     /// The `running` row the tick already committed for this evaluation.
@@ -753,6 +769,7 @@ async fn evaluate_task(args: EvaluateArgs) {
         status,
         failures,
         task,
+        task_config,
         task_dir,
         run_log_dir,
         run_id,
@@ -773,6 +790,7 @@ async fn evaluate_task(args: EvaluateArgs) {
 
     let mut evaluation = evaluator.evaluate(EvaluationRequest {
         task: task.clone(),
+        task_config,
         run_id: run_id.clone(),
         task_dir,
         run_log_dir: run_log_dir.clone(),

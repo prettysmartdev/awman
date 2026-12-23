@@ -34,7 +34,7 @@ pub(super) mod tab;
 /// different things in a dialog, in a maximised container, and in the command
 /// box.
 pub(super) fn focus_context(app: &App) -> FocusContext {
-    if app.active_dialog.is_some() {
+    if app.active_dialog.is_some() || app.task_editor().is_some() {
         FocusContext::Dialog
     } else if app.active_tab().container_overlay_active()
         && matches!(
@@ -241,7 +241,7 @@ pub(super) fn handle_key_event(app: &mut App, key: crossterm::event::KeyEvent) {
     if crate::frontend::tui::viewer::intercept_viewer_detach(app, key) {
         return;
     }
-    if app.intercept_project_key(key) {
+    if app.intercept_task_editor_key(key) || app.intercept_project_key(key) {
         return;
     }
     if crate::frontend::tui::viewer::intercept_read_only_workflow_keys(app, key) {

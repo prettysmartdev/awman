@@ -8,6 +8,7 @@ pub(crate) mod config_edit;
 pub(crate) mod host_settings;
 pub(crate) mod project_editor;
 pub(crate) mod project_wizard;
+pub mod squad_task_editor;
 pub use crate::data::config::show::{ConfigShowRejectedEdit, ConfigShowRow};
 pub use crate::data::dialog::*;
 
