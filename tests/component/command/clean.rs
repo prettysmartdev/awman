@@ -903,6 +903,7 @@ fn clean_flags_are_local_and_runtime_selection_does_not_gate_inventory() {
         );
     }
     let w = world!("clean_flags_are_local_and_runtime_selection_does_not_gate_inventory");
+    w.populate_docker();
     let backup = w.backup();
     let state = w.s.work().join("unused-state");
     for kind in ["apple", "builtin"] {

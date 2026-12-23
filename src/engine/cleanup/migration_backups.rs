@@ -57,6 +57,24 @@ impl CleanupSource for MigrationBackupCleanup {
     }
 
     fn inventory(&self, request: &CleanupRequest) -> Inventory {
+        // Windows can report NotFound for root/child when root is a file.
+        // Check the root itself so that corruption is not mistaken for an
+        // available, empty store.
+        match std::fs::symlink_metadata(&self.root) {
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                return Inventory::unavailable(
+                    self.store.clone(),
+                    "the migration backup root is not a plain directory",
+                );
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Inventory::unavailable(
+                    self.store.clone(),
+                    format!("cannot inspect the migration backup root: {e}"),
+                );
+            }
+            _ => {}
+        }
         let mut candidates = Vec::new();
         for name in FILENAMES {
             let meta = match std::fs::symlink_metadata(self.root.join(name)) {

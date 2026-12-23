@@ -27,6 +27,7 @@ macro_rules! sandbox {
 
 struct Fixture<'a> {
     repo: Repo<'a>,
+    root: PathBuf,
     inputs: RootInputs,
     source: WorktreeCleanup,
 }
@@ -37,10 +38,14 @@ impl<'a> Fixture<'a> {
             .file("a", "a")
             .file(".gitignore", "target/\n")
             .init();
-        let inputs = inputs(s, Some(repo.path()));
+        // Allocation keys require the canonical root, including the Windows
+        // extended-length prefix returned by canonicalize.
+        let root = repo.path().canonicalize().unwrap();
+        let inputs = inputs(s, Some(&root));
         let source = WorktreeCleanup::with_inputs(inputs.clone()).unwrap();
         Self {
             repo,
+            root,
             inputs,
             source,
         }
@@ -50,7 +55,7 @@ impl<'a> Fixture<'a> {
     fn worktree(&self, name: &str) -> PathBuf {
         let path = WorktreePaths::from_env(&self.inputs.env)
             .unwrap()
-            .named(self.repo.path(), name);
+            .named(&self.root, name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let branch = format!("awman/{name}");
         self.repo.git(&[
@@ -63,7 +68,7 @@ impl<'a> Fixture<'a> {
         ]);
         CheckoutAllocationStore::from_env(&self.inputs.env)
             .unwrap()
-            .save(&allocation(self.repo.path(), &path, &branch))
+            .save(&allocation(&self.root, &path, &branch))
             .unwrap();
         path
     }
@@ -172,8 +177,8 @@ fn an_orphan_with_work_that_is_nowhere_else_is_retained() {
     CheckoutAllocationStore::from_env(&f.inputs.env)
         .unwrap()
         .remove(
-            f.repo.path(),
-            &allocation(f.repo.path(), &unknown, "awman/unknown").owner,
+            &f.root,
+            &allocation(&f.root, &unknown, "awman/unknown").owner,
         )
         .unwrap();
     for path in [&dirty, &untracked, &unpushed, &detached, &unknown] {
@@ -304,7 +309,7 @@ fn an_orphan_that_changed_after_review_is_retained() {
 
     let lock = CheckoutAllocationStore::from_env(&f.inputs.env)
         .unwrap()
-        .lock(f.repo.path())
+        .lock(&f.root)
         .unwrap();
     assert_kept(f.remove(&busy_c), RetainKind::LockBusy, "allocating");
     drop(lock);
@@ -352,7 +357,7 @@ fn a_recorded_incomplete_teardown_is_finished_later() {
     };
     mode(0o555);
     let teardown = GitEngine::with_env(f.inputs.env.clone())
-        .teardown_worktree(f.repo.path(), &path, TeardownMode::Discard, None)
+        .teardown_worktree(&f.root, &path, TeardownMode::Discard, None)
         .unwrap();
     mode(0o755);
     assert!(!teardown.is_complete());
