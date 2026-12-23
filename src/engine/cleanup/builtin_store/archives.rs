@@ -337,6 +337,9 @@ pub(super) fn remove(
                         | confined::ConfinedRemoval::AlreadyAbsent,
                     ) => {}
                     Ok(confined::ConfinedRemoval::Changed { reason }) => return failed(reason),
+                    Ok(confined::ConfinedRemoval::Unsupported) => {
+                        return failed(confined::UNSUPPORTED_REMOVAL)
+                    }
                     Err(e) => return failed(e),
                 }
             }
@@ -346,6 +349,9 @@ pub(super) fn remove(
             }
         }
         Ok(confined::ConfinedRemoval::AlreadyAbsent) => RemovalOutcome::AlreadyAbsent,
+        Ok(confined::ConfinedRemoval::Unsupported) => {
+            retained(RetainKind::Unsupported, confined::UNSUPPORTED_REMOVAL)
+        }
         Ok(confined::ConfinedRemoval::Changed { reason }) => retained(RetainKind::Changed, reason),
         Err(e) => failed(e),
     }

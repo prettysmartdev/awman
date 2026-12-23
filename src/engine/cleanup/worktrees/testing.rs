@@ -16,6 +16,8 @@ use crate::engine::cleanup::roots::{readers, RootInputs};
 use crate::engine::cleanup::{CleanupControl, CleanupRequest, CleanupSource};
 
 pub(crate) fn inputs(s: &TestSandbox, repo: Option<&Path>) -> RootInputs {
+    #[cfg(windows)]
+    crate::engine::git::transport::install_windows_spawn(awman_host_shims::spawn_git);
     let env: BTreeMap<String, String> = s
         .env()
         .iter()
@@ -30,6 +32,34 @@ pub(crate) fn inputs(s: &TestSandbox, repo: Option<&Path>) -> RootInputs {
         env: EnvSnapshot::from_full_env(env),
         invoking_repo: repo.map(Path::to_path_buf),
         builtin_state_dir: None,
+    }
+}
+
+/// Filesystem cleanup is offered only where removal can bind to the reviewed node.
+#[track_caller]
+pub(crate) fn assert_path_eligibility(candidate: &CleanupCandidate) {
+    if cfg!(unix) {
+        assert!(candidate.is_eligible(), "{candidate:#?}");
+    } else {
+        assert_retained(candidate, RetainKind::Unsupported, "identity-bound");
+    }
+}
+
+#[track_caller]
+pub(crate) fn assert_path_removal(outcome: RemovalOutcome, path: &Path) {
+    if cfg!(unix) {
+        assert!(
+            matches!(outcome, RemovalOutcome::Deleted { .. }),
+            "{outcome:?}"
+        );
+        assert!(!path.exists());
+    } else {
+        assert_kept(outcome, RetainKind::Unsupported, "identity-bound");
+        assert!(
+            path.exists(),
+            "unsupported removal changed {}",
+            path.display()
+        );
     }
 }
 

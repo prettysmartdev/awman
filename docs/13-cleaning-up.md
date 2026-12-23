@@ -91,6 +91,11 @@ Plain `awman clean`, with or without `--yes`, leaves the [squad environment save
 
 `awman clean` is not available through the HTTP API. It cleans the machine it runs on.
 
+On Windows, filesystem cleanup is currently unsupported: worktree leftovers,
+workflow state and context, ended API session data and migration backups are
+listed and kept. They are never included in the proposed deletion total.
+Runtime resources are assessed separately using each runtime's cleanup support.
+
 ## Results and exit status
 
 Before deleting each item, awman checks it again. An item that came into use or changed since the preview is kept, and one that is already gone is reported as `already absent`. A failure does not stop the remaining items. The results list each proposed item as `deleted`, `already absent`, `retained`, `skipped` or `failed`, followed by totals. Running `awman clean` again is safe.

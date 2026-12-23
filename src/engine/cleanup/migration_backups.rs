@@ -164,6 +164,10 @@ impl CleanupSource for MigrationBackupCleanup {
         match confined::remove(&candidate.identity, &mut request.control.data_check()) {
             Ok(ConfinedRemoval::Removed { .. }) => RemovalOutcome::Deleted { reclaimed: None },
             Ok(ConfinedRemoval::AlreadyAbsent) => RemovalOutcome::AlreadyAbsent,
+            Ok(ConfinedRemoval::Unsupported) => RemovalOutcome::Retained(Retention::new(
+                RetainKind::Unsupported,
+                confined::UNSUPPORTED_REMOVAL,
+            )),
             Ok(ConfinedRemoval::Changed { reason }) => {
                 RemovalOutcome::Retained(Retention::new(RetainKind::Changed, reason))
             }
@@ -180,7 +184,7 @@ mod tests {
 
     use super::*;
     use crate::engine::cleanup::worktrees::testing::{
-        assert_kept, assert_retained, inputs, request,
+        assert_kept, assert_path_eligibility, assert_path_removal, assert_retained, inputs, request,
     };
 
     #[test]
@@ -209,10 +213,11 @@ mod tests {
         assert_retained(&found[2], RetainKind::NotOwned, "not a regular file");
 
         assert!(found[0].bytes.reclaimable_bytes.is_some());
-        assert!(matches!(
+        assert_path_eligibility(&found[0]);
+        assert_path_removal(
             source.remove_by_identity(&found[0], &request(&inputs)),
-            RemovalOutcome::Deleted { .. }
-        ));
+            &root.join(FILENAMES[0]),
+        );
         let journal = source.paths.migration_journal_path();
         std::fs::write(&journal, "{}").unwrap();
         assert_kept(
@@ -227,7 +232,11 @@ mod tests {
         std::fs::rename(&other, root.join(FILENAMES[1])).unwrap();
         assert_kept(
             source.remove_by_identity(&found[1], &request(&inputs)),
-            RetainKind::Changed,
+            if cfg!(unix) {
+                RetainKind::Changed
+            } else {
+                RetainKind::Unsupported
+            },
             "",
         );
         assert!(root.join("awman.db").exists() && root.join(FILENAMES[1]).exists());

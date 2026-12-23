@@ -733,6 +733,15 @@ impl CleanupCandidate {
                 RetainKind::NotOwned,
                 "ownership is not proved; a name match alone is not proof",
             ),
+            Disposition::Eligible
+                if !super::confined::REMOVAL_SUPPORTED
+                    && matches!(identity, ResourceIdentity::ConfinedPath { .. }) =>
+            {
+                Disposition::retained(
+                    RetainKind::Unsupported,
+                    super::confined::UNSUPPORTED_REMOVAL,
+                )
+            }
             other => other,
         };
         Self {

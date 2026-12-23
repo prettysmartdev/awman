@@ -456,7 +456,9 @@ in `aspec/uxui/cli.md` ("Cleanup (`clean`)"). The layers divide the work:
   - *Confined removal.* `data::cleanup::confined` inspects and removes one
     reviewed path beneath an owned root through directory descriptors,
     without following links, rechecking the root's and the candidate's
-    identity at the mutation boundary.
+    identity at the mutation boundary. On platforms without that primitive
+    (currently Windows), filesystem candidates are retained as unsupported
+    in both the plan and the removal result; path-based deletion is not a fallback.
 - **Layer 1, `engine::cleanup`** holds the mechanics, one `CleanupSource`
   per store (builtin, Docker, Apple Containers, and the data-home sources for
   worktrees, workflow context and API session data). A source offers a

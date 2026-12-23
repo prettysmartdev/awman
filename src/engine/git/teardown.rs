@@ -237,6 +237,7 @@ impl Before {
             .and_then(|removal| match removal {
                 ConfinedRemoval::Removed { .. } | ConfinedRemoval::AlreadyAbsent => Ok(()),
                 ConfinedRemoval::Changed { reason } => Err(reason),
+                ConfinedRemoval::Unsupported => Err(confined::UNSUPPORTED_REMOVAL.into()),
             })
     }
 }

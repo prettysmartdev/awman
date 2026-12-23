@@ -376,6 +376,12 @@ fn remove(
                 RemovalOutcome::Deleted { reclaimed: None }
             }
             Ok(confined::ConfinedRemoval::AlreadyAbsent) => RemovalOutcome::AlreadyAbsent,
+            Ok(confined::ConfinedRemoval::Unsupported) => {
+                return Err(Retention::new(
+                    RetainKind::Unsupported,
+                    confined::UNSUPPORTED_REMOVAL,
+                ))
+            }
             Ok(confined::ConfinedRemoval::Changed { reason }) => {
                 return Err(Retention::new(RetainKind::Changed, reason))
             }

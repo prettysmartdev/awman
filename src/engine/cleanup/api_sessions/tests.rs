@@ -10,7 +10,8 @@ use super::*;
 use crate::data::command_status::CommandStatus;
 use crate::data::fs::DataPaths;
 use crate::engine::cleanup::worktrees::testing::{
-    assert_kept, assert_retained, candidate, inputs, request,
+    assert_kept, assert_path_eligibility, assert_path_removal, assert_retained, candidate, inputs,
+    request,
 };
 
 const AT: &str = "2026-01-01T00:00:00Z";
@@ -136,17 +137,14 @@ fn an_ended_session_is_removed_and_a_live_one_kept() {
     assert_kept(f.remove(&candidate), RetainKind::Referenced, "");
     for (id, payload) in [(&ended, &ended_payload), (&purged, &purged_payload)] {
         let candidate = f.candidate(id);
-        assert!(candidate.is_eligible(), "{candidate:#?}");
+        assert_path_eligibility(&candidate);
         assert!(payload.exists(), "inventory is read-only");
-        assert!(matches!(
-            f.remove(&candidate),
-            RemovalOutcome::Deleted { .. }
-        ));
-        assert!(!payload.exists());
-        assert!(matches!(
-            f.remove(&candidate),
-            RemovalOutcome::AlreadyAbsent
-        ));
+        assert_path_removal(f.remove(&candidate), payload);
+        if cfg!(unix) {
+            assert_eq!(f.remove(&candidate), RemovalOutcome::AlreadyAbsent);
+        } else {
+            assert_path_removal(f.remove(&candidate), payload);
+        }
     }
     assert!(live_payload.exists() && shared.exists());
     assert!(f.db.get_session(&ended).unwrap().is_some(), "the row stays");
@@ -159,7 +157,7 @@ fn work_attached_to_an_ended_session_keeps_its_payload() {
     let (id, command, payload) = f.session();
     f.close(&id);
     let reviewed = f.candidate(&id);
-    assert!(reviewed.is_eligible());
+    assert_path_eligibility(&reviewed);
     let stale = request(&f.inputs);
     let kept = |detail: &str| {
         assert!(!f.candidate(&id).is_eligible());
@@ -186,7 +184,7 @@ fn work_attached_to_an_ended_session_keeps_its_payload() {
     );
     kept("still attached");
     f.execution(&command, "ended", Some(r#"{"cleanup_status":"complete"}"#));
-    assert!(f.candidate(&id).is_eligible());
+    assert_path_eligibility(&f.candidate(&id));
 
     let sidecar = payload.join("commands/cmd/cleanup.json");
     std::fs::write(&sidecar, "{}").unwrap();
@@ -236,7 +234,7 @@ fn a_clone_with_unpublished_work_is_kept() {
         .init();
     assert_retained(&f.candidate(&id), RetainKind::UnpublishedWork, "no remote");
     clone.bare_remote("origin");
-    assert!(f.candidate(&id).is_eligible());
+    assert_path_eligibility(&f.candidate(&id));
     clone.write("b", "b").commit("local");
     clone.git(&["update-ref", "refs/remotes/removed/main", "HEAD"]);
     let candidate = f.candidate(&id);
@@ -299,7 +297,7 @@ fn missing_rows_and_changed_payloads_are_retained() {
     let (id, command, path) = f.session();
     f.close(&id);
     let reviewed = f.candidate(&id);
-    assert!(reviewed.is_eligible());
+    assert_path_eligibility(&reviewed);
     std::fs::write(path.join("new"), "new work").unwrap();
     assert_kept(f.remove(&reviewed), RetainKind::Changed, "changed");
     f.db.update_command_started(&command, AT).unwrap();
@@ -337,7 +335,7 @@ fn incomplete_command_snapshots_and_unknown_checkouts_keep_the_payload() {
     f.paths
         .write_command_workflow_state(&id, "cmd", &state)
         .unwrap();
-    assert!(f.candidate(&id).is_eligible());
+    assert_path_eligibility(&f.candidate(&id));
     std::fs::create_dir(payload.join("repo")).unwrap();
     std::fs::write(payload.join("repo/local.txt"), "local").unwrap();
     assert_retained(

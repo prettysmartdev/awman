@@ -70,17 +70,31 @@ fn removes_exactly_the_reviewed_tree() {
     let t = tree();
     std::fs::create_dir_all(t.root.join("sibling")).expect("mkdir");
     let identity = reviewed(&t.root, "candidate");
-    assert!(matches!(
-        remove(&identity, &mut ok).expect("remove"),
-        ConfinedRemoval::Removed { entries: 5 }
-    ));
-    assert!(!t.root.join("candidate").exists());
+    let outcome = remove(&identity, &mut ok).expect("remove");
+    if cfg!(unix) {
+        assert_eq!(outcome, ConfinedRemoval::Removed { entries: 5 });
+        assert!(!t.root.join("candidate").exists());
+    } else {
+        assert_eq!(outcome, ConfinedRemoval::Unsupported);
+        assert_eq!(
+            std::fs::read(t.root.join("candidate/a.txt")).unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            std::fs::read(t.root.join("candidate/nested/deeper/b.bin")).unwrap(),
+            vec![7u8; 9000]
+        );
+    }
     assert!(t.root.join("sibling").is_dir());
     assert!(t.outside.join("precious").is_file());
     // Removal is idempotent: a second run finds nothing and takes no credit.
     assert_eq!(
         remove(&identity, &mut ok).expect("remove"),
-        ConfinedRemoval::AlreadyAbsent
+        if cfg!(unix) {
+            ConfinedRemoval::AlreadyAbsent
+        } else {
+            ConfinedRemoval::Unsupported
+        }
     );
 }
 
@@ -88,10 +102,17 @@ fn removes_exactly_the_reviewed_tree() {
 fn a_single_file_is_removed_by_identity() {
     let t = tree();
     let identity = reviewed(&t.root, "candidate/a.txt");
-    assert!(matches!(
-        remove(&identity, &mut ok).expect("remove"),
-        ConfinedRemoval::Removed { entries: 1 }
-    ));
+    let outcome = remove(&identity, &mut ok).expect("remove");
+    if cfg!(unix) {
+        assert_eq!(outcome, ConfinedRemoval::Removed { entries: 1 });
+        assert!(!t.root.join("candidate/a.txt").exists());
+    } else {
+        assert_eq!(outcome, ConfinedRemoval::Unsupported);
+        assert_eq!(
+            std::fs::read(t.root.join("candidate/a.txt")).unwrap(),
+            b"hello"
+        );
+    }
     assert!(t.root.join("candidate/nested").is_dir());
 }
 
@@ -102,10 +123,12 @@ fn a_replacement_at_the_same_path_is_not_removed() {
     std::fs::rename(t.root.join("candidate"), t.root.join("moved")).expect("rename");
     std::fs::create_dir_all(t.root.join("candidate")).expect("mkdir");
     std::fs::write(t.root.join("candidate/new-work"), b"new").expect("write");
-    assert!(matches!(
-        remove(&identity, &mut ok).expect("remove"),
-        ConfinedRemoval::Changed { .. }
-    ));
+    let outcome = remove(&identity, &mut ok).expect("remove");
+    if cfg!(unix) {
+        assert!(matches!(outcome, ConfinedRemoval::Changed { .. }));
+    } else {
+        assert_eq!(outcome, ConfinedRemoval::Unsupported);
+    }
     assert!(t.root.join("candidate/new-work").is_file());
     assert!(t.root.join("moved/a.txt").is_file());
 }
@@ -118,8 +141,10 @@ fn a_path_without_a_reviewed_identity_is_not_removed() {
     let outcome = remove(&identity, &mut ok).expect("remove");
     if cfg!(unix) {
         assert!(matches!(outcome, ConfinedRemoval::Changed { .. }));
-        assert!(t.root.join("candidate/a.txt").is_file());
+    } else {
+        assert_eq!(outcome, ConfinedRemoval::Unsupported);
     }
+    assert!(t.root.join("candidate/a.txt").is_file());
 }
 
 #[test]
@@ -134,7 +159,7 @@ fn an_interrupted_removal_reports_an_error_and_can_be_rerun() {
     let mut calls = 0;
     let mut stop_midway = || {
         calls += 1;
-        if calls > 2 {
+        if !cfg!(unix) || calls > 2 {
             Err(DataError::Other("cancelled".into()))
         } else {
             Ok(())
@@ -143,11 +168,15 @@ fn an_interrupted_removal_reports_an_error_and_can_be_rerun() {
     assert!(remove(&identity, &mut stop_midway).is_err());
     // The directory itself survives, so its identity still matches and a
     // later run converges.
-    assert!(matches!(
-        remove(&identity, &mut ok).expect("rerun"),
-        ConfinedRemoval::Removed { .. }
-    ));
-    assert!(!t.root.join("candidate").exists());
+    let outcome = remove(&identity, &mut ok).expect("rerun");
+    if cfg!(unix) {
+        assert!(matches!(outcome, ConfinedRemoval::Removed { .. }));
+        assert!(!t.root.join("candidate").exists());
+    } else {
+        assert_eq!(calls, 1);
+        assert_eq!(outcome, ConfinedRemoval::Unsupported);
+        assert!(t.root.join("candidate/a.txt").is_file());
+    }
 }
 
 #[cfg(unix)]

@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use awman_test_support::fixtures::{Repo, RepoBuilder};
 use awman_test_support::{TestCase, TestSandbox};
 
-use super::testing::{assert_kept, assert_retained, candidate, inputs, request};
+use super::testing::{
+    assert_kept, assert_path_eligibility, assert_path_removal, assert_retained, candidate, inputs,
+    request,
+};
 use super::*;
 use crate::data::checkout_allocation::{
     AllocationOwner, AllocationOwnerKind, NameOrigin, CHECKOUT_ALLOCATION_SCHEMA,
@@ -75,7 +78,10 @@ impl<'a> Fixture<'a> {
     fn label(&self, path: &Path) -> String {
         let mut parts = path.iter().rev().map(|p| p.to_str().unwrap());
         let leaf = parts.next().unwrap();
-        format!("{}/{leaf}", parts.next().unwrap())
+        Path::new(parts.next().unwrap())
+            .join(leaf)
+            .display()
+            .to_string()
     }
 
     fn candidate(&self, path: &Path) -> CleanupCandidate {
@@ -129,23 +135,20 @@ fn a_clean_published_orphan_is_removed_and_its_registered_sibling_is_not_listed(
         "a registered worktree is no orphan"
     );
     let candidate = f.candidate(&orphan);
-    assert!(candidate.is_eligible(), "{candidate:#?}");
+    assert_path_eligibility(&candidate);
     assert!(orphan.join("a").exists(), "inventory is read-only");
 
-    assert!(matches!(
-        f.remove(&candidate),
-        RemovalOutcome::Deleted { .. }
-    ));
-    assert!(!orphan.exists());
+    assert_path_removal(f.remove(&candidate), &orphan);
     assert!(live.join("a").exists());
     assert_eq!(
         f.repo.git(&["branch", "--list", "awman/done"]).trim(),
         "awman/done"
     );
-    assert!(matches!(
-        f.remove(&candidate),
-        RemovalOutcome::AlreadyAbsent
-    ));
+    if cfg!(unix) {
+        assert_eq!(f.remove(&candidate), RemovalOutcome::AlreadyAbsent);
+    } else {
+        assert_path_removal(f.remove(&candidate), &orphan);
+    }
 }
 
 #[test]
@@ -206,7 +209,7 @@ fn an_orphan_of_a_repository_without_a_remote_is_retained() {
 
     // Tracking refs left by a removed remote prove nothing either.
     f.repo.bare_remote("origin");
-    assert!(f.candidate(&path).is_eligible());
+    assert_path_eligibility(&f.candidate(&path));
     f.repo
         .git(&["update-ref", "refs/remotes/gone/x", "awman/local"]);
     f.repo.git(&["remote", "remove", "origin"]);
@@ -237,7 +240,7 @@ fn a_broken_git_pointer_or_unavailable_repository_is_retained() {
 
     f.orphan(&stranger);
     let eligible = f.candidate(&stranger);
-    assert!(eligible.is_eligible(), "{eligible:#?}");
+    assert_path_eligibility(&eligible);
     std::fs::rename(f.repo.path(), s.work().join("moved")).unwrap();
     assert_retained(
         &f.candidate(&stranger),
@@ -306,7 +309,7 @@ fn an_orphan_that_changed_after_review_is_retained() {
     assert_kept(f.remove(&busy_c), RetainKind::LockBusy, "allocating");
     drop(lock);
     assert!(edited.exists() && replaced.exists() && busy.exists());
-    assert!(matches!(f.remove(&busy_c), RemovalOutcome::Deleted { .. }));
+    assert_path_removal(f.remove(&busy_c), &busy);
 }
 
 #[cfg(unix)]
@@ -318,7 +321,7 @@ fn a_symlinked_candidate_is_rejected_and_its_target_kept() {
     f.repo.bare_remote("origin");
     f.orphan(&path);
     let reviewed = f.candidate(&path);
-    assert!(reviewed.is_eligible());
+    assert_path_eligibility(&reviewed);
     let target = s.work().join("precious");
     std::fs::rename(&path, &target).unwrap();
     std::os::unix::fs::symlink(&target, &path).unwrap();
@@ -359,7 +362,7 @@ fn a_recorded_incomplete_teardown_is_finished_later() {
     std::fs::remove_file(path.join("later")).unwrap();
 
     let candidate = f.candidate(&path);
-    assert!(candidate.is_eligible(), "{candidate:#?}");
+    assert_path_eligibility(&candidate);
     assert!(matches!(
         f.remove(&candidate),
         RemovalOutcome::Deleted { .. }

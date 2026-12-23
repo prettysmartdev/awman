@@ -1376,6 +1376,9 @@ candidates.
   substituted directory at the candidate or on the way to it is refused;
   nothing is followed out of the owned root, and nothing outside it is
   unlinked or truncated.
+  Platforms without identity-bound filesystem removal retain these entries as
+  unsupported at preview and mutation; a path-based recursive delete is never
+  a fallback. The current confined removal implementation supports Unix only.
 - **Order.** Stopped containers, sandboxes and sessions are removed before
   images; images and image registrations before the layers they leave
   unreferenced; associated files only once their owner's lifecycle allows it.

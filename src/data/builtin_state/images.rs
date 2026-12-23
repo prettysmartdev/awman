@@ -358,7 +358,8 @@ impl RuntimeCatalogue {
                 match confined::remove(identity, check)? {
                     confined::ConfinedRemoval::Removed { .. }
                     | confined::ConfinedRemoval::AlreadyAbsent => {}
-                    confined::ConfinedRemoval::Changed { .. } => {
+                    confined::ConfinedRemoval::Changed { .. }
+                    | confined::ConfinedRemoval::Unsupported => {
                         return Ok(LayerRetirement::Changed)
                     }
                 }

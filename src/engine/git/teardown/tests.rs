@@ -11,6 +11,8 @@ use crate::data::config::env::EnvSnapshot;
 use crate::engine::git::{GitEngine, TeardownMode};
 
 fn sandbox(id: &'static str) -> TestSandbox {
+    #[cfg(windows)]
+    crate::engine::git::transport::install_windows_spawn(awman_host_shims::spawn_git);
     TestSandbox::for_test(TestCase::component(id))
 }
 

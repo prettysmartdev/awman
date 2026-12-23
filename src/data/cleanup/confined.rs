@@ -26,6 +26,10 @@ use crate::data::error::DataError;
 /// descriptor is held per level.
 pub const MAX_DEPTH: usize = 200;
 
+pub const REMOVAL_SUPPORTED: bool = cfg!(unix);
+pub const UNSUPPORTED_REMOVAL: &str =
+    "identity-bound filesystem cleanup is not supported on this platform";
+
 /// What [`inspect`] saw at a confined path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfinedNode {
@@ -55,6 +59,8 @@ pub enum ConfinedRemoval {
     },
     /// Nothing is at the reviewed path any more. Not a deletion.
     AlreadyAbsent,
+    /// The platform cannot bind removal to the reviewed filesystem identity.
+    Unsupported,
     /// What is there is not what was reviewed; nothing was removed.
     Changed {
         reason: String,
@@ -80,8 +86,8 @@ pub fn inspect(
 /// Remove exactly the reviewed node named by `identity`.
 ///
 /// `identity` must be a [`ResourceIdentity::ConfinedPath`]. Where the
-/// platform has stable node identities the reviewed `node` is required, and
-/// a missing one is reported as `Changed` rather than trusted.
+/// platform supports removal, the reviewed `node` is required. Platforms
+/// without identity-bound removal return `Unsupported` and change nothing.
 pub fn remove(
     identity: &ResourceIdentity,
     check: &mut dyn FnMut() -> Result<(), DataError>,
@@ -426,10 +432,8 @@ mod imp {
 
 #[cfg(not(unix))]
 mod imp {
-    //! Portable fallback. There are no stable node identities here, so the
-    //! checks are: no component from the root to the candidate is a link or
-    //! reparse point, and the candidate is a plain file or directory.
-    //! `std::fs::remove_dir_all` does not follow links inside the tree.
+    //! Read-only inventory on platforms without identity-bound removal.
+    //! A path-based delete cannot prove it still addresses the reviewed node.
     use std::path::Path;
 
     use super::{ConfinedNode, ConfinedRemoval};
@@ -507,30 +511,13 @@ mod imp {
     }
 
     pub(super) fn remove(
-        root: &Path,
-        relative: &Path,
+        _root: &Path,
+        _relative: &Path,
         _root_node: Option<NodeIdentity>,
         _expected: Option<NodeIdentity>,
         check: Check<'_>,
     ) -> Result<ConfinedRemoval, DataError> {
-        let path = root.join(relative);
-        let meta = match plain_node(root, relative)? {
-            None => return Ok(ConfinedRemoval::AlreadyAbsent),
-            Some(Err(reason)) => return Ok(ConfinedRemoval::Changed { reason }),
-            Some(Ok(meta)) => meta,
-        };
         check()?;
-        let removed = if meta.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-        match removed {
-            Ok(()) => Ok(ConfinedRemoval::Removed { entries: 1 }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Ok(ConfinedRemoval::AlreadyAbsent)
-            }
-            Err(e) => Err(DataError::io(&path, e)),
-        }
+        Ok(ConfinedRemoval::Unsupported)
     }
 }

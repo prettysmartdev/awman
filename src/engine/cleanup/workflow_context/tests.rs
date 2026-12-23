@@ -10,7 +10,8 @@ use crate::data::context::WorkflowRunRecord;
 use crate::data::workflow_state::{StepState, WorkflowState};
 use crate::data::workflow_state_store::WorkflowStateStore;
 use crate::engine::cleanup::worktrees::testing::{
-    assert_kept, assert_retained, candidate, inputs, request,
+    assert_kept, assert_path_eligibility, assert_path_removal, assert_retained, candidate, inputs,
+    request,
 };
 
 macro_rules! sandbox {
@@ -108,17 +109,17 @@ fn finished_and_orphaned_runs_are_removed_and_resumable_ones_kept() {
     }
     for run in [finished, orphan] {
         let candidate = f.candidate(run);
-        assert!(candidate.is_eligible(), "{candidate:#?}");
-        assert!(matches!(
-            f.remove(&candidate),
-            RemovalOutcome::Deleted { .. }
-        ));
-        assert!(!f.contexts.workflow_dir(run).exists());
-        assert!(f.contexts.workflow_run_record(run).unwrap().is_none());
-        assert!(matches!(
-            f.remove(&candidate),
-            RemovalOutcome::AlreadyAbsent
-        ));
+        assert_path_eligibility(&candidate);
+        assert_path_removal(f.remove(&candidate), &f.contexts.workflow_dir(run));
+        assert_eq!(
+            f.contexts.workflow_run_record(run).unwrap().is_none(),
+            cfg!(unix)
+        );
+        if cfg!(unix) {
+            assert_eq!(f.remove(&candidate), RemovalOutcome::AlreadyAbsent);
+        } else {
+            assert_path_removal(f.remove(&candidate), &f.contexts.workflow_dir(run));
+        }
     }
 }
 
@@ -152,11 +153,8 @@ fn a_run_whose_state_cannot_be_found_is_not_an_orphan() {
     let (legacy, _) = f.run(known.path(), "legacy", StepState::Succeeded);
     f.contexts.forget_workflow_run(legacy).unwrap();
     let candidate = f.candidate(legacy);
-    assert!(candidate.is_eligible(), "{candidate:#?}");
-    assert!(matches!(
-        f.remove(&candidate),
-        RemovalOutcome::Deleted { .. }
-    ));
+    assert_path_eligibility(&candidate);
+    assert_path_removal(f.remove(&candidate), &f.contexts.workflow_dir(legacy));
 }
 
 #[test]
@@ -166,7 +164,7 @@ fn state_and_leases_are_checked_again_at_removal() {
     let f = Fixture::new(&s, Some(repo.path()));
     let (run, path) = f.run(repo.path(), "wf", StepState::Succeeded);
     let reviewed = f.candidate(run);
-    assert!(reviewed.is_eligible());
+    assert_path_eligibility(&reviewed);
     let stale = request(&f.inputs);
 
     let lease = f.contexts.workflow_lease(run).unwrap();

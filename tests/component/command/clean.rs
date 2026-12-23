@@ -461,18 +461,32 @@ async fn yes_deletes_the_reviewed_entries_in_stage_order_and_repeats_as_a_no_op(
         ]
     );
     // The context goes with its state although only that state proved it done.
-    for gone in [&finished, &context, &backup, &worktree, &session] {
-        assert!(
-            !gone.exists(),
-            "{} was kept\n{stdout}{stderr}",
-            gone.display()
+    for path in [&finished, &context, &backup, &worktree, &session] {
+        assert_eq!(
+            path.exists(),
+            !cfg!(unix),
+            "{}\n{stdout}{stderr}",
+            path.display()
         );
     }
     assert!(cancelled.exists() && resumable.exists());
     assert_lines(
         &format!("{stdout}{stderr}"),
-        &["deleted: awman-2-2", "Deleted 7, retained"],
+        &[
+            "deleted: awman-2-2",
+            if cfg!(unix) {
+                "Deleted 7, retained"
+            } else {
+                "Deleted 2, retained"
+            },
+        ],
     );
+    if !cfg!(unix) {
+        assert_lines(
+            &stdout,
+            &["identity-bound filesystem cleanup is not supported"],
+        );
+    }
 
     w.store(&[], &[]);
     let (exit, stdout, stderr) = w.cli(&["--yes"]);
@@ -495,13 +509,17 @@ fn a_failed_deletion_exits_1_after_the_other_entries() {
 
     let (exit, stdout, stderr) = w.cli(&["--yes"]);
     assert_eq!(exit, Exit::Code(1), "{stdout}{stderr}");
-    assert!(!backup.exists(), "one failure stops nothing else");
+    assert_eq!(backup.exists(), !cfg!(unix));
     assert_lines(
         &format!("{stdout}{stderr}"),
         &[
             "failed: awman-2-2",
             "driver failed to remove root filesystem",
-            "deleted: awman.db.pre-migration",
+            if cfg!(unix) {
+                "deleted: awman.db.pre-migration"
+            } else {
+                "identity-bound filesystem cleanup is not supported"
+            },
             // Docker refusing an image that came into use is no failure.
             "retained: awman-gone:latest",
             "failed 1",
@@ -512,6 +530,7 @@ fn a_failed_deletion_exits_1_after_the_other_entries() {
 #[test]
 fn without_input_or_yes_the_plan_is_shown_and_the_exit_code_is_2() {
     let w = world!("without_input_or_yes_the_plan_is_shown_and_the_exit_code_is_2");
+    w.populate_docker();
     let backup = w.backup();
     let (exit, stdout, stderr) = w.cli(&[]);
     assert_eq!(exit, Exit::Code(2), "{stdout}{stderr}");
@@ -521,6 +540,7 @@ fn without_input_or_yes_the_plan_is_shown_and_the_exit_code_is_2() {
 
     // Nothing to delete needs no answer.
     std::fs::remove_file(&backup).unwrap();
+    w.store(&[], &[]);
     let (exit, stdout, stderr) = w.cli(&[]);
     assert_eq!(exit, Exit::Code(0), "{stdout}{stderr}");
 }
@@ -638,7 +658,11 @@ async fn what_changed_or_vanished_during_the_confirmation_is_not_deleted() {
     assert!(changed.exists());
     assert_eq!(
         state_of(&outcome, "pre-migration").0,
-        CleanupState::AlreadyAbsent
+        if cfg!(unix) {
+            CleanupState::AlreadyAbsent
+        } else {
+            CleanupState::Retained
+        }
     );
     assert_eq!(outcome.errors, 0);
     assert!(w.removals().is_empty());
@@ -657,7 +681,7 @@ async fn an_unreachable_or_remote_docker_is_skipped_and_the_rest_still_runs() {
         &stdout,
         &["Skipped:", "Cannot connect to the Docker daemon"],
     );
-    assert!(!backup.exists());
+    assert_eq!(backup.exists(), !cfg!(unix));
 
     let mark = w.docker.calls().len();
     w.docker
@@ -674,6 +698,7 @@ async fn an_unreachable_or_remote_docker_is_skipped_and_the_rest_still_runs() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_instance_asks_the_same_plan_as_a_scrolling_review() {
     let w = world!("the_instance_asks_the_same_plan_as_a_scrolling_review");
+    w.populate_docker();
     let backup = w.backup();
     for (answer, exists) in [
         (DialogResponse::Char('n'), true),
@@ -713,7 +738,8 @@ async fn the_instance_asks_the_same_plan_as_a_scrolling_review() {
             panic!("{review:?}");
         };
         assert_lines(body, &["To remove:", "awman.db.pre-migration", "about "]);
-        assert_eq!(backup.exists(), exists);
+        assert_eq!(backup.exists(), exists || !cfg!(unix));
+        assert_eq!(w.removals().len(), if exists { 0 } else { 2 });
         // The wire outcome keeps its old fields and adds the report.
         let wire = serde_json::to_value(CommandOutcome::Clean(outcome)).unwrap();
         let text = wire.to_string();
@@ -775,8 +801,20 @@ async fn preview_does_not_create_database_sidecars_or_migrate_tables() {
         .unwrap();
     assert_eq!(
         state_of(&outcome, payload.file_name().unwrap().to_str().unwrap()).0,
-        CleanupState::Eligible
+        if cfg!(unix) {
+            CleanupState::Eligible
+        } else {
+            CleanupState::Retained
+        }
     );
+    if !cfg!(unix) {
+        assert!(
+            state_of(&outcome, payload.file_name().unwrap().to_str().unwrap())
+                .1
+                .contains("identity-bound")
+        );
+        assert!(outcome.report.as_ref().unwrap().nothing_eligible());
+    }
     assert_eq!(before, tree(paths.root()));
     std::fs::write(paths.db_path(), []).unwrap();
     let before = tree(paths.root());
@@ -793,6 +831,28 @@ async fn preview_does_not_create_database_sidecars_or_migrate_tables() {
 async fn two_cleaners_reviewing_one_backup_credit_one_removal() {
     let w = world!("two_cleaners_reviewing_one_backup_credit_one_removal");
     let backup = w.backup();
+    if !cfg!(unix) {
+        // Unsupported entries never ask for confirmation or earn deletion credit,
+        // even when two cleaners encounter them at once.
+        let first = w.command(CleanFlags::default());
+        let second = w.command(CleanFlags {
+            yes: true,
+            ..Default::default()
+        });
+        let (first, second) = tokio::join!(
+            first.run_with_frontend(scripted(never).0),
+            second.run_with_frontend(scripted(never).0),
+        );
+        for outcome in [first.unwrap(), second.unwrap()] {
+            assert!(outcome.nothing_to_clean);
+            assert_eq!((outcome.deleted, outcome.errors), (0, 0));
+            let (state, reason) = state_of(&outcome, "pre-migration");
+            assert_eq!(state, CleanupState::Retained);
+            assert!(reason.contains("identity-bound"), "{reason}");
+        }
+        assert!(backup.exists());
+        return;
+    }
     let (ready, wait) = tokio::sync::oneshot::channel();
     let (done, finished) = std::sync::mpsc::channel();
     let finished = Mutex::new(finished);

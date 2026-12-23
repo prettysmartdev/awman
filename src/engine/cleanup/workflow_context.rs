@@ -306,6 +306,10 @@ fn remove(
             RemovalOutcome::Deleted { reclaimed: None }
         }
         Ok(confined::ConfinedRemoval::AlreadyAbsent) => RemovalOutcome::AlreadyAbsent,
+        Ok(confined::ConfinedRemoval::Unsupported) => retain(
+            RetainKind::Unsupported,
+            confined::UNSUPPORTED_REMOVAL.into(),
+        ),
         Ok(confined::ConfinedRemoval::Changed { reason }) => retain(RetainKind::Changed, reason),
         Err(e) => RemovalOutcome::Failed {
             error: e.to_string(),

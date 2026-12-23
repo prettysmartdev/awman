@@ -491,6 +491,10 @@ impl WorktreeCleanup {
             ) {
                 Ok(ConfinedRemoval::Removed { .. }) => RemovalOutcome::Deleted { reclaimed: None },
                 Ok(ConfinedRemoval::AlreadyAbsent) => RemovalOutcome::AlreadyAbsent,
+                Ok(ConfinedRemoval::Unsupported) => retain(
+                    RetainKind::Unsupported,
+                    confined::UNSUPPORTED_REMOVAL.into(),
+                ),
                 Ok(ConfinedRemoval::Changed { reason }) => retain(RetainKind::Changed, reason),
                 Err(e) => RemovalOutcome::Failed {
                     error: self.renew_teardown(inputs, &path, e),

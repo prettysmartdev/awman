@@ -7,7 +7,9 @@ use awman_test_support::{TestCase, TestSandbox};
 use super::*;
 use crate::data::workflow_state::StepState;
 use crate::data::workflow_state_store::WorkflowStateStore;
-use crate::engine::cleanup::worktrees::testing::{assert_kept, assert_retained, inputs, request};
+use crate::engine::cleanup::worktrees::testing::{
+    assert_kept, assert_path_eligibility, assert_path_removal, assert_retained, inputs, request,
+};
 
 macro_rules! sandbox {
     ($name:literal) => {
@@ -85,13 +87,13 @@ fn only_a_finished_state_that_did_not_change_is_removed() {
     assert!(rewritten.exists());
 
     let candidate = f.find(&finished).unwrap();
-    assert!(candidate.is_eligible(), "{candidate:#?}");
-    assert!(matches!(
-        f.remove(&candidate),
-        RemovalOutcome::Deleted { .. }
-    ));
-    assert!(!finished.exists());
-    assert_eq!(f.remove(&candidate), RemovalOutcome::AlreadyAbsent);
+    assert_path_eligibility(&candidate);
+    assert_path_removal(f.remove(&candidate), &finished);
+    if cfg!(unix) {
+        assert_eq!(f.remove(&candidate), RemovalOutcome::AlreadyAbsent);
+    } else {
+        assert_path_removal(f.remove(&candidate), &finished);
+    }
 
     // An unreadable state is kept, and so is everything it might refer to.
     let (_, other) = f.run("other", StepState::Succeeded);
@@ -146,7 +148,7 @@ fn changed_workflow_copy_keeps_directory() {
     std::fs::create_dir(&dir).unwrap();
     std::fs::rename(path, dir.join("state.json")).unwrap();
     let reviewed = f.find(&dir).unwrap();
-    assert!(reviewed.is_eligible());
+    assert_path_eligibility(&reviewed);
     std::fs::write(dir.join("workflow.toml"), "title = 'new'").unwrap();
     assert!(matches!(f.remove(&reviewed), RemovalOutcome::Retained(_)));
     assert!(dir.exists());

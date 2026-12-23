@@ -301,6 +301,12 @@ impl WorkflowStateCleanup {
         Ok(match confined::remove(&candidate.identity, &mut check) {
             Ok(ConfinedRemoval::Removed { .. }) => RemovalOutcome::Deleted { reclaimed: None },
             Ok(ConfinedRemoval::AlreadyAbsent) => RemovalOutcome::AlreadyAbsent,
+            Ok(ConfinedRemoval::Unsupported) => {
+                return Err(Retention::new(
+                    RetainKind::Unsupported,
+                    confined::UNSUPPORTED_REMOVAL,
+                ))
+            }
             Ok(ConfinedRemoval::Changed { reason }) => {
                 return Err(Retention::new(RetainKind::Changed, reason))
             }
