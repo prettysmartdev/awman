@@ -218,15 +218,20 @@ fn merging_two_sightings_keeps_the_protective_one() {
 
 #[test]
 fn confined_paths_cannot_leave_their_root() {
-    let ok = ResourceIdentity::confined_path("/data/worktrees", "repo-1/feature", None, None)
+    let root = if cfg!(windows) {
+        r"C:\data\worktrees"
+    } else {
+        "/data/worktrees"
+    };
+    let ok = ResourceIdentity::confined_path(root, "repo-1/feature", None, None)
         .expect("plain relative path");
     assert_eq!(
         ok.path().expect("path"),
-        std::path::Path::new("/data/worktrees/repo-1/feature")
+        std::path::Path::new(root).join("repo-1/feature")
     );
     for bad in ["", "..", "../x", "a/../../b", "/etc", "./a"] {
         assert!(
-            ResourceIdentity::confined_path("/data/worktrees", bad, None, None).is_err(),
+            ResourceIdentity::confined_path(root, bad, None, None).is_err(),
             "{bad:?} must be refused"
         );
     }
