@@ -130,7 +130,7 @@ async fn frontend_main() -> Result<ExitCode> {
     let initial_tab = match launch {
         LaunchMode::Cli => None,
         LaunchMode::TuiNormal => Some(tui::InitialTab::Normal),
-        LaunchMode::TuiSquad => Some(tui::InitialTab::Squad),
+        LaunchMode::TuiSquad => Some(tui::InitialTab::SelectSquad),
         LaunchMode::TuiView => {
             // The hidden `awman view` secondary frontend (WI 0142): Layer 2
             // parses its flags and runs it through the TUI's entry point.

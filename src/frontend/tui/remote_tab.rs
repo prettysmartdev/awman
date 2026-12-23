@@ -95,9 +95,25 @@ struct Marks {
 
 impl Marks {
     fn of(app: &App) -> Self {
+        let tabs: Vec<_> = app
+            .tabs
+            .iter()
+            .filter(|tab| {
+                !app.outside_projects(tab) && app.owner_views.source(tab.session_id).is_none()
+            })
+            .map(|tab| TabMark::of(app, tab))
+            .collect();
+        let active = app
+            .tabs
+            .get(app.active_tab)
+            .and_then(|active| {
+                tabs.iter()
+                    .position(|mark| mark.session_id == active.session_id)
+            })
+            .unwrap_or(usize::MAX);
         Self {
-            tabs: app.tabs.iter().map(|tab| TabMark::of(app, tab)).collect(),
-            active: app.active_tab,
+            tabs,
+            active,
             focus: app.focus,
         }
     }
@@ -122,12 +138,19 @@ pub struct RemoteTabView {
     marks: Option<Marks>,
     /// Set once the engine is gone: the exit code `tui::run` returns.
     fatal_exit_code: Option<u8>,
-    /// The fatal dialog body held back while a Squad tab presents the loss
-    /// itself (frozen viewer or grid). Shown once another tab is active.
-    deferred_fatal: Option<String>,
 }
 
 impl RemoteTabView {
+    #[cfg(test)]
+    pub(crate) fn pending_requests(&self) -> impl Iterator<Item = &UiRequest> {
+        self.pending_tickets.values()
+    }
+    #[cfg(test)]
+    pub(crate) fn reports_session(&self, session: SessionId) -> bool {
+        self.marks
+            .as_ref()
+            .is_some_and(|marks| marks.tabs.iter().any(|mark| mark.session_id == session))
+    }
     pub fn new() -> Self {
         Self::default()
     }
@@ -138,11 +161,6 @@ impl RemoteTabView {
         if app.remote_view.fatal_exit_code.is_none() {
             if let Err(loss) = app.backend.health() {
                 Self::show_fatal(app, &loss);
-            }
-        }
-        if !app.active_tab().is_squad {
-            if let Some(body) = app.remote_view.deferred_fatal.take() {
-                Self::open_fatal_dialog(app, body);
             }
         }
         for event in app.backend.poll() {
@@ -165,8 +183,10 @@ impl RemoteTabView {
                 app.status_bar.notice = Some(text);
                 app.needs_redraw = true;
             }
-            BackendEvent::TabClosedByEngine { tab_id, reason } => {
-                Self::close_tab_view(app, &tab_id, &reason);
+            BackendEvent::TabClosedByEngine {
+                session_id, reason, ..
+            } => {
+                Self::close_tab_view(app, session_id, &reason);
             }
             BackendEvent::DialogClosed { tab_id, .. } => {
                 Self::drop_dialog(app, &tab_id);
@@ -176,21 +196,14 @@ impl RemoteTabView {
                 slot,
                 stats,
             } => {
-                if let Some(tab) = Self::tab_index(app, &tab_id).map(|i| &mut app.tabs[i]) {
-                    let info = tab
-                        .container_slots
-                        .iter_mut()
-                        .find(|s| match &slot {
-                            PresenterSlot::Launch(id) => s.launch_id() == *id,
-                            PresenterSlot::Step(name) => &s.step_name == name,
-                        })
-                        .and_then(|s| s.container_info.as_mut());
-                    if let Some(info) = info {
-                        info.record_stats(stats);
+                if let Some(index) = Self::tab_index(app, &tab_id) {
+                    if record_slot_stats(&mut app.tabs[index], &slot, stats) {
                         app.needs_redraw = true;
                     }
                 }
             }
+            // This TUI's own instance opens no tabs on its own.
+            BackendEvent::TabOpenedByEngine { .. } => {}
             BackendEvent::Annotations { .. }
             | BackendEvent::FrontendAttached(_)
             | BackendEvent::FrontendDetached { .. } => {}
@@ -247,20 +260,12 @@ impl RemoteTabView {
     /// Engine loss and an unasked `Detach` are today's fatal path: the
     /// `FatalError` dialog (Enter, Esc and Ctrl-C quit) over whatever was on
     /// screen, and the fatal exit code. Shown once.
-    ///
-    /// On a Squad tab the loss is presented once by the tab itself (so the
-    /// frozen viewer stays detachable) and the dialog is deferred until another
-    /// tab is active; the exit code is recorded either way.
     fn show_fatal(app: &mut App, loss: &BackendLoss) {
         if app.remote_view.fatal_exit_code.is_some() {
             return;
         }
         app.remote_view.fatal_exit_code = Some(ENGINE_LOST_EXIT_CODE);
         let body = engine_lost_body(loss);
-        if crate::frontend::tui::squad_attach::show_daemon_loss(app, loss) {
-            app.remote_view.deferred_fatal = Some(body);
-            return;
-        }
         Self::open_fatal_dialog(app, body);
     }
 
@@ -378,19 +383,32 @@ impl RemoteTabView {
 
     /// Another frontend or the API closed a tab: drop its view. The engine
     /// already closed it, so nothing is reported back.
-    fn close_tab_view(app: &mut App, tab_id: &TabId, reason: &str) {
-        let Some(index) = Self::tab_index(app, tab_id) else {
+    fn close_tab_view(app: &mut App, session_id: SessionId, reason: &str) {
+        app.close_owner_views_of(session_id);
+        let Some(index) = app.tabs.iter().position(|tab| tab.session_id == session_id) else {
             return;
         };
-        if app.tabs.len() <= 1 {
+        if app.project_tab_count() <= 1 && !app.outside_projects(&app.tabs[index]) {
             app.should_quit = true;
             return;
         }
-        let session_id = app.tabs[index].session_id;
         app.remote_view.closed_by_engine.insert(session_id);
-        if index == app.active_tab && app.command_dialog_active {
+        app.pending_dialog_requests.remove(&session_id);
+        if index == app.active_tab
+            && (app.command_dialog_active
+                || matches!(
+                    app.active_dialog,
+                    Some(
+                        Dialog::WorkflowCancelConfirm
+                            | Dialog::CloseTabConfirm
+                            | Dialog::WorkflowYoloCountdown(_)
+                            | Dialog::TabClosing(_)
+                    )
+                ))
+        {
             app.active_dialog = None;
             app.command_dialog_active = false;
+            app.command_dialog_deadline = None;
         }
         app.tabs.remove(index);
         if app.active_tab > index || app.active_tab >= app.tabs.len() {
@@ -405,9 +423,14 @@ impl RemoteTabView {
 
     /// A dialog was answered elsewhere: drop it here, unanswered.
     fn drop_dialog(app: &mut App, tab_id: &TabId) {
-        let Some(index) = Self::tab_index(app, tab_id) else {
-            return;
-        };
+        if let Some(index) = Self::tab_index(app, tab_id) {
+            Self::drop_dialog_at(app, index);
+        }
+    }
+
+    /// Drop the open dialog of the tab view at `index`, unanswered: another
+    /// frontend of the same instance answered it.
+    pub(crate) fn drop_dialog_at(app: &mut App, index: usize) {
         let session_id = app.tabs[index].session_id;
         if index == app.active_tab && app.command_dialog_active {
             app.active_dialog = None;
@@ -452,6 +475,7 @@ fn transitions(
             opened = true;
             requests.push(UiRequest::OpenTab {
                 dir: mark.dir.clone(),
+                request_id: None,
             });
         }
     }
@@ -515,5 +539,29 @@ fn wire_state(state: ContainerWindowState) -> ContainerWindowStateWire {
         ContainerWindowState::Hidden => ContainerWindowStateWire::Hidden,
         ContainerWindowState::Minimized => ContainerWindowStateWire::Minimized,
         ContainerWindowState::Maximized => ContainerWindowStateWire::Maximized,
+    }
+}
+
+/// Record a container slot's resource sample on the tab view that shows
+/// it. Returns whether a slot took it.
+pub(crate) fn record_slot_stats(
+    tab: &mut Tab,
+    slot: &PresenterSlot,
+    stats: crate::engine::agent_runtime::execution::AgentStats,
+) -> bool {
+    let info = tab
+        .container_slots
+        .iter_mut()
+        .find(|s| match slot {
+            PresenterSlot::Launch(id) => s.launch_id() == *id,
+            PresenterSlot::Step(name) => &s.step_name == name,
+        })
+        .and_then(|s| s.container_info.as_mut());
+    match info {
+        Some(info) => {
+            info.record_stats(stats);
+            true
+        }
+        None => false,
     }
 }

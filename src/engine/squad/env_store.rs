@@ -14,6 +14,8 @@
 //! Nothing in this module is authoritative and nothing in it is fatal: see the
 //! three rules in [`crate::data::fs::daemon_env`].
 
+pub mod cleanup;
+
 use crate::data::fs::private_files::{create_private_dir, lock_private_timeout, LockMode};
 use std::path::PathBuf;
 use std::time::Duration;

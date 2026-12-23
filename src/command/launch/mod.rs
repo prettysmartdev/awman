@@ -43,7 +43,7 @@ mod tail;
 pub(crate) use build::{
     build_agent, build_agent_checked, build_agent_gated, BufferedLaunchReports, BuildRequest,
 };
-pub use build::{LaunchReportFrontend, LaunchReports};
+pub use build::{ContainerIdentity, LaunchReportFrontend, LaunchReports};
 pub use flags::SessionLaunchFlags;
 pub use host_settings_recovery::{HostSettingsDecisions, RecoveryAuthority, RecoveryContext};
 pub(crate) use prepare::ensure_image;
@@ -336,7 +336,7 @@ async fn start(
             policy: admitted.policy.policy,
             step: None,
             window_step: None,
-            squad: None,
+            identity: None,
             host_settings: admitted.host_settings.clone(),
             recovery: admitted.recovery,
         },

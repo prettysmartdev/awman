@@ -23,7 +23,6 @@ use crate::data::program_status::EffectiveStatus;
 use crate::data::workflow_state::WorkflowState;
 use crate::engine::agent_runtime::execution::StuckEvent;
 use crate::engine::git::GitDiffSummary;
-use tokio_util::sync::CancellationToken;
 
 pub use crate::data::instance_snapshot::{
     StatusLine, StatusLine as StatusLogEntry, StepViewStatus, WorkflowStepKind, WorkflowStepView,
@@ -56,6 +55,12 @@ impl SharedWorkflowPresentation {
     pub fn update_view(&self, update: impl FnOnce(&mut Option<WorkflowViewState>)) {
         if let Ok(mut state) = self.0.lock() {
             update(&mut state.view);
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            *state = WorkflowPresentation::default();
         }
     }
 
@@ -99,6 +104,11 @@ pub type SharedAgentsDashboard = Arc<Mutex<Option<AgentsDashboardData>>>;
 /// Cross-thread shared yolo-countdown state. The engine ticks it every 100ms
 /// while a yolo countdown is active; the renderer reads it to display the
 /// "Auto-advancing in Ns" non-modal overlay.
+pub(crate) fn next_countdown_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub type SharedYoloState = Arc<Mutex<Option<YoloState>>>;
 
 /// Shared flag: TUI event loop sets this to `true` when the user presses
@@ -254,17 +264,26 @@ struct SlotOutputQueue {
 /// The consumer end of a slot's output. Byte-accounted when it came from
 /// [`slot_output_channel`]; a plain receiver converts unaccounted.
 pub struct SlotOutputRx {
+    pub(crate) log: Option<super::run_logs::LaunchLog>,
     rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     queue: Option<Arc<SlotOutputQueue>>,
 }
 
 impl From<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>> for SlotOutputRx {
     fn from(rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) -> Self {
-        Self { rx, queue: None }
+        Self {
+            rx,
+            queue: None,
+            log: None,
+        }
     }
 }
 
 impl SlotOutputRx {
+    pub(crate) fn logged(mut self, logs: &mut Option<super::run_logs::RunLogs>) -> Self {
+        self.log = logs.as_mut().map(|l| l.next_launch());
+        self
+    }
     fn consumed(&self, bytes: &[u8]) {
         if let Some(queue) = &self.queue {
             queue
@@ -388,11 +407,15 @@ pub fn slot_output_channel() -> (SlotOutputTx, SlotOutputRx) {
         SlotOutputRx {
             rx,
             queue: Some(queue),
+            log: None,
         },
     )
 }
 
 pub struct ContainerSlotIo {
+    /// Latest explicit user request to claim this remote terminal for a
+    /// resize. Intermediate sizes are obsolete even if disconnected.
+    pub claim_tx: Option<tokio::sync::watch::Sender<Option<(u16, u16)>>>,
     pub stdout_rx: SlotOutputRx,
     pub stdin_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     pub resize_tx: tokio::sync::mpsc::UnboundedSender<(u16, u16)>,
@@ -427,6 +450,12 @@ pub enum ContainerSlotEvent {
     SequentialRunning {
         launch_id: LaunchId,
         container_name: String,
+    },
+    /// A workflow's authoritative report, including reports received before
+    /// the window subscribed to the runtime's broadcast channel.
+    SequentialReported {
+        launch_id: LaunchId,
+        status: Option<crate::data::program_status::EffectiveStatus>,
     },
     SequentialExited {
         launch_id: LaunchId,
@@ -535,6 +564,7 @@ impl ContainerSlotEvent {
             | Self::LaunchDescribed { launch }
             | Self::Launched { launch, .. } => Some(launch.launch_id),
             Self::SequentialRunning { launch_id, .. }
+            | Self::SequentialReported { launch_id, .. }
             | Self::SequentialExited { launch_id, .. }
             | Self::SequentialRetired { launch_id }
             | Self::EngineAttached { launch_id, .. }
@@ -722,6 +752,23 @@ pub struct TabFeeds {
 /// The tab's status log: the command appends, the presenter draws.
 pub type SharedStatusLog = Arc<Mutex<Vec<StatusLine>>>;
 
+/// Keep the same bounded presentation history on the producer and on
+/// viewers applying deltas. Full command output travels independently.
+pub(crate) fn append_status(history: &mut Vec<StatusLine>, line: StatusLine) {
+    const MAX_LINES: usize = 512;
+    if history.len() >= MAX_LINES {
+        history.drain(..history.len() - MAX_LINES / 2);
+        history.insert(
+            0,
+            StatusLine {
+                level: crate::data::message::MessageLevel::Warning,
+                text: "Earlier status lines truncated".into(),
+            },
+        );
+    }
+    history.push(line);
+}
+
 /// [`UserMessageSink`] that appends to a [`SharedStatusLog`]. Formerly
 /// `frontend::tui::user_message::TuiUserMessageSink` (re-exported there).
 #[derive(Clone)]
@@ -773,115 +820,9 @@ impl UserMessageSink for StatusLogSink {
     }
 }
 
-// ─── Squad attach ─────────────────────────────────────────────────────────
-
-/// Cancellation state shared by a squad tab and its command frontend: the
-/// tab's root token and the token of the attach session now running. Holds no
-/// UI state (formerly `frontend::tui::squad_attach::SquadAttachSession`).
-pub struct SquadAttachSession {
-    root_cancel: CancellationToken,
-    current: Mutex<Option<(u64, String, CancellationToken)>>,
-    generation: std::sync::atomic::AtomicU64,
-}
-
-impl SquadAttachSession {
-    pub fn new(root_cancel: CancellationToken) -> Self {
-        Self {
-            root_cancel,
-            current: Mutex::new(None),
-            generation: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
-
-    pub fn begin(&self, task: &str) -> CancellationToken {
-        let cancel = self.root_cancel.child_token();
-        self.begin_command(task, cancel.clone());
-        cancel
-    }
-
-    pub fn begin_command(&self, task: &str, cancel: CancellationToken) -> u64 {
-        let id = self
-            .generation
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut current = self.current.lock().expect("attach session lock");
-        if let Some((_, _, previous)) = current.take() {
-            previous.cancel();
-        }
-        *current = Some((id, task.to_string(), cancel));
-        id
-    }
-
-    /// An older command may finish after a new one starts. It owns only its
-    /// generation, never whatever session happens to be current now.
-    pub fn end_if_current(&self, id: u64) {
-        let mut current = self.current.lock().expect("attach session lock");
-        if current
-            .as_ref()
-            .is_some_and(|(current_id, _, _)| *current_id == id)
-        {
-            if let Some((_, _, cancel)) = current.take() {
-                cancel.cancel();
-            }
-        }
-    }
-
-    pub fn end(&self) -> Option<String> {
-        let current = self.current.lock().ok()?.take();
-        current.map(|(_, task, cancel)| {
-            cancel.cancel();
-            task
-        })
-    }
-
-    pub fn task(&self) -> Option<String> {
-        self.current
-            .lock()
-            .ok()
-            .and_then(|current| current.as_ref().map(|(_, task, _)| task.clone()))
-    }
-
-    pub fn current_generation(&self) -> Option<u64> {
-        self.current.lock().ok()?.as_ref().map(|(id, _, _)| *id)
-    }
-
-    pub fn is_current(&self, generation: u64) -> bool {
-        self.current_generation() == Some(generation)
-    }
-}
-
-/// A command owns only this generation. Cleanup also runs when dispatch
-/// fails before entering the command, or its future/frontend is dropped.
-pub struct AttachSessionLease {
-    session: Arc<SquadAttachSession>,
-    id: u64,
-}
-impl AttachSessionLease {
-    pub fn adopt(session: Arc<SquadAttachSession>, id: u64) -> Self {
-        Self { session, id }
-    }
-    pub fn begin(session: Arc<SquadAttachSession>, task: &str, cancel: CancellationToken) -> Self {
-        let id = session.begin_command(task, cancel);
-        Self { session, id }
-    }
-}
-impl Drop for AttachSessionLease {
-    fn drop(&mut self) {
-        self.session.end_if_current(self.id);
-    }
-}
-
-/// What a squad tab hands the command it runs: the attach session and the
-/// daemon-reachable flag its card grid maintains.
-#[derive(Clone)]
-pub struct SharedSquadAttach {
-    pub session: Arc<SquadAttachSession>,
-    pub daemon_reachable: Arc<AtomicBool>,
-    pub generation: Option<u64>,
-}
-
 // ─── Workflow view projection ─────────────────────────────────────────────
 
-/// Project a Layer 0 [`WorkflowState`] (a squad or remote run) into the
+/// Project a Layer 0 [`WorkflowState`] (a followed or remote run) into the
 /// overview's [`WorkflowViewState`]. Pure data conversion; formerly in
 /// `frontend::tui::workflow_view` (re-exported there).
 pub fn workflow_state_to_view_state(state: &WorkflowState) -> WorkflowViewState {

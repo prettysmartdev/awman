@@ -854,7 +854,6 @@ Squad settings are ordinary keys: the daemon's behavior lives under `daemon.feat
 | `daemon.features.squad.enabled` | `false` | Whether the daemon runs the squad feature |
 | `daemon.features.squad.maxConcurrentEvaluations` | `2` | Maximum number of task evaluations running at once |
 | `daemon.features.squad.maxConcurrentJobs` | `1` | Maximum number of task runs executing at once |
-| `daemon.features.squad.interaction` | `interactive` | `interactive` or `headless` for squad runs |
 | `daemon.features.squad.envPersistence` | `keychain` | Where the daemon persists the values it holds for `env()` overlays across an OS-initiated restart (launchd/systemd). `none` opts out entirely: nothing is persisted anywhere. See [Squad: Task environment values](12-squad.md#task-environment-values) |
 | `workflows.dynamic.agentsToModels.<agent>` | unset | Models available for each agent; every map key must be a valid agent name |
 | `workflows.dynamic.defaultLeader` | unset | Default agent and model (`agent::model`) for evaluations when a task does not specify them |
@@ -944,6 +943,7 @@ awman copies an agent's selected host settings into each session, up to a byte l
 - **Exclusions.** `exclude` lists HOME-relative literal paths such as `.claude/plugins/cache`. An entry names a file, or a folder and everything in it. No patterns, `.` or `..`, absolute paths, backslashes, control characters or commas are accepted; no entry may repeat or contain another; at most 64. Every entry must be inside one of the launched agent's settings directories, or the launch is refused naming the entry, the key and its layer. A path that does not exist has no effect until it does. On `--set`, in the environment and in `config set`, separate entries with commas.
 - **A list replaces; it never merges.** The highest layer that sets `exclude` supplies the whole list. An empty list clears lower lists: `--set agents.hostSettings.overrides.claude.exclude=` on the command line, or `"exclude": []` in a file. `config unset` makes that layer inherit again.
 - **Only listed paths are left out.** An exclusion never deletes host files and never removes a required launch-policy check. Excluding plugins, policy or auth files can change what the agent can do and which restrictions apply inside the session.
+- **Antigravity setup state.** Excluding `.gemini/antigravity-cli/cache/onboarding.json`, or one of its folders (`.gemini/antigravity-cli/cache`, `.gemini/antigravity-cli`, `.gemini`), keeps Antigravity's first-run setup record out of the session. awman never restores it. A launch that supplies a task then stops with `antigravity_setup_required` when setup is known to be incomplete; see [First-run setup](03-agent-sessions.md#first-run-setup-theme-and-data-use).
 - `awman config show` and `awman config get` report each value with its layer. A launch that applies exclusions prints one `Info` line naming the agent and the number of paths.
 
 Larger limits cost launch time and temporary disk space on every launch of the agent, and a saved value applies to every launch in its scope: global to all repositories, repo to that repository, project to that project.
@@ -1035,11 +1035,19 @@ Changing them affects new terminals; a running terminal keeps its current
 size. Network terminal viewers may send input only when
 `daemon.terminal.remoteInput=true` and the command also permits remote input.
 
-Daemon features choose whether unattended agents use a PTY (`interactive`) or
-piped print mode (`headless`). The defaults are `daemon.features.squad.interaction`
-=`interactive` and `daemon.features.worker.push.interaction`=`headless`. Each
-feature has an `allowOverride` setting, default `true`, that controls whether
-an individual run may request the other mode. These settings are global and
+Squad runs are always interactive: each runs in a terminal-sized PTY you can
+watch from its task tab, and there is no setting for it. The former
+`daemon.features.squad.interaction` and `daemon.features.squad.allowOverride`
+keys are retired. A value left in your global config, `--set` option or
+`AWMAN_DAEMON_FEATURES_SQUAD_*` environment variable is ignored with a warning
+naming the key, and awman drops it from the file the next time it saves the global
+config; `awman config set` for either key is refused.
+
+Other daemon features choose whether unattended agents use a PTY (`interactive`) or
+piped print mode (`headless`). The default for pushed worker jobs is
+`daemon.features.worker.push.interaction`=`headless`. Its `allowOverride` setting,
+default `true`, controls whether an individual run may request the other mode.
+These settings are global and
 live. A request for a disallowed override is rejected before it is queued.
 `daemon.features.worker.pull.interaction` (`interactive` by default) controls
 pulled work; `workServers.<name>.interaction` can override it for one linked
@@ -1258,6 +1266,8 @@ with a letter or digit, with at most 63 characters. Portable reserved device
 names such as `con` and `nul` are refused. awman keeps the current and previous
 consistent snapshot of each profile, with no time-based expiry; nothing deletes a
 profile except you.
+
+An Antigravity profile saved by an earlier awman used a different state layout and is refused at launch. Use a new profile name, which is seeded from your completed Antigravity setup; the old profile and its history are kept and need not be deleted. See [Antigravity and settings profiles](03-agent-sessions.md#antigravity-and-settings-profiles).
 
 A profile has one writer at a time, enforced by an operating-system lock held for
 the whole execution. States you may see in `awman agents profile list`:
@@ -1501,8 +1511,6 @@ the obsolete entries are dropped the next time awman writes the global config.
 | `daemon.network.listeners.*.features` | list<string> | `[]` | global | no | yes | `AWMAN_DAEMON_NETWORK_LISTENERS_<NAME>_FEATURES` | Features served on the network listener. |
 | `daemon.network.listeners.*.transport` | enum `tls` | `"tls"` | global | no | yes | `AWMAN_DAEMON_NETWORK_LISTENERS_<NAME>_TRANSPORT` | Listener transport. |
 | `daemon.features.squad.enabled` | bool | `false` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_ENABLED` | Run the squad scheduler. |
-| `daemon.features.squad.interaction` | enum `interactive\|headless` | `"interactive"` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_INTERACTION` | How squad evaluations interact. |
-| `daemon.features.squad.allowOverride` | bool | `true` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_ALLOW_OVERRIDE` | Let a squad task choose its own interaction. |
 | `daemon.features.squad.maxConcurrentJobs` | int ≥ 1 | `1` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_MAX_CONCURRENT_JOBS` | Squad runs at once. |
 | `daemon.features.squad.maxConcurrentEvaluations` | int ≥ 1 | `2` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_MAX_CONCURRENT_EVALUATIONS` | Squad evaluations at once. |
 | `daemon.features.squad.envPersistence` | enum `keychain\|none` | `"keychain"` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_ENV_PERSISTENCE` | Where the squad daemon persists pushed task environment. |

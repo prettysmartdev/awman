@@ -435,12 +435,25 @@ pub(crate) fn bridge_pty(
         use std::io::Read;
         let mut buf = [0u8; 4096];
         let mut sink_open = true;
+        #[cfg(windows)]
+        let mut startup = super::conpty_startup::ConptyStartup::default();
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    // portable-pty requests cursor inheritance on Windows.
+                    // Answer locally: a resident run may have no viewer.
+                    #[cfg(windows)]
+                    let bytes = startup.feed(&buf[..n], |reply| {
+                        let _ = query_stdin.send(reply.to_vec());
+                    });
+                    #[cfg(not(windows))]
+                    let bytes = std::borrow::Cow::Borrowed(&buf[..n]);
+                    if bytes.is_empty() {
+                        continue;
+                    }
                     act.touch();
-                    let bytes = status_stream.feed(&buf[..n], |reply| {
+                    let bytes = status_stream.feed(&bytes, |reply| {
                         let _ = query_stdin.send(reply.to_vec());
                     });
                     tail.push_bytes(&bytes);
@@ -462,7 +475,10 @@ pub(crate) fn bridge_pty(
                 }
             }
         }
-        let bytes = status_stream.finish();
+        let mut bytes = Vec::new();
+        #[cfg(windows)]
+        bytes.extend_from_slice(&status_stream.feed(&startup.finish(), |_| {}));
+        bytes.extend(status_stream.finish());
         tail.push_bytes(&bytes);
         if let Some(terminal) = &reader_terminal {
             terminal.push_output(&bytes);

@@ -1,9 +1,9 @@
 //! Layer 2 — remote workflow polling.
 //!
 //! The HTTP client itself is Layer 1 (`engine::remote`, WI 0114 F-28). What
-//! stays here is what depends on Layer 2: `SquadTaskWorkflowSource` is backed
-//! by the `TaskGateway` trait, and `RemoteWorkflowPoller` is the presentation
-//! cadence a command drives. The engine's types are re-exported so existing
+//! stays here is the presentation cadence a command drives
+//! (`RemoteWorkflowPoller`) and its sources (attach supplies its pinned run's
+//! source). The engine's types are re-exported so existing
 //! `commands::remote_client::…` paths keep working.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +13,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
-use crate::command::commands::squad::gateway::TaskGateway;
 use crate::command::error::CommandError;
 use crate::data::workflow_state::WorkflowState;
 
@@ -74,67 +73,13 @@ impl WorkflowStateSource for RemoteApiWorkflowSource {
     }
 }
 
-/// Workflow source backed by the squad task gateway.
-pub struct SquadTaskWorkflowSource {
-    gateway: Arc<dyn TaskGateway>,
-    task: String,
-    run_id: Option<crate::data::ids::RunId>,
-}
-
-impl SquadTaskWorkflowSource {
-    pub fn new(gateway: Arc<dyn TaskGateway>, task: impl Into<String>) -> Self {
-        Self {
-            gateway,
-            task: task.into(),
-            run_id: None,
-        }
-    }
-
-    pub fn pinned(
-        gateway: Arc<dyn TaskGateway>,
-        task: impl Into<String>,
-        run_id: crate::data::ids::RunId,
-    ) -> Self {
-        Self {
-            gateway,
-            task: task.into(),
-            run_id: Some(run_id),
-        }
-    }
-
-    async fn matches_pin(&self) -> Result<bool, CommandError> {
-        let Some(id) = &self.run_id else {
-            return Ok(true);
-        };
-        Ok(self
-            .gateway
-            .runs(&self.task, 1)
-            .await?
-            .first()
-            .is_some_and(|run| &run.id == id && run.status == crate::data::fs::RunStatus::Running))
-    }
-}
-
-#[async_trait]
-impl WorkflowStateSource for SquadTaskWorkflowSource {
-    async fn fetch_workflow_state(&self) -> Result<Option<WorkflowState>, CommandError> {
-        if !self.matches_pin().await? {
-            return Ok(None);
-        }
-        let state = self.gateway.workflow_state(&self.task).await?;
-        if !self.matches_pin().await? {
-            return Ok(None);
-        }
-        Ok(state)
-    }
-}
-
 /// Polls a remote workflow and publishes each successful snapshot to a
 /// caller-owned presentation callback.
 pub struct RemoteWorkflowPoller {
     source: Arc<dyn WorkflowStateSource>,
     reachable: Arc<AtomicBool>,
     on_state: Box<dyn FnMut(&WorkflowState) + Send>,
+    on_missing: Option<Box<dyn FnMut() + Send>>,
     initial_state_seen: bool,
     stop_on_disappearance: bool,
 }
@@ -148,6 +93,7 @@ impl RemoteWorkflowPoller {
             source,
             reachable: Arc::new(AtomicBool::new(true)),
             on_state,
+            on_missing: None,
             initial_state_seen: false,
             stop_on_disappearance: true,
         }
@@ -173,6 +119,12 @@ impl RemoteWorkflowPoller {
         self
     }
 
+    /// Successful absence of state is distinct from transport loss.
+    pub fn with_missing(mut self, on_missing: Box<dyn FnMut() + Send>) -> Self {
+        self.on_missing = Some(on_missing);
+        self
+    }
+
     pub fn start(self, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             self.poll_loop(cancel).await;
@@ -189,7 +141,7 @@ impl RemoteWorkflowPoller {
 
             if should_stop {
                 // Preserve the final refresh: terminal API jobs get their
-                // last state, while a disappearing squad route leaves the
+                // last state, while a disappearing run route leaves the
                 // last terminal snapshot frozen in the TUI.
                 let _ = tokio::select! {
                     _ = cancel.cancelled() => None,
@@ -229,6 +181,9 @@ impl RemoteWorkflowPoller {
             }
             Ok(None) => {
                 self.reachable.store(true, Ordering::Relaxed);
+                if let Some(on_missing) = self.on_missing.as_mut() {
+                    on_missing();
+                }
                 Some(*saw_state)
             }
             Ok(Some(state)) => {

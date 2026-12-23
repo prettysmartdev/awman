@@ -199,6 +199,10 @@ pub enum CommandError {
     /// (bad credentials, a refused flag).
     #[error("dynamic workflow leader agent exited with code {code} without writing its workflow; choose another leader for this run with `awman exec workflow --dynamic --leader <agent::model>`")]
     DynamicLeaderExited { code: i32 },
+    #[error("invalid leader verdict: {reason}")]
+    LeaderVerdictInvalid { reason: String },
+    #[error("{reason}")]
+    LeaderProceedRefused { reason: String },
     #[error("project prompt cannot be delivered to {agent}: {reason}; select an agent with project support, such as Claude, Codex or Copilot")]
     ProjectPromptUndeliverable { agent: String, reason: String },
     #[error("agent {agent} cannot access the required project directories; select an agent with project support, such as Claude, Codex or Copilot")]
@@ -587,6 +591,9 @@ pub enum CommandError {
     #[error("stdin is not a TTY; provide --{prompt} on the command line")]
     InteractiveInputUnavailable { prompt: String },
 
+    #[error("no preset answer for {question}")]
+    PresetAnswerMissing { question: String },
+
     #[error("workflow file not found: {path}")]
     WorkflowFileNotFound { path: std::path::PathBuf },
 
@@ -962,6 +969,7 @@ impl CommandError {
         | CommandError::InvalidOverlaySpec { .. }
         | CommandError::UnknownConfigField { .. }
         | CommandError::InteractiveInputUnavailable { .. }
+        | CommandError::PresetAnswerMissing { .. }
         | CommandError::AmbiguousWorkflowFile { .. }
         | CommandError::WorkflowPrerequisitesUnresolved { .. }
         | CommandError::PrerequisiteWideningRefused { .. }
@@ -1047,7 +1055,9 @@ impl CommandError {
         | CommandError::SquadProjectWorkflowUnsupported { .. } => 1,
         CommandError::DynamicLeaderAborted
         | CommandError::DynamicLeaderFailed { .. }
-        | CommandError::DynamicLeaderExited { .. } => 1,
+        | CommandError::DynamicLeaderExited { .. }
+        | CommandError::LeaderVerdictInvalid { .. }
+        | CommandError::LeaderProceedRefused { .. } => 1,
         CommandError::WorkflowRepairExhausted { error, .. }
         | CommandError::LeaderConfigured { error, .. }
         | CommandError::SquadImagePreparationFailed { error, .. } => error.exit_code(),
@@ -1102,6 +1112,7 @@ impl CommandError {
             | "native_capability_unavailable"
             | "agent_projects_disabled"
             | "workflow_prerequisites_unresolved"
+            | "antigravity_setup_required"
             | "credentials_lost"
             | "merge_target_dirty"
             | "merge_conflict"
@@ -1266,7 +1277,9 @@ impl CommandError {
             // The leader ran: its failures belong to the command's work.
             CommandError::DynamicLeaderAborted
             | CommandError::DynamicLeaderFailed { .. }
-            | CommandError::DynamicLeaderExited { .. } => STEP,
+            | CommandError::DynamicLeaderExited { .. }
+            | CommandError::LeaderVerdictInvalid { .. }
+            | CommandError::LeaderProceedRefused { .. } => STEP,
             CommandError::WorkflowRepairExhausted { error, .. }
             | CommandError::LeaderConfigured { error, .. }
             | CommandError::SquadImagePreparationFailed { error, .. } => error.stage(),
@@ -1342,6 +1355,7 @@ impl CommandError {
             | CommandError::InvalidOverlaySpec { .. }
             | CommandError::UnknownConfigField { .. }
             | CommandError::InteractiveInputUnavailable { .. }
+            | CommandError::PresetAnswerMissing { .. }
             | CommandError::AmbiguousWorkflowFile { .. }
             | CommandError::WorkflowFileNotFound { .. }
             | CommandError::PrerequisiteWideningRefused { .. }
@@ -1486,6 +1500,8 @@ impl CommandError {
             CommandError::DynamicLeaderAborted => "dynamic_leader_aborted",
             CommandError::DynamicLeaderFailed { .. } => "dynamic_leader_failed",
             CommandError::DynamicLeaderExited { .. } => "dynamic_leader_exited",
+            CommandError::LeaderVerdictInvalid { .. } => "leader_verdict_invalid",
+            CommandError::LeaderProceedRefused { .. } => "leader_proceed_refused",
             CommandError::WorkflowRepairExhausted { error, .. }
             | CommandError::LeaderConfigured { error, .. }
             | CommandError::SquadImagePreparationFailed { error, .. } => error.code(),
@@ -1591,6 +1607,7 @@ impl CommandError {
             CommandError::InvalidOverlaySpec { .. } => "invalid_overlay_spec",
             CommandError::UnknownConfigField { .. } => "unknown_config_field",
             CommandError::InteractiveInputUnavailable { .. } => "interactive_input_unavailable",
+            CommandError::PresetAnswerMissing { .. } => "preset_answer_missing",
             CommandError::WorkflowFileNotFound { .. } => "workflow_file_not_found",
             CommandError::AmbiguousWorkflowFile { .. } => "workflow_file_ambiguous",
 

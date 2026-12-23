@@ -102,6 +102,11 @@ fn detail(task: &Task) -> String {
 fn history(runs: Vec<Run>, open: Option<Run>) -> String {
     dialog(&Dialog::SquadTaskHistory(SquadHistoryState {
         name: "alpha".into(),
+        task_id: runs
+            .first()
+            .map(|run| run.task_id.clone())
+            .unwrap_or_default(),
+        loaded: true,
         runs,
         selected: 0,
         from_detail: false,
@@ -120,6 +125,8 @@ fn history_workflow(workflow: crate::frontend::tui::dialogs::RunWorkflowLoad) ->
     let run = run(RunStatus::Failed, None);
     dialog(&Dialog::SquadTaskHistory(SquadHistoryState {
         name: "alpha".into(),
+        task_id: run.task_id.clone(),
+        loaded: true,
         runs: vec![run.clone()],
         selected: 0,
         from_detail: false,
@@ -252,6 +259,8 @@ fn dag_detail(dag: crate::data::fs::RunDag, width: u16, hscroll: usize) -> ratat
     let run = run(RunStatus::WorkflowExecuted, None);
     let state = Dialog::SquadTaskHistory(SquadHistoryState {
         name: "alpha".into(),
+        task_id: run.task_id.clone(),
+        loaded: true,
         runs: vec![run.clone()],
         selected: 0,
         from_detail: false,

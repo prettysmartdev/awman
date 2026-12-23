@@ -98,42 +98,6 @@ pub fn check_flag_widening(
     Ok(())
 }
 
-/// Recheck remotely stored decisions against the operator's current ceiling.
-pub fn check_task_widening(
-    task: &PrerequisitePolicy,
-    global: &PrerequisitePolicy,
-) -> Result<(), CommandError> {
-    use crate::data::config::workflows::PolicySource;
-    let mut flags = PrerequisiteFlags::default();
-    if task.git_identity.source == PolicySource::RemoteTask
-        && task.git_identity.use_ == CredentialUse::Allow
-    {
-        flags.identity = Some(match &task.git_identity.fixed {
-            Some(id) => IdentityFlag::Fixed {
-                name: id.name.clone(),
-                email: id.email.clone(),
-            },
-            None => IdentityFlag::Host,
-        });
-    }
-    if task.ssh.source == PolicySource::RemoteTask && task.ssh.use_ == CredentialUse::Allow {
-        flags.ssh = if task.ssh.whole_dir {
-            Some(SshFlag::All)
-        } else {
-            task.ssh.key.clone().map(SshFlag::Key)
-        };
-    }
-    if task.github_token.source == PolicySource::RemoteTask
-        && task.github_token.use_ == CredentialUse::Allow
-    {
-        flags.token = Some(match task.github_token.env_vars.first() {
-            Some(var) => TokenFlag::Env(var.clone()),
-            None => TokenFlag::Acquire,
-        });
-    }
-    check_flag_widening(FrontendKind::SQUAD_LOCAL, &flags, global)
-}
-
 /// The ceiling a remote request's `--prerequisite-*` flags are checked
 /// against: the server's policy without request flags, except that a git
 /// identity the operator's trusted global config denies stays denied even

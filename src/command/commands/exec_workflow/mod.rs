@@ -82,9 +82,8 @@ pub struct ExecWorkflowCommandFlags {
     /// `--prerequisite-*` and `--check-prerequisites` (WI 0149). A value is an
     /// explicit grant or denial; `--yes` never grants a credential.
     pub prerequisites: Box<crate::data::config::flags::PrerequisiteFlags>,
-    /// A squad task's stored prerequisite policy, layered under the flags by
-    /// `EffectiveConfig::prerequisite_policy`. `None` outside squad.
-    pub squad_task_prerequisites: Option<Box<crate::data::config::workflows::PrerequisitePolicy>>,
+    /// Captured prerequisite choices layered under flags.
+    pub stored_prerequisite_policy: Option<Box<crate::data::config::workflows::PrerequisitePolicy>>,
     pub overlay_source: crate::data::config::overlays::OverlaySource,
 }
 
@@ -105,6 +104,8 @@ pub(crate) fn parse_leader_flag(raw: &str) -> Result<LeaderSpec, CommandError> {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ExecWorkflowOutcome {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leader_verdict: Option<crate::data::leader_verdict::LeaderVerdict>,
     pub workflow: String,
     pub exit_code: Option<i32>,
     pub worktree_used: bool,
@@ -130,6 +131,7 @@ pub trait ExecWorkflowCommandFrontend:
     + crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFrontend
     + Send
     + Sync
+    + std::any::Any
 {
     /// The frontend this command runs against, once dispatch has resolved its
     /// flags and arguments on `self`. A frontend with chrome of its own for
@@ -139,6 +141,21 @@ pub trait ExecWorkflowCommandFrontend:
         Self: Sized + 'static,
     {
         Box::new(self)
+    }
+
+    /// Install the invocation's answer profile before any questions are asked.
+    /// Already-unattended frontends may supply their profile at construction.
+    /// An interactive frontend must implement this hook or refuse the run.
+    fn configure_preset_answers(
+        &mut self,
+        _answers: &crate::command::headless::HeadlessDefaults,
+    ) -> Result<(), CommandError> {
+        if self.supports_interactive_recovery() || self.can_ask_prerequisites() {
+            return Err(CommandError::PresetAnswerMissing {
+                question: "workflow frontend answer profile".into(),
+            });
+        }
+        Ok(())
     }
 
     fn report_workflow_summary(&mut self, summary: &WorkflowSummary);
@@ -366,47 +383,27 @@ pub struct ExecWorkflowCommand {
     flags: ExecWorkflowCommandFlags,
     engines: Engines,
     session: Session,
-    /// When set (only for squad-generated workflows), every container this
-    /// command launches is stamped with the task's squad name + labels so
-    /// prefix discovery finds the workflow's step containers, not just the
-    /// evaluation leader. `None` for an ordinary `awman exec workflow`.
-    squad_identity: Option<crate::engine::squad::launcher::SquadContainerIdentity>,
-    /// When set (only for squad-generated workflows), the task's durable
-    /// workspace directory, mounted into every step container at the
-    /// `context(workflow)` path so a task's persistent data is reachable from
-    /// its workflow as well as from its evaluation leader. `None` for an
-    /// ordinary `awman exec workflow`, which keeps its own per-invocation
-    /// workflow context directory.
-    task_workspace: Option<PathBuf>,
-    /// When set (only for a squad directory task, WI 0105), the root its
-    /// images were prepared from: the task-owned image context. Setup and
-    /// teardown containers use its project image instead of one derived from
-    /// the session root (the custom folder of a custom non-Git task). `None`
-    /// derives images from the session root as before.
+    /// Caller-supplied naming and attribution for every launch.
+    container_identity: Option<crate::command::launch::ContainerIdentity>,
+    leader_inputs: Option<LeaderInputs>,
+    leader_verdict_gate: Option<LeaderVerdictGate>,
+    preset_answers: Option<crate::command::headless::HeadlessDefaults>,
+    prerequisite_origin: Option<crate::data::workflow_prerequisites::PrerequisiteOrigin>,
+    workflow_started: Option<leader_inputs::WorkflowStarted>,
+    /// Optional persistent host directory mounted at context(workflow).
+    durable_context_dir: Option<PathBuf>,
+    /// Optional root from which the run's images were prepared.
     image_root: Option<PathBuf>,
-    /// The workflow its caller already admitted (a squad run's generated
-    /// workflow, through [`Self::run_admission`]): the command runs it
-    /// without reading the workflow file or admitting it again. `None`
-    /// reads and admits the file as usual.
+    /// An admitted workflow supplied by a caller or the leader drive.
     caller_admission: Option<Box<CallerAdmission>>,
-    /// Which workflow prerequisites apply to this run's root (WI 0088).
-    /// `Repository` for an ordinary `awman exec workflow`; a squad task
-    /// bound to a plain directory supplies its captured scope so Git/PR-only
-    /// checks are omitted rather than reported missing.
+    prepared_image_agents: Vec<String>,
+    /// Which workflow prerequisites apply to this run's captured root.
     prerequisite_scope: crate::command::commands::workflow_prerequisites::PrerequisiteScope,
-    /// When set (only for squad-generated workflows whose session root must
-    /// stay untouched between runs), the directory the engine's workflow-state
-    /// file lives under, instead of the session's git root. `None` for an
-    /// ordinary `awman exec workflow`.
+    /// Optional separate root for workflow-state bookkeeping.
     workflow_state_root: Option<PathBuf>,
-    /// The shared session to mirror the run's summary into, so a frontend
-    /// viewing this session sees the workflow's progress (decision Q3,
-    /// WI 0114 F-22). `None` for a squad-generated run, whose session is the
-    /// daemon's and has no viewer, and for tests built with
-    /// [`ExecWorkflowCommand::new`].
+    /// The shared session to mirror the run's summary into.
     managed_session: Option<Arc<tokio::sync::RwLock<Session>>>,
-    /// Fired by an external cancel (the API's `POST /v1/worker/commands/{id}/cancel`).
-    /// Never fired for the CLI, the TUI or squad, which never install one.
+    /// Fired by the owner when the invocation is cancelled.
     cancel: tokio_util::sync::CancellationToken,
     /// Which frontend runs this command: picks the headless profile the
     /// workflow prerequisite flow answers from when nobody can be asked.
@@ -430,10 +427,16 @@ impl ExecWorkflowCommand {
             flags,
             engines,
             session,
-            squad_identity: None,
-            task_workspace: None,
+            container_identity: None,
+            leader_inputs: None,
+            leader_verdict_gate: None,
+            preset_answers: None,
+            prerequisite_origin: None,
+            workflow_started: None,
+            durable_context_dir: None,
             image_root: None,
             caller_admission: None,
+            prepared_image_agents: Vec::new(),
             prerequisite_scope: Default::default(),
             workflow_state_root: None,
             managed_session: None,
@@ -502,7 +505,7 @@ impl ExecWorkflowCommand {
         );
         let flags = ExecWorkflowCommandFlags {
             prerequisites: Box::new(prerequisites),
-            squad_task_prerequisites: None,
+            stored_prerequisite_policy: None,
             overlay_source: crate::data::config::overlays::OverlaySource::Cli,
             workflow: ctx.args.get("workflow").map(PathBuf::from),
             work_item: ctx.flags.string("work-item"),
@@ -567,28 +570,62 @@ impl ExecWorkflowCommand {
         .with_workspace_access(workspace_access))
     }
 
-    /// Carry a squad container identity so every generated-workflow step
-    /// container is stamped exactly as the evaluation leader is. A non-squad
-    /// `exec workflow` never calls this and is unaffected.
-    pub fn with_squad_identity(
+    /// Supply a resolved detached leader.
+    pub(crate) fn with_leader_inputs(mut self, inputs: LeaderInputs) -> Self {
+        self.leader_inputs = Some(inputs);
+        self
+    }
+
+    pub fn with_leader_verdict_gate(mut self, gate: LeaderVerdictGate) -> Self {
+        self.leader_verdict_gate = Some(gate);
+        self
+    }
+
+    pub fn with_prerequisite_origin(
         mut self,
-        identity: crate::engine::squad::launcher::SquadContainerIdentity,
+        origin: crate::data::workflow_prerequisites::PrerequisiteOrigin,
     ) -> Self {
-        self.squad_identity = Some(identity);
+        self.prerequisite_origin = Some(origin);
         self
     }
 
-    /// Override the `context(workflow)` host directory for every step with the
-    /// squad task's durable workspace. This is a structural, always-on mount
-    /// for a squad run — not a user-specified overlay — so the same stable
-    /// container path serves the leader and every step.
-    pub fn with_task_workspace(mut self, workspace: PathBuf) -> Self {
-        self.task_workspace = Some(workspace);
+    pub fn with_preset_answers(
+        mut self,
+        answers: crate::command::headless::HeadlessDefaults,
+    ) -> Self {
+        self.preset_answers = Some(answers);
         self
     }
 
-    /// Pin the images its caller prepared for this run (a squad directory
-    /// task's, WI 0105): every step launches exactly those.
+    pub(crate) fn with_workflow_started(
+        mut self,
+        callback: leader_inputs::WorkflowStarted,
+    ) -> Self {
+        self.workflow_started = Some(callback);
+        self
+    }
+
+    fn unattended(&self, frontend: &dyn ExecWorkflowCommandFrontend) -> bool {
+        self.flags.non_interactive
+            || self.preset_answers.is_some()
+            || !frontend.supports_interactive_recovery()
+    }
+
+    pub fn with_container_identity(
+        mut self,
+        identity: crate::command::launch::ContainerIdentity,
+    ) -> Self {
+        self.container_identity = Some(identity);
+        self
+    }
+
+    /// Override the context(workflow) host directory for every launch.
+    pub fn with_durable_context_dir(mut self, workspace: PathBuf) -> Self {
+        self.durable_context_dir = Some(workspace);
+        self
+    }
+
+    /// Pin the images prepared for this run.
     pub(crate) fn with_lease_images(
         mut self,
         images: crate::data::worker::lease_images::LeaseImageBinding,
@@ -597,17 +634,13 @@ impl ExecWorkflowCommand {
         self
     }
 
-    /// The root this run's images were prepared from (WI 0105), used for
-    /// the setup/teardown phase image. Squad directory tasks only.
+    /// The root used to resolve setup and teardown phase images.
     pub fn with_image_root(mut self, image_root: PathBuf) -> Self {
         self.image_root = Some(image_root);
         self
     }
 
-    /// Run `admission.workflow` as its caller admitted it (a squad run's
-    /// evaluator, inside its repair loop, through [`Self::run_admission`])
-    /// instead of reading the workflow file and admitting it a second time,
-    /// which would repeat every check and its warnings.
+    /// Run an already admitted workflow without reading and admitting it again.
     pub(crate) fn with_caller_admission(mut self, admission: CallerAdmission) -> Self {
         self.caller_admission = Some(Box::new(admission));
         self
@@ -624,15 +657,7 @@ impl ExecWorkflowCommand {
         self
     }
 
-    /// Root the engine's workflow-state file outside the session's working
-    /// tree.
-    ///
-    /// A squad task bound to a plain directory (its durable workspace, or a
-    /// custom folder that is not a repository) has no worktree to absorb
-    /// awman's own bookkeeping, and that directory must survive every run
-    /// untouched (WI 0106 §6a). Pointing the state file at the run-scoped
-    /// `runs/<run-id>/` directory keeps the create/rewrite/delete cycle out of
-    /// it entirely. A non-squad `exec workflow` never calls this.
+    /// Root workflow-state bookkeeping outside the mounted workspace.
     pub fn with_workflow_state_root(mut self, root: PathBuf) -> Self {
         self.workflow_state_root = Some(root);
         self
@@ -645,8 +670,7 @@ impl ExecWorkflowCommand {
         self
     }
 
-    /// Record which frontend runs the command (the squad daemon sets
-    /// `SquadDaemon` for the workflows it runs).
+    /// Record the policy context of the command's frontend.
     pub fn with_frontend_kind(
         mut self,
         kind: crate::command::dispatch::catalogue::FrontendKind,
@@ -684,6 +708,10 @@ impl ExecWorkflowCommand {
 // private: `ExecWorkflowCommand` and every public type are declared here, so
 // the module's external surface is unchanged.
 pub(crate) mod dynamic;
+mod leader_gate;
+mod leader_inputs;
+pub use leader_gate::LeaderVerdictGate;
+pub(crate) use leader_inputs::LeaderInputs;
 mod execute;
 mod factory;
 

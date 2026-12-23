@@ -1,6 +1,6 @@
 //! TUI presentation for `awman attach` (WI 0141): the terminal stream is
-//! rendered in a container slot's `vt100` window, exactly as `squad attach`
-//! renders today, so no raw agent byte reaches the host terminal.
+//! rendered in a container slot's `vt100` window, the same slots a direct
+//! `exec workflow` uses, so no raw agent byte reaches the host terminal.
 
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
@@ -19,7 +19,7 @@ use crate::engine::remote::terminal_client::TerminalStream;
 const ATTACH_STEP: &str = "attach";
 
 /// One container slot bound to one terminal stream (WI 0105 B.6). The
-/// squad follower launches one per terminal it shows; ordinary attach uses
+/// run follower launches one per terminal it shows; terminal-only attach uses
 /// one with the target record’s facts.
 pub(crate) struct TerminalBridge {
     /// Slot key (`ContainerSlotEvent` `step_name`).
@@ -86,6 +86,7 @@ impl InstanceCommandFrontend {
         let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u16, u16)>();
         let (cols, rows) = self.pty_size.get();
         let io = crate::command::instance::feeds::ContainerSlotIo {
+            claim_tx: None,
             stdout_rx,
             stdin_tx,
             resize_tx: resize_tx.clone(),
@@ -153,7 +154,13 @@ impl InstanceCommandFrontend {
                         }
                     },
                     Some(bytes) = stdin_rx.recv() => {
-                        if writable { let _ = stream.send(TerminalClientFrame::Input { bytes }).await; }
+                        if !read_only {
+                            if !writable {
+                                let _ = stream.send(TerminalClientFrame::TakeControl).await;
+                                writable = true;
+                            }
+                            let _ = stream.send(TerminalClientFrame::Input { bytes }).await;
+                        }
                     }
                     Some((cols, rows)) = resize_rx.recv() => {
                         feed.set_viewer_size(cols, rows);
@@ -180,11 +187,18 @@ impl InstanceCommandFrontend {
                         }
                         Ok(Some(TerminalFrame::Exit { code })) => { end = BridgeEnd::Exited(code); break; }
                         Ok(None) | Err(_) => { end = BridgeEnd::Hangup; reason = DetachReason::Hangup; break; }
+                        Ok(Some(TerminalFrame::ControlState { holder, yours })) => {
+                            if writable && !yours && holder.is_some() {
+                                let mut messages = messages.clone();
+                                messages.write_message(UserMessage { level: MessageLevel::Info, text: "Terminal control transferred; type to reclaim it".into() });
+                            }
+                            writable = yours && !read_only;
+                        }
                         Ok(Some(TerminalFrame::Error { code, .. })) => {
                             if writable && matches!(code.as_str(), "control_held" | "input_not_allowed") {
                                 writable = false;
                                 let mut messages = messages.clone();
-                                messages.write_message(UserMessage { level: MessageLevel::Warning, text: "terminal control unavailable; watching read-only".into() });
+                                messages.write_message(UserMessage { level: MessageLevel::Warning, text: "terminal control unavailable; type to retry".into() });
                             }
                         }
                         Ok(Some(TerminalFrame::AutomationState { snapshot })) => {
@@ -230,13 +244,12 @@ impl AttachCommandFrontend for InstanceCommandFrontend {
         true
     }
 
+    fn accepts_owner_view(&self) -> bool {
+        use crate::command::dispatch::{catalogue::FrontendKind, CommandFrontend};
+        self.kind().presenting() == Some(FrontendKind::Tui)
+    }
+
     fn attach_view_state(&mut self, state: AttachViewState) {
-        if let Some(reachable) = &self.attach_daemon_reachable {
-            reachable.store(
-                state != AttachViewState::DaemonUnreachable,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
         self.attach_status(crate::data::message::UserMessage {
             level: crate::data::message::MessageLevel::Info,
             text: state.message(),
@@ -246,6 +259,10 @@ impl AttachCommandFrontend for InstanceCommandFrontend {
     fn publish_workflow(&mut self, state: &crate::data::workflow_state::WorkflowState) {
         let projected = crate::command::instance::feeds::workflow_state_to_view_state(state);
         self.workflow.publish_remote(state.invocation_id, projected);
+    }
+
+    fn clear_workflow(&mut self) {
+        self.workflow.clear();
     }
 
     fn bind_terminal_slot(
@@ -275,6 +292,7 @@ impl AttachCommandFrontend for InstanceCommandFrontend {
             stream,
         );
         // A leader/step exit ends only its slot. The command follows the run.
+        let bridge = tokio_util::task::AbortOnDropHandle::new(bridge);
         Ok(tokio::spawn(async move {
             let _ = bridge.await;
         }))
@@ -340,6 +358,7 @@ impl AttachCommandFrontend for InstanceCommandFrontend {
             },
             stream,
         );
+        let bridge = tokio_util::task::AbortOnDropHandle::new(bridge);
         Ok(tokio::spawn(async move {
             match bridge.await {
                 Ok(BridgeEnd::Exited(code)) => {
@@ -353,7 +372,6 @@ impl AttachCommandFrontend for InstanceCommandFrontend {
     }
 
     fn end_attach(&mut self) {
-        self.attach_lease.take();
         if let Ok(mut events) = self.container.events.lock() {
             events.push_back(
                 crate::command::instance::feeds::ContainerSlotEvent::Exited {

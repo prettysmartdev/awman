@@ -35,6 +35,21 @@ pub enum CommandOutcome {
 }
 
 impl CommandOutcome {
+    pub fn workflow_owner_view(&self) -> Option<crate::data::terminal::WorkflowOwnerView> {
+        match self {
+            Self::Attach(outcome) => outcome.owner_view.clone(),
+            Self::Relayed(result) => {
+                let value = result.outcome.as_ref()?;
+                if value["kind"].as_str() == Some("Attach") {
+                    serde_json::from_value(value["payload"]["owner_view"].clone()).ok()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// The same final assurance travels through CLI, relay and command storage.
     pub fn automation(&self) -> Option<&crate::data::automation_records::CommandAutomationResult> {
         match self {

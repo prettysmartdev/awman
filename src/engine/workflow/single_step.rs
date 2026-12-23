@@ -523,6 +523,7 @@ impl WorkflowEngine {
                                 &step_name,
                                 &cancel_handle,
                                 &mut wait_rx,
+                                true,
                             )?;
                             match mid {
                                 MidStepOutcome::Continue => continue,
@@ -618,8 +619,12 @@ impl WorkflowEngine {
                     Ok(Some(InterruptibleStepResult::StepCompleted(o)))
                 }
                 MidStepYoloResult::ShowControlBoard => {
-                    let mid =
-                        self.handle_mid_step_control_board(step_name, cancel_handle, wait_rx)?;
+                    let mid = self.handle_mid_step_control_board(
+                        step_name,
+                        cancel_handle,
+                        wait_rx,
+                        true,
+                    )?;
                     Ok(match mid {
                         MidStepOutcome::Continue => None,
                         MidStepOutcome::StepCompleted(o) => {
@@ -653,7 +658,8 @@ impl WorkflowEngine {
                 }
             }
         } else {
-            let mid = self.handle_mid_step_control_board(step_name, cancel_handle, wait_rx)?;
+            let mid =
+                self.handle_mid_step_control_board(step_name, cancel_handle, wait_rx, false)?;
             Ok(match mid {
                 MidStepOutcome::Continue => None,
                 MidStepOutcome::StepCompleted(o) => Some(InterruptibleStepResult::StepCompleted(o)),

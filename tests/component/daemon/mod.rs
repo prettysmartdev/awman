@@ -1,4 +1,5 @@
 mod lifecycle;
+mod resident;
 
 mod api;
 mod automation_routes;

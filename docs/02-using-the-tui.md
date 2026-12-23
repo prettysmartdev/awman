@@ -66,9 +66,9 @@ The TUI is composed of three areas:
 
 - **Tab bar** (top) — one entry per open session, with colour-coded state
 - **Execution window** (middle) — shows command output; overlaid by the container window when an agent is running
-- **Command box** (bottom) — where you type subcommands. On the [squad tab](#the-squad-tab) it is permanently inactive and the card grid holds focus instead.
+- **Command box** (bottom) — where you type subcommands. On the [Squad dashboard](#squad) it is permanently inactive and the card grid holds focus instead.
 
-Once you have a named [project](#projects), a narrow project strip also appears down the left side.
+A narrow [project strip](#the-project-strip) always runs down the left side; its last entry is [Squad](#squad).
 
 The single row under the command box shows the working directory (or the
 active worktree) in Default tabs. In a named project it shows the project name
@@ -303,9 +303,9 @@ not a byte reaches the agent:
 - On an ordinary tab, the container window is minimized. The command keeps
   running, its status bar stays in view, and **Ctrl+M**
   brings the view back.
-- On the [squad tab](12-squad.md#attaching-to-a-running-task), the attach session
-  ends: the local attach clients are closed, every container the squad daemon is
-  running is left alone, and you return to the task grid, where **a** reattaches.
+- On a tab that is **attached to** a running command or task (see [Attaching to a running workflow](05-workflows.md#attaching-to-a-running-workflow)), **Ctrl+\\** and **Ctrl+C** both end only your attachment, in every state: while a container is focused, a parallel slot is focused, the view is minimized, the run is between steps, or a yolo countdown or the Workflow Control Board is open. The viewer's dialogs close without being answered, nothing is typed into the agent, and nothing is cancelled. The status line confirms the detach. The run keeps going, and you can attach again straight away.
+
+Detaching is separate from aborting. On a tab that owns a workflow run, stopping the workflow is a deliberate action (the cancel confirmation, or **Abort** on the Workflow Control Board). Attaching to a whole Squad run opens another view of its live task tab and offers the same authorized board actions. Use **a** on the board to explicitly abort. **Ctrl+C** and **Ctrl+\\** detach that view and return to the original tab. A read-only viewer can inspect a pending board or countdown, with workflow controls unavailable.
 
 The hint bar above the command box shows `ctrl-\ detach` whenever keys are being
 forwarded to a container.
@@ -576,52 +576,35 @@ All tabs share one width: wide enough for the longest tab label (at least 20 col
 | Grey | Idle or completed |
 | Blue | Running (container window hidden, or no container) |
 | Green | Running with a visible container window |
-| Cyan | The [squad tab](#the-squad-tab) |
 | Magenta | Showing a run in a remote (server-cloned) session, for example a squad run you attached to |
 | Red | Exited with error |
 | Yellow | Container silent past the stuck timeout (stuck warning) |
 | Alternating Yellow / Magenta | Background yolo countdown in progress: the colour and the label (`⚠️ yolo in Ns` / `🤘 yolo in Ns`) alternate every second (see [Auto-advance when stuck](05-workflows.md#auto-advance-when-stuck-yolo-mode)) |
 
-The squad tab's cyan and a remote session's magenta are both fixed,
-kind-based colours: they take priority over the execution-phase colours
-above (grey/blue/green/red) but still yield to the yellow stuck warning and
+A remote session's magenta is a fixed,
+kind-based colour: it takes priority over the execution-phase colours
+above (grey/blue/green/red) but still yields to the yellow stuck warning and
 the yolo countdown, since those are live signals about a run in progress.
 
 To drive an awman API server on another machine, use the `awman remote`
 commands; see [Remote mode](09-api-and-remote-mode.md#remote-mode).
 
-### The squad tab
+### Squad
 
-squad — your group of agents, working through the tasks you give them — gets its own singleton
-tab inside this same multi-tab TUI rather than a separate program. Open it
-either of two ways:
+squad — your group of agents, working through the tasks you give them — appears in this same multi-tab TUI as a **pseudo-project**: the last entry of the [project strip](#the-project-strip), always shown, rather than a separate program. Select it with **Ctrl+P**, the arrow keys and **Enter**, or by clicking it. Repeated **Ctrl+P** cycles through your projects and skips Squad. You can also run `awman squad` with no subcommand from a terminal (with a TTY attached and no `-n`/`--json`); awman opens the TUI and selects Squad. The New Tab dialog has no route to Squad.
 
-- Press **Ctrl+T** to open the New Tab dialog, then press **Ctrl-S** while
-  it's focused. The dialog's key-hint row lists it — `[Ctrl+S] open squad` —
-  beside Enter and Esc. This doesn't add a second global `Ctrl-S` binding:
-  outside the New Tab dialog, `Ctrl-S` keeps its usual meanings (cycling
-  parallel container slots, submitting multiline dialogs).
-- Run `awman squad` with no subcommand from a terminal (with a TTY attached
-  and no `-n`/`--json`); awman opens the TUI pre-focused on the squad tab.
+Squad's tabs are:
 
-There is at most one squad tab at a time — opening it again just focuses the
-existing one. It's **cyan** in the tab bar, distinct from every other tab
-colour, and its label is always the fixed word `squad` rather than a
-directory name, since it isn't bound to a project directory.
+- **The dashboard**, always first and labelled `squad`. It is permanent and cannot be closed. Its command box is permanently inactive — it reads `Use ↑ ↓ ← → and Enter to navigate the squad dashboard · Ctrl-T new task` — because the task grid holds focus the whole time, so the arrows work immediately and **Esc** does nothing. **Ctrl-G** (the git sidebar) is a no-op here, since there is no repository to show.
+- **One tab per task run in progress**, labelled with the task's name. It opens in the background when the run starts (focus never moves to it), is an ordinary workflow tab, and closes by itself 30 seconds after the run ends. Its command box reads `This tab runs its own workflow; it takes no commands`. See [Squad task tabs](05-workflows.md#squad-task-tabs).
 
-Otherwise it's an ordinary tab: it takes part in **Ctrl-A**/**Ctrl-D** tab
-cycling, closes through the normal close-tab flow, and keeps its state
-while you're on a different tab. Two things differ. The command box below
-it is permanently inactive — it reads `command (inactive)` with a reminder
-to use the arrow keys and **Enter** — because the task grid holds focus the
-whole time you're on the tab, so the arrows work immediately and **Esc**
-does nothing (type `squad <subcommand> ...` into any other tab's command box
-instead). And what fills the execution window is squad's task list instead
-of plain command output — or, once you attach to a running task, the same
-container / Workflow Overview view a regular workflow tab shows. **Ctrl-G** (the
-git sidebar) is a no-op here, since the tab has no repository to show.
+The tabs are held by the squad daemon, so every TUI connected to it shows the same task tabs, and a TUI started while a run is in progress restores its tab.
 
-The task list is a grid of generously sized rounded cards rather than a
+Press **Ctrl+T** on any Squad tab to start a new task, exactly like **n** on the dashboard. Outside Squad, **Ctrl+T** opens the New Tab dialog as usual, and **Ctrl-S** keeps its usual meanings (cycling parallel container slots, submitting multiline dialogs).
+
+If the daemon isn't running or Squad is disabled when you select Squad, awman asks whether to enable Squad and start the daemon if necessary. Answer **n** or press **Esc** to return to the previous project.
+
+The dashboard's task list is a grid of generously sized rounded cards rather than a
 table. The task name is the card's title, and every value below it carries a
 grey label: `Description`, `Last run` (when it last ran), `Outcome` (what that
 run did — `workflow executed`, `not triggered`, `failed`, `interrupted`,
@@ -633,7 +616,7 @@ cards; selection remains on the same task when the number of columns changes.
 Press **Enter** to open a task's details: its workspace, mount scope,
 interval, overlays, agent/model and timestamps. Press **h** (on a card or in
 the modal) for the task's run history; **Enter** on a run shows it in full.
-The modal's footer lists the available actions: **h** history, **a** attach,
+The modal's footer lists the available actions: **h** history,
 **e** edit, **t** trigger, **c** cancel, **p** pause, **r** resume, **d**
 delete, and **Esc** close. These actions apply to the task shown by the modal. **t**, **c**, **p**, and **d** open a
 `[y]es / [n]o` confirmation before acting, whether pressed on a card or in the
@@ -668,13 +651,13 @@ interview outright. Nothing is saved if the interview is dismissed before it
 is complete. See [squad](12-squad.md) and [Overlays](08-overlays.md)
 for the full behavior and overlay reference.
 
-If the squad daemon needs a bearer key this session does not have, the tab is
-not opened; a modal explains why and offers to mint a new key and restart the
+If the squad daemon needs a bearer key this session does not have, Squad does not
+connect; a modal explains why and offers to mint a new key and restart the
 daemon onto it. Accepting shows you the new key and its shell snippet — see
 [Squad: Authenticating network clients](12-squad.md#authenticating-network-clients).
 
-See [squad](12-squad.md) for what tasks are, the squad tab's key
-bindings, and attaching to a running task.
+See [squad](12-squad.md) for what tasks are, the dashboard's key
+bindings, and watching or attaching to a running task.
 
 ---
 
@@ -688,7 +671,7 @@ What **Ctrl+P** does depends on what you have:
 
 | You have… | Ctrl+P |
 |---|---|
-| Only the Default project | Opens the **New project** wizard |
+| Only the Default project | Starts project selection with the highlight on **+ new project**; **Enter** opens the **New project** wizard |
 | At least one named project | Starts project selection in the project strip |
 
 awman takes Ctrl+P even while an agent's container window is maximized, so it never reaches the agent. It does nothing while another dialog is open.
@@ -723,21 +706,21 @@ Creating a project never moves your existing tabs.
 
 ### The project strip
 
-Once a named project exists, a narrow strip appears on the left. Its top centers `awman` beside the tab bar. Project squares start beside the execution window. **Default** comes first and groups tabs that don't belong to a named project. Each project is a rounded square with a centered single initial, even when projects share the same initial. Press **Ctrl+P** to see their full names.
+The strip is always shown down the left side. Its top centers `awman` beside the tab bar; project squares start beside the execution window. **Default** is always first. Each project is a rounded square with a centered single initial, even when projects share the same initial. Press **Ctrl+P** to see their full names. **Squad** is pinned as the last entry, shown as `S` when compact and `Squad` when expanded, and it stays at the bottom of the strip however many projects you have.
 
 The bar above the command box shows the **Ctrl+P** hint only when the tab is idle. You can still use **Ctrl+P** while a command runs.
 
-- Cyan marks the active project.
+- Cyan marks the active project (or Squad, when Squad is selected).
 - `!` means a tab in that project is stuck or waiting for an answer, or the project itself cannot be used right now.
 
-Press **Ctrl+P** to select. The strip expands to show full project names, with **default** in lowercase. The yellow highlight starts on the active project, and a full-width **+ new project** row appears at the bottom. The status line names the highlighted project, with any problem it has. Choosing a project or pressing **Esc** returns the strip to squares.
+Press **Ctrl+P** to select. The strip expands to show full project names, with **default** in lowercase. The yellow highlight starts on the active project, a full-width **+ new project** row appears, and **Squad** sits below it. A left click on a project, **+ new project** or Squad does the same as moving the highlight there and pressing **Enter**. The status line names the highlighted project, with any problem it has. Choosing a project or pressing **Esc** returns the strip to squares.
 
-If your next input is **Ctrl+P** again, it advances to the next project. Keep pressing **Ctrl+P** to cycle through projects, wrapping back to Default and skipping **+ new project**. Pause for more than one second to switch to the highlighted project, or press **Enter** to switch immediately. The first Ctrl+P alone never switches automatically. Using arrows or any other key cancels cycling and keeps selection manual; mouse or paste input also cancels cycling.
+If your next input is **Ctrl+P** again, it advances to the next project. Keep pressing **Ctrl+P** to cycle through projects, wrapping back to Default and skipping both **+ new project** and Squad; reach Squad with the arrow keys. Pause for more than one second to switch to the highlighted project, or press **Enter** to switch immediately. The first Ctrl+P alone never switches automatically. Using arrows or any other key cancels cycling and keeps selection manual; mouse or paste input also cancels cycling.
 
 | Key (while selecting) | Action |
 |---|---|
-| **Up** / **Down** | Move the highlight through the projects and the **+**. Nothing switches yet |
-| **Enter** | Switch to the highlighted project |
+| **Up** / **Down** | Move the highlight through the projects, the **+** and Squad. Nothing switches yet |
+| **Enter** | Switch to the highlighted project (or show Squad) |
 | **Ctrl+P** | Cycle if it was the next input after opening selection; otherwise confirm the highlighted project |
 | **Enter** on **+** | Open the New project wizard |
 | **Ctrl+E** | Open the highlighted project's overview without switching tabs (`Edit`, or `Review` when approval is needed) |
@@ -747,7 +730,7 @@ If your next input is **Ctrl+P** again, it advances to the next project. Keep pr
 Outside selection, the arrow keys do what they normally do.
 
 The selection hint strip above the command box shows the actions available for
-the highlighted project. Ctrl-E and Ctrl-D do nothing on Default, **+ New
+the highlighted project. Ctrl-E and Ctrl-D do nothing on Default, Squad, **+ New
 Project**, or a project whose current state does not allow that action. On an
 open project whose configuration is missing or cannot be read, the strip shows
 **Ctrl-E Repair details**: Ctrl-E then shows why it is unavailable and, on the
@@ -857,7 +840,7 @@ For workflow tabs, awman goes further: the [workflow control board](05-workflows
 | **Ctrl+S** | Switch focus to the next running container (only when [multiple parallel containers](#parallel-containers) are running; otherwise passed to the container's PTY) |
 | **Ctrl+W** | Open workflow control board (during steps, between steps, or at final review after agents exit) |
 | **Ctrl+,** | Open the configuration dialog |
-| **Ctrl+C** | Open the quit or close-tab confirmation, or the workflow-cancel confirmation while a workflow runs (forwarded to the agent while a container is maximized). While a command is asking you a question, Ctrl+C stops that command instead; it never answers the question. Press **Esc** to dismiss a question. |
+| **Ctrl+C** | Detach an attach viewer. Otherwise, open the quit or close-tab confirmation, or the workflow-cancel confirmation while a workflow runs (forwarded to the agent while a container is maximized). While a command is asking you a question, Ctrl+C stops that command instead; it never answers the question. Press **Esc** to dismiss a question. |
 
 While the current tab is running a workflow with a [`context()` overlay](08-overlays.md), the bottom row shows that context's host directory after the CWD/worktree and the squad indicator, space permitting. **Ctrl+Shift+C** copies the full path even when the widget is shortened or hidden for lack of space.
 

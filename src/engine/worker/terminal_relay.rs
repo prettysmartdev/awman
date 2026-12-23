@@ -304,7 +304,8 @@ pub fn wire_frame(frame: TerminalFrame) -> Option<WireFrame> {
         | TerminalFrame::ExecutionClosed { .. }
         | TerminalFrame::ExecutionReplaced { .. }
         | TerminalFrame::CredentialUpdateState { .. }
-        | TerminalFrame::OperationError { .. } => return None,
+        | TerminalFrame::OperationError { .. }
+        | TerminalFrame::ControlState { .. } => return None,
     })
 }
 

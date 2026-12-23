@@ -3,6 +3,19 @@
 **Make target**: `make architecture-lint`
 **Implementation**: `tools/architecture-lint.sh` (shell + grep + awk).
 
+## Shared workflow path
+
+`make architecture-rules` also runs `tools/one-code-path.sh` (WI 0180).
+The rule scans the shared workflow, instance, attachment and presentation
+modules, including new files within the shared run directories. Each
+permitted Squad-related source occurrence is listed in
+`tools/one-code-path-allowlist.txt` with its Decisions for review identifier.
+The comparison counts repetitions, so a new use of an already permitted
+identifier requires review. The scanner also checks Squad-specific module
+paths, retired implementations, the shared leader verdict gate and the
+concrete instance frontend constructor. Both structural rules run in the
+always-selected `lint-architecture` suite.
+
 ## Purpose
 
 The four-layer architecture only stays four layers if a tool enforces it. `make architecture-lint` scans every `.rs` file under `src/` and fails when a lower layer imports from a higher one.

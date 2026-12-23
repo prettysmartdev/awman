@@ -258,6 +258,9 @@ impl<T> DispatchFrontend for T where
 ///
 /// There are deliberately no `Auth` or `Download` arms: neither command is in
 /// the catalogue, so neither is reachable, and WI 0114 F-35 deletes both.
+// Built once per invocation and moved straight into `run_command`; boxing
+// the workflow command would only add indirection.
+#[allow(clippy::large_enum_variant)]
 pub enum BuiltCommand {
     Attach(AttachCommand),
     Init(InitCommand),
@@ -673,17 +676,12 @@ impl<F: CommandFrontend> Dispatch<F> {
         }
         let flags = ResolvedFlags::resolve(&self.frontend, &canonical, spec)?;
         let args = ResolvedArgs::resolve(&self.frontend, &canonical, spec.arguments)?;
-        let mut session = self
+        let session = self
             .session
             .try_read()
             .map_err(|_| CommandError::Other("session is write-locked".into()))?
             .clone();
         let with_check = declares(prerequisites::FLAG_CHECK);
-        if full {
-            let mut context_flags = session.flags().clone();
-            context_flags.squad_prerequisites = !with_check;
-            session.set_flags(context_flags);
-        }
         let project_local_owner = self.project_local_owner(&session);
         let ctx = BuildContext {
             remote_target: self.frontend.flag_string(&canonical, "remote")?,
@@ -924,6 +922,7 @@ impl<F: DispatchFrontend + CliRelayFrontend> Dispatch<F> {
         };
         let facts = self.frontend.relay_facts();
         let hello = crate::data::frontend_protocol::Hello {
+            access: Default::default(),
             protocol: crate::data::frontend_protocol::FRONTEND_SUBPROTOCOL.into(),
             build: env!("CARGO_PKG_VERSION").into(),
             kind: crate::data::frontend_protocol::FrontendKindWire::Cli,

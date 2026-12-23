@@ -40,6 +40,21 @@ pub(super) struct TerminalEntry {
 }
 
 impl TerminalEntry {
+    pub fn control_state(&self) -> Option<TerminalFrame> {
+        matches!(self.record.owner_id, TerminalOwner::Run(_)).then_some(
+            TerminalFrame::ControlState {
+                holder: self.holder,
+                yours: false,
+            },
+        )
+    }
+
+    pub fn publish_control_state(&self) {
+        if let (Some(output), Some(frame)) = (&self.output, self.control_state()) {
+            let _ = output.send(HubMessage::Frame(Arc::new(frame)));
+        }
+    }
+
     pub fn resize(&mut self, cols: u16, rows: u16, notify_pty: bool) {
         let requested_size = (cols, rows);
         let (cols, rows) = super::mirror::normalize_size(cols, rows);

@@ -2,11 +2,8 @@
 //!
 //! The scheduler (Layer 1) decides *when* a task is evaluated and owns its
 //! run row. This module decides *what happens* when one is: resolve the leader
-//! agent and model, assemble the leader prompt, launch the leader in a
-//! container through [`crate::engine::squad::launcher`], drive the shared WI-0092
-//! [`WorkflowRepairLoop`], and — when the task triggered — execute the
-//! generated workflow through the same `ExecWorkflowCommand` path
-//! `awman exec workflow` uses, with worktree isolation forced on.
+//! agent and model, assemble the leader prompt, run the shared workflow command, with
+//! durable workspace and run-scoped policy supplied at admission.
 //!
 //! It lives at Layer 2 because every one of those steps is a Layer-2 concern
 //! (config precedence, workflow validation, command execution). Layer 1 only
@@ -17,36 +14,32 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::command::commands::dynamic_repair::{RepairDecision, WorkflowRepairLoop};
 use crate::command::commands::exec_workflow::{
-    ExecWorkflowCommand, ExecWorkflowCommandFlags, ExecWorkflowCommandFrontend,
+    ExecWorkflowCommand, ExecWorkflowCommandFlags, ExecWorkflowCommandFrontend, LeaderInputs,
+    LeaderVerdictGate,
 };
 // Decision Q13 (WI 0114 F-51): the shared preflight helpers are their own
 // module, so the evaluator no longer reaches into `exec_workflow` for them.
 use crate::command::commands::mount_scope::MountScopeDecision;
 use crate::command::commands::squad::overlay_summary::overlay_inventory;
 use crate::command::commands::squad::runtime_guard::require_container_tier;
+use crate::command::commands::squad::task_policy::TaskPrerequisitePlan;
 use crate::command::commands::workflow_preflight::{
     agents_section_for_leader, configured_default_leader, ensure_agent_image_with_build_output,
-    refresh_stale_workflow_images, validate_generated_workflow, BuildOutputTarget, LeaderChoice,
-    LeaderOrigin, LeaderScope,
+    refresh_stale_workflow_images, BuildOutputTarget, LeaderChoice, LeaderOrigin, LeaderScope,
 };
-use crate::command::commands::workflow_prerequisites::TaskPrerequisitePlan;
-use crate::command::commands::{CollectedOverlays, Command};
+use crate::command::commands::Command;
+use crate::command::dispatch::CommandOutcome;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
-use crate::command::interaction::{resolve_interaction, InteractionDecision, InteractionSlot};
+use crate::command::interaction::{decision_for, InteractionDecision};
 use crate::data::config::daemon::DaemonSettings;
 use crate::data::config::env::EnvSnapshot;
 use crate::data::dynamic_workflow_assets::{build_squad_leader_prompt, ImageRecipePrompt};
 use crate::data::fs::task_store::{MountScope, Task};
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::{AgentName, Session};
-use crate::data::WorkflowStateStore;
-use crate::engine::agent::AgentRunOptions;
-use crate::engine::agent_runtime::frontend::AgentFrontend;
 use crate::engine::container::options::OverlayPermission;
-use crate::engine::container::options::YoloMode;
 use crate::engine::overlay::{ContextOverlay, ContextScope};
 use crate::engine::squad::{
     read_verdict, EvaluationOutcome, EvaluationRequest, TaskEvaluator, RUN_DIR_CONTAINER_PATH,
@@ -64,48 +57,62 @@ pub use image_inputs::{
 /// layout `exec workflow --dynamic`'s leader sees.
 pub const TASK_DIR_CONTAINER_PATH: &str = "/awman/context/workflow";
 
-/// The frontends an unattended squad run needs.
-///
-/// Frontends are Layer 3; the evaluator is Layer 2 and therefore accepts them
-/// through this seam rather than constructing them. The daemon supplies an
-/// implementation that never prompts and never blocks.
-pub trait SquadRunFrontends: Send + Sync {
-    /// A frontend for one leader/repair agent launch. `label` is the repair
-    /// loop's attempt label (`leader`, `leader-repair-1`, …). `mount_scope`
-    /// is the same scope `workflow_frontend` receives — the one captured when
-    /// the task was created, which the frontend answers with and never widens.
-    ///
-    /// The parameter exists because the alternative is a frontend choosing it:
-    /// `UnattendedFrontends` used to pass `MountGitRoot` from Layer 3, which
-    /// meant which directory a squad *leader* mounts was decided by a frontend
-    /// literal and was invisible to the headless-profile table (Q4: a decision
-    ///
-    /// `interaction` is the run's resolved interaction (WI 0141, slot
-    /// `Squad`): the frontend sets `AgentIo::initial_size =
-    /// interaction.pty_size` (a PTY of `daemon.terminal.{cols,rows}`) or pipes
-    /// the agent when it is headless, and decides nothing else about it.
-    /// left in `src/frontend/squad/` is wrong).
-    fn leader_frontend(
-        &self,
-        task: &str,
-        run_id: &crate::data::fs::RunId,
-        run_log_dir: &Path,
-        label: &str,
-        mount_scope: MountScopeDecision,
-        interaction: InteractionDecision,
-    ) -> Result<Box<dyn AgentFrontend>, CommandError>;
+/// Data needed to open the one frontend for a scheduled run, before its
+/// leader launches. The resident instance uses the session and the same
+/// cancellation token the scheduler holds.
+pub struct SquadRunStart {
+    pub task: crate::data::ids::TaskId,
+    pub task_name: String,
+    pub run_id: crate::data::fs::RunId,
+    pub session: Session,
+    pub run_log_dir: PathBuf,
+    pub preset: crate::command::headless::HeadlessDefaults,
+    pub cancel: tokio_util::sync::CancellationToken,
+    pub interaction: InteractionDecision,
+}
 
-    /// A frontend for executing the generated workflow. `mount_scope` is the
-    /// scope captured when the task was created; the frontend must answer
-    /// the mount-scope question with it and never widen it.
-    fn workflow_frontend(
+/// The daemon supplies the ordinary workflow frontend for the entire run.
+pub trait SquadRunFrontends: Send + Sync {
+    fn run_frontend(
         &self,
-        task: &str,
-        run_id: &crate::data::fs::RunId,
-        run_log_dir: &Path,
-        mount_scope: MountScopeDecision,
-        interaction: InteractionDecision,
+        run: &SquadRunStart,
     ) -> Result<Box<dyn ExecWorkflowCommandFrontend>, CommandError>;
+
+    fn run_finished(
+        &self,
+        _run_id: &crate::data::fs::RunId,
+        _end: crate::data::instance_snapshot::RunEndWire,
+        _result: Result<CommandOutcome, CommandError>,
+    ) {
+    }
+}
+
+struct RunTabCompletion<'a> {
+    frontends: &'a dyn SquadRunFrontends,
+    run_id: &'a crate::data::fs::RunId,
+    end: crate::data::instance_snapshot::RunEndWire,
+    result: Option<Result<CommandOutcome, CommandError>>,
+}
+
+impl Drop for RunTabCompletion<'_> {
+    fn drop(&mut self) {
+        self.frontends.run_finished(
+            self.run_id,
+            self.end,
+            self.result.take().unwrap_or(Err(CommandError::Aborted)),
+        );
+    }
+}
+
+fn task_leader_scope(task: &str) -> LeaderScope {
+    LeaderScope::Supplied {
+        rewrite: format!(
+            "set it for this task with `awman config set workflows.dynamic.defaultLeader <agent::model> --task {task}`"
+        ),
+        choose_another: format!(
+            "choose another for this task with `awman config set workflows.dynamic.defaultLeader <agent::model> --task {task}`, or set the task's own agent with `awman squad edit {task}`"
+        ),
+    }
 }
 
 /// The leader agent and model one evaluation will run with.
@@ -126,105 +133,6 @@ pub struct RunPool {
     pub agents: Vec<String>,
     /// Where the leader came from, named on a refusal of a configured one.
     origin: LeaderOrigin,
-}
-
-/// What one run's leader verdict tells the evaluator to do.
-///
-/// The mapping is the load-bearing half of WI 0106 §6d: `workflow.toml`'s mere
-/// presence is no longer evidence of anything, because the durable workspace
-/// keeps one across runs and the leader may legitimately reuse it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VerdictDecision {
-    /// Validate whatever `workflow.toml` is now on disk — freshly written or
-    /// reused from an earlier run — and execute it.
-    RunGeneratedWorkflow { reason: Option<String> },
-    /// The task's triggering condition was not met this run.
-    NotTriggered { reason: Option<String> },
-    /// The run did not follow the verdict protocol at all.
-    Failed(String),
-}
-
-/// Map a run's verdict-file read to the evaluator's outcome.
-///
-/// * absent or unparseable → [`VerdictDecision::Failed`]. A missing verdict is
-///   a broken run (the leader ignored the protocol, crashed, or was killed),
-///   never evidence of a legitimately-unmet condition, so it backs off and
-///   alerts like any other evaluation failure rather than going silent.
-/// * `{"triggered": false}` → [`VerdictDecision::NotTriggered`], **even when a
-///   `workflow.toml` from an earlier triggered run is still on disk**.
-/// * `{"triggered": true}` → [`VerdictDecision::RunGeneratedWorkflow`].
-pub fn decide_from_verdict(
-    verdict: Result<crate::engine::squad::RunVerdict, crate::engine::squad::VerdictError>,
-) -> VerdictDecision {
-    match verdict {
-        Err(error) => VerdictDecision::Failed(error.to_string()),
-        Ok(verdict) if verdict.triggered => VerdictDecision::RunGeneratedWorkflow {
-            reason: verdict.reason,
-        },
-        Ok(verdict) => VerdictDecision::NotTriggered {
-            reason: verdict.reason,
-        },
-    }
-}
-
-/// The error text for a leader that exited non-zero on its own, or `None`
-/// when the exit is not a failure (WI 0112 Part 6).
-///
-/// The rule: a container that exits non-zero *on its own* fails the run; a
-/// container the yolo countdown killed does not. `killed_by_countdown` is the
-/// launcher's word on which of those a 137 was — the exit code alone cannot
-/// tell them apart.
-pub fn leader_exit_failure(
-    exit_code: i32,
-    killed_by_countdown: bool,
-    log_path: &Path,
-) -> Option<String> {
-    if exit_code == 0 || killed_by_countdown {
-        return None;
-    }
-    Some(format!(
-        "leader agent exited with code {exit_code} (log: {})",
-        log_path.display()
-    ))
-}
-
-/// The reason recorded when the countdown killed a leader that never wrote a
-/// verdict.
-pub const LEADER_IDLE_KILL_REASON: &str =
-    "leader idle: killed by the yolo countdown before writing a verdict";
-
-/// Decide a first-attempt leader run from its exit *and* its verdict (WI
-/// 0112 Part 6), in this order:
-///
-/// 1. non-zero exit that was not the countdown's kill → `Failed`, whatever
-///    the verdict says — a crashing leader is a real error even after a
-///    valid `triggered: true`;
-/// 2. countdown kill with no verdict on disk → `NotTriggered` with
-///    [`LEADER_IDLE_KILL_REASON`], no backoff — the leader went idle before
-///    doing anything, which is not a failure;
-/// 3. otherwise the verdict decides exactly as [`decide_from_verdict`], with
-///    a protocol failure's message suffixed by the leader's log path.
-pub fn decide_leader_outcome(
-    exit_code: i32,
-    killed_by_countdown: bool,
-    verdict: Result<crate::engine::squad::RunVerdict, crate::engine::squad::VerdictError>,
-    log_path: &Path,
-) -> VerdictDecision {
-    if let Some(error) = leader_exit_failure(exit_code, killed_by_countdown, log_path) {
-        return VerdictDecision::Failed(error);
-    }
-    if killed_by_countdown && matches!(verdict, Err(crate::engine::squad::VerdictError::Missing(_)))
-    {
-        return VerdictDecision::NotTriggered {
-            reason: Some(LEADER_IDLE_KILL_REASON.to_string()),
-        };
-    }
-    match decide_from_verdict(verdict) {
-        VerdictDecision::Failed(error) => {
-            VerdictDecision::Failed(format!("{error} (log: {})", log_path.display()))
-        }
-        decision => decision,
-    }
 }
 
 /// Give a failed run the reason from its verdict file, when the leader wrote
@@ -357,8 +265,7 @@ impl LocalTaskEvaluator {
         }
     }
 
-    /// Read `daemon.features.squad.interaction` and
-    /// `daemon.terminal.{cols,rows}` live (the daemon passes its reloadable
+    /// Read `daemon.terminal.{cols,rows}` live (the daemon passes its reloadable
     /// config), so a change applies to the next run's spawns.
     pub fn with_daemon_settings(
         mut self,
@@ -382,14 +289,13 @@ impl LocalTaskEvaluator {
         }
     }
 
-    /// The run's interaction (WI 0141): `daemon.features.squad.interaction`.
-    /// A task carries no `exec.interaction` of its own today, so nothing
-    /// requests an override and nothing can be refused; when one exists it
-    /// is passed as `requested` and `allowOverride` applies.
+    /// Every scheduled run has a PTY sized by the daemon.
     fn interaction(&self) -> InteractionDecision {
         let settings = self.daemon_settings();
-        resolve_interaction(InteractionSlot::Squad, None, &settings)
-            .expect("no override is requested, so none can be refused")
+        decision_for(
+            crate::data::config::daemon::Interaction::Interactive,
+            &settings,
+        )
     }
 
     /// Open a session rooted at the task's captured mount scope. The scope
@@ -459,7 +365,7 @@ impl LocalTaskEvaluator {
             .effective_config()
             .dynamic_workflows()
             .map_err(CommandError::from)?;
-        let configured = configured_default_leader(&dynamic, LeaderScope::SquadTask(&task.name))?;
+        let configured = configured_default_leader(&dynamic, task_leader_scope(&task.name))?;
         let pool = dynamic
             .agents_to_models
             .as_ref()
@@ -600,6 +506,7 @@ impl LocalTaskEvaluator {
             task,
             context,
             &pool.agents,
+            &request.cancel,
             sink,
             Some(build_logs),
             definitions,
@@ -642,8 +549,12 @@ impl LocalTaskEvaluator {
         // task creation, so reaching here without a container runtime handle
         // means something is mis-wired.
         require_container_tier(&self.engines)?;
+        if request.cancel.is_cancelled() {
+            return Err(CommandError::Aborted);
+        }
 
         let task = &request.task;
+        crate::engine::container::naming::validate_task_slug(&task.name)?;
         let seed = self.open_session(task)?;
         let job = super::project::load(&self.env, &task.id)?;
         let admitted = job
@@ -665,22 +576,9 @@ impl LocalTaskEvaluator {
             .as_ref()
             .map(|p| p.access())
             .unwrap_or_default();
-        let launch_engine = crate::command::commands::workspace_access::agent_engine_for(
-            workspace_access,
-            &self.engines.agent_engine,
-        );
         // One decision per run: every agent this run spawns (leader, repairs,
         // workflow steps) runs the same way, sized as configured now.
         let interaction = self.interaction();
-        let git_root = session.git_root().to_path_buf();
-        let trusted_git_source = session
-            .is_git_repo()
-            .then(|| {
-                self.engines
-                    .git_engine
-                    .capture_workflow_git_source(&git_root)
-            })
-            .transpose()?;
 
         let mut sink = TracingSink::new(&task.name);
 
@@ -701,7 +599,6 @@ impl LocalTaskEvaluator {
             )?
         };
         let image_root = image_source.root().to_path_buf();
-        let dockerfiles = crate::data::RepoDockerfilePaths::new(&image_root);
 
         // The leader and the agents it is offered, once: the listing it sees
         // and the pool admitted and prepared below are the one list.
@@ -732,7 +629,7 @@ impl LocalTaskEvaluator {
         // with exactly the flags (squad's implied yolo, which never
         // authorizes a strict-mode agent), profiles and access the command
         // runs with, and the command is handed the admitted workflow.
-        let mut command = self
+        let command = self
             .workflow_command(
                 request,
                 admission_session.clone(),
@@ -802,10 +699,9 @@ impl LocalTaskEvaluator {
             )?;
         }
         // A queued project job launches exactly the image it was admitted with.
-        let admitted_image = admitted
-            .as_ref()
-            .map(|admitted| admitted.image_tag(&agent))
-            .transpose()?;
+        if let Some(admitted) = &admitted {
+            admitted.image_tag(&agent)?;
+        }
         // Tell the scheduler which agent/model this run actually uses, so its
         // running-agent log reports the resolution rather than re-deriving it
         // (F-46).
@@ -866,10 +762,8 @@ impl LocalTaskEvaluator {
                 // WI 0163: rebuild the task workspace's stale (or unlabeled)
                 // named images once for the whole pool; a failed rebuild keeps
                 // the previous image and is logged as an `image_stale` warning.
-                // `squad cancel` drops this evaluation's future (the scheduler's
-                // `evaluate_task`), which stops its builds; a run carries no
-                // token of its own to fire.
-                let cancel = tokio_util::sync::CancellationToken::new();
+                // The scheduler's token stops image preparation as well as the run.
+                let cancel = request.cancel.clone();
                 let refresh = refresh_stale_workflow_images(
                     &self.engines,
                     &session,
@@ -950,398 +844,100 @@ impl LocalTaskEvaluator {
         // Gaps in the task's workflow prerequisites reach the leader the same way
         // missing `env()` names do, so it does not design a step that will fail.
         let prompt = with_prerequisite_summary(prompt, &self.engines, &session, task);
+        let leader_ssh_directories = collected.ssh_directories.clone();
+        let collected_overlays = collected.clone();
+        let admitted_definitions = admission.admitted_definitions();
 
-        // The squad daemon resolves the same credentials a foreground launch
-        // would. A daemon without access to them (for example, started where
-        // the keychain is locked) fails the evaluation with that reason; the
-        // typed error keeps its class and code, and the daemon log says
-        // where it happened.
-        // The credentials step every launch shares (never a host refresh:
-        // only a workflow step runs the pre-step guard).
-        let credentials = crate::command::launch::credentials::resolve(
-            &self.engines,
-            &launch_engine,
-            &session,
-            &agent,
-            &leader_definition,
-        )
-        .await
-        .inspect_err(|error| {
-            tracing::error!(
-                task = %task.name,
-                agent = %agent.as_str(),
-                %error,
-                "squad leader: cannot resolve agent credentials in the squad daemon"
-            );
-        })?;
-        let identity = crate::engine::squad::launcher::SquadContainerIdentity::new(
-            task.name.clone(),
-            session.id().to_string(),
-        );
-
-        // Seeded once, before the leader that mounts it is built. Idempotent:
-        // leader-written files, including a prior `workflow.toml`, are kept;
-        // only the static reference assets are rewritten.
-        crate::engine::squad::launcher::seed_task_dir(&request.task_dir)?;
-        let mut repair = WorkflowRepairLoop::new(generated_path.clone(), prompt);
-
-        // The first attempt's verdict reason, kept for the run row once the
-        // workflow has run. Repair attempts never re-decide, so never replace it.
-        let mut verdict_reason: Option<String> = None;
-        // The accepted workflow's agents as admission admitted them, handed
-        // to the workflow command so it is not admitted twice.
-        let mut admitted_agents = Vec::new();
-        let workflow = loop {
-            let label = repair.label();
-            tracing::info!(
-                task = %task.name,
-                run_id = %request.run_id,
-                attempt = %label,
-                agent = %agent.as_str(),
-                model = ?leader.model,
-                "squad evaluation container launching"
-            );
-            let mut run_options = self.leader_run_options(
-                repair.prompt(),
-                leader.model.as_deref(),
-                &image_root,
-                agent.as_str(),
-                &request.task_dir,
-                &request.run_log_dir,
-                collected,
-            );
-            // Headless squad runs (WI 0141) launch the leader in print mode,
-            // piped, like a pushed headless command.
-            run_options.non_interactive = interaction.is_headless();
-            run_options.workspace_plan = workspace_plan.clone();
-            run_options.system_prompt = context_prompt.clone();
-            run_options
-                .context_overlays
-                .extend(resolved_contexts.clone());
-            if let Some(image) = &admitted_image {
-                run_options.image_tag_override = Some(image.clone());
-            }
-            leader_policy.apply_modes(&mut run_options);
-            // The shared build step: notices, the identity stamp, the build,
-            // then the facts of what was built.
-            let instance = crate::command::launch::build_agent(
-                &self.engines,
-                crate::command::launch::BuildRequest {
-                    agent: agent.clone(),
-                    definition: leader_definition.clone(),
-                    window_step: Some(label.clone()),
-                    run_opts: run_options,
-                    session: session.clone(),
-                    launch_engine: launch_engine.clone(),
-                    credentials: credentials.clone(),
-                    policy: leader_policy.policy,
-                    step: None,
-                    squad: Some(identity.clone()),
-                    // A squad leader never asks and never saves.
-                    host_settings: Default::default(),
-                    recovery: Default::default(),
-                },
-                &mut sink,
-            )
-            .await?;
-            let exit = crate::engine::squad::launcher::run_leader(
-                instance,
-                Arc::clone(&self.engines.runtime),
-                &task.name,
-                self.frontends.leader_frontend(
-                    &task.name,
-                    &request.run_id,
-                    &request.run_log_dir,
-                    &label,
-                    mount_scope_decision(task.mount_scope),
-                    interaction,
-                )?,
-            )
-            .await
-            .map_err(CommandError::from)?;
-            // The leader precedes ExecWorkflowCommand's own preflight.
-            // Reject redirected metadata before repair or workflow launches
-            // can adopt it as their trusted baseline.
-            if let Some(source) = &trusted_git_source {
-                self.engines
-                    .git_engine
-                    .ensure_workflow_git_source_unchanged(source)?;
-            }
-            // The leader's own output lives here (the unattended frontend
-            // opened it when the container started); every line about this
-            // attempt names it so a failure can be debugged from the log.
-            let log_path = request
-                .run_log_dir
-                .join(format!("{}.log", exit.container_name));
-            tracing::info!(
-                task = %task.name,
-                run_id = %request.run_id,
-                attempt = %label,
-                exit_code = exit.exit.exit_code,
-                log_path = %log_path.display(),
-                "squad evaluation container finished"
-            );
-            if exit.killed_by_countdown {
-                tracing::warn!(
-                    task = %task.name,
-                    run_id = %request.run_id,
-                    attempt = %label,
-                    log_path = %log_path.display(),
-                    "squad evaluation leader was killed by the yolo countdown"
-                );
-            }
-
-            // WI 0112 Part 6: a leader that exits non-zero on its own fails
-            // the run on every attempt, repair attempts included. A countdown
-            // kill is exempt — it is the engine's normal auto-advance.
-            if let Some(error) =
-                leader_exit_failure(exit.exit.exit_code, exit.killed_by_countdown, &log_path)
-            {
-                tracing::error!(
-                    task = %task.name,
-                    run_id = %request.run_id,
-                    attempt = %label,
-                    exit_code = exit.exit.exit_code,
-                    log_path = %log_path.display(),
-                    "squad evaluation leader failed: {error}"
-                );
-                return Ok(EvaluationOutcome::Failed {
-                    error,
-                    reason: None,
-                });
-            }
-
-            // The leader's verdict for *this* run is the authority on whether
-            // the task triggered. `workflow.toml`'s mere presence is not: the
-            // task workspace is durable, so one may be left over from an
-            // earlier triggered run, and the leader is explicitly allowed to
-            // reuse it rather than rewrite it.
-            //
-            // Only the first attempt consults the verdict. A repair attempt is
-            // by definition re-running a leader that already said "triggered",
-            // so its job is to fix validation, not to re-decide.
-            if repair.is_first_attempt() {
-                match decide_leader_outcome(
-                    exit.exit.exit_code,
-                    exit.killed_by_countdown,
-                    read_verdict(&request.run_log_dir),
-                    &log_path,
-                ) {
-                    // A run that did not follow the protocol is an error, not a
-                    // silent "not triggered": it backs off and alerts like any
-                    // other evaluation failure rather than going quiet forever.
-                    VerdictDecision::Failed(error) => {
-                        tracing::error!(
-                            task = %task.name,
-                            run_id = %request.run_id,
-                            log_path = %log_path.display(),
-                            "squad evaluation produced no usable verdict: {error}"
-                        );
-                        return Ok(EvaluationOutcome::Failed {
-                            error,
-                            reason: None,
-                        });
-                    }
-                    VerdictDecision::NotTriggered { reason } => {
-                        tracing::info!(
-                            task = %task.name,
-                            run_id = %request.run_id,
-                            reason = reason.as_deref().unwrap_or("(none given)"),
-                            stale_workflow_present = generated_path.exists(),
-                            "squad evaluation decided not triggered"
-                        );
-                        return Ok(EvaluationOutcome::NotTriggered { reason });
-                    }
-                    VerdictDecision::RunGeneratedWorkflow { reason } => {
-                        tracing::info!(
-                            task = %task.name,
-                            run_id = %request.run_id,
-                            reason = reason.as_deref().unwrap_or("(none given)"),
-                            "squad evaluation decided triggered"
-                        );
-                        // Its verdict is the leader's to give; a project
-                        // task's generated workflow cannot run, so nothing
-                        // is validated, repaired or built for it.
-                        if admitted.is_some() {
-                            return Err(CommandError::SquadProjectWorkflowUnsupported {
-                                task: task.name.clone(),
-                            });
-                        }
-                        verdict_reason = reason;
-                    }
-                }
-            }
-
-            let validation = validate_generated_workflow(&generated_path, &admission, &mut sink)
-                .await
-                .map(|(workflow, agents)| {
-                    admitted_agents = agents;
-                    workflow
-                });
-            if validation.is_ok() {
-                admission.check_host_settings(&admitted_agents).await?;
-            }
-            match repair.record(validation) {
-                RepairDecision::Accepted(workflow) => break *workflow,
-                RepairDecision::Exhausted(error) => {
-                    return Ok(EvaluationOutcome::Failed {
-                        error: error.to_string(),
-                        reason: None,
-                    });
-                }
-                RepairDecision::Retry { attempt, error } => {
-                    tracing::warn!(
-                        task = %task.name,
-                        attempt,
-                        "squad: generated workflow failed validation: {error}"
-                    );
-                }
-            }
-        };
-
-        tracing::info!(
-            task = %task.name,
-            run_id = %request.run_id,
-            workflow_path = %generated_path.display(),
-            "squad workflow generated and validated"
-        );
-
-        // Build any missing step-agent images before execution, exactly as the
-        // dynamic path does (WI-0092 §9b) — the generated workflow may pick
-        // agents other than the leader. Build output goes to the per-build log
-        // files, not the daemon log. The agents are the workflow command's
-        // own image scope, so it has nothing left to refresh or build.
-        let launched = admission.launched(&workflow)?;
-        let step_agents =
-            crate::command::commands::workflow_preflight::validate_workflow_agent_dockerfiles(
-                &launched,
-                &dockerfiles,
-            )?;
-        let workflow_agents: Vec<String> =
-            crate::command::commands::workflow_prerequisites::WorkflowPreflightPlan::for_workflow(
-                &workflow,
-                &launched,
-                &session,
-                admission.default_agent(),
-            )
-            .image_agents()?
-            .into_iter()
-            .map(|agent| agent.as_str().to_owned())
-            .collect();
-        drop(launched);
-        // Whether this run made every step image ready itself (refreshing a
-        // stale one once, reported against the run), so the workflow command
-        // only reports their readiness.
-        let images_prepared = match &prepared {
-            // WI 0105: one generation per run. A step agent the leader picked
-            // that was not prepared fails here; it is never built mid-run.
-            // The workflow command still checks the pinned images' CLIs.
-            Some(prepared) => {
-                for step_agent in &step_agents {
-                    prepared.require(&task.name, step_agent)?;
-                }
-                false
-            }
-            None => {
-                let _preparation = PreparationGuard::new(&request.progress, &request.run_id);
-                // A step agent outside the leader's pool was not covered by the
-                // refresh above. Refresh its stale image here, where the build
-                // is reported against this run (WI 0105), instead of leaving it
-                // to the workflow's own preflight, which reports nothing to it.
-                // `squad cancel` drops this evaluation's future (the scheduler's
-                // `evaluate_task`), which stops its builds; a run carries no
-                // token of its own to fire.
-                let cancel = tokio_util::sync::CancellationToken::new();
-                let outside_pool: Vec<String> = workflow_agents
-                    .iter()
-                    .filter(|step_agent| !pool_agents.contains(step_agent))
-                    .cloned()
-                    .collect();
-                if !outside_pool.is_empty() {
-                    let refresh = refresh_stale_workflow_images(
-                        &self.engines,
-                        &session,
-                        &outside_pool,
-                        &cancel,
-                        &mut sink,
-                        Some(&mut build_logs),
-                        &admission.admitted_definitions(),
-                    )
-                    .await?;
-                    report_stale(&request.progress, &request.run_id, &refresh.warnings);
-                }
-                for step_agent in &workflow_agents {
-                    ensure_agent_image_with_build_output(
-                        &self.engines,
-                        step_agent,
-                        &session,
-                        &cancel,
-                        &mut sink,
-                        Some(&mut build_logs),
-                        &admission.admitted_definitions(),
-                    )
-                    .await?;
-                }
-                true
-            }
-        };
-        // The command runs the workflow admitted above, as admitted: it
-        // neither reads `workflow.toml` again nor admits it twice.
+        // The shared command starts with the images prepared above. Its
+        // leader, repairs, and generated workflow use the same frontend.
         drop(admission);
-        command = command.with_caller_admission(
-            crate::command::commands::exec_workflow::CallerAdmission {
-                workflow: workflow.clone(),
-                agents: admitted_agents,
-                images_prepared,
-            },
-        );
-
-        // Record the engine's own state file on the run row *before* the
-        // workflow starts, so the daemon's workflow route can serve live state.
-        let workflow_name = crate::engine::workflow::workflow_name_for(&workflow);
-        let uses_worktree = task.uses_worktree();
-        let state_path = self.workflow_state_path(
-            &session,
-            &generated_path,
-            &workflow_name,
-            uses_worktree,
-            &request.run_log_dir,
-        )?;
-        request
-            .progress
-            .workflow_started(&request.run_id, &generated_path, &state_path);
-        tracing::info!(
-            task = %task.name,
-            run_id = %request.run_id,
-            workflow_path = %generated_path.display(),
-            workflow_state_path = %state_path.display(),
-            "squad workflow starting"
-        );
-
+        let prepared_agents = if prepared.is_none() && admitted.is_none() {
+            pool_agents.clone()
+        } else {
+            Vec::new()
+        };
+        let mut contexts = vec![ContextOverlay {
+            scope: ContextScope::Workflow,
+            host_path: request.task_dir.clone(),
+            container_path: PathBuf::from(TASK_DIR_CONTAINER_PATH),
+            permission: OverlayPermission::ReadWrite,
+        }];
+        contexts.extend(resolved_contexts);
+        let mut command = command
+            .with_leader_inputs(LeaderInputs {
+                label: task.name.clone(),
+                prompt,
+                choice: LeaderChoice {
+                    agent: agent.clone(),
+                    model: leader.model,
+                    origin: pool.origin,
+                },
+                offered_agents: pool_agents,
+                admitted_definitions,
+                collected_overlays,
+                leader_mounts: vec![crate::engine::overlay::DirectorySpec {
+                    host: request.run_log_dir.to_string_lossy().into_owned(),
+                    container: RUN_DIR_CONTAINER_PATH.to_string(),
+                    permission: OverlayPermission::ReadWrite,
+                }],
+                ssh_directories: leader_ssh_directories,
+                context_overlays: contexts,
+                system_prompt: context_prompt,
+                project_plan: workspace_plan,
+                image_root,
+                prepared_agents,
+            })
+            .with_leader_verdict_gate(LeaderVerdictGate {
+                verdict_file: request.run_log_dir.join(VERDICT_FILE_NAME),
+                proceed_refusal: admitted.as_ref().map(|_| {
+                    CommandError::SquadProjectWorkflowUnsupported {
+                        task: task.name.clone(),
+                    }
+                    .to_string()
+                }),
+            });
         if let Some(prepared) = &prepared {
-            // WI 0105: the steps run the images prepared from the task
-            // context, and setup/teardown its project image.
-            // `prepare_run_images` checked that the context is `task_dir`.
             command = command.with_lease_images(prepared.binding());
-            if task.mount_scope == MountScope::Directory {
-                command = command.with_image_root(request.task_dir.clone());
-            }
         }
-        let outcome = self
-            .run_workflow_command(request, &session, command, interaction)
-            .await?;
-
-        tracing::info!(
-            task = %task.name,
-            run_id = %request.run_id,
-            exit_code = ?outcome.exit_code,
-            "squad workflow finished"
-        );
-
+        if task.mount_scope == MountScope::Directory {
+            command = command.with_image_root(request.task_dir.clone());
+        }
+        // Capture the actual state path emitted after the command has
+        // prepared the checkout and initialized the workflow engine.
+        let state_path = Arc::new(std::sync::Mutex::new(None));
+        let progress = Arc::clone(&request.progress);
+        let run_id = request.run_id.clone();
+        let state_path_for_run = state_path.clone();
+        let command = command.with_workflow_started(Arc::new(move |workflow, state| {
+            progress.workflow_started(&run_id, workflow, state);
+            *state_path_for_run.lock().unwrap() = Some(state.to_path_buf());
+        }));
+        let outcome = match self
+            .drive_command(request, &session, command, interaction, sink.messages)
+            .await
+        {
+            Err(CommandError::LeaderProceedRefused { .. }) => {
+                return Err(CommandError::SquadProjectWorkflowUnsupported {
+                    task: task.name.clone(),
+                })
+            }
+            other => other?,
+        };
+        let verdict = outcome
+            .leader_verdict
+            .ok_or_else(|| CommandError::LeaderVerdictInvalid {
+                reason: "leader stopped before reporting a verdict".into(),
+            })?;
+        if !verdict.proceed {
+            return Ok(EvaluationOutcome::NotTriggered {
+                reason: verdict.reason,
+            });
+        }
+        let workflow_state_path = state_path.lock().unwrap().clone();
         Ok(EvaluationOutcome::WorkflowExecuted {
-            reason: verdict_reason,
+            reason: verdict.reason,
             workflow_path: generated_path,
-            workflow_state_path: Some(state_path),
+            workflow_state_path,
             exit_code: outcome.exit_code,
         })
     }
@@ -1362,25 +958,43 @@ impl LocalTaskEvaluator {
         // Stamp every generated-workflow step container with the same squad
         // identity the evaluation leader carries, so prefix discovery finds the
         // whole task's container set — not just the leader (BLOCKER-1).
-        let squad_identity = crate::engine::squad::launcher::SquadContainerIdentity::new(
-            task.name.clone(),
-            session.id().to_string(),
-        );
+        let identity = crate::command::launch::ContainerIdentity {
+            name_prefix: format!(
+                "{}{}",
+                crate::engine::container::naming::SQUAD_NAME_PREFIX,
+                task.name
+            ),
+            labels: vec![
+                (
+                    crate::engine::squad::launcher::SESSION_LABEL_KEY.into(),
+                    session.id().to_string(),
+                ),
+                (
+                    crate::engine::squad::launcher::TASK_LABEL_KEY.into(),
+                    task.name.clone(),
+                ),
+            ],
+        };
         let workflow_flags = squad_workflow_flags(generated_path, task, interaction);
         let command = ExecWorkflowCommand::new(workflow_flags, self.engines.clone(), session)
             .with_frontend_kind(crate::command::dispatch::catalogue::FrontendKind::SQUAD_LOCAL)
-            .with_squad_identity(squad_identity)
+            .with_container_identity(identity)
+            .with_cancellation(request.cancel.clone())
+            .with_preset_answers(crate::command::headless::HeadlessDefaults::captured(
+                mount_scope_decision(task.mount_scope),
+            ))
+            .with_prerequisite_origin(
+                crate::data::workflow_prerequisites::PrerequisiteOrigin::AssumedAll,
+            )
             // Every step container also gets the durable task workspace at the
             // stable `context(workflow)` path, so a task's persistent data is
             // reachable from its workflow as well as from its leader.
-            .with_task_workspace(request.task_dir.clone())
+            .with_durable_context_dir(request.task_dir.clone())
             // The task's captured scope decides which prerequisites the run
             // preflight and the generated workflow check (WI 0088).
             .with_prerequisite_scope(
-                crate::command::commands::workflow_prerequisites::TaskPrerequisitePlan::for_task(
-                    task,
-                )
-                .run_scope(),
+                crate::command::commands::squad::task_policy::TaskPrerequisitePlan::for_task(task)
+                    .run_scope(),
             );
         if task.uses_worktree() {
             return command;
@@ -1389,8 +1003,7 @@ impl LocalTaskEvaluator {
         // own mounted directory, which must survive every run untouched.
         // Keep awman's workflow-state bookkeeping — which is written,
         // rewritten and deleted every run — in this run's directory
-        // instead. Must agree with `workflow_state_path`, which is what the
-        // run row records for the daemon's workflow route.
+        // instead. The command publishes the actual state file to run progress.
         command.with_workflow_state_root(request.run_log_dir.clone())
     }
 
@@ -1402,25 +1015,55 @@ impl LocalTaskEvaluator {
         request: &EvaluationRequest,
         session: &Session,
         command: ExecWorkflowCommand,
+        _interaction: InteractionDecision,
+    ) -> Result<crate::command::commands::exec_workflow::ExecWorkflowOutcome, CommandError> {
+        self.drive_command(request, session, command, self.interaction(), Vec::new())
+            .await
+    }
+
+    async fn drive_command(
+        &self,
+        request: &EvaluationRequest,
+        session: &Session,
+        command: ExecWorkflowCommand,
         interaction: InteractionDecision,
+        messages: Vec<UserMessage>,
     ) -> Result<crate::command::commands::exec_workflow::ExecWorkflowOutcome, CommandError> {
         let task = &request.task;
+        if request.cancel.is_cancelled() {
+            return Err(CommandError::Aborted);
+        }
         if let Some(task_policy) = &task.prerequisites {
             let options = crate::command::commands::workflow_prerequisites::WorkflowPrerequisiteFlowOptions::for_session(
                 session, crate::command::dispatch::catalogue::FrontendKind::SQUAD_LOCAL, &Default::default(), None,
                 crate::data::workflow_prerequisites::PrerequisiteOrigin::AssumedAll, None);
-            crate::command::commands::workflow_prerequisites::check_task_widening(
+            crate::command::commands::squad::task_policy::check_task_widening(
                 task_policy,
                 &options.policy,
             )?;
         }
-        let mut workflow_frontend = self.frontends.workflow_frontend(
-            &task.name,
-            &request.run_id,
-            &request.run_log_dir,
-            mount_scope_decision(task.mount_scope),
+        let mut workflow_frontend = self.frontends.run_frontend(&SquadRunStart {
+            task: task.id.clone(),
+            task_name: task.name.clone(),
+            run_id: request.run_id.clone(),
+            session: session.clone(),
+            run_log_dir: request.run_log_dir.clone(),
+            preset: crate::command::headless::HeadlessDefaults::captured(mount_scope_decision(
+                task.mount_scope,
+            )),
+            cancel: request.cancel.clone(),
             interaction,
-        )?;
+        })?;
+        use crate::data::instance_snapshot::RunEndWire;
+        let mut completion = RunTabCompletion {
+            frontends: self.frontends.as_ref(),
+            run_id: &request.run_id,
+            end: RunEndWire::Cancelled,
+            result: None,
+        };
+        for message in messages {
+            workflow_frontend.write_message(message);
+        }
         if task.prerequisites.is_none() && !TaskPrerequisitePlan::for_task(task).is_directory() {
             // A task created before workflow prerequisites existed (WI 0149):
             // "ask" resolves to deny here, and explicit step overlays still work.
@@ -1434,141 +1077,81 @@ impl LocalTaskEvaluator {
                 text: notice,
             });
         }
-        command.run_with_frontend(workflow_frontend).await
+        let command = command.with_cancellation(request.cancel.clone());
+        let result = run_on_command_thread(move || command.run_with_frontend(workflow_frontend))
+            .await
+            .unwrap_or_else(Err);
+        completion.result = Some(match &result {
+            _ if request.cancel.is_cancelled() => Err(CommandError::Aborted),
+            Ok(outcome) => Ok(CommandOutcome::ExecWorkflow(outcome.clone())),
+            Err(err) => Err(CommandError::Relayed(crate::command::error::RelayedError {
+                code: err.code().into(),
+                exit_code: i32::from(err.exit_code()),
+                message: err.to_string(),
+                details: err.details(),
+            })),
+        });
+        completion.end = run_end(request.cancel.is_cancelled(), &result);
+        result
     }
+}
 
-    /// The leader's run options: yolo (so an unattended agent never blocks on
-    /// a permission prompt), interactive PTY mode (so attach reconnects to the
-    /// real agent UI), the durable task workspace mounted read-write at the
-    /// `context(workflow)` path, this run's directory mounted read-write so
-    /// the leader can write its verdict, and the task's own overlays merged
-    /// into the standing global/repo/`AWMAN_OVERLAYS` sources.
-    ///
-    /// The task workspace is mounted for *both* workspace modes: a
-    /// custom-directory task gets its custom folder as the working tree and
-    /// still gets `tasks/<name>/workspace/` at the same stable container path,
-    /// so task-scoped persistent data survives across runs either way.
-    #[allow(clippy::too_many_arguments)]
-    fn leader_run_options(
-        &self,
-        prompt: &str,
-        model: Option<&str>,
-        image_git_root: &Path,
-        agent: &str,
-        task_dir: &Path,
-        run_log_dir: &Path,
-        collected: &CollectedOverlays,
-    ) -> AgentRunOptions {
-        // The run directory is a structural, always-on mount, not a
-        // user-specified overlay: it is how the leader reports its verdict for
-        // this run, and its container path is fixed and documented so the
-        // prompt can name it outright.
-        let run_mount = crate::engine::overlay::DirectorySpec {
-            host: run_log_dir.to_string_lossy().into_owned(),
-            container: RUN_DIR_CONTAINER_PATH.to_string(),
-            permission: OverlayPermission::ReadWrite,
-        };
+/// Drive the shared command on a dedicated thread, as an ordinary instance
+/// tab's command is driven (`EngineInstance::submit`). The instance frontend
+/// asks questions synchronously (a person-opened control board, for one);
+/// parking a Tokio worker there pins it for the whole wait and can strand the
+/// host pump in that worker's LIFO slot, so the board is never delivered.
+/// Dropping the returned future leaves the thread to finish on the command's
+/// own cancellation token.
+async fn run_on_command_thread<F, Fut, T>(start: F) -> Result<T, CommandError>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T>,
+    T: Send + 'static,
+{
+    let handle = tokio::runtime::Handle::current();
+    let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+    // The dynamic-workflow launch stack needs the CLI main thread's budget.
+    std::thread::Builder::new()
+        .name("awman-command".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let result = handle.block_on(Box::pin(start()));
+            let _ = finished_tx.send(result);
+        })
+        .map_err(|error| CommandError::Other(format!("cannot start the run's thread: {error}")))?;
+    finished_rx.await.map_err(|_| CommandError::Aborted)
+}
 
-        AgentRunOptions {
-            yolo: Some(YoloMode::Enabled),
-            yolo_authorized: false,
-            non_interactive: false,
-            initial_prompt: Some(prompt.to_string()),
-            model: model.map(str::to_string),
-            image_tag_override: Some(crate::data::image_tags::agent_image_tag(
-                image_git_root,
-                agent,
-            )),
-            env_passthrough: if collected.env_passthrough.is_empty() {
-                None
-            } else {
-                Some(collected.env_passthrough.clone())
-            },
-            directory_overlays: collected.directories.clone(),
-            overlay_declarations: collected.declarations.clone(),
-            ssh_directories: collected.ssh_directories.clone(),
-            command_mounts: vec![run_mount],
-            include_all_skills: collected.include_all_skills,
-            named_skills: collected.named_skills.clone(),
-            context_overlays: vec![ContextOverlay {
-                scope: ContextScope::Workflow,
-                host_path: task_dir.to_path_buf(),
-                container_path: PathBuf::from(TASK_DIR_CONTAINER_PATH),
-                permission: OverlayPermission::ReadWrite,
-            }],
-            ..Default::default()
-        }
+/// How a run's tab ends, from the shared command's result.
+fn run_end(
+    cancelled: bool,
+    result: &Result<crate::command::commands::exec_workflow::ExecWorkflowOutcome, CommandError>,
+) -> crate::data::instance_snapshot::RunEndWire {
+    use crate::data::instance_snapshot::RunEndWire;
+    if cancelled {
+        return RunEndWire::Cancelled;
     }
-
-    /// The engine's `WorkflowStateStore` file for the run that is about to
-    /// start.
-    ///
-    /// A repository-backed task is worktree-isolated, so the engine's session —
-    /// and therefore its state store — is rooted at the workflow's worktree,
-    /// which is created and disposed of per run.
-    ///
-    /// A directory-workspace task has no worktree, and its mounted directory
-    /// must survive every run untouched (WI 0106 §6a). The state store
-    /// creates, rewrites and — because every scheduled run starts fresh —
-    /// *deletes* its file, so it is rooted at this run's own
-    /// `runs/<run-id>/` directory instead, which is new every run and
-    /// therefore never carries state forward or erases anything the leader or
-    /// its workflow wrote.
-    fn workflow_state_path(
-        &self,
-        session: &Session,
-        workflow_path: &Path,
-        workflow_name: &str,
-        uses_worktree: bool,
-        run_log_dir: &Path,
-    ) -> Result<PathBuf, CommandError> {
-        if !uses_worktree {
-            return Ok(directory_workspace_state_path(run_log_dir, workflow_name));
+    match result {
+        Ok(outcome) if outcome.leader_verdict.as_ref().is_some_and(|v| !v.proceed) => {
+            RunEndWire::Declined
         }
-        let mut inputs = crate::command::commands::checkout_naming::CheckoutNameInputs::workflow(
-            None,
-            workflow_path,
-            session
-                .effective_config()
-                .worktree_naming_policy()
-                .map_err(|e| CommandError::Other(e.to_string()))?,
-        )
-        .single_repository(session.git_root().to_path_buf());
-        inputs.owner.project = session.project().map(|p| p.project_id.to_string());
-        let lifecycle = crate::command::commands::worktree_lifecycle::WorktreeLifecycle::plan(
-            Arc::clone(&self.engines.git_engine),
-            inputs,
-        )?;
-        let worktree = lifecycle.worktree_path().to_path_buf();
-        // A linked worktree is its own git root; before it exists `resolve_root`
-        // cannot say so, and the worktree path is the answer either way.
-        let state_root = self
-            .engines
-            .git_engine
-            .resolve_root(&worktree)
-            .unwrap_or(worktree);
-        Ok(WorkflowStateStore::at_git_root(state_root).state_path(None, workflow_name))
+        // A paused run (no exit code) did not complete.
+        Ok(outcome) if outcome.exit_code == Some(0) => RunEndWire::Completed,
+        _ => RunEndWire::Failed,
     }
 }
 
 #[async_trait]
 impl TaskEvaluator for LocalTaskEvaluator {
+    fn cooperative_cancellation(&self) -> bool {
+        true
+    }
+
     async fn evaluate(&self, request: EvaluationRequest) -> EvaluationOutcome {
-        let mut evaluator = self.clone();
-        evaluator.engines.runtime = Arc::new(
-            crate::command::commands::api_server::owned_runtime::CommandOwnedRuntime::new(
-                self.engines.runtime.clone(),
-                "",
-            )
-            .with_owner(crate::data::terminal::TerminalOwnerInfo {
-                owner: crate::data::terminal::TerminalOwner::Run(request.run_id.clone()),
-                feature: crate::data::daemon_state::FeatureName::Squad,
-                source: None,
-                attempt: 1,
-                allow_remote_input: false,
-            }),
-        );
-        let outcome = match evaluator.evaluate_inner(&request).await {
+        // The tab relay owns the PTY and registers it with the shared hub.
+        // A second runtime registration would create a second input grant.
+        let outcome = match self.evaluate_inner(&request).await {
             Ok(outcome) => outcome,
             // Never panic and never propagate: the scheduler records the error
             // and grows the task's backoff.
@@ -1579,20 +1162,6 @@ impl TaskEvaluator for LocalTaskEvaluator {
         };
         with_verdict_reason_on_failure(outcome, &request.run_log_dir)
     }
-}
-
-/// Where a directory-workspace task's engine workflow-state file lives:
-/// inside *this run's* `runs/<run-id>/` directory, never inside the durable
-/// task workspace the run mounts.
-///
-/// The engine writes, rewrites and — since every scheduled squad run starts
-/// fresh rather than resuming — deletes this file. Rooting it at the mounted
-/// directory would put that create/delete cycle inside a directory WI 0106
-/// §6a requires to survive every run untouched. A run-scoped directory is new
-/// each run, so it can neither carry stale state forward nor erase anything
-/// the leader or its workflow wrote.
-fn directory_workspace_state_path(run_log_dir: &Path, workflow_name: &str) -> PathBuf {
-    WorkflowStateStore::at_git_root(run_log_dir.to_path_buf()).state_path(None, workflow_name)
 }
 
 /// The flags a squad-generated workflow always run with: interactive PTY mode
@@ -1609,7 +1178,7 @@ fn directory_workspace_state_path(run_log_dir: &Path, workflow_name: &str) -> Pa
 fn squad_workflow_flags(
     workflow_path: &Path,
     task: &Task,
-    interaction: InteractionDecision,
+    _interaction: InteractionDecision,
 ) -> ExecWorkflowCommandFlags {
     let uses_worktree = task.uses_worktree();
     let overlays = &task.overlays;
@@ -1619,11 +1188,11 @@ fn squad_workflow_flags(
         // The task's stored prerequisite decisions (WI 0149), layered under
         // flags and over the global `squad.workflows.prerequisites` block by
         // the one Layer 0 merge.
-        squad_task_prerequisites: prerequisites,
+        stored_prerequisite_policy: prerequisites,
         overlay_source: crate::data::config::overlays::OverlaySource::SquadTask,
         workflow: Some(workflow_path.to_path_buf()),
         work_item: None,
-        non_interactive: interaction.is_headless(),
+        non_interactive: false,
         plan: false,
         allow_docker: false,
         worktree: uses_worktree,
@@ -1793,17 +1362,20 @@ impl BuildOutputTarget for SquadBuildLogs {
 /// A `UserMessageSink` for the unattended path: messages go to the daemon log.
 struct TracingSink {
     task: String,
+    messages: Vec<UserMessage>,
 }
 
 impl TracingSink {
     fn new(task: &str) -> Self {
         Self {
             task: task.to_string(),
+            messages: Vec::new(),
         }
     }
 }
 
-/// The squad daemon has no agent windows: launch reports are its log lines.
+/// Preparation precedes the first launch. Replay its notices into the
+/// admitted command while keeping failed preparation visible in daemon logs.
 impl crate::command::launch::LaunchReports for TracingSink {}
 
 impl UserMessageSink for TracingSink {
@@ -1817,6 +1389,7 @@ impl UserMessageSink for TracingSink {
             }
             _ => tracing::info!(task = %self.task, "{}", message.text),
         }
+        self.messages.push(message);
     }
     fn replay_queued(&mut self) {}
     /// A failed refresh kept the previous image (the WI 0163 fallback). It
@@ -1923,7 +1496,7 @@ fn with_prerequisite_summary(
     // are omitted (not marked unavailable), so the leader is never told a
     // Git step is impossible merely because the task has no repository.
     let summary =
-        crate::command::commands::workflow_prerequisites::TaskPrerequisitePlan::for_task(task)
+        crate::command::commands::squad::task_policy::TaskPrerequisitePlan::for_task(task)
             .leader_summary(engines, session, task.prerequisites.as_ref());
     if summary.trim().is_empty() {
         return prompt;
@@ -1983,7 +1556,7 @@ mod leader_tests {
             guidance: Vec::new(),
             guidance_counts: Default::default(),
         };
-        configured_default_leader(&resolved, LeaderScope::SquadTask("nightly"))
+        configured_default_leader(&resolved, task_leader_scope("nightly"))
     }
 
     #[test]
@@ -2152,5 +1725,76 @@ mod leader_tests {
             logged.to_string(),
             "image acquisition was cancelled (build log: /logs/1.log)"
         );
+    }
+
+    #[test]
+    fn a_paused_or_failed_run_never_ends_its_tab_as_completed() {
+        use crate::command::commands::exec_workflow::ExecWorkflowOutcome;
+        use crate::data::instance_snapshot::RunEndWire;
+        use crate::data::leader_verdict::LeaderVerdict;
+        let outcome = |proceed: bool, exit_code: Option<i32>| {
+            Ok(ExecWorkflowOutcome {
+                leader_verdict: Some(LeaderVerdict {
+                    proceed,
+                    reason: None,
+                }),
+                workflow: "dynamic-nightly".into(),
+                exit_code,
+                worktree_used: false,
+                prerequisites: None,
+            })
+        };
+        assert_eq!(
+            run_end(false, &outcome(true, Some(0))),
+            RunEndWire::Completed
+        );
+        assert_eq!(
+            run_end(false, &outcome(false, Some(0))),
+            RunEndWire::Declined
+        );
+        // Pause on a board after a "run" verdict: nothing finished.
+        assert_eq!(run_end(false, &outcome(true, None)), RunEndWire::Failed);
+        assert_eq!(run_end(false, &outcome(true, Some(2))), RunEndWire::Failed);
+        assert_eq!(
+            run_end(true, &outcome(true, Some(0))),
+            RunEndWire::Cancelled
+        );
+        assert_eq!(
+            run_end(false, &Err(CommandError::Aborted)),
+            RunEndWire::Failed
+        );
+    }
+
+    /// A run's synchronous question must not park the runtime that delivers
+    /// its answer. On a one-thread runtime the "pump" below can only run if
+    /// the command is off the runtime's worker; driven inline this hangs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_blocking_question_in_a_run_never_parks_the_runtime_that_answers_it() {
+        let (ask_tx, ask_rx) = std::sync::mpsc::channel::<()>();
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel::<&'static str>();
+        let pump = tokio::spawn(async move {
+            loop {
+                if ask_rx.try_recv().is_ok() {
+                    let _ = answer_tx.send("answered");
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run_on_command_thread(move || async move {
+                ask_tx.send(()).unwrap();
+                // As `InstanceCommandFrontend::ask_dialog` waits.
+                answer_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap_or("timed out")
+            }),
+        )
+        .await
+        .expect("the run's thread finished")
+        .unwrap();
+        assert_eq!(result, "answered");
+        pump.await.unwrap();
     }
 }

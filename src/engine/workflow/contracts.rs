@@ -682,6 +682,7 @@ impl WorkflowFrontend for FinalReviewFrontend {
                 .unwrap()
                 .send(EngineRequest::OpenControlBoard {
                     step_name: trace.launched.last().unwrap().clone(),
+                    launch_id: None,
                 })
                 .unwrap();
             Ok(NextAction::Dismiss)
@@ -1073,6 +1074,7 @@ async fn final_parallel_review_waits_for_resumed_agent_to_finish_again() {
         .unwrap()
         .send(EngineRequest::OpenControlBoard {
             step_name: first.clone(),
+            launch_id: None,
         })
         .unwrap();
     assert_eq!(
@@ -1779,6 +1781,7 @@ impl CountdownScenario {
             .expect("engine attached its request channel")
             .send(EngineRequest::OpenControlBoard {
                 step_name: step.into(),
+                launch_id: None,
             })
             .unwrap();
     }

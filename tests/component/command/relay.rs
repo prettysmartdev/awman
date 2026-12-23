@@ -450,6 +450,7 @@ async fn attaching_stuck_events_preserves_workflow_requests_and_parallel_backbon
                 awman::data::launch_metadata::LaunchFacts::phase("initial step"),
             ),
             io: ContainerSlotIo {
+                claim_tx: None,
                 stdout_rx: stdout_rx.into(),
                 stdin_tx,
                 resize_tx,
@@ -468,11 +469,27 @@ async fn attaching_stuck_events_preserves_workflow_requests_and_parallel_backbon
         stuck: Some(rx),
     });
     relay.pump(Some(&session));
-    relay.request_workflow(WorkflowRequestWire::OpenControlBoard {
+    let request = WorkflowRequestWire::OpenControlBoard {
+        launch_id: Some(launch_id),
         step_name: "build".into(),
-    });
+    };
+    assert!(relay.request_workflow(request.clone()));
     assert!(
-        matches!(received.try_recv(), Ok(EngineRequest::OpenControlBoard {step_name}) if step_name == "build")
+        relay.request_workflow(request),
+        "the second viewer joins the same request"
+    );
+    assert!(
+        matches!(received.try_recv(), Ok(EngineRequest::OpenControlBoard {step_name, launch_id: Some(id)}) if step_name == "build" && id == launch_id)
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "only one board request reaches the producer"
+    );
+    assert!(
+        !relay.request_workflow(WorkflowRequestWire::OpenControlBoard {
+            launch_id: Some(awman::data::launch_metadata::LaunchId::new()),
+            step_name: "build".into(),
+        })
     );
     feeds.container.push(ContainerSlotEvent::GroupStarted);
     relay.pump(Some(&session));
@@ -487,6 +504,7 @@ async fn attaching_stuck_events_preserves_workflow_requests_and_parallel_backbon
                 awman::data::launch_metadata::LaunchFacts::phase("next step"),
             ),
             io: ContainerSlotIo {
+                claim_tx: None,
                 stdout_rx: stdout_rx.into(),
                 stdin_tx,
                 resize_tx,
@@ -544,6 +562,7 @@ async fn workflow_requests_reach_an_engine_attached_after_its_launch_window_clos
         feeds.container.launch(
             LaunchMetadata::new(LaunchId::new(), LaunchFacts::phase(title)),
             ContainerSlotIo {
+                claim_tx: None,
                 stdout_rx: stdout_rx.into(),
                 stdin_tx,
                 resize_tx,
@@ -579,16 +598,98 @@ async fn workflow_requests_reach_an_engine_attached_after_its_launch_window_clos
     );
 
     relay.request_workflow(WorkflowRequestWire::OpenControlBoard {
+        launch_id: None,
         step_name: "final step".into(),
     });
     assert!(matches!(
         engine_rx.try_recv(),
-        Ok(EngineRequest::OpenControlBoard { step_name }) if step_name == "final step"
+        Ok(EngineRequest::OpenControlBoard { step_name, launch_id: None }) if step_name == "final step"
     ));
     assert!(
         leader_rx.try_recv().is_err(),
         "Ctrl-W went to the finished leader"
     );
+    drop(relay);
+    s.finish();
+}
+
+#[test]
+fn workflow_snapshot_matches_published_deltas_and_clears_on_submit() {
+    use awman::data::instance_snapshot::YoloState;
+    let s = crate::support::sandbox(
+        "command::relay::workflow_snapshot_matches_published_deltas_and_clears_on_submit",
+    );
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(crate::support::env_snapshot(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let feeds = TabCommandFeeds::new();
+    let mut relay = TabRelay::new(
+        TabId::new(),
+        &session,
+        TabKindWire::Normal,
+        feeds.clone(),
+        None,
+        (80, 24),
+    );
+    let invocation = uuid::Uuid::new_v4();
+    let path = s.work().join("context");
+    feeds
+        .workflow
+        .publish_remote(invocation, Default::default());
+    feeds.workflow.set_context_path(Some(path.clone()));
+    *feeds.yolo_state.lock().unwrap() = Some(YoloState {
+        generation: 1,
+        step_name: "build".into(),
+        remaining_secs: 10,
+        kind: Default::default(),
+    });
+    assert!(relay.snapshot().workflow.is_none());
+    assert!(relay.snapshot().yolo.is_none());
+    let events = relay.pump(Some(&session));
+    let snapshot = relay.snapshot();
+    assert_eq!(snapshot.workflow_invocation_id, Some(invocation));
+    assert_eq!(snapshot.context_path.as_ref(), Some(&path));
+    assert!(events.iter().any(|event| matches!(event,
+        InstanceEvent::Delta(InstanceDelta::Workflow { view, invocation_id, context_path, .. })
+        if view == &snapshot.workflow && invocation_id == &snapshot.workflow_invocation_id && context_path == &snapshot.context_path
+    )));
+    assert!(events.iter().any(|event| matches!(event,
+        InstanceEvent::Delta(InstanceDelta::Yolo { state, .. }) if state == &snapshot.yolo
+    )));
+    let replacement = s.work().join("replacement");
+    feeds.workflow.set_context_path(Some(replacement.clone()));
+    assert_eq!(relay.snapshot().context_path.as_ref(), Some(&path));
+    let events = relay.pump(Some(&session));
+    assert_eq!(relay.snapshot().context_path.as_ref(), Some(&replacement));
+    assert!(events.iter().any(|event| matches!(event,
+        InstanceEvent::Delta(InstanceDelta::Workflow { context_path: Some(path), .. }) if path == &replacement
+    )));
+    let (_, events) = relay.reset_for_submit();
+    let snapshot = relay.snapshot();
+    assert!(
+        snapshot.workflow.is_none()
+            && snapshot.workflow_invocation_id.is_none()
+            && snapshot.context_path.is_none()
+    );
+    assert!(snapshot.yolo.is_none());
+    assert!(events.iter().any(|event| matches!(
+        event,
+        InstanceEvent::Delta(InstanceDelta::Workflow {
+            view: None,
+            invocation_id: None,
+            context_path: None,
+            ..
+        })
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        InstanceEvent::Delta(InstanceDelta::Yolo { state: None, .. })
+    )));
     drop(relay);
     s.finish();
 }
@@ -670,6 +771,7 @@ async fn launch_metadata_and_status_are_forwarded_without_inheritance_or_late_up
         let (stdin_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let (resize_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         ContainerSlotIo {
+            claim_tx: None,
             stdout_rx: stdout_rx.into(),
             stdin_tx,
             resize_tx,
@@ -814,6 +916,7 @@ async fn terminal_records_keep_published_phase_titles_for_attach() {
         let (stdin_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let (resize_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         ContainerSlotIo {
+            claim_tx: None,
             stdout_rx: stdout_rx.into(),
             stdin_tx,
             resize_tx,

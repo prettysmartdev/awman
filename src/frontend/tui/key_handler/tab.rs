@@ -14,25 +14,20 @@ pub(in crate::frontend::tui) fn handle(app: &mut App, action: Action) {
                 return;
             }
             // Ctrl-T while CloseTabConfirm is open closes just this tab.
-            if matches!(app.active_dialog, Some(Dialog::CloseTabConfirm)) {
-                app.active_dialog = None;
-                app.close_active_tab();
+            if app.active_dialog.is_some() {
+                if matches!(
+                    app.active_dialog,
+                    Some(Dialog::CloseTabConfirm | Dialog::WorkflowCancelConfirm)
+                ) {
+                    app.active_dialog = None;
+                    app.close_active_tab();
+                }
                 return;
             }
             let tab = app.active_tab();
-            let proposal = match crate::command::dispatch::frontend_action::propose_new_tab_dialog(
-                tab.new_tab_kind(),
-                tab.session.env(),
+            let proposal = crate::command::dispatch::frontend_action::propose_new_tab_dialog(
                 tab.session.working_dir(),
-            ) {
-                Ok(proposal) => proposal,
-                Err(error) => {
-                    report_new_tab_failure(app, error.to_string());
-                    return;
-                }
-            };
-            // The squad shortcut is advertised in the dialog's key-hint row
-            // (`render/dialog.rs`), next to Enter/Esc, not in the prompt.
+            );
             app.active_dialog = Some(Dialog::TextInput {
                 title: dialogs::NEW_TAB_DIALOG_TITLE.to_string(),
                 prompt: "Working directory:".to_string(),
@@ -85,7 +80,19 @@ pub(in crate::frontend::tui) fn handle(app: &mut App, action: Action) {
                 app.should_quit = true;
                 return;
             }
+            // The close countdown yields to the close flow it announces.
+            if let Some(Dialog::TabClosing(_)) = app.active_dialog {
+                app.active_dialog = None;
+                let tab = app.active_tab_mut();
+                tab.closing_hidden = tab.closing.as_ref().map(|closing| closing.generation);
+            }
             if app.active_dialog.is_some() {
+                return;
+            }
+            // A tab that cannot be closed says why; Ctrl-C can still quit.
+            if let Some(reason) = app.active_tab().close_refusal_text() {
+                app.refuse_close(reason);
+                app.active_dialog = Some(Dialog::QuitConfirm);
                 return;
             }
             if queue::prompt_lease_close(app) {
@@ -93,8 +100,7 @@ pub(in crate::frontend::tui) fn handle(app: &mut App, action: Action) {
             }
             // If a workflow is active in the focused tab, prefer the
             // workflow-cancel confirmation over the close-tab one.
-            // The user can still escape and Ctrl+C again to close
-            // the tab if they really mean it.
+            // Ctrl-T in the confirmation closes the whole tab.
             let workflow_active = app.active_tab().shared.workflow.snapshot().view.is_some();
             if workflow_active
                 && matches!(
@@ -103,10 +109,10 @@ pub(in crate::frontend::tui) fn handle(app: &mut App, action: Action) {
                 )
             {
                 app.active_dialog = Some(Dialog::WorkflowCancelConfirm);
-            } else if app.tabs.len() > 1 {
-                app.active_dialog = Some(Dialog::CloseTabConfirm);
-            } else {
+            } else if app.closing_active_tab_quits() {
                 app.active_dialog = Some(Dialog::QuitConfirm);
+            } else {
+                app.active_dialog = Some(Dialog::CloseTabConfirm);
             }
         }
         Action::CycleContainerWindow => {
@@ -135,9 +141,8 @@ pub(in crate::frontend::tui) fn handle(app: &mut App, action: Action) {
             }
         }
         Action::ToggleGitSidebar => {
-            // WI 0102: the git sidebar is meaningless for the squad tab's
-            // synthetic session, so Ctrl-G is a no-op while it is active.
-            if app.active_tab().is_squad {
+            // A tab that watches no working tree has no diff to show.
+            if !app.active_tab().watch_git {
                 return;
             }
             let tab = app.active_tab_mut();
@@ -168,11 +173,9 @@ pub(in crate::frontend::tui) fn handle(app: &mut App, action: Action) {
 
         // ── Dialog actions ────────────────────────────────────────────
         Action::DetachContainers => {
-            if app.active_tab().is_squad {
-                crate::frontend::tui::squad_attach::detach_squad_attach(app);
-                return;
-            }
-            if crate::frontend::tui::squad_attach::detach_squad_attach(app) {
+            // A viewer is detached before the keymap runs; this is the
+            // ordinary tab's "minimize the container" meaning.
+            if crate::frontend::tui::viewer::detach_viewer(app) {
                 return;
             }
             if app.active_tab().container_overlay_active() {

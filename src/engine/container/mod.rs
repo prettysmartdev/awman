@@ -19,6 +19,8 @@ mod attach_socket;
 pub(crate) mod backend;
 pub mod background;
 pub(crate) mod builtin;
+#[cfg(any(windows, test))]
+mod conpty_startup;
 mod deferred;
 pub mod display;
 pub(crate) mod docker;

@@ -3,4 +3,5 @@ mod env_transport;
 mod environment;
 mod prerequisites;
 mod refusal;
+pub(crate) mod resident;
 mod scheduling;

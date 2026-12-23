@@ -41,6 +41,8 @@ applies them to the running daemon without a restart.
 
 An **instance** is one TUI session hosted by the engine: its tabs, running commands, workflows and dialogs. A **frontend** is a terminal attached to an instance. The TUI you launch is the instance's primary frontend; when it quits, the instance ends the same way a builtin TUI would, with the same prompts about running work.
 
+Closing a secondary view leaves the instance running. Ctrl-C and Ctrl-backslash detach the view. Its authorized workflow controls remain available through the Workflow Control Board, including **a** to explicitly abort.
+
 List the instances on the daemon, optionally filtered by annotation:
 
 ```sh
@@ -51,6 +53,12 @@ awman daemon api dialogs.list id=ins_…
 ```
 
 `awman daemon api --list` shows every action with its route, including `dialogs.answer` (answer a pending dialog by ID) and `ui.request` (ask an instance to open or close a tab or change focus). Engine routes are served on the local listener only. See [API & Remote Mode](09-api-and-remote-mode.md#engine-routes).
+
+### The Squad instance
+
+The squad feature adds one special instance to the list: the **Squad instance**, marked `resident` in `instances.list`. It belongs to the daemon rather than to any TUI, so it has no primary frontend and cannot be quit or deleted. Its tabs are the permanent dashboard and one workflow tab for each task run in progress. Every TUI that selects Squad, on any backend, attaches to it as an additional frontend alongside its own instance; a TUI on the builtin backend connects to the daemon for Squad only.
+
+Frontends of an instance share one run and one set of dialogs and countdowns, so what one sees the others see. Each attaches with an **access level**: **control** (the default) lets it answer dialogs, dismiss countdowns and close a tab. **Read-only** viewers can inspect the run. A frontend can also be scoped to a single tab and then sees and affects only that tab. Terminal input and resize require a separate input grant, available only to a viewer with the appropriate access. In Squad task tabs, typing or explicitly resizing the focused terminal claims that grant for the current TUI. The Squad instance accepts no typed commands, no user-opened tabs and no project changes, and a request the instance refuses is answered with a stable error code such as `control_read_only`, `control_out_of_scope` or `instance_resident`. Closing a running task's tab stops its run; the dashboard refuses to close.
 
 ## Commands, disconnects and process settings
 

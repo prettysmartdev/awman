@@ -36,11 +36,11 @@ use crate::engine::agent_runtime::AgentRuntimeEngine;
 use crate::engine::cleanup::{
     api_sessions::ApiSessionCleanup, apple::AppleCleanup, builtin_store::BuiltinStoreCleanup,
     docker::DockerCleanup, migration_backups::MigrationBackupCleanup, roots, roots::RootInputs,
-    squad_env::SquadEnvironmentCleanup, workflow_context::WorkflowContextCleanup,
-    workflow_state::WorkflowStateCleanup, worktrees::WorktreeCleanup, CleanupControl,
-    CleanupRequest, CleanupSource,
+    workflow_context::WorkflowContextCleanup, workflow_state::WorkflowStateCleanup,
+    worktrees::WorktreeCleanup, CleanupControl, CleanupRequest, CleanupSource,
 };
 use crate::engine::container::ContainerRuntime;
+use crate::engine::squad::env_store::cleanup::SquadEnvironmentCleanup;
 
 mod lease_images;
 #[cfg(test)]

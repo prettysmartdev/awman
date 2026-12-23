@@ -702,6 +702,7 @@ impl WorkflowEngine {
                                 step_name,
                                 cancel_handle,
                                 wait_rx,
+                                true,
                             )?;
                             return Ok(mid_step_result(mid));
                         }

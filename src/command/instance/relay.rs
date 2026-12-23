@@ -153,6 +153,8 @@ struct RelaySlot {
     snapshot: SlotSnapshot,
     terminal: Option<BridgedTerminal>,
     yolo_cancel: Option<SharedYoloCancelFlag>,
+    yolo_generation: u64,
+    countdown_cancelled: bool,
 }
 
 impl RelaySlot {
@@ -258,7 +260,6 @@ fn log_workflow_progress(
 /// The last projected state, for diffing `TabCommandFeeds` into deltas.
 #[derive(Default)]
 struct Projection {
-    status_lines: usize,
     workflow: Option<WorkflowProjection>,
     yolo: Option<YoloState>,
     phase: Option<ExecutionPhase>,
@@ -277,6 +278,16 @@ fn dashboard_wire(data: &AgentsDashboardData) -> Option<AgentsDashboardWire> {
 
 /// One hosted tab's relay.
 pub struct TabRelay {
+    pub(super) open_request_id: Option<uuid::Uuid>,
+    label_override: Option<String>,
+    close_refusal: Option<String>,
+    submittable: bool,
+    terminal_owner: Option<TerminalOwnerInfo>,
+    completion: Option<super::ResultSender>,
+    closing: Option<(
+        std::time::Instant,
+        crate::data::instance_snapshot::TabClosingWire,
+    )>,
     tab_id: TabId,
     session_id: SessionId,
     kind: TabKindWire,
@@ -288,6 +299,8 @@ pub struct TabRelay {
     slots: Vec<RelaySlot>,
     focused: Option<SlotId>,
     engine_requests: Option<tokio::sync::mpsc::UnboundedSender<EngineRequest>>,
+    board_requested: bool,
+    cancelled_countdown: Option<u64>,
     stuck: Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
     /// The sequential launch whose agent reports arrive on `stuck`.
     stuck_launch: Option<crate::data::launch_metadata::LaunchId>,
@@ -324,8 +337,15 @@ impl TabRelay {
         pty_size: (u16, u16),
     ) -> Self {
         Self {
+            open_request_id: None,
             tab_id,
             session_id: session.id(),
+            label_override: None,
+            close_refusal: None,
+            submittable: true,
+            terminal_owner: None,
+            completion: None,
+            closing: None,
             kind,
             session: session_view(session),
             phase: ExecutionPhase::of_session_state(session.state()),
@@ -338,6 +358,8 @@ impl TabRelay {
             slots: Vec::new(),
             focused: None,
             engine_requests: None,
+            board_requested: false,
+            cancelled_countdown: None,
             stuck: None,
             stuck_launch: None,
             projection: Projection {
@@ -350,6 +372,58 @@ impl TabRelay {
             annotations: Annotations::new(),
             project_id: session.project_membership().map(|m| m.project_id),
         }
+    }
+
+    pub(super) fn pin(&mut self, label: String, close_refusal: Option<String>) {
+        self.label_override = Some(label);
+        self.close_refusal = close_refusal;
+        self.submittable = false;
+        // A launch can use a project workspace without belonging to its tab group.
+        self.project_id = None;
+    }
+
+    pub(super) fn adopt(&mut self, owner: TerminalOwnerInfo, completion: super::ResultSender) {
+        self.terminal_owner = Some(owner);
+        self.completion = Some(completion);
+    }
+
+    pub(super) fn finish_adopted(
+        &mut self,
+        result: Result<crate::command::dispatch::CommandOutcome, CommandError>,
+        closing: crate::data::instance_snapshot::TabClosingWire,
+    ) {
+        if let Some(tx) = self.completion.take() {
+            // Closing a finished tab must never race the scheduler's success
+            // record by cancelling the original token during grace.
+            self.feeds.command_cancel = tokio_util::sync::CancellationToken::new();
+            let _ = tx.send(result);
+            self.closing = Some((
+                std::time::Instant::now() + std::time::Duration::from_secs(closing.remaining_secs),
+                closing,
+            ));
+        }
+    }
+
+    pub(super) fn tick_close(
+        &mut self,
+        now: std::time::Instant,
+        expired: &mut Vec<TabId>,
+    ) -> Option<InstanceDelta> {
+        let (deadline, closing) = self.closing.as_mut()?;
+        if now >= *deadline {
+            expired.push(self.tab_id.clone());
+            return None;
+        }
+        let left = deadline.duration_since(now);
+        let seconds = left.as_secs() + u64::from(left.subsec_nanos() != 0);
+        if seconds >= closing.remaining_secs {
+            return None;
+        }
+        closing.remaining_secs = seconds;
+        Some(InstanceDelta::TabClosing {
+            tab_id: self.tab_id.clone(),
+            closing: Some(closing.clone()),
+        })
     }
 
     pub fn tab_id(&self) -> &TabId {
@@ -392,6 +466,26 @@ impl TabRelay {
         self.engine_requests = None;
         self.stuck = None;
         self.stuck_launch = None;
+        // Snapshot readers and connected frontends see the same published
+        // state. Retire the previous command's presentation immediately.
+        let empty_workflow = WorkflowProjection::default();
+        if self.projection.workflow.as_ref() != Some(&empty_workflow) {
+            events.push(self.delta(InstanceDelta::Workflow {
+                tab_id: self.tab_id.clone(),
+                view: None,
+                invocation_id: None,
+                context_path: None,
+                worktree_path: None,
+            }));
+        }
+        self.projection.workflow = Some(empty_workflow);
+        if self.projection.yolo.take().is_some() {
+            events.push(self.delta(InstanceDelta::Yolo {
+                tab_id: self.tab_id.clone(),
+                state: None,
+            }));
+        }
+        self.cancelled_countdown = None;
         // A new command starts unstuck, as a fresh local slot does.
         if self.projection.stuck {
             self.projection.stuck = false;
@@ -406,13 +500,13 @@ impl TabRelay {
                 tab_id: self.tab_id.clone(),
             }));
         }
-        self.projection.status_lines = 0;
         (self.feeds.clone(), events)
     }
 
     /// Bind a submitted command (or the tab's startup command): its channel
     /// ends, and its first container slot as a hub terminal.
     pub fn bind(&mut self, submitted: SubmittedCommand) -> Vec<InstanceEvent> {
+        self.board_requested = false;
         self.command = Some(submitted.feeds);
         self.yolo_mode = submitted.display.unattended;
         let mut events = vec![self.delta(InstanceDelta::YoloMode {
@@ -446,19 +540,29 @@ impl TabRelay {
             SlotKey::Step(_) => SlotId(uuid::Uuid::new_v4()),
         };
         let mut events = Vec::new();
+        let observer = io
+            .as_ref()
+            .and_then(|io| io.stdout_rx.log.clone())
+            .map(|log| {
+                Arc::new(move |bytes: &[u8]| log.write(bytes))
+                    as crate::engine::terminal_hub::bridge::OutputObserver
+            });
         let terminal = match (io, &self.hub) {
             (Some(io), Some(hub)) => Some(
-                hub.bridge_agent_channels(
+                hub.bridge_observed_channels(
                     TerminalRegistration {
                         runtime: launch.facts.runtime,
                         automation: None,
-                        owner: TerminalOwnerInfo {
-                            owner: TerminalOwner::Tab(self.tab_id.clone()),
-                            feature: FeatureName::Engine,
-                            source: None,
-                            attempt: 1,
-                            allow_remote_input: false,
-                        },
+                        owner: self
+                            .terminal_owner
+                            .clone()
+                            .unwrap_or_else(|| TerminalOwnerInfo {
+                                owner: TerminalOwner::Tab(self.tab_id.clone()),
+                                feature: FeatureName::Engine,
+                                source: None,
+                                attempt: 1,
+                                allow_remote_input: false,
+                            }),
                         // Identity from the launch's facts.
                         agent: launch
                             .facts
@@ -477,6 +581,7 @@ impl TabRelay {
                     io.stdout_rx.into_unbounded(),
                     io.stdin_tx,
                     io.resize_tx,
+                    observer,
                 ),
             ),
             _ => None,
@@ -503,11 +608,14 @@ impl TabRelay {
             });
         }
         self.focused = Some(slot_id);
+        self.board_requested = false;
         self.slots.push(RelaySlot {
             key,
             snapshot,
             terminal,
             yolo_cancel: None,
+            yolo_generation: 0,
+            countdown_cancelled: false,
         });
         events
     }
@@ -619,6 +727,7 @@ impl TabRelay {
             return;
         };
         while let Ok(request) = command.dialog_request_rx.try_recv() {
+            self.board_requested = false;
             events.push(InstanceEvent::DialogRaised {
                 tab_id: self.tab_id.clone(),
                 request,
@@ -630,6 +739,7 @@ impl TabRelay {
             });
         }
         if let Ok(result) = command.command_result_rx.try_recv() {
+            self.board_requested = false;
             events.push(InstanceEvent::CommandFinished {
                 tab_id: self.tab_id.clone(),
                 result: command_result_wire(&result),
@@ -732,6 +842,9 @@ impl TabRelay {
                             container_name,
                         }));
                     }
+                }
+                ContainerSlotEvent::SequentialReported { launch_id, status } => {
+                    events.extend(self.report_program_status(launch_id, status));
                 }
                 ContainerSlotEvent::SequentialExited {
                     launch_id,
@@ -851,6 +964,9 @@ impl TabRelay {
                 } => {
                     if let Some(slot) = self.slot_mut(&SlotKey::Step(step_name)) {
                         slot.yolo_cancel = Some(cancel_flag);
+                        slot.yolo_generation = super::feeds::next_countdown_generation();
+                        slot.countdown_cancelled = false;
+                        slot.snapshot.yolo = None;
                     }
                 }
                 ContainerSlotEvent::YoloTick {
@@ -860,6 +976,7 @@ impl TabRelay {
                 } => {
                     if let Some(slot) = self.slot_mut(&SlotKey::Step(step_name.clone())) {
                         let state = YoloState {
+                            generation: slot.yolo_generation,
                             step_name,
                             remaining_secs,
                             kind: slot.snapshot.countdown_kind,
@@ -948,8 +1065,8 @@ impl TabRelay {
                 stuck,
             }));
         }
-        if let Some(status) = reported {
-            events.extend(self.report_program_status(status));
+        if let (Some(launch_id), Some(status)) = (self.stuck_launch, reported) {
+            events.extend(self.report_program_status(launch_id, status));
         }
     }
 
@@ -997,8 +1114,11 @@ impl TabRelay {
     /// Forward the agent's latest self-reported status (OSC 7501) for the
     /// sequential slot that owns the report channel. The engine-side signals
     /// get it too: dialog deferral reads them, as the local TUI's do.
-    fn report_program_status(&mut self, status: Option<EffectiveStatus>) -> Option<InstanceEvent> {
-        let launch_id = self.stuck_launch?;
+    fn report_program_status(
+        &mut self,
+        launch_id: crate::data::launch_metadata::LaunchId,
+        status: Option<EffectiveStatus>,
+    ) -> Option<InstanceEvent> {
         if !self
             .slots
             .iter()
@@ -1012,6 +1132,9 @@ impl TabRelay {
             self.projection.stuck = false;
         }
         let slot = self.slot_mut(&SlotKey::Sequential(launch_id))?;
+        if slot.snapshot.program_status == status && !slot.snapshot.stuck {
+            return None;
+        }
         slot.snapshot.program_status = status.clone();
         if status.is_some() {
             slot.snapshot.stuck = false;
@@ -1053,20 +1176,15 @@ impl TabRelay {
     }
 
     fn pump_feeds(&mut self, events: &mut Vec<InstanceEvent>) {
-        let lines: Vec<StatusLine> = self
+        // A hosted feed has a single reader. Retain history in the
+        // projection only, without cloning every earlier line on each tick.
+        let lines = self
             .feeds
             .status_log
             .lock()
-            .map(|log| log.clone())
+            .map(|mut log| std::mem::take(&mut *log))
             .unwrap_or_default();
-        if lines.len() < self.projection.status_lines {
-            self.projection.status_lines = 0;
-            self.status_log.clear();
-            events.push(self.delta(InstanceDelta::StatusLogReset {
-                tab_id: self.tab_id.clone(),
-            }));
-        }
-        for line in &lines[self.projection.status_lines..] {
+        for mut line in lines {
             if !self.feeds.command_bytes.enabled() {
                 events.push(InstanceEvent::CommandOutput {
                     tab_id: self.tab_id.clone(),
@@ -1075,13 +1193,18 @@ impl TabRelay {
                     text: line.text.clone(),
                 });
             }
+            const MAX_LINE_BYTES: usize = 4096;
+            if line.text.len() > MAX_LINE_BYTES {
+                line.text
+                    .truncate(line.text.floor_char_boundary(MAX_LINE_BYTES));
+                line.text.push_str("… [truncated]");
+            }
             events.push(self.delta(InstanceDelta::StatusLine {
                 tab_id: self.tab_id.clone(),
                 line: line.clone(),
             }));
-            self.status_log.push(line.clone());
+            super::feeds::append_status(&mut self.status_log, line);
         }
-        self.projection.status_lines = lines.len();
 
         let workflow = self.feeds.workflow.snapshot();
         let projected = (
@@ -1163,7 +1286,10 @@ impl TabRelay {
             ExecutionPhase::Done { .. } => LabelColorWire::Done,
             ExecutionPhase::Error { .. } => LabelColorWire::Error,
         };
-        TabLabelWire { text, color }
+        TabLabelWire {
+            text: self.label_override.clone().unwrap_or(text),
+            color,
+        }
     }
 
     // ── Inputs ───────────────────────────────────────────────────────────
@@ -1189,27 +1315,75 @@ impl TabRelay {
     }
 
     /// Esc on a yolo countdown (a step's own, or the sequential one).
-    pub fn cancel_countdown(&self, step_name: Option<&str>) {
-        match step_name.and_then(|step| {
-            self.slots
-                .iter()
+    pub fn cancel_countdown(&mut self, step_name: Option<&str>, generation: Option<u64>) -> bool {
+        if !self.submittable && generation.is_none() {
+            return false;
+        }
+        let matches = |state: &YoloState| generation.is_none_or(|id| id == state.generation);
+        if let Some(step) = step_name {
+            return self
+                .slots
+                .iter_mut()
                 .find(|slot| slot.key == SlotKey::Step(step.to_string()))
-        }) {
-            Some(slot) => {
-                if let Some(flag) = &slot.yolo_cancel {
-                    flag.store(true, Ordering::SeqCst);
-                }
+                .is_some_and(|slot| {
+                    if !slot.countdown_cancelled && slot.snapshot.yolo.as_ref().is_some_and(matches)
+                    {
+                        if let Some(flag) = &slot.yolo_cancel {
+                            slot.countdown_cancelled = true;
+                            flag.store(true, Ordering::SeqCst);
+                            return true;
+                        }
+                    }
+                    false
+                });
+        }
+        // The producer publishes and clears the countdown under this same
+        // lock. A delayed Esc cannot set the flag for the next countdown.
+        let Ok(state) = self.feeds.yolo_state.lock() else {
+            return false;
+        };
+        if let Some(current) = state.as_ref().filter(|state| matches(state)) {
+            if self.cancelled_countdown == Some(current.generation) {
+                return false;
             }
-            None => self.feeds.yolo_cancel_flag.store(true, Ordering::SeqCst),
+            self.cancelled_countdown = Some(current.generation);
+            self.feeds.yolo_cancel_flag.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
         }
     }
 
     /// Ctrl-W: open the workflow control board.
-    pub fn request_workflow(&self, request: WorkflowRequestWire) {
-        if let Some(requests) = &self.engine_requests {
-            let WorkflowRequestWire::OpenControlBoard { step_name } = request;
-            let _ = requests.send(EngineRequest::OpenControlBoard { step_name });
+    pub fn request_workflow(&mut self, request: WorkflowRequestWire) -> bool {
+        let WorkflowRequestWire::OpenControlBoard {
+            step_name,
+            launch_id,
+        } = request;
+        if let Some(launch_id) = launch_id {
+            if !self.slots.iter().any(|slot| {
+                slot.snapshot.launch_metadata().launch_id == launch_id
+                    && !slot.snapshot.dormant
+                    && match &slot.key {
+                        SlotKey::Step(step) => step == &step_name,
+                        SlotKey::Sequential(_) => true,
+                    }
+            }) {
+                return false;
+            }
         }
+        if self.board_requested {
+            return true;
+        }
+        if let Some(requests) = &self.engine_requests {
+            self.board_requested = requests
+                .send(EngineRequest::OpenControlBoard {
+                    step_name,
+                    launch_id,
+                })
+                .is_ok();
+        }
+        self.board_requested
     }
 
     /// A person typed or scrolled in this tab.
@@ -1239,8 +1413,10 @@ impl TabRelay {
     }
 
     pub fn snapshot(&self) -> TabSnapshot {
-        let workflow = self.feeds.workflow.snapshot();
+        let (workflow, workflow_invocation_id, context_path, worktree_path) =
+            self.projection.workflow.clone().unwrap_or_default();
         TabSnapshot {
+            open_request_id: self.open_request_id,
             tab_id: self.tab_id.clone(),
             session: self.session.clone(),
             kind: self.kind.clone(),
@@ -1248,10 +1424,10 @@ impl TabRelay {
             execution_phase: self.phase.clone(),
             current_workflow: self.current_workflow.clone(),
             current_container: self.current_container.clone(),
-            workflow: workflow.view,
-            workflow_invocation_id: workflow.invocation_id,
-            context_path: workflow.context_path,
-            worktree_path: workflow.worktree_path,
+            workflow,
+            workflow_invocation_id,
+            context_path,
+            worktree_path,
             slots: self
                 .slots
                 .iter()
@@ -1271,6 +1447,10 @@ impl TabRelay {
             last_container_summary: None,
             annotations: self.annotations.clone(),
             project_id: self.project_id,
+            closable: self.close_refusal.is_none(),
+            submittable: self.submittable,
+            close_refusal: self.close_refusal.clone(),
+            closing: self.closing.as_ref().map(|(_, closing)| closing.clone()),
         }
     }
 }

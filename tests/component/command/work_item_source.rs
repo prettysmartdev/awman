@@ -1445,7 +1445,7 @@ mod linear_execution {
                 check_only: true,
                 ..Default::default()
             }),
-            squad_task_prerequisites: None,
+            stored_prerequisite_policy: None,
             overlay_source: awman::data::config::overlays::OverlaySource::Cli,
         }
     }

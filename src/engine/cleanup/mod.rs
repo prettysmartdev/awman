@@ -78,9 +78,6 @@ pub mod workflow_state;
 pub mod apple;
 pub mod docker;
 
-// The saved squad environment in the OS keychain.
-pub mod squad_env;
-
 mod host_cli;
 mod producers;
 

@@ -517,7 +517,7 @@ Available via: CLI, TUI, API
 
 | Argument | Kind | Required | Help |
 |---|---|---|---|
-| `name` | string | yes | Task name. |
+| `name` | string | yes | Task name or full task ID. |
 
 | Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
 |---|---|---|---|---|---|---|

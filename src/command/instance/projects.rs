@@ -338,6 +338,8 @@ impl InstanceProjects {
             selected: self.state.selected,
             entries,
             malformed,
+            // Always present; the frontend overlays live status and tabs.
+            squad: Default::default(),
         };
         if self.last.as_ref().is_some_and(|last| {
             let mut previous = last.clone();

@@ -2,7 +2,7 @@
 
 ## Overview
 
-awman follows a **four-layer architecture** that separates data, business logic, command dispatch, and presentation. This design ensures functional parity across four frontend adapters (CLI, TUI, API, squad) while maintaining code health and enabling future frontend implementations.
+awman follows a **four-layer architecture** that separates data, business logic, command dispatch, and presentation. This design ensures functional parity across its frontend adapters (CLI, TUI, API) while maintaining code health and enabling future frontend implementations.
 
 Pattern: one executable with application/runtime dependencies statically linked
 or embedded; only the platform system ABI may remain dynamic, as specified in
@@ -32,7 +32,7 @@ Users select agent binary versions through agent Dockerfiles and installation te
 │  Layer 4: Binary                    │ src/main.rs
 │  (Entry point only)                 │
 ├─────────────────────────────────────┤
-│  Layer 3: Frontends                 │ src/frontend/{cli,tui,api,squad}
+│  Layer 3: Frontends                 │ src/frontend/{cli,tui,api}
 │  (Presentation + Input, no logic)   │
 ├─────────────────────────────────────┤
 │  Layer 2: Command                   │ src/command/
@@ -286,7 +286,7 @@ sanitizes an agent name into a reference.
 - CLI (clap-based command-line interface)
 - TUI (Ratatui-based terminal UI)
 - API (HTTP API server)
-- Squad (HTTP adapter over the squad daemon runtime)
+- Squad has no frontend adapter of its own (WI 0180): its runs are presented through the instance frontend path every tab uses, and its dashboard is part of the TUI. See "Squad tab set, shared run path and attachment".
 
 **Constraint**: Frontends are presentation-only. All business logic lives in Layer 2. Frontends communicate with lower layers via traits that delegate user input and receive outcomes for display.
 
@@ -465,6 +465,8 @@ in `aspec/uxui/cli.md` ("Cleanup (`clean`)"). The layers divide the work:
   with the reviewed facts, rechecks liveness and removes exactly that
   object. Both run off the async executor. This is a small fixed set, not a
   plugin framework, and it has no source for the retired `sbx` runtime.
+  The saved Squad environment's source lives beside its storage owner in
+  `engine::squad::env_store::cleanup` and implements the same `CleanupSource`.
 - **Layer 2 startup** for one-shot cleanup binds the selected identity without
   initializing the builtin backend, upgrading its state or reconciling
   project leases. The individual inventories report unavailable runtimes.
@@ -2011,6 +2013,197 @@ never store authoritative project data and never group by vector index. All sess
 ticked while another project is selected. The TUI presents these operations
 with its controls (see [`../uxui/cli.md`](../uxui/cli.md)).
 
+The projection also carries the **Squad entry** (WI 0180): an entry of its own
+kind, always present, with no `ProjectId`, no repositories and no management
+actions, listing the tab ids of the daemon-held Squad tab set. It is distinct
+from Default and from named projects; frontends never infer it from a project
+id or a position, Ctrl+P cycling excludes it, and project operations refuse it.
+
+## Squad tab set, shared run path and attachment (WI 0180)
+
+Squad is a daemon feature whose running tasks are ordinary workflow tabs held
+by the daemon. This section is the contract for where that state lives, how
+frontends share it, who may change it, and which code may know about Squad.
+The user-facing behaviour is in [`../uxui/cli.md`](../uxui/cli.md) ("Squad in
+the TUI", "Attaching to a running workflow", "Detach and abort").
+
+### One code path
+
+A Squad task tab and an `exec workflow` tab are displayed, controlled and run
+by the same code: one `ExecWorkflowCommand` run, the same
+`InstanceCommandFrontend` and per-command frontend impls
+(`instance/per_command/{exec_workflow,workflow_frontend}.rs`), the same
+instance feeds, snapshot/delta and terminal replay, the same TUI tab,
+container-slot, presenter, countdown, Workflow Control Board, dialog and
+key-handler code, and the same close and cancel flow.
+
+- Squad-specific facts enter that path only as **data supplied when the run
+  starts**: the container identity and labels, the durable context directory,
+  pinned images, the stored prerequisite policy and scope, the leader prompt,
+  the pre-set answers, and the request to close the tab when the run ends.
+  They are neutral inputs of the shared path. The shared path has no `if
+  squad` branch, no Squad-named type or option, and no Squad-only module.
+- **The leader and its verdict.** A Squad task's leader runs through the same
+  leader drive as a dynamic `exec workflow` run (`drive_leader_agent` and the
+  shared `WorkflowRepairLoop`). The shared drive has one generic, optional
+  capability, the **leader verdict gate**, off by default. With the gate on,
+  the first leader attempt must leave a verdict; "do not run" ends the run as
+  an ordinary successful finished run whose outcome carries the verdict and
+  the leader's reason, and "run" continues into the generated workflow in the
+  same run. With the gate off no verdict is read. Squad switches the gate on
+  and maps a "do not run" outcome to the task store's `not triggered`; no
+  Squad result type exists in the shared path.
+- **Pre-set answers.** Questions are answered from start-of-run data by the
+  one Layer 2 answer-profile mechanism (`command::headless`), consulted by the
+  shared frontend before it would ask. There is no Squad frontend.
+- **The only Squad-specific code** outside the shared tab/run path is:
+  1. the Squad sidebar entry and its selection;
+  2. the dashboard (task grid, detail, history and the task creation and
+     editing UI) and its keys;
+  3. task storage and scheduling;
+  4. switching on the verdict gate and supplying the Squad leader prompt;
+  5. the daemon-held owner of the Squad tab set and its lifetime;
+  6. Squad's own commands and API routes;
+  7. the start-of-run code that turns a task into the neutral inputs above.
+
+  Anything else that remains Squad-specific is listed under "Decisions for
+  review" in the change that keeps it, with the reason sharing was impossible.
+- **Enforcement.** A registered architecture test lists the shared modules and
+  fails when one references a Squad-specific type, module or identifier, when
+  a Squad-specific module appears outside the list above, or when the verdict
+  gate is not in the shared drive under a neutral name. A registered
+  behavioural parity test runs one deterministic dynamic workflow as `exec
+  workflow` and as a Squad task and requires equal snapshots, deltas, slot
+  events, presentation frames, countdowns, board availability and control
+  routing, apart from the declared start-of-run data and the verdict step, and
+  the same frontend type.
+
+### The daemon-held Squad tab set
+
+- **Owner.** The Squad tab set is one **resident instance** on the daemon's
+  `EngineInstanceHost`: an ordinary instance (the same `EngineInstance`, tab
+  relays, sessions, feeds, pending dialogs, pump and broadcast) with a
+  lifecycle that has no primary frontend. It is not a second host and not a
+  second tab model. Its id is discoverable from the squad status route and the
+  instance list.
+- **Lifetime.** The resident instance is created when the daemon's squad
+  feature starts and ends only when that feature stops or the daemon shuts
+  down. No frontend connecting, quitting, disconnecting or timing out creates,
+  ends or cancels it or any run in it; a `Quit` frame and `instances.delete`
+  are refused for it. Closing its last task tab does not end it: the dashboard
+  tab is always present and cannot be closed.
+- **Squad and the engine feature.** The instance host object always exists in
+  the daemon. The engine feature governs only ordinary (primary-owned)
+  instances: its `enabled`, `allowEphemeral`, `idleTimeout`, drain and stop do
+  not create, drain or end the resident instance, and the resident instance's
+  frontends, tabs and runs do not count as engine activity or keep an
+  ephemeral engine alive. Frontend attachment to the resident instance is
+  admitted whenever the squad feature is running, whatever the engine
+  feature's state. Squad runs take permits from the squad share of the shared
+  executor, never the engine share.
+- **Tabs.** The dashboard is the first tab and is flagged non-closable in the
+  snapshot; every close route asks one Layer 0 rule and receives one refusal.
+  When the scheduler admits a run, the owner opens a tab and session for it
+  before the leader starts and runs the task's one `ExecWorkflowCommand` as
+  that tab's command with an `InstanceCommandFrontend`, so the leader and the
+  generated workflow publish presentation, container slots, terminals,
+  countdowns and dialogs through the feeds an `exec workflow` tab uses. Per-run
+  log files are kept, written from the same terminal output. The run↔tab
+  identity (task, run id, tab id, session id) is Layer 0 data; every lookup is
+  by run id, so a later run of the same task is never mistaken for an earlier
+  one.
+- **Ending.** When the run's command finishes (completed, failed, cancelled or
+  not triggered) the owner starts the tab's close grace, a daemon-driven
+  countdown published in the tab's snapshot, and closes the tab when it
+  expires. There is one countdown driver, in the daemon. Closing a running
+  task's tab cancels the tab's command through the same `close_tab` path as
+  any tab; the scheduler's run cancellation is the same token, so `squad
+  cancel`, the cancel route and a tab close are one action. A cancelled command
+  is given a bounded time to stop by the normal workflow policy before the
+  scheduler's container sweep.
+- **Always interactive.** Every Squad run uses PTY terminals of
+  `daemon.terminal.{cols,rows}`. Squad interaction reads no configuration.
+  On Windows the engine answers ConPTY's initial cursor-inheritance query
+  for its fresh terminal itself, so startup never depends on a viewer. Only
+  that initial query is consumed; subsequent terminal output is unchanged.
+- **Daemon loss.** The tab set is memory only. After a daemon restart the
+  scheduler reconciles orphaned runs as before and the new resident instance
+  starts with the dashboard alone; frontends are told the old instance ended
+  and never show its tabs as live.
+
+### Multi-frontend synchronization
+
+- Every TUI attaches to the resident instance as an additional (secondary)
+  frontend over the existing `awman.frontend.v1` protocol, whichever backend
+  its own projects use. A builtin-backend TUI holds its local instance for its
+  projects and this one daemon connection for Squad only.
+- The engine is the only author of shared state. A frontend receives a
+  snapshot on attach and reconnect and ordered deltas after it; a sequence gap
+  or lag re-synchronizes from a snapshot. Tabs opened by the engine are
+  delivered to every frontend, with their current workflow view, slots,
+  countdown, pending dialogs and terminal replay. A frontend never
+  reconstructs shared state from its own history.
+- Focus, the selected project, scroll position and window maximize/minimize
+  are per frontend. Everything else in a Squad tab is shared.
+- **At most once.** A mutating request names what it acts on: the dialog id
+  for an answer, the countdown generation for a dismissal, the board/launch
+  for a workflow request, the tab id for a close. The engine applies the first
+  valid request and answers every later or stale one with a typed refusal
+  (`already_answered`, `stale`, `unknown_tab`), which the sender shows; the
+  result reaches every frontend as a delta. A request whose delivery is
+  uncertain after a reconnect is never retransmitted automatically.
+- The dashboard's task and run data stays in the task store, read through the
+  `/v1/squad/*` routes; the instance snapshot carries a revision that changes
+  whenever that data changes, so every frontend refreshes at the same point
+  instead of on its own timer.
+
+### Authority
+
+Three authorities are separate, and holding one never implies another.
+
+| Authority | Grants | Held by |
+|---|---|---|
+| View | the snapshot, deltas, workflow state, board contents and terminal output (filtered and redacted as today) | every admitted frontend or viewer within its `ViewScope` |
+| Workflow control | dialog answers, board choices, countdown dismissal, cancel, submit, tab open/close | a frontend admitted with control access: the local owner's frontends; never a read-only viewer, and an API key only where today's rules already allow it |
+| Terminal input | keystrokes and resize of one terminal | the one holder of that terminal's grant in the terminal hub, taken and released through the existing grant protocol |
+
+- Control access is decided once, at admission, from the caller's principal,
+  the requested access and the view scope, by a pure Layer 2 rule; each
+  mutating frame is checked against it before it reaches a tab. A refusal is a
+  typed error shown to the sender and changes nothing.
+- Existing observer restrictions stay: a secondary frontend cannot perform
+  project operations or open project tabs, and a tab-scoped view can act only
+  on its tab. Only the primary frontend can quit an ordinary instance.
+  Quitting a standalone secondary view releases that frontend's connection.
+  The resident instance adds one rule: no frontend can end it.
+- Terminal input and resize are never granted by control access, and a
+  read-only viewer is never offered the terminal grant. No second terminal
+  ownership mechanism exists.
+
+### Generic attachment
+
+- Attachment resolves a target (terminal, command or task) to a **pinned run**
+  and its **execution owner**, then subscribes to the owner's authoritative
+  presentation and control interface. A Squad task is one resolver; the rest
+  is shared with every other workflow.
+- The owner interface is the instance frontend protocol with a tab-scoped
+  view. A workflow that runs in an instance tab on the daemon (a
+  daemon-backend TUI tab, a relayed CLI command, a Squad task tab) is attached
+  as a tab-scoped secondary frontend and so receives the same snapshot,
+  deltas, dialogs, countdown and terminals as the producing tab. A command the
+  daemon runs outside an instance (API, queue and worker commands) publishes
+  the same tab-shaped state through the same relay types under its command id;
+  no parallel protocol is added. An owner that has no listener (a
+  builtin-backend TUI or a local CLI process) is unreachable and fails with a
+  typed error; attachment never falls back to discovering containers.
+- A viewer has its own cancellation token, subscriptions, slot bridges and
+  dialog channels. Detaching cancels and joins only those, within a bound that
+  holds when the transport is unavailable, releases the viewer's grants at
+  once, and ignores late viewer events. Producer cancellation is a separate
+  token reached only by an explicit abort/cancel with control authority.
+- The Squad-specific follower, attach session and viewer state are removed;
+  `squad attach` is an alias that resolves a task to its current run.
+
 ## Shared runtime, storage and streaming contracts (WI 0078)
 
 These contracts close the open engineering decisions of the nextgen audit
@@ -2308,6 +2501,16 @@ is the settings root itself or contains it, the root is settings, not a skill
 directory: nothing is excluded as a native skill and the selected settings are
 copied (`settings.host_paths` is how such a definition narrows what it brings). Profile run trees remain governed by
 the profile settings/history contract and are not re-snapshotted as host settings.
+Antigravity additionally selects the single regular-file leaf
+`.gemini/antigravity-cli/cache/onboarding.json` (`HostSettingsSpec.regular_files`):
+its ancestors are entered only to reach it, nothing below or beside it in `cache/`
+is selected, and a directory at the leaf is refused before it is opened. The leaf is
+copied intact on the ordinary route. `AgentEngine::build_container_options` then runs
+`antigravity_setup::preflight` against the effective private `.gemini` tree (or the
+entered profile's run tree) and raises `EngineError::AntigravitySetupRequired` when a
+task-supplying interactive launch on the default consumer sign-in route has known
+incomplete setup; unrecognized state is not treated as complete and no marker is
+written or inferred.
 Mount guards transfer staged settings ownership to the launch.
 
 #### Copy policy: budgets and exclusions

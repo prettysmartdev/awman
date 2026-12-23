@@ -76,6 +76,9 @@ impl TerminalSubscription {
             pending.extend(history_frames(entry));
         }
         pending.push_back(snapshot_frame(entry.mirror.snapshot()));
+        if let Some(frame) = entry.control_state() {
+            pending.push_back(frame);
+        }
         if let Some(snapshot) = &entry.record.automation {
             pending.push_back(TerminalFrame::AutomationState {
                 snapshot: Box::new(snapshot.clone()),
@@ -162,6 +165,9 @@ impl TerminalSubscription {
             if let Ok(entry) = state.entry(&self.id) {
                 self.pending
                     .push_back(snapshot_frame(entry.mirror.snapshot()));
+                if let Some(frame) = entry.control_state() {
+                    self.pending.push_back(frame);
+                }
                 if let Some(credentials) = &entry.record.credential_updates {
                     self.pending
                         .push_back(TerminalFrame::CredentialUpdateState {

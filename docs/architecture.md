@@ -115,7 +115,7 @@ All business logic. Commands call engines, read and write Layer 0, and talk to t
 Each frontend implements the per-command frontend traits and renders outcomes. None of them makes a business decision.
 
 - **CLI** (`cli/`) — `CliFrontend` (`command_frontend.rs`) and its per-command implementations (`per_command/`). Messages that arrive while an agent owns the terminal are queued and replayed afterwards (`user_message.rs`). `parallel.rs` draws the multi-agent chrome for parallel workflow groups.
-- **TUI** (`tui/`) — Ratatui. `app.rs` (central state), `tabs.rs` and `tabs/` (per-tab state), `event_loop.rs`, `key_handler.rs` and `keymap.rs` (the full shortcut map), `mouse_handler.rs`, `command_box.rs` and `hints.rs`, `dialogs/` and `dialog_router.rs`, `pty.rs`, `render.rs` and `render/`, `container_view.rs`, `workflow_view.rs` (Workflow Overview), the squad tab and indicator, and `per_command/`.
+- **TUI** (`tui/`) — Ratatui. `app.rs` (central state), `tabs.rs` and `tabs/` (per-tab state), `event_loop.rs`, `key_handler.rs` and `keymap.rs` (the full shortcut map), `mouse_handler.rs`, `command_box.rs` and `hints.rs`, `dialogs/` and `dialog_router.rs`, `pty.rs`, `render.rs` and `render/`, `container_view.rs`, `workflow_view.rs` (Workflow Overview), the Squad pseudo-project (dashboard and task tabs) and indicator, and `per_command/`.
 - **API** (`api/`) — an Axum HTTP server (TLS via rustls) that runs commands in-process through `Dispatch`. `routes.rs` defines the routes, `command_frontend.rs` (`ApiDispatchFrontend`) implements every per-command frontend trait, `serve.rs` holds the listener primitives shared with squad, and `error.rs` the stable JSON error envelope.
 - **squad** (`squad/`) — the squad daemon's HTTP router and listener, serving the `squad` part of the catalogue. Its unattended frontend takes its answers from `HeadlessDefaults::squad`.
 
@@ -131,7 +131,7 @@ Each frontend implements the per-command frontend traits and renders outcomes. N
 2. Intercept retired flags with a migration hint.
 3. Build clap from `CommandCatalogue` (no command or flag name is hard-coded) and parse argv.
 4. Run `Startup` to open the `Session` and build `Engines`, and package them in a `RuntimeContext`.
-5. Route: no subcommand opens the TUI; bare `awman squad` on a terminal opens the TUI on the squad tab; anything else runs in the CLI.
+5. Route: no subcommand opens the TUI; bare `awman squad` on a terminal opens the TUI and selects Squad; anything else runs in the CLI.
 
 The shared daemon starts from `awman daemon start`; its worker, squad, and engine features run in that process.
 

@@ -103,7 +103,7 @@ fn build_request(
         policy: *policy,
         step: None,
         window_step: None,
-        squad: None,
+        identity: None,
         host_settings: Default::default(),
         recovery: crate::command::launch::RecoveryContext {
             command: &[],

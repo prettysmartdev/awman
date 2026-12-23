@@ -136,21 +136,22 @@ pub(crate) fn resolve_leader_model(
     })
 }
 
-/// Who a configured default leader is chosen for, which decides the command
-/// that changes it: a dynamic run, or one squad task (whose own config file
-/// outranks every other file for it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LeaderScope<'a> {
+/// How a configured default leader is rewritten in its invocation's scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LeaderScope {
     Dynamic,
-    SquadTask(&'a str),
+    Supplied {
+        rewrite: String,
+        choose_another: String,
+    },
 }
 
 const DEFAULT_LEADER_KEY: &str = "workflows.dynamic.defaultLeader";
 
-impl LeaderScope<'_> {
+impl LeaderScope {
     /// The fix for a `defaultLeader` set in `source` that cannot be used,
     /// as the full command that changes the value this run reads.
-    fn rewrite(self, source: DynamicWorkflowsSource) -> String {
+    fn rewrite(&self, source: DynamicWorkflowsSource) -> String {
         use DynamicWorkflowsSource as Layer;
         let set =
             |scope: &str| format!("`awman config set {DEFAULT_LEADER_KEY} <agent::model> {scope}`");
@@ -160,11 +161,7 @@ impl LeaderScope<'_> {
             }
             (Layer::Set, _) => format!("change the `--set {DEFAULT_LEADER_KEY}=…` you passed"),
             (Layer::Flag, _) => "pass a valid `--leader <agent::model>`".into(),
-            // A task's own file always wins for that task.
-            (_, Self::SquadTask(task)) => format!(
-                "set it for this task with {}",
-                set(&format!("--task {task}"))
-            ),
+            (_, Self::Supplied { rewrite, .. }) => rewrite.clone(),
             (Layer::Global, Self::Dynamic) => format!("fix it with {}", set("--global")),
             (Layer::Project, Self::Dynamic) => {
                 format!("fix it with {}", set("--project <name>"))
@@ -174,16 +171,12 @@ impl LeaderScope<'_> {
     }
 
     /// The fix for a configured leader that was refused: choose another.
-    fn choose_another(self) -> String {
+    fn choose_another(&self) -> String {
         match self {
             Self::Dynamic => "choose another for this run with \
                               `awman exec workflow --dynamic --leader <agent::model>`"
                 .into(),
-            Self::SquadTask(task) => format!(
-                "choose another for this task with `awman config set {DEFAULT_LEADER_KEY} \
-                 <agent::model> --task {task}`, or set the task's own agent with \
-                 `awman squad edit {task}`"
-            ),
+            Self::Supplied { choose_another, .. } => choose_another.clone(),
         }
     }
 }
@@ -195,7 +188,7 @@ impl LeaderScope<'_> {
 /// and the command that rewrites it there.
 pub(crate) fn configured_default_leader(
     resolved: &ResolvedDynamicWorkflows,
-    scope: LeaderScope<'_>,
+    scope: LeaderScope,
 ) -> Result<Option<LeaderChoice>, CommandError> {
     let Some(leader) = &resolved.default_leader else {
         return Ok(None);
@@ -289,6 +282,7 @@ impl LeaderOrigin {
 /// fix them.
 ///
 /// [`WorkflowAdmission::check`]: crate::command::commands::workflow_admission::WorkflowAdmission::check
+#[cfg(test)]
 pub(crate) async fn validate_generated_workflow(
     generated_path: &std::path::Path,
     admission: &crate::command::commands::workflow_admission::WorkflowAdmission<'_>,
@@ -922,19 +916,20 @@ pub(crate) async fn ensure_agent_image_with_build_output(
     until_cancelled(cancel, ready).await
 }
 
-/// Prepare one agent image on an importing runtime for a squad directory task:
-/// the task's own recipe (`project_dockerfile`) is used, never
+/// Prepare one agent image on an importing runtime from a caller's recipe:
+/// the supplied `project_dockerfile` is used, never
 /// `runtime.dockerfile` from session configuration, and every stale-image
 /// warning the preparer reports is returned so the run records it.
 /// `definition` is the agent's, already resolved off the executor.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn import_task_agent_image(
+pub(crate) async fn import_agent_image_from_recipe(
     engines: &Engines,
     root: &std::path::Path,
     project_dockerfile: &std::path::Path,
     agent: &str,
     definition: crate::engine::agent::ResolvedAgent,
     session: &crate::data::session::Session,
+    cancel: &tokio_util::sync::CancellationToken,
     sink: &mut dyn UserMessageSink,
     build_output: Option<&mut dyn BuildOutputTarget>,
 ) -> Result<Vec<crate::data::execution_event::ImageStaleWarning>, CommandError> {
@@ -958,7 +953,8 @@ pub(crate) async fn import_task_agent_image(
         context,
     )
     .with_definition_env(session.env().clone())
-    .with_definition(definition);
+    .with_definition(definition)
+    .with_cancel(cancel);
     let tag = if session.project().is_some() {
         // The pinned setup root names the family the launch will ask for; a
         // project-owned folder never takes a repository-style identity.
@@ -1002,7 +998,7 @@ mod dynamic_flag_tests {
     fn dynamic_flags(work_item: Option<&str>) -> ExecWorkflowCommandFlags {
         ExecWorkflowCommandFlags {
             prerequisites: Default::default(),
-            squad_task_prerequisites: None,
+            stored_prerequisite_policy: None,
             overlay_source: crate::data::config::overlays::OverlaySource::Cli,
             workflow: None,
             work_item: work_item.map(str::to_string),

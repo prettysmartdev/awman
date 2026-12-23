@@ -15,7 +15,7 @@ impl ReadyFrontend for InstanceCommandFrontend {
         &mut self,
         dockerfile_path: &std::path::Path,
     ) -> Result<bool, EngineError> {
-        if let Some(defaults) = self.cli_defaults() {
+        if let Some(defaults) = self.preset_answers() {
             return Ok(defaults.create_dockerfile());
         }
         Ok(self
@@ -31,7 +31,7 @@ impl ReadyFrontend for InstanceCommandFrontend {
         prompt: &ImageSourcePrompt,
     ) -> Result<ImageSourceAnswer, EngineError> {
         // The CLI profile (relayed `--headless`) never opens a dialog.
-        if self.cli_defaults().is_some() {
+        if self.preset_answers().is_some() {
             return Ok(ImageSourceAnswer::Unavailable);
         }
         Ok(crate::command::commands::ready::source_questions::ask(

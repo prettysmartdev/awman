@@ -108,6 +108,7 @@ gates:
 .PHONY: architecture-rules
 architecture-rules:
 	@bash tools/architecture-lint.sh
+	@bash tools/one-code-path.sh
 
 architecture-lint: architecture-rules
 	@cargo xtask lint hygiene

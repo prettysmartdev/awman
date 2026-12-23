@@ -137,6 +137,26 @@ async fn empty_writable_settings_do_not_admit_late_host_configuration() {
     assert!(runtime.launches.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn queued_antigravity_with_only_onboarding_state_is_still_refused() {
+    let s = crate::support::sandbox(
+        "command::project::admission::queued_antigravity_with_only_onboarding_state_is_still_refused",
+    );
+    let (api, seed, _, runtime) = fixture(&s);
+    let onboarding = s
+        .home()
+        .join(".gemini/antigravity-cli/cache/onboarding.json");
+    std::fs::create_dir_all(onboarding.parent().unwrap()).unwrap();
+    std::fs::write(&onboarding, r#"{"onboardingComplete":true}"#).unwrap();
+    let request = serde_json::from_value(serde_json::json!({"agents":["antigravity"]})).unwrap();
+    let error = service()
+        .issue(&api, seed.project().unwrap().project_id, request)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "project_admission_unsupported", "{error}");
+    assert!(runtime.launches.lock().unwrap().is_empty());
+}
+
 #[cfg(not(windows))]
 #[tokio::test]
 async fn target_enqueue_restart_dequeue_and_replay_checks_use_the_sealed_plan() {
@@ -963,7 +983,7 @@ async fn squad_custom_leader_uses_the_target_admitted_project_view() {
     // Match the scheduler's local task session, rather than an API seed's
     // process-bound global layer, before freezing its admission.
     let mut task_seed =
-        awman::command::commands::workflow_prerequisites::TaskPrerequisitePlan::for_task(&task)
+        awman::command::commands::squad::task_policy::TaskPrerequisitePlan::for_task(&task)
             .open_session(&api.engines, Some(seed.env().clone()))
             .unwrap();
     task_seed
@@ -988,6 +1008,8 @@ async fn squad_custom_leader_uses_the_target_admitted_project_view() {
         awman::data::config::LaunchMode::Stdio,
     )
     .unwrap();
+    // The leader launches exactly the immutable image the job was admitted with.
+    let admitted_image = admitted.image_tag(&pi).unwrap();
     project::save(seed.env(), &task.id, &admitted.job_spec(serde_json::from_value(serde_json::json!({
         "command":["exec","prompt"], "args":["inspect"], "interaction":"headless", "workspace":{"kind":"local", "workdir": seed.git_root()}
     })).unwrap())).unwrap();
@@ -998,9 +1020,15 @@ async fn squad_custom_leader_uses_the_target_admitted_project_view() {
     let evaluator = LocalTaskEvaluator::new(
         api.engines.clone(),
         seed.env().clone(),
-        Arc::new(awman::frontend::squad::unattended::UnattendedFrontends),
+        crate::squad::resident::start(
+            api.engines.clone(),
+            seed.env().clone(),
+            Arc::new(awman::data::fs::TaskStore::open(&s.work().join("resident.db")).unwrap()),
+        )
+        .1,
     );
     let request = EvaluationRequest {
+        cancel: tokio_util::sync::CancellationToken::new(),
         task,
         run_id: RunId::new(),
         task_dir: task_dir.clone(),
@@ -1047,6 +1075,11 @@ async fn squad_custom_leader_uses_the_target_admitted_project_view() {
     assert!(prompt.contains("SQUAD_TASK_SENTINEL"));
     assert!(prompt.contains("/workspace/repos/web"));
     assert!(!launches[0].argv.iter().any(|v| v == "--add-dir"));
+    assert!(
+        launches[0].argv.iter().any(|v| v == &admitted_image),
+        "leader must launch the admitted image {admitted_image}: {:?}",
+        launches[0].argv
+    );
 }
 
 /// `settings.host_paths` and queued jobs (WI 0161): with `[]` the definition

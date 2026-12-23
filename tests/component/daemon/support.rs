@@ -69,7 +69,6 @@ impl Api {
         let (runtime, claim) = DaemonRuntime::bootstrap(DaemonBootstrap {
             env,
             set: Default::default(),
-            squad_run_frontends: awman::frontend::squad::unattended::UnattendedFrontends::shared(),
             push_frontend_factory: awman::frontend::api::ApiFrontendFactory,
             terminal_hub: Arc::new(TerminalHub::new(TerminalHubConfig::default())),
             engine_presentation: Arc::new(awman::command::instance::frontend::PlainPresentation),

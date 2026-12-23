@@ -238,6 +238,7 @@ fn hello(
 ) -> Hello {
     let env = support::env_snapshot(sandbox);
     Hello {
+        access: Default::default(),
         protocol: FRONTEND_SUBPROTOCOL.to_string(),
         build: "test".into(),
         kind,

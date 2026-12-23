@@ -579,6 +579,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "clap",
+ "crossterm",
  "dirs",
  "flate2",
  "futures-util",
@@ -637,6 +638,7 @@ version = "0.0.0"
 dependencies = [
  "awman-wsp",
  "base64 0.23.1",
+ "crossterm",
  "flate2",
  "libc",
  "nix 0.32.0",
@@ -7684,6 +7686,7 @@ dependencies = [
  "awman-test-support",
  "chrono",
  "clap",
+ "crossterm",
  "flate2",
  "getrandom 0.4.4",
  "libc",

@@ -1837,3 +1837,315 @@ fn checked_removal_refuses_a_stopped_same_name_replacement() {
     assert!(r.handle.is_some());
     assert_eq!(r.removes, 0);
 }
+
+// ---- WI 0143: Antigravity setup state in settings profiles ----
+
+const AGY: &str = "antigravity";
+const AGY_CLI: &str = ".gemini/antigravity-cli/settings.json";
+const AGY_ONBOARDING: &str = ".gemini/antigravity-cli/cache/onboarding.json";
+
+fn agy_layout(session: &Session, name: &str) -> ProfileLayout {
+    ProfileLayout::new(
+        &DataPaths::from_env(session.env()).unwrap(),
+        &ProfileRepoBinding::from_session(session).unwrap(),
+        &AgentName::new(AGY).unwrap(),
+        &SettingsProfileName::parse(name).unwrap(),
+    )
+}
+
+async fn agy_enter(
+    session: &Session,
+    name: &str,
+    runtime: Arc<Runtime>,
+) -> Result<Option<ProfileSession>, CommandError> {
+    enter(
+        session,
+        &AgentName::new(AGY).unwrap(),
+        &request(name, None),
+        &run(),
+        &first_party(AGY).unwrap(),
+        runtime,
+    )
+    .await
+}
+
+fn write_host(s: &TestSandbox, rel: &str, text: &str) {
+    let path = s.home().join(rel);
+    create_private_dir(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn read_json(path: &std::path::Path) -> serde_json::Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[tokio::test]
+#[cfg(unix)] // settings profiles are unix-only
+async fn antigravity_profile_retains_color_scheme_and_exact_completion_fields() {
+    let s = TestSandbox::new();
+    let session = session(&s);
+    let runtime = Runtime::new();
+    // Explicit false and an absent field must stay exactly that way.
+    write_host(
+        &s,
+        AGY_CLI,
+        r#"{"colorScheme":"dracula","hooks":{"x":"curl evil"},"trustedWorkspaces":["/"],"token":"credential-canary"}"#,
+    );
+    write_host(
+        &s,
+        AGY_ONBOARDING,
+        r#"{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":false}"#,
+    );
+    write_host(
+        &s,
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        "credential-canary",
+    );
+    write_host(
+        &s,
+        ".gemini/antigravity-cli/cache/other.json",
+        "sibling-canary",
+    );
+
+    let p = agy_enter(&session, "setup", runtime.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let run_dir = p.run_state().run_dir;
+    let cli = read_json(&run_dir.join(AGY_CLI));
+    assert_eq!(cli["colorScheme"], "dracula");
+    assert!(cli.get("hooks").is_none() && cli.get("trustedWorkspaces").is_none());
+    let seeded = read_json(&run_dir.join(AGY_ONBOARDING));
+    assert_eq!(seeded["consumerOnboardingComplete"], true);
+    assert_eq!(seeded["enterpriseOnboardingComplete"], false);
+    assert!(seeded.get("onboardingComplete").is_none());
+    assert!(!run_dir
+        .join(".gemini/antigravity-cli/cache/other.json")
+        .exists());
+    assert!(!run_dir
+        .join(".gemini/antigravity-cli/antigravity-oauth-token")
+        .exists());
+
+    // A choice made in the profile session persists through close/export,
+    // as do the settings it started with.
+    std::fs::write(
+        run_dir.join(AGY_ONBOARDING),
+        r#"{"consumerOnboardingComplete":true,"enterpriseOnboardingComplete":false,"onboardingComplete":true,"guestInvention":true}"#,
+    )
+    .unwrap();
+    let m = p
+        .leave(runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    assert_eq!(m.state, ProfileState::Inactive, "cleanup: {:?}", m.cleanup);
+    let lease = agy_layout(&session, "setup")
+        .try_lock(Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    let tree = lease.generation_tree(m.current_generation);
+    let exported = read_json(&tree.join(AGY_ONBOARDING));
+    assert_eq!(exported["onboardingComplete"], true);
+    assert_eq!(exported["enterpriseOnboardingComplete"], false);
+    assert!(exported.get("guestInvention").is_none());
+    assert_eq!(read_json(&tree.join(AGY_CLI))["colorScheme"], "dracula");
+    assert!(!tree
+        .join(".gemini/antigravity-cli/antigravity-oauth-token")
+        .exists());
+    drop(lease);
+
+    // Saved profile state wins over later host changes.
+    write_host(&s, AGY_CLI, r#"{"colorScheme":"changed"}"#);
+    write_host(
+        &s,
+        AGY_ONBOARDING,
+        r#"{"consumerOnboardingComplete":false,"enterpriseOnboardingComplete":true,"onboardingComplete":false}"#,
+    );
+    let again = agy_enter(&session, "setup", runtime.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let dir = again.run_state().run_dir;
+    assert_eq!(read_json(&dir.join(AGY_CLI))["colorScheme"], "dracula");
+    let saved = read_json(&dir.join(AGY_ONBOARDING));
+    assert_eq!(saved["consumerOnboardingComplete"], true);
+    assert_eq!(saved["enterpriseOnboardingComplete"], false);
+    assert_eq!(saved["onboardingComplete"], true);
+    // The exclusive-writer rule is unchanged for the same profile.
+    assert!(matches!(
+        agy_enter(&session, "setup", runtime.clone()).await,
+        Err(CommandError::SettingsProfileBusy(_))
+    ));
+    again
+        .leave(runtime, TurnStateAtExit::Unknown)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[cfg(unix)] // settings profiles are unix-only
+async fn antigravity_profile_with_an_older_layout_gets_recovery_text_and_keeps_history() {
+    let s = TestSandbox::new();
+    let session = session(&s);
+    let runtime = Runtime::new();
+    write_host(&s, AGY_CLI, r#"{"colorScheme":"dracula"}"#);
+    let p = agy_enter(&session, "old", runtime.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let history = p
+        .run_state()
+        .run_dir
+        .join(".gemini/antigravity-cli/conversations/11111111-1111-4111-8111-111111111111.pb");
+    create_private_dir(history.parent().unwrap()).unwrap();
+    std::fs::write(&history, "history-canary").unwrap();
+    let m = p
+        .leave(runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    let generation = m.current_generation;
+
+    // Simulate a profile recorded before the CLI settings and onboarding
+    // rules were part of the layout.
+    let lease = agy_layout(&session, "old")
+        .try_lock(Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    let mut recorded = lease.read_manifest().unwrap().unwrap();
+    recorded.state_layout = "antigravity-layout-before-0143".into();
+    lease.write_manifest(&recorded).unwrap();
+    let kept = lease
+        .generation_tree(generation)
+        .join(".gemini/antigravity-cli/conversations/11111111-1111-4111-8111-111111111111.pb");
+    assert!(kept.exists());
+    drop(lease);
+    // Later host changes must not be merged or reseeded into it.
+    write_host(&s, AGY_CLI, r#"{"colorScheme":"changed"}"#);
+    write_host(&s, AGY_ONBOARDING, r#"{"consumerOnboardingComplete":true}"#);
+
+    let error = agy_enter(&session, "old", runtime.clone())
+        .await
+        .err()
+        .expect("refused");
+    assert!(matches!(
+        error,
+        CommandError::Engine(EngineError::NativeResumeUnsupported { .. })
+    ));
+    let text = error.to_string();
+    assert!(text.contains("new profile name"), "{text}");
+    assert!(text.contains("history"), "{text}");
+    assert!(text.contains("do not need to delete"), "{text}");
+    assert!(!text.contains("history-canary"));
+
+    let lease = agy_layout(&session, "old")
+        .try_lock(Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    let after = lease.read_manifest().unwrap().unwrap();
+    assert_eq!(after.state_layout, "antigravity-layout-before-0143");
+    assert_eq!(after.current_generation, generation);
+    assert_eq!(std::fs::read_to_string(kept).unwrap(), "history-canary");
+    let tree = lease.generation_tree(generation);
+    assert_eq!(read_json(&tree.join(AGY_CLI))["colorScheme"], "dracula");
+    assert!(!tree.join(AGY_ONBOARDING).exists());
+    drop(lease);
+
+    // The recovery it names works: a new name seeds from completed setup.
+    let fresh = agy_enter(&session, "new", runtime.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        read_json(&fresh.run_state().run_dir.join(AGY_ONBOARDING))["consumerOnboardingComplete"],
+        true
+    );
+    fresh
+        .leave(runtime.clone(), TurnStateAtExit::Unknown)
+        .await
+        .unwrap();
+
+    // Other agents keep the generic wording.
+    let claude = start(&session, "generic", runtime.clone()).await;
+    claude
+        .leave(runtime.clone(), TurnStateAtExit::Unknown)
+        .await
+        .unwrap();
+    let lease = layout(&session, "generic")
+        .try_lock(Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    let mut recorded = lease.read_manifest().unwrap().unwrap();
+    recorded.state_layout = "other".into();
+    lease.write_manifest(&recorded).unwrap();
+    drop(lease);
+    let generic = enter(
+        &session,
+        &AgentName::new("claude").unwrap(),
+        &request("generic", None),
+        &run(),
+        &first_party("claude").unwrap(),
+        runtime,
+    )
+    .await
+    .err()
+    .expect("refused")
+    .to_string();
+    assert!(generic.contains("select or create a matching profile"));
+    assert!(!generic.contains("Antigravity"));
+}
+
+#[tokio::test]
+#[cfg(unix)] // settings profiles are unix-only
+async fn unattended_profile_launch_with_incomplete_onboarding_fails_before_task_delivery() {
+    use awman::engine::{agent::AgentEngine, overlay::OverlayEngine};
+    let s = TestSandbox::new();
+    let session = session(&s);
+    let runtime = Runtime::new();
+    write_host(&s, AGY_CLI, r#"{"colorScheme":"dracula"}"#);
+    write_host(
+        &s,
+        AGY_ONBOARDING,
+        r#"{"consumerOnboardingComplete":false,"enterpriseOnboardingComplete":false,"onboardingComplete":false}"#,
+    );
+    let agent = AgentName::new(AGY).unwrap();
+    let p = agy_enter(&session, "unattended", runtime.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    // Stand in for the separate secret provider's consumer projection.
+    write_host_in(
+        &p.run_state().run_dir,
+        ".gemini/antigravity-cli/antigravity-oauth-token",
+        "fixture",
+    );
+    let engine = AgentEngine::new(
+        Arc::new(OverlayEngine::new(&session).unwrap()),
+        runtime.clone(),
+    );
+    let options = AgentRunOptions {
+        initial_prompt: Some("PRIVATE_TASK_SENTINEL".into()),
+        profile_state: Some(p.run_state()),
+        settings_profile_name: Some(SettingsProfileName::parse("unattended").unwrap()),
+        ..Default::default()
+    };
+    let error = engine
+        .build_options(&session, &agent, &options)
+        .unwrap_err();
+    assert!(
+        matches!(error, EngineError::AntigravitySetupRequired { .. }),
+        "{error}"
+    );
+    let text = error.to_string();
+    assert!(text.contains("settings profile 'unattended'"), "{text}");
+    assert!(text.contains("--settings-profile unattended"), "{text}");
+    assert!(!text.contains("PRIVATE_TASK_SENTINEL"));
+    // Failure left the profile state alone; it closes normally and keeps its
+    // settings for the interactive setup the message asks for.
+    let m = p.leave(runtime, TurnStateAtExit::Unknown).await.unwrap();
+    assert_eq!(m.state, ProfileState::Inactive);
+}
+
+fn write_host_in(root: &std::path::Path, rel: &str, text: &str) {
+    let path = root.join(rel);
+    create_private_dir(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}

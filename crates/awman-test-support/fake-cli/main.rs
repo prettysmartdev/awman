@@ -2,9 +2,10 @@
 //! (`docker`, `container`, `gh`, `git`, `cargo`, …) inside a test
 //! sandbox's `bin/` directory. FakeCli protocol v1 (WI 0144 design 6.2).
 //!
-//! This file must use only `std`. It is compiled as a `[[bin]]` target of
+//! This file uses `std`, plus Crossterm's safe Windows console-mode helper.
+//! It is compiled as a `[[bin]]` target of
 //! every package whose tests need it (`awman-fake-cli`, `xtask-fake-cli`,
-//! `awman-test-support-fake-cli`), so it cannot depend on any crate.
+//! `awman-test-support-fake-cli`), which declare that Windows dependency.
 //!
 //! # How it works
 //!
@@ -18,8 +19,8 @@
 //!   `argv`, `env` and `cwd` (escaped lines, see below), `stdin` (when the
 //!   rule says `read-stdin`), `held` while holding, `child-pid` for
 //!   `spawn-child`, and finally `done` containing the exit code.
-//! - The rule whose `args` are the longest prefix of the arguments wins;
-//!   among equally long prefixes the one written last wins. No match → exit
+//! - Rules match an `args` prefix and optional `suffix`. The most matched
+//!   arguments win; among equal matches the one written last wins. No match → exit
 //!   127, `fake <persona>: no rule matches: <args>`.
 //!
 //! # `rules` file format (line oriented)
@@ -28,11 +29,14 @@
 //! awman-fake-cli rules v1
 //! rule
 //! args <arg>          one line per prefix argument, in order (may be absent)
+//! suffix <arg>        one line per suffix argument, in order (may be absent)
+//! console-vt          enable Windows console VT processing for terminal output
 //! stdout <text>       written to stdout
 //! stderr <text>       written to stderr
 //! exit <code>         default 0
 //! read-stdin          read stdin to end of file and record it
 //! hold                block until `.fake/<persona>/release` exists
+//! hold-after-output   block after stdout and stderr have been flushed
 //! touch <path>        create this file (and its parents)
 //! spawn-child         start a child that sleeps forever (process-tree tests)
 //! end
@@ -63,11 +67,14 @@ const HEADER: &str = "awman-fake-cli rules v1";
 #[derive(Default, Debug)]
 struct Rule {
     args: Vec<String>,
+    suffix: Vec<String>,
+    console_vt: bool,
     stdout: String,
     stderr: String,
     exit: i32,
     read_stdin: bool,
     hold: bool,
+    hold_after_output: bool,
     touch: Vec<String>,
     spawn_child: bool,
 }
@@ -114,6 +121,8 @@ fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
             ("rule", None) => current = Some(Rule::default()),
             ("end", Some(_)) => rules.push(current.take().unwrap()),
             ("args", Some(r)) => r.args.push(value),
+            ("suffix", Some(r)) => r.suffix.push(value),
+            ("console-vt", Some(r)) => r.console_vt = true,
             ("stdout", Some(r)) => r.stdout.push_str(&value),
             ("stderr", Some(r)) => r.stderr.push_str(&value),
             ("exit", Some(r)) => {
@@ -121,6 +130,7 @@ fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
             }
             ("read-stdin", Some(r)) => r.read_stdin = true,
             ("hold", Some(r)) => r.hold = true,
+            ("hold-after-output", Some(r)) => r.hold_after_output = true,
             ("touch", Some(r)) => r.touch.push(value),
             ("spawn-child", Some(r)) => r.spawn_child = true,
             ("", _) => {}
@@ -133,8 +143,14 @@ fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
 fn choose<'a>(rules: &'a [Rule], args: &[String]) -> Option<&'a Rule> {
     let mut best: Option<&Rule> = None;
     for rule in rules {
-        let matches = args.len() >= rule.args.len() && args[..rule.args.len()] == rule.args[..];
-        if matches && best.is_none_or(|b| rule.args.len() >= b.args.len()) {
+        let matches = args.len() >= rule.args.len() + rule.suffix.len()
+            && args.starts_with(&rule.args)
+            && args.ends_with(&rule.suffix);
+        if matches
+            && best.is_none_or(|b| {
+                rule.args.len() + rule.suffix.len() >= b.args.len() + b.suffix.len()
+            })
+        {
             best = Some(rule);
         }
     }
@@ -162,6 +178,21 @@ fn fail(message: &str) -> ! {
 fn pause(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
 }
+
+#[cfg(windows)]
+fn enable_console_vt() {
+    use std::io::IsTerminal;
+    // Match a terminal-aware CLI: interpret VT output in ConPTY instead of
+    // writing escape characters into its screen buffer. This safe API first
+    // enables VT processing; the PTY contract verifies the resulting bytes.
+    // Pipes have no console mode and retain byte-for-byte output.
+    if std::io::stdout().is_terminal() && !crossterm::ansi_support::supports_ansi() {
+        fail("fake: cannot enable console VT output");
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_console_vt() {}
 
 #[cfg(unix)]
 fn list_fds() {
@@ -294,6 +325,9 @@ fn main() {
             args.join(" ")
         ));
     };
+    if rule.console_vt {
+        enable_console_vt();
+    }
     if rule.read_stdin {
         let mut input = Vec::new();
         let _ = std::io::stdin().read_to_end(&mut input);
@@ -332,6 +366,12 @@ fn main() {
     let mut stderr = std::io::stderr();
     let _ = stderr.write_all(rule.stderr.as_bytes());
     let _ = stderr.flush();
+    if rule.hold_after_output {
+        let _ = std::fs::write(call.join("held"), b"");
+        while !dir.join("release").exists() {
+            pause(10);
+        }
+    }
     let _ = std::fs::write(call.join("done"), format!("{effective_exit}\n"));
     std::process::exit(effective_exit);
 }

@@ -96,7 +96,7 @@ impl AuditLauncher for CommandAuditLauncher {
                 policy: outcome.policy,
                 step: None,
                 window_step: None,
-                squad: None,
+                identity: None,
                 host_settings: Default::default(),
                 recovery: super::RecoveryContext {
                     command: &[],

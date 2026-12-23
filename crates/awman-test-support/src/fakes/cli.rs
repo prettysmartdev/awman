@@ -43,11 +43,14 @@ fn unescape(text: &str) -> String {
 #[derive(Debug, Clone, Default)]
 struct RuleSpec {
     args: Vec<String>,
+    suffix: Vec<String>,
+    console_vt: bool,
     stdout: String,
     stderr: String,
     exit: i32,
     read_stdin: bool,
     hold: bool,
+    hold_after_output: bool,
     touch: Vec<String>,
     spawn_child: bool,
 }
@@ -57,6 +60,12 @@ impl RuleSpec {
         let mut out = String::from("rule\n");
         for a in &self.args {
             out.push_str(&format!("args {}\n", escape(a)));
+        }
+        for a in &self.suffix {
+            out.push_str(&format!("suffix {}\n", escape(a)));
+        }
+        if self.console_vt {
+            out.push_str("console-vt\n");
         }
         if !self.stdout.is_empty() {
             out.push_str(&format!("stdout {}\n", escape(&self.stdout)));
@@ -70,6 +79,9 @@ impl RuleSpec {
         }
         if self.hold {
             out.push_str("hold\n");
+        }
+        if self.hold_after_output {
+            out.push_str("hold-after-output\n");
         }
         for t in &self.touch {
             out.push_str(&format!("touch {}\n", escape(t)));
@@ -219,6 +231,19 @@ pub struct Rule {
 }
 
 impl Rule {
+    /// Also require these final arguments, after any variable flags.
+    pub fn ending_with(mut self, args: &[&str]) -> Self {
+        self.spec.suffix = args.iter().map(|arg| (*arg).to_owned()).collect();
+        self
+    }
+
+    /// Emit terminal control sequences as a VT-aware console program on Windows.
+    /// Piped output and Unix terminals are unchanged.
+    pub fn console_vt(mut self) -> Self {
+        self.spec.console_vt = true;
+        self
+    }
+
     /// Print this to stdout.
     pub fn stdout(mut self, text: &str) -> Self {
         self.spec.stdout.push_str(text);
@@ -240,6 +265,13 @@ impl Rule {
     /// Block until [`FakeCli::release`] (event-based cancellation tests).
     pub fn hold_until_released(mut self) -> Self {
         self.spec.hold = true;
+        self
+    }
+
+    /// Emit and flush the output, then wait for release. Useful for live
+    /// terminal presentation and control tests.
+    pub fn hold_after_output(mut self) -> Self {
+        self.spec.hold_after_output = true;
         self
     }
 

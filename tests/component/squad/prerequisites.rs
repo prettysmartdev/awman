@@ -13,9 +13,12 @@ use awman::command::commands::squad::commands::{
     SquadAddRequest, SquadCommand, SquadCommandFrontend, SquadOutcome, SquadSubcommand,
 };
 use awman::command::commands::squad::gateway::{CreateTask, DaemonStatus, TaskGateway, UpdateTask};
+use awman::command::commands::squad::task_policy::{
+    collect_task_prerequisites, TaskPrerequisitePlan,
+};
 use awman::command::commands::workflow_prerequisites::{
-    collect_task_prerequisites, IdentityChoice, PrerequisiteScope, TaskPrerequisitePlan,
-    WorkflowPrerequisiteFlow, WorkflowPrerequisiteFlowOptions, WorkflowPrerequisiteFrontend,
+    IdentityChoice, PrerequisiteScope, WorkflowPrerequisiteFlow, WorkflowPrerequisiteFlowOptions,
+    WorkflowPrerequisiteFrontend,
 };
 use awman::command::commands::Command;
 use awman::command::dispatch::{catalogue::FrontendKind, Engines};
@@ -430,7 +433,7 @@ impl TaskGateway for RecordingGateway {
         Ok(self.stored())
     }
     async fn list(&self) -> Result<Vec<Task>, CommandError> {
-        unimplemented!()
+        Ok(self.task.lock().unwrap().iter().cloned().collect())
     }
     async fn get(&self, _: &str) -> Result<Task, CommandError> {
         Ok(self.stored())
@@ -647,36 +650,64 @@ async fn editing_a_nested_directory_task_keeps_its_captured_scope() {
     let nested = parent.join("nested");
     let env = env_with_token(&sandbox).with_invocation(parent.clone(), vec!["awman".into()]);
     let engines = engines(&sandbox, &env);
-    let gateway = RecordingGateway::new(Some(task("nested", &nested, MountScope::Directory)));
+    let selected = task("nested", &nested, MountScope::Directory);
+    let id = selected.id.clone();
+    let gateway = RecordingGateway::new(Some(selected));
     let updated = gateway.updated.clone();
     let recorder = Arc::new(Mutex::new(Recorder::asking(IdentityChoice::Continue)));
     SquadCommand::new(
         SquadSubcommand::Edit {
-            name: "nested".into(),
+            name: id.to_string(),
             interview: true,
             update: UpdateTask::default(),
         },
         Some(Box::new(gateway)),
-        engines,
+        engines.clone(),
     )
     .with_env(env)
     .run_with_frontend(Box::new(SharedRecorder(recorder.clone())))
     .await
     .unwrap();
-    let recorder = recorder.lock().unwrap();
-    let report = recorder.reports.last().unwrap();
-    assert_eq!(report.checks.len(), 1);
-    let identity = &report.checks[0];
-    assert_eq!(identity.prerequisite, WorkflowPrerequisite::GitIdentity);
-    // The parent's repository-local identity would have satisfied it.
-    assert_ne!(identity.status, PrerequisiteStatus::Satisfied);
-    let text = recorder.all_text();
-    assert!(
-        !text.contains(PARENT_REMOTE) && !text.contains(PARENT_IDENTITY),
-        "{text}"
-    );
-    assert!(recorder.warnings().is_empty(), "{:?}", recorder.warnings());
+    {
+        let recorder = recorder.lock().unwrap();
+        let report = recorder.reports.last().unwrap();
+        assert_eq!(report.checks.len(), 1);
+        let identity = &report.checks[0];
+        assert_eq!(identity.prerequisite, WorkflowPrerequisite::GitIdentity);
+        // The parent's repository-local identity would have satisfied it.
+        assert_ne!(identity.status, PrerequisiteStatus::Satisfied);
+        let text = recorder.all_text();
+        assert!(
+            !text.contains(PARENT_REMOTE) && !text.contains(PARENT_IDENTITY),
+            "{text}"
+        );
+        assert!(recorder.warnings().is_empty(), "{:?}", recorder.warnings());
+    }
     assert!(updated.lock().unwrap()[0].prerequisites.is_some());
+    assert_eq!(
+        updated.lock().unwrap()[0].expected_task_id.as_ref(),
+        Some(&id)
+    );
+    // A task recreated under the same name cannot satisfy the old edit.
+    let replacement = RecordingGateway::new(Some(task("nested", &nested, MountScope::Directory)));
+    let updated = replacement.updated.clone();
+    let recorder = Arc::new(Mutex::new(Recorder::asking(IdentityChoice::Continue)));
+    let env = env_with_token(&sandbox).with_invocation(parent.clone(), vec!["awman".into()]);
+    let result = SquadCommand::new(
+        SquadSubcommand::Edit {
+            name: id.to_string(),
+            interview: true,
+            update: UpdateTask::default(),
+        },
+        Some(Box::new(replacement)),
+        engines,
+    )
+    .with_env(env)
+    .run_with_frontend(Box::new(SharedRecorder(recorder.clone())))
+    .await;
+    assert!(result.unwrap_err().to_string().contains("was not found"));
+    assert!(updated.lock().unwrap().is_empty());
+    assert!(recorder.lock().unwrap().reports.is_empty());
     sandbox.finish();
 }
 
@@ -1072,27 +1103,12 @@ prompt = "work"
 /// The evaluator's actual workflow frontend interface, with a structured
 /// message stream we can inspect across the production command handoff.
 struct WorkflowFrontends {
-    bus: awman::command::commands::api_server::event_bus::EventBus,
+    bus: Arc<awman::command::commands::api_server::event_bus::EventBus>,
 }
 impl awman::command::commands::squad::evaluation::SquadRunFrontends for WorkflowFrontends {
-    fn leader_frontend(
+    fn run_frontend(
         &self,
-        _: &str,
-        _: &awman::data::ids::RunId,
-        _: &Path,
-        _: &str,
-        _: awman::command::commands::mount_scope::MountScopeDecision,
-        _: awman::command::interaction::InteractionDecision,
-    ) -> Result<Box<dyn awman::engine::agent_runtime::frontend::AgentFrontend>, CommandError> {
-        panic!("this test starts at the validated generated-workflow handoff")
-    }
-    fn workflow_frontend(
-        &self,
-        _: &str,
-        _: &awman::data::ids::RunId,
-        _: &Path,
-        _: awman::command::commands::mount_scope::MountScopeDecision,
-        _: awman::command::interaction::InteractionDecision,
+        _: &awman::command::commands::squad::evaluation::SquadRunStart,
     ) -> Result<
         Box<dyn awman::command::commands::exec_workflow::ExecWorkflowCommandFrontend>,
         CommandError,
@@ -1184,7 +1200,7 @@ async fn generated_directory_workflow_reaches_teardown_without_prerequisite_warn
     {
         std::fs::create_dir_all(root.join(".awman")).unwrap();
         let root = std::fs::canonicalize(root).unwrap();
-        // Match Docker exec's guest working directory. Windows drive paths
+        // Match Docker's guest working directory. Windows drive paths
         // are used only on the source side of a Linux workspace mount.
         let guest_workdir = if cfg!(windows) {
             awman::data::workspace::WORKSPACE_GUEST_PATH.to_owned()
@@ -1229,34 +1245,34 @@ abort_on_failure = false
             WorkflowFormat::Toml,
         )
         .unwrap();
-        if index < 3 {
-            for step in generated.teardown.iter().skip(2) {
-                let (script, env) =
-                    awman::engine::workflow::step_commands::teardown_step_to_shell(&step.step);
-                let mut args = vec!["exec".to_string(), "-w".into(), guest_workdir.clone()];
-                for (name, value) in env.unwrap_or_default() {
-                    args.extend(["-e".into(), format!("{name}={value}")]);
-                }
-                args.extend([
-                    "owned-phase-container".into(),
-                    "sh".into(),
-                    "-c".into(),
-                    script,
-                ]);
+        for step in generated.teardown.iter().skip(2) {
+            let (script, _) =
+                awman::engine::workflow::step_commands::teardown_step_to_shell(&step.step);
+            // Secret-bearing phases use background exec; uncredentialed
+            // interactive phases run the shell as the container's main process.
+            // Match both, independent of generated names and flag ordering.
+            // Reset the same rules for the explicit-grant positive control.
+            for launch in ["run", "exec"] {
                 docker
-                    .on(&args.iter().map(String::as_str).collect::<Vec<_>>())
-                    .stderr("credentials missing for generated Git/PR step\n")
-                    .exit(128);
+                    .on(&[launch])
+                    .ending_with(&["sh", "-c", &script])
+                    .stderr(if index < 3 {
+                        "credentials missing for generated Git/PR step\n"
+                    } else {
+                        ""
+                    })
+                    .exit(if index < 3 { 128 } else { 0 });
             }
         }
-        let bus = awman::command::commands::api_server::event_bus::EventBus::new(2048);
+        let bus = Arc::new(awman::command::commands::api_server::event_bus::EventBus::new(2048));
         let mut events = bus.subscribe();
         let evaluator = LocalTaskEvaluator::new(
             engines.clone(),
             env.clone(),
-            Arc::new(WorkflowFrontends { bus }),
+            Arc::new(WorkflowFrontends { bus: bus.clone() }),
         );
         let mut request = EvaluationRequest {
+            cancel: tokio_util::sync::CancellationToken::new(),
             task: task(&format!("task-{index}"), &root, MountScope::Directory),
             run_id: awman::data::ids::RunId::new(),
             task_dir: root.clone(),
@@ -1278,18 +1294,35 @@ abort_on_failure = false
         let outcome = evaluator
             .run_workflow_command(&request, &session, command, interaction)
             .await;
+        bus.close_output_drains();
+        assert!(
+            bus.wait_output_drained(std::time::Duration::from_secs(5))
+                .await
+        );
         let mut output = String::new();
         while let Ok(event) = events.try_recv() {
             output.push_str(&serde_json::to_string(&event).unwrap());
         }
         assert!(outcome.is_ok(), "{outcome:?}\n{output}");
         let outcome = outcome.unwrap();
+        let calls: Vec<_> = docker.calls().into_iter().skip(before_calls).collect();
         if index < 3 {
             assert_ne!(
                 outcome.exit_code,
                 Some(0),
-                "actual Git/PR failures must fail the run"
+                "actual Git/PR failures must fail the run: {calls:?}"
             );
+            let failures: Vec<_> = calls.iter().filter(|call| call.exit == Some(128)).collect();
+            assert_eq!(failures.len(), 2, "both Git/PR failures must be exercised");
+            for call in failures {
+                assert!(
+                    call.argv
+                        .windows(2)
+                        .any(|args| args == ["-w", &guest_workdir]),
+                    "phase must use the task's guest working directory: {:?}",
+                    call.argv
+                );
+            }
             let state = WorkflowStateStore::at_git_root(run_dir.clone())
                 .load(None, "directory-handoff")
                 .unwrap()
@@ -1305,10 +1338,19 @@ abort_on_failure = false
             ));
             for step in &state.teardown_step_states[2..] {
                 assert!(
-                    matches!(&step.status, awman::data::workflow_state::PhaseStepStatus::Failed { error } if error.contains("credentials missing")),
+                    matches!(
+                        &step.status,
+                        awman::data::workflow_state::PhaseStepStatus::Failed { .. }
+                    ),
                     "{step:?}"
                 );
             }
+            // PTY phases combine stderr with stdout; their persisted error
+            // field is empty, but the actual diagnostics must reach the user.
+            assert!(
+                output.matches("credentials missing").count() >= 2,
+                "{output}"
+            );
         }
         assert!(!output.contains("prerequisite policy not set"), "{output}");
         assert!(
@@ -1320,8 +1362,12 @@ abort_on_failure = false
             !output.contains(PARENT_REMOTE) && !output.contains(PARENT_IDENTITY),
             "{output}"
         );
-        let calls: Vec<_> = docker.calls().into_iter().skip(before_calls).collect();
         if index == 3 {
+            assert_eq!(
+                outcome.exit_code,
+                Some(0),
+                "explicit-grant positive control"
+            );
             assert!(
                 calls
                     .iter()

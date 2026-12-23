@@ -327,6 +327,18 @@ impl<'a> WorkflowAdmission<'a> {
         })
     }
 
+    /// Retain the caller's admitted agent definitions and collected overlays
+    /// across image preparation and the leader drive of the same run.
+    pub(crate) fn with_admitted_inputs(
+        mut self,
+        definitions: AdmittedDefinitions,
+        collected: CollectedOverlays,
+    ) -> Self {
+        self.admitted = Mutex::new(definitions.0.as_ref().clone());
+        self.collected = OnceLock::from(collected);
+        self
+    }
+
     /// The flags every workflow of the invocation runs with.
     pub(crate) fn flags(&self) -> &ExecWorkflowCommandFlags {
         self.flags
@@ -717,13 +729,13 @@ impl<'a> WorkflowAdmission<'a> {
         mut self,
         decisions: &crate::command::launch::HostSettingsDecisions,
         cancel: &'a tokio_util::sync::CancellationToken,
-        squad: bool,
+        unattended: bool,
     ) -> Self {
         self.host_settings = decisions.clone();
         self.cancel = Some(cancel);
         self.recovery = crate::command::launch::RecoveryContext::workflow(
             self.session,
-            squad || self.flags.non_interactive,
+            unattended || self.flags.non_interactive,
         );
         self
     }

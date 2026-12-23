@@ -3,8 +3,7 @@
 //! Layer 1 (WI 0114 F-28): the routes, the request and response bodies and
 //! the API-key resolution rule are the engine's typed API for talking to a
 //! remote awman. Layer 2 keeps what depends on Layer 2 — `RemoteCommand`,
-//! and the workflow-poller family in `command::commands::remote_client`,
-//! whose `SquadTaskWorkflowSource` is backed by the Layer 2 `TaskGateway`.
+//! and the workflow-poller family in `command::commands::remote_client`.
 
 use std::time::Duration;
 

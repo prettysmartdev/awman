@@ -119,6 +119,8 @@ pub struct AvailableActions {
     /// Explicit Ctrl-W boards may still display `reported_status`, but must
     /// open immediately and stay open until the user answers.
     pub opened_by_report: bool,
+    /// This board was requested by a viewer, rather than raised by policy.
+    pub requested_by_user: bool,
 }
 
 /// An answer to one of the engine's follow-up questions about a running

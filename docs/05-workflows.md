@@ -969,6 +969,15 @@ and an `--auto` or `--yolo` you pass yourself is refused when a step's agent has
 equivalent (see [Permission modes](03-agent-sessions.md#permission-modes)). A step
 whose agent cannot honour a *defaulted* mode runs without it, with a warning.
 
+Antigravity steps need its first-run setup (theme and data use) completed before they
+run unattended. awman copies the setup you finished on your host, or the saved state of
+the step's settings profile, into the step's private settings. When setup is known to be
+incomplete for the default Google sign-in, a step that is not `--headless` fails with
+`antigravity_setup_required` before its task is delivered, the workflow records it as a failed step, and the command exits with code 2. Nothing
+answers the setup screens for you. Headless steps are
+not checked this way. Complete setup and retry; see
+[First-run setup](03-agent-sessions.md#first-run-setup-theme-and-data-use).
+
 `--settings-profile NAME` applies to every step, scoped separately per provider, so a
 Claude step and a Codex step each get their own profile named `NAME`. A step's
 `settings_profile` overrides it. A profile serves one container at a time, so two steps
@@ -1530,6 +1539,33 @@ While it runs, a project workflow keeps:
 - **Its images.** If an image is rebuilt mid-run (for example from another tab), the next step stops with "changed while this invocation was running"; rerun the workflow to use the new image.
 - **Its repository contexts.** Every step mounts the same `/awman/context/repos/<slug>` stores chosen at the start, even if a repository's `origin` changes during the run.
 - **The project.** The project cannot be deleted while the workflow runs, and with a writable project folder its settings cannot be changed through awman either.
+
+---
+
+## Attaching to a running workflow
+
+A workflow another process is running — one started through the API or the daemon's queue, or a squad task's run — can be watched, and stepped into, from an ordinary TUI command tab with `attach`:
+
+```
+attach cmd_01J...                 # a command the daemon is running
+attach cmd_01J... --step implement
+attach cmd_01J... --read-only
+attach task_01J...                # a squad task's run (or: squad attach issue-triage)
+```
+
+Use the full ID. In the TUI an attach without a terminal selector **follows the whole run**: the leader or first step, then every later step and parallel container as it starts, with the [Workflow Overview](#workflow-overview-and-step-status) and status log alongside. When the run ends, the viewer ends. `--step` limits the viewer to terminals for the named step, and `--read-only` watches without requesting input or resizing the agent's terminal (see [Agent sessions: Attaching](03-agent-sessions.md#monitoring-running-agents)).
+
+A few rules apply to every attach:
+
+- **It is pinned to one run.** The viewer follows the run it first found. It never moves to a later run of the same task or command, and a response from a replaced run is never shown.
+- **Read-only means read-only.** With `--read-only` you can watch the terminals and the workflow overview without typing into an agent, resizing it, requesting input control or changing the workflow.
+- **Live workflow controls.** Attaching to a whole Squad run opens a separate view of its existing task tab, including any current countdown and Workflow Control Board. Authorized viewers can use the board and countdown controls, including **a** to explicitly abort. Read-only views display pending decisions with control actions unavailable. Attachment to command IDs and attachment filtered by step or container currently show the run's terminal output and available workflow overview only.
+- **Detaching keeps the run going.** **Ctrl+C** and **Ctrl+\\** end your attachment, including while a countdown or the control board is open. Closing the attachment view returns to the original tab. To abort the run, use the authorized workflow controls. See [Detaching from a container](02-using-the-tui.md#detaching-from-a-container).
+- **A command running inside another local awman process can't be attached to.** Its terminals aren't served by the daemon, so `attach` reports that the owner is unreachable. A finished daemon command can still be opened, one terminal at a time, to read its history.
+
+### Squad task tabs
+
+Squad's task tabs are the same thing without the typing: when a [squad](12-squad.md) task starts a run, the daemon opens a workflow tab for it, and every TUI selecting Squad shows it. The tab behaves like an `exec workflow` tab — Workflow Overview, status log, yolo countdown, the Workflow Control Board (**Ctrl+W**), dialogs, **Ctrl+M**/**Ctrl+O**/**Ctrl+S** window cycling, scrolling and copying — but it takes no commands, it opens in the background, and it closes by itself 30 seconds after the run ends. Squad runs never wait for you: every answer was captured when the task was created, and anything a run would otherwise ask fails it immediately. Closing a running task's tab (**Ctrl+C**, then **Ctrl+T** in the close-tab dialog) stops the run for every TUI; detaching does not apply, because the tab is the run's own view. See [Squad in the TUI](12-squad.md#squad-in-the-tui).
 
 ---
 

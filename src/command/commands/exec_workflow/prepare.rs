@@ -382,8 +382,8 @@ impl ExecWorkflowCommand {
                 .with_workspace_exclusion_session(prepared.original_session.clone()),
         );
         let engines = &launch_engines;
-        let squad_identity = self.squad_identity.as_ref();
-        let task_workspace = self.task_workspace.as_deref();
+        let container_identity = self.container_identity.as_ref();
+        let durable_context_dir = self.durable_context_dir.as_deref();
         let image_root = self.image_root.as_deref();
         let workflow_state_root = self.workflow_state_root.as_deref();
         let managed_session = self.managed_session.as_ref();
@@ -558,6 +558,7 @@ impl ExecWorkflowCommand {
                     })
                 });
                 return Ok(ExecWorkflowOutcome {
+                    leader_verdict: None,
                     prerequisites: None,
                     workflow: workflow_name,
                     exit_code: None,
@@ -762,8 +763,9 @@ impl ExecWorkflowCommand {
                 work_item_overlay,
                 image_git_root: git_root_for_scope.clone(),
                 workflow_overlays: workflow_overlays_for_factory,
-                squad_identity: squad_identity.cloned(),
-                task_workspace: task_workspace.map(Path::to_path_buf),
+                container_identity: container_identity.cloned(),
+                unattended: shared.with(|f| self.unattended(f)),
+                durable_context_dir: durable_context_dir.map(Path::to_path_buf),
                 agent_flags: workflow_agent_flags,
                 output_dir: output_dir.map(Path::to_path_buf),
                 access,
@@ -829,6 +831,21 @@ impl ExecWorkflowCommand {
                     return Err(err);
                 }
             };
+            if let Some(callback) = &self.workflow_started {
+                let store = match workflow_state_root {
+                    Some(root) => {
+                        crate::data::workflow_state_store::WorkflowStateStore::at_git_root(
+                            root.to_path_buf(),
+                        )
+                    }
+                    None => crate::data::workflow_state_store::WorkflowStateStore::new(&session),
+                };
+                let state_path = store.state_path_for_key(
+                    engine.state().work_item_key.as_deref(),
+                    &engine.state().workflow_name,
+                )?;
+                callback(&workflow_path, &state_path);
+            }
             if let Some(plan) = &project_plan {
                 engine.retain_secondary_checkouts(
                     &plan
@@ -882,16 +899,12 @@ impl ExecWorkflowCommand {
                 crate::engine::workflow::step_commands::StepCommandOptions,
             )> = Vec::new();
 
-            // When a person is at the frontend (the CLI on a TTY, the TUI), each
-            // setup/teardown shell step runs as a foreground, PTY-attached
-            // container they can watch and type into, like an agent step.
-            // Everything else — the API server, the squad daemon, a
-            // `--headless` CLI — keeps the headless background container.
-            // A squad-generated workflow is always headless, whichever frontend
-            // is driving it.
+            // PTY presentation is independent of whether an answer profile is
+            // supplied. Secret-bearing phase output keeps its redacted path.
             let interactive_phase_steps = prerequisites.redaction.is_empty()
-                && squad_identity.is_none()
-                && shared.lock().unwrap().supports_interactive_recovery();
+                && !flags.non_interactive
+                && (self.preset_answers.is_some()
+                    || shared.lock().unwrap().supports_interactive_recovery());
 
             shared.lock().unwrap().record_cancel_cleanup(
                 &crate::data::workflow_cleanup::WorkflowCleanup {
@@ -1588,6 +1601,7 @@ impl ExecWorkflowCommand {
         }
 
         Ok(ExecWorkflowOutcome {
+            leader_verdict: None,
             prerequisites: None,
             workflow: workflow_path.display().to_string(),
             exit_code,

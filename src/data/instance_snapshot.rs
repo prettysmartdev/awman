@@ -9,6 +9,7 @@ use crate::data::{
     message::MessageLevel,
     program_status::EffectiveStatus,
     session::{AgentHandle, InvocationStatus, SessionId, SessionState, SessionType},
+    squad_tabs::SquadTabSetWire,
     workflow_state::{CountdownKind, WorkflowSummary},
 };
 use chrono::{DateTime, Utc};
@@ -212,6 +213,8 @@ pub enum WorkflowStepKind {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct YoloState {
+    #[serde(default)]
+    pub generation: u64,
     pub step_name: String,
     pub remaining_secs: u64,
     /// Why the countdown runs; selects the dialog and tab wording.
@@ -402,6 +405,8 @@ impl SlotSnapshot {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TabSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_request_id: Option<uuid::Uuid>,
     pub tab_id: TabId,
     pub session: SessionView,
     pub kind: TabKindWire,
@@ -426,6 +431,71 @@ pub struct TabSnapshot {
     /// The tab's project. Absent (legacy payloads included) means Default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<crate::data::project::ProjectId>,
+    /// False for a tab no frontend may close (the Squad dashboard). Absent
+    /// (legacy payloads included) means closable.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub closable: bool,
+    /// False for a tab whose command is supplied by its owner.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub submittable: bool,
+    /// Why a non-closable tab cannot be closed; the text frontends show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_refusal: Option<String>,
+    /// Set while the tab is waiting out its close grace period.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closing: Option<TabClosingWire>,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// Why a run's tab is closing; neutral, not Squad-specific.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunEndWire {
+    Completed,
+    Failed,
+    Cancelled,
+    /// The leader verdict said not to run.
+    Declined,
+}
+
+/// A tab's close grace countdown. `generation` fences a cancel or tick from
+/// an earlier countdown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabClosingWire {
+    pub reason: RunEndWire,
+    pub remaining_secs: u64,
+    #[serde(default)]
+    pub generation: u64,
+}
+
+/// Why a tab cannot be closed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TabCloseRefusal {
+    #[error("{reason}")]
+    NotClosable { reason: String },
+}
+
+/// The one rule every close path asks: a tab marked non-closable refuses,
+/// with the tab's own text or a neutral default.
+pub fn tab_close_rule(tab: &TabSnapshot) -> Result<(), TabCloseRefusal> {
+    close_rule(tab.closable, tab.close_refusal.as_deref())
+}
+
+/// [`tab_close_rule`] over a tab's two close facts, for a presenter that
+/// holds them outside a snapshot.
+pub fn close_rule(closable: bool, refusal: Option<&str>) -> Result<(), TabCloseRefusal> {
+    if closable {
+        return Ok(());
+    }
+    Err(TabCloseRefusal::NotClosable {
+        reason: refusal.unwrap_or("This tab cannot be closed.").to_string(),
+    })
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrontendSummary {
@@ -444,9 +514,8 @@ pub struct PendingDialog {
     pub request: DialogRequest,
     pub raised_at: DateTime<Utc>,
 }
-/// The squad indicator's state on the wire: every `SquadHealth` the engine's
-/// probe can report, so a relaying presenter colours the dot exactly as the
-/// builtin backend would.
+/// Legacy health field retained for older frontend protocol peers. Current
+/// presenters derive health from the dashboard task list and connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SquadHealthWire {
@@ -461,6 +530,8 @@ pub enum SquadHealthWire {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstanceSnapshot {
+    #[serde(default)]
+    pub state_seq: u64,
     pub instance_id: InstanceId,
     pub created_at: DateTime<Utc>,
     pub annotations: Annotations,
@@ -474,6 +545,9 @@ pub struct InstanceSnapshot {
     /// Project grouping projection. Absent in legacy payloads: Default only.
     #[serde(default)]
     pub projects: ProjectsProjection,
+    /// The Squad tab set. Only the resident Squad instance sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squad: Option<SquadTabSetWire>,
 }
 
 // ─── Project grouping projection (WI 0045) ──────────────────────────────────
@@ -496,6 +570,11 @@ pub struct ProjectsProjection {
     pub entries: Vec<ProjectEntry>,
     #[serde(default)]
     pub malformed: Vec<MalformedProjectView>,
+    /// The always-present Squad entry. Not in `entries`: it has no
+    /// `ProjectId` and no management actions, so project iteration and
+    /// `selected` keep their meaning.
+    #[serde(default)]
+    pub squad: SquadEntry,
 }
 impl Default for ProjectsProjection {
     fn default() -> Self {
@@ -514,7 +593,23 @@ impl ProjectsProjection {
             selected: None,
             entries: vec![ProjectEntry::default_project(tabs, last_tab, 0)],
             malformed: vec![],
+            squad: SquadEntry::default(),
         }
+    }
+    /// Strip entries in display order: Default, named projects, the new
+    /// project affordance, then Squad.
+    pub fn strip_targets(&self) -> Vec<StripTarget> {
+        let mut targets: Vec<StripTarget> = self
+            .entries
+            .iter()
+            .map(|e| match e.id {
+                None => StripTarget::Default,
+                Some(id) => StripTarget::Named(id),
+            })
+            .collect();
+        targets.push(StripTarget::NewProject);
+        targets.push(StripTarget::Squad);
+        targets
     }
     pub fn entry(&self, id: Option<crate::data::project::ProjectId>) -> Option<&ProjectEntry> {
         self.entries.iter().find(|e| e.id == id)
@@ -525,6 +620,52 @@ impl ProjectsProjection {
             .iter()
             .find(|e| e.tabs.contains(tab))
             .map(|e| e.id)
+    }
+}
+/// The Squad pseudo-project's strip entry. The engine always emits it with
+/// `Unknown` status; a frontend overlays the live status and tabs from its
+/// Squad connection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SquadEntry {
+    #[serde(default)]
+    pub status: SquadEntryStatus,
+    /// Squad tabs in tab-bar order (dashboard first).
+    #[serde(default)]
+    pub tabs: Vec<TabId>,
+    #[serde(default)]
+    pub last_tab: Option<TabId>,
+    /// Pending dialogs plus stuck tabs among the Squad tabs.
+    #[serde(default)]
+    pub attention: u32,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SquadEntryStatus {
+    #[default]
+    Unknown,
+    DaemonNotRunning,
+    Connecting,
+    Connected,
+    Disconnected {
+        reason: String,
+    },
+}
+/// What the strip's highlight and selection can point at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StripTarget {
+    Default,
+    Named(crate::data::project::ProjectId),
+    NewProject,
+    Squad,
+}
+impl StripTarget {
+    /// Ctrl-P cycles Default and named projects only.
+    pub fn in_ctrl_p_cycle(&self) -> bool {
+        matches!(self, Self::Default | Self::Named(_))
+    }
+    /// Ctrl-E and Ctrl-D apply to named projects only.
+    pub fn manageable(&self) -> bool {
+        matches!(self, Self::Named(_))
     }
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,10 +753,16 @@ pub struct InstanceSummary {
     pub tab_count: usize,
     pub running_jobs: usize,
     pub created_at: DateTime<Utc>,
+    /// True for the resident Squad instance (no primary frontend; it
+    /// outlives every attached frontend).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resident: bool,
 }
 /// `GET /v1/engine/instances/{id}`: one instance with its frontends and tabs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InstanceDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squad: Option<crate::data::squad_tabs::SquadTabSetWire>,
     #[serde(flatten)]
     pub summary: InstanceSummary,
     pub frontends: Vec<FrontendSummary>,
@@ -790,6 +937,13 @@ pub enum InstanceDelta {
     },
     /// Sent only to frontends that acknowledged the `projects` capability.
     Projects(ProjectsProjection),
+    /// The tab's close grace countdown started, ticked or was cleared.
+    TabClosing {
+        tab_id: TabId,
+        closing: Option<TabClosingWire>,
+    },
+    /// The Squad tab set changed; replaces the previous one wholesale.
+    SquadTabSet(SquadTabSetWire),
 }
 
 impl InstanceDelta {
@@ -823,6 +977,7 @@ impl InstanceDelta {
             | Self::StatusLogReset { tab_id }
             | Self::AgentsDashboard { tab_id, .. }
             | Self::LastContainerSummary { tab_id, .. }
+            | Self::TabClosing { tab_id, .. }
             | Self::ActiveTabHint { tab_id } => Some(tab_id),
             Self::Annotations {
                 target: AnnotationTarget::Tab { tab_id },
@@ -834,6 +989,7 @@ impl InstanceDelta {
             | Self::FrontendDetached { .. }
             | Self::SquadHealth(_)
             | Self::DialogResolved { .. }
+            | Self::SquadTabSet(_)
             | Self::Projects(_) => None,
         }
     }
@@ -853,4 +1009,165 @@ pub enum GitFileChangeTypeWire {
     Added,
     Modified,
     Deleted,
+}
+
+#[cfg(test)]
+mod squad_wire_tests {
+    use super::*;
+    use crate::data::squad_tabs::{SquadRunTab, SquadTabSetWire};
+
+    fn tab(closable: bool, refusal: Option<&str>) -> TabSnapshot {
+        let cwd = PathBuf::from("/repo");
+        TabSnapshot {
+            open_request_id: None,
+            tab_id: TabId::new(),
+            session: SessionView {
+                session_id: SessionId::new(),
+                session_type: SessionType::Local {
+                    workdir: cwd.clone(),
+                },
+                cwd: cwd.clone(),
+                git_root: cwd,
+                default_agent: None,
+                labels: Default::default(),
+            },
+            kind: TabKindWire::Normal,
+            label: TabLabelWire {
+                text: "t".into(),
+                color: LabelColorWire::Default,
+            },
+            execution_phase: ExecutionPhase::Idle,
+            current_workflow: None,
+            current_container: None,
+            workflow: None,
+            workflow_invocation_id: None,
+            context_path: None,
+            worktree_path: None,
+            slots: vec![],
+            focused_slot: None,
+            yolo: None,
+            yolo_mode: false,
+            stuck: false,
+            git_summary: None,
+            status_log: vec![],
+            agents_dashboard: None,
+            last_container_summary: None,
+            annotations: Annotations::new(),
+            project_id: None,
+            closable,
+            submittable: true,
+            close_refusal: refusal.map(str::to_owned),
+            closing: None,
+        }
+    }
+
+    #[test]
+    fn dashboard_refuses_close_with_its_own_reason_and_normal_tabs_close() {
+        assert_eq!(tab_close_rule(&tab(true, None)), Ok(()));
+        let refused = tab_close_rule(&tab(false, Some("The Squad dashboard cannot be closed.")));
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "The Squad dashboard cannot be closed."
+        );
+        assert!(tab_close_rule(&tab(false, None))
+            .unwrap_err()
+            .to_string()
+            .contains("cannot be closed"));
+    }
+
+    #[test]
+    fn closable_tab_serializes_in_the_legacy_shape_and_legacy_parses_closable() {
+        let json = serde_json::to_value(tab(true, None)).unwrap();
+        for key in ["closable", "close_refusal", "closing"] {
+            assert!(json.get(key).is_none(), "{key} must be omitted");
+        }
+        let parsed: TabSnapshot = serde_json::from_value(json).unwrap();
+        assert!(parsed.closable && parsed.closing.is_none());
+        let locked = tab(false, Some("no"));
+        let back: TabSnapshot =
+            serde_json::from_str(&serde_json::to_string(&locked).unwrap()).unwrap();
+        assert_eq!(back, locked);
+    }
+
+    #[test]
+    fn squad_entry_is_outside_entries_and_has_no_management_actions() {
+        let projection = ProjectsProjection::default();
+        assert_eq!(projection.entries.len(), 1);
+        assert_eq!(projection.squad.status, SquadEntryStatus::Unknown);
+        let targets = projection.strip_targets();
+        assert_eq!(
+            targets,
+            vec![
+                StripTarget::Default,
+                StripTarget::NewProject,
+                StripTarget::Squad
+            ]
+        );
+        assert!(StripTarget::Default.in_ctrl_p_cycle());
+        assert!(!StripTarget::Squad.in_ctrl_p_cycle());
+        assert!(!StripTarget::NewProject.in_ctrl_p_cycle());
+        assert!(!StripTarget::Squad.manageable());
+        assert!(!StripTarget::Default.manageable());
+    }
+
+    #[test]
+    fn projection_without_squad_parses_and_squad_round_trips() {
+        let mut json = serde_json::to_value(ProjectsProjection::default()).unwrap();
+        json.as_object_mut().unwrap().remove("squad");
+        let parsed: ProjectsProjection = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.squad, SquadEntry::default());
+        let with = ProjectsProjection {
+            squad: SquadEntry {
+                status: SquadEntryStatus::Disconnected {
+                    reason: "gone".into(),
+                },
+                tabs: vec![TabId::new()],
+                last_tab: None,
+                attention: 2,
+            },
+            ..Default::default()
+        };
+        let back: ProjectsProjection =
+            serde_json::from_str(&serde_json::to_string(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
+    }
+
+    #[test]
+    fn new_deltas_round_trip_and_tab_closing_names_its_tab() {
+        let tab_id = TabId::new();
+        let closing = InstanceDelta::TabClosing {
+            tab_id: tab_id.clone(),
+            closing: Some(TabClosingWire {
+                reason: RunEndWire::Declined,
+                remaining_secs: 30,
+                generation: 4,
+            }),
+        };
+        assert_eq!(closing.tab_id(), Some(&tab_id));
+        let set = InstanceDelta::SquadTabSet(SquadTabSetWire {
+            revision: 1,
+            dashboard_tab: TabId::new(),
+            runs: vec![SquadRunTab {
+                task_id: TaskId::new(),
+                task_name: "n".into(),
+                run_id: RunId::new(),
+                tab_id: TabId::new(),
+                session_id: SessionId::new(),
+            }],
+            dashboard_revision: 0,
+        });
+        assert_eq!(set.tab_id(), None);
+        for delta in [closing, set] {
+            let back: InstanceDelta =
+                serde_json::from_str(&serde_json::to_string(&delta).unwrap()).unwrap();
+            assert_eq!(back, delta);
+        }
+    }
+
+    #[test]
+    fn dashboard_kind_accepts_the_old_squad_spelling() {
+        let kind: TabKindWire = serde_json::from_str("\"squad\"").unwrap();
+        assert_eq!(kind, TabKindWire::Dashboard);
+        assert_eq!(serde_json::to_string(&kind).unwrap(), "\"dashboard\"");
+    }
 }

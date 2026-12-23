@@ -212,7 +212,11 @@ runtime exceeds the tier deadline. Preserve the assertions and deadline.
 
 - `FakeCli`: `fake.on(&["image","inspect"]).stdout(..).stderr(..).exit(n)
   .hold_until_released().touch(path).read_stdin().spawn_child();` The longest
-  argument prefix wins, later rules win ties. `calls()` returns every invocation
+  argument match wins, later rules win ties. Add `.ending_with(&[...])` to
+  match a command suffix after variable flags or generated container names;
+  both the prefix and suffix must match. `.console_vt()` makes a fake terminal
+  client enable Windows console VT output, as a real terminal-aware CLI does;
+  pipes and Unix terminals are unchanged. `calls()` returns every invocation
   (`argv`, `env`, `cwd`, `stdin`, `exit`), plus `wait_for_calls`,
   `wait_until_held` and `release`. `fakes::docker_cli_baseline(&fake)` installs
   rules that satisfy `conformance::docker_cli`.

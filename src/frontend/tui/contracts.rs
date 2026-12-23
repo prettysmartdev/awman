@@ -73,60 +73,6 @@ async fn ctrl_t_dialog_uses_working_directory_for_normal_tab() {
     s.finish();
 }
 
-#[tokio::test]
-async fn ctrl_t_dialog_uses_captured_home_for_squad_tab() {
-    let s = TestSandbox::for_test(TestCase::component(
-        "frontend::tui::contracts::ctrl_t_dialog_uses_captured_home_for_squad_tab",
-    ));
-    let mut app = app(&s);
-    let session = Session::open_squad_root(app.active_tab().session.env()).unwrap();
-    assert_ne!(session.working_dir(), s.home());
-    app.push_tab(Tab::new_squad(session));
-    app.active_tab = 1;
-    let home = s.home().display().to_string();
-
-    press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
-
-    match app.active_dialog.as_ref().unwrap() {
-        Dialog::TextInput { editor, .. } => assert_eq!(editor.text, home),
-        _ => panic!("expected editable New Tab dialog"),
-    }
-    drop(app);
-    s.finish();
-}
-
-#[tokio::test]
-async fn ctrl_t_dialog_reports_unresolved_squad_home() {
-    let s = TestSandbox::for_test(TestCase::component(
-        "frontend::tui::contracts::ctrl_t_dialog_reports_unresolved_squad_home",
-    ));
-    let mut values: std::collections::BTreeMap<String, String> = s
-        .env()
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.to_string_lossy().into_owned(),
-                v.to_string_lossy().into_owned(),
-            )
-        })
-        .collect();
-    values.remove(crate::data::config::env::HOME);
-    let mut app = app_with_env(&s, EnvSnapshot::from_full_env(values));
-    let session = app.active_tab().session.clone();
-    app.push_tab(Tab::new_squad(session));
-    app.active_tab = 1;
-
-    press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
-
-    match app.active_dialog.as_ref().unwrap() {
-        Dialog::Notice { body, .. } => {
-            assert!(body.contains("Could not resolve your home directory"))
-        }
-        _ => panic!("expected home-resolution error notice"),
-    }
-    drop(app);
-    s.finish();
-}
 fn press(app: &mut App, key: KeyCode, modifiers: KeyModifiers) {
     key_handler::handle_key_event(app, KeyEvent::new(key, modifiers));
 }
@@ -209,6 +155,7 @@ async fn final_review_reopens_while_the_agent_output_stays_available() {
             crate::data::launch_metadata::LaunchFacts::phase("final"),
         ),
         ContainerSlotIo {
+            claim_tx: None,
             stdout_rx: stdout_rx.into(),
             stdin_tx,
             resize_tx,
@@ -332,8 +279,12 @@ async fn multiline_dialog_arrows_follow_word_wrapping_and_resize() {
         prompt: "Enter text".into(),
         editor,
     });
-    let screen = draw(&mut app, 60, 40);
-    assert!(screen.contains("one two three four five six seven"));
+    // Six columns go to the project strip.
+    let screen = draw(&mut app, 66, 40);
+    assert!(
+        screen.contains("one two three four five six seven"),
+        "{screen}"
+    );
     for key in [KeyCode::Right, KeyCode::Right, KeyCode::Down] {
         press(&mut app, key, KeyModifiers::NONE);
     }
@@ -346,7 +297,7 @@ async fn multiline_dialog_arrows_follow_word_wrapping_and_resize() {
         panic!("dialog closed")
     };
     assert_eq!(editor.cursor, 2);
-    draw(&mut app, 44, 40);
+    draw(&mut app, 50, 40);
     press(&mut app, KeyCode::Down, KeyModifiers::NONE);
     let Some(Dialog::MultilineInput { editor, .. }) = &app.active_dialog else {
         panic!("dialog closed")
@@ -517,7 +468,9 @@ async fn capacity_dialog_scenario(s: &TestSandbox) {
 async fn closed_remote_dialog_is_discarded_without_losing_the_next_dialog() {
     use crate::command::instance::backend::BackendEvent;
     use crate::data::{dialog::DialogRequest, frontend_protocol::AnsweredBy, ids::DialogId};
-    let s = TestSandbox::for_test(TestCase::component("frontend::tui::contracts::closed_remote_dialog_is_discarded_without_losing_the_next_dialog"));
+    let s = TestSandbox::for_test(TestCase::component(
+        "frontend::tui::contracts::closed_remote_dialog_is_discarded_without_losing_the_next_dialog",
+    ));
     let mut app = app(&s);
     let tab_id = app.backend.tab_id(&app.tabs[0].session_id).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -646,41 +599,35 @@ async fn retired_gemini_selection_journey(s: &TestSandbox) {
     drop(app);
 }
 
-fn squad_app(s: &TestSandbox) -> App {
-    let mut app = app(s);
-    let session = Session::open_squad_root(app.active_tab().session.env()).unwrap();
-    app.push_tab(Tab::new_squad(session));
-    app.active_tab = 1;
-    app.focus = app::Focus::ExecutionWindow;
-    app
+/// Mark the active (ordinary) tab as hosting an attach viewer, as
+/// `App::spawn_command` does for `attach` and its aliases.
+fn bind_viewer(app: &mut App, command: &str) -> tokio_util::sync::CancellationToken {
+    let tab = app.active_tab_mut();
+    let cancel = tab.shared.command_cancel.clone();
+    tab.viewer = Some(crate::frontend::tui::viewer::ViewerSession::new(
+        "task",
+        cancel.clone(),
+    ));
+    tab.execution_phase = tabs::ExecutionPhase::Running {
+        command: command.into(),
+    };
+    cancel
 }
 
 #[tokio::test]
-async fn squad_detach_returns_grid_and_discards_late_events_and_completion() {
+async fn viewer_detach_restores_the_tab_and_discards_late_events_and_completion() {
     use crate::command::instance::feeds::ContainerSlotEvent;
-    use crate::frontend::tui::tabs::ExecutionPhase;
-    let s = TestSandbox::for_test(TestCase::component("frontend::tui::contracts::squad_detach_returns_grid_and_discards_late_events_and_completion"));
-    let mut app = squad_app(&s);
+    let s = TestSandbox::for_test(TestCase::component(
+        "frontend::tui::contracts::viewer_detach_restores_the_tab_and_discards_late_events_and_completion",
+    ));
+    let mut app = app(&s);
     let tab_id = app.active_tab().session_id;
-    let state = app.active_tab_mut().squad.as_mut().unwrap();
-    state.selected = 3;
-    let poller = state.cancel.clone();
-    let session = state.attach_session.clone();
-    let cancel = app.active_tab().shared.command_cancel.clone();
-    let generation = session.begin_command("squad attach task", cancel.clone());
-    app.active_tab_mut().squad.as_mut().unwrap().attach_view =
-        Some(tabs::squad_state::SquadAttachView {
-            generation,
-            task: "task".into(),
-        });
+    let cancel = bind_viewer(&mut app, "squad attach task");
     let events = app.active_tab().shared.container.clone();
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     {
         let tab = app.active_tab_mut();
         tab.command_result_rx = Some(result_rx);
-        tab.execution_phase = ExecutionPhase::Running {
-            command: "squad attach task".into(),
-        };
         tab.start_container(
             crate::data::launch_metadata::LaunchMetadata::unknown(
                 crate::data::launch_metadata::LaunchId::new(),
@@ -702,15 +649,28 @@ async fn squad_detach_returns_grid_and_discards_late_events_and_completion() {
         ),
         io: None,
     });
+    // A viewer dialog may already have been taken from its channel while
+    // its tab was in the background.
+    app.pending_dialog_requests.insert(
+        tab_id,
+        crate::data::dialog::DialogRequest::YesNo {
+            title: "Old viewer".into(),
+            body: "Do not reopen".into(),
+        },
+    );
     press(&mut app, KeyCode::Char('\\'), KeyModifiers::CONTROL);
     assert!(cancel.is_cancelled());
     assert_eq!(app.active_tab().session_id, tab_id);
-    assert!(app.squad_grid_active());
-    assert!(draw(&mut app, 120, 40).contains(" squad "));
-    assert_eq!(app.active_tab().squad.as_ref().unwrap().selected, 3);
-    assert!(!poller.is_cancelled());
+    assert!(app.active_tab().viewer.is_none());
     assert!(app.active_tab().command_result_rx.is_none());
     assert!(app.active_tab().container_slots.is_empty());
+    assert!(matches!(
+        app.active_tab().execution_phase,
+        tabs::ExecutionPhase::Idle
+    ));
+    assert_eq!(app.focus, app::Focus::CommandBox);
+    assert!(app.status_bar.text.contains("still running"));
+    // Late events from the old viewer land on its retired feeds.
     events.push(ContainerSlotEvent::Launched {
         launch: crate::data::launch_metadata::LaunchMetadata::new(
             crate::data::launch_metadata::LaunchId::new(),
@@ -727,18 +687,11 @@ async fn squad_detach_returns_grid_and_discards_late_events_and_completion() {
         .is_err());
     app.active_tab_mut().drain_container_slot_events();
     app.active_tab_mut().poll_command_completion();
-    assert!(app.squad_grid_active());
-    let next_cancel = tokio_util::sync::CancellationToken::new();
-    let next_generation = session.begin_command("reattach", next_cancel.clone());
-    session.end_if_current(generation);
+    app.poll_dialog_requests();
+    assert!(app.active_dialog.is_none());
+    assert!(app.active_tab().container_slots.is_empty());
     assert!(
-        !next_cancel.is_cancelled(),
-        "old completion must not end the new viewer"
-    );
-    session.end_if_current(next_generation);
-    assert!(next_cancel.is_cancelled());
-    assert!(
-        !squad_attach::detach_squad_attach(&mut app),
+        !crate::frontend::tui::viewer::detach_viewer(&mut app),
         "double detach is harmless"
     );
     drop(app);
@@ -746,26 +699,19 @@ async fn squad_detach_returns_grid_and_discards_late_events_and_completion() {
 }
 
 #[tokio::test]
-async fn squad_waiting_and_timeout_are_visible_and_ctrl_c_drops_dialogs() {
-    use crate::command::commands::attach::AttachCommandFrontend;
+async fn viewer_waiting_and_timeout_are_visible_and_ctrl_c_drops_dialogs() {
+    use crate::command::commands::attach::{
+        AttachCommandFrontend, AttachEnd, WAITING_FOR_TERMINAL,
+    };
     use crate::data::message::{MessageLevel, UserMessage};
     let s = TestSandbox::for_test(TestCase::component(
-        "frontend::tui::contracts::squad_waiting_and_timeout_are_visible_and_ctrl_c_drops_dialogs",
+        "frontend::tui::contracts::viewer_waiting_and_timeout_are_visible_and_ctrl_c_drops_dialogs",
     ));
-    let mut app = squad_app(&s);
-    // Exercise the production instance producer, including synchronous submit
-    // registration, before any daemon round trip has had a chance to finish.
+    let mut app = app(&s);
+    // Exercise the production instance producer before any daemon round trip
+    // has had a chance to finish.
+    bind_viewer(&mut app, "squad attach task");
     let tab = app.active_tab_mut();
-    let generation = tab
-        .squad
-        .as_ref()
-        .unwrap()
-        .attach_session
-        .begin_command("task", tab.shared.command_cancel.clone());
-    tab.squad.as_mut().unwrap().attach_view = Some(tabs::squad_state::SquadAttachView {
-        generation,
-        task: "task".into(),
-    });
     let parsed =
         Dispatch::<TuiCommandFrontend>::parse_command_box_input("squad attach task").unwrap();
     let (request_tx, request_rx) = std::sync::mpsc::channel();
@@ -784,18 +730,15 @@ async fn squad_waiting_and_timeout_are_visible_and_ctrl_c_drops_dialogs() {
             initial_size: None,
         },
         tab.shared(),
-    )
-    .with_squad_attach(Some(crate::command::instance::feeds::SharedSquadAttach {
-        session: tab.squad.as_ref().unwrap().attach_session.clone(),
-        daemon_reachable: tab.squad.as_ref().unwrap().daemon_reachable.clone(),
-        generation: Some(generation),
-    }));
+    );
     let cancel = producer.begin_resolve("task");
     producer.attach_status(UserMessage {
         level: MessageLevel::Info,
-        text: crate::command::commands::squad::attach::WAITING_FOR_TERMINAL.into(),
+        text: WAITING_FOR_TERMINAL.into(),
     });
-    assert!(draw(&mut app, 120, 40).contains("Waiting for agent terminal to start…"));
+    let screen = draw(&mut app, 120, 40);
+    assert!(screen.contains("Waiting for agent terminal to start…"));
+    assert!(screen.contains("Ctrl-C detaches"), "{screen}");
     app.active_tab_mut().execution_phase = tabs::ExecutionPhase::Error {
         command: "squad attach task".into(),
         message: "daemon unavailable".into(),
@@ -804,14 +747,23 @@ async fn squad_waiting_and_timeout_are_visible_and_ctrl_c_drops_dialogs() {
     terminal
         .draw(|frame| render::render_frame(&mut app, frame))
         .unwrap();
-    let status_line: String = (0..140)
-        .map(|x| terminal.backend().buffer()[(x, 35)].symbol())
+    let rows: Vec<String> = (0..40)
+        .map(|y| {
+            (0..140)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect()
+        })
         .collect();
-    assert!(status_line.contains("daemon unavailable"));
-    // An active viewer now keeps the execution log on screen, including its
-    // earlier startup message. The current status must show the failure.
-    assert!(!status_line.contains("Waiting for agent terminal to start…"));
-    app.active_tab_mut().execution_phase = tabs::ExecutionPhase::Idle;
+    // A failed viewer shows the ordinary error state: the viewer's status
+    // line (startup message + detach hint) gives way to it.
+    assert!(
+        rows.iter()
+            .all(|row| !row.contains("detaches (the run keeps going)")),
+        "{rows:#?}"
+    );
+    app.active_tab_mut().execution_phase = tabs::ExecutionPhase::Running {
+        command: "squad attach task".into(),
+    };
     producer.terminal_ready();
     assert!(app
         .active_tab()
@@ -822,8 +774,7 @@ async fn squad_waiting_and_timeout_are_visible_and_ctrl_c_drops_dialogs() {
         .is_none());
     producer.attach_status(UserMessage {
         level: MessageLevel::Warning,
-        text: crate::command::commands::squad::attach::TaskAttachEnd::StartupTimedOut
-            .message(Default::default()),
+        text: AttachEnd::StartupTimedOut.message(Default::default()),
     });
     assert!(draw(&mut app, 140, 40).contains("The agent terminal did not start within 10 seconds"));
     let (agent_input, mut received_input) = tokio::sync::mpsc::unbounded_channel();
@@ -858,36 +809,12 @@ async fn squad_waiting_and_timeout_are_visible_and_ctrl_c_drops_dialogs() {
         app.active_tab().dialog_request_rx.is_none()
             && app.active_tab().dialog_response_tx.is_none()
     );
-    assert!(app.squad_grid_active());
-    assert!(draw(&mut app, 120, 40).contains(" squad "));
+    assert!(app.active_tab().viewer.is_none());
+    assert!(app.active_tab().container_slots.is_empty());
     producer.end_attach();
     app.active_tab_mut().drain_container_slot_events();
-    assert!(app.squad_grid_active());
+    assert!(app.active_tab().container_slots.is_empty());
     drop(producer);
-    drop(app);
-    s.finish();
-}
-
-#[tokio::test]
-async fn squad_new_tab_cancel_opens_nothing_and_relative_confirm_uses_home() {
-    let s = TestSandbox::for_test(TestCase::component("frontend::tui::contracts::squad_new_tab_cancel_opens_nothing_and_relative_confirm_uses_home"));
-    let mut app = squad_app(&s);
-    std::fs::create_dir_all(s.home().join("projects/chosen")).unwrap();
-    let count = app.tabs.len();
-    press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
-    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-    assert_eq!(app.tabs.len(), count);
-    press(&mut app, KeyCode::Char('t'), KeyModifiers::CONTROL);
-    let Some(Dialog::TextInput { editor, .. }) = app.active_dialog.as_mut() else {
-        panic!("New Tab dialog missing")
-    };
-    editor.set_text("projects/chosen");
-    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    assert_eq!(app.tabs.len(), count + 1);
-    assert_eq!(
-        app.active_tab().session.working_dir(),
-        s.home().join("projects/chosen")
-    );
     drop(app);
     s.finish();
 }
@@ -1261,6 +1188,7 @@ fn a_dismissed_commit_message_commits_nothing() {
 mod launch_frames;
 mod naming_editor;
 mod squad_follow;
+mod squad_tabs;
 mod yolo_countdown;
 
 mod host_settings;

@@ -130,6 +130,26 @@ async fn interactive(
     kind: FrontendKind,
     replies: Vec<Reply>,
 ) -> Interactive {
+    interactive_with_engines(
+        w,
+        session,
+        command_line,
+        kind,
+        replies,
+        Engines::for_env(w.env.clone()).unwrap(),
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn interactive_with_engines(
+    w: &World,
+    session: Session,
+    command_line: &str,
+    kind: FrontendKind,
+    replies: Vec<Reply>,
+    engines: Engines,
+) -> Interactive {
     let (request_tx, request_rx) = std::sync::mpsc::channel::<DialogRequest>();
     let (response_tx, response_rx) = std::sync::mpsc::channel();
     let responder = std::thread::spawn(move || {
@@ -172,14 +192,10 @@ async fn interactive(
     } else {
         vec!["chat"]
     };
-    let result = Dispatch::new(
-        front,
-        shared(session),
-        Engines::for_env(w.env.clone()).unwrap(),
-    )
-    .run_command(&path)
-    .await
-    .map(|outcome| outcome.exit_code());
+    let result = Dispatch::new(front, shared(session), engines)
+        .run_command(&path)
+        .await
+        .map(|outcome| outcome.exit_code());
     let asked = responder.join().unwrap();
     Interactive {
         result,
@@ -197,6 +213,278 @@ fn codex_launches(w: &World, mark: usize) -> usize {
             c.argv.first().is_some_and(|a| a == "run") && c.argv.iter().any(|a| a == "codex")
         })
         .count()
+}
+
+#[cfg(unix)]
+const ALL_FALSE: &str = r#"{"consumerOnboardingComplete":false,"enterpriseOnboardingComplete":false,"onboardingComplete":false}"#;
+
+#[cfg(unix)]
+fn antigravity_world(id: &'static str) -> World {
+    let w = World::new(id);
+    ConfigTree::new()
+        .global(json!({"runtime":{"kind":"docker"},"agents":{"auth":{"mode":"none","refresh":{"enabled":false}}}}))
+        .write(&w.s, None);
+    std::fs::write(
+        w.api.join(".awman/Dockerfile.antigravity"),
+        "FROM scratch\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(w.s.home().join(".gemini/antigravity-cli/cache")).unwrap();
+    w.docker.on(&["run", "--rm", "-it"]);
+    w
+}
+
+#[cfg(unix)]
+fn antigravity_engines(w: &World, consumer: bool) -> Engines {
+    use awman::data::fs::AuthPathResolver;
+    use awman::engine::{
+        agent::AgentEngine, auth::keychain::AgentSecretFile, overlay::OverlayEngine,
+    };
+    use std::sync::Arc;
+
+    let mut engines = Engines::for_env(w.env.clone()).unwrap();
+    let overlay = Arc::new(
+        OverlayEngine::with_auth_resolver(AuthPathResolver::at_home(w.s.home()))
+            .with_env(w.env.clone())
+            .with_secret_files_provider(Arc::new(move |agent| {
+                if consumer && agent.as_str() == "antigravity" {
+                    vec![AgentSecretFile {
+                        relative_path: "antigravity-cli/antigravity-oauth-token".into(),
+                        contents: br#"{"token":{"access_token":"fixture","token_type":"Bearer"},"auth_method":"consumer"}"#.to_vec(),
+                        mode: 0o600,
+                    }]
+                } else {
+                    vec![]
+                }
+            })),
+    );
+    engines.overlay_engine = overlay.clone();
+    engines.agent_engine = Arc::new(AgentEngine::new(overlay, engines.runtime.clone()));
+    engines
+}
+
+#[cfg(unix)]
+fn antigravity_launches(w: &World, mark: usize) -> usize {
+    w.docker
+        .calls()
+        .iter()
+        .skip(mark)
+        .filter(|call| {
+            call.argv.first().is_some_and(|arg| arg == "run")
+                && call.argv.iter().any(|arg| arg == "agy")
+        })
+        .count()
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_incomplete_interactive_task_refused_but_chat_and_print_allowed() {
+    let w = antigravity_world("command::host_settings_recovery::antigravity_incomplete_interactive_task_refused_but_chat_and_print_allowed");
+    let onboarding =
+        w.s.home()
+            .join(".gemini/antigravity-cli/cache/onboarding.json");
+    std::fs::write(&onboarding, ALL_FALSE).unwrap();
+    let engines = antigravity_engines(&w, true);
+    let mark = w.docker.calls().len();
+    let refused = interactive_with_engines(
+        &w,
+        w.default_session(&w.api),
+        "exec prompt --agent antigravity PRIVATE_TASK_SENTINEL",
+        FrontendKind::Tui,
+        vec![],
+        engines.clone(),
+    )
+    .await;
+    let error = refused.result.unwrap_err();
+    assert_eq!(
+        (
+            error.code(),
+            error.stage(),
+            error.exit_code(),
+            error.http_status()
+        ),
+        ("antigravity_setup_required", "preflight", 2, 409),
+        "{error}"
+    );
+    assert!(error.to_string().contains("host settings"));
+    assert!(error.to_string().contains("--settings-profile"));
+    assert!(!error.to_string().contains("PRIVATE_TASK_SENTINEL"));
+    assert_eq!(antigravity_launches(&w, mark), 0);
+    assert!(w.docker.calls().iter().skip(mark).all(|call| !call
+        .argv
+        .iter()
+        .any(|arg| arg.contains("PRIVATE_TASK_SENTINEL"))));
+    assert!(refused.asked.is_empty());
+
+    for command in [
+        "chat --agent antigravity",
+        "exec prompt --headless --agent antigravity print-task",
+    ] {
+        let mark = w.docker.calls().len();
+        let ran = interactive_with_engines(
+            &w,
+            w.default_session(&w.api),
+            command,
+            FrontendKind::Tui,
+            vec![],
+            engines.clone(),
+        )
+        .await;
+        assert_eq!(ran.result.unwrap(), 0, "{command}");
+        assert_eq!(antigravity_launches(&w, mark), 1, "{command}");
+    }
+    assert_eq!(std::fs::read_to_string(&onboarding).unwrap(), ALL_FALSE);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_setup_evidence_and_route_control_task_preflight() {
+    let w = antigravity_world("command::host_settings_recovery::antigravity_setup_evidence_and_route_control_task_preflight");
+    let cli = w.s.home().join(".gemini/antigravity-cli");
+    let onboarding = cli.join("cache/onboarding.json");
+    // The optional theme is absent in every case. Unknown provider/schema
+    // shapes and missing credentials retain the native launch path.
+    for (state, settings, consumer, refused) in [
+        (None, "{}", true, true),
+        (Some(ALL_FALSE), "{}", true, true),
+        (
+            Some(r#"{"consumerOnboardingComplete":true,"onboardingComplete":true}"#),
+            "{}",
+            true,
+            false,
+        ),
+        (Some("{}"), "{}", true, false),
+        (Some(r#"{"futureSetup":true}"#), "{}", true, false),
+        (
+            Some(r#"{"consumerOnboardingComplete":false}"#),
+            "{}",
+            true,
+            false,
+        ),
+        (
+            Some(r#"{"enterpriseOnboardingComplete":true,"onboardingComplete":true}"#),
+            "{}",
+            true,
+            false,
+        ),
+        (
+            Some(ALL_FALSE),
+            r#"{"modelProvider":"gemini"}"#,
+            true,
+            false,
+        ),
+        (Some(ALL_FALSE), "{}", false, false),
+    ] {
+        match state {
+            Some(state) => std::fs::write(&onboarding, state).unwrap(),
+            None if onboarding.exists() => std::fs::remove_file(&onboarding).unwrap(),
+            None => {}
+        }
+        std::fs::write(cli.join("settings.json"), settings).unwrap();
+        let mark = w.docker.calls().len();
+        let ran = interactive_with_engines(
+            &w,
+            w.default_session(&w.api),
+            "exec prompt --agent antigravity task",
+            FrontendKind::RELAYED_TUI,
+            vec![],
+            antigravity_engines(&w, consumer),
+        )
+        .await;
+        if refused {
+            assert_eq!(
+                ran.result.unwrap_err().code(),
+                "antigravity_setup_required",
+                "{state:?} {settings} {consumer}"
+            );
+            assert_eq!(antigravity_launches(&w, mark), 0);
+        } else {
+            assert_eq!(ran.result.unwrap(), 0, "{state:?} {settings} {consumer}");
+            assert_eq!(antigravity_launches(&w, mark), 1);
+        }
+    }
+
+    // A complete host marker is ineffective when excluded from the staged
+    // source. The private copy, and only that copy, decides preflight.
+    std::fs::write(
+        &onboarding,
+        r#"{"consumerOnboardingComplete":true,"onboardingComplete":true}"#,
+    )
+    .unwrap();
+    let mut config = global_config(&w);
+    config["agents"]["hostSettings"] =
+        json!({"overrides":{"antigravity":{"exclude":[".gemini/antigravity-cli/cache"]}}});
+    ConfigTree::new().global(config).write(&w.s, None);
+    let mark = w.docker.calls().len();
+    let ran = interactive_with_engines(
+        &w,
+        w.default_session(&w.api),
+        "exec prompt --agent antigravity task",
+        FrontendKind::Tui,
+        vec![],
+        antigravity_engines(&w, true),
+    )
+    .await;
+    assert_eq!(ran.result.unwrap_err().code(), "antigravity_setup_required");
+    assert_eq!(antigravity_launches(&w, mark), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_workflow_records_setup_required_before_delivering_task() {
+    use awman::data::{workflow_state::StepState, WorkflowStateStore};
+    let w = antigravity_world("command::host_settings_recovery::antigravity_workflow_records_setup_required_before_delivering_task");
+    std::fs::write(
+        w.s.home()
+            .join(".gemini/antigravity-cli/cache/onboarding.json"),
+        ALL_FALSE,
+    )
+    .unwrap();
+    let workflow = w.api.join(".awman/workflows/setup.toml");
+    std::fs::create_dir_all(workflow.parent().unwrap()).unwrap();
+    std::fs::write(
+        &workflow,
+        "title='Setup required'\n[[step]]\nname='work'\nprompt='PRIVATE_TASK_SENTINEL'\n",
+    )
+    .unwrap();
+    let mark = w.docker.calls().len();
+    let ran = interactive_with_engines(
+        &w,
+        w.default_session(&w.api),
+        "exec workflow .awman/workflows/setup.toml --agent antigravity",
+        FrontendKind::Tui,
+        vec![Reply::Key('\n')],
+        antigravity_engines(&w, true),
+    )
+    .await;
+    let error = ran.result.unwrap_err();
+    assert_eq!(
+        (error.code(), error.stage(), error.exit_code()),
+        ("antigravity_setup_required", "preflight", 2),
+        "{error}; asked: {:#?}",
+        ran.asked
+    );
+    assert_eq!(antigravity_launches(&w, mark), 0);
+    assert!(w.docker.calls().iter().skip(mark).all(|call| !call
+        .argv
+        .iter()
+        .any(|arg| arg.contains("PRIVATE_TASK_SENTINEL"))));
+    let state = WorkflowStateStore::at_git_root(&w.api)
+        .load(None, "Setup required")
+        .unwrap()
+        .unwrap();
+    let Some(StepState::Failed {
+        exit_code: -1,
+        error_message: Some(message),
+    }) = state.status_of("work")
+    else {
+        panic!(
+            "unexpected workflow step state: {:?}",
+            state.status_of("work")
+        );
+    };
+    assert_eq!(message, &error.to_string());
+    assert!(!message.contains("PRIVATE_TASK_SENTINEL"));
 }
 
 /// The overview's title and the keyed answers it offered.

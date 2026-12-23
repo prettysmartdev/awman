@@ -29,8 +29,10 @@ impl WorkflowEngine {
     ) -> Result<IterationOutcome, EngineError> {
         let progress = self.workflow_progress_info();
         self.frontend.report_workflow_progress(&progress);
+        let mut requested_by_user = false;
         loop {
             let mut available = self.compute_available_actions()?;
+            available.requested_by_user = requested_by_user;
             // A resumed, completed workflow may have no current step or
             // container. It still waits here for an explicit review decision.
             available.can_dismiss = true;
@@ -54,6 +56,7 @@ impl WorkflowEngine {
                     _ = self.cancel.cancelled() => return Ok(IterationOutcome::Ended(self.cancel_run().await?)),
                     Some(request) = Self::recv_engine(&mut self.engine_rx) => {
                         if let EngineRequest::OpenControlBoard { .. } = request {
+                            requested_by_user = true;
                             break;
                         }
                     }
@@ -390,8 +393,10 @@ impl WorkflowEngine {
             AgentExecution,
             Result<AgentExitInfo, EngineError>,
         )>,
+        requested_by_user: bool,
     ) -> Result<MidStepOutcome, EngineError> {
-        let available = self.compute_available_actions()?;
+        let mut available = self.compute_available_actions()?;
+        available.requested_by_user = requested_by_user;
         self.handle_mid_step_board_with(step_name, cancel_handle, wait_rx, available)
     }
 

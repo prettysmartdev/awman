@@ -98,10 +98,14 @@ impl WorkflowEngine {
                     .unwrap_or_default();
                 match self
                     .handle_parallel_engine_request(
-                        EngineRequest::OpenControlBoard { step_name },
+                        EngineRequest::OpenControlBoard {
+                            step_name,
+                            launch_id: None,
+                        },
                         &group_names,
                         None,
                         true,
+                        false,
                         false,
                     )
                     .await?
@@ -232,9 +236,11 @@ impl WorkflowEngine {
                             match self.handle_parallel_engine_request(
                                 EngineRequest::OpenControlBoard {
                                     step_name: name.clone(),
+                                    launch_id: None,
                                 },
                                 &group_names,
                                 Some(&name),
+                                false,
                                 false,
                                 false,
                             ).await? {
@@ -311,12 +317,13 @@ impl WorkflowEngine {
                     if self.handle_parallel_stuck_event(&name, event) {
                         let retryable = failed.first().map(|(name, _)| name.clone());
                         match self.handle_parallel_engine_request(
-                            EngineRequest::OpenControlBoard { step_name: name },
+                            EngineRequest::OpenControlBoard { step_name: name, launch_id: None },
                             &group_names,
                             retryable.as_deref(),
                             final_review_group && failed.is_empty() && queue.is_empty()
                                 && self.all_active_final_steps_ready(&review_ready),
                             true,
+                            false,
                         ).await? {
                             ParallelRequestOutcome::Continue => {}
                             ParallelRequestOutcome::Ended(wo) => return Ok(GroupOutcome::Ended(wo)),
@@ -353,6 +360,7 @@ impl WorkflowEngine {
                         retryable.as_deref(),
                         final_review_ready,
                         false,
+                        true,
                     ).await? {
                         ParallelRequestOutcome::Continue => {}
                         ParallelRequestOutcome::Ended(wo) => return Ok(GroupOutcome::Ended(wo)),
@@ -1277,6 +1285,7 @@ impl WorkflowEngine {
         retryable: Option<&str>,
         final_review: bool,
         opened_by_report: bool,
+        requested_by_user: bool,
     ) -> Result<ParallelRequestOutcome, EngineError> {
         match req {
             EngineRequest::StepStuck { step_name } => {
@@ -1287,7 +1296,7 @@ impl WorkflowEngine {
                 self.handle_parallel_stuck_event(&step_name, StuckEvent::Unstuck);
                 Ok(ParallelRequestOutcome::Continue)
             }
-            EngineRequest::OpenControlBoard { step_name } => {
+            EngineRequest::OpenControlBoard { step_name, .. } => {
                 // Scope the board to the focused container; peers keep running.
                 self.focus_parallel_step(&step_name);
                 // Ctrl-W on a countdown ends it, as Esc does: the board's
@@ -1295,6 +1304,7 @@ impl WorkflowEngine {
                 self.dismiss_parallel_countdown(&step_name);
                 let mut available = self.parallel_group_board_actions(group, retryable)?;
                 available.opened_by_report = opened_by_report;
+                available.requested_by_user = requested_by_user;
                 if final_review {
                     available.acts_on_parallel_group = true;
                     available.can_finish_workflow = true;

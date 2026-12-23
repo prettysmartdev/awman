@@ -250,12 +250,13 @@ async fn default_layout_picker_and_wizard_cancel_are_compatible() {
     let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::default_layout_picker_and_wizard_cancel_are_compatible"));
     let (mut app, _) = fixture(&s);
     assert!(!app.projects.projection.sidebar_visible);
-    assert_eq!(app.project_strip_width(80), 0);
+    assert_eq!(app.project_strip_width(80), 7);
     let original = draw(&mut app, 100, 30);
     ctrl(&mut app, 't');
     assert!(matches!(app.active_dialog, Some(Dialog::TextInput { .. })));
     bare(&mut app, KeyCode::Esc);
     ctrl(&mut app, 'p');
+    bare(&mut app, KeyCode::Enter);
     assert_eq!(app.projects.wizard.as_ref().unwrap().page, Page::Name);
     assert!(draw(&mut app, 100, 30).contains("New project"));
     bare(&mut app, KeyCode::Esc);
@@ -271,12 +272,14 @@ async fn wizard_is_centered_and_uses_the_shared_dialog_frame() {
     let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::wizard_is_centered_and_uses_the_shared_dialog_frame"));
     let (mut app, backend) = fixture(&s);
     ctrl(&mut app, 'p');
+    bare(&mut app, KeyCode::Enter);
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     terminal
         .draw(|frame| render::render_frame(&mut app, frame))
         .unwrap();
     let buffer = terminal.backend().buffer();
-    assert_eq!(buffer[(4, 5)].symbol(), "╭");
+    // Inside the project strip and the tab frame.
+    assert_eq!(buffer[(9, 5)].symbol(), "╭");
     assert!(buffer
         .content
         .iter()
@@ -390,13 +393,13 @@ async fn sidebar_highlight_cancel_confirm_and_plus_do_not_move_existing_tabs() {
         expanded.backend().buffer()[(wordmark_x + 5, 1)].symbol(),
         " "
     );
-    assert_eq!(expanded.backend().buffer()[(0, 27)].symbol(), "╭");
+    assert_eq!(expanded.backend().buffer()[(0, 24)].symbol(), "╭");
     let plus_label: String = (1..15)
-        .map(|x| expanded.backend().buffer()[(x, 28)].symbol())
+        .map(|x| expanded.backend().buffer()[(x, 25)].symbol())
         .collect();
     assert!(plus_label.contains("+ new project"));
     assert_eq!(
-        expanded.backend().buffer()[(expanded_width - 2, 27)].symbol(),
+        expanded.backend().buffer()[(expanded_width - 2, 24)].symbol(),
         "╮"
     );
     bare(&mut app, KeyCode::Enter);
@@ -699,6 +702,7 @@ async fn wizard_validation_create_cancel_and_errors_preserve_input() {
     let s = crate::data::project::testing::sandbox(TestCase::component("frontend::tui::app::project_navigation::tests::wizard_validation_create_cancel_and_errors_preserve_input"));
     let (mut app, _) = fixture(&s);
     ctrl(&mut app, 'p');
+    bare(&mut app, KeyCode::Enter);
     let valid = draft(&s, "Payments", SetupSource::Project);
     {
         let wizard = app.projects.wizard.as_mut().unwrap();
@@ -733,6 +737,7 @@ async fn wizard_validation_create_cancel_and_errors_preserve_input() {
     bare(&mut app, KeyCode::Esc);
     assert!(!app.backend.projects().sidebar_visible);
     ctrl(&mut app, 'p');
+    bare(&mut app, KeyCode::Enter);
     {
         let wizard = app.projects.wizard.as_mut().unwrap();
         wizard.draft = valid.clone();
@@ -799,7 +804,8 @@ async fn overflow_plus_and_small_terminal_frames_remain_usable() {
     for (width, height) in [(80, 24), (20, 8), (8, 4), (4, 2), (2, 1), (1, 1)] {
         let screen = draw(&mut app, width, height);
         assert_eq!(screen.chars().count(), width as usize * height as usize);
-        if width >= 4 && height > 3 {
+        // Four rows hold the pinned Squad row before the plus.
+        if width >= 4 && height > 4 {
             assert!(
                 screen.contains('+'),
                 "missing plus on {width}x{height}: {screen}"
@@ -853,3 +859,62 @@ async fn empty_project_never_forwards_keys_to_a_hidden_pty() {
 }
 
 mod editor;
+
+#[tokio::test]
+async fn squad_sidebar_placement_and_selection() {
+    let s = crate::data::project::testing::sandbox(TestCase::component(
+        "frontend::tui::app::project_navigation::tests::squad_sidebar_placement_and_selection",
+    ));
+    let (mut app, _) = fixture(&s);
+    let previous = app.active_tab().session_id;
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|f| render::render_frame(&mut app, f))
+        .unwrap();
+    assert_eq!(terminal.backend().buffer()[(3, 28)].symbol(), "S");
+    ctrl(&mut app, 'p');
+    let expanded = draw(&mut app, 100, 30);
+    assert!(expanded.find("+ new project").unwrap() < expanded.find("Squad").unwrap());
+    assert_eq!(app.projects.highlight, Some(1));
+    bare(&mut app, KeyCode::Down);
+    assert_eq!(app.projects.highlight, Some(2));
+    ctrl(&mut app, 'e');
+    ctrl(&mut app, 'd');
+    assert!(app.projects.editor.is_none() && app.projects.delete.is_none());
+    assert_eq!(app.projects.highlight, Some(2));
+    bare(&mut app, KeyCode::Enter);
+    assert!(app.projects.squad_selected);
+    assert!(app.projects.highlight.is_none());
+    // No daemon runs here: selecting Squad offers to start it, and
+    // declining returns to the previous project.
+    assert!(
+        matches!(app.active_dialog, Some(Dialog::SquadStartConfirm { .. })),
+        "{:?}",
+        app.active_dialog.as_ref().map(std::mem::discriminant)
+    );
+    bare(&mut app, KeyCode::Char('n'));
+    assert!(app.active_dialog.is_none());
+    assert!(!app.squad_selected());
+    assert_eq!(app.active_tab().session_id, previous);
+    app.select_squad_project();
+    assert!(matches!(
+        app.active_dialog,
+        Some(Dialog::SquadStartConfirm { .. })
+    ));
+    bare(&mut app, KeyCode::Esc);
+    assert!(!app.squad_selected());
+    assert_eq!(app.active_tab().session_id, previous);
+    ctrl(&mut app, 'p');
+    ctrl(&mut app, 'p');
+    assert_eq!(app.projects.highlight, Some(0));
+    bare(&mut app, KeyCode::Esc);
+    create(&mut app, draft(&s, "Payments", SetupSource::PrimaryRepo));
+    app.projects.squad_selected = false;
+    ctrl(&mut app, 'p');
+    let expanded = draw(&mut app, 100, 30);
+    assert!(expanded.find("Payments").unwrap() < expanded.find("+ new project").unwrap());
+    assert!(expanded.find("+ new project").unwrap() < expanded.find("Squad").unwrap());
+    bare(&mut app, KeyCode::Esc);
+    drop(app);
+    s.finish();
+}

@@ -688,6 +688,10 @@ impl ConfigOverrides {
                 reason: "expected --set <key>=<value>".into(),
             })?;
             let path = path.trim();
+            if super::retired::is_retired_squad_setting(path) {
+                super::retired::warn_squad_ignored(&[path.to_string()]);
+                continue;
+            }
             let resolved = fields::resolve(path)?;
             let value = fields::parse_input(resolved.key, raw)?;
             pairs.push((resolved.path, value));
@@ -722,6 +726,10 @@ impl ConfigOverrides {
                 });
             }
             if raw.trim().is_empty() {
+                continue;
+            }
+            if let Some(path) = super::retired::retired_squad_env(&var) {
+                super::retired::warn_squad_ignored(&[path.to_string()]);
                 continue;
             }
             let Some(resolved) = fields::resolve_env(&var, &known_names) else {

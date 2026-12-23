@@ -13,10 +13,7 @@ use crate::command::{
         api_server::{
             queue_worker::ApiCommandFrontendFactory, runtime::WorkerServices, WorkerConfig,
         },
-        squad::{
-            evaluation::{LocalTaskEvaluator, SquadRunFrontends},
-            runtime_guard::require_container_tier,
-        },
+        squad::runtime_guard::require_container_tier,
     },
     dispatch::Engines,
     error::CommandError,
@@ -41,7 +38,6 @@ use std::{
 pub struct DaemonBootstrap<F: ApiCommandFrontendFactory + 'static> {
     pub env: EnvSnapshot,
     pub set: crate::data::config::overrides::ConfigOverrides,
-    pub squad_run_frontends: Arc<dyn SquadRunFrontends>,
     pub push_frontend_factory: F,
     pub terminal_hub: Arc<TerminalHub>,
     /// How engine-hosted commands word ready summaries and tables (the
@@ -170,19 +166,16 @@ impl DaemonRuntime {
             b.push_frontend_factory,
             settings.worker.clone(),
         );
-        // Squad reads `daemon.features.squad.interaction` and
-        // `daemon.terminal.{cols,rows}` live (WI 0141) from the same
-        // reloadable config the worker admits against.
-        let evaluator = Arc::new(
-            LocalTaskEvaluator::new(engines.clone(), b.env, b.squad_run_frontends)
-                .with_daemon_settings(super::features::worker::live_daemon_settings(
-                    worker.clone(),
-                )),
-        );
-        let squad_feature =
-            SquadFeature::new(&core, engines.clone(), evaluator, settings.squad.clone())?;
         let engine_host =
             super::features::engine::engine_host(&core, b.engine_presentation.clone());
+        let squad_feature = SquadFeature::new(
+            &core,
+            engines.clone(),
+            engine_host.clone(),
+            b.engine_presentation,
+            super::features::worker::live_daemon_settings(worker.clone()),
+            settings.squad.clone(),
+        )?;
         let engine_feature = EngineFeature::new(settings.engine.clone(), engine_host.clone());
         let supervisors: BTreeMap<_, _> = [
             (

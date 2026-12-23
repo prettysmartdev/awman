@@ -2,9 +2,8 @@
 //!
 //! A setup/teardown shell step normally runs headless: its command is
 //! `exec`'d into a background container with no PTY and each output line is
-//! streamed through `on_phase_step_output`. When a person is at the frontend
-//! (`WorkflowFrontend::supports_interactive_recovery` — the CLI on a TTY and
-//! the TUI, never the API server or the squad daemon), an uncredentialed step runs
+//! streamed through `on_phase_step_output`. When the run has interactive
+//! terminals, an uncredentialed step runs
 //! in a foreground container the frontend's PTY attaches to, exactly like an
 //! agent step. The container's shape, and the transcript it keeps, are the
 //! runtime's ([`ContainerRuntime::build_phase_step`]); this module only wires

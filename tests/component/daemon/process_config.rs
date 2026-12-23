@@ -123,7 +123,6 @@ fn bootstrap(env: EnvSnapshot, set: &[String]) -> DaemonBootstrap<ApiFrontendFac
     DaemonBootstrap {
         env,
         set: ConfigOverrides::parse_set_args(set).unwrap(),
-        squad_run_frontends: awman::frontend::squad::unattended::UnattendedFrontends::shared(),
         push_frontend_factory: ApiFrontendFactory,
         terminal_hub: Arc::new(TerminalHub::new(TerminalHubConfig::default())),
         engine_presentation: Arc::new(awman::command::instance::frontend::PlainPresentation),

@@ -8,12 +8,36 @@ use super::app::App;
 use super::{key_handler, keymap, mouse, tabs};
 
 pub(super) fn handle_mouse_event(app: &mut App, mouse: crossterm::event::MouseEvent) {
+    let terminal = crossterm::terminal::size().unwrap_or((80, 24));
+    handle_mouse_event_in(app, mouse, terminal);
+}
+
+/// [`handle_mouse_event`] for a terminal of `terminal` (cols, rows).
+pub(super) fn handle_mouse_event_in(
+    app: &mut App,
+    mouse: crossterm::event::MouseEvent,
+    terminal: (u16, u16),
+) {
     app.projects.cancel_cycle();
-    if app.project_empty()
-        || app.project_modal()
-        || app.projects.highlight.is_some()
-        || mouse.column < app.project_strip_width(crossterm::terminal::size().map_or(80, |s| s.0))
-    {
+    let strip_width = app.project_strip_width(terminal.0);
+    if mouse.column < strip_width {
+        // A left click on a strip slot selects it, as Enter would.
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+            let header = super::render::TAB_BAR_HEIGHT.min(terminal.1);
+            if let Some(target) = mouse.row.checked_sub(header).and_then(|row| {
+                super::render::projects::strip_target_at(
+                    &app.projects.projection,
+                    app.projects.highlight,
+                    terminal.1.saturating_sub(header),
+                    row,
+                )
+            }) {
+                app.click_strip_target(target);
+            }
+        }
+        return;
+    }
+    if app.project_empty() || app.project_modal() || app.projects.highlight.is_some() {
         return;
     }
     match mouse.kind {

@@ -8,7 +8,7 @@ pub const TIPS: &[&str] = &[
     // ── Tabs and windows ─────────────────────────────────────────────────────
     "In a named project, Ctrl+T opens a tab in the primary repository without a picker.",
     "Use Ctrl+A and Ctrl+D to switch between tabs in the TUI.",
-    "In the New Tab dialog (Ctrl+T), press Ctrl+S to open a squad tab.",
+    "Press Ctrl+P and pick Squad to see your squad dashboard and every running task.",
     "Press Ctrl+M to cycle the container window through maximized, minimized and hidden.",
     "Press Ctrl+\\ to detach from a container view without sending anything to the agent.",
     "Press Ctrl+S to move focus to the next running container when several are running.",
@@ -36,7 +36,7 @@ pub const TIPS: &[&str] = &[
     "Press Esc to cancel the on-screen agent's yolo countdown and leave it running.",
     "Press Ctrl+O to minimize or maximize the workflow overview.",
     "Use Shift+← / Shift+→ to scroll workflow stages that don't fit on screen.",
-    "Press `a` on a squad task card to follow its current run across workflow steps.",
+    "In the Squad group, press Ctrl+T to create a squad task.",
 ];
 
 /// The footer tip for one dashboard run, drawn from the core tips followed by

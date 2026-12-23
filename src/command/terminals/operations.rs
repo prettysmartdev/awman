@@ -496,7 +496,14 @@ impl TerminalSession {
         if self.revoked {
             return None;
         }
-        let frame = self.subscription.next().await?;
+        let mut frame = self.subscription.next().await?;
+        if let TerminalFrame::ControlState { holder, yours } = &mut frame {
+            *yours = holder.is_some_and(|epoch| {
+                self.grant
+                    .as_ref()
+                    .is_some_and(|grant| grant.epoch() == epoch)
+            });
+        }
         if let TerminalFrame::AutomationState { snapshot } = &frame {
             if let Some(source) = &mut self.source {
                 source.execution_id = Some(snapshot.execution_id.clone());
@@ -565,7 +572,7 @@ impl TerminalSession {
             TerminalClientFrame::CloseExecution { request } => {
                 return Ok(self.guarded_close(request))
             }
-            TerminalClientFrame::TakeControl if self.grant.is_some() => self.revalidate_grant(),
+            TerminalClientFrame::TakeControl if self.holds_grant() => self.revalidate_grant(),
             TerminalClientFrame::TakeControl => {
                 let controller = self.ops.automation.get().cloned();
                 let id = self.id.clone();
@@ -656,10 +663,12 @@ impl TerminalSession {
     }
 
     fn take_control(&mut self) -> Result<(), TerminalRefusal> {
-        if self.grant.is_some() {
-            // A repeated request is answered under the live policy too.
+        if self.holds_grant() {
             return self.revalidate_grant();
         }
+        // A transfer fences the previous capability, even if the other
+        // viewer and this viewer both identify as local.
+        self.grant.take();
         let record = self.ops.hub.get(&self.id)?;
         if record.state != TerminalState::Open {
             return Err(TerminalRefusal::Closed);
@@ -675,7 +684,14 @@ impl TerminalSession {
             // The hub capability is the exclusive part; the name book only
             // follows it, under the same lock so events see one order.
             let mut grants = self.ops.grants.lock().expect("terminal grants poisoned");
-            let grant = self.ops.hub.take_control(&self.id)?;
+            let grant = if matches!(record.owner_id, TerminalOwner::Run(_))
+                && self.viewer.listener == CommandListener::Local
+                && record.automation.is_none()
+            {
+                self.ops.hub.transfer_control(&self.id)?
+            } else {
+                self.ops.hub.take_control(&self.id)?
+            };
             grants.clear(&self.id);
             grants.take(&self.id, holder.clone())?;
             self.grant = Some(grant);

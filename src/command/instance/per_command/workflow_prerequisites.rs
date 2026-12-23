@@ -76,6 +76,9 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
         report: &WorkflowPrerequisiteReport,
         next: PrerequisiteReportNext,
     ) -> Result<PrerequisiteReviewDecision, CommandError> {
+        if let Some(logs) = &self.logs {
+            logs.prerequisites(report);
+        }
         if !self.can_ask_prerequisites() {
             for text in report.render_lines() {
                 self.write_message(crate::data::message::UserMessage {
@@ -111,7 +114,7 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
     }
 
     fn can_ask_prerequisites(&self) -> bool {
-        !self.is_headless_invocation()
+        self.preset_answers().is_none()
     }
 
     fn ask_prerequisite_identity(
@@ -214,6 +217,9 @@ impl WorkflowPrerequisiteFrontend for InstanceCommandFrontend {
         _review: &HostSecretCommandReview,
         prompt: &Prompt<TrustDecision>,
     ) -> Result<TrustDecision, CommandError> {
+        if self.preset.is_some() {
+            return Ok(TrustDecision::Decline);
+        }
         // Approval is accepted only once the whole command has been on screen.
         let gated_keys = prompt
             .choices

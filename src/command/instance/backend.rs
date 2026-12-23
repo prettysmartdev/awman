@@ -15,10 +15,8 @@
 //! clarification in that file).
 
 use crate::data::project::ProjectErrorCode;
-use tokio_util::sync::CancellationToken;
 
 use crate::command::commands::squad::gateway::TaskGateway;
-use crate::command::commands::squad::indicator::SharedSquadHealth;
 use crate::command::commands::squad::supervisor::{SquadStartError, SquadStartupResult};
 use crate::command::dispatch::catalogue::CommandCatalogue;
 use crate::command::error::CommandError;
@@ -52,8 +50,14 @@ pub struct UiTicket(pub Seq);
 /// call. The builtin backend only ever produces `UiAck`s (always unclaimed).
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
+    /// The engine has a tab this presenter did not ask for and presents
+    /// engine tabs: claim it with [`InstanceBackend::claim_engine_tab`].
+    TabOpenedByEngine {
+        tab_id: TabId,
+    },
     TabClosedByEngine {
         tab_id: TabId,
+        session_id: SessionId,
         reason: String,
     },
     DialogClosed {
@@ -87,6 +91,40 @@ pub enum BackendEvent {
     },
 }
 
+/// The engine's own facts about one of its tabs, as the wire carries them.
+/// Neutral: any engine-opened tab may be pinned, non-closable, or waiting
+/// out a close grace period.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineTabFacts {
+    pub tab_id: TabId,
+    pub kind: crate::data::frontend_protocol::TabKindWire,
+    /// The engine's label for the tab.
+    pub label: String,
+    pub closable: bool,
+    /// Why a non-closable tab refuses to close.
+    pub close_refusal: Option<String>,
+    /// False when the tab's command is supplied by its owner.
+    pub submittable: bool,
+    /// Set while the tab is waiting out its close grace period.
+    pub closing: Option<crate::data::instance_snapshot::TabClosingWire>,
+}
+
+/// A tab the engine opened on its own, claimed by the presenter.
+pub struct EngineTab {
+    pub opened: OpenedTab,
+    pub facts: EngineTabFacts,
+}
+
+/// The order an instance publishes for its tabs, with a revision that
+/// changes when the order or the data behind its first tab changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineTabOrder {
+    pub tabs: Vec<TabId>,
+    pub revision: u64,
+    /// Changes when the data the first (dashboard) tab shows changes.
+    pub content_revision: u64,
+}
+
 /// A container slot as the presenter's own tab state names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PresenterSlot {
@@ -115,6 +153,11 @@ pub trait InstanceBackend: Send + Sync {
     }
     fn kind(&self) -> BackendKind;
     fn instance_id(&self) -> InstanceId;
+    /// Whether this backend represents a standalone view of another
+    /// frontend's instance, whose lifetime it does not own.
+    fn viewer_only(&self) -> bool {
+        false
+    }
     /// The catalogue the instance dispatches against (hints read it too).
     fn catalogue(&self) -> &'static CommandCatalogue;
 
@@ -181,21 +224,30 @@ pub trait InstanceBackend: Send + Sync {
         )))
     }
 
+    // ── Engine-opened tabs (WI 0180) ─────────────────────────────────────
+    /// Take the presenter's handle on a tab the engine opened on its own
+    /// ([`BackendEvent::TabOpenedByEngine`]). `None` once claimed, or for a
+    /// backend that presents only the tabs it opened itself.
+    fn claim_engine_tab(&self, _tab_id: &TabId) -> Option<EngineTab> {
+        None
+    }
+    /// The engine's current facts about one of its tabs (label, close rule,
+    /// close grace), for a presenter that shows engine-opened tabs.
+    fn engine_tab_facts(&self, _session_id: &SessionId) -> Option<EngineTabFacts> {
+        None
+    }
+    /// The engine's tab order, when the instance publishes one (the
+    /// resident tab set: its dashboard first, then its runs).
+    fn engine_tab_order(&self) -> Option<EngineTabOrder> {
+        None
+    }
+
     // ── Squad ────────────────────────────────────────────────────────────
-    fn squad_health(&self) -> SharedSquadHealth;
-    /// Start the squad indicator poller; `None` when the backend's engine
-    /// runs its own.
-    fn start_squad_indicator(
-        &self,
-        cancel: CancellationToken,
-    ) -> Option<tokio::task::JoinHandle<()>>;
     fn squad_admission(&self) -> Result<(), SquadStartError>;
     fn squad_enabled_in_config(&self) -> Result<bool, CommandError>;
     fn squad_daemon_is_running(&self) -> Result<bool, CommandError>;
     /// Start (or reach) the squad daemon; the result arrives on the channel.
     fn start_squad_gateway(&self) -> std::sync::mpsc::Receiver<SquadStartupResult>;
-    /// Open and register the squad tab's session.
-    fn open_squad_session(&self) -> Result<Session, SquadStartError>;
     fn set_squad_gateway(&self, gateway: std::sync::Arc<dyn TaskGateway>);
 
     // ── Projects (WI 0045) ──────────────────────────────────────────────

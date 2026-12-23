@@ -16,7 +16,7 @@ build = "build.rs"
 [lib]
 path = "src/lib.rs"
 
-# The std-only fake command-line tool (FakeCli protocol), registered here so
+# The shared fake command-line tool (FakeCli protocol), registered here so
 # this crate's own tests can install it (`CARGO_BIN_EXE_awman-test-support-fake-cli`).
 [[bin]]
 name = "awman-test-support-fake-cli"
@@ -52,4 +52,5 @@ nix = { workspace = true, features = ["signal", "process", "fs", "user"] }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+crossterm = { workspace = true }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Console"] }

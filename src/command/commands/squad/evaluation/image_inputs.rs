@@ -218,6 +218,7 @@ pub(crate) async fn prepare_task_images(
     task: &Task,
     context: &TaskImageContext,
     agents: &[String],
+    cancel: &tokio_util::sync::CancellationToken,
     sink: &mut dyn UserMessageSink,
     mut build_output: Option<&mut dyn BuildOutputTarget>,
     admitted: &crate::command::commands::workflow_admission::AdmittedDefinitions,
@@ -256,20 +257,22 @@ pub(crate) async fn prepare_task_images(
             let mut prepared = BTreeMap::new();
             let mut warnings: Vec<crate::data::execution_event::ImageStaleWarning> = Vec::new();
             for agent in agents {
-                let kept = crate::command::commands::workflow_preflight::import_task_agent_image(
-                    engines,
-                    &root,
-                    &project_dockerfile,
-                    agent,
-                    definitions[agent].clone(),
-                    session,
-                    sink,
-                    match build_output.as_mut() {
-                        Some(output) => Some(&mut **output),
-                        None => None,
-                    },
-                )
-                .await?;
+                let kept =
+                    crate::command::commands::workflow_preflight::import_agent_image_from_recipe(
+                        engines,
+                        &root,
+                        &project_dockerfile,
+                        agent,
+                        definitions[agent].clone(),
+                        session,
+                        cancel,
+                        sink,
+                        match build_output.as_mut() {
+                            Some(output) => Some(&mut **output),
+                            None => None,
+                        },
+                    )
+                    .await?;
                 let tag = crate::data::image_tags::agent_image_tag(&root, agent);
                 let outcome = if kept.is_empty() {
                     PreparedOutcome::Acquired
@@ -317,9 +320,7 @@ pub(crate) async fn prepare_task_images(
                 &inputs,
                 agents,
                 MissingImages::Build,
-                // `squad cancel` drops the evaluation's future, which stops
-                // these builds; a run carries no token of its own to fire.
-                &tokio_util::sync::CancellationToken::new(),
+                cancel,
                 sink,
                 build_output,
             )
