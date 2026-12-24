@@ -8,7 +8,7 @@ use crate::release::{
     error::Step,
     util::{read_json, sha256, write_json},
 };
-use chrono::{DateTime, Duration, Utc};
+use awman_time::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 

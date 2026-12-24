@@ -119,7 +119,7 @@ fn allocation(repo: &Path, path: &Path, branch: &str) -> CheckoutAllocation {
         leaf_origin: NameOrigin::Explicit,
         base_commit: None,
         policy: NamingPolicy::default(),
-        created_at: chrono::Utc::now(),
+        created_at: awman_time::Utc::now(),
     }
 }
 

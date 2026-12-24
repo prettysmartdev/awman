@@ -569,7 +569,7 @@ async fn run(
         scheduled,
     };
     let job = if let Some(set) = &resident {
-        let now = chrono::Utc::now();
+        let now = awman_time::Utc::now();
         store
             .create(&Task {
                 id: TaskId::new(),

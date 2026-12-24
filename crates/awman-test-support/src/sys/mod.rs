@@ -10,3 +10,6 @@ pub(crate) use unix::*;
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::*;
+
+#[cfg(any(windows, test))]
+mod windows_snapshot;

@@ -1,7 +1,7 @@
 //! HTTP-only client decisions use owned listeners and exact request counts.
 use crate::support;
+use awman_time::{Duration, Utc};
 use awman_wsp::{AccessToken, Client, Error, RegisterRequest, VERSION_HEADER, WSP_VERSION};
-use chrono::{Duration, Utc};
 use serde_json::json;
 use wiremock::{
     matchers::{header, method, path, query_param},

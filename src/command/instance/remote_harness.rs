@@ -168,7 +168,7 @@ pub(crate) fn resident_snapshot(
     InstanceSnapshot {
         state_seq: 0,
         instance_id: InstanceId::new(),
-        created_at: chrono::Utc::now(),
+        created_at: awman_time::Utc::now(),
         annotations: Annotations::new(),
         primary_frontend_kind: None,
         frontends: Vec::new(),

@@ -354,6 +354,8 @@ impl OwnedCommand {
             group_gone: AtomicBool::new(false),
             survivors: AtomicBool::new(false),
             leaked: AtomicBool::new(false),
+            #[cfg(windows)]
+            survivor_details: Mutex::new(String::new()),
             stdout,
             stderr,
             stdout_path,
@@ -624,6 +626,8 @@ pub(crate) struct ChildCore {
     survivors: AtomicBool,
     /// Survivors were still running when the supervisor killed the group.
     leaked: AtomicBool,
+    #[cfg(windows)]
+    survivor_details: Mutex<String>,
     stdout: Arc<Capture>,
     stderr: Arc<Capture>,
     pub stdout_path: PathBuf,
@@ -714,6 +718,10 @@ impl ChildCore {
         #[cfg(not(windows))]
         let survivors = self.group.has_members();
         if survivors {
+            #[cfg(windows)]
+            {
+                *self.survivor_details.lock().unwrap() = self.group.survivor_details();
+            }
             self.survivors.store(true, Ordering::SeqCst);
         } else {
             self.group_gone.store(true, Ordering::SeqCst);
@@ -726,6 +734,10 @@ impl ChildCore {
     pub fn kill_and_reap(&self) {
         if !self.group_gone.load(Ordering::SeqCst) {
             if self.survivors.load(Ordering::SeqCst) && self.group.has_members() {
+                #[cfg(windows)]
+                {
+                    *self.survivor_details.lock().unwrap() = self.group.survivor_details();
+                }
                 self.leaked.store(true, Ordering::SeqCst);
             }
             self.group.kill();
@@ -760,13 +772,13 @@ impl ChildCore {
             && !self.group_gone.load(Ordering::SeqCst)
             && self.group.has_members();
         if still_running || self.leaked.load(Ordering::SeqCst) {
-            leaks.push(crate::Leak::new(
-                "process",
-                format!(
-                    "`{}` (pid {}) exited but left processes running in its group",
-                    self.label, self.pid
-                ),
-            ));
+            let detail = format!(
+                "`{}` (pid {}) exited but left processes running in its group",
+                self.label, self.pid
+            );
+            #[cfg(windows)]
+            let detail = format!("{detail}: {}", self.survivor_details.lock().unwrap());
+            leaks.push(crate::Leak::new("process", detail));
         }
         self.kill_and_reap();
         if !self.wait_pipes_closed(PIPE_CLOSE_GRACE) {

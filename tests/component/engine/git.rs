@@ -1986,7 +1986,7 @@ fn a_guarded_push_to_a_stalled_origin_is_killed_when_the_lease_is_cancelled() {
     let guard = LeaseGitGuard {
         cancel: CancellationToken::new(),
         expiry: None,
-        deadline: chrono::Utc::now() + chrono::Duration::hours(1),
+        deadline: awman_time::Utc::now() + awman_time::Duration::hours(1),
     };
     let canceller = guard.cancel.clone();
     let acceptor = listener.try_clone().unwrap();
@@ -2578,7 +2578,7 @@ mod checkout_allocation {
             leaf_origin: NameOrigin::Generated,
             base_commit: Some(created.base_commit.clone()),
             policy: policy.clone(),
-            created_at: chrono::Utc::now(),
+            created_at: awman_time::Utc::now(),
         };
         assert_eq!(store.load(&root(&repo), &owner).unwrap(), None);
         store.save(&record).unwrap();

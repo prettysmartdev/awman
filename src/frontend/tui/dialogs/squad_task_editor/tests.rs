@@ -5,7 +5,7 @@ use crate::data::fs::task_store::{Task, TaskStatus};
 use crate::data::ids::TaskId;
 
 fn revision(seed: &str) -> TaskDefinitionRevision {
-    let now = chrono::DateTime::UNIX_EPOCH;
+    let now = awman_time::DateTime::UNIX_EPOCH;
     TaskDefinitionRevision::of(
         &Task {
             id: TaskId::parse("task_00000000000040008000000000000001").unwrap(),

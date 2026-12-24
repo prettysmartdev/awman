@@ -453,7 +453,7 @@ mod tests {
     use crate::data::fs::task_store::{RunPhase, RunStatus, TaskStatus};
 
     fn task() -> Task {
-        let now = chrono::Utc::now();
+        let now = awman_time::Utc::now();
         Task {
             id: TaskId::new(),
             name: "nightly".into(),
@@ -483,7 +483,7 @@ mod tests {
         let revision = TaskDefinitionRevision::of(&original, None);
         let mut runtime = original.clone();
         runtime.status = TaskStatus::Paused;
-        runtime.updated_at += chrono::Duration::seconds(1);
+        runtime.updated_at += awman_time::Duration::seconds(1);
         runtime.created_at = runtime.updated_at;
         runtime.last_run_at = Some(runtime.updated_at);
         runtime.trigger_requested_at = Some(runtime.updated_at);

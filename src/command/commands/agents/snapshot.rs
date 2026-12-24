@@ -3,7 +3,7 @@
 //! Every frontend (CLI table, TUI dashboard, `--json`, the API) renders from
 //! these types, so the columns and their contents agree by construction.
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::command::error::CommandError;

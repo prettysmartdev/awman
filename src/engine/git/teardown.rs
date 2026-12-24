@@ -191,7 +191,7 @@ impl GitEngine {
             node: before.node,
             leftover: before.may_discard(path).ok().map(|tree| tree.fingerprint()),
             reason: reason.to_string(),
-            recorded_at: chrono::Utc::now(),
+            recorded_at: awman_time::Utc::now(),
         })
     }
 }

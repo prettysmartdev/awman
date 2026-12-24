@@ -113,7 +113,7 @@ impl LeaseImageBuilder {
             inputs_hash: inputs.clone(),
             kind: kind.clone(),
             bytes: 0,
-            last_used: chrono::Utc::now(),
+            last_used: awman_time::Utc::now(),
         };
         self.preparer
             .blocking(move || -> Result<(), EngineError> {
@@ -143,7 +143,7 @@ impl LeaseImageBuilder {
                         inputs_hash: inputs,
                         kind,
                         bytes: image.size_bytes,
-                        last_used: chrono::Utc::now(),
+                        last_used: awman_time::Utc::now(),
                     },
                     image.labels.get("dev.awman.lease-owner") == Some(&owner),
                 )?;

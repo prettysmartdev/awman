@@ -18,7 +18,11 @@ pub trait ConformanceAdmin: Sync {
         Box::pin(async {})
     }
     /// Set fixture age explicitly, including equal timestamps for preference ties.
-    fn enqueue_at(&self, item: WorkItem, at: chrono::DateTime<chrono::Utc>) -> AdminFuture<'_>;
+    fn enqueue_at(
+        &self,
+        item: WorkItem,
+        at: awman_time::DateTime<awman_time::Utc>,
+    ) -> AdminFuture<'_>;
     /// Expire this lease so the item can be claimed again. A server that
     /// reuses lease IDs keeps this ID for the next claim, with a higher epoch;
     /// a server that never reuses IDs issues a new one. Either way every call
@@ -151,7 +155,9 @@ pub async fn run(base_url: &str, admin: &dyn ConformanceAdmin) -> Report {
     let mut report = Report::default();
     let prefix = format!(
         "wsp_{}",
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        awman_time::Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_default()
     );
     let first = match linked(base_url, admin, &format!("{prefix}_a")).await {
         Ok(c) => {
@@ -191,7 +197,9 @@ pub async fn run_case(
     }
     let prefix = format!(
         "wsp_{}",
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        awman_time::Utc::now()
+            .timestamp_nanos_opt()
+            .unwrap_or_default()
     );
     let a = linked(base_url, admin, &format!("{prefix}_a")).await?;
     if case == "linking_and_register" {
@@ -318,10 +326,10 @@ async fn probe(
         return Ok(());
     }
     if case == "priority_age_preference" {
-        let old = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
+        let old = awman_time::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")
             .map_err(|_| Error::InvalidResponse)?
-            .with_timezone(&chrono::Utc);
-        let young = old + chrono::Duration::seconds(1);
+            .with_timezone(&awman_time::Utc);
+        let young = old + awman_time::Duration::seconds(1);
         // Priority outranks age; age outranks preference. Equal-aged items
         // use preference. Plain sorts first lexically if preference is ignored.
         for (suffix, priority, weight, at) in [
@@ -543,7 +551,11 @@ impl ConformanceAdmin for crate::mock::MockWorkServer {
     fn enable_terminal<'a>(&'a self, item_id: &'a str) -> AdminFuture<'a> {
         Box::pin(async move { self.set_terminal(item_id, true, false) })
     }
-    fn enqueue_at(&self, item: WorkItem, at: chrono::DateTime<chrono::Utc>) -> AdminFuture<'_> {
+    fn enqueue_at(
+        &self,
+        item: WorkItem,
+        at: awman_time::DateTime<awman_time::Utc>,
+    ) -> AdminFuture<'_> {
         Box::pin(async move {
             self.enqueue(item, at).expect("valid fixture");
         })
@@ -633,7 +645,7 @@ fn validate_message(value: &Value) -> Result<(), Error> {
             valid &= value.is_null()
                 || value
                     .as_str()
-                    .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok());
+                    .is_some_and(|s| awman_time::DateTime::parse_from_rfc3339(s).is_ok());
         }
         if matches!(
             key,

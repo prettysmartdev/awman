@@ -160,7 +160,7 @@ fn verify(root: &Path, plan_file: &Path, repo: &str, run_id: u64, out: &mut Valu
         "gate is not a complete pass"
     );
     ensure!(
-        gate.expires_at.is_some_and(|t| t > chrono::Utc::now()),
+        gate.expires_at.is_some_and(|t| t > awman_time::Utc::now()),
         "gate evidence expired"
     );
     ensure!(gate.manifest_version == m.version(), "manifest differs");
@@ -221,7 +221,7 @@ fn verify(root: &Path, plan_file: &Path, repo: &str, run_id: u64, out: &mut Valu
     }
     request.admitted_platforms.clear();
     ensure!(
-        super::plan::create(&m, &p.gate, request, chrono::Utc::now().date_naive())? == p,
+        super::plan::create(&m, &p.gate, request, awman_time::Utc::now().date_naive())? == p,
         "plan differs from recomputed source selection"
     );
     let summary_cells: BTreeSet<_> = gate.cells.iter().map(|c| &c.cell).collect();

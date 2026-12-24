@@ -112,7 +112,7 @@ pub struct AgentHandle {
     pub id: String,
     pub image_tag: String,
     pub name: String,
-    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub started_at: awman_time::DateTime<awman_time::Utc>,
 }
 
 /// Lifecycle state of one in-memory [`CommandInvocation`]. API command rows use
@@ -133,8 +133,8 @@ pub struct CommandInvocation {
     pub args: Vec<String>,
     pub status: InvocationStatus,
     pub exit_code: Option<i32>,
-    pub started_at: chrono::DateTime<chrono::Utc>,
-    pub finished_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub started_at: awman_time::DateTime<awman_time::Utc>,
+    pub finished_at: Option<awman_time::DateTime<awman_time::Utc>>,
 }
 
 /// Severity of a session log entry.
@@ -149,7 +149,7 @@ pub enum SessionLogKind {
 /// A structured note or error attached to a session for later display.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionLogEntry {
-    pub at: chrono::DateTime<chrono::Utc>,
+    pub at: awman_time::DateTime<awman_time::Utc>,
     pub kind: SessionLogKind,
     pub message: String,
 }
@@ -157,7 +157,7 @@ pub struct SessionLogEntry {
 impl SessionLogEntry {
     pub fn now(kind: SessionLogKind, message: impl Into<String>) -> Self {
         Self {
-            at: chrono::Utc::now(),
+            at: awman_time::Utc::now(),
             kind,
             message: message.into(),
         }
@@ -240,7 +240,7 @@ impl SessionState {
             args,
             status: InvocationStatus::Running,
             exit_code: None,
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
             finished_at: None,
         });
     }
@@ -254,7 +254,7 @@ impl SessionState {
         if let Some(cmd) = self.current_command.as_mut() {
             cmd.status = InvocationStatus::Done;
             cmd.exit_code = Some(exit_code);
-            cmd.finished_at = Some(chrono::Utc::now());
+            cmd.finished_at = Some(awman_time::Utc::now());
         }
         self.current_container = None;
     }
@@ -264,7 +264,7 @@ impl SessionState {
         let message = message.into();
         if let Some(cmd) = self.current_command.as_mut() {
             cmd.status = InvocationStatus::Error(message);
-            cmd.finished_at = Some(chrono::Utc::now());
+            cmd.finished_at = Some(awman_time::Utc::now());
         }
         self.current_container = None;
     }

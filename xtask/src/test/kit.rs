@@ -405,7 +405,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         Default::default(),
         crate::release::timing::Source::HostReported,
     );
-    let started = chrono::Utc::now();
+    let started = awman_time::Utc::now();
     let mut result = serde_json::json!({"schema":1,"native_id":null,"commit":null,"tree":null,"artifact_sha256":a.artifact_sha256,"kit_sha256":null,"outcome":"blocked","reason":null,"reason_code":"kit-corrupt","tests":[],"host":{"os":std::env::consts::OS,"arch":std::env::consts::ARCH,"os_build":null},"started":started,"finished":null});
     let mut runtime_service: Option<RuntimeService> = None;
     let checked = (|| -> Result<()> {
@@ -793,7 +793,7 @@ pub(super) fn run(args: &[String]) -> Result<ExitCode> {
         serde_json::json!(uname("-n").map(|o| crate::release::util::sha256(&o.stdout)));
     result["host"]["os_build"] =
         serde_json::json!(os.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()));
-    result["finished"] = serde_json::json!(chrono::Utc::now());
+    result["finished"] = serde_json::json!(awman_time::Utc::now());
     timing.helpers(&a.out);
     timing.metadata(serde_json::Map::from_iter([
         (
@@ -1181,7 +1181,8 @@ fn reserve_runtime(
         cli_sha256: digest::sha256_file(&service.cli)?,
         engine: service.engine.clone(),
         root: tmproot.canonicalize()?,
-        deadline: (chrono::Utc::now() + chrono::Duration::seconds(budget.try_into()?)).to_rfc3339(),
+        deadline: (awman_time::Utc::now() + awman_time::Duration::seconds(budget.try_into()?))
+            .to_rfc3339(),
         armed: false,
     }
     .write(out)
@@ -1335,7 +1336,7 @@ mod runtime_tests {
             image_tag: format!("awman-smoke/guest:{owner}"),
             label: format!("awman.release.smoke.owner={owner}"),
             root: s.root().canonicalize().unwrap(),
-            deadline: chrono::Utc::now().to_rfc3339(),
+            deadline: awman_time::Utc::now().to_rfc3339(),
             armed: true,
         }
     }

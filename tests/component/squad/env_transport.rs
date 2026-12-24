@@ -18,7 +18,7 @@ async fn child_shell_sync_rotates_only_declared_values_and_read_only_queries_do_
     std::fs::create_dir_all(paths.db_path().parent().unwrap()).unwrap();
     let store = TaskStore::open(&paths.db_path()).unwrap();
     store.migrate().unwrap();
-    let now = chrono::Utc::now();
+    let now = awman_time::Utc::now();
     store
         .create(&Task {
             id: awman::data::ids::TaskId::new(),

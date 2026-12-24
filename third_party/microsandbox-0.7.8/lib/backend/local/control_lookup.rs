@@ -282,7 +282,7 @@ mod tests {
         writer.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Sqlite,
                 "INSERT OR REPLACE INTO maintenance_lease (name, holder_pid, lease_expires_at) VALUES ('install_exclusive', ?, ?)",
-            [(std::process::id() as i32).into(), (chrono::Utc::now().naive_utc() + chrono::Duration::minutes(10)).into()],
+            [(std::process::id() as i32).into(), (awman_time::Utc::now().naive_utc() + awman_time::Duration::minutes(10)).into()],
         )).await.unwrap();
         assert!(
             backend

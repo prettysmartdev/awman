@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::data::ids::RunId;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::definition::{
@@ -95,7 +95,7 @@ pub struct CreateTask {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub expected_updated_at: Option<awman_time::DateTime<awman_time::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_task_id: Option<crate::data::ids::TaskId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

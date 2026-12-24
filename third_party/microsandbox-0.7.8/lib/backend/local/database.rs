@@ -240,7 +240,7 @@ pub(super) async fn recover_abandoned_lease(
         .col_expr(lease::Column::HolderPid, Expr::value(None::<i32>))
         .col_expr(
             lease::Column::LeaseExpiresAt,
-            Expr::value(chrono::Utc::now().naive_utc()),
+            Expr::value(awman_time::Utc::now().naive_utc()),
         )
         .filter(lease::Column::Name.eq(lease::INSTALL_EXCLUSIVE))
         .filter(lease::Column::HolderPid.eq(pid))

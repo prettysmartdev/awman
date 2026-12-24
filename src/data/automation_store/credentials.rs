@@ -2,8 +2,8 @@
 use super::*;
 use crate::data::credential_update::*;
 
-fn credential_now() -> chrono::DateTime<Utc> {
-    chrono::DateTime::from_timestamp_millis(Utc::now().timestamp_millis())
+fn credential_now() -> awman_time::DateTime<Utc> {
+    awman_time::DateTime::from_timestamp_millis(Utc::now().timestamp_millis())
         .expect("current timestamp")
 }
 
@@ -338,7 +338,7 @@ impl AutomationStore {
             created_at: now,
             apply_deadline: now
                 .checked_add_signed(
-                    chrono::Duration::try_milliseconds(delay_ms as i64)
+                    awman_time::Duration::try_milliseconds(delay_ms as i64)
                         .ok_or_else(|| invalid("invalid_request"))?,
                 )
                 .ok_or_else(|| invalid("invalid_request"))?,

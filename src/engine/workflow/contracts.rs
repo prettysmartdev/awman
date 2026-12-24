@@ -55,8 +55,8 @@ impl ExecutionBackend for Running {
         Ok(AgentExitInfo {
             exit_code: code,
             signal: None,
-            started_at: chrono::Utc::now(),
-            ended_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
+            ended_at: awman_time::Utc::now(),
         })
     }
     fn cancel(&self) -> Result<(), EngineError> {
@@ -127,7 +127,7 @@ impl AgentExecutionFactory for Runtime {
                 id: step.name.clone(),
                 name: format!("awman-{}", step.name),
                 image_tag: "contract/runtime".into(),
-                started_at: chrono::Utc::now(),
+                started_at: awman_time::Utc::now(),
             },
             Box::new(Running {
                 error: t.wait_errors.pop_front().flatten(),

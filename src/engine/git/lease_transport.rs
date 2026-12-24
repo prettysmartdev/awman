@@ -25,7 +25,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 
 use super::transport::{CredentialHelper, CredentialSource, HostGitTransport, TransportGuard};
@@ -142,7 +142,7 @@ impl LeaseCredentials {
 
     /// Whether the credentials expire before `now + margin` (refresh first).
     pub fn expires_within(&self, now: DateTime<Utc>, margin: Duration) -> bool {
-        let margin = chrono::Duration::from_std(margin).unwrap_or(chrono::Duration::MAX);
+        let margin = awman_time::Duration::from_std(margin).unwrap_or(awman_time::Duration::MAX);
         self.expires_at.is_some_and(|at| at <= now + margin)
     }
 }

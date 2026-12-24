@@ -1,7 +1,7 @@
 //! CLI presentation for the squad command family.
 
 use crate::data::fs::daemon_env::{EnvPersistence, EnvVarState};
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 
 use crate::command::commands::squad::commands::{EnvReport, SquadOutcome};
 use crate::data::fs::task_store::Task;
@@ -40,7 +40,7 @@ pub(crate) fn render_squad(outcome: &SquadOutcome, json: bool) -> Option<String>
                         task.backoff_until
                             .or_else(|| {
                                 task.last_run_at.map(|time| {
-                                    time + chrono::Duration::seconds(task.interval_secs as i64)
+                                    time + awman_time::Duration::seconds(task.interval_secs as i64)
                                 })
                             })
                             .map(|time| time.to_rfc3339())

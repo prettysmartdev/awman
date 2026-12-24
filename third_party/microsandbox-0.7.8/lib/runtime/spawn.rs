@@ -1695,7 +1695,7 @@ async fn ensure_named_volumes_inner(
         } else {
             Some(serde_json::to_string(create.labels())?)
         };
-        let now = chrono::Utc::now().naive_utc();
+        let now = awman_time::Utc::now().naive_utc();
         let capacity_bytes = volume_config
             .capacity_mib
             .map(|mib| i64::from(mib) * 1024 * 1024);
@@ -4418,8 +4418,8 @@ mod tests {
             disk_format: (kind == VolumeKind::Disk).then(|| "raw".to_string()),
             disk_fstype: (kind == VolumeKind::Disk).then(|| "ext4".to_string()),
             labels: labels.map(|labels| serde_json::to_string(&labels).unwrap()),
-            created_at: Some(chrono::Utc::now().naive_utc()),
-            updated_at: Some(chrono::Utc::now().naive_utc()),
+            created_at: Some(awman_time::Utc::now().naive_utc()),
+            updated_at: Some(awman_time::Utc::now().naive_utc()),
         }
     }
 
@@ -5950,8 +5950,8 @@ mod tests {
             kind: Set(VolumeKind::Disk.as_str().to_string()),
             disk_format: Set(Some("raw".to_string())),
             disk_fstype: Set(Some("ext4".to_string())),
-            created_at: Set(Some(chrono::Utc::now().naive_utc())),
-            updated_at: Set(Some(chrono::Utc::now().naive_utc())),
+            created_at: Set(Some(awman_time::Utc::now().naive_utc())),
+            updated_at: Set(Some(awman_time::Utc::now().naive_utc())),
             ..Default::default()
         }
         .insert(pools.write())
@@ -6010,8 +6010,8 @@ mod tests {
             capacity_bytes: Set(Some(2048_i64 * 1024 * 1024)),
             disk_format: Set(Some("raw".to_string())),
             disk_fstype: Set(Some("ext4".to_string())),
-            created_at: Set(Some(chrono::Utc::now().naive_utc())),
-            updated_at: Set(Some(chrono::Utc::now().naive_utc())),
+            created_at: Set(Some(awman_time::Utc::now().naive_utc())),
+            updated_at: Set(Some(awman_time::Utc::now().naive_utc())),
             ..Default::default()
         }
         .insert(pools.write())

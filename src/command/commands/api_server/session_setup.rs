@@ -69,7 +69,7 @@ impl SessionSetupBusSender {
     pub fn emit(&self, payload: SetupEventPayload) {
         let seq = self.sequence.fetch_add(1, Ordering::Relaxed);
         let event = SessionSetupEvent {
-            timestamp: chrono::Utc::now(),
+            timestamp: awman_time::Utc::now(),
             sequence: seq,
             payload,
         };

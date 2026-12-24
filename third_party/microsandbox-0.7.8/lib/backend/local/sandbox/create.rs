@@ -1079,7 +1079,7 @@ impl LocalBackend {
             )
             .col_expr(
                 run_entity::Column::TerminatedAt,
-                Expr::value(chrono::Utc::now().naive_utc()),
+                Expr::value(awman_time::Utc::now().naive_utc()),
             )
             .filter(run_entity::Column::SandboxId.eq(sandbox_id))
             .filter(run_entity::Column::Status.eq(run_entity::RunStatus::Running))
@@ -1335,8 +1335,8 @@ impl LocalBackend {
                         // the styled error block with the `msb logs` hint
                         // instead of dumping a raw log directory path.
                         let synthetic = microsandbox_runtime::boot_error::BootError {
-                            t: chrono::Utc::now()
-                                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                            t: awman_time::Utc::now()
+                                .to_rfc3339_opts(awman_time::SecondsFormat::Millis, true),
                             stage: microsandbox_runtime::boot_error::BootErrorStage::Other,
                             reason: None,
                             errno: None,
@@ -1925,7 +1925,7 @@ impl LocalBackend {
         run_id: Option<i32>,
     ) -> MicrosandboxResult<()> {
         db.transaction(|txn| async move {
-            let now = chrono::Utc::now().naive_utc();
+            let now = awman_time::Utc::now().naive_utc();
 
             if let Some(run_id) = run_id {
                 run_entity::Entity::update_many()
@@ -2021,7 +2021,7 @@ impl LocalBackend {
             let config_json = config_json.clone();
             let labels = labels.clone();
             async move {
-                let now = chrono::Utc::now().naive_utc();
+                let now = awman_time::Utc::now().naive_utc();
                 let model = sandbox_entity::ActiveModel {
                     name: Set(config.spec.name.clone()),
                     config: Set(config_json),
@@ -2090,7 +2090,7 @@ impl LocalBackend {
     ) -> MicrosandboxResult<()> {
         use crate::db::entity::manifest as manifest_entity;
 
-        let now = chrono::Utc::now().naive_utc();
+        let now = awman_time::Utc::now().naive_utc();
 
         let manifest = manifest_entity::Entity::find()
             .filter(manifest_entity::Column::Digest.eq(manifest_digest))
