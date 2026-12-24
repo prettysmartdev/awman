@@ -1,99 +1,36 @@
-//! `SquadCommandFrontend` impl for the TUI — the task-creation interview
-//! (BLOCKER-3, §9.3) and the persistent-directory delete confirmation
-//! (BLOCKER-2, §9.2), both driven through `ask_dialog`, exactly as
-//! `NewCommandFrontend` collects a workflow.
+//! `SquadCommandFrontend` impl for the TUI — the sectioned task editor
+//! (WI 0150), the workspace confirmations a scripted `squad add` can still
+//! raise, and the persistent-directory delete confirmation (BLOCKER-2, §9.2),
+//! all driven through `ask_dialog`.
 //!
-//! These COLLECT input only. No validation or scheduling decision is made
-//! here; the answers flow to Layer 2, which builds the `CreateTask` and
-//! reaches `LocalTaskGateway::validate_create` for every rejection.
+//! These COLLECT input only. Layer 2 (`squad::editor`) validates every draft,
+//! computes its pending changes and commits it. The sequential interview the
+//! trait also describes is the CLI's; `supports_task_editor` keeps it from
+//! ever being asked here.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::command::commands::squad::commands::{SquadCommandFrontend, TaskWorkspaceChoice};
+use crate::command::commands::squad::commands::SquadCommandFrontend;
 use crate::command::error::CommandError;
 use crate::command::instance::frontend::InstanceCommandFrontend;
 use crate::data::dialog::{DialogRequest, DialogResponse};
-use crate::data::fs::task_store::MountScope;
-use crate::data::prompt::{Prompt, TextPrompt};
-
-/// The task-description modal's title. Deliberately short — it is drawn into
-/// the dialog rect's upper border, where a long sentence overflows or clips.
-/// The full instruction lives in the dialog body (`ask_task_description`'s
-/// prompt), which wraps and is always readable.
-pub const TASK_DESCRIPTION_TITLE: &str = "New squad task description";
-
-impl InstanceCommandFrontend {
-    /// One optional-field edit prompt (WI 0110): prefilled with the current
-    /// value, cleared box means "fall back to the squad default".
-    ///
-    /// The TUI can express `Option<Option<_>>` without a sentinel token the way
-    /// the CLI needs one: the box arrives holding the current value, so
-    /// *emptying* it is an unambiguous "clear this", and leaving it alone is
-    /// "keep this".
-    fn ask_edited_optional(
-        &mut self,
-        title: &str,
-        noun: &str,
-        current: Option<&str>,
-    ) -> Result<Option<String>, CommandError> {
-        let response = self.ask_dialog(DialogRequest::TextInput {
-            title: title.to_string(),
-            prompt: format!("Leader {noun} (clear the box to use the squad default):"),
-            default_text: current.map(str::to_string),
-        })?;
-        match response {
-            DialogResponse::Text(t) if !t.trim().is_empty() => Ok(Some(t.trim().to_string())),
-            DialogResponse::Text(_) => Ok(None),
-            _ => Err(CommandError::Aborted),
-        }
-    }
-}
+use crate::data::squad_task_editor::{TaskEditorAction, TaskEditorView};
 
 impl SquadCommandFrontend for InstanceCommandFrontend {
-    fn ask_task_name(&mut self) -> Result<String, CommandError> {
-        let response = self.ask_dialog(DialogRequest::TextInput {
-            title: "Task name".into(),
-            prompt: "Enter the task slug:".into(),
-            default_text: None,
-        })?;
-        match response {
-            DialogResponse::Text(t) if !t.trim().is_empty() => Ok(t.trim().to_string()),
+    fn supports_task_editor(&self) -> bool {
+        true
+    }
+
+    fn task_editor(&mut self, view: &TaskEditorView) -> Result<TaskEditorAction, CommandError> {
+        match self.ask_dialog(DialogRequest::SquadTaskEditor(Box::new(view.clone())))? {
+            DialogResponse::SquadTaskEditor(action) => Ok(action),
+            DialogResponse::Dismissed | DialogResponse::Cancel => Ok(TaskEditorAction::Close),
             _ => Err(CommandError::Aborted),
         }
     }
 
-    /// One freeform description covering both halves of a task — when it fires
-    /// and what to do about it — through the same multiline editor
-    /// `new spec` uses. A one-line box could not hold either half.
-    fn ask_task_description(&mut self) -> Result<String, CommandError> {
-        let response = self.ask_dialog(DialogRequest::MultilineInput {
-            title: TASK_DESCRIPTION_TITLE.into(),
-            // The border title is a short label; the full instruction lives
-            // here in the body, pre-wrapped (the multiline dialog renders its
-            // prompt without wrapping).
-            prompt: "Describe the new squad task including its triggering conditions\n\
-                     and how squad should handle the task each time it is triggered."
-                .into(),
-            default_text: None,
-        })?;
-        match response {
-            DialogResponse::Text(t) => Ok(t),
-            _ => Err(CommandError::Aborted),
-        }
-    }
-
-    /// The title and the options are `prompt`'s (F-19); this draws the
-    /// keyed dialog and maps the key back.
-    fn ask_task_workspace_choice(
-        &mut self,
-        prompt: &Prompt<TaskWorkspaceChoice>,
-    ) -> Result<TaskWorkspaceChoice, CommandError> {
-        self.pick_from_keyed_prompt(prompt)
-    }
-
-    /// No dismissal answer (`prompts::squad_non_git_workspace`): "no" asks
-    /// for a different path, while a dismissal abandons the interview outright
-    /// (WI 0106's interrupted-interview rule). Nothing is persisted after it.
+    /// No dismissal answer (`prompts::squad_non_git_workspace`): a dismissal
+    /// abandons the command and nothing is persisted after it.
     fn confirm_non_git_workspace(&mut self, path: &Path) -> Result<bool, CommandError> {
         self.pick_from_keyed_prompt(&crate::command::prompts::squad_non_git_workspace(path))
     }
@@ -107,177 +44,6 @@ impl SquadCommandFrontend for InstanceCommandFrontend {
             path,
             current_dir,
         ))
-    }
-
-    fn ask_task_overlay(&mut self, existing: &[String]) -> Result<Option<String>, CommandError> {
-        let response = self.ask_dialog(DialogRequest::TextInput {
-            title: format!("Overlays ({} added)", existing.len()),
-            prompt: "Add an overlay? [dir()/ssh()/env()/skill() syntax, blank to finish]:".into(),
-            default_text: None,
-        })?;
-        match response {
-            DialogResponse::Text(t) if !t.trim().is_empty() => Ok(Some(t.trim().to_string())),
-            // A *blank submission* means "no more overlays" and ends the loop.
-            // A dismissal does not: it abandons the interview, and nothing may
-            // be persisted after it.
-            DialogResponse::Text(_) => Ok(None),
-            _ => Err(CommandError::Aborted),
-        }
-    }
-
-    /// The wording and the default are `prompt`'s (F-19). Submitting an empty
-    /// box takes that default; dismissing the dialog abandons the interview.
-    fn ask_task_interval(&mut self, prompt: &TextPrompt) -> Result<String, CommandError> {
-        let response = self.ask_dialog(DialogRequest::TextInput {
-            title: prompt.title.clone(),
-            prompt: prompt.body.clone(),
-            default_text: prompt.default.clone(),
-        })?;
-        match response {
-            DialogResponse::Text(typed) => prompt.resolve(&typed).ok_or(CommandError::Aborted),
-            _ => Err(CommandError::Aborted),
-        }
-    }
-
-    fn ask_task_repo(&mut self, current_dir: Option<&Path>) -> Result<PathBuf, CommandError> {
-        let response = self.ask_dialog(DialogRequest::TextInput {
-            title: "Custom Folder / Repo".into(),
-            prompt: "Folder or repository to bind this task to (Enter for current dir):".into(),
-            default_text: None,
-        })?;
-        match response {
-            DialogResponse::Text(t) if !t.trim().is_empty() => Ok(PathBuf::from(t.trim())),
-            // Enter means the invoking session's cwd, which the command hands in.
-            DialogResponse::Text(_) => current_dir
-                .map(Path::to_path_buf)
-                .ok_or_else(|| CommandError::Other("cannot resolve current dir".into())),
-            _ => Err(CommandError::Aborted),
-        }
-    }
-
-    fn ask_task_agent(&mut self) -> Result<Option<String>, CommandError> {
-        let response = self.ask_dialog(DialogRequest::TextInput {
-            title: "Leader agent".into(),
-            prompt: "Leader agent (optional, empty to skip):".into(),
-            default_text: None,
-        })?;
-        match response {
-            DialogResponse::Text(t) if !t.trim().is_empty() => Ok(Some(t.trim().to_string())),
-            DialogResponse::Text(_) => Ok(None),
-            _ => Err(CommandError::Aborted),
-        }
-    }
-
-    fn ask_task_model(&mut self) -> Result<Option<String>, CommandError> {
-        let response = self.ask_dialog(DialogRequest::TextInput {
-            title: "Leader model".into(),
-            prompt: "Leader model (optional, empty to skip):".into(),
-            default_text: None,
-        })?;
-        match response {
-            DialogResponse::Text(t) if !t.trim().is_empty() => Ok(Some(t.trim().to_string())),
-            DialogResponse::Text(_) => Ok(None),
-            _ => Err(CommandError::Aborted),
-        }
-    }
-
-    /// The choices are `prompt`'s (F-19). This was a `YesNo` dialog whose
-    /// "yes" meant the git root and whose "no" meant the current directory —
-    /// a two-value decision the frontend spelled for itself, worded
-    /// differently from the CLI's `[gitroot]/cwd` line.
-    fn ask_task_mount_scope(
-        &mut self,
-        prompt: &Prompt<MountScope>,
-    ) -> Result<MountScope, CommandError> {
-        self.pick_from_keyed_prompt(prompt)
-    }
-
-    // ── Task agent pool (WI 0110) ──────────────────────────────────────
-
-    fn ask_use_global_squad_config(&mut self) -> Result<bool, CommandError> {
-        self.pick_from_keyed_prompt(&crate::command::prompts::squad_use_global_config())
-    }
-
-    fn ask_agent_model(
-        &mut self,
-        agent: &str,
-        existing: &[String],
-    ) -> Result<Option<String>, CommandError> {
-        let response = self.ask_dialog(DialogRequest::TextInput {
-            title: format!("Models for {agent} ({} added)", existing.len()),
-            prompt: format!("Add a model {agent} may use (blank to finish):"),
-            default_text: None,
-        })?;
-        match response {
-            DialogResponse::Text(t) if !t.trim().is_empty() => Ok(Some(t.trim().to_string())),
-            // A blank submission ends the loop; a dismissal abandons the
-            // interview, exactly as in the overlay step.
-            DialogResponse::Text(_) => Ok(None),
-            _ => Err(CommandError::Aborted),
-        }
-    }
-
-    fn ask_additional_agent(
-        &mut self,
-        existing: &[String],
-    ) -> Result<Option<String>, CommandError> {
-        let response = self.ask_dialog(DialogRequest::TextInput {
-            title: format!("Available agents ({} added)", existing.len()),
-            prompt: "Add another agent this task may use (blank to finish):".into(),
-            default_text: None,
-        })?;
-        match response {
-            DialogResponse::Text(t) if !t.trim().is_empty() => Ok(Some(t.trim().to_string())),
-            DialogResponse::Text(_) => Ok(None),
-            _ => Err(CommandError::Aborted),
-        }
-    }
-
-    // ── Task edit (WI 0110) ────────────────────────────────────────────
-
-    fn ask_edited_description(&mut self, current: &str) -> Result<String, CommandError> {
-        let response = self.ask_dialog(DialogRequest::MultilineInput {
-            title: "Edit squad task description".into(),
-            prompt: "Describe when this task fires and what squad should do.".into(),
-            default_text: Some(current.to_string()),
-        })?;
-        match response {
-            DialogResponse::Text(t) => Ok(t),
-            _ => Err(CommandError::Aborted),
-        }
-    }
-
-    fn ask_edited_interval(&mut self, current: &str) -> Result<String, CommandError> {
-        let response = self.ask_dialog(DialogRequest::TextInput {
-            title: "Evaluation interval".into(),
-            prompt: "How often to evaluate (e.g. 6h, 1d):".into(),
-            default_text: Some(current.to_string()),
-        })?;
-        match response {
-            DialogResponse::Text(t) if !t.trim().is_empty() => Ok(t.trim().to_string()),
-            // A cleared box keeps the current value rather than meaning zero.
-            DialogResponse::Text(_) => Ok(current.to_string()),
-            _ => Err(CommandError::Aborted),
-        }
-    }
-
-    fn ask_edited_agent(&mut self, current: Option<&str>) -> Result<Option<String>, CommandError> {
-        self.ask_edited_optional("Leader agent", "agent", current)
-    }
-
-    fn ask_edited_model(&mut self, current: Option<&str>) -> Result<Option<String>, CommandError> {
-        self.ask_edited_optional("Leader model", "model", current)
-    }
-
-    fn ask_replace_overlays(&mut self, current: &[String]) -> Result<bool, CommandError> {
-        self.pick_from_keyed_prompt(&crate::command::prompts::squad_replace_overlays(current))
-    }
-
-    fn ask_replace_agent_pool(
-        &mut self,
-        current: &std::collections::BTreeMap<String, Vec<String>>,
-    ) -> Result<bool, CommandError> {
-        self.pick_from_keyed_prompt(&crate::command::prompts::squad_replace_agent_pool(current))
     }
 
     fn ask_delete_task_dir(&mut self, name: &str, path: &Path) -> Result<bool, CommandError> {

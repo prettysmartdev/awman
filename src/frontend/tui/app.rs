@@ -586,6 +586,7 @@ impl App {
             self.command_dialog_deadline = None;
         }
         self.refresh_tabs_from_sessions();
+        self.tick_task_editors();
         self.refresh_agents_context();
         self.drain_stats_samples();
         self.request_stats_round();
@@ -1047,6 +1048,12 @@ impl App {
                 DialogRequest::HostSettingsSizes(view) => self.host_settings_dialog(
                     super::dialogs::host_settings::HostSettingsView::Sizes(view),
                 ),
+                // The editor outlives each round trip to its command, so it
+                // is kept beside the tab, not in `active_dialog`.
+                DialogRequest::SquadTaskEditor(view) => {
+                    self.show_task_editor(*view);
+                    return;
+                }
                 DialogRequest::HostSettingsExclusions(view) => self.host_settings_dialog(
                     super::dialogs::host_settings::HostSettingsView::Exclusions(view),
                 ),

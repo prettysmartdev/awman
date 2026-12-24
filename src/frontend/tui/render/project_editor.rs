@@ -11,11 +11,12 @@ use crate::frontend::tui::dialogs::project_editor::{
     display_value, DetailRow, ProjectDeleteConfirm, ProjectEditor, Screen, TextTarget,
 };
 use crate::frontend::tui::project_remediation::with_remediation;
-use crate::frontend::tui::text_edit::TextEdit;
+use crate::frontend::tui::sectioned_editor::render::{
+    self as shared, dialog_area, list_inspector_fits, render_text_screen, TextScreen,
+    TextScreenInput, DISCARD_FOOTER, DISCARD_LINES, HEADING,
+};
 
 mod details;
-
-const HEADING: &str = "§ ";
 
 fn scope_label(scope: BindingMountScope) -> &'static str {
     match scope {
@@ -112,7 +113,7 @@ fn body(editor: &ProjectEditor) -> (Vec<String>, usize) {
         }
         Screen::Details => {
             for (i, row) in editor.detail_rows().into_iter().enumerate() {
-                let selected = i == editor.details_cursor;
+                let selected = i == editor.details.cursor;
                 if selected {
                     cursor_line = lines.len();
                 }
@@ -302,12 +303,7 @@ fn section_summary(
 }
 
 fn change_line(change: &PendingChange) -> String {
-    match (&change.from, &change.to) {
-        (Some(from), Some(to)) => format!("  {}: {from} → {to}", change.label),
-        (None, Some(to)) => format!("  {}: → {to}", change.label),
-        (Some(from), None) => format!("  {}: {from} → (removed)", change.label),
-        (None, None) => format!("  {}", change.label),
-    }
+    shared::change_line(&change.label, change.from.as_deref(), change.to.as_deref())
 }
 
 fn review_lines(editor: &ProjectEditor, lines: &mut Vec<String>) {
@@ -460,7 +456,7 @@ fn footer(editor: &ProjectEditor) -> String {
         return "[↑/↓] choose action   [Enter] apply to draft   [Esc] back".into();
     }
     if editor.confirm_discard {
-        return "[d] discard changes  [Esc/k] keep editing".into();
+        return DISCARD_FOOTER.into();
     }
     if editor.text.is_some() {
         return "[Enter] done  [Esc] cancel".into();
@@ -484,73 +480,6 @@ fn footer(editor: &ProjectEditor) -> String {
     }
 }
 
-fn styled(line: String) -> Line<'static> {
-    if let Some(heading) = line.strip_prefix(HEADING) {
-        Line::styled(
-            heading.to_uppercase(),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else if line.trim_start().starts_with("! ") {
-        Line::styled(line, Style::default().fg(Color::Yellow))
-    } else if line.starts_with("✓ ") {
-        Line::styled(line, Style::default().fg(Color::Green))
-    } else if line.starts_with("› ") {
-        Line::styled(
-            line,
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Line::from(line)
-    }
-}
-
-/// Lines `text` occupies when wrapped at `width`.
-fn wrapped_rows(lines: &[Line], width: u16) -> usize {
-    Paragraph::new(lines.to_vec())
-        .wrap(Wrap { trim: false })
-        .line_count(width.max(1))
-}
-
-fn input_box(edit: &TextEdit, area: Rect, frame: &mut Frame) {
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan));
-    let input = block.inner(area);
-    frame.render_widget(block, area);
-    input_line(edit, input, frame);
-}
-
-/// One row of editable text with its cursor, scrolled to keep the cursor in
-/// view.
-fn input_line(edit: &TextEdit, input: Rect, frame: &mut Frame) {
-    if input.is_empty() {
-        return;
-    }
-    let before = unicode_width::UnicodeWidthStr::width(&edit.text[..edit.cursor]);
-    let overflow = before.saturating_sub(input.width.saturating_sub(1) as usize);
-    let mut skipped = 0;
-    let mut start = 0;
-    for (index, ch) in edit.text.char_indices() {
-        if index >= edit.cursor || skipped >= overflow {
-            break;
-        }
-        skipped += unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        start = index + ch.len_utf8();
-    }
-    frame.render_widget(Paragraph::new(&edit.text[start..]), input);
-    frame.set_cursor_position(Position::new(
-        input.x
-            + unicode_width::UnicodeWidthStr::width(&edit.text[start..edit.cursor])
-                .min(input.width.saturating_sub(1) as usize) as u16,
-        input.y,
-    ));
-}
-
 /// What the open input is for, as its label.
 fn input_label(target: &TextTarget, short: bool) -> String {
     match target {
@@ -569,17 +498,8 @@ fn input_label(target: &TextTarget, short: bool) -> String {
     }
 }
 
-fn dialog_area(area: Rect, max_height: u16) -> Rect {
-    let width = area.width.saturating_sub(4).clamp(1, 116);
-    let height = area.height.saturating_sub(2).clamp(1, max_height);
-    dialogs::centered_fixed(width, height, area)
-}
-
 pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, frame: &mut Frame) {
-    if editor.screen == Screen::Details
-        && !editor.confirm_discard
-        && ((area.width >= 94 && area.height >= 18) || (area.width >= 50 && area.height >= 24))
-    {
+    if editor.screen == Screen::Details && !editor.confirm_discard && list_inspector_fits(area) {
         details::render(editor, busy, area, frame);
         return;
     }
@@ -599,10 +519,6 @@ pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, fram
         return;
     }
     let title = format!("Project · {}", editor.baseline.name);
-    let inner = dialogs::render_dialog_frame(&title, Color::Cyan, dialog_area(area, 38), frame);
-    if inner.is_empty() {
-        return;
-    }
     let heading = match editor.screen {
         Screen::Overview => "Overview",
         Screen::Details => "Project details",
@@ -610,143 +526,53 @@ pub(super) fn render_editor(editor: &ProjectEditor, busy: bool, area: Rect, fram
         Screen::Review => "Review and save",
         Screen::Approval => "Review changes",
     };
-    frame.render_widget(
-        Paragraph::new(heading).style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Rect::new(inner.x, inner.y, inner.width, 1),
-    );
-    let footer_text = if busy {
-        "Working…".to_string()
-    } else {
-        footer(editor)
-    };
-    let footer_rows = if editor.screen == Screen::Settings && editor.text.is_none() {
-        Paragraph::new(footer_text.clone())
-            .wrap(Wrap { trim: false })
-            .line_count(inner.width.max(1))
-            .min(3)
-            .min(inner.height.saturating_sub(3).max(1) as usize) as u16
-    } else {
-        1
-    };
-    let footer_y = inner.bottom().saturating_sub(footer_rows);
-    let mut top = inner.y.saturating_add(2).min(footer_y);
-    if let Some(notice) = &editor.notice {
-        if top < footer_y {
-            let notice = Paragraph::new(notice.clone())
-                .style(Style::default().fg(Color::Yellow))
-                .wrap(Wrap { trim: false });
-            let height = (notice.line_count(inner.width.max(1)) as u16)
-                // Keep space for the input and its controls on compact screens.
-                .min(footer_y.saturating_sub(top).saturating_sub(4).max(1));
-            frame.render_widget(notice, Rect::new(inner.x, top, inner.width, height));
-            top += height;
-        }
-    }
-    let input_height = if editor.text.is_some() && footer_y >= top + 4 {
-        3
-    } else {
-        0
-    };
-    let body_area = Rect::new(
-        inner.x,
-        top,
-        inner.width,
-        footer_y.saturating_sub(top).saturating_sub(input_height),
-    );
+    let settings = editor.screen == Screen::Settings;
     let (lines, cursor_line) = if editor.confirm_discard {
-        (
-            vec![
-                "! You have unsaved changes.".to_string(),
-                "Discard them and close the editor, or keep editing?".to_string(),
-            ],
-            0,
-        )
+        (DISCARD_LINES.map(String::from).to_vec(), 0)
     } else {
         body(editor)
     };
-    let cursor_line = lines
-        .iter()
-        .take(cursor_line)
-        .map(|line| line.split('\n').count())
-        .sum::<usize>();
-    let text: Vec<Line> = lines
-        .into_iter()
-        .flat_map(|line| line.split('\n').map(str::to_owned).collect::<Vec<_>>())
-        .map(styled)
-        .collect();
-    let rows = wrapped_rows(&text, body_area.width);
-    let cursor_rows = wrapped_rows(&text[..cursor_line.min(text.len())], body_area.width);
-    let mut scroll = editor.scroll as usize;
-    // Keep the selected row visible without storing render state.
-    if editor.screen != Screen::Settings && cursor_rows + 2 > scroll + body_area.height as usize {
-        scroll = (cursor_rows + 2).saturating_sub(body_area.height as usize);
-    }
-    if editor.screen == Screen::Settings {
-        let inspector = &editor.settings_inspector;
-        let max = rows.saturating_sub(body_area.height as usize);
-        inspector.max_offset.set(max);
-        inspector.page_rows.set(body_area.height as usize);
-        scroll = if editor.text.is_some() {
-            0
-        } else {
-            inspector.offset.get().min(max)
-        };
-        inspector.offset.set(scroll);
-    }
-    let scroll = scroll.min(rows.saturating_sub(body_area.height as usize)) as u16;
-    frame.render_widget(
-        Paragraph::new(text)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        body_area,
+    // The settings fallback pages by the inspector's offset, not the cursor.
+    let scroll = match (settings, &editor.text) {
+        (false, _) => editor.scroll as usize,
+        (true, Some(_)) => 0,
+        (true, None) => editor.settings_inspector.offset.get(),
+    };
+    let metrics = render_text_screen(
+        TextScreen {
+            title: &title,
+            heading,
+            notice: editor.notice.as_deref(),
+            lines,
+            cursor_line,
+            scroll,
+            follow_cursor: !settings,
+            footer: if busy {
+                "Working…".to_string()
+            } else {
+                footer(editor)
+            },
+            footer_max_rows: if settings && editor.text.is_none() {
+                3
+            } else {
+                1
+            },
+            input: editor.text.as_ref().map(|(target, edit)| TextScreenInput {
+                label: input_label(target, false),
+                short_label: input_label(target, true),
+                edit,
+            }),
+        },
+        area,
+        frame,
     );
-    if let Some((target, edit)) = editor.text.as_ref().filter(|_| input_height > 0) {
-        let label = input_label(target, false);
-        let area = Rect::new(inner.x, footer_y - 3, inner.width, 3);
-        input_box(edit, area, frame);
-        frame.render_widget(
-            Paragraph::new(format!(" {label} ")).style(Style::default().fg(Color::Cyan)),
-            Rect::new(area.x + 1, area.y, area.width.saturating_sub(2), 1),
-        );
-    } else if let Some((target, edit)) = editor.text.as_ref() {
-        // Too short for the boxed input: never accept keys into a hidden
-        // field. Show a compact one-row input (over the body, or over the
-        // heading when even that has no room) with its label and cursor.
-        let label = input_label(target, true);
-        let y = if footer_y > top {
-            footer_y - 1
-        } else {
-            inner.y
-        };
-        let row = Rect::new(inner.x, y, inner.width, 1);
-        frame.render_widget(ratatui::widgets::Clear, row);
-        let prefix = format!("{label}: ");
-        let prefix_width = (unicode_width::UnicodeWidthStr::width(prefix.as_str()) as u16)
-            .min(inner.width.saturating_sub(1) / 2);
-        frame.render_widget(
-            Paragraph::new(prefix).style(Style::default().fg(Color::Cyan)),
-            Rect::new(row.x, row.y, prefix_width, 1),
-        );
-        input_line(
-            edit,
-            Rect::new(row.x + prefix_width, row.y, row.width - prefix_width, 1),
-            frame,
-        );
-    }
-    // With a single row the compact input takes the footer's place.
-    let input_on_footer =
-        input_height == 0 && editor.text.is_some() && footer_y <= top && inner.y == footer_y;
-    if !input_on_footer {
-        frame.render_widget(
-            Paragraph::new(footer_text)
-                .wrap(Wrap { trim: false })
-                .style(Style::default().fg(Color::DarkGray)),
-            Rect::new(inner.x, footer_y, inner.width, footer_rows),
-        );
+    if let Some(metrics) = metrics.filter(|_| settings) {
+        let inspector = &editor.settings_inspector;
+        inspector
+            .max_offset
+            .set(metrics.rows.saturating_sub(metrics.body_height));
+        inspector.page_rows.set(metrics.body_height);
+        inspector.offset.set(metrics.scroll);
     }
 }
 

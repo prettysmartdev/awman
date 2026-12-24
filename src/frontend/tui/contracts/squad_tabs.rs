@@ -14,6 +14,9 @@ use crate::data::instance_snapshot::{
     InstanceDelta, RunEndWire, SquadEntryStatus, TabClosingWire, TabSnapshot,
 };
 use crate::data::squad_tabs::{SquadRunTab, SquadTabSetWire};
+use crate::data::squad_task_editor::{TaskEditorBaseline, TaskEditorTarget};
+use crate::frontend::tui::app::Focus;
+use crate::frontend::tui::dialogs::squad_task_editor::{tests as editor_views, Link};
 use crate::frontend::tui::squad_project::{SquadConnector, SquadLink, DASHBOARD_CLOSE_REFUSAL};
 use crate::frontend::tui::tabs::TabHost;
 use std::sync::Mutex;
@@ -27,6 +30,17 @@ struct Gateway {
 
 #[async_trait::async_trait]
 impl TaskGateway for Gateway {
+    async fn editor_open(
+        &self,
+        target: &TaskEditorTarget,
+    ) -> Result<TaskEditorBaseline, CommandError> {
+        let mut baseline = match target {
+            TaskEditorTarget::New => editor_views::new_view().baseline,
+            TaskEditorTarget::Existing { .. } => editor_views::existing_view().baseline,
+        };
+        baseline.target = target.clone();
+        Ok(baseline)
+    }
     async fn get(&self, _: &str) -> Result<Task, CommandError> {
         Ok(self.task.clone())
     }
@@ -125,6 +139,7 @@ impl Fixture {
         let app = &mut self.app;
         awman_test_support::wait_for(what, Duration::from_secs(10), || {
             app.tick_all_tabs();
+            app.poll_dialog_requests();
             done(app).then_some(())
         });
     }
@@ -141,6 +156,13 @@ impl Fixture {
         assert!(self.app.squad_selected());
         self.tick_until("the Squad connection", |app| {
             app.squad.status == SquadEntryStatus::Connected
+        });
+    }
+
+    fn editor_opens(&mut self) {
+        self.tick_until("the task editor", |app| {
+            app.task_editor()
+                .is_some_and(|editor| editor.link == Link::Live)
         });
     }
 
@@ -592,49 +614,265 @@ async fn history_stays_pinned_when_selection_or_task_identity_changes() {
     f.finish();
 }
 
-/// Ctrl-T anywhere in the Squad group starts the same new-task interview
-/// in the dashboard as `n` on its grid.
+/// Every way to create or edit a task opens the one sectioned editor in the
+/// dashboard: `n`, Ctrl-T anywhere in the Squad group, `e` on the grid and
+/// in the detail modal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ctrl_t_in_squad_starts_a_task_like_n() {
-    let mut commands = Vec::new();
-    for (case, key, modifiers) in [
-        ("n", KeyCode::Char('n'), KeyModifiers::NONE),
-        ("ctrl_t", KeyCode::Char('t'), KeyModifiers::CONTROL),
+async fn every_entry_point_opens_the_task_editor_in_the_dashboard() {
+    for (case, keys, new) in [
+        ("n", vec![(KeyCode::Char('n'), KeyModifiers::NONE)], true),
+        (
+            "ctrl_t",
+            vec![(KeyCode::Char('t'), KeyModifiers::CONTROL)],
+            true,
+        ),
+        ("e", vec![(KeyCode::Char('e'), KeyModifiers::NONE)], false),
+        (
+            "detail",
+            vec![
+                (KeyCode::Enter, KeyModifiers::NONE),
+                (KeyCode::Char('e'), KeyModifiers::NONE),
+            ],
+            false,
+        ),
     ] {
         let id: &'static str = Box::leak(
-            format!("frontend::tui::contracts::squad_tabs::ctrl_t_in_squad_starts_a_task_like_n::{case}")
+            format!("frontend::tui::contracts::squad_tabs::every_entry_point_opens_the_task_editor_in_the_dashboard::{case}")
                 .into_boxed_str(),
         );
         let mut f = Fixture::new(id);
         f.select_squad();
         let run = f.run_tab("nightly");
         f.welcome(&[&run]);
+        f.tick_until("the task grid", |app| {
+            app.squad.dashboard.selected_task().is_some()
+        });
         if case == "ctrl_t" {
-            // From a task tab: the interview still runs in the dashboard.
+            // From a task tab: the editor still opens in the dashboard.
             f.app.active_tab = f.shared_index("nightly");
         }
-        press(&mut f.app, key, modifiers);
+        for (key, modifiers) in keys {
+            press(&mut f.app, key, modifiers);
+        }
         assert!(f.app.is_dashboard(f.app.active_tab()), "{case}");
-        f.tick_until("the interview command", |app| {
-            !matches!(app.active_tab().execution_phase, tabs::ExecutionPhase::Idle)
-        });
-        assert!(
-            !matches!(&f.app.active_dialog, Some(Dialog::TextInput { title, .. }) if title == dialogs::NEW_TAB_DIALOG_TITLE),
-            "{case}: the New Tab dialog opened"
-        );
-        let command = match &f.app.active_tab().execution_phase {
-            tabs::ExecutionPhase::Running { command } => command.clone(),
-            other => panic!(
-                "{case}: nothing started: {other:?}; status: {}",
-                f.app.status_bar.text
-            ),
-        };
-        commands.push(command);
-        f.app.active_tab().shared.command_cancel.cancel();
+        f.editor_opens();
+        assert_eq!(f.app.task_editor().unwrap().is_new(), new, "{case}");
+        assert!(f.app.active_dialog.is_none(), "{case}: a dialog opened");
         f.finish();
     }
-    assert_eq!(commands[0], commands[1]);
-    assert!(commands[0].starts_with("squad add"), "{}", commands[0]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typed_interview_commands_open_the_editor_in_an_ordinary_tab() {
+    for (command, new) in [
+        ("squad add --interview", true),
+        ("squad edit nightly --interview", false),
+    ] {
+        let case = if new { "create" } else { "edit" };
+        let id: &'static str = Box::leak(
+            format!("frontend::tui::contracts::squad_tabs::typed_interview_commands_open_the_editor_in_an_ordinary_tab::{case}")
+                .into_boxed_str(),
+        );
+        let mut f = Fixture::new(id);
+        f.select_squad();
+        // Select Default from the same sidebar used by a real terminal.
+        press(&mut f.app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+        while f.app.projects.highlight != Some(0) {
+            press(&mut f.app, KeyCode::Up, KeyModifiers::NONE);
+        }
+        press(&mut f.app, KeyCode::Enter, KeyModifiers::NONE);
+        f.tick_until("the ordinary project's command box", |app| {
+            !app.squad_selected()
+                && !app.projects.busy()
+                && app.projects.highlight.is_none()
+                && !app.is_dashboard(app.active_tab())
+                && !app.project_empty()
+        });
+        let session = f.app.active_tab().session_id;
+        f.app.focus = Focus::CommandBox;
+        for ch in command.chars() {
+            press(&mut f.app, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        assert_eq!(f.app.command_input.text, command);
+        press(&mut f.app, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(f.app.input_error.is_none(), "{:?}", f.app.input_error);
+        assert!(
+            f.app.active_tab().command_result_rx.is_some(),
+            "{}",
+            f.app.status_bar.text
+        );
+        f.tick_until("the typed command's task editor", |app| {
+            if let tabs::ExecutionPhase::Error { message, .. } = &app.active_tab().execution_phase {
+                panic!("{case}: {message}");
+            }
+            app.task_editor()
+                .is_some_and(|editor| editor.link == Link::Live)
+        });
+        assert_eq!(f.app.active_tab().session_id, session);
+        assert_eq!(f.app.task_editor().unwrap().is_new(), new);
+        assert!(f.app.active_dialog.is_none());
+        f.finish();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primary_engine_loss_leaves_unsaved_editor_text_until_discard() {
+    let mut f = Fixture::new(
+        "frontend::tui::contracts::squad_tabs::primary_engine_loss_leaves_unsaved_editor_text_until_discard",
+    );
+    f.select_squad();
+    press(&mut f.app, KeyCode::Char('n'), KeyModifiers::NONE);
+    f.editor_opens();
+    press(&mut f.app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut f.app, KeyCode::Enter, KeyModifiers::NONE);
+    for ch in "unsent".chars() {
+        press(&mut f.app, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    crate::frontend::tui::remote_tab::RemoteTabView::apply(
+        &mut f.app,
+        crate::command::instance::backend::BackendEvent::Detached(DetachReasonWire::InstanceEnded),
+    );
+    assert!(!f.app.should_quit);
+    assert!(f.app.active_dialog.is_none());
+    assert!(f.app.remote_view.fatal_exit_code().is_some());
+    press(&mut f.app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(f.app.task_editor().unwrap().confirm_discard);
+    press(&mut f.app, KeyCode::Char('k'), KeyModifiers::NONE);
+    assert_eq!(
+        f.app
+            .task_editor()
+            .unwrap()
+            .text
+            .as_ref()
+            .unwrap()
+            .edit
+            .text,
+        "unsent"
+    );
+    press(&mut f.app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    press(&mut f.app, KeyCode::Char('d'), KeyModifiers::NONE);
+    f.tick_until("engine-loss acknowledgement after discard", |app| {
+        matches!(app.active_dialog, Some(Dialog::FatalError { .. }))
+    });
+    assert!(f.app.task_editor().is_none());
+    assert!(!f.app.should_quit);
+    f.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_frontends_completed_save_keeps_the_unsent_draft() {
+    let mut f = Fixture::new(
+        "frontend::tui::contracts::squad_tabs::another_frontends_completed_save_keeps_the_unsent_draft",
+    );
+    f.select_squad();
+    press(&mut f.app, KeyCode::Char('n'), KeyModifiers::NONE);
+    f.editor_opens();
+    press(&mut f.app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut f.app, KeyCode::Enter, KeyModifiers::NONE);
+    for ch in "my-draft".chars() {
+        press(&mut f.app, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    press(&mut f.app, KeyCode::Enter, KeyModifiers::NONE);
+    // The completion is an answer from a different presenter. Retire the
+    // fixture's command and deliver the corresponding completed-tab state.
+    let tab = f.app.active_tab_mut();
+    tab.shared.command_cancel.cancel();
+    tab.command_result_rx = None;
+    tab.execution_phase = tabs::ExecutionPhase::Done {
+        command: "squad add --interview".into(),
+        exit_code: 0,
+    };
+    f.app.tick_task_editors();
+    let editor = f.app.task_editor().unwrap();
+    assert_eq!(editor.task_name(), "my-draft");
+    assert!(editor.lost_create_save());
+    assert!(!editor.save_offered());
+    f.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replacement_editor_waits_until_the_previous_draft_is_discarded() {
+    let mut f = Fixture::new(
+        "frontend::tui::contracts::squad_tabs::a_replacement_editor_waits_until_the_previous_draft_is_discarded",
+    );
+    f.select_squad();
+    press(&mut f.app, KeyCode::Char('n'), KeyModifiers::NONE);
+    f.editor_opens();
+    press(&mut f.app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut f.app, KeyCode::Enter, KeyModifiers::NONE);
+    for ch in "retained".chars() {
+        press(&mut f.app, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    press(&mut f.app, KeyCode::Enter, KeyModifiers::NONE);
+    f.app.show_task_editor(editor_views::existing_view());
+    assert_eq!(f.app.task_editor().unwrap().task_name(), "retained");
+    assert!(matches!(f.app.task_editor().unwrap().link, Link::Lost(_)));
+    f.app.poll_dialog_requests();
+    assert_eq!(f.app.task_editor().unwrap().task_name(), "retained");
+    press(&mut f.app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(f.app.task_editor().unwrap().confirm_discard);
+    press(&mut f.app, KeyCode::Char('d'), KeyModifiers::NONE);
+    f.app.poll_dialog_requests();
+    assert_eq!(f.app.task_editor().unwrap().task_name(), "nightly");
+    assert!(!f.app.task_editor().unwrap().is_new());
+    f.finish();
+}
+
+/// The editor owns the keys and the mouse while it is open. A command that
+/// ends without a save leaves the draft on screen; reconnecting keeps it,
+/// and only the answered discard question closes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_editor_command_keeps_the_draft_until_it_is_discarded() {
+    let mut f = Fixture::new(
+        "frontend::tui::contracts::squad_tabs::a_lost_editor_command_keeps_the_draft_until_it_is_discarded",
+    );
+    f.select_squad();
+    press(&mut f.app, KeyCode::Char('n'), KeyModifiers::NONE);
+    f.editor_opens();
+    press(&mut f.app, KeyCode::Enter, KeyModifiers::NONE);
+    press(&mut f.app, KeyCode::Enter, KeyModifiers::NONE);
+    for ch in "upkeep".chars() {
+        press(&mut f.app, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    press(&mut f.app, KeyCode::Enter, KeyModifiers::NONE);
+    // Neither the project sidebar nor a click leaves the editor.
+    press(&mut f.app, KeyCode::Char('p'), KeyModifiers::CONTROL);
+    assert!(f.app.projects.highlight.is_none());
+    let active = f.app.active_tab;
+    mouse_handler::handle_mouse_event_in(
+        &mut f.app,
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: 1,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        },
+        (120, 36),
+    );
+    assert_eq!(f.app.active_tab, active);
+
+    f.app.active_tab().shared.command_cancel.cancel();
+    f.tick_until("the lost command", |app| {
+        app.task_editor()
+            .is_some_and(|editor| matches!(editor.link, Link::Lost(_)))
+    });
+    assert_eq!(f.app.task_editor().unwrap().task_name(), "upkeep");
+    press(&mut f.app, KeyCode::Char('r'), KeyModifiers::NONE);
+    f.editor_opens();
+    let editor = f.app.task_editor().unwrap();
+    assert_eq!(editor.task_name(), "upkeep");
+    assert!(!editor.save_offered());
+    // Back to the overview, out, and discard.
+    press(&mut f.app, KeyCode::Esc, KeyModifiers::NONE);
+    press(&mut f.app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(f.app.task_editor().unwrap().confirm_discard);
+    press(&mut f.app, KeyCode::Char('d'), KeyModifiers::NONE);
+    assert!(f.app.task_editor().is_none());
+    f.tick_until("the closed command", |app| {
+        app.active_tab().command_result_rx.is_none()
+    });
+    assert!(f.app.task_editor().is_none());
+    f.finish();
 }
 
 /// Bare `awman squad` starts the TUI with Squad selected (the same entry

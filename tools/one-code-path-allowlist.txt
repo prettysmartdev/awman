@@ -3,6 +3,7 @@
 # A1 dashboard wire spelling; A3 legacy health shape; A4 resident owner and index.
 # A7 neutral index projection; A8 dashboard/sidebar and command entry points.
 # A9 test fixtures; A10 task selector; A11 existing network feature admission.
+# WI 0150: A8 also covers hosting the command-driven task editor.
 A2|src/data/config/flags.rs|#[serde(default, alias = "squad_task_prerequisites")]
 A10|src/command/commands/attach.rs|crate::command::commands::squad::run_resolver::TaskRunResolver::shared(
 A11|src/command/terminals/policy.rs|TerminalOwner::Run(_) => self.network_serves(viewer, FeatureName::Squad),
@@ -131,6 +132,9 @@ A8|src/data/instance_snapshot.rs|squad: SquadEntry::default(),
 A8|src/data/instance_snapshot.rs|status: SquadEntryStatus::Disconnected {
 A8|src/data/instance_snapshot.rs|targets.push(StripTarget::Squad);
 A8|src/frontend/tui/app.rs|.is_some_and(|tab| self.is_dashboard(tab))
+A8|src/frontend/tui/app.rs|DialogRequest::SquadTaskEditor(view) => {
+A8|src/frontend/tui/dialogs/mod.rs|pub mod squad_task_editor;
+A8|src/frontend/tui/render.rs|squad::task_editor::render(editor, area, frame);
 A8|src/frontend/tui/app.rs|if let (Some(Dialog::SquadTaskDetail(detail)), Some(snapshot)) =
 A8|src/frontend/tui/app.rs|if let (Some(Dialog::SquadTaskHistory(history)), Some(snapshot)) =
 A8|src/frontend/tui/app.rs|if matches!(self.active_dialog, Some(Dialog::SquadTaskDetail(_))) {

@@ -508,7 +508,7 @@ async fn run(
         },
     )
     .unwrap();
-    let (mut engines, runtime) = engines(&s, &session, scheduled.then_some(true));
+    let (mut engines, runtime) = engines(&s, &session, scheduled.then_some(true), false);
     let config = session.effective_config();
     engines.global_config = Arc::new(
         awman::data::config::effective::process_binding::ProcessBinding::from_config(&config)

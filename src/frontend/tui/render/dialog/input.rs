@@ -194,6 +194,27 @@ pub(crate) fn render_multiline_input(
         width: inner.width,
         height: textarea_h,
     };
+    render_textarea(editor, textarea_area, frame);
+
+    // Hint row below the textarea.
+    let hint_y = textarea_area.y + textarea_area.height + 1;
+    if hint_y < inner.y + inner.height {
+        let hint_area = Rect {
+            y: hint_y,
+            height: 1,
+            ..inner
+        };
+        frame.render_widget(
+            Paragraph::new("  [Ctrl+Enter / Ctrl+S] submit   [Enter] newline   [Esc] cancel")
+                .style(Style::default().fg(Color::DarkGray)),
+            hint_area,
+        );
+    }
+}
+
+/// A bordered multiline text field with its cursor, scrolled to keep the
+/// cursor in view.
+pub(crate) fn render_textarea(editor: &TextEdit, textarea_area: Rect, frame: &mut Frame) {
     let textarea_block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
@@ -203,6 +224,7 @@ pub(crate) fn render_multiline_input(
     // Render editor text inside the bordered textarea with wrapping.
     let inner_w = textarea_inner.width as usize;
     let inner_h = textarea_inner.height as usize;
+    editor.set_page_rows(inner_h);
 
     // Rendering and navigation use the same word-wrapped byte ranges.
     let layout = editor.wrapped(inner_w);
@@ -225,21 +247,6 @@ pub(crate) fn render_multiline_input(
         Paragraph::new(visible).style(Style::default().fg(Color::White)),
         textarea_inner,
     );
-
-    // Hint row below the textarea.
-    let hint_y = textarea_area.y + textarea_area.height + 1;
-    if hint_y < inner.y + inner.height {
-        let hint_area = Rect {
-            y: hint_y,
-            height: 1,
-            ..inner
-        };
-        frame.render_widget(
-            Paragraph::new("  [Ctrl+Enter / Ctrl+S] submit   [Enter] newline   [Esc] cancel")
-                .style(Style::default().fg(Color::DarkGray)),
-            hint_area,
-        );
-    }
 
     // Place the cursor at the correct visual position.
     let display_row = cursor_visual_row.saturating_sub(scroll_offset);

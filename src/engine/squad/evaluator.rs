@@ -77,12 +77,13 @@ impl RunProgress for NoRunProgress {
 ///
 /// `guidance` is read from the squad config *at the top of the tick that
 /// produced this request*, so a config edit takes effect on the next tick
-/// without a daemon restart. The leader and its agent pool are not carried
-/// here: the evaluator reads them from the task's session, as a dynamic run
-/// does.
+/// without a daemon restart. The evaluator uses the captured task file when
+/// assembling the task's session and resolving its leader and pool.
 pub struct EvaluationRequest {
     /// The due task, exactly as selected by `due_for_evaluation`.
     pub task: Task,
+    /// Task file captured with the definition under the definition lock.
+    pub task_config: Box<crate::data::config::ConfigFile>,
     /// The run row the scheduler already opened for this evaluation.
     pub run_id: RunId,
     /// The task's persistent context directory

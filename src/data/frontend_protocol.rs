@@ -143,6 +143,7 @@ pub enum WorkflowRequestWire {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // Keep the typed dialog answer in the existing wire envelope.
 pub enum FrontendFrame {
     WorkerQueue {
         request_id: u64,

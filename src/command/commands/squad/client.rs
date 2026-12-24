@@ -10,6 +10,7 @@ use crate::command::daemon_api::squad::TaskResponse;
 use crate::command::error::CommandError;
 use crate::data::fs::task_store::{Run, Task, TaskStatus};
 use crate::data::ids::RunId;
+use crate::data::squad_task_editor::*;
 use crate::data::wire::List;
 use crate::data::workflow_state::WorkflowState;
 use async_trait::async_trait;
@@ -74,6 +75,51 @@ impl DaemonSquadClient {
 }
 #[async_trait]
 impl TaskGateway for DaemonSquadClient {
+    async fn editor_open(
+        &self,
+        target: &TaskEditorTarget,
+    ) -> Result<TaskEditorBaseline, CommandError> {
+        self.request(
+            reqwest::Method::POST,
+            &["squad", "task-editor", "open"],
+            &[],
+            Some(json!({ "target": target })),
+        )
+        .await
+    }
+    async fn editor_preview(
+        &self,
+        candidate: &TaskEditorCandidate,
+    ) -> Result<TaskEditorPreview, CommandError> {
+        self.request(
+            reqwest::Method::POST,
+            &["squad", "task-editor", "preview"],
+            &[],
+            Some(json!(candidate)),
+        )
+        .await
+    }
+    async fn editor_save(&self, save: &TaskEditorSave) -> Result<TaskSaveOutcome, CommandError> {
+        self.request(
+            reqwest::Method::POST,
+            &["squad", "task-editor", "save"],
+            &[],
+            Some(json!(save)),
+        )
+        .await
+    }
+    async fn editor_reconcile(
+        &self,
+        probe: &TaskSaveProbe,
+    ) -> Result<TaskSaveReconciliation, CommandError> {
+        self.request(
+            reqwest::Method::POST,
+            &["squad", "task-editor", "reconcile"],
+            &[],
+            Some(json!(probe)),
+        )
+        .await
+    }
     async fn task_action_by_id(
         &self,
         id: &crate::data::ids::TaskId,

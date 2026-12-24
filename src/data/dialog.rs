@@ -87,11 +87,13 @@ pub enum DialogRequest {
     /// Host-settings budget recovery: the whole resulting exclusion list.
     /// Answered `HostSettingsExclusions`; `Dismissed` means done.
     HostSettingsExclusions(crate::data::host_settings_recovery::ExclusionsView),
+    SquadTaskEditor(Box<crate::data::squad_task_editor::TaskEditorView>),
 }
 
 /// A dialog response returned from the event loop to the command thread.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)] // The editor's whole draft is a typed dialog answer.
 pub enum DialogResponse {
     Interrupted,
     Yes,
@@ -124,6 +126,7 @@ pub enum DialogResponse {
     HostSettingsSizes(crate::data::host_settings_recovery::SizesAction),
     /// The answer to a `HostSettingsExclusions` view.
     HostSettingsExclusions(crate::data::host_settings_recovery::ExclusionsAction),
+    SquadTaskEditor(crate::data::squad_task_editor::TaskEditorAction),
 }
 
 /// How much of the repository a launch below the Git root mounts.
@@ -360,6 +363,7 @@ impl DialogRequest {
             Self::NamingEditor(_) => "naming_editor",
             Self::HostSettingsSizes(_) => "host_settings_sizes",
             Self::HostSettingsExclusions(_) => "host_settings_exclusions",
+            Self::SquadTaskEditor(_) => "squad_task_editor",
         }
     }
     /// A presenter can close these once their underlying report is stale.
@@ -389,6 +393,9 @@ impl DialogRequest {
             Self::ListPicker { items, .. } => {
                 matches!(response,R::Index(index) if *index < items.len())
                     || matches!(response, R::Cancel | R::Dismissed)
+            }
+            Self::SquadTaskEditor(_) => {
+                matches!(response, R::SquadTaskEditor(_) | R::Cancel | R::Dismissed)
             }
             Self::ConfigShow { .. } => {
                 matches!(response, R::ConfigEdit(_) | R::Cancel | R::Dismissed)
@@ -509,6 +516,7 @@ impl DialogResponse {
             Self::NamingEditor(_) => "naming_editor",
             Self::HostSettingsSizes(_) => "host_settings_sizes",
             Self::HostSettingsExclusions(_) => "host_settings_exclusions",
+            Self::SquadTaskEditor(_) => "squad_task_editor",
         }
     }
 }
@@ -538,6 +546,7 @@ mod fixture_tests {
         "naming_editor",
         "host_settings_sizes",
         "host_settings_exclusions",
+        "squad_task_editor",
     ];
 
     /// Every answer kind; see [`REQUEST_KINDS`].
@@ -557,6 +566,7 @@ mod fixture_tests {
         "naming_editor",
         "host_settings_sizes",
         "host_settings_exclusions",
+        "squad_task_editor",
     ];
 
     /// A new variant breaks this match until it is added to the lists.
@@ -578,7 +588,8 @@ mod fixture_tests {
             | DialogRequest::Review(_)
             | DialogRequest::NamingEditor(_)
             | DialogRequest::HostSettingsSizes(_)
-            | DialogRequest::HostSettingsExclusions(_) => {}
+            | DialogRequest::HostSettingsExclusions(_)
+            | DialogRequest::SquadTaskEditor(_) => {}
         }
         match response {
             DialogResponse::Interrupted
@@ -595,7 +606,8 @@ mod fixture_tests {
             | DialogResponse::MountScope(_)
             | DialogResponse::NamingEditor(_)
             | DialogResponse::HostSettingsSizes(_)
-            | DialogResponse::HostSettingsExclusions(_) => {}
+            | DialogResponse::HostSettingsExclusions(_)
+            | DialogResponse::SquadTaskEditor(_) => {}
         }
     }
 

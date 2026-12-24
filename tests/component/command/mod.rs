@@ -27,6 +27,7 @@ mod retired_agents;
 mod scaffolding;
 mod scenarios;
 mod secrets;
+mod session_contention;
 mod support;
 mod wait_failures;
 mod work_item_edit;
@@ -44,3 +45,4 @@ mod credential_rotation;
 pub(crate) mod project;
 
 mod attach_metadata;
+mod squad_editor;

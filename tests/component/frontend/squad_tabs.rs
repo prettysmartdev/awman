@@ -46,6 +46,173 @@ fn tick_until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
     );
 }
 
+fn keys(app: &mut App, text: &str) {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    for ch in text.chars() {
+        let code = match ch {
+            '\n' => KeyCode::Enter,
+            '\t' => KeyCode::Down,
+            '\u{1b}' => KeyCode::Esc,
+            '\u{8}' => KeyCode::Backspace,
+            '\u{13}' => {
+                app.intercept_task_editor_key(KeyEvent::new(
+                    KeyCode::Char('s'),
+                    KeyModifiers::CONTROL,
+                ));
+                continue;
+            }
+            ch => KeyCode::Char(ch),
+        };
+        assert!(app.intercept_task_editor_key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+}
+
+/// The open new-task editor saves one task through the real daemon, then the
+/// same editor edits it and a clean exit leaves it alone (WI 0150).
+async fn create_and_edit_through_the_editor(
+    app: &mut App,
+    gateway: &dyn awman::command::commands::squad::gateway::TaskGateway,
+) {
+    use awman::command::dispatch::FrontendAction;
+    use awman::data::squad_task_editor::TaskEditorState;
+    let tasks = |app: &App| app.squad.dashboard.snapshot.lock().unwrap().tasks.clone();
+    // Details: name, then the multiline description.
+    keys(app, "\n\nnightly\n\t\nTidy up\nπ 日本\u{13}r");
+    tick_until(app, "the admitted draft", |app| {
+        app.task_editor()
+            .is_some_and(|editor| editor.save_offered())
+    });
+    keys(app, "s");
+    tick_until(app, "the saved task", |app| {
+        app.task_editor().is_none() && !tasks(app).is_empty()
+    });
+    assert_eq!(
+        app.status_bar.notice.as_deref(),
+        Some("Task nightly was saved.")
+    );
+    let created = tasks(app).remove(0);
+    assert_eq!(created.name, "nightly");
+    assert_eq!(created.description, "Tidy up\nπ 日本");
+    assert_eq!((&created.agent, &created.model), (&None, &None));
+
+    let edit = || {
+        CommandCatalogue::get()
+            .action_input(FrontendAction::EditSquadTask, Some(created.id.as_str()))
+    };
+    app.spawn_in_dashboard(edit());
+    tick_until(app, "the editor on the task", |app| {
+        app.task_editor().is_some_and(|editor| !editor.is_new())
+    });
+    // Out without a change: no question, no write, no failure shown.
+    keys(app, "\u{1b}");
+    assert!(app.task_editor().is_none());
+    tick_until(app, "the closed editor's command", |app| {
+        app.active_tab().command_result_rx.is_none()
+    });
+    let kept = tasks(app).remove(0);
+    assert_eq!(
+        (&kept.id, &kept.description, kept.interval_secs),
+        (&created.id, &created.description, created.interval_secs)
+    );
+
+    app.spawn_in_dashboard(edit());
+    tick_until(app, "the editor on the task again", |app| {
+        app.task_editor().is_some()
+    });
+    // An invalid interval goes through the command's real preview. It leaves
+    // the draft editable and cannot alter the persisted task.
+    keys(app, "\n\t\t\n\u{8}\u{8}\u{8}soon\nr");
+    tick_until(app, "the rejected interval", |app| {
+        app.task_editor()
+            .is_some_and(|editor| editor.interval() == "soon" && !editor.issues.is_empty())
+    });
+    let editor = app.task_editor().unwrap();
+    assert!(!editor.save_offered());
+    assert_eq!(tasks(app)[0].interval_secs, created.interval_secs);
+
+    // Escape from the section and keep the dirty draft, then repair only
+    // the interval without visiting any of the other sections.
+    keys(app, "\u{1b}\u{1b}k");
+    assert_eq!(app.task_editor().unwrap().interval(), "soon");
+    // Enter review, follow its first problem to the interval, then edit it.
+    keys(app, "\n\n\n\u{8}\u{8}\u{8}\u{8}2h\nr");
+    tick_until(app, "the admitted edit", |app| {
+        app.task_editor()
+            .is_some_and(|editor| editor.save_offered())
+    });
+    keys(app, "s");
+    tick_until(app, "the edited task", |app| {
+        app.task_editor().is_none()
+            && tasks(app)
+                .first()
+                .is_some_and(|task| task.interval_secs == 7200)
+    });
+
+    tick_until(app, "the completed edit command", |app| {
+        app.active_tab().command_result_rx.is_none()
+    });
+    app.spawn_in_dashboard(edit());
+    tick_until(app, "the editor before a concurrent change", |app| {
+        app.task_editor().is_some()
+    });
+    keys(app, "\n\t\t\n\u{8}\u{8}3h\nr");
+    tick_until(app, "the preview before a concurrent change", |app| {
+        app.task_editor()
+            .is_some_and(|editor| editor.save_offered())
+    });
+    gateway
+        .update(
+            &created.name,
+            awman::command::commands::squad::gateway::UpdateTask {
+                interval_secs: Some(3600),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    keys(app, "s");
+    tick_until(app, "the conflict", |app| {
+        app.task_editor()
+            .is_some_and(|editor| editor.state == TaskEditorState::Stale)
+    });
+    assert_eq!(app.task_editor().unwrap().interval(), "3h");
+    assert!(!app.task_editor().unwrap().save_offered());
+    keys(app, "r");
+    tick_until(app, "the rebased preview", |app| {
+        app.task_editor()
+            .is_some_and(|editor| editor.save_offered())
+    });
+    keys(app, "s");
+    tick_until(app, "the rebased save", |app| {
+        app.task_editor().is_none()
+            && tasks(app)
+                .first()
+                .is_some_and(|task| task.interval_secs == 10800)
+    });
+
+    tick_until(app, "the completed rebase command", |app| {
+        app.active_tab().command_result_rx.is_none()
+    });
+    app.spawn_in_dashboard(edit());
+    tick_until(app, "the editor before deletion", |app| {
+        app.task_editor().is_some()
+    });
+    keys(app, "\n\t\t\n\u{8}\u{8}4h\nr");
+    tick_until(app, "the preview before deletion", |app| {
+        app.task_editor()
+            .is_some_and(|editor| editor.save_offered())
+    });
+    gateway.delete(&created.name).await.unwrap();
+    keys(app, "s");
+    tick_until(app, "the deleted task", |app| {
+        app.task_editor()
+            .is_some_and(|editor| editor.state == TaskEditorState::Deleted)
+    });
+    assert_eq!(app.task_editor().unwrap().interval(), "4h");
+    assert!(gateway.list().await.unwrap().is_empty());
+    keys(app, "\u{1b}\u{1b}d");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn entering_squad_enables_the_feature_on_an_already_running_daemon() {
     use awman::frontend::tui::dialogs::Dialog;
@@ -286,13 +453,16 @@ async fn both_backends_show_the_same_daemons_squad_group() {
         CommandCatalogue::get()
             .action_input(awman::command::dispatch::FrontendAction::NewSquadTask, None),
     );
-    tick_until(&mut other, "the dashboard interview", |app| {
-        app.command_dialog_active
+    tick_until(&mut other, "the dashboard's task editor", |app| {
+        app.task_editor().is_some_and(|editor| editor.is_new())
     });
     assert!(
         other.backend.tab_id(&dashboard_session).is_none(),
-        "the dashboard interview must not create a closable tab in the daemon-backed TUI instance"
+        "the task editor's command must not create a closable tab in the daemon-backed TUI instance"
     );
+    let gateway =
+        awman::command::commands::squad::client::DaemonSquadClient::new(daemon.client().clone());
+    create_and_edit_through_the_editor(&mut other, &gateway).await;
     drop(app);
     drop(other);
     drop(link);
@@ -857,12 +1027,31 @@ async fn real_terminal_sidebar_tab_switch_and_resize() {
         s.contains("No squad tasks yet")
     });
     tui.write_all(b"\x14");
-    screen(&tui, 36, 120, "new task interview", |s| {
-        s.contains("Task name")
+    screen(&tui, 36, 120, "new task editor", |s| {
+        s.contains("New squad task") && s.contains("Review and save")
+    });
+    // Resize in the middle of a word: the field, its text and focus stay.
+    tui.write_all(b"\r\rnight");
+    screen(&tui, 36, 120, "name being typed", |s| s.contains("night"));
+    tui.resize(16, 50);
+    screen(&tui, 16, 50, "narrow editor", |s| s.contains("night"));
+    tui.write_all(b"ly\r");
+    screen(&tui, 16, 50, "committed name", |s| {
+        s.contains("New squad task · nightly")
+    });
+    tui.resize(36, 120);
+    screen(&tui, 36, 120, "wide editor again", |s| {
+        s.contains("New squad task · nightly") && s.contains("Unsaved changes")
     });
     tui.write_all(b"\x1b");
-    screen(&tui, 36, 120, "interview dismissed", |s| {
-        s.contains("No squad tasks yet") && !s.contains("Task name")
+    screen(&tui, 36, 120, "editor overview", |s| {
+        s.contains("Leader and agent pool")
+    });
+    tui.write_all(b"\x1b");
+    screen(&tui, 36, 120, "discard question", |s| s.contains("[d]"));
+    tui.write_all(b"d");
+    screen(&tui, 36, 120, "editor closed", |s| {
+        s.contains("No squad tasks yet") && !s.contains("New squad task") && !s.contains("aborted")
     });
     tui.write_all(b"\x10");
     screen(&tui, 36, 120, "expanded project strip", |s| {
@@ -905,11 +1094,91 @@ async fn real_terminal_sidebar_tab_switch_and_resize() {
     screen(&tui, 24, 80, "dashboard after resize", |s| {
         s.contains("No squad tasks yet")
     });
+    // Complete a create and two edits in the actual terminal, using the
+    // same private daemon and the dashboard's normal keyboard entry points.
+    use awman::command::commands::squad::client::DaemonSquadClient;
+    use awman::command::commands::squad::gateway::TaskGateway;
+    let gateway = DaemonSquadClient::new(daemon.client().clone());
+    tui.resize(36, 120);
+    screen(&tui, 36, 120, "wide dashboard", |s| {
+        s.contains("No squad tasks yet")
+    });
+    tui.write_all(b"n");
+    screen(&tui, 36, 120, "create overview", |s| {
+        s.contains("New squad task")
+    });
+    tui.write_all(b"\r\rnightly\r\x1b[B\r");
+    screen(&tui, 36, 120, "description input", |s| {
+        s.contains("Description: when the task acts")
+    });
+    tui.write_all("\x1b[200~Tidy up\r\nπ 日本\x1b[201~".as_bytes());
+    screen(&tui, 36, 120, "pasted description", |s| s.contains("π"));
+    tui.resize(18, 60);
+    screen(&tui, 18, 60, "pasted description after resize", |s| {
+        s.contains("π")
+    });
+    tui.write_all(b"\x13r");
+    screen(&tui, 18, 60, "create preview", |s| s.contains("ready"));
+    tui.resize(36, 120);
+    screen(&tui, 36, 120, "create ready", |s| {
+        s.contains("[Enter/s] save")
+    });
+    tui.write_all(b"s");
+    screen(&tui, 36, 120, "task created", |s| {
+        s.contains("nightly") && !s.contains("New squad task") && !s.contains("Review and save")
+    });
+    let created = gateway.get("nightly").await.unwrap();
+    assert_eq!(created.description, "Tidy up\nπ 日本");
+
+    for (interval, save) in [("2h", false), ("3h", true)] {
+        tui.write_all(b"e");
+        screen(&tui, 36, 120, "edit overview", |s| {
+            s.contains("Squad task · nightly") && s.contains("Review and save")
+        });
+        tui.write_all(b"\r\x1b[B\x1b[B\r");
+        screen(&tui, 36, 120, "interval input", |s| {
+            s.contains("Interval (30m")
+        });
+        tui.write_all(b"\x7f\x7f");
+        tui.write_all(interval.as_bytes());
+        tui.write_all(b"\r");
+        screen(&tui, 36, 120, "interval changed", |s| {
+            s.contains(&format!("Every {interval}")) && s.contains("Unsaved changes")
+        });
+        if save {
+            tui.write_all(b"r");
+            screen(&tui, 36, 120, "edit ready", |s| {
+                s.contains("[Enter/s] save")
+            });
+            tui.write_all(b"s");
+        } else {
+            tui.write_all(b"\x1b");
+            screen(&tui, 36, 120, "edit overview again", |s| {
+                s.contains("Leader and agent pool")
+            });
+            tui.write_all(b"\x1b");
+            screen(&tui, 36, 120, "edit discard question", |s| {
+                s.contains("Discard them and close")
+            });
+            tui.write_all(b"d");
+        }
+        screen(&tui, 36, 120, "edit closed", |s| {
+            s.contains("nightly")
+                && !s.contains("Squad task · nightly")
+                && !s.contains("Review and save")
+        });
+        let task = gateway.get("nightly").await.unwrap();
+        assert_eq!(task.id, created.id);
+        assert_eq!(
+            task.interval_secs,
+            if save { 10_800 } else { created.interval_secs }
+        );
+    }
     tui.write_all(b"\x03");
     screen(
         &tui,
-        24,
-        80,
+        36,
+        120,
         "dashboard close opens quit confirmation",
         |s| s.contains("Quit awman?"),
     );

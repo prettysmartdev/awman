@@ -2206,6 +2206,101 @@ Three authorities are separate, and holding one never implies another.
 - The Squad-specific follower, attach session and viewer state are removed;
   `squad attach` is an alias that resolves a task to its current run.
 
+## Squad task editor (WI 0150)
+
+Creating and editing a Squad task in the TUI uses one sectioned editor over a
+typed baseline/candidate/preview/save operation. The user-facing behaviour is
+in [`../uxui/cli.md`](../uxui/cli.md) ("Squad task editor").
+
+### Entry and layering
+
+- The only entries are the catalogue actions `FrontendAction::NewSquadTask`
+  (`squad add --interview`) and `FrontendAction::EditSquadTask`
+  (`squad edit <task id> --interview`), dispatched through `Dispatch`. A
+  frontend that reports `SquadCommandFrontend::supports_task_editor()` gets the
+  editor; the CLI keeps the sequential interview. Scripted flags and the
+  `/v1/squad/tasks` routes are unchanged.
+- The editor is a command-driven conversation, like `config show` and the
+  naming editor: Layer 2 sends a `TaskEditorView`
+  (`DialogRequest::SquadTaskEditor`), the frontend answers with a
+  `TaskEditorAction` (preview, decide prerequisites, save, reconcile, close),
+  and Layer 2 answers with the next view. The frontend holds the draft and
+  renders; it never validates, never calls a gateway and never persists.
+- Layer 0 (`src/data/squad_task_editor.rs`) owns the wire types, the
+  definition revision and the task-store journal. Layer 2
+  (`src/command/commands/squad/{definition,editor}.rs`, `TaskGateway`) owns
+  resolution, validation, the pending-change diff, approvals and the save.
+  `TaskGateway::editor_open/preview/save/reconcile` have a daemon-local and an
+  HTTP implementation (`POST /v1/squad/task-editor/{open,preview,save,reconcile}`).
+  The routes are owner-only, like `GET /v1/config`: a baseline shows the operator's
+  own configuration (global overlays, leader and pool).
+
+### Candidate semantics
+
+- A candidate is the whole draft plus the revision it was opened from. Each
+  field is `Keep` or `Set`; a task override (leader agent, leader model, the
+  agent pool) is `Keep`, `Inherit` (clear to the inherited value) or `Set`.
+  `Keep` writes nothing: saving one field never turns an inherited value into
+  an explicit one. The pool is inherited whole or owned whole. Overlay order is
+  the candidate's.
+- Name, workspace and mount scope are part of a candidate only at creation.
+  On an existing task they are read-only, because they are captured once and
+  define the task's identity and isolation; a candidate that carries them is
+  refused.
+- Creating a task with a custom workspace needs an explicit approval, bound to
+  the canonical path, when that path is a parent of the caller's directory and
+  when it is not a repository root. The approval is checked on the calling
+  side at preview and again at save, where the confirmation is asked today.
+  The mount-scope rules of task creation are unchanged.
+
+### Definition revision
+
+The revision is a digest of the task's definition columns (id, name,
+description, effective root, mount scope, overlays, interval, leader agent and
+model, prerequisite policy) and the bytes of the task's own `config.json`
+(or its absence). Status, backoff, trigger requests, timestamps and runs are
+not part of it, so pausing, triggering or running a task never conflicts with
+an open editor. A change to the definition or to the task file, by awman or by
+hand, does.
+
+### Coherent save
+
+Every definition change (editor save, `squad add`, `squad edit`, `squad
+remove`) runs in one critical section under the task store's definition lock;
+the scheduler takes the same lock to read a task's row and task file.
+
+1. Roll back any interrupted save recorded in the journal.
+2. Compare the current revision with the candidate's opening revision. A
+   difference is `Conflict` (with a fresh baseline); a missing task is
+   `Deleted`. Nothing is written, and an edit can never create a task.
+3. Validate the whole resulting definition. Any issue is `Refused`. Agent
+   Dockerfiles are checked for the agents the save sets, not for a pool or
+   leader an edit leaves inherited.
+4. If the task file changes, record its prior content in the journal, then
+   write the new file. Only `workflows.dynamic.agentsToModels` is replaced or
+   removed; other keys in the file are preserved. A new task starts from
+   an empty file: it never takes settings that a removed task of the same name
+   left behind.
+5. In one database transaction: write the row, record the save id, delete the
+   journal entry. This is the only commit point; `Saved` is reported only
+   after it.
+
+A failure before step 5 leaves the task unchanged: the file is restored from
+the journal at once, or by the next rollback (at daemon start before the
+scheduler runs, and before every definition read or write) if the process
+stopped in between. Preview, navigation and cancellation write nothing.
+
+Each save carries a save id. A repeated save with the same id returns the
+saved task without writing again. When a save's answer is lost the caller
+reports the outcome as uncertain, never as saved, and reconciles by save id:
+applied, not applied (the draft is kept and reviewed against the current
+baseline), or still pending. A create whose answer was lost is therefore never
+duplicated.
+
+A save changes only the definition. It never touches a run in progress, its
+terminals or its admitted settings; the scheduler reads the new definition at
+its next admission.
+
 ## Shared runtime, storage and streaming contracts (WI 0078)
 
 These contracts close the open engineering decisions of the nextgen audit

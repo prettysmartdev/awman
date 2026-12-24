@@ -13,8 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::data::config::file::ConfigFile as GlobalConfig;
 use crate::data::error::DataError;
 use crate::data::fs::config_file::write_config_file_atomically;
+use crate::data::fs::SquadPaths;
 pub use crate::data::ids::RunId;
 use crate::data::ids::{TaskId, WorkerSessionId};
+use crate::data::squad_task_editor::TaskSaveId;
 
 /// A persisted scheduled squad task.
 ///
@@ -359,8 +361,23 @@ pub struct Run {
     pub image_warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskSaveKind {
+    Create,
+    Update,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskSaveJournal {
+    pub save_id: TaskSaveId,
+    pub task_name: String,
+    pub kind: TaskSaveKind,
+    pub prior_config: Option<String>,
+}
+
 /// SQLite-backed task store. The squad daemon is its only constructor.
 pub struct TaskStore {
+    definition_lock: std::sync::Arc<Mutex<()>>,
     conn: std::sync::Arc<Mutex<Connection>>,
 }
 
@@ -386,11 +403,15 @@ impl TaskStore {
         let conn = Connection::open(db_file)?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         Ok(Self {
+            definition_lock: Default::default(),
             conn: std::sync::Arc::new(Mutex::new(conn)),
         })
     }
     pub(crate) fn from_connection(conn: std::sync::Arc<Mutex<Connection>>) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            definition_lock: Default::default(),
+        }
     }
 
     /// Create (idempotently) a task's durable workspace directory.
@@ -495,6 +516,16 @@ impl TaskStore {
         // warning a run keeps. `NULL` for every row written before them.
         Self::add_column_if_missing(conn, "squad_runs", "phase", "TEXT")?;
         Self::add_column_if_missing(conn, "squad_runs", "image_warning", "TEXT")?;
+        Self::add_column_if_missing(conn, "squad_tasks", "definition_save_id", "TEXT")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS squad_task_saves (
+            save_id TEXT PRIMARY KEY,
+            task_name TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL,
+            prior_config TEXT,
+            created_at TEXT NOT NULL
+        );",
+        )?;
         crate::data::fs::schema_version::migrate_ids(conn)?;
         Ok(())
     }
@@ -522,19 +553,32 @@ impl TaskStore {
         self.conn.lock().expect("task store mutex poisoned")
     }
 
+    pub fn definition_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.definition_lock
+            .lock()
+            .expect("task definition mutex poisoned")
+    }
+
     pub fn create(&self, task: &Task) -> Result<(), DataError> {
+        let _guard = self.definition_guard();
+        self.commit_task_create(task, &TaskSaveId::new())
+    }
+
+    /// Caller holds the definition guard.
+    pub fn commit_task_create(&self, task: &Task, save_id: &TaskSaveId) -> Result<(), DataError> {
         let interval_secs = i64::try_from(task.interval_secs).map_err(|_| {
             DataError::Other(format!(
                 "task interval_secs {} exceeds SQLite's signed integer range",
                 task.interval_secs
             ))
         })?;
-        let conn = self.lock();
-        let result = conn.execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let result = tx.execute(
             "INSERT INTO squad_tasks
              (id, name, description, repo_scope, mount_scope, overlays, interval_secs, status, agent, model,
-              backoff_until, created_at, updated_at, last_run_at, prerequisites)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+              backoff_until, created_at, updated_at, last_run_at, prerequisites, definition_save_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 task.id,
                 task.name,
@@ -551,10 +595,18 @@ impl TaskStore {
                 timestamp(task.updated_at),
                 timestamp_opt(task.last_run_at),
                 encode_prerequisites(task.prerequisites.as_ref())?,
+                save_id.to_string(),
             ],
         );
         match result {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                tx.execute(
+                    "DELETE FROM squad_task_saves WHERE save_id = ?1",
+                    [save_id.to_string()],
+                )?;
+                tx.commit()?;
+                Ok(())
+            }
             Err(error) if is_unique_name_violation(&error) => Err(DataError::Other(format!(
                 "a task named {:?} already exists",
                 task.name
@@ -564,10 +616,22 @@ impl TaskStore {
     }
 
     pub fn get(&self, name: &str) -> Result<Option<Task>, DataError> {
-        let conn = self.lock();
+        Self::read_task(&self.lock(), "name", name)
+    }
+
+    pub fn get_by_id(&self, id: &TaskId) -> Result<Option<Task>, DataError> {
+        Self::read_task(&self.lock(), "id", id.as_str())
+    }
+
+    pub fn task_by_save_id(&self, save_id: &TaskSaveId) -> Result<Option<Task>, DataError> {
+        Self::read_task(&self.lock(), "definition_save_id", &save_id.to_string())
+    }
+
+    // Column names are fixed by the three callers above.
+    fn read_task(conn: &Connection, column: &str, value: &str) -> Result<Option<Task>, DataError> {
         let raw = conn
             .query_row(
-                "SELECT id, name, description, repo_scope, mount_scope, overlays, interval_secs, status, agent, model,
+                &format!("SELECT id, name, description, repo_scope, mount_scope, overlays, interval_secs, status, agent, model,
                         backoff_until, created_at, updated_at, last_run_at, trigger_requested_at,
                         (SELECT r.status FROM squad_runs r
                           WHERE r.task_id = squad_tasks.id
@@ -575,8 +639,8 @@ impl TaskStore {
                         (SELECT r.phase FROM squad_runs r
                           WHERE r.task_id = squad_tasks.id
                           ORDER BY r.started_at DESC LIMIT 1)
-                 FROM squad_tasks WHERE name = ?1",
-                [name],
+                 FROM squad_tasks WHERE {column} = ?1"),
+                [value],
                 task_from_row,
             )
             .optional()?;
@@ -612,7 +676,23 @@ impl TaskStore {
     /// reason about and makes "leave alone" and "set to this" the same code
     /// path.
     pub fn update(&self, name: &str, req: &TaskUpdate) -> Result<Option<Task>, DataError> {
+        let _guard = self.definition_guard();
         let Some(existing) = self.get(name)? else {
+            return Ok(None);
+        };
+        self.commit_task_update(&existing.id, req, &TaskSaveId::new())
+    }
+
+    /// Caller holds the definition guard.
+    pub fn commit_task_update(
+        &self,
+        id: &TaskId,
+        req: &TaskUpdate,
+        save_id: &TaskSaveId,
+    ) -> Result<Option<Task>, DataError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let Some(existing) = Self::read_task(&tx, "id", id.as_str())? else {
             return Ok(None);
         };
         let description = req
@@ -638,32 +718,133 @@ impl TaskStore {
             .overlays
             .clone()
             .unwrap_or_else(|| existing.overlays.clone());
-        {
-            let conn = self.lock();
-            conn.execute(
-                "UPDATE squad_tasks
+        tx.execute(
+            "UPDATE squad_tasks
                  SET description = ?1, interval_secs = ?2, agent = ?3, model = ?4,
-                     overlays = ?5, updated_at = ?6, prerequisites = ?8
-                 WHERE name = ?7",
-                params![
-                    description,
-                    interval_secs,
-                    agent,
-                    model,
-                    encode_overlays(&overlays)?,
-                    timestamp(
-                        Utc::now().max(existing.updated_at + chrono::Duration::milliseconds(1))
-                    ),
-                    name,
-                    encode_prerequisites(
-                        req.prerequisites
-                            .as_ref()
-                            .or(existing.prerequisites.as_ref())
-                    )?,
-                ],
-            )?;
+                     overlays = ?5, updated_at = ?6, prerequisites = ?8, definition_save_id = ?9
+                 WHERE id = ?7",
+            params![
+                description,
+                interval_secs,
+                agent,
+                model,
+                encode_overlays(&overlays)?,
+                timestamp(Utc::now().max(existing.updated_at + chrono::Duration::milliseconds(1))),
+                id,
+                encode_prerequisites(
+                    req.prerequisites
+                        .as_ref()
+                        .or(existing.prerequisites.as_ref())
+                )?,
+                save_id.to_string(),
+            ],
+        )?;
+        let updated = Self::read_task(&tx, "id", id.as_str())?;
+        tx.execute(
+            "DELETE FROM squad_task_saves WHERE save_id = ?1",
+            [save_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn begin_definition_save(&self, journal: &TaskSaveJournal) -> Result<(), DataError> {
+        self.lock().execute(
+            "INSERT INTO squad_task_saves (save_id, task_name, kind, prior_config, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![journal.save_id.to_string(), journal.task_name, match journal.kind { TaskSaveKind::Create => "create", TaskSaveKind::Update => "update" }, journal.prior_config, timestamp(Utc::now())],
+        )?;
+        Ok(())
+    }
+
+    pub fn abort_definition_save(&self, save_id: &TaskSaveId) -> Result<(), DataError> {
+        self.lock().execute(
+            "DELETE FROM squad_task_saves WHERE save_id = ?1",
+            [save_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_definition_saves(&self) -> Result<Vec<TaskSaveJournal>, DataError> {
+        let conn = self.lock();
+        let mut stmt =
+            conn.prepare("SELECT save_id, task_name, kind, prior_config FROM squad_task_saves")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get::<_, String>(2)?,
+                row.get(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (id, task_name, kind, prior_config) = row?;
+            let save_id = serde_json::from_value(serde_json::Value::String(id))
+                .map_err(|error| DataError::Other(error.to_string()))?;
+            let kind = match kind.as_str() {
+                "create" => TaskSaveKind::Create,
+                "update" => TaskSaveKind::Update,
+                _ => return Err(DataError::Other("invalid task save journal kind".into())),
+            };
+            Ok(TaskSaveJournal {
+                save_id,
+                task_name,
+                kind,
+                prior_config,
+            })
+        })
+        .collect()
+    }
+
+    /// Caller holds the definition guard.
+    pub fn recover_definition_saves(&self, paths: &SquadPaths) -> Result<usize, DataError> {
+        self.recover_saves_for(paths, None)
+    }
+
+    /// Recover only the requested task when admitting a run.
+    pub fn recover_saves_for(
+        &self,
+        paths: &SquadPaths,
+        name: Option<&str>,
+    ) -> Result<usize, DataError> {
+        let mut count = 0;
+        let mut failure = None;
+        for journal in self.pending_definition_saves()? {
+            if name.is_some_and(|name| name != journal.task_name) {
+                continue;
+            }
+            let result = (|| {
+                let path = paths.task_config_file(&journal.task_name)?;
+                if Self::read_config_bytes(&path)?.as_deref()
+                    != journal.prior_config.as_deref().map(str::as_bytes)
+                {
+                    Self::restore_config(&path, journal.prior_config.as_deref())?;
+                }
+                self.abort_definition_save(&journal.save_id)
+            })();
+            match result {
+                Ok(()) => count += 1,
+                Err(error) => {
+                    // Recover other tasks even when one cannot be restored.
+                    failure = Some(error);
+                }
+            }
         }
-        self.get(name)
+        failure.map_or(Ok(count), Err)
+    }
+
+    pub fn restore_config(path: &Path, content: Option<&str>) -> Result<(), DataError> {
+        match content {
+            Some(text) => write_config_file_atomically(path, text),
+            None => Self::remove_config(path),
+        }
+    }
+
+    pub fn read_config_bytes(path: &Path) -> Result<Option<Vec<u8>>, DataError> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(DataError::io(path, error)),
+        }
     }
 
     pub fn set_status(&self, name: &str, status: TaskStatus) -> Result<bool, DataError> {
@@ -697,6 +878,12 @@ impl TaskStore {
     /// on the evaluation path deletes history, exactly as nothing there deletes
     /// the durable workspace (WI 0106 §6a).
     pub fn delete(&self, name: &str) -> Result<bool, DataError> {
+        let _guard = self.definition_guard();
+        self.delete_definition(name)
+    }
+
+    /// Caller holds the definition guard.
+    pub fn delete_definition(&self, name: &str) -> Result<bool, DataError> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let id: Option<String> = tx
@@ -1192,3 +1379,64 @@ fn encode_prerequisites(
 
 #[cfg(test)]
 mod run_phase_tests;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskResponse(pub Task);
+impl Serialize for TaskResponse {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut value = serde_json::to_value(&self.0).map_err(serde::ser::Error::custom)?;
+        let o = value.as_object_mut().expect("task object");
+        let secs = o.remove("interval_secs").expect("interval");
+        o.insert(
+            "interval_ms".into(),
+            serde_json::json!(secs.as_u64().unwrap() * 1000),
+        );
+        for key in [
+            "created_at",
+            "updated_at",
+            "backoff_until",
+            "last_run_at",
+            "trigger_requested_at",
+        ] {
+            if let Some(raw) = o.get(key).and_then(|v| v.as_str()) {
+                let at = chrono::DateTime::parse_from_rfc3339(raw)
+                    .map_err(serde::ser::Error::custom)?
+                    .with_timezone(&chrono::Utc);
+                o.insert(
+                    key.into(),
+                    serde_json::json!(crate::data::wire::format_timestamp(at)),
+                );
+            }
+        }
+        value.serialize(s)
+    }
+}
+impl<'de> Deserialize<'de> for TaskResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut value = serde_json::Value::deserialize(d)?;
+        let ms = value
+            .as_object_mut()
+            .and_then(|o| o.remove("interval_ms"))
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| serde::de::Error::custom("missing interval_ms"))?;
+        if ms % 1000 != 0 {
+            return Err(serde::de::Error::custom(
+                "interval_ms must be a multiple of 1000 milliseconds (the scheduler interval has one-second granularity)",
+            ));
+        }
+        value["interval_secs"] = serde_json::json!(ms / 1000);
+        serde_json::from_value(value)
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+pub mod task_wire {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(task: &Task, s: S) -> Result<S::Ok, S::Error> {
+        TaskResponse(task.clone()).serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Task, D::Error> {
+        TaskResponse::deserialize(d).map(|v| v.0)
+    }
+}

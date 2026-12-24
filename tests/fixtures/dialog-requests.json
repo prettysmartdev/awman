@@ -533,5 +533,79 @@
       ]
     ],
     "dismiss_label": "Done"
+  },
+  {
+    "kind": "squad_task_editor",
+    "baseline": {
+      "target": {
+        "kind": "new"
+      },
+      "revision": null,
+      "identity": null,
+      "description": "",
+      "interval_secs": 21600,
+      "interval_text": "6h",
+      "agent": {
+        "own": null,
+        "inherited": null,
+        "inherited_from": "default agent"
+      },
+      "model": {
+        "own": null,
+        "inherited": null,
+        "inherited_from": "agent default"
+      },
+      "overlays": [],
+      "inherited_overlays": [],
+      "pool": {
+        "own": null,
+        "inherited": null,
+        "inherited_from": "global workflows.dynamic.agentsToModels"
+      },
+      "prerequisites": null,
+      "prerequisite_summary": [],
+      "running": false
+    },
+    "draft": {
+      "target": {
+        "kind": "new"
+      },
+      "opening_revision": null,
+      "create": {
+        "name": "",
+        "workspace": {
+          "kind": "default"
+        },
+        "mount_scope": "gitroot",
+        "approvals": []
+      },
+      "description": {
+        "op": "set",
+        "value": ""
+      },
+      "interval": {
+        "op": "set",
+        "value": "6h"
+      },
+      "agent": {
+        "op": "keep"
+      },
+      "model": {
+        "op": "keep"
+      },
+      "overlays": {
+        "op": "keep"
+      },
+      "pool": {
+        "op": "keep"
+      },
+      "prerequisites": {
+        "op": "keep"
+      }
+    },
+    "state": {
+      "state": "editing"
+    },
+    "issues": []
   }
 ]

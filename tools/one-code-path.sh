@@ -67,8 +67,9 @@ while IFS= read -r path; do
     case "$path" in
         src/engine/squad/*|src/command/commands/squad/*|src/data/fs/squad_paths/*|src/frontend/tui/render/squad/*) ;;
         src/command/instance/squad_tab_set.rs|src/command/instance/per_command/squad.rs|src/command/daemon_runtime/features/squad.rs|src/command/daemon_api/squad.rs|src/command/dispatch/catalogue/squad.rs|src/frontend/cli/per_command/squad.rs) ;;
-        src/data/squad_tabs.rs|src/data/config/squad.rs|src/data/fs/squad_paths.rs|src/data/fs/squad_run_paths.rs|src/data/fs/squad_verdict.rs) ;;
+        src/data/squad_tabs.rs|src/data/squad_task_editor.rs|src/data/config/squad.rs|src/data/fs/squad_paths.rs|src/data/fs/squad_run_paths.rs|src/data/fs/squad_verdict.rs) ;;
         src/frontend/tui/squad_project.rs|src/frontend/tui/squad_poll.rs|src/frontend/tui/tabs/squad_state.rs|src/frontend/tui/render/squad.rs|src/frontend/tui/render/dialog/squad.rs|src/frontend/tui/key_handler/squad.rs) ;;
+        src/frontend/tui/dialogs/squad_task_editor.rs|src/frontend/tui/dialogs/squad_task_editor/tests.rs) ;;
         src/frontend/tui/contracts/squad_tabs.rs|src/frontend/tui/contracts/squad_follow.rs|src/frontend/tui/contracts/squad_follow/daemon_journey.rs) ;;
         *) echo "Unreviewed Squad module: $path" >&2; exit 1 ;;
     esac

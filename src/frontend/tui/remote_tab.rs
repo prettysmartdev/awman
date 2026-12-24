@@ -138,6 +138,8 @@ pub struct RemoteTabView {
     marks: Option<Marks>,
     /// Set once the engine is gone: the exit code `tui::run` returns.
     fatal_exit_code: Option<u8>,
+    /// A changed task draft remains open until the user leaves its editor.
+    deferred_fatal_body: Option<String>,
 }
 
 impl RemoteTabView {
@@ -165,6 +167,11 @@ impl RemoteTabView {
         }
         for event in app.backend.poll() {
             Self::apply(app, event);
+        }
+        if app.remote_view.deferred_fatal_body.is_some() && app.task_editor().is_none() {
+            if let Some(body) = app.remote_view.deferred_fatal_body.take() {
+                Self::open_fatal_dialog(app, body);
+            }
         }
         Self::report_transitions(app);
     }
@@ -257,16 +264,20 @@ impl RemoteTabView {
 
     // ── Internals ────────────────────────────────────────────────────────
 
-    /// Engine loss and an unasked `Detach` are today's fatal path: the
-    /// `FatalError` dialog (Enter, Esc and Ctrl-C quit) over whatever was on
-    /// screen, and the fatal exit code. Shown once.
+    /// Engine loss and an unasked `Detach` set the fatal exit code. The
+    /// acknowledgement normally overlays the screen immediately, but an
+    /// unsaved task draft must remain accessible until the user leaves it.
     fn show_fatal(app: &mut App, loss: &BackendLoss) {
         if app.remote_view.fatal_exit_code.is_some() {
             return;
         }
         app.remote_view.fatal_exit_code = Some(ENGINE_LOST_EXIT_CODE);
         let body = engine_lost_body(loss);
-        Self::open_fatal_dialog(app, body);
+        if app.keep_task_editor_on_engine_loss(&loss.to_string()) {
+            app.remote_view.deferred_fatal_body = Some(body);
+        } else {
+            Self::open_fatal_dialog(app, body);
+        }
     }
 
     fn open_fatal_dialog(app: &mut App, body: String) {
@@ -432,6 +443,7 @@ impl RemoteTabView {
     /// frontend of the same instance answered it.
     pub(crate) fn drop_dialog_at(app: &mut App, index: usize) {
         let session_id = app.tabs[index].session_id;
+        app.task_editor_answered_elsewhere(session_id);
         if index == app.active_tab && app.command_dialog_active {
             app.active_dialog = None;
             app.command_dialog_active = false;

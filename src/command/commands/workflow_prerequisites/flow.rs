@@ -34,6 +34,7 @@ use crate::data::fs::prerequisite_grants::{
 };
 use crate::data::fs::ssh_keys::SshKeyInventory;
 use crate::data::message::{MessageLevel, UserMessage};
+use crate::data::prompt::Prompt;
 use crate::data::session::{Session, SessionType};
 use crate::data::workflow_definition::Workflow;
 use crate::data::workflow_prerequisites::{
@@ -90,6 +91,9 @@ pub struct WorkflowPrerequisiteFlowOptions {
     /// (the default) keeps every requirement; a captured plain-directory root
     /// omits the Git/PR-only ones before the Layer 1 preflight sees them.
     pub scope: PrerequisiteScope,
+    /// `false` for a draft review: it collects future task grants without
+    /// writing Git config, and dismissal cancels the draft's decisions.
+    pub persist_repo_identity: bool,
 }
 
 impl WorkflowPrerequisiteFlowOptions {
@@ -115,6 +119,7 @@ impl WorkflowPrerequisiteFlowOptions {
             custom_agent_binaries: custom_agent_binaries(session),
             repo_overlay_notes: repo_overlay_notes(session),
             scope: PrerequisiteScope::Repository,
+            persist_repo_identity: true,
         }
     }
 }
@@ -835,6 +840,16 @@ impl WorkflowPrerequisiteFlow {
         Ok(outcome)
     }
 
+    /// In a draft review, dismissal cancels the whole set of decisions.
+    /// Applying a run's default decline could silently replace a stored
+    /// task policy when the operator was only trying to leave a question.
+    fn cancellable_task_question<D>(&self, mut prompt: Prompt<D>) -> Prompt<D> {
+        if !self.options.persist_repo_identity {
+            prompt.default_on_dismiss = None;
+        }
+        prompt
+    }
+
     /// Decide every check of `report`, starting from `grants`.
     fn decide(
         &mut self,
@@ -855,10 +870,17 @@ impl WorkflowPrerequisiteFlow {
         };
         if show && can_ask {
             let unresolved = self.options.policy.unresolved_or(UnresolvedMode::Warn);
-            frontend.show_workflow_prerequisites(
+            let decision = frontend.show_workflow_prerequisites(
                 &report,
                 PrerequisiteReportNext::Questions { unresolved },
             )?;
+            // Cancelling a draft review must leave the draft as it was; the
+            // other callers go on to the questions.
+            if !self.options.persist_repo_identity
+                && decision == crate::data::naming_review::PrerequisiteReviewDecision::Cancel
+            {
+                return Err(CommandError::Aborted);
+            }
         }
         // One token serves both `GitHubToken` and `PushAuthHttps`: once it is
         // declined, the second check is not asked about again.
@@ -898,9 +920,9 @@ impl WorkflowPrerequisiteFlow {
                 WorkflowPrerequisite::ContainerTool { .. } => {
                     if check.status == PrerequisiteStatus::Missing {
                         let choice = if can_ask {
-                            frontend.ask_prerequisite_tool(
-                                &crate::command::prompts::prerequisite_missing_tool(&check),
-                            )?
+                            frontend.ask_prerequisite_tool(&self.cancellable_task_question(
+                                crate::command::prompts::prerequisite_missing_tool(&check),
+                            ))?
                         } else {
                             self.options.headless.prerequisite_tool()
                         };
@@ -916,9 +938,9 @@ impl WorkflowPrerequisiteFlow {
                 | WorkflowPrerequisite::NotDetachedHead => {
                     if check.status == PrerequisiteStatus::Missing {
                         let choice = if can_ask {
-                            frontend.ask_prerequisite_gap(
-                                &crate::command::prompts::prerequisite_gap(&check),
-                            )?
+                            frontend.ask_prerequisite_gap(&self.cancellable_task_question(
+                                crate::command::prompts::prerequisite_gap(&check),
+                            ))?
                         } else {
                             self.options.headless.prerequisite_gap()
                         };
@@ -1076,10 +1098,17 @@ impl WorkflowPrerequisiteFlow {
                 headless_declined(check, "git identity")
             });
         }
-        let prompt = crate::command::prompts::prerequisite_identity(
-            check,
-            self.options.scope.is_optional(&check.prerequisite),
-        );
+        let mut identity_check = check.clone();
+        if !self.options.persist_repo_identity {
+            identity_check
+                .remediations
+                .retain(|remediation| !matches!(remediation, Remediation::SetLocalIdentity { .. }));
+        }
+        let prompt =
+            self.cancellable_task_question(crate::command::prompts::prerequisite_identity(
+                &identity_check,
+                self.options.scope.is_optional(&check.prerequisite),
+            ));
         match frontend.ask_prerequisite_identity(&prompt)? {
             IdentityChoice::UseHost { name, email } => {
                 Ok(grant(grants, &name, &email, IdentitySource::Host))
@@ -1089,12 +1118,18 @@ impl WorkflowPrerequisiteFlow {
                     &crate::command::prompts::prerequisite_identity_name(),
                 )?
                 else {
+                    if !self.options.persist_repo_identity {
+                        return Err(CommandError::Aborted);
+                    }
                     return Ok(declined_identity());
                 };
                 let Some(email) = frontend.ask_prerequisite_identity_text(
                     &crate::command::prompts::prerequisite_identity_email(),
                 )?
                 else {
+                    if !self.options.persist_repo_identity {
+                        return Err(CommandError::Aborted);
+                    }
                     return Ok(declined_identity());
                 };
                 let (name, email) = (name.trim().to_string(), email.trim().to_string());
@@ -1110,7 +1145,7 @@ impl WorkflowPrerequisiteFlow {
             // write would land in whatever checkout encloses it. Use the
             // identity for the run instead (the choice is never offered there).
             IdentityChoice::SetLocalFromHost { name, email }
-                if self.options.scope.is_directory() =>
+                if self.options.scope.is_directory() || !self.options.persist_repo_identity =>
             {
                 Ok(grant(grants, &name, &email, IdentitySource::Host))
             }
@@ -1291,8 +1326,11 @@ impl WorkflowPrerequisiteFlow {
             .map(|u| u.redacted)
             .unwrap_or_else(|| remote.to_string());
         let home = self.session.env().home_dir();
-        let prompt =
-            crate::command::prompts::prerequisite_ssh(check, &remote_display, home.as_deref());
+        let prompt = self.cancellable_task_question(crate::command::prompts::prerequisite_ssh(
+            check,
+            &remote_display,
+            home.as_deref(),
+        ));
         match frontend.ask_prerequisite_ssh(&prompt)? {
             SshChoice::Key { path, remember } => match self.ssh_key_grant(&path) {
                 Ok(grant) => {
@@ -1482,7 +1520,9 @@ impl WorkflowPrerequisiteFlow {
             return Ok(headless_declined(check, "GitHub token"));
         }
         if let Some(var) = env_var {
-            let prompt = crate::command::prompts::prerequisite_token_consent(check, &var);
+            let prompt = self.cancellable_task_question(
+                crate::command::prompts::prerequisite_token_consent(check, &var),
+            );
             match frontend.ask_prerequisite_token_consent(&prompt)? {
                 TokenConsent::ThisRun => {
                     if let Some(grant) = self.env_grant(host, &var) {
@@ -1517,7 +1557,9 @@ impl WorkflowPrerequisiteFlow {
         }) {
             source_check.remediations.insert(0, Remediation::PasteToken);
         }
-        let prompt = crate::command::prompts::prerequisite_token_source(&source_check);
+        let prompt = self.cancellable_task_question(
+            crate::command::prompts::prerequisite_token_source(&source_check),
+        );
         for _ in 0..TOKEN_SOURCE_ATTEMPTS {
             let grant = match frontend.ask_prerequisite_token_source(&prompt)? {
                 TokenSourceChoice::Paste => self.pasted_token(host, frontend)?,
@@ -1554,6 +1596,9 @@ impl WorkflowPrerequisiteFlow {
         let Some(secret) = frontend
             .ask_prerequisite_secret(&crate::command::prompts::prerequisite_token_paste())?
         else {
+            if !self.options.persist_repo_identity {
+                return Err(CommandError::Aborted);
+            }
             return Ok(None);
         };
         let value = secret.expose().trim();
@@ -1692,7 +1737,9 @@ impl WorkflowPrerequisiteFlow {
                 return Ok(None);
             }
             let review = command.review();
-            let prompt = crate::command::prompts::prerequisite_acquire_approval(&review);
+            let prompt = self.cancellable_task_question(
+                crate::command::prompts::prerequisite_acquire_approval(&review),
+            );
             match frontend.confirm_prerequisite_host_command(&review, &prompt)? {
                 TrustDecision::Approve => {
                     let recorded = self.trust_store().map(|mut store| {

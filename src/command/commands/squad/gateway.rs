@@ -10,6 +10,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::definition::{
+    apply_pool_to_task_file, issue, pending_changes, pool_entries, prerequisite_lines,
+    resolve_candidate, ResolvedDefinition,
+};
 use crate::command::commands::squad::commands::captured_mount_scope;
 use crate::command::commands::squad::runtime_guard::require_container_tier;
 use crate::command::dispatch::Engines;
@@ -20,8 +24,10 @@ use crate::data::fs::daemon_env::{env_overlay_names, EnvPersistence};
 use crate::data::fs::task_store::{
     MountScope, Run, Task, TaskStatus, TaskStore, TaskUpdate, TaskWorkspace,
 };
+use crate::data::fs::task_store::{TaskSaveJournal, TaskSaveKind};
 use crate::data::fs::SquadPaths;
 use crate::data::repo_dockerfile_paths::RepoDockerfilePaths;
+use crate::data::squad_task_editor::*;
 use crate::data::workflow_state::WorkflowState;
 use crate::engine::container::naming::validate_task_slug;
 use crate::engine::squad::env_state::{DaemonEnvState, RequiredEnvEntry};
@@ -31,8 +37,8 @@ use crate::engine::squad::SchedulerStatus;
 /// literal, shared by the catalogue default, Dispatch, and the remote gateway.
 pub const DEFAULT_WORKSPACE_FLAG_VALUE: &str = "default";
 
-const MIN_INTERVAL_SECS: u64 = 60;
-const MAX_INTERVAL_SECS: u64 = 86_400;
+pub(super) const MIN_INTERVAL_SECS: u64 = 60;
+pub(super) const MAX_INTERVAL_SECS: u64 = 86_400;
 
 /// How many runs `squad show` carries back. One number, used by the local
 /// gateway when it builds the response and by the remote gateway when it
@@ -319,6 +325,35 @@ pub struct EnvPushResponse {
 
 #[async_trait]
 pub trait TaskGateway: Send + Sync {
+    async fn editor_open(
+        &self,
+        _target: &TaskEditorTarget,
+    ) -> Result<TaskEditorBaseline, CommandError> {
+        Err(CommandError::InvalidRequest(
+            "task editor unavailable".into(),
+        ))
+    }
+    async fn editor_preview(
+        &self,
+        _candidate: &TaskEditorCandidate,
+    ) -> Result<TaskEditorPreview, CommandError> {
+        Err(CommandError::InvalidRequest(
+            "task editor unavailable".into(),
+        ))
+    }
+    async fn editor_save(&self, _save: &TaskEditorSave) -> Result<TaskSaveOutcome, CommandError> {
+        Err(CommandError::InvalidRequest(
+            "task editor unavailable".into(),
+        ))
+    }
+    async fn editor_reconcile(
+        &self,
+        _probe: &TaskSaveProbe,
+    ) -> Result<TaskSaveReconciliation, CommandError> {
+        Err(CommandError::InvalidRequest(
+            "task editor unavailable".into(),
+        ))
+    }
     /// A dashboard action targets the immutable task identity it displayed.
     async fn task_action_by_id(
         &self,
@@ -447,6 +482,27 @@ pub struct SharedTaskGateway(pub Arc<dyn TaskGateway>);
 
 #[async_trait]
 impl TaskGateway for SharedTaskGateway {
+    async fn editor_open(
+        &self,
+        target: &TaskEditorTarget,
+    ) -> Result<TaskEditorBaseline, CommandError> {
+        self.0.editor_open(target).await
+    }
+    async fn editor_preview(
+        &self,
+        candidate: &TaskEditorCandidate,
+    ) -> Result<TaskEditorPreview, CommandError> {
+        self.0.editor_preview(candidate).await
+    }
+    async fn editor_save(&self, save: &TaskEditorSave) -> Result<TaskSaveOutcome, CommandError> {
+        self.0.editor_save(save).await
+    }
+    async fn editor_reconcile(
+        &self,
+        probe: &TaskSaveProbe,
+    ) -> Result<TaskSaveReconciliation, CommandError> {
+        self.0.editor_reconcile(probe).await
+    }
     async fn task_action_by_id(
         &self,
         id: &crate::data::ids::TaskId,
@@ -547,10 +603,17 @@ pub struct LocalTaskGateway {
     /// The daemon's payload-environment metadata (WI 0116 §4). Shared with the
     /// scheduler, which reads the same coverage when it opens a run row.
     env_state: Arc<DaemonEnvState>,
+    /// Serializes coverage refreshes through the blocking persistence step.
+    env_refresh: tokio::sync::Mutex<()>,
     /// The daemon's environment, captured when the gateway is built (at
     /// bootstrap), so agent definitions and trust resolve against the same
     /// data home the scheduler uses for every later request.
     env: crate::data::config::env::EnvSnapshot,
+}
+
+struct ValidatedDefinition {
+    definition: ResolvedDefinition,
+    workspace: Option<ResolvedWorkspace>,
 }
 
 impl LocalTaskGateway {
@@ -568,6 +631,7 @@ impl LocalTaskGateway {
             status,
             paths,
             env_state,
+            env_refresh: tokio::sync::Mutex::new(()),
             // The daemon owns no session; its bootstrap snapshot is the
             // process. A host that already holds one passes it via `with_env`.
             env: crate::data::config::env::Env::from_process(),
@@ -610,12 +674,11 @@ impl LocalTaskGateway {
     /// `TaskStore` stays daemon-only, so a client never reads any of this — it
     /// asks for the answer over the socket.
     pub async fn refresh_required_env(&self) -> Result<(), CommandError> {
-        let tasks = self.store.list()?;
-        self.refresh_required_env_from(&tasks).await;
+        self.tasks_and_refresh_env().await?;
         Ok(())
     }
 
-    /// [`Self::refresh_required_env`] over a task list the caller already has.
+    /// Read one coherent set of tasks and coverage for list/status/refresh.
     ///
     /// `list` and `status` both read every task anyway, and the indicator
     /// poller calls one of them every ten seconds; re-reading the store here
@@ -628,8 +691,21 @@ impl LocalTaskGateway {
     /// indicator poller and `awman squad status` both need — and an
     /// authenticated client can drive it. The bootstrap already treats the
     /// store this way; the request path must too.
-    async fn refresh_required_env_from(&self, tasks: &[Task]) {
-        let required = self.required_env_map(tasks);
+    async fn tasks_and_refresh_env(&self) -> Result<Vec<Task>, CommandError> {
+        let _refresh = self.env_refresh.lock().await;
+        let (tasks, required) = {
+            let _definition = self.store.definition_guard();
+            let recovery = self.store.recover_definition_saves(&self.paths);
+            let tasks = self.store.list()?;
+            if let Err(error) = recovery {
+                // A journal that could not be rolled back must never cause
+                // the coverage refresh to discard still-required credentials.
+                tracing::warn!(%error, "squad: unable to recover task config for env refresh");
+                return Ok(tasks);
+            }
+            let required = self.required_env_map(&tasks);
+            (tasks, required)
+        };
         let state = Arc::clone(&self.env_state);
         let now = crate::data::wire::now();
         if let Err(error) =
@@ -637,6 +713,7 @@ impl LocalTaskGateway {
         {
             tracing::debug!(error = %error, "squad env: coverage refresh task failed");
         }
+        Ok(tasks)
     }
 
     /// Which names the daemon requires, and which tasks ask for each. Pure map
@@ -812,6 +889,7 @@ impl LocalTaskGateway {
         if let Some(git_root) = &resolved.git_root {
             validate_task_agents(&self.env, git_root, &agents)?;
         }
+        apply_pool_to_task_file(None, &req.agents_to_models)?;
         Ok(resolved)
     }
 
@@ -838,6 +916,11 @@ impl LocalTaskGateway {
         // Resolved, not created: nothing touches the filesystem until every
         // validation has passed, so a rejected creation leaves nothing behind.
         let durable = self.paths.task_dir(&req.name)?;
+        if durable.to_str().is_none() {
+            return Err(CommandError::Other(
+                "task workspace path must be valid Unicode".into(),
+            ));
+        }
         let requested = match &req.workspace {
             TaskWorkspace::Default => {
                 return Ok(ResolvedWorkspace {
@@ -864,6 +947,11 @@ impl LocalTaskGateway {
                 "task workspace {} is not a directory",
                 canonical.display()
             )));
+        }
+        if canonical.to_str().is_none() {
+            return Err(CommandError::Other(
+                "task workspace path must be valid Unicode".into(),
+            ));
         }
         // `GitEngine::resolve_root` — the same detector the interview's
         // warning and every run's `open_session` use — decides whether this
@@ -911,39 +999,556 @@ impl LocalTaskGateway {
         crate::data::fs::TaskStore::ensure_workspace(dir).map_err(CommandError::Data)
     }
 
-    /// Write (or remove) a task's own `config.json` (WI 0110).
-    ///
-    /// An empty pool removes the file rather than writing an empty block, so
-    /// "no task config" has exactly one on-disk representation and a task that
-    /// gives up its pool goes back to inheriting the global one cleanly.
-    ///
-    /// The document written is a task-scope config file carrying only
-    /// `workflows.dynamic.agentsToModels`, so the file the daemon writes and the file a user may
-    /// hand-edit are the same shape, parsed by the same loader.
-    fn write_task_config(
+    fn read_task_config(&self, name: &str) -> Result<Option<Vec<u8>>, CommandError> {
+        Ok(TaskStore::read_config_bytes(
+            &self.paths.task_config_file(name)?,
+        )?)
+    }
+
+    /// Journal the old file before replacing it; the row transaction removes
+    /// the journal at its commit point. All callers hold the definition lock.
+    fn write_definition<T>(
         &self,
         name: &str,
-        agents_to_models: &BTreeMap<String, Vec<String>>,
-    ) -> Result<(), CommandError> {
-        let path = self.paths.task_config_file(name)?;
-        if agents_to_models.is_empty() {
-            return crate::data::fs::TaskStore::remove_config(&path).map_err(CommandError::Data);
-        }
-        let squad = SquadConfig {
-            agents_to_models: Some(
-                agents_to_models
-                    .iter()
-                    .map(|(agent, models)| (agent.clone(), models.clone()))
-                    .collect(),
-            ),
-            ..Default::default()
+        kind: TaskSaveKind,
+        pool: Option<&BTreeMap<String, Vec<String>>>,
+        save_id: &TaskSaveId,
+        commit: impl FnOnce() -> Result<T, CommandError>,
+    ) -> Result<(T, Option<Vec<u8>>), CommandError> {
+        let Some(pool) = pool else {
+            let bytes = self.read_task_config(name)?;
+            return commit().map(|value| (value, bytes));
         };
-        // Validated before it is written, with the same rules the global file
-        // is held to, so the daemon can never author a task file its own
-        // loader would later reject.
-        squad.validate()?;
-        let document = squad.to_task_file();
-        crate::data::fs::TaskStore::write_config(&path, &document).map_err(CommandError::Data)
+        let path = self.paths.task_config_file(name)?;
+        let prior = self
+            .read_task_config(name)?
+            .map(String::from_utf8)
+            .transpose()
+            .map_err(|error| CommandError::Other(format!("invalid task config: {error}")))?;
+        // `squad remove` may keep the task directory. A new task never takes
+        // settings (leader, overlays) from a removed one that had its name.
+        let base = match kind {
+            TaskSaveKind::Create => None,
+            TaskSaveKind::Update => prior.as_deref(),
+        };
+        let next = apply_pool_to_task_file(base, pool)?;
+        if prior == next {
+            return commit().map(|value| (value, next.map(String::into_bytes)));
+        }
+        self.store.begin_definition_save(&TaskSaveJournal {
+            save_id: save_id.clone(),
+            task_name: name.into(),
+            kind,
+            prior_config: prior.clone(),
+        })?;
+        let result = TaskStore::restore_config(&path, next.as_deref())
+            .map_err(CommandError::Data)
+            .and_then(|()| commit());
+        if result.is_err() {
+            // If the atomic file write failed before changing anything, avoid
+            // restoring a read-only file that is already the correct version.
+            let current = self.read_task_config(name)?;
+            if current.as_deref() != prior.as_deref().map(str::as_bytes) {
+                TaskStore::restore_config(&path, prior.as_deref())?;
+            }
+            self.store.abort_definition_save(save_id)?;
+        }
+        result.map(|value| (value, next.map(String::into_bytes)))
+    }
+
+    fn create_definition(
+        &self,
+        req: CreateTask,
+        resolved: ResolvedWorkspace,
+        save_id: &TaskSaveId,
+    ) -> Result<(Task, Option<Vec<u8>>), CommandError> {
+        Self::ensure_durable_workspace(&resolved.durable_workspace)?;
+        let now = crate::data::wire::now();
+        let task = Task {
+            prerequisites: req.prerequisites,
+            id: crate::data::ids::TaskId::new(),
+            name: req.name,
+            description: req.description,
+            repo_scope: resolved.repo_scope,
+            mount_scope: resolved.mount_scope,
+            overlays: req.overlays,
+            interval_secs: req.interval_secs,
+            status: TaskStatus::Active,
+            agent: req.agent,
+            model: req.model,
+            backoff_until: None,
+            created_at: now,
+            updated_at: now,
+            last_run_at: None,
+            trigger_requested_at: None,
+            last_run_status: None,
+            last_run_phase: None,
+            unmet_env: Vec::new(),
+        };
+        let ((), config) = self.write_definition(
+            &task.name,
+            TaskSaveKind::Create,
+            Some(&req.agents_to_models),
+            save_id,
+            || {
+                self.store.commit_task_create(&task, save_id)?;
+                Ok(())
+            },
+        )?;
+        Ok((task, config))
+    }
+
+    fn update_definition(
+        &self,
+        existing: &Task,
+        req: &UpdateTask,
+        save_id: &TaskSaveId,
+    ) -> Result<(Task, Option<Vec<u8>>), CommandError> {
+        self.write_definition(
+            &existing.name,
+            TaskSaveKind::Update,
+            req.agents_to_models.as_ref(),
+            save_id,
+            || {
+                self.store
+                    .commit_task_update(&existing.id, &req.to_store_update(), save_id)?
+                    .ok_or_else(|| {
+                        CommandError::Other(format!("task {:?} was not found", existing.name))
+                    })
+            },
+        )
+    }
+    fn new_baseline(&self) -> TaskEditorBaseline {
+        self.build_baseline(None, None)
+    }
+
+    fn baseline_of(&self, task: &Task, config: Option<&[u8]>) -> TaskEditorBaseline {
+        self.build_baseline(Some(task), config)
+    }
+
+    fn build_baseline(&self, task: Option<&Task>, config: Option<&[u8]>) -> TaskEditorBaseline {
+        use crate::data::config::file::{ConfigFile, FileKind};
+        use crate::data::config::{ConfigLayers, EffectiveConfig, FlagConfig};
+        // Use the same workspace-scoped configuration layers as the run's
+        // session. The daemon-wide overlay list below intentionally excludes
+        // repository overlays, which resolve again at run time.
+        let layers = ConfigLayers::load(
+            &self.env,
+            task.map(|task| task.repo_scope.as_path()),
+            Default::default(),
+        )
+        .unwrap_or_else(|_| ConfigLayers {
+            global: (*self.engines.global_config).clone(),
+            ..Default::default()
+        });
+        let global = &layers.global;
+        let mut config_error = None;
+        let task_file = config.and_then(|bytes| {
+            let parsed = String::from_utf8(bytes.to_vec())
+                .map_err(|error| error.to_string())
+                .and_then(|text| {
+                    ConfigFile::parse(&text, FileKind::Task, Path::new("task config.json"))
+                        .map_err(|error| error.to_string())
+                });
+            match parsed {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    config_error = Some(error);
+                    None
+                }
+            }
+        });
+        let own = task_file
+            .as_ref()
+            .map(SquadConfig::from_task_file)
+            .unwrap_or_default();
+        let resolve = |task_file: Option<ConfigFile>| {
+            let mut layers = layers.clone();
+            layers.task = task_file;
+            layers.refresh_env(&self.env)?;
+            EffectiveConfig::resolve(layers, FlagConfig::default(), self.env.clone())
+        };
+        let inherited_config = resolve(None).ok();
+        let inherited = SquadConfig::from_global(
+            inherited_config
+                .as_ref()
+                .map_or(global, EffectiveConfig::config),
+        );
+        let effective_config = resolve(task_file).ok();
+        let effective = effective_config
+            .as_ref()
+            .map(|config| SquadConfig::from_global(config.config()))
+            .unwrap_or_else(|| own.layered_over(&inherited));
+        let leader = effective.default_leader.as_ref().map(|spec| {
+            let (agent, model) = spec
+                .split_once("::")
+                .map_or((spec.as_str(), None), |(agent, model)| {
+                    (agent, Some(model.to_owned()))
+                });
+            (agent.to_owned(), model)
+        });
+        let inherited_agent = leader.as_ref().map(|(agent, _)| agent.clone()).or_else(|| {
+            inherited_config
+                .as_ref()
+                .map_or(global, EffectiveConfig::config)
+                .agents
+                .as_ref()
+                .and_then(|agents| agents.default.clone())
+        });
+        let selected_agent = task
+            .and_then(|task| task.agent.clone())
+            .or_else(|| inherited_agent.clone());
+        let inherited_model = selected_agent.as_ref().and_then(|agent| {
+            leader
+                .as_ref()
+                .filter(|(leader, _)| leader == agent)
+                .and_then(|(_, model)| model.clone())
+                .or_else(|| {
+                    effective
+                        .agents_to_models
+                        .as_ref()
+                        .and_then(|pool| {
+                            pool.iter()
+                                .find(|(name, _)| name.eq_ignore_ascii_case(agent))
+                                .map(|(_, models)| models)
+                        })
+                        .and_then(|models| models.first().cloned())
+                })
+        });
+        let interval_secs = task.map_or_else(
+            || {
+                let text = crate::command::prompts::squad_task_interval()
+                    .default
+                    .expect("catalogue default interval");
+                crate::command::dispatch::parse_squad_interval(&["squad", "add"], &text)
+                    .expect("valid catalogue default interval")
+            },
+            |task| task.interval_secs,
+        );
+        let interval_text = if interval_secs.is_multiple_of(3600) {
+            format!("{}h", interval_secs / 3600)
+        } else if interval_secs.is_multiple_of(60) {
+            format!("{}m", interval_secs / 60)
+        } else {
+            format!("{interval_secs}s")
+        };
+        let mut inherited_overlays = global.overlays.clone().unwrap_or_default();
+        if let Some(overlays) = self.env.get("AWMAN_OVERLAYS") {
+            inherited_overlays.push(overlays.into());
+        }
+        let agent_source = if effective.default_leader.is_some() {
+            let layer = effective_config
+                .as_ref()
+                .map(|config| config.source_of("workflows.dynamic.defaultLeader").as_str())
+                .unwrap_or(if own.default_leader.is_some() {
+                    "task config"
+                } else {
+                    "global"
+                });
+            format!("{layer} workflows.dynamic.defaultLeader")
+        } else {
+            "default agent".into()
+        };
+        let pool_source = inherited_config
+            .as_ref()
+            .map(|config| {
+                config
+                    .source_of("workflows.dynamic.agentsToModels")
+                    .as_str()
+            })
+            .unwrap_or("global");
+        TaskEditorBaseline {
+            target: task.map_or(TaskEditorTarget::New, |task| TaskEditorTarget::Existing {
+                task_id: task.id.clone(),
+            }),
+            revision: task.map(|task| TaskDefinitionRevision::of(task, config)),
+            identity: task.map(|task| TaskIdentityView {
+                task_id: task.id.clone(),
+                name: task.name.clone(),
+                repo_scope: task.repo_scope.clone(),
+                mount_scope: task.mount_scope,
+                uses_worktree: task.uses_worktree(),
+                durable_workspace: self.paths.task_dir(&task.name).unwrap_or_else(|_| task.repo_scope.clone()),
+                read_only_reason: "Task name, workspace and mount scope define identity and isolation and are captured at creation.".into(),
+            }),
+            description: task.map_or_else(String::new, |task| task.description.clone()),
+            interval_secs,
+            interval_text,
+            agent: OverrideView {
+                own: task.and_then(|task| task.agent.clone()),
+                inherited: inherited_agent,
+                inherited_from: agent_source,
+            },
+            model: OverrideView {
+                own: task.and_then(|task| task.model.clone()),
+                inherited: inherited_model,
+                inherited_from: "configured leader or agent model pool".into(),
+            },
+            overlays: task.map_or_else(Vec::new, |task| task.overlays.clone()),
+            inherited_overlays,
+            pool: OverrideView {
+                own: own.agents_to_models.map(pool_entries),
+                inherited: inherited.agents_to_models.map(pool_entries),
+                inherited_from: format!("{pool_source} workflows.dynamic.agentsToModels"),
+            },
+            prerequisites: task.and_then(|task| task.prerequisites.clone()),
+            prerequisite_summary: task.and_then(|task| task.prerequisites.as_ref()).map(prerequisite_lines).unwrap_or_default(),
+            config_error,
+            running: task.is_some_and(|task| task.last_run_status == Some(crate::data::fs::task_store::RunStatus::Running)),
+        }
+    }
+
+    fn editor_task(&self, target: &TaskEditorTarget) -> Result<Option<Task>, CommandError> {
+        match target {
+            TaskEditorTarget::New => Ok(None),
+            TaskEditorTarget::Existing { task_id } => Ok(self.store.get_by_id(task_id)?),
+        }
+    }
+
+    fn current_baseline(&self, task: Option<&Task>) -> Result<TaskEditorBaseline, CommandError> {
+        match task {
+            Some(task) => Ok(self.baseline_of(task, self.read_task_config(&task.name)?.as_deref())),
+            None => Ok(self.new_baseline()),
+        }
+    }
+
+    fn recover_candidate(
+        &self,
+        task: Option<&Task>,
+        create: Option<&TaskCreateDraft>,
+    ) -> Result<(), CommandError> {
+        if let Some(name) = task
+            .map(|task| task.name.as_str())
+            .or_else(|| create.map(|draft| draft.name.as_str()))
+        {
+            self.store.recover_saves_for(&self.paths, Some(name))?;
+        }
+        Ok(())
+    }
+
+    fn validate_candidate(
+        &self,
+        baseline: &TaskEditorBaseline,
+        candidate: &TaskEditorCandidate,
+    ) -> Result<(TaskEditorPreview, Option<ValidatedDefinition>), CommandError> {
+        use TaskEditorField as F;
+        use TaskEditorIssueCode as C;
+        let mut preview = TaskEditorPreview {
+            ok: false,
+            current_revision: baseline.revision.clone(),
+            issues: Vec::new(),
+            changes: pending_changes(baseline, candidate),
+            required_approvals: Vec::new(),
+            workspace: None,
+            refreshed_baseline: None,
+        };
+        if candidate.target != baseline.target {
+            preview
+                .issues
+                .push(issue(C::Deleted, F::Target, "The task no longer exists"));
+            return Ok((preview, None));
+        }
+        if baseline.revision != candidate.opening_revision {
+            preview.issues.push(issue(
+                C::Stale,
+                F::Revision,
+                "The task definition changed. Review the draft against the current definition.",
+            ));
+            preview.refreshed_baseline = Some(Box::new(baseline.clone()));
+            return Ok((preview, None));
+        }
+        if let Err(error) = require_container_tier(&self.engines) {
+            preview
+                .issues
+                .push(issue(C::RuntimeUnsupported, F::General, error));
+        }
+        let (definition, issues) = resolve_candidate(baseline, candidate);
+        preview.issues.extend(issues);
+        let Some(definition) = definition else {
+            return Ok((preview, None));
+        };
+        let mut workspace = None;
+        if let Some(req) = &definition.create {
+            if self.store.get(&req.name)?.is_some() {
+                preview.issues.push(issue(
+                    C::NameTaken,
+                    F::Name,
+                    "A task with this name already exists",
+                ));
+            }
+            match self.resolve_workspace(req) {
+                Err(error) => preview.issues.push(issue(C::Invalid, F::Workspace, error)),
+                Ok(resolved) => {
+                    if resolved.git_root.is_some() && !req.mount_scope.is_git_repo() {
+                        preview.issues.push(issue(
+                            C::Invalid,
+                            F::MountScope,
+                            "Choose cwd or gitroot for a repository workspace",
+                        ));
+                    }
+                    preview.workspace = Some(ResolvedWorkspaceView {
+                        repo_scope: resolved.repo_scope.clone(),
+                        mount_scope: resolved.mount_scope,
+                        uses_worktree: resolved.mount_scope.is_git_repo(),
+                        durable_workspace: resolved.durable_workspace.clone(),
+                    });
+                    workspace = Some(resolved);
+                }
+            }
+            if let Err(error) = apply_pool_to_task_file(None, &req.agents_to_models) {
+                preview
+                    .issues
+                    .push(issue(C::ConfigFileInvalid, F::PoolList, error));
+            }
+        }
+        let git_root = workspace
+            .as_ref()
+            .and_then(|workspace| workspace.git_root.as_ref())
+            .or_else(|| {
+                baseline
+                    .identity
+                    .as_ref()
+                    .filter(|id| id.uses_worktree)
+                    .map(|id| &id.repo_scope)
+            });
+        if let Some(root) = git_root {
+            let leader = definition
+                .update
+                .agent
+                .clone()
+                .unwrap_or_else(|| baseline.agent.own.clone());
+            if let Some(agent) = &leader {
+                if let Err(error) =
+                    validate_task_agents(&self.env, root, &[agent.clone()].into_iter().collect())
+                {
+                    preview.issues.push(issue(C::Invalid, F::Agent, error));
+                }
+            }
+            // As `create` and `update`: an edit answers for the pool it sets,
+            // never for one it leaves alone or inherits. The run applies its
+            // own missing-Dockerfile policy to those.
+            let checked_pool = match definition.pool.as_ref() {
+                Some(pool) if !pool.is_empty() => Some(pool_entries(pool.clone())),
+                _ if definition.create.is_some() => baseline.pool.inherited.clone(),
+                _ => None,
+            };
+            for entry in checked_pool.into_iter().flatten() {
+                if let Err(error) = validate_task_agents(
+                    &self.env,
+                    root,
+                    &[entry.agent.clone()].into_iter().collect(),
+                ) {
+                    let field = match &candidate.pool {
+                        OverrideEdit::Set(entries) => entries
+                            .iter()
+                            .position(|item| item.agent == entry.agent)
+                            .map(F::Pool)
+                            .unwrap_or(F::PoolList),
+                        _ => F::PoolList,
+                    };
+                    preview.issues.push(issue(C::Invalid, field, error));
+                }
+            }
+        }
+        preview.ok = preview.issues.is_empty();
+        Ok((
+            preview,
+            Some(ValidatedDefinition {
+                definition,
+                workspace,
+            }),
+        ))
+    }
+
+    fn commit_definition(
+        &self,
+        save: &TaskEditorSave,
+        _project: Option<crate::data::project::ProjectLaunchRef>,
+    ) -> Result<TaskSaveOutcome, CommandError> {
+        let _guard = self.store.definition_guard();
+        let candidate = &save.candidate;
+        if let Some(task) = self.store.task_by_save_id(&save.save_id)? {
+            let matches_target = match &candidate.target {
+                TaskEditorTarget::New => candidate
+                    .create
+                    .as_ref()
+                    .is_some_and(|create| create.name == task.name),
+                TaskEditorTarget::Existing { task_id } => task_id == &task.id,
+            };
+            if !matches_target {
+                return Ok(TaskSaveOutcome::Refused {
+                    issues: vec![issue(
+                        TaskEditorIssueCode::Invalid,
+                        TaskEditorField::Target,
+                        "Save identity belongs to a different task",
+                    )],
+                });
+            }
+            self.recover_candidate(Some(&task), None)?;
+            let baseline = self.current_baseline(Some(&task))?;
+            return Ok(TaskSaveOutcome::Saved {
+                task,
+                baseline: Box::new(baseline),
+            });
+        }
+        let existing = self.editor_task(&candidate.target)?;
+        if matches!(candidate.target, TaskEditorTarget::Existing { .. }) && existing.is_none() {
+            return Ok(TaskSaveOutcome::Deleted);
+        }
+        self.recover_candidate(existing.as_ref(), candidate.create.as_ref())?;
+        let baseline = self.current_baseline(existing.as_ref())?;
+        let (preview, resolved) = self.validate_candidate(&baseline, candidate)?;
+        if let Some(baseline) = preview.refreshed_baseline {
+            return Ok(TaskSaveOutcome::Conflict { baseline });
+        }
+        if !preview.ok {
+            return Ok(TaskSaveOutcome::Refused {
+                issues: preview.issues,
+            });
+        }
+        let ValidatedDefinition {
+            definition,
+            workspace,
+        } = resolved.expect("valid candidate resolves");
+        let result = match definition.create {
+            Some(req) => self.create_definition(
+                req,
+                workspace.expect("valid creation workspace"),
+                &save.save_id,
+            ),
+            None => self.update_definition(
+                existing.as_ref().expect("existing task"),
+                &definition.update,
+                &save.save_id,
+            ),
+        };
+        match result {
+            Ok((task, bytes)) => {
+                let baseline = self.baseline_of(&task, bytes.as_deref());
+                Ok(TaskSaveOutcome::Saved {
+                    task,
+                    baseline: Box::new(baseline),
+                })
+            }
+            Err(error) => {
+                if self
+                    .store
+                    .pending_definition_saves()?
+                    .iter()
+                    .any(|row| row.save_id == save.save_id)
+                {
+                    // Recovery has not completed. The caller reconciles.
+                    return Err(error);
+                }
+                Ok(TaskSaveOutcome::Refused {
+                    issues: vec![issue(
+                        TaskEditorIssueCode::Unavailable,
+                        TaskEditorField::General,
+                        error,
+                    )],
+                })
+            }
+        }
     }
 }
 
@@ -963,6 +1568,100 @@ pub struct ResolvedWorkspace {
 
 #[async_trait]
 impl TaskGateway for LocalTaskGateway {
+    async fn editor_open(
+        &self,
+        target: &TaskEditorTarget,
+    ) -> Result<TaskEditorBaseline, CommandError> {
+        let _guard = self.store.definition_guard();
+        let task = self.editor_task(target)?;
+        if matches!(target, TaskEditorTarget::Existing { .. }) && task.is_none() {
+            return Err(CommandError::Other("task was not found".into()));
+        }
+        self.recover_candidate(task.as_ref(), None)?;
+        self.current_baseline(task.as_ref())
+    }
+
+    async fn editor_preview(
+        &self,
+        candidate: &TaskEditorCandidate,
+    ) -> Result<TaskEditorPreview, CommandError> {
+        let _guard = self.store.definition_guard();
+        let task = self.editor_task(&candidate.target)?;
+        self.recover_candidate(task.as_ref(), candidate.create.as_ref())?;
+        let baseline = self.current_baseline(task.as_ref())?;
+        self.validate_candidate(&baseline, candidate)
+            .map(|(preview, _)| preview)
+    }
+
+    async fn editor_save(&self, save: &TaskEditorSave) -> Result<TaskSaveOutcome, CommandError> {
+        if let Err(error) = require_container_tier(&self.engines) {
+            return Ok(TaskSaveOutcome::Refused {
+                issues: vec![issue(
+                    TaskEditorIssueCode::RuntimeUnsupported,
+                    TaskEditorField::General,
+                    error,
+                )],
+            });
+        }
+        let outcome = self.commit_definition(save, None)?;
+        if let TaskSaveOutcome::Saved { task, baseline } = outcome {
+            self.refresh_required_env_best_effort().await;
+            Ok(TaskSaveOutcome::Saved {
+                task: self.with_unmet_env_one(task),
+                baseline,
+            })
+        } else {
+            Ok(outcome)
+        }
+    }
+
+    async fn editor_reconcile(
+        &self,
+        probe: &TaskSaveProbe,
+    ) -> Result<TaskSaveReconciliation, CommandError> {
+        let _guard = self.store.definition_guard();
+        if let Some(journal) = self
+            .store
+            .pending_definition_saves()?
+            .into_iter()
+            .find(|journal| journal.save_id == probe.save_id)
+        {
+            if let Err(error) = self
+                .store
+                .recover_saves_for(&self.paths, Some(&journal.task_name))
+            {
+                return Ok(TaskSaveReconciliation::Pending {
+                    message: error.to_string(),
+                });
+            }
+        }
+        if let Some(task) = self.store.task_by_save_id(&probe.save_id)? {
+            if matches!(&probe.target, TaskEditorTarget::Existing { task_id } if task_id != &task.id)
+            {
+                return Err(CommandError::InvalidRequest(
+                    "Save identity belongs to a different task".into(),
+                ));
+            }
+            self.recover_candidate(Some(&task), None)?;
+            let baseline = self.current_baseline(Some(&task))?;
+            return Ok(TaskSaveReconciliation::Applied {
+                task: self.with_unmet_env_one(task),
+                baseline: Box::new(baseline),
+            });
+        }
+        let task = self.editor_task(&probe.target)?;
+        self.recover_candidate(task.as_ref(), None)?;
+        let baseline = task
+            .as_ref()
+            .map(|task| self.current_baseline(Some(task)))
+            .transpose()?
+            .map(Box::new);
+        Ok(TaskSaveReconciliation::NotApplied {
+            deleted: matches!(probe.target, TaskEditorTarget::Existing { .. }) && task.is_none(),
+            baseline,
+        })
+    }
+
     async fn create_run(&self, name: &str) -> Result<RunId, CommandError> {
         let task = self.get(name).await?;
         let mut status = self.status.lock().expect("scheduler status mutex");
@@ -1022,125 +1721,91 @@ impl TaskGateway for LocalTaskGateway {
     }
 
     async fn create(&self, req: CreateTask) -> Result<Task, CommandError> {
-        tracing::info!(task = %req.name, "squad administrator requested task creation");
-        // Must remain first: changing a runtime must never mutate existing
-        // task state before the runtime refusal is reported.
         require_container_tier(&self.engines)?;
-        let resolved = self.validate_create(&req)?;
-        // Only now, with every check passed, does anything reach the disk.
-        Self::ensure_durable_workspace(&resolved.durable_workspace)?;
-        self.write_task_config(&req.name, &req.agents_to_models)?;
-        let now = crate::data::wire::now();
-        let task = Task {
-            prerequisites: req.prerequisites.clone(),
-            id: crate::data::ids::TaskId::new(),
-            name: req.name,
-            description: req.description,
-            repo_scope: resolved.repo_scope,
-            mount_scope: resolved.mount_scope,
-            overlays: req.overlays,
-            interval_secs: req.interval_secs,
-            status: TaskStatus::Active,
-            agent: req.agent,
-            model: req.model,
-            backoff_until: None,
-            created_at: now,
-            updated_at: now,
-            last_run_at: None,
-            trigger_requested_at: None,
-            last_run_status: None,
-            last_run_phase: None,
-            unmet_env: Vec::new(),
+        let task = {
+            let _guard = self.store.definition_guard();
+            self.store.recover_saves_for(&self.paths, Some(&req.name))?;
+            if self.store.get(&req.name)?.is_some() {
+                return Err(CommandError::Other(format!(
+                    "a task named {:?} already exists",
+                    req.name
+                )));
+            }
+            let resolved = self.validate_create(&req)?;
+            self.create_definition(req, resolved, &TaskSaveId::new())?.0
         };
-        self.store.create(&task)?;
-        // The new task may have brought a new `env()` name with it, so the
-        // required set is recomputed before the marker is derived — this is the
-        // earliest and most actionable moment to tell the user (§6a).
         self.refresh_required_env_best_effort().await;
-        let task = self.with_unmet_env_one(task);
-        tracing::info!(
-            task = %task.name,
-            repo_scope = %task.repo_scope.display(),
-            mount_scope = ?task.mount_scope,
-            worktree = task.uses_worktree(),
-            durable_workspace = %resolved.durable_workspace.display(),
-            overlays = task.overlays.len(),
-            "squad task created"
-        );
-        Ok(task)
+        Ok(self.with_unmet_env_one(task))
     }
 
     async fn update(&self, name: &str, req: UpdateTask) -> Result<Task, CommandError> {
         tracing::info!(task = %name, "squad administrator requested task edit");
         require_container_tier(&self.engines)?;
-        let existing = self
-            .store
-            .get(name)?
-            .ok_or_else(|| CommandError::Other(format!("task {name:?} was not found")))?;
+        let updated = {
+            let _guard = self.store.definition_guard();
+            self.store.recover_saves_for(&self.paths, Some(name))?;
+            let existing = self
+                .store
+                .get(name)?
+                .ok_or_else(|| CommandError::Other(format!("task {name:?} was not found")))?;
 
-        if req
-            .expected_updated_at
-            .is_some_and(|expected| expected != existing.updated_at)
-            || req
-                .expected_task_id
-                .as_ref()
-                .is_some_and(|id| id != &existing.id)
-        {
-            return Err(CommandError::InvalidRequest(
-                "task changed since it was read; refresh and try again".into(),
-            ));
-        }
-        // The same rules creation enforces, applied to whichever fields the
-        // edit actually carries — an edit must not be able to install a value
-        // `squad add` would have rejected.
-        if let Some(interval) = req.interval_secs {
-            if !(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS).contains(&interval) {
-                return Err(CommandError::Other(format!(
+            if req
+                .expected_updated_at
+                .is_some_and(|expected| expected != existing.updated_at)
+                || req
+                    .expected_task_id
+                    .as_ref()
+                    .is_some_and(|id| id != &existing.id)
+            {
+                return Err(CommandError::InvalidRequest(
+                    "task changed since it was read; refresh and try again".into(),
+                ));
+            }
+            // The same rules creation enforces, applied to whichever fields the
+            // edit actually carries — an edit must not be able to install a value
+            // `squad add` would have rejected.
+            if let Some(interval) = req.interval_secs {
+                if !(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS).contains(&interval) {
+                    return Err(CommandError::Other(format!(
                     "task interval must be between {MIN_INTERVAL_SECS} and {MAX_INTERVAL_SECS} seconds"
                 )));
-            }
-        }
-        if let Some(overlays) = &req.overlays {
-            for spec in overlays {
-                crate::command::commands::parse_overlay_list(spec).map_err(|reason| {
-                    CommandError::InvalidOverlaySpec {
-                        spec: spec.clone(),
-                        reason,
-                    }
-                })?;
-            }
-        }
-        // Agent Dockerfiles are only discoverable for a repository-backed
-        // task, exactly as at creation; a directory-workspace task's images
-        // are scaffolded on its first run instead.
-        if existing.mount_scope.is_git_repo() {
-            let mut agents = BTreeSet::new();
-            match &req.agent {
-                Some(Some(agent)) => {
-                    agents.insert(agent.clone());
                 }
-                Some(None) => {}
-                None => {
-                    if let Some(agent) = &existing.agent {
+            }
+            if let Some(overlays) = &req.overlays {
+                for spec in overlays {
+                    crate::command::commands::parse_overlay_list(spec).map_err(|reason| {
+                        CommandError::InvalidOverlaySpec {
+                            spec: spec.clone(),
+                            reason,
+                        }
+                    })?;
+                }
+            }
+            // Agent Dockerfiles are only discoverable for a repository-backed
+            // task, exactly as at creation; a directory-workspace task's images
+            // are scaffolded on its first run instead.
+            if existing.mount_scope.is_git_repo() {
+                let mut agents = BTreeSet::new();
+                match &req.agent {
+                    Some(Some(agent)) => {
                         agents.insert(agent.clone());
                     }
+                    Some(None) => {}
+                    None => {
+                        if let Some(agent) = &existing.agent {
+                            agents.insert(agent.clone());
+                        }
+                    }
                 }
+                if let Some(pool) = &req.agents_to_models {
+                    agents.extend(pool.keys().cloned());
+                }
+                validate_task_agents(&self.env, &existing.repo_scope, &agents)?;
             }
-            if let Some(pool) = &req.agents_to_models {
-                agents.extend(pool.keys().cloned());
-            }
-            validate_task_agents(&self.env, &existing.repo_scope, &agents)?;
-        }
 
-        // The task config is written before the row, so a failed config write
-        // leaves the task exactly as it was rather than half-edited.
-        if let Some(pool) = &req.agents_to_models {
-            self.write_task_config(name, pool)?;
-        }
-        let updated = self
-            .store
-            .update(name, &req.to_store_update())?
-            .ok_or_else(|| CommandError::Other(format!("task {name:?} was not found")))?;
+            self.update_definition(&existing, &req, &TaskSaveId::new())?
+                .0
+        };
         tracing::info!(
             task = %updated.name,
             interval_secs = updated.interval_secs,
@@ -1158,8 +1823,7 @@ impl TaskGateway for LocalTaskGateway {
     async fn list(&self) -> Result<Vec<Task>, CommandError> {
         // One store read serves both the refresh and the response, so the
         // indicator poller's single `list` per tick stays a single query.
-        let tasks = self.store.list()?;
-        self.refresh_required_env_from(&tasks).await;
+        let tasks = self.tasks_and_refresh_env().await?;
         Ok(self.with_unmet_env(tasks))
     }
 
@@ -1240,8 +1904,13 @@ impl TaskGateway for LocalTaskGateway {
     }
 
     async fn delete(&self, name: &str) -> Result<(), CommandError> {
-        let task = self.store.get(name)?;
-        if self.store.delete(name)? {
+        let (task, removed) = {
+            let _guard = self.store.definition_guard();
+            self.store.recover_saves_for(&self.paths, Some(name))?;
+            let task = self.store.get(name)?;
+            (task, self.store.delete_definition(name)?)
+        };
+        if removed {
             if let Some(task) = task {
                 let mut status = self.status.lock().expect("scheduler status mutex");
                 status.pending_runs.remove(task.id.as_str());
@@ -1277,8 +1946,7 @@ impl TaskGateway for LocalTaskGateway {
     }
 
     async fn status(&self) -> Result<DaemonStatus, CommandError> {
-        let tasks = self.store.list()?;
-        self.refresh_required_env_from(&tasks).await;
+        let tasks = self.tasks_and_refresh_env().await?;
         let env_persistence = Some(self.env_state.persistence());
         let unmet_env = self.env_state.unmet_names();
         let status = self.status.lock().expect("scheduler status mutex poisoned");
