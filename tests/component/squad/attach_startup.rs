@@ -133,6 +133,7 @@ impl Fixture {
             trigger_requested_at: None,
             last_run_status: None,
             last_run_phase: None,
+            building_image: None,
             unmet_env: vec![],
             prerequisites: None,
         };
@@ -151,6 +152,7 @@ impl Fixture {
                 unmet_env: vec![],
                 phase: None,
                 image_warning: None,
+                building_image: None,
             }],
             ..State::default()
         }));

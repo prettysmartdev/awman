@@ -349,6 +349,11 @@ async fn an_actual_build_is_the_phase_of_the_current_run_and_a_reuse_never_is() 
     let building = f.latest();
     assert_eq!(building.status, RunStatus::Running);
     assert_eq!(building.phase, Some(RunPhase::Building));
+    assert!(building.building_image.is_some());
+    assert_eq!(
+        gateway.get(NAME).await.unwrap().building_image,
+        building.building_image
+    );
     assert_eq!(f.task_phase(), Some(RunPhase::Building));
     // Still the current run: what attach admission reads, what a new run
     // request reuses, and what keeps the task from being selected again.
@@ -367,6 +372,7 @@ async fn an_actual_build_is_the_phase_of_the_current_run_and_a_reuse_never_is() 
     // The same run reads `running` again while it carries on.
     assert_eq!(f.latest().status, RunStatus::Running);
     assert_eq!(f.latest().phase, None);
+    assert_eq!(f.latest().building_image, None);
     assert_eq!(f.task_phase(), None);
     let seen = evaluator.take();
     let (last, during) = seen.split_last().unwrap();

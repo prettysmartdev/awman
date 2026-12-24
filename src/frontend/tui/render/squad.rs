@@ -378,12 +378,6 @@ fn render_task_card(task: &Task, is_selected: bool, area: Rect, frame: &mut Fram
         return;
     }
 
-    let last_run = task
-        .last_run_at
-        .map(format_time)
-        .unwrap_or_else(|| "\u{2014}".to_string());
-    let next = next_evaluation(task);
-
     // Every value carries a grey label, so a card reads as a labelled record
     // rather than a stack of bare values whose meaning has to be inferred from
     // their order. The description used to be an unlabelled first line and the
@@ -396,7 +390,9 @@ fn render_task_card(task: &Task, is_selected: bool, area: Rect, frame: &mut Fram
     // the buffer. Values are truncated explicitly (with an ellipsis) to the
     // width their label leaves, so the cut is visible rather than a silent
     // clip.
-    let mut lines = vec![
+    let mut lines = task_build_lines(task, inner.width).unwrap_or_default();
+    let building = !lines.is_empty();
+    lines.extend([
         Line::from(Span::styled(
             "Description",
             Style::default().fg(Color::DarkGray),
@@ -407,10 +403,18 @@ fn render_task_card(task: &Task, is_selected: bool, area: Rect, frame: &mut Fram
                 inner.width as usize,
             ),
         )),
-        labelled_card_line("Last run", &last_run, inner.width),
-        labelled_card_line("Outcome", last_run_outcome(task), inner.width),
-        labelled_card_line("Next", &next, inner.width),
-    ];
+    ]);
+    if !building {
+        let last_run = task
+            .last_run_at
+            .map(format_time)
+            .unwrap_or_else(|| "—".into());
+        lines.extend([
+            labelled_card_line("Last run", &last_run, inner.width),
+            labelled_card_line("Outcome", last_run_outcome(task), inner.width),
+            labelled_card_line("Next", &next_evaluation(task), inner.width),
+        ]);
+    }
     // WI 0116 §6b: one more labelled row when the daemon has no value for one
     // of this task's `env()` names, and no row at all otherwise.
     //
@@ -427,6 +431,40 @@ fn render_task_card(task: &Task, is_selected: bool, area: Rect, frame: &mut Fram
         ));
     }
     frame.render_widget(Paragraph::new(lines), inner);
+}
+
+pub(super) fn task_build_lines(task: &Task, width: u16) -> Option<Vec<Line<'static>>> {
+    (task.last_run_status == Some(RunStatus::Running)
+        && task.last_run_phase == Some(RunPhase::Building))
+    .then(|| build_lines(task.last_run_at, task.building_image.as_deref(), width))
+}
+
+/// Elapsed time is for the run, including any earlier images in its pool.
+pub(super) fn build_heading(start: Option<chrono::DateTime<chrono::Utc>>) -> Line<'static> {
+    let mut heading = "Building images".to_string();
+    if let Some(start) = start {
+        let secs = (chrono::Utc::now() - start).num_seconds().max(0);
+        heading.push_str(&format!(" · run {}:{:02}", secs / 60, secs % 60));
+    }
+    Line::styled(
+        heading,
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+pub(super) fn build_lines(
+    start: Option<chrono::DateTime<chrono::Utc>>,
+    image: Option<&str>,
+    width: u16,
+) -> Vec<Line<'static>> {
+    let image = image.map(crate::frontend::render_helpers::terminal_safe_line);
+    vec![
+        build_heading(start),
+        labelled_card_line("Image", image.as_deref().unwrap_or("preparing…"), width),
+        Line::from("Tab opens when leader starts"),
+    ]
 }
 
 /// One `label: value` card body line: the label in grey, the value in the

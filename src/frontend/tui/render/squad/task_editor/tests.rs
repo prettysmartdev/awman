@@ -42,6 +42,40 @@ fn the_overview_names_every_section_and_its_changes() {
 }
 
 #[test]
+fn new_task_overview_tracks_missing_inputs_before_review() {
+    let mut editor = SquadTaskEditor::new(new_view());
+    let text = screen(&editor, 120, 36);
+    assert!(
+        text.contains("Missing name, description  [required]"),
+        "{text}"
+    );
+    assert_eq!(text.matches("[optional]").count(), 4, "{text}");
+    assert!(screen(&editor, 44, 20).contains("[required]"));
+
+    go(&mut editor, TaskEditorSection::Details, Row::Name);
+    press(&mut editor, KeyCode::Enter);
+    type_text(&mut editor, "nightly");
+    press(&mut editor, KeyCode::Enter);
+    press(&mut editor, KeyCode::Esc);
+    let text = screen(&editor, 120, 36);
+    assert!(text.contains("Missing description  [required]"), "{text}");
+
+    editor.draft.description = Change::Set("Check the build".into());
+    let text = screen(&editor, 120, 36);
+    assert!(
+        !text.contains("[required]") && !text.contains("ready to save"),
+        "{text}"
+    );
+    editor.draft.interval = Change::Set(String::new());
+    editor.draft.description = Change::Set("  \n".into());
+    let text = screen(&editor, 120, 36);
+    assert!(
+        text.contains("Missing description, interval  [required]"),
+        "{text}"
+    );
+}
+
+#[test]
 fn an_override_shows_apart_from_its_inherited_value() {
     let mut editor = SquadTaskEditor::new(existing_view());
     go(&mut editor, TaskEditorSection::Agents, Row::Agent);

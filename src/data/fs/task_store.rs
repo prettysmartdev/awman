@@ -102,6 +102,9 @@ pub struct Task {
     /// ever set while that status is [`RunStatus::Running`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_phase: Option<RunPhase>,
+    /// Image tag reported by the latest run during image preparation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub building_image: Option<String>,
     /// Declared `env(NAME)` values the squad daemon has no value for (WI 0116).
     ///
     /// Derived, never stored — exactly like [`last_run_status`](Self::last_run_status),
@@ -354,6 +357,9 @@ pub struct Run {
     /// (WI 0105). `None` for every finished run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<RunPhase>,
+    /// The last image build started during this preparation, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub building_image: Option<String>,
     /// Why this run used an out-of-date image: a refresh failed and the
     /// previously installed one was kept (WI 0105). Several kept images are
     /// one per line. Kept after the run finishes.
@@ -515,6 +521,7 @@ impl TaskStore {
         // WI 0105: the in-flight phase of a running run, and the stale-image
         // warning a run keeps. `NULL` for every row written before them.
         Self::add_column_if_missing(conn, "squad_runs", "phase", "TEXT")?;
+        Self::add_column_if_missing(conn, "squad_runs", "building_image", "TEXT")?;
         Self::add_column_if_missing(conn, "squad_runs", "image_warning", "TEXT")?;
         Self::add_column_if_missing(conn, "squad_tasks", "definition_save_id", "TEXT")?;
         conn.execute_batch(
@@ -638,6 +645,9 @@ impl TaskStore {
                           ORDER BY r.started_at DESC LIMIT 1), prerequisites,
                         (SELECT r.phase FROM squad_runs r
                           WHERE r.task_id = squad_tasks.id
+                          ORDER BY r.started_at DESC LIMIT 1),
+                        (SELECT r.building_image FROM squad_runs r
+                          WHERE r.task_id = squad_tasks.id
                           ORDER BY r.started_at DESC LIMIT 1)
                  FROM squad_tasks WHERE {column} = ?1"),
                 [value],
@@ -659,6 +669,9 @@ impl TaskStore {
                       WHERE r.task_id = squad_tasks.id
                       ORDER BY r.started_at DESC LIMIT 1), prerequisites,
                     (SELECT r.phase FROM squad_runs r
+                      WHERE r.task_id = squad_tasks.id
+                      ORDER BY r.started_at DESC LIMIT 1),
+                    (SELECT r.building_image FROM squad_runs r
                       WHERE r.task_id = squad_tasks.id
                       ORDER BY r.started_at DESC LIMIT 1)
              FROM squad_tasks ORDER BY created_at ASC",
@@ -937,6 +950,9 @@ impl TaskStore {
                       ORDER BY r2.started_at DESC LIMIT 1), c.prerequisites,
                     (SELECT r2.phase FROM squad_runs r2
                       WHERE r2.task_id = c.id
+                      ORDER BY r2.started_at DESC LIMIT 1),
+                    (SELECT r2.building_image FROM squad_runs r2
+                      WHERE r2.task_id = c.id
                       ORDER BY r2.started_at DESC LIMIT 1)
              FROM squad_tasks c
              WHERE c.status = 'active'
@@ -1020,7 +1036,7 @@ impl TaskStore {
             "UPDATE squad_runs
              SET status = ?1, workflow_path = COALESCE(?2, workflow_path),
                  workflow_state_path = COALESCE(?3, workflow_state_path), error = ?4,
-                 finished_at = ?5, reason = ?6, phase = NULL
+                 finished_at = ?5, reason = ?6, phase = NULL, building_image = NULL
              WHERE id = ?7 AND status = 'running'",
             params![
                 status.as_db(),
@@ -1064,20 +1080,20 @@ impl TaskStore {
         Ok(())
     }
 
-    /// Enter (`Some`) or leave (`None`) a phase of a running run.
+    /// Publish the image and phase together. Clear both when preparation ends.
     ///
     /// Only a row that is still `running` is touched, so a late report can
     /// never put a phase back on a finished run. Returns whether a row
     /// changed.
-    pub fn set_run_phase(
+    pub fn set_building_image(
         &self,
         run_id: &RunId,
-        phase: Option<RunPhase>,
+        image: Option<&str>,
     ) -> Result<bool, DataError> {
         let conn = self.lock();
         Ok(conn.execute(
-            "UPDATE squad_runs SET phase = ?1 WHERE id = ?2 AND status = 'running'",
-            params![phase.map(RunPhase::as_db), run_id.as_str()],
+            "UPDATE squad_runs SET phase = ?1, building_image = ?2 WHERE id = ?3 AND status = 'running'",
+            params![image.map(|_| RunPhase::Building.as_db()), image, run_id.as_str()],
         )? > 0)
     }
 
@@ -1105,7 +1121,7 @@ impl TaskStore {
         let mut stmt = conn.prepare(
             "SELECT r.id, r.task_id, r.status, r.workflow_path, r.workflow_state_path,
                     r.session_id, r.started_at, r.finished_at, r.error, r.unmet_env, r.reason,
-                    r.phase, r.image_warning
+                    r.phase, r.image_warning, r.building_image
              FROM squad_runs r
              JOIN squad_tasks c ON c.id = r.task_id
              WHERE c.name = ?1
@@ -1142,7 +1158,7 @@ impl TaskStore {
         let raw = conn
             .query_row(
                 "SELECT id, task_id, status, workflow_path, workflow_state_path, session_id, started_at,
-                        finished_at, error, unmet_env, reason, phase, image_warning
+                        finished_at, error, unmet_env, reason, phase, image_warning, building_image
                  FROM squad_runs WHERE task_id = ?1 AND status = 'running'
                  ORDER BY started_at DESC LIMIT 1",
                 [task_id],
@@ -1156,7 +1172,7 @@ impl TaskStore {
         let conn = self.lock();
         Ok(conn.execute(
             "UPDATE squad_runs
-             SET status = 'interrupted', finished_at = ?1, phase = NULL,
+             SET status = 'interrupted', finished_at = ?1, phase = NULL, building_image = NULL,
                  error = 'daemon restarted while this run was in flight'
              WHERE status = 'running'",
             [timestamp(now)],
@@ -1184,6 +1200,7 @@ struct RawTask {
     trigger_requested_at: Option<String>,
     last_run_status: Option<String>,
     last_run_phase: Option<String>,
+    building_image: Option<String>,
 }
 
 fn task_from_row(row: &Row<'_>) -> rusqlite::Result<RawTask> {
@@ -1206,6 +1223,7 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<RawTask> {
         trigger_requested_at: row.get(14)?,
         last_run_status: row.get(15)?,
         last_run_phase: row.get(17)?,
+        building_image: row.get(18)?,
     })
 }
 
@@ -1243,6 +1261,7 @@ fn task_from_raw(raw: RawTask) -> Result<Task, DataError> {
             .map(RunStatus::from_db)
             .transpose()?,
         last_run_phase: RunPhase::from_db(raw.last_run_phase.as_deref()),
+        building_image: raw.building_image,
         // Derived by the daemon's gateway, never by the store: there is no
         // column behind it and there deliberately is not one.
         unmet_env: Vec::new(),
@@ -1272,6 +1291,7 @@ struct RawRun {
     reason: Option<String>,
     phase: Option<String>,
     image_warning: Option<String>,
+    building_image: Option<String>,
 }
 
 fn run_from_row(row: &Row<'_>) -> rusqlite::Result<RawRun> {
@@ -1289,6 +1309,7 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<RawRun> {
         reason: row.get(10)?,
         phase: row.get(11)?,
         image_warning: row.get(12)?,
+        building_image: row.get(13)?,
     })
 }
 
@@ -1307,6 +1328,7 @@ fn run_from_raw(raw: RawRun) -> Result<Run, DataError> {
         unmet_env: decode_names(raw.unmet_env.as_deref())?,
         phase: RunPhase::from_db(raw.phase.as_deref()),
         image_warning: raw.image_warning,
+        building_image: raw.building_image,
     })
 }
 

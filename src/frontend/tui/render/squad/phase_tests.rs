@@ -43,6 +43,7 @@ fn task(status: Option<RunStatus>, phase: Option<RunPhase>) -> Task {
         trigger_requested_at: None,
         last_run_status: status,
         last_run_phase: phase,
+        building_image: None,
         unmet_env: vec![],
     }
 }
@@ -62,6 +63,7 @@ fn run(status: RunStatus, phase: Option<RunPhase>) -> Run {
         unmet_env: vec![],
         phase,
         image_warning: None,
+        building_image: None,
     }
 }
 
@@ -200,9 +202,13 @@ fn building_ranks_where_running_does() {
 
 #[test]
 fn the_card_and_detail_show_building_then_running_then_the_outcome() {
-    let building = task(Some(RunStatus::Running), Some(RunPhase::Building));
-    assert!(card(&building).contains("Outcome: building"));
-    assert!(detail(&building).contains("Last run: building"));
+    let mut building = task(Some(RunStatus::Running), Some(RunPhase::Building));
+    building.building_image = Some("squad-alpha-agent".into());
+    for text in [card(&building), detail(&building)] {
+        assert!(text.contains("Building images · run "), "{text}");
+        assert!(text.contains("squad-alpha-agent"), "{text}");
+        assert!(text.contains("Tab opens when leader starts"), "{text}");
+    }
 
     let running = task(Some(RunStatus::Running), None);
     assert!(card(&running).contains("Outcome: running"));
@@ -221,9 +227,15 @@ fn the_card_and_detail_show_building_then_running_then_the_outcome() {
 
 #[test]
 fn the_history_row_and_run_detail_follow_the_live_run() {
-    let building = run(RunStatus::Running, Some(RunPhase::Building));
-    assert!(row(&history(vec![building.clone()], None)).contains("building"));
-    assert!(history(vec![building.clone()], Some(building)).contains("Status: building"));
+    let mut building = run(RunStatus::Running, Some(RunPhase::Building));
+    building.building_image = Some("squad-alpha-agent".into());
+    let table = history(vec![building.clone()], None);
+    assert!(row(&table).contains("building"));
+    let detail = history(vec![building.clone()], Some(building));
+    for text in [table, detail] {
+        assert!(text.contains("Building images · run "), "{text}");
+        assert!(text.contains("squad-alpha-agent"), "{text}");
+    }
 
     let running = run(RunStatus::Running, None);
     let drawn = row(&history(vec![running], None));

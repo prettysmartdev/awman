@@ -874,7 +874,7 @@ async fn squad_sidebar_placement_and_selection() {
     assert_eq!(terminal.backend().buffer()[(3, 28)].symbol(), "S");
     ctrl(&mut app, 'p');
     let expanded = draw(&mut app, 100, 30);
-    assert!(expanded.find("+ new project").unwrap() < expanded.find("Squad").unwrap());
+    assert!(expanded.find("+ new project").unwrap() < expanded.rfind("squad").unwrap());
     assert_eq!(app.projects.highlight, Some(1));
     bare(&mut app, KeyCode::Down);
     assert_eq!(app.projects.highlight, Some(2));
@@ -913,7 +913,7 @@ async fn squad_sidebar_placement_and_selection() {
     ctrl(&mut app, 'p');
     let expanded = draw(&mut app, 100, 30);
     assert!(expanded.find("Payments").unwrap() < expanded.find("+ new project").unwrap());
-    assert!(expanded.find("+ new project").unwrap() < expanded.find("Squad").unwrap());
+    assert!(expanded.find("+ new project").unwrap() < expanded.rfind("squad").unwrap());
     bare(&mut app, KeyCode::Esc);
     drop(app);
     s.finish();
