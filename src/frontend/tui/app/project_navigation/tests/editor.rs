@@ -741,7 +741,7 @@ async fn removing_the_chosen_primary_leaves_no_primary_until_one_is_chosen() {
     // Choose the middle new repository, then remove the first new one: the
     // choice follows the same entry.
     editor.draft.metadata.primary = CandidatePrimary::Index(first_new + 1);
-    editor.details_cursor = 1 + first_new;
+    editor.details.cursor = 1 + first_new;
     bare(&mut app, KeyCode::Char('r'));
     let editor = app.projects.editor.as_mut().unwrap();
     assert_eq!(
@@ -749,7 +749,7 @@ async fn removing_the_chosen_primary_leaves_no_primary_until_one_is_chosen() {
         CandidatePrimary::Index(first_new)
     );
     // Removing the chosen one leaves no primary.
-    editor.details_cursor = 1 + first_new;
+    editor.details.cursor = 1 + first_new;
     bare(&mut app, KeyCode::Char('r'));
     let editor = app.projects.editor.as_ref().unwrap();
     assert_eq!(editor.draft.metadata.primary, CandidatePrimary::Unselected);
@@ -983,13 +983,13 @@ async fn details_keep_rows_stable_and_scroll_focus_with_visible_edit_controls() 
     draw(&mut app, 120, 40);
     bare(&mut app, KeyCode::PageDown);
     let scrolled = draw(&mut app, 120, 40);
-    let offset = app.projects.editor.as_ref().unwrap().details_offset.get();
+    let offset = app.projects.editor.as_ref().unwrap().details.offset.get();
     assert!(offset > 0);
     assert!(scrolled.contains("repository-9"), "{scrolled}");
     bare(&mut app, KeyCode::Up);
     draw(&mut app, 120, 40);
     assert_eq!(
-        app.projects.editor.as_ref().unwrap().details_offset.get(),
+        app.projects.editor.as_ref().unwrap().details.offset.get(),
         offset
     );
     bare(&mut app, KeyCode::Enter);
@@ -1005,7 +1005,7 @@ async fn details_keep_rows_stable_and_scroll_focus_with_visible_edit_controls() 
     bare(&mut app, KeyCode::Home);
     draw(&mut app, 120, 40);
     assert_eq!(
-        app.projects.editor.as_ref().unwrap().details_offset.get(),
+        app.projects.editor.as_ref().unwrap().details.offset.get(),
         0
     );
     bare(&mut app, KeyCode::Enter);

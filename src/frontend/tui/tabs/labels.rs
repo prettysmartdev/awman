@@ -96,12 +96,19 @@ impl Tab {
     }
 
     /// Build a workflow step suffix like "implement (2/5)" for the tab label.
-    /// Returns empty string when no workflow is active or has no steps.
+    /// Before the workflow exists, a live sequential agent can already have
+    /// a role (the dynamic leader or a repair attempt).
     fn workflow_step_suffix(&self) -> String {
         let guard = self.shared.workflow.snapshot().view;
         let view = match guard.as_ref() {
             Some(v) if !v.steps.is_empty() => v,
-            _ => return String::new(),
+            _ => {
+                return self
+                    .focused_slot()
+                    .filter(|slot| slot.step_name.is_empty() && slot.stuck_rx.is_some())
+                    .and_then(|slot| slot.launch.facts.step.clone())
+                    .unwrap_or_default();
+            }
         };
         let total = view.steps.len();
         let done_count = view

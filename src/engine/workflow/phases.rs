@@ -1053,19 +1053,9 @@ impl WorkflowEngine {
             last_report: None,
             tracker: exec.program_status_tracker(),
         };
-        // Stuck detection only matters under yolo; without it the receiver
-        // stays `None` and that branch never fires.
-        let mut stuck_rx = if self.yolo {
-            // Subscribe before exposing the sender to the frontend. It may
-            // send a stuck event as soon as attach_engine returns.
-            let rx = exec.subscribe_stuck();
-            // Same tab-colouring hookup a main step's container gets.
-            self.frontend
-                .attach_engine(EngineHandles::stuck(exec.stuck_sender()));
-            Some(rx)
-        } else {
-            None
-        };
+        // The window always follows this attempt. Only yolo acts on its events.
+        let events = frontend::watch_sequential_agent(self.frontend.as_mut(), &exec);
+        let mut stuck_rx = self.yolo.then_some(events);
 
         let (wait_tx, mut wait_rx) =
             tokio::sync::oneshot::channel::<Result<AgentExitInfo, EngineError>>();

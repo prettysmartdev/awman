@@ -309,7 +309,11 @@ impl LocalTaskEvaluator {
     /// repository that has been deleted, moved, or de-initialised since the
     /// task was created fails loudly here rather than silently degrading into
     /// a direct mount of a path that is no longer a repository.
-    fn open_session(&self, task: &Task) -> Result<Session, CommandError> {
+    fn open_session(
+        &self,
+        task: &Task,
+        task_config: &crate::data::config::ConfigFile,
+    ) -> Result<Session, CommandError> {
         if !task.repo_scope.is_dir() {
             return Err(CommandError::Other(format!(
                 "task {:?} is bound to {}, which no longer exists or is not a directory",
@@ -321,14 +325,8 @@ impl LocalTaskEvaluator {
             .open_session(&self.engines, Some(self.env.clone()))?;
         // The task's own config file is a config layer for everything this
         // session runs; env and `--set` still sit above it.
-        let task_file = crate::data::fs::SquadPaths::from_env(&self.env)
-            .and_then(|paths| paths.task_config_file(&task.name))
-            .and_then(|path| {
-                crate::data::config::ConfigFile::load(&path, crate::data::config::FileKind::Task)
-            })
-            .map_err(CommandError::Data)?;
         session
-            .set_task_config(task_file)
+            .set_task_config(task_config.clone())
             .map_err(CommandError::Data)?;
         Ok(session)
     }
@@ -555,7 +553,7 @@ impl LocalTaskEvaluator {
 
         let task = &request.task;
         crate::engine::container::naming::validate_task_slug(&task.name)?;
-        let seed = self.open_session(task)?;
+        let seed = self.open_session(task, &request.task_config)?;
         let job = super::project::load(&self.env, &task.id)?;
         let admitted = job
             .as_ref()

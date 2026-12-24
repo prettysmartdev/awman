@@ -266,7 +266,7 @@ awman squad add --name issue-triage --description "…" \
   --agent-models 'codex=gpt-5'
 ```
 
-…or answer the questions in the interactive interview, which asks:
+…or answer the questions in the command-line interview, which asks:
 
 1. **Whether to use the global squad settings** — only when the global config defines squad agents and models.
    Answering yes writes no task config and the task inherits those
@@ -274,7 +274,8 @@ awman squad add --name issue-triage --description "…" \
 2. **Extra models for the leader agent** — one at a time, blank to finish.
 3. **Extra agents this task may use**, each followed by its own models.
 
-Answering "no more" to everything writes no file at all.
+Answering "no more" to everything writes no file at all. In the TUI, use
+the **Leader and agent pool** section of the task editor to make these choices.
 
 A key the task file sets wins for that task. The agents, models and leader
 it omits come from the `.awman/config.json` of the repository or directory the
@@ -424,30 +425,46 @@ pressing **n** to create a task, **e** to edit one, **t** to trigger one,
 **p**/**r** to pause/resume, and **d** to remove all dispatch through the same
 commands the CLI uses, just from the dashboard instead of a terminal prompt.
 
-Task creation is an all-or-nothing interview. The description uses a large
-multiline editor with the prompt:
+The TUI opens a sectioned task editor. Use **n** on the dashboard or
+**Ctrl-T** on any Squad tab for a new task; use **e** on a card or in its
+detail view to edit one. You can also enter `squad add --interview` or
+`squad edit <task> --interview` in an ordinary directory tab's command box.
+The command-line `--interview` still asks its questions in sequence.
 
-> Describe the new squad task including its triggering conditions and how
-> squad should handle the task each time it is triggered
+Choose sections in any order and revisit them to change task details,
+workspace, leader and agent pool, overlays, or workflow prerequisites. For a
+new task, choose the default durable workspace or an existing custom folder or
+repository. Review shows the workspace and mount scope that will be captured;
+a parent directory or a path that is not a Git repository root requires
+confirmation before saving. If you change the path, review the new choice and
+confirm it as needed.
 
-After the description and interval, choose **Default Task Workspace** or
-**Custom Folder / Repo**. The custom choice asks for an existing path; a path
-that is not the root of a Git repository produces a warning and offers
-**keep this path** or **choose a different path**. You can then add overlays
-one at a time using the same syntax as other awman commands; submit a blank
-overlay entry when finished. Last come the agent and model questions described
-in [Choosing a task's agents and models](#choosing-a-tasks-agents-and-models).
-Submitting an empty box is an answer — it keeps the documented default, or ends
-a list — but pressing **Esc** dismisses the interview entirely, and nothing is
-saved.
+For an existing task, name, workspace and mount scope are read-only: they
+identify the task and fix its workspace and isolation at creation. Create a
+new task to choose different values. The editor shows task-specific leader
+agent, model and pool values separately from inherited values. Leave a field
+alone to keep it, enter a value to override it, or select it and press **u**
+to clear the override and use the inherited value. The agent pool is inherited
+as a whole or set as the task's own list; an empty task pool returns to the
+inherited pool. For a new task the displayed defaults are daemon-wide. A
+custom repository workspace can supply its own inherited settings. Task
+overlays can be added, edited, removed and reordered;
+overlays added for every run are shown separately and are read-only.
 
-Pressing **e** on a task runs the same interview against that task, with every
-box prefilled with what the task currently carries. Leaving a box untouched
-changes nothing; clearing the agent or model box drops the task's own value so it
-falls back to the squad defaults. Overlays and the agent pool are offered as
-replace-or-keep, since a list has no meaningful "edit in place" prompt. An
-interview you walk through without changing anything is refused as an empty edit
-rather than silently rewriting the task with its own values.
+Review the draft before saving. Problems, refused saves and connection errors
+leave the draft available to correct or retry. If the task definition changed
+elsewhere, the editor keeps your draft and prevents a silent overwrite. Press
+**r** to review your draft against the latest definition before saving. If the
+task was deleted, it cannot be saved or recreated from that editor. Pause,
+resume, trigger and run activity alone do not cause an edit conflict. If a
+save's result is unknown, the editor checks its outcome; press **r** to check
+again when offered. If the creation command itself ends before the outcome
+is known, the draft is kept for reference. Check the dashboard for the task
+before creating another one. A saved edit applies to future runs; a run already in
+progress continues with its original settings.
+
+See [Creating and editing Squad tasks](02-using-the-tui.md#creating-and-editing-squad-tasks)
+for navigation, review, save and discard keys.
 
 ---
 
@@ -760,7 +777,7 @@ Quitting awman never stops a task: the daemon keeps running, and so do its runs.
 ### Starting a task
 
 **Ctrl-T** on any Squad tab starts a new task, exactly like **n** on the dashboard. The
-interview runs in the dashboard, which takes focus. Outside Squad, **Ctrl-T**
+editor opens in the dashboard, which takes focus. Outside Squad, **Ctrl-T**
 still opens the New Tab dialog, which no longer has a route to Squad.
 
 ### If the daemon goes away
@@ -825,7 +842,7 @@ focus to that tab's own command box.
 | **Enter** | Open a detail modal for the selected task — description, workspace, mount scope, interval, overlays, agent/model, unmet `env()` values, and timestamps |
 | **h** | Open the [run history](#run-history) for the selected task |
 | **n** | Create a new task (**Ctrl-T** does the same from any Squad tab) |
-| **e** | Edit the selected task (the creation interview, prefilled) |
+| **e** | Edit the selected task in the sectioned editor |
 | **t** | Trigger the selected task — evaluate it on the next tick, ignoring its schedule (asks for confirmation first) |
 | **c** | [Cancel](#canceling-a-run-in-progress) the selected task's run in progress (asks for confirmation first) |
 | **p** | Pause the selected task (asks for confirmation first) |

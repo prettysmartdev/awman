@@ -45,9 +45,13 @@ struct Runtime {
     scheduled_verdict: Option<bool>,
     resident: Mutex<Option<std::sync::Weak<awman::command::instance::host::EngineInstanceHost>>>,
     parity_release: Mutex<Option<PathBuf>>,
+    repair_first: bool,
     container: Arc<awman::engine::container::ContainerRuntime>,
 }
 impl AgentRuntimeEngine for Runtime {
+    fn runtime_kind(&self) -> Option<awman::data::config::runtime::RuntimeKind> {
+        self.container.runtime_kind()
+    }
     fn protected_git_view(&self) -> bool {
         true
     }
@@ -232,6 +236,10 @@ impl AgentRuntimeEngine for Runtime {
             if let Some((path, verdict)) = &*self.verdict_file.lock().unwrap() {
                 std::fs::write(path, verdict).unwrap();
             }
+        }
+        if launches.is_empty() && self.repair_first {
+            std::fs::write(context.host_path.join("workflow.toml"), "invalid = [").unwrap();
+        } else if launches.len() == usize::from(self.repair_first) {
             assert!(prompt.contains("Dynamic workflow planning"), "{prompt}");
             assert!(prompt.contains("Work item: #7"), "{prompt}");
             std::fs::write(context.host_path.join("workflow.toml"), "title = 'Context regression'\nagent = 'claude'\n[[steps]]\nname = 'read-notes'\nprompt = 'Read leader notes'\n").unwrap();
@@ -281,6 +289,7 @@ fn engines(
     s: &TestSandbox,
     session: &Session,
     scheduled_verdict: Option<bool>,
+    repair_first: bool,
 ) -> (Engines, Arc<Runtime>) {
     let env = session.env().clone();
     let container = awman::engine::container::ContainerRuntime::docker_handle(env.clone());
@@ -290,6 +299,7 @@ fn engines(
         scheduled_verdict,
         resident: Mutex::default(),
         parity_release: Mutex::default(),
+        repair_first,
         container: container.clone(),
     });
     let auth = AuthPathResolver::at_home(s.home());
@@ -348,26 +358,37 @@ fn workflow_flags(reference: &str, dynamic: bool) -> ExecWorkflowCommandFlags {
 
 #[test]
 fn dynamic_leader_and_generated_steps_share_context_and_instructions() {
+    run_scenario(|| {
+        dynamic_context_scenario(
+            "command::workflow_context::dynamic_leader_and_generated_steps_share_context_and_instructions",
+            None,
+        )
+    });
+}
+
+#[test]
+fn dynamic_leader_repair_and_step_each_attach_their_own_status_feed() {
+    run_scenario(dynamic_window_scenario);
+}
+
+fn run_scenario<F: std::future::Future<Output = ()> + 'static>(scenario: fn() -> F) {
     // Match the API command worker's stack for the full workflow future.
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(dynamic_context_scenario(
-                    "command::workflow_context::dynamic_leader_and_generated_steps_share_context_and_instructions",
-                    None,
-                ));
+                .block_on(scenario());
         })
         .unwrap()
         .join()
         .unwrap();
 }
 
-async fn dynamic_context_scenario(test: &'static str, gate: Option<bool>) {
-    let mut s = crate::support::sandbox(test);
+fn fixture(id: &'static str) -> (TestSandbox, Session) {
+    let mut s = crate::support::sandbox(id);
     let root = s.root().to_path_buf();
     for key in ["TMPDIR", "TEMP", "TMP"] {
         s.env_mut().set(key, &root);
@@ -413,7 +434,12 @@ async fn dynamic_context_scenario(test: &'static str, gate: Option<bool>) {
         branch: "main".into(),
         cloned_path: repo.path().to_path_buf(),
     });
-    let (engines, runtime) = engines(&s, &session, None);
+    (s, session)
+}
+
+async fn dynamic_context_scenario(test: &'static str, gate: Option<bool>) {
+    let (s, session) = fixture(test);
+    let (engines, runtime) = engines(&s, &session, None, false);
     let verdict_path = s.work().join("verdict.json");
     let raw_verdict = match gate {
         Some(proceed) => {
@@ -469,30 +495,22 @@ async fn dynamic_context_scenario(test: &'static str, gate: Option<bool>) {
 
 #[test]
 fn declined_leader_verdict_finishes_without_launching_generated_steps() {
-    std::thread::Builder::new()
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap()
-                .block_on(dynamic_context_scenario(
-                    "command::workflow_context::declined_leader_verdict_finishes_without_launching_generated_steps",
-                    Some(false),
-                ));
-        })
-        .unwrap().join().unwrap();
+    run_scenario(|| {
+        dynamic_context_scenario(
+            "command::workflow_context::declined_leader_verdict_finishes_without_launching_generated_steps",
+            Some(false),
+        )
+    });
 }
 
 #[test]
 fn positive_leader_verdict_continues_with_the_same_context() {
-    std::thread::Builder::new()
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap()
-                .block_on(dynamic_context_scenario(
-                    "command::workflow_context::positive_leader_verdict_continues_with_the_same_context",
-                    Some(true),
-                ));
-        })
-        .unwrap().join().unwrap();
+    run_scenario(|| {
+        dynamic_context_scenario(
+            "command::workflow_context::positive_leader_verdict_continues_with_the_same_context",
+            Some(true),
+        )
+    });
 }
 
 #[test]
@@ -574,7 +592,7 @@ async fn scheduled_verdict_run(test: &'static str, proceed: bool, close: bool) {
         },
     )
     .unwrap();
-    let (engines, runtime) = engines(&s, &session, Some(proceed));
+    let (engines, runtime) = engines(&s, &session, Some(proceed), false);
     let store = Arc::new(TaskStore::open(&s.work().join("tasks.db")).unwrap());
     store.migrate().unwrap();
     let now = chrono::Utc::now();
@@ -718,5 +736,52 @@ async fn scheduled_verdict_run(test: &'static str, proceed: bool, close: bool) {
     drop(scheduler);
     drop(frontends);
     crate::squad::resident::close_store(store);
+    s.finish();
+}
+
+async fn dynamic_window_scenario() {
+    use awman::command::instance::feeds::ContainerSlotEvent;
+    use awman::data::config::runtime::RuntimeKind;
+
+    let (s, session) = fixture("command::workflow_context::dynamic_leader_repair_and_step_each_attach_their_own_status_feed");
+    let (engines, _) = engines(&s, &session, None, true);
+    let h =
+        super::launch_metadata::Harness::new("exec workflow --dynamic --work-item 7 --headless");
+    let outcome = ExecWorkflowCommand::new(workflow_flags("7", true), engines, session)
+        .run_with_frontend(Box::new(h.frontend))
+        .await
+        .unwrap();
+    assert_eq!(outcome.exit_code, Some(0));
+    let mut launches = Vec::new();
+    let mut attached = Vec::new();
+    for event in h.feeds.container.events.lock().unwrap().drain(..) {
+        match event {
+            ContainerSlotEvent::LaunchDescribed { launch }
+            | ContainerSlotEvent::SequentialLaunched { launch, .. } => {
+                assert_eq!(launch.facts.subject.label(), Some("claude"));
+                assert_eq!(launch.facts.runtime, Some(RuntimeKind::Docker));
+                launches.push((launch.launch_id, launch.facts.step.unwrap()));
+            }
+            ContainerSlotEvent::EngineAttached {
+                launch_id,
+                stuck: Some(_),
+                ..
+            } => attached.push(launch_id),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        launches
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["leader", "leader-repair-1", "read-notes"]
+    );
+    assert_eq!(
+        attached,
+        launches.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+    );
+    assert_ne!(attached[0], attached[1]);
+    assert_ne!(attached[1], attached[2]);
     s.finish();
 }

@@ -13,6 +13,7 @@
 //! the dashboard and their keys); nothing here runs, renders or controls a
 //! workflow.
 
+use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,11 +21,14 @@ use std::time::{Duration, Instant};
 use crate::command::commands::squad::gateway::TaskGateway;
 use crate::command::commands::squad::supervisor::{SquadStartError, SquadStartupResult};
 use crate::command::instance::backend::{BackendEvent, BackendLoss, InstanceBackend};
+use crate::data::dialog::{DialogRequest, DialogResponse};
 use crate::data::frontend_protocol::TabKindWire;
 use crate::data::ids::TabId;
 use crate::data::instance_snapshot::{SquadEntry, SquadEntryStatus};
 use crate::data::session::{Session, SessionId};
+use crate::data::squad_task_editor::{TaskEditorAction, TaskEditorTarget, TaskEditorView};
 use crate::frontend::tui::app::{App, Focus};
+use crate::frontend::tui::dialogs::squad_task_editor::{EditorEvent, Link, SquadTaskEditor};
 use crate::frontend::tui::dialogs::Dialog;
 use crate::frontend::tui::squad_state::SquadTabState;
 use crate::frontend::tui::tabs::{Tab, TabHost};
@@ -81,7 +85,7 @@ pub struct SquadProject {
     pub dashboard: SquadTabState,
     /// The dashboard tab's session, once the tab exists.
     pub dashboard_session: Option<SessionId>,
-    /// Local command session for dashboard interviews when the ordinary instance is remote.
+    /// Local command session for the dashboard's task editor when the ordinary instance is remote.
     dashboard_backend: Option<Arc<dyn InstanceBackend>>,
     last_session: Option<SessionId>,
     previous_project_session: Option<SessionId>,
@@ -99,6 +103,11 @@ pub struct SquadProject {
     content_revision: Option<u64>,
     dashboard_was_active: bool,
     action_results: Vec<Receiver<Result<String, crate::command::error::CommandError>>>,
+    /// Open task editors by the tab whose command drives them: the dashboard
+    /// for `n`, `e` and Ctrl-T, or the tab whose command box named one. Kept
+    /// here so a draft survives every round trip to its command and the
+    /// dialogs that command raises in between.
+    task_editors: HashMap<SessionId, SquadTaskEditor>,
 }
 
 impl Default for SquadProject {
@@ -120,6 +129,7 @@ impl Default for SquadProject {
             content_revision: None,
             dashboard_was_active: false,
             action_results: Vec::new(),
+            task_editors: HashMap::new(),
         }
     }
 }
@@ -193,7 +203,7 @@ impl App {
 
     /// The active tab is the dashboard showing its task grid: the command
     /// box is inactive and the grid holds focus. A command running in the
-    /// dashboard (a task interview) keeps the grid; a viewer or container
+    /// dashboard (the task editor) keeps the grid; a viewer or container
     /// window there shows the ordinary tab view instead.
     pub fn dashboard_active(&self) -> bool {
         let tab = self.active_tab();
@@ -386,6 +396,7 @@ impl App {
                 self.outside_projects(tab)
                     && (tab.stuck
                         || self.pending_dialog_requests.contains_key(&tab.session_id)
+                        || self.squad.task_editors.contains_key(&tab.session_id)
                         || (*index == self.active_tab && self.command_dialog_active))
             })
             .count() as u32;
@@ -573,7 +584,189 @@ impl App {
             return;
         };
         self.active_tab = index;
-        self.spawn_command(parsed);
+        // An open editor holds a draft; show it rather than replace it.
+        if self.task_editor().is_none() {
+            self.spawn_command(parsed);
+        }
+    }
+
+    // ── Task editor ──────────────────────────────────────────────────────
+
+    /// The task editor open in the active tab.
+    pub fn task_editor(&self) -> Option<&SquadTaskEditor> {
+        self.squad.task_editors.get(&self.active_tab().session_id)
+    }
+
+    /// Keep the active draft accessible before the TUI acknowledges loss of
+    /// its primary engine. The editor's own command has its own lifecycle.
+    pub(crate) fn keep_task_editor_on_engine_loss(&mut self, reason: &str) -> bool {
+        let session = self.active_tab().session_id;
+        let Some(editor) = self.squad.task_editors.get_mut(&session) else {
+            return false;
+        };
+        if !editor.has_unsaved() {
+            return false;
+        }
+        editor.notice = Some(format!(
+            "The awman engine is unavailable ({}). Your draft is kept.",
+            crate::frontend::render_helpers::terminal_safe_line(reason)
+        ));
+        self.needs_redraw = true;
+        true
+    }
+
+    /// The command in the active tab sent the editor's next view.
+    pub(crate) fn show_task_editor(&mut self, view: TaskEditorView) {
+        // A view left behind by a command that already ended has nobody to
+        // answer; `tick_task_editors` reports the loss instead.
+        if self.active_tab().command_result_rx.is_none() {
+            return;
+        }
+        let session = self.active_tab().session_id;
+        if let Some(editor) = self.squad.task_editors.get_mut(&session) {
+            // The initial view has no focus. Every reply to an editor action
+            // in flight does, since preview and prerequisite decisions carry
+            // focus, and saving requires a preview. A new opening view here
+            // belongs to a replacement command, not the outstanding answer.
+            if view.focus.is_none() && editor.awaiting_view() {
+                editor.lose("the editor command was replaced");
+            }
+            if editor.has_unsaved()
+                && (editor.baseline.target != view.baseline.target || editor.lost_create_save())
+            {
+                if !matches!(editor.link, Link::Lost(_)) {
+                    editor.lose("another task editor was opened in this tab");
+                }
+                self.pending_dialog_requests
+                    .insert(session, DialogRequest::SquadTaskEditor(Box::new(view)));
+                self.needs_redraw = true;
+                return;
+            }
+        }
+        match self.squad.task_editors.get_mut(&session) {
+            Some(editor)
+                if editor.baseline.target == view.baseline.target && !editor.lost_create_save() =>
+            {
+                editor.apply_view(view)
+            }
+            _ => {
+                self.squad
+                    .task_editors
+                    .insert(session, SquadTaskEditor::new(view));
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Another frontend answered the command that drives this tab's editor.
+    pub(crate) fn task_editor_answered_elsewhere(&mut self, session: SessionId) {
+        if let Some(editor) = self.squad.task_editors.get_mut(&session) {
+            editor.answered_elsewhere();
+        }
+    }
+
+    pub(crate) fn paste_task_editor(&mut self, text: &str) {
+        if self.active_dialog.is_some() || self.project_modal() || self.projects.highlight.is_some()
+        {
+            return;
+        }
+        let session = self.active_tab().session_id;
+        if let Some(editor) = self.squad.task_editors.get_mut(&session) {
+            editor.paste(text);
+            self.needs_redraw = true;
+        }
+    }
+
+    /// The editor owns every key while it is on screen. The dialogs its
+    /// command raises (the prerequisite questions) and the sidebar come first.
+    pub fn intercept_task_editor_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        if self.active_dialog.is_some() || self.project_modal() || self.projects.highlight.is_some()
+        {
+            return false;
+        }
+        let session = self.active_tab().session_id;
+        let Some(editor) = self.squad.task_editors.get_mut(&session) else {
+            return false;
+        };
+        self.needs_redraw = true;
+        match editor.key(key) {
+            EditorEvent::None => {}
+            EditorEvent::Answer(action) => {
+                self.send_dialog_response(DialogResponse::SquadTaskEditor(action))
+            }
+            EditorEvent::Close => {
+                // Without a live command there is nobody to tell.
+                let live = editor.link == Link::Live;
+                self.squad.task_editors.remove(&session);
+                if live {
+                    self.send_dialog_response(DialogResponse::SquadTaskEditor(
+                        TaskEditorAction::Close,
+                    ));
+                }
+            }
+            EditorEvent::Interrupt => self.active_tab().shared.command_cancel.cancel(),
+            EditorEvent::Reopen => {
+                use crate::command::dispatch::FrontendAction;
+                let parsed = match &editor.baseline.target {
+                    TaskEditorTarget::New => self
+                        .catalogue
+                        .action_input(FrontendAction::NewSquadTask, None),
+                    TaskEditorTarget::Existing { task_id } => self
+                        .catalogue
+                        .action_input(FrontendAction::EditSquadTask, Some(task_id.as_str())),
+                };
+                self.pending_dialog_requests.remove(&session);
+                self.spawn_command(parsed);
+                if self.active_tab().command_result_rx.is_none() {
+                    let reason = self.status_bar.text.clone();
+                    if let Some(editor) = self.squad.task_editors.get_mut(&session) {
+                        editor.lose(&reason);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Close an editor whose command saved the task, and keep one whose
+    /// command ended any other way, with its draft and the reason.
+    pub(crate) fn tick_task_editors(&mut self) {
+        use crate::frontend::tui::tabs::ExecutionPhase;
+        if self.squad.task_editors.is_empty() {
+            return;
+        }
+        let mut saved = Vec::new();
+        self.squad.task_editors.retain(|session, editor| {
+            let Some(tab) = self.tabs.iter().find(|tab| tab.session_id == *session) else {
+                return false;
+            };
+            if tab.command_result_rx.is_some() || matches!(editor.link, Link::Lost(_)) {
+                return true;
+            }
+            self.needs_redraw = true;
+            match &tab.execution_phase {
+                // The editor's command succeeds only with a saved task.
+                ExecutionPhase::Done { exit_code: 0, .. } => {
+                    if editor.requested_save() {
+                        saved.push(editor.task_name().to_owned());
+                        return false;
+                    }
+                    // Another frontend can answer a shared command dialog.
+                    // Preserve local edits that never reached that save.
+                    if !editor.has_unsaved() {
+                        return false;
+                    }
+                    editor.command_saved_elsewhere();
+                }
+                ExecutionPhase::Error { message, .. } => editor.lose(message),
+                _ => editor.lose("the command ended"),
+            }
+            true
+        });
+        for name in saved {
+            self.status_bar.notice = Some(format!("Task {name} was saved."));
+            self.squad.dashboard.poll_wake.notify_one();
+        }
     }
 
     // ── Per tick ─────────────────────────────────────────────────────────

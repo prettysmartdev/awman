@@ -19,6 +19,10 @@ pub(super) fn handle_mouse_event_in(
     terminal: (u16, u16),
 ) {
     app.projects.cancel_cycle();
+    // The task editor owns the screen; a click must not leave it by accident.
+    if app.task_editor().is_some() {
+        return;
+    }
     let strip_width = app.project_strip_width(terminal.0);
     if mouse.column < strip_width {
         // A left click on a strip slot selects it, as Enter would.

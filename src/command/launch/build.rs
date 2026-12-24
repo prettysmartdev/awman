@@ -116,8 +116,9 @@ pub(crate) struct BuildRequest {
     pub policy: ResolvedAgentPolicy,
     /// The workflow step that names messages and reports.
     pub step: Option<String>,
-    /// What was launched. Reported only once the instance exists.
-    pub facts: LaunchFacts,
+    /// The visible step or role. A leader has a role but no policy step,
+    /// and a remediation's synthetic step must never name a parallel slot.
+    pub window_step: Option<String>,
     /// Optional caller-supplied container naming and attribution.
     pub identity: Option<ContainerIdentity>,
     /// The invocation's host-settings decisions (WI 0165): the copy policy
@@ -129,16 +130,18 @@ pub(crate) struct BuildRequest {
     pub recovery: RecoveryContext,
 }
 
-/// The facts of an ordinary (non-step) launch of `agent` with `run_opts` on
-/// the active runtime.
+/// Every agent window describes the same options used to build its instance.
 pub(crate) fn launch_facts(
-    engines: &Engines,
     agent: &AgentName,
     run_opts: &AgentRunOptions,
+    runtime: Option<crate::data::config::runtime::RuntimeKind>,
+    window_step: Option<String>,
 ) -> LaunchFacts {
-    LaunchFacts::agent(agent.clone(), run_opts.model.clone())
-        .on_runtime(engines.runtime.runtime_kind())
-        .via(run_opts.launch_mode)
+    let mut facts = LaunchFacts::agent(agent.clone(), run_opts.model.clone())
+        .on_runtime(runtime)
+        .via(run_opts.launch_mode);
+    facts.step = window_step;
+    facts
 }
 
 /// Resolve, report, build, then report what was built.
@@ -206,7 +209,7 @@ where
 /// runs this step again. Admission and preparation are never repeated, and
 /// nothing has been built, so no agent starts and no task is delivered
 /// twice.
-async fn build_unreported<E, C>(
+pub(super) async fn build_unreported<E, C>(
     engines: &Engines,
     request: BuildRequest,
     check: C,
@@ -410,7 +413,12 @@ fn resolve_and_build<E: From<EngineError>>(
         Err(EngineError::HostSettingsBudget(report)) => return Attempt::OverBudget(report),
         Err(error) => return Attempt::Failed(error.into()),
     };
-    let facts = request.facts.clone();
+    let facts = launch_facts(
+        &request.agent,
+        &request.run_opts,
+        engines.runtime.runtime_kind(),
+        request.window_step.clone(),
+    );
     match build_resolved(engines, request, resolved, check, reports) {
         Ok(instance) => Attempt::Built(instance, facts),
         Err(error) => Attempt::Failed(error),

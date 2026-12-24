@@ -162,6 +162,7 @@ fn render(
         DialogRequest::HostSettingsSizes(view) => {
             R::HostSettingsSizes(super::host_settings_recovery::sizes(&view)?)
         }
+        DialogRequest::SquadTaskEditor(_) => R::Dismissed,
         DialogRequest::HostSettingsExclusions(view) => {
             R::HostSettingsExclusions(super::host_settings_recovery::exclusions(&view)?)
         }

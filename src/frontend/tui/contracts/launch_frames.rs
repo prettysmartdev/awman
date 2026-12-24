@@ -855,10 +855,10 @@ async fn a_phase_step_window_is_titled_by_its_step_not_an_agent() {
     s.finish();
 }
 
-/// The production command frontend an attach or run follower drives, over
+/// The production command frontend a workflow or attach drives, over
 /// `feeds`. The returned dialog ends must outlive it.
 #[allow(clippy::type_complexity)]
-fn attach_frontend(
+fn instance_frontend(
     feeds: crate::command::instance::feeds::TabCommandFeeds,
 ) -> (
     crate::command::instance::frontend::InstanceCommandFrontend,
@@ -889,6 +889,61 @@ fn attach_frontend(
     (frontend, (requests_rx, responses))
 }
 
+#[tokio::test]
+async fn leader_and_repair_reports_follow_the_live_window_and_tab() {
+    use crate::command::launch::LaunchReports;
+    use crate::engine::agent_runtime::{AgentFrontend, StuckEvent};
+    use crate::engine::workflow::frontend::{EngineHandles, WorkflowFrontend};
+    let s = TestSandbox::for_test(TestCase::component(
+        "frontend::tui::contracts::launch_frames::leader_and_repair_reports_follow_the_live_window_and_tab",
+    ));
+    let mut app = app(&s);
+    submit(&mut app);
+    let (mut frontend, _dialogs) = instance_frontend(app.active_tab().shared.clone());
+    for (role, state, color, glyph) in [
+        ("leader", ProgramState::Working, Color::Blue, "◐"),
+        ("leader-repair-1", ProgramState::Error, Color::Red, "✗"),
+    ] {
+        frontend.report_launch(agent("planner", Some(RuntimeKind::Docker)).for_step(role));
+        let _io = frontend.take_io();
+        let (tx, _) = tokio::sync::broadcast::channel(4);
+        let tx = std::sync::Arc::new(tx);
+        frontend.attach_engine(EngineHandles::stuck(tx.clone()));
+        // The first report can arrive before the presenter sees the launch.
+        tx.send(StuckEvent::Reported(Some(report(state)))).unwrap();
+        let tab = app.active_tab_mut();
+        tab.drain_container_slot_events();
+        tab.drain_stuck_events();
+        assert_eq!(tabs::tab_color(tab), color);
+        let [max, min] = both(&mut app);
+        assert_eq!((max.color, min.color), (color, color));
+        assert!(max
+            .text
+            .contains(&format!("planner (containerized) — {role}")));
+        assert!(min
+            .text
+            .contains(&format!("planner (containerized) [{role}]")));
+        let screen = draw_rows(&mut app, WIDTH, HEIGHT);
+        assert!(
+            screen
+                .lines()
+                .nth(1)
+                .unwrap()
+                .contains(&format!("{glyph} exec workflow: {role}")),
+            "{screen}"
+        );
+
+        frontend.report_container_exited(0);
+        let tab = app.active_tab_mut();
+        tab.drain_container_slot_events();
+        tab.drain_stuck_events();
+        assert_eq!(tab.tab_subcommand_label(WIDTH, true), "exec workflow");
+        assert!(tab.program_status().is_none());
+    }
+    drop(app);
+    s.finish();
+}
+
 /// What an attach's terminal bridge publishes for its target window.
 fn attach_target() -> LaunchMetadata {
     LaunchMetadata::new(
@@ -916,7 +971,7 @@ async fn an_attach_retires_the_submitted_window_locally_and_in_the_relay() {
     // Local: the tab's own command frontend.
     let mut app = app(&s);
     submit(&mut app);
-    let (mut local, _dialogs) = attach_frontend(app.active_tab().shared.clone());
+    let (mut local, _dialogs) = instance_frontend(app.active_tab().shared.clone());
     local.begin_attach(&TerminalId::new());
     apply(
         &mut app,
@@ -960,7 +1015,7 @@ async fn an_attach_retires_the_submitted_window_locally_and_in_the_relay() {
             io: io(),
         });
     relay.pump(Some(&session));
-    let (mut daemon, _dialogs) = attach_frontend(feeds.clone());
+    let (mut daemon, _dialogs) = instance_frontend(feeds.clone());
     daemon.begin_attach(&TerminalId::new());
     feeds.container.push(ContainerSlotEvent::Launched {
         launch: attach_target(),

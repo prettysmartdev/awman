@@ -193,7 +193,9 @@ A session that uses the [ACP launch mode](03-agent-sessions.md#acp-launch-mode) 
 
 A workflow step's name follows the label: `— implement` in a maximized window, `[implement]` on a minimized bar. A setup or teardown window is titled with its phase and step description instead of an agent name, for example `🔒 [setup] Install dependencies (containerized)`.
 
-Each workflow step, retry and dynamic-workflow leader or repair run gets the title of the agent and runtime it was actually launched with. An attached window (`awman attach`, `awman squad attach`) shows the target's agent (or, for a workflow setup or teardown step, that step's title) and runtime, whatever your own configuration says. Attaching replaces the window the command opened with the target's window; no empty placeholder window stays behind.
+During a [dynamic workflow](06-dynamic-workflows.md), the window and tab show `leader` while the agent designs the workflow, then `leader-repair-1`, `leader-repair-2`, and so on if it needs to correct the plan. Each attempt has its own status. Once the workflow starts, the tab shows the current step and its position in the workflow.
+
+An attached window (`awman attach`, `awman squad attach`) shows the target's agent (or, for a workflow setup or teardown step, that step's title) and runtime, whatever your own configuration says. Attaching replaces the window the command opened with the target's window; no empty placeholder window stays behind.
 
 When awman does not know which agent a window runs, it is titled `agent`; when it does not know the runtime, there is no isolation label. You can see this with a launch reported by an older awman daemon.
 
@@ -547,9 +549,10 @@ The tab bar shows each tab's project name, current or last command, and an arrow
 | *(none)* | Idle. | Green |
 | *(none)* | No status report. | Usual tab colour |
 
-These indicators also appear for agents launched by `new spec`, `new workflow`
-and `new skill`, and by `edit spec|workflow|skill|agent`,
-including specs stored in a remote tracker.
+These indicators also appear when dynamic workflow leaders or agents creating
+or editing specs, workflows, skills and agent definitions report their status.
+When an agent repairs a failed step or merge, the tab and window show its
+reports even with yolo off.
 
 A yolo countdown overrides these tab colours; container windows keep their
 status colour. A reporting agent is never marked
@@ -630,23 +633,59 @@ run is recorded as `canceled` — see
 When a squad action fails, the reason appears in red in the hint bar directly
 above the command box.
 
-Press **n** to create a task. The description step opens the same large,
-multiline editor used by the specification interview and asks:
+### Creating and editing Squad tasks
 
-> Describe the new squad task including its triggering conditions and how
-> squad should handle the task each time it is triggered
+Press **n** on the dashboard (or **Ctrl+T** on any Squad tab) to create a
+task. Press **e** on a task card or in its detail view to edit it. You can
+also enter `squad add --interview` or `squad edit <task> --interview` in an
+ordinary directory tab's command box. These open a sectioned editor with one
+draft. You can visit and revisit sections in any order.
 
-The interview then asks for the evaluation interval, a workspace choice, and
-any overlays. **Default Task Workspace** creates and preserves
-`~/.awman/squad/tasks/<name>/workspace/` across runs. **Custom Folder / Repo**
-asks for an existing path; if it is not a Git repository root, awman warns and
-offers to keep it or choose another path. Finally, add overlays one at a time
-using the usual `dir()`, `ssh()`, `env()`, or `skill()` syntax and submit a
-blank entry when finished. Submitting an empty box is an answer — it keeps
-the documented default, or ends the overlay list — while **Esc** dismisses the
-interview outright. Nothing is saved if the interview is dismissed before it
-is complete. See [squad](12-squad.md) and [Overlays](08-overlays.md)
-for the full behavior and overlay reference.
+The overview has sections for task details and schedule, workspace, leader
+and agent pool, overlays, prerequisite policy, and review and save. Select a
+section to see its fields and the full value and help for the selected row.
+On small terminals the content appears as a scrolling screen. The description
+accepts multiple lines. See [Squad](12-squad.md#from-the-tui) for workspace,
+defaults and conflict rules, and [Overlays](08-overlays.md) for overlay syntax.
+
+| Key | Action |
+|-----|--------|
+| **↑ / ↓**, **PgUp / PgDn**, **Home / End** | Move through sections or fields; scroll the review |
+| **Enter** | Open a section, edit a field, or act on a row |
+| **Alt+PgUp / Alt+PgDn** | Scroll the inspector |
+| **d** / **Delete** | Remove the selected overlay, agent or model |
+| **Shift+↑ / Shift+↓** or **K / J** | Reorder overlays or models |
+| **u** | Use the inherited agent, model or pool, or the default workspace |
+| **z** | Restore the selected field to its original value, including the whole overlay list or pool |
+| **Space** | Toggle mount scope when that row is selected |
+| **r** | Review the draft; check again after a conflict or uncertain save |
+
+In a single-line field, **Enter** accepts the input and **Esc** cancels it.
+In the description, **Enter** starts a new line and **Ctrl+S** or
+**Ctrl+Enter** accepts it. **Esc** cancels the input; if the description has
+changed, confirm whether to discard that text or keep editing. You can paste
+text, including multiple lines in the description, into an open field.
+Use **Home / End** to move to the start or end of the text, and **Ctrl+← / Ctrl+→**
+to move by word. In the description, **↑ / ↓** move through wrapped lines and
+**PgUp / PgDn** move by a page.
+
+Choose **Review and save** or press **r** to check the whole draft. The review
+shows pending changes, field problems and any workspace confirmations. Press
+**a** to answer a requested confirmation, then **y** or **n**. Correct any
+problems and review again; **Enter** goes to the first problem when saving is
+not available. When the draft is valid and changed, press **s** or **Enter**
+to save the task definition. **Esc** during the optional prerequisite
+questions returns to the editor with the previous policy intact.
+
+**Esc** returns from a section or review to the overview. From the overview it
+closes a clean draft; for unsaved changes it asks whether to discard. Press
+**d** to discard, or **Esc**, **k** or **Enter** to keep editing. **Ctrl+C**
+twice also discards a changed draft. When the editor is working, **Ctrl+C**
+requests interruption of the command. Unsaved changes stay in the draft. If
+the creation result is still unknown and the command has ended, the draft stays readable. Check
+the dashboard for the task before creating another one. If the TUI's engine
+becomes unavailable while you have unsaved changes, the editor stays open so
+you can decide whether to discard the draft before quitting.
 
 If the squad daemon needs a bearer key this session does not have, Squad does not
 connect; a modal explains why and offers to mint a new key and restart the
@@ -703,7 +742,9 @@ Creating a project never moves your existing tabs.
 
 ### The project strip
 
-The strip is always shown down the left side. Its top centers `awman` beside the tab bar; project squares start beside the execution window. **Default** is always first. Each project is a rounded square with a centered single initial, even when projects share the same initial. Press **Ctrl+P** to see their full names. **Squad** is pinned as the last entry, shown as `S` when compact and `Squad` when expanded, and it stays at the bottom of the strip however many projects you have.
+The project strip is always visible on the left. Its top centers `awman` beside the tab bar. Project squares start beside the execution window. **Default** comes first and groups tabs that don't belong to a named project. Each square shows a single initial, even when projects share the same initial. **Squad** stays pinned at the bottom, shown as `S` when compact and `Squad` when expanded.
+
+Press **Ctrl+P** to see full project names. The bar above the command box shows the **Ctrl+P** hint only when the tab is idle. You can still use **Ctrl+P** while a command runs.
 
 - Cyan marks the active project (or Squad, when Squad is selected).
 - `!` means a tab in that project is stuck or waiting for an answer, or the project itself cannot be used right now.

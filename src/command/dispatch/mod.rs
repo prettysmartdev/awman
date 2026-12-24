@@ -609,6 +609,22 @@ impl<F: CommandFrontend> Dispatch<F> {
     /// Canonicalise, resolve, look up, call: every per-command decision lives
     /// behind [`CommandSpec::build`], in the command's own `from_input`.
     pub fn build_command(&self, path: &[&str]) -> Result<BuiltCommand, CommandError> {
+        // Read the session from the shared state so every command operates
+        // in the correct working directory (tab-specific in the TUI).
+        let session = self
+            .session
+            .try_read()
+            .map_err(|_| CommandError::Other("session is write-locked".into()))?
+            .clone();
+        self.build_command_with(path, session)
+    }
+
+    /// [`Dispatch::build_command`] over a session snapshot the caller took.
+    fn build_command_with(
+        &self,
+        path: &[&str],
+        mut session: Session,
+    ) -> Result<BuiltCommand, CommandError> {
         let canonical: Vec<&str> = self.catalogue.canonical_path(path).into_iter().collect();
         let spec = self
             .catalogue
@@ -616,13 +632,6 @@ impl<F: CommandFrontend> Dispatch<F> {
             .ok_or_else(|| CommandError::unknown_command(path))?;
         let flags = ResolvedFlags::resolve(&self.frontend, &canonical, spec)?;
         let args = ResolvedArgs::resolve(&self.frontend, &canonical, spec.arguments)?;
-        // Read the session from the shared state so every command operates
-        // in the correct working directory (tab-specific in the TUI).
-        let mut session = self
-            .session
-            .try_read()
-            .map_err(|_| CommandError::Other("session is write-locked".into()))?
-            .clone();
         self.engines.inherit_process_settings(&mut session)?;
         self.apply_set_overrides(&canonical, &mut session)?;
         self.engines
@@ -829,7 +838,10 @@ impl<F: DispatchFrontend> Dispatch<F> {
                 .prepared(source, run, self.cancel.clone()),
             )
         } else {
-            self.build_command(path)?
+            // Wait for the session instead of refusing: the command this one
+            // replaced in its tab may be recording its outcome right now.
+            let snapshot = session.read().await.clone();
+            self.build_command_with(path, snapshot)?
         };
 
         // Decision Q3: `SessionState` is the ruling record of what a session

@@ -61,6 +61,16 @@ pub trait SquadCommandFrontend:
     + Send
     + Sync
 {
+    fn supports_task_editor(&self) -> bool {
+        false
+    }
+    fn task_editor(
+        &mut self,
+        _view: &crate::data::squad_task_editor::TaskEditorView,
+    ) -> Result<crate::data::squad_task_editor::TaskEditorAction, CommandError> {
+        Err(interview_unavailable())
+    }
+
     // ── Task-creation interview (BLOCKER-3, §9.3) ──────────────────────
     //
     // These COLLECT input; they must not validate or reject an answer — that
@@ -691,6 +701,18 @@ impl Command for SquadCommand {
                 let gateway = gateway.ok_or_else(|| CommandError::Other("squad tasks are served by the awman daemon; start it with `awman daemon start`".into()))?;
                 match sub {
                     SquadSubcommand::Add(request) => {
+                        if request.prefilled.is_none() && frontend.supports_task_editor() {
+                            return super::editor::run_task_editor(
+                                frontend.as_mut(),
+                                gateway.as_ref(),
+                                &engines,
+                                &env,
+                                local_user,
+                                project,
+                                crate::data::squad_task_editor::TaskEditorTarget::New,
+                            )
+                            .await;
+                        }
                         // In interview mode Layer 2 collects every field through
                         // the frontend; otherwise Dispatch already assembled the
                         // task from flags. Validation stays in Layer 1's
@@ -735,6 +757,7 @@ impl Command for SquadCommand {
                                 local_user,
                                 plan.as_ref(),
                                 &env,
+                                true,
                             )?;
                         }
                         let task = match project {
@@ -769,6 +792,25 @@ impl Command for SquadCommand {
                         } else {
                             None
                         };
+                        if interview && frontend.supports_task_editor() {
+                            let task_id = current
+                                .as_ref()
+                                .expect("interview has a captured task")
+                                .id
+                                .clone();
+                            return super::editor::run_task_editor(
+                                frontend.as_mut(),
+                                gateway.as_ref(),
+                                &engines,
+                                &env,
+                                local_user,
+                                project,
+                                crate::data::squad_task_editor::TaskEditorTarget::Existing {
+                                    task_id,
+                                },
+                            )
+                            .await;
+                        }
                         let name = current
                             .as_ref()
                             .map(|task| task.name.clone())
@@ -804,6 +846,7 @@ impl Command for SquadCommand {
                                 local_user,
                                 Some(&plan),
                                 &env,
+                                true,
                             )? {
                                 update.prerequisites = Some(policy);
                             }
@@ -909,12 +952,13 @@ impl Command for SquadCommand {
 /// leaves the policy unset.
 ///
 /// [`TaskPrerequisitePlan`]: crate::command::commands::squad::task_policy::TaskPrerequisitePlan
-fn ask_task_prerequisites(
+pub(super) fn ask_task_prerequisites(
     frontend: &mut dyn SquadCommandFrontend,
     engines: &Engines,
     local_user: bool,
     plan: Option<&crate::command::commands::squad::task_policy::TaskPrerequisitePlan>,
     env: &EnvSnapshot,
+    persist_repo_identity: bool,
 ) -> Result<Option<crate::data::config::workflows::PrerequisitePolicy>, CommandError> {
     if !local_user || !frontend.can_ask_prerequisites() {
         return Ok(None);
@@ -922,12 +966,13 @@ fn ask_task_prerequisites(
     let Some(plan) = plan else {
         return Ok(None);
     };
-    crate::command::commands::squad::task_policy::collect_task_prerequisites(
+    crate::command::commands::squad::task_policy::collect_task_prerequisites_with_persistence(
         engines,
         crate::command::dispatch::catalogue::FrontendKind::Cli,
         plan,
         Some(env.clone()),
         frontend,
+        persist_repo_identity,
     )
 }
 
@@ -937,7 +982,7 @@ fn ask_task_prerequisites(
 /// directory — never the caller's current directory. `None` when the custom
 /// path cannot be resolved; the gateway then refuses the task with its own
 /// explicit error.
-fn new_task_prerequisite_plan(
+pub(super) fn new_task_prerequisite_plan(
     req: &CreateTask,
     git_engine: &GitEngine,
     env: &EnvSnapshot,
@@ -1369,7 +1414,7 @@ fn remove_task_dir(
 
 /// Which half of §6a's warning applies: `squad add` or `squad edit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TaskChange {
+pub(super) enum TaskChange {
     Created,
     Updated,
 }
@@ -1395,7 +1440,11 @@ impl TaskChange {
 /// legitimately arrive later, and refusing to create a task because the current
 /// shell is under-equipped would lose the user their task — its own kind of
 /// silent failure. Nothing here repeats on a timer and nothing prompts (§6f).
-fn warn_unmet_env(frontend: &mut dyn SquadCommandFrontend, task: &Task, change: TaskChange) {
+pub(super) fn warn_unmet_env(
+    frontend: &mut dyn SquadCommandFrontend,
+    task: &Task,
+    change: TaskChange,
+) {
     let Some(first) = task.unmet_env.first() else {
         return;
     };

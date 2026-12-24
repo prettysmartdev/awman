@@ -1310,6 +1310,34 @@ pub const ROUTES: &[RouteSpec] = &[
         capability: None,
     },
     RouteSpec {
+        method: "POST",
+        path: "/v1/squad/task-editor/open",
+        op: Operation::SquadTaskEditorOpen,
+        local_only: true,
+        capability: None,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/v1/squad/task-editor/preview",
+        op: Operation::SquadTaskEditorPreview,
+        local_only: true,
+        capability: None,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/v1/squad/task-editor/save",
+        op: Operation::SquadTaskEditorSave,
+        local_only: true,
+        capability: None,
+    },
+    RouteSpec {
+        method: "POST",
+        path: "/v1/squad/task-editor/reconcile",
+        op: Operation::SquadTaskEditorReconcile,
+        local_only: true,
+        capability: None,
+    },
+    RouteSpec {
         method: "GET",
         path: "/v1/squad/tasks",
         op: Operation::SquadTasksList,
@@ -2710,6 +2738,30 @@ async fn resource_handler(
             },
             Err(_) => ApiError::not_found("resource not found").into_response(),
         },
+        Operation::SquadTaskEditorOpen => {
+            sq!(squad::task_editor_open(&api, decode!(squad::TaskEditorOpenRequest)).await)
+        }
+        Operation::SquadTaskEditorPreview => sq!(squad::task_editor_preview(
+            &api,
+            decode!(crate::data::squad_task_editor::TaskEditorCandidate)
+        )
+        .await),
+        Operation::SquadTaskEditorSave => match squad::task_editor_save(
+            &api,
+            decode!(crate::data::squad_task_editor::TaskEditorSave),
+        )
+        .await
+        {
+            Ok(outcome) => Json(outcome).into_response(),
+            // Domain refusals are typed 200 outcomes. A handler failure may
+            // have left a journal awaiting recovery and must be reconciled.
+            Err(error) => ApiError::internal(error.to_string()).into_response(),
+        },
+        Operation::SquadTaskEditorReconcile => sq!(squad::task_editor_reconcile(
+            &api,
+            decode!(crate::data::squad_task_editor::TaskSaveProbe)
+        )
+        .await),
         Operation::SquadTasksList => match squad::tasks_list(&api, query.name.as_deref()).await {
             Ok(v) => keyed_response(
                 v.into_iter().map(squad::TaskResponse).collect(),

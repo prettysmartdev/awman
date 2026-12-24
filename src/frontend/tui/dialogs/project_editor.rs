@@ -23,6 +23,9 @@ use crate::data::project::{
     ProjectManagementAction, ProjectSettingsContext, ProjectSettingsError, ProjectSettingsView,
     SetupSource,
 };
+use crate::frontend::tui::sectioned_editor::nav::{
+    close_or_confirm, discard_key, scroll_page, single_line_key, DiscardChoice, ListCursor,
+};
 use crate::frontend::tui::text_edit::TextEdit;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::Value;
@@ -184,9 +187,8 @@ pub struct ProjectEditor {
     pub draft: ProjectEditorCandidate,
     pub screen: Screen,
     pub overview_cursor: usize,
-    pub details_cursor: usize,
-    /// Render-owned viewport; focus changes do not reset the list to its top.
-    pub details_offset: std::cell::Cell<usize>,
+    /// Selection and viewport of the details list.
+    pub details: ListCursor,
     pub settings_cursor: usize,
     pub settings_inspector: super::ConfigInspector,
     /// Focused repository action menu.
@@ -222,8 +224,7 @@ impl ProjectEditor {
             baseline,
             screen: Screen::Overview,
             overview_cursor: 0,
-            details_cursor: 0,
-            details_offset: std::cell::Cell::new(0),
+            details: Default::default(),
             settings_cursor: 0,
             settings_inspector: Default::default(),
             repository: None,
@@ -1162,13 +1163,13 @@ impl ProjectEditor {
             return EditorAction::None;
         }
         if self.confirm_discard {
-            return match key.code {
-                KeyCode::Char('d') | KeyCode::Char('D') => EditorAction::Close,
-                KeyCode::Esc | KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Enter => {
+            return match discard_key(key) {
+                Some(DiscardChoice::Discard) => EditorAction::Close,
+                Some(DiscardChoice::Keep) => {
                     self.confirm_discard = false;
                     EditorAction::None
                 }
-                _ => EditorAction::None,
+                None => EditorAction::None,
             };
         }
         if let Some(index) = self.repository {
@@ -1182,7 +1183,7 @@ impl ProjectEditor {
                     _ => {
                         self.remove_repo(index);
                         self.repository = None;
-                        self.details_cursor = self.details_cursor.min(self.detail_rows().len() - 1);
+                        self.details.clamp(self.detail_rows().len());
                     }
                 },
                 _ => {}
@@ -1194,11 +1195,11 @@ impl ProjectEditor {
         }
         match key.code {
             KeyCode::PageUp if self.screen == Screen::Details => {
-                self.details_cursor = self.details_cursor.saturating_sub(5);
+                self.details.page_up(5);
                 return EditorAction::None;
             }
             KeyCode::PageDown if self.screen == Screen::Details => {
-                self.details_cursor = (self.details_cursor + 5).min(self.detail_rows().len() - 1);
+                self.details.page_down(5, self.detail_rows().len());
                 return EditorAction::None;
             }
             KeyCode::PageUp if self.screen == Screen::Settings => {
@@ -1212,12 +1213,8 @@ impl ProjectEditor {
                     (self.settings_cursor + 10).min(self.settings_rows().len().saturating_sub(1));
                 return EditorAction::None;
             }
-            KeyCode::PageUp => {
-                self.scroll = self.scroll.saturating_sub(5);
-                return EditorAction::None;
-            }
-            KeyCode::PageDown => {
-                self.scroll = self.scroll.saturating_add(5);
+            KeyCode::PageUp | KeyCode::PageDown => {
+                scroll_page(&mut self.scroll, key.code == KeyCode::PageDown);
                 return EditorAction::None;
             }
             _ => {}
@@ -1240,11 +1237,10 @@ impl ProjectEditor {
         let sections = self.sections();
         match key.code {
             KeyCode::Esc => {
-                if self.dirty() {
-                    self.confirm_discard = true;
-                    EditorAction::None
-                } else {
+                if close_or_confirm(self.dirty(), &mut self.confirm_discard) {
                     EditorAction::Close
+                } else {
+                    EditorAction::None
                 }
             }
             KeyCode::Up => {
@@ -1277,14 +1273,14 @@ impl ProjectEditor {
 
     fn details_key(&mut self, key: KeyEvent) -> EditorAction {
         let rows = self.detail_rows();
-        let row = rows[self.details_cursor.min(rows.len() - 1)];
+        let row = rows[self.details.selected(rows.len())];
         let editable = self.may_edit_metadata();
         match key.code {
             KeyCode::Esc => self.back(),
-            KeyCode::Up => self.details_cursor = self.details_cursor.saturating_sub(1),
-            KeyCode::Down => self.details_cursor = (self.details_cursor + 1).min(rows.len() - 1),
-            KeyCode::Home => self.details_cursor = 0,
-            KeyCode::End => self.details_cursor = rows.len() - 1,
+            KeyCode::Up => self.details.up(),
+            KeyCode::Down => self.details.down(rows.len()),
+            KeyCode::Home => self.details.home(),
+            KeyCode::End => self.details.end(rows.len()),
             _ if !editable => {}
             KeyCode::Enter => match row {
                 DetailRow::Name => {
@@ -1316,8 +1312,7 @@ impl ProjectEditor {
             KeyCode::Char('r') | KeyCode::Delete => {
                 if let DetailRow::Repo(i) = row {
                     self.remove_repo(i);
-                    let rows = self.detail_rows().len();
-                    self.details_cursor = self.details_cursor.min(rows - 1);
+                    self.details.clamp(self.detail_rows().len());
                 }
             }
             _ => {}
@@ -1514,18 +1509,9 @@ impl ProjectEditor {
                     },
                 }
             }
-            KeyCode::Char(c)
-                if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
-            {
-                edit.insert_char(c)
+            _ => {
+                single_line_key(edit, key);
             }
-            KeyCode::Backspace => edit.backspace(),
-            KeyCode::Delete => edit.delete(),
-            KeyCode::Left => edit.move_left(),
-            KeyCode::Right => edit.move_right(),
-            KeyCode::Home => edit.move_home(),
-            KeyCode::End => edit.move_end(),
-            _ => {}
         }
         EditorAction::None
     }

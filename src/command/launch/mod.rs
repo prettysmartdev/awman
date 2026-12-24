@@ -31,6 +31,8 @@
 mod admit;
 pub(crate) mod audit;
 mod build;
+#[cfg(test)]
+pub(crate) use build::launch_facts;
 pub(crate) mod credentials;
 mod flags;
 pub mod host_settings_recovery;
@@ -39,8 +41,7 @@ mod run;
 mod tail;
 
 pub(crate) use build::{
-    build_agent, build_agent_checked, build_agent_gated, launch_facts, BufferedLaunchReports,
-    BuildRequest,
+    build_agent, build_agent_checked, build_agent_gated, BufferedLaunchReports, BuildRequest,
 };
 pub use build::{ContainerIdentity, LaunchReportFrontend, LaunchReports};
 pub use flags::SessionLaunchFlags;
@@ -334,7 +335,7 @@ async fn start(
             credentials,
             policy: admitted.policy.policy,
             step: None,
-            facts: build::launch_facts(engines, &admitted.agent, &run_opts),
+            window_step: None,
             identity: None,
             host_settings: admitted.host_settings.clone(),
             recovery: admitted.recovery,

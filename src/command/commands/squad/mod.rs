@@ -9,4 +9,6 @@ pub mod run_resolver;
 pub mod runtime_guard;
 pub mod supervisor;
 
+mod definition;
+mod editor;
 pub mod task_policy;

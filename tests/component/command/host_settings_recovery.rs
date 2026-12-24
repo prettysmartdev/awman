@@ -88,7 +88,7 @@ enum Reply {
     Text(&'static str),
     Exclusions(ExclusionsAction),
     Dismiss,
-    Raw(DialogResponse),
+    Raw(Box<DialogResponse>),
     /// Do something to the world first (a host file grows), then answer.
     After(Box<dyn FnOnce() + Send>, Box<Reply>),
 }
@@ -101,7 +101,7 @@ impl Reply {
             Reply::Text(text) => DialogResponse::Text(text.into()),
             Reply::Exclusions(action) => DialogResponse::HostSettingsExclusions(action),
             Reply::Dismiss => DialogResponse::Dismissed,
-            Reply::Raw(response) => response,
+            Reply::Raw(response) => *response,
             Reply::After(before, reply) => {
                 before();
                 reply.response()
@@ -1455,11 +1455,13 @@ async fn size_inspection_lists_contributors_and_toggles_a_proposed_exclusion() {
             Reply::Key('s'),
             // Row 0 is the largest: the plugins folder. Open it, go up,
             // toggle it into the proposal, then finish.
-            Reply::Raw(DialogResponse::HostSettingsSizes(SizesAction::Open(0))),
-            Reply::Raw(DialogResponse::HostSettingsSizes(SizesAction::Up)),
-            Reply::Raw(DialogResponse::HostSettingsSizes(
+            Reply::Raw(Box::new(DialogResponse::HostSettingsSizes(
+                SizesAction::Open(0),
+            ))),
+            Reply::Raw(Box::new(DialogResponse::HostSettingsSizes(SizesAction::Up))),
+            Reply::Raw(Box::new(DialogResponse::HostSettingsSizes(
                 SizesAction::ToggleExclude(0),
-            )),
+            ))),
             Reply::Dismiss,
             Reply::Key('o'),
         ],
@@ -1664,8 +1666,12 @@ async fn a_workflow_reuses_one_launch_decision_for_the_same_agent() {
             Reply::Text("64KiB"),
             Reply::Text(""),
             Reply::Key('o'),
-            Reply::Raw(DialogResponse::Workflow(WorkflowChoice::LaunchNext)),
-            Reply::Raw(DialogResponse::Workflow(WorkflowChoice::FinishWorkflow)),
+            Reply::Raw(Box::new(DialogResponse::Workflow(
+                WorkflowChoice::LaunchNext,
+            ))),
+            Reply::Raw(Box::new(DialogResponse::Workflow(
+                WorkflowChoice::FinishWorkflow,
+            ))),
         ],
     )
     .await;

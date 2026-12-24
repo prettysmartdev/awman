@@ -1850,7 +1850,6 @@ impl ExecWorkflowCommand {
         let LeaderLaunch {
             session,
             agent,
-            model,
             launched,
             ..
         } = *leader;
@@ -1875,13 +1874,7 @@ impl ExecWorkflowCommand {
             crate::command::launch::BuildRequest {
                 agent: agent.clone(),
                 definition: prepared.definition.clone(),
-                facts: leader_launch_facts(
-                    agent,
-                    model,
-                    self.engines.runtime.runtime_kind(),
-                    run_opts.launch_mode,
-                    label,
-                ),
+                window_step: Some(label.to_owned()),
                 run_opts,
                 session: session.clone(),
                 launch_engine: Arc::new(
@@ -1950,7 +1943,9 @@ impl ExecWorkflowCommand {
 
         launched.mark();
         let cancel = execution.cancel_handle();
-        let mut stuck_rx = execution.subscribe_stuck();
+        let mut stuck_rx = shared.with(|frontend| {
+            crate::engine::workflow::frontend::watch_sequential_agent(frontend, &execution)
+        });
         let mut reports = LeaderReportWatch::new(execution.program_status_tracker());
         let handle = execution.handle().clone();
         let (wait_tx, mut wait_rx) = tokio::sync::oneshot::channel::<LeaderExit>();
@@ -2146,23 +2141,6 @@ impl ExecWorkflowCommand {
         waited.map_err(|error| CommandError::Other(format!("leader wait task failed: {error}")))?;
         outcome
     }
-}
-
-/// The facts a dynamic leader (or leader repair) launch publishes: the agent
-/// and model `resolve_leader_model` selected (`--leader`, configured
-/// `defaultLeader`, else the agent), the runtime it is built on, its
-/// transport, and the role label it runs under.
-pub(crate) fn leader_launch_facts(
-    agent: &crate::data::session::AgentName,
-    model: Option<&str>,
-    runtime: Option<crate::data::config::runtime::RuntimeKind>,
-    launch_mode: crate::data::config::agents::LaunchMode,
-    label: &str,
-) -> crate::data::launch_metadata::LaunchFacts {
-    crate::data::launch_metadata::LaunchFacts::agent(agent.clone(), model.map(str::to_string))
-        .on_runtime(runtime)
-        .via(launch_mode)
-        .for_step(label)
 }
 
 /// Build a leader-scoped Workflow Control Board, present it, and return the

@@ -173,6 +173,7 @@ async fn prepare_pool(
     let run_log_dir = f.sandbox.work().join(format!("runs/{}", run_id.as_str()));
     std::fs::create_dir_all(&run_log_dir).unwrap();
     let request = EvaluationRequest {
+        task_config: Box::default(),
         cancel: tokio_util::sync::CancellationToken::new(),
         task: task.clone(),
         run_id: run_id.clone(),

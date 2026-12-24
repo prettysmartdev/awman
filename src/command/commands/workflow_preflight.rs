@@ -1042,10 +1042,10 @@ mod dynamic_flag_tests {
     /// model `--leader` or `defaultLeader` resolve to, never by `--agent`.
     #[test]
     fn a_resolved_leader_override_describes_the_submitted_leader_window() {
-        use crate::command::commands::exec_workflow::dynamic::leader_launch_facts;
         use crate::command::dispatch::{catalogue::CommandCatalogue, parsed_input};
         use crate::command::instance::feeds::{ContainerSlotEvent, TabCommandFeeds};
         use crate::command::instance::frontend::{DialogChannels, InstanceCommandFrontend};
+        use crate::command::launch::launch_facts;
         use crate::data::config::agents::LaunchMode;
         use crate::data::config::effective::{Layer, ResolvedDynamicWorkflows, Sourced};
         use crate::data::config::runtime::RuntimeKind;
@@ -1105,12 +1105,15 @@ mod dynamic_flag_tests {
             );
             crate::command::launch::LaunchReports::report_launch(
                 &mut frontend,
-                leader_launch_facts(
+                launch_facts(
                     &agent,
-                    model.as_deref(),
+                    &crate::engine::agent::AgentRunOptions {
+                        model,
+                        launch_mode: LaunchMode::Stdio,
+                        ..Default::default()
+                    },
                     Some(RuntimeKind::Docker),
-                    LaunchMode::Stdio,
-                    "leader",
+                    Some("leader".into()),
                 ),
             );
             let events: Vec<_> = feeds.container.events.lock().unwrap().drain(..).collect();

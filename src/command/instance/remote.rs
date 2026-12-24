@@ -457,6 +457,7 @@ impl Shared {
 }
 
 /// A frame the presenter side queued for the driver.
+#[allow(clippy::large_enum_variant)] // The occasional editor answer uses the same frame queue.
 enum Outbound {
     Frame(FrontendFrame),
     Ui {

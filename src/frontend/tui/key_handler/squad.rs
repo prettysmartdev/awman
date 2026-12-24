@@ -7,7 +7,7 @@
 use super::*;
 use crate::command::commands::squad::commands::{SquadCommand, SquadConfirmDecision};
 
-/// Start the new-task interview in the dashboard tab: `n` on the grid and
+/// Open the new-task editor in the dashboard tab: `n` on the grid and
 /// Ctrl-T anywhere in the Squad group.
 pub(in crate::frontend::tui) fn new_task(app: &mut App) {
     let parsed = app
@@ -44,8 +44,8 @@ pub(super) fn handle(app: &mut App, action: Action) {
         }
         Action::SquadNew => new_task(app),
         // WI 0110: `e` is `n`'s counterpart for an existing task — the same
-        // Layer-2 interview, reached through the same `spawn_command` path,
-        // with the task name as its argument.
+        // sectioned editor, reached through the same `spawn_command` path,
+        // with the task id as its argument.
         Action::SquadEdit => {
             let task = app
                 .active_dashboard()

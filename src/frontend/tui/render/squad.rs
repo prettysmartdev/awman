@@ -6,6 +6,8 @@
 
 use super::*;
 
+pub(super) mod task_editor;
+
 use crate::data::fs::task_store::{RunPhase, RunStatus, Task, TaskStatus};
 use crate::frontend::tui::squad_state::SquadSnapshot;
 
@@ -531,10 +533,15 @@ pub(super) fn render_dashboard_hint_bar(app: &App, area: Rect, frame: &mut Frame
         )]
     } else {
         match &app.active_tab().execution_phase {
-            ExecutionPhase::Error { command, message } => vec![Span::styled(
-                format!(" {} ", squad_failure_text(command, message)),
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            )],
+            // Closing the task editor without saving is not a failure.
+            ExecutionPhase::Error { command, message }
+                if *message != crate::command::error::CommandError::Aborted.to_string() =>
+            {
+                vec![Span::styled(
+                    format!(" {} ", squad_failure_text(command, message)),
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                )]
+            }
             _ => vec![Span::styled(
                 " \u{00b7} ctrl-t new task \u{00b7} ctrl-a/ctrl-d tabs ",
                 Style::default().fg(Color::DarkGray),

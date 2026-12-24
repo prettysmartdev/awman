@@ -117,6 +117,10 @@ pub enum Operation {
     WorkerLeasesTerminal,
     WorkerLeasesResult,
     WorkerLeasesCheckout,
+    SquadTaskEditorOpen,
+    SquadTaskEditorPreview,
+    SquadTaskEditorSave,
+    SquadTaskEditorReconcile,
     SquadTasksList,
     SquadTasksCreate,
     SquadTasksGet,
@@ -212,6 +216,10 @@ impl Operation {
             | Self::WorkerLeasesTerminal
             | Self::WorkerLeasesResult
             | Self::WorkerLeasesCheckout => Feature::Worker,
+            Self::SquadTaskEditorOpen => Feature::Squad,
+            Self::SquadTaskEditorPreview => Feature::Squad,
+            Self::SquadTaskEditorSave => Feature::Squad,
+            Self::SquadTaskEditorReconcile => Feature::Squad,
             Self::SquadTasksList => Feature::Squad,
             Self::SquadTasksCreate => Feature::Squad,
             Self::SquadTasksGet => Feature::Squad,
@@ -307,6 +315,10 @@ impl Operation {
             Self::WorkerLeasesTerminal => "worker.leases.terminal",
             Self::WorkerLeasesResult => "worker.leases.result",
             Self::WorkerLeasesCheckout => "worker.leases.checkout",
+            Self::SquadTaskEditorOpen => "squad.task_editor.open",
+            Self::SquadTaskEditorPreview => "squad.task_editor.preview",
+            Self::SquadTaskEditorSave => "squad.task_editor.save",
+            Self::SquadTaskEditorReconcile => "squad.task_editor.reconcile",
             Self::SquadTasksList => "squad.tasks.list",
             Self::SquadTasksCreate => "squad.tasks.create",
             Self::SquadTasksGet => "squad.tasks.get",
@@ -367,6 +379,12 @@ impl Operation {
                 | Self::CoreKeysDelete
                 | Self::CoreGrantsList
                 | Self::CoreGrantsDelete
+                // The editor answers with the operator's own configuration
+                // (global overlays, leader and pool), like `CoreConfigGet`.
+                | Self::SquadTaskEditorOpen
+                | Self::SquadTaskEditorPreview
+                | Self::SquadTaskEditorSave
+                | Self::SquadTaskEditorReconcile
         ) || self.pull()
             || self.owner_local_automation()
     }
