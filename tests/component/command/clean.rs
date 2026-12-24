@@ -257,7 +257,7 @@ impl World {
                 leaf_origin: NameOrigin::Explicit,
                 base_commit: None,
                 policy: NamingPolicy::default(),
-                created_at: chrono::Utc::now(),
+                created_at: awman_time::Utc::now(),
             })
             .unwrap();
         std::fs::remove_file(path.join(".git")).unwrap();

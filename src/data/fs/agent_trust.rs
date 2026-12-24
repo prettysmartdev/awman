@@ -135,7 +135,7 @@ impl TrustStore {
         )?;
         let mut file = Self::load(parent).file;
         file.entries.retain(|entry| !entry_matches(entry, &key));
-        let approved_at = chrono::Utc::now().to_rfc3339();
+        let approved_at = awman_time::Utc::now().to_rfc3339();
         let entry = match key {
             TrustKey::Repo { git_root, name } => TrustEntry::Repo {
                 git_root,

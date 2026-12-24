@@ -723,7 +723,7 @@ pub fn access_only_antigravity(bytes: &[u8]) -> Option<Vec<u8>> {
             .token
             .expiry
             .as_ref()
-            .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_err())
+            .is_some_and(|s| awman_time::DateTime::parse_from_rfc3339(s).is_err())
     {
         return None;
     }

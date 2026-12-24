@@ -626,7 +626,7 @@ mod measurement_tests {
             id: id.into(),
             image_tag: "awman-claude:latest".into(),
             name: format!("awman-{id}"),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         }
     }
 

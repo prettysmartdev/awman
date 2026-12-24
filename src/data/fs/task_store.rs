@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
@@ -729,7 +729,9 @@ impl TaskStore {
                 agent,
                 model,
                 encode_overlays(&overlays)?,
-                timestamp(Utc::now().max(existing.updated_at + chrono::Duration::milliseconds(1))),
+                timestamp(
+                    Utc::now().max(existing.updated_at + awman_time::Duration::milliseconds(1))
+                ),
                 id,
                 encode_prerequisites(
                     req.prerequisites
@@ -859,7 +861,9 @@ impl TaskStore {
             "UPDATE squad_tasks SET status = ?1, updated_at = ?2 WHERE name = ?3",
             params![
                 status.as_db(),
-                timestamp(Utc::now().max(existing.updated_at + chrono::Duration::milliseconds(1))),
+                timestamp(
+                    Utc::now().max(existing.updated_at + awman_time::Duration::milliseconds(1))
+                ),
                 name
             ],
         )? > 0)
@@ -1399,9 +1403,9 @@ impl Serialize for TaskResponse {
             "trigger_requested_at",
         ] {
             if let Some(raw) = o.get(key).and_then(|v| v.as_str()) {
-                let at = chrono::DateTime::parse_from_rfc3339(raw)
+                let at = awman_time::DateTime::parse_from_rfc3339(raw)
                     .map_err(serde::ser::Error::custom)?
-                    .with_timezone(&chrono::Utc);
+                    .with_timezone(&awman_time::Utc);
                 o.insert(
                     key.into(),
                     serde_json::json!(crate::data::wire::format_timestamp(at)),

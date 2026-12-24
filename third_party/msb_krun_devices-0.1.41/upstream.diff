@@ -1,0 +1,35 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index b45e9b3..476b795 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -70,2 +70,2 @@ package = "msb_krun_arch"
+-[dependencies.bincode]
+-version = "2.0.1"
++[dependencies.bincode-next]
++version = "=3.2.1"
+diff --git a/src/legacy/ioapic.rs b/src/legacy/ioapic.rs
+index 6e54c22..6725958 100644
+--- a/src/legacy/ioapic.rs
++++ b/src/legacy/ioapic.rs
+@@ -278 +278 @@ impl IoApic {
+-            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).map_err(
++            bincode_next::serde::decode_from_slice(bytes, bincode_next::config::standard()).map_err(
+@@ -442 +442 @@ impl IrqChipT for IoApic {
+-        bincode::serde::encode_to_vec(&state, bincode::config::standard())
++        bincode_next::serde::encode_to_vec(&state, bincode_next::config::standard())
+diff --git a/src/legacy/kvmgic_state.rs b/src/legacy/kvmgic_state.rs
+index 7d519a0..f13bf17 100644
+--- a/src/legacy/kvmgic_state.rs
++++ b/src/legacy/kvmgic_state.rs
+@@ -97 +97 @@ pub(super) fn capture(fd: &DeviceFd, version: u32, mpidrs: &[u64]) -> Result<Vec
+-    bincode::serde::encode_to_vec(
++    bincode_next::serde::encode_to_vec(
+@@ -104 +104 @@ pub(super) fn capture(fd: &DeviceFd, version: u32, mpidrs: &[u64]) -> Result<Vec
+-        bincode::config::standard(),
++        bincode_next::config::standard(),
+@@ -115 +115 @@ pub(super) fn restore(
+-    let (state, used): (State, usize) = bincode::serde::decode_from_slice(
++    let (state, used): (State, usize) = bincode_next::serde::decode_from_slice(
+@@ -117 +117 @@ pub(super) fn restore(
+-        bincode::config::standard().with_limit::<MAX_STATE_BYTES>(),
++        bincode_next::config::standard().with_limit::<MAX_STATE_BYTES>(),

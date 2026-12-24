@@ -199,7 +199,7 @@ async fn two_hosts_share_server_memory_and_the_next_lease_sees_the_update() {
     let mock = server.server();
     let seed = context(&[("a.md", b"one"), ("dir/gone.md", b"bye")], 4096);
     for id in ["first", "second"] {
-        mock.enqueue_with_context(item(id, Some(seed.clone())), chrono::Utc::now())
+        mock.enqueue_with_context(item(id, Some(seed.clone())), awman_time::Utc::now())
             .unwrap();
     }
     // Two workers on distinct hosts hold leases on the same server memory.
@@ -217,7 +217,7 @@ async fn two_hosts_share_server_memory_and_the_next_lease_sees_the_update() {
     let updated = files(&[("a.md", "two"), ("new.md", "new")]);
     assert_eq!(mock.context_for(REPO).unwrap().files, updated);
     // The next lease, on the other host, observes the update and returns its own.
-    mock.enqueue_with_context(item("third", None), chrono::Utc::now())
+    mock.enqueue_with_context(item("third", None), awman_time::Utc::now())
         .unwrap();
     let (lease, stage) = begin(&b, &host_b, "third").await;
     assert_eq!(tree(stage.dir()), updated);
@@ -482,7 +482,7 @@ async fn failed_and_cancelled_leases_return_changes_and_a_lost_epoch_publishes_n
     let mock = server.server();
     mock.enqueue_with_context(
         item("fails", Some(context(&[("a", b"1")], 64))),
-        chrono::Utc::now(),
+        awman_time::Utc::now(),
     )
     .unwrap();
     // A cancelled run returns its safe changes with the partial result.
@@ -514,7 +514,7 @@ async fn failed_and_cancelled_leases_return_changes_and_a_lost_epoch_publishes_n
     assert_eq!(mock.context_for(REPO).unwrap().files, files(&[("a", "2")]));
 
     // A lost epoch: the old lease's report is refused and changes nothing.
-    mock.enqueue_with_context(item("lost", None), chrono::Utc::now())
+    mock.enqueue_with_context(item("lost", None), awman_time::Utc::now())
         .unwrap();
     let old = claim(&worker, "lost").await;
     let stage = lease_context::stage(&resolver, &LeaseId::new(), &old.item)
@@ -566,7 +566,7 @@ async fn unsupported_workers_fail_closed_and_capable_workers_advertise_the_flag(
     let plain = linked(&server, "plain", &[]).await;
     server
         .server()
-        .enqueue_with_context(it, chrono::Utc::now())
+        .enqueue_with_context(it, awman_time::Utc::now())
         .unwrap();
     assert!(!plain
         .queue(50, None)
@@ -635,7 +635,7 @@ impl awman_wsp::conformance::ConformanceAdmin for ForgetfulAdmin<'_> {
     fn enqueue_at(
         &self,
         item: WorkItem,
-        at: chrono::DateTime<chrono::Utc>,
+        at: awman_time::DateTime<awman_time::Utc>,
     ) -> awman_wsp::conformance::AdminFuture<'_> {
         self.0.enqueue_at(item, at)
     }
@@ -665,7 +665,7 @@ impl LeaseContextAdmin for ForgetfulAdmin<'_> {
         if self.1 {
             item.context = None;
         }
-        Box::pin(async move { self.0.enqueue(item, chrono::Utc::now()).unwrap() })
+        Box::pin(async move { self.0.enqueue(item, awman_time::Utc::now()).unwrap() })
     }
 }
 

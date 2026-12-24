@@ -308,7 +308,7 @@ impl Drop for Permit<'_> {
 /// What the worker publishes, and what the controller hands it.
 pub struct WorkerView {
     pub stage: CheckStage,
-    pub since: chrono::DateTime<chrono::Utc>,
+    pub since: awman_time::DateTime<awman_time::Utc>,
     /// `"kit upload 486 MB"`, `"waiting for a transfer slot"` …
     pub detail: String,
     pub blobs: Vec<BlobUse>,
@@ -356,7 +356,7 @@ impl CheckWorker {
         let shared: Shared = Arc::new((
             Mutex::new(WorkerView {
                 stage: CheckStage::Queued,
-                since: chrono::Utc::now(),
+                since: awman_time::Utc::now(),
                 detail: "queued".into(),
                 blobs: Vec::new(),
                 started: None,
@@ -489,7 +489,7 @@ impl Worker {
     fn set(&self, stage: CheckStage, detail: impl Into<String>) {
         let mut v = self.view();
         if v.stage != stage {
-            v.since = chrono::Utc::now();
+            v.since = awman_time::Utc::now();
         }
         v.stage = stage;
         v.detail = detail.into();
@@ -514,7 +514,7 @@ impl Worker {
         };
         let mut v = self.view();
         if v.stage != CheckStage::Done {
-            v.since = chrono::Utc::now();
+            v.since = awman_time::Utc::now();
         }
         v.stage = CheckStage::Done;
         v.detail = match &end {

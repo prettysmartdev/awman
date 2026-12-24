@@ -154,7 +154,7 @@ impl SessionLifecycle {
                     let result = serde_json::json!({"error":"session setup panicked", "setup_error":{"stage":"setup","message":"session setup panicked","code":"setup_failed"}}).to_string();
                     if let Err(error) = api.lifecycle_store.fail_if_queued(
                         run.command_id.as_str(),
-                        &chrono::Utc::now().to_rfc3339(),
+                        &awman_time::Utc::now().to_rfc3339(),
                         &result,
                     ) {
                         tracing::error!(%error, %session_id, "failed to record panicked run");

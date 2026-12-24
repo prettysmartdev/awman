@@ -8,7 +8,7 @@ use super::recorder::{Recorder, RecorderConfig, INVOCATIONS_DIR, LEDGER_FILE};
 use super::schema::*;
 use crate::release::error::{Step, Stop};
 use crate::release::util::{private_dir, random_id, write_atomic};
-use chrono::{DateTime, SecondsFormat, Utc};
+use awman_time::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -563,7 +563,7 @@ mod tests {
                     let start = &start;
                     scope.spawn(move || {
                         start.wait();
-                        let at = now + chrono::Duration::seconds(i);
+                        let at = now + awman_time::Duration::seconds(i);
                         record(
                             root,
                             "v1.2.3",
@@ -700,7 +700,7 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         let d = record(root, "v1.2.3", "production", None, Some("abc"), decided).unwrap();
-        let finish = decided + chrono::Duration::minutes(7);
+        let finish = decided + awman_time::Duration::minutes(7);
         let start = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             let close = || {
@@ -715,7 +715,7 @@ mod tests {
                 assert_eq!(e.code, "attempt-locked");
             }
         });
-        close_preparation(root, &d, finish + chrono::Duration::seconds(30)).unwrap();
+        close_preparation(root, &d, finish + awman_time::Duration::seconds(30)).unwrap();
         let ledger = super::super::load_ledgers(&[root.to_path_buf()]).unwrap();
         let endpoints: Vec<_> = ledger
             .events

@@ -57,7 +57,7 @@ pub struct ServerSidecar {
     pub protocol: BTreeMap<String, u32>,
     pub pid: u32,
     pub transport: SidecarTransport,
-    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub started_at: awman_time::DateTime<awman_time::Utc>,
 }
 
 impl ServerSidecar {
@@ -71,7 +71,7 @@ impl ServerSidecar {
             ]),
             pid,
             transport,
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         }
     }
 

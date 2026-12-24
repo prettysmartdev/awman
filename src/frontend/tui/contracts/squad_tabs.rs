@@ -105,7 +105,7 @@ fn task() -> Task {
         "id": TaskId::new(), "name": "nightly", "description": "Nightly upkeep",
         "repo_scope": "/nonexistent-squad-tabs-fixture", "mount_scope": "directory",
         "overlays": [], "interval_secs": 3600, "status": "active",
-        "created_at": chrono::Utc::now(), "updated_at": chrono::Utc::now()
+        "created_at": awman_time::Utc::now(), "updated_at": awman_time::Utc::now()
     }))
     .unwrap()
 }
@@ -565,7 +565,7 @@ async fn history_stays_pinned_when_selection_or_task_identity_changes() {
     let make_run = |task: &Task| -> Run {
         serde_json::from_value(serde_json::json!({
             "id": RunId::new(), "task_id": task.id, "status": "running",
-            "started_at": chrono::Utc::now(),
+            "started_at": awman_time::Utc::now(),
         }))
         .unwrap()
     };

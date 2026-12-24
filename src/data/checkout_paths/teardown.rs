@@ -47,7 +47,7 @@ pub struct TeardownRecord {
     pub leftover: Option<String>,
     /// Why it could not be deleted.
     pub reason: String,
-    pub recorded_at: chrono::DateTime<chrono::Utc>,
+    pub recorded_at: awman_time::DateTime<awman_time::Utc>,
 }
 
 /// Owner-only store of [`TeardownRecord`]s.

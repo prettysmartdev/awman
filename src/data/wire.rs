@@ -1,7 +1,7 @@
 //! Shared wire shapes and serde adapters for resource APIs.
 
+use awman_time::{DateTime, SecondsFormat, Utc};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::{fmt, time::Duration};
 

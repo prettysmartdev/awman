@@ -45,7 +45,7 @@ pub fn output(
     write_json(
         &dir.join(format!("{id}.process-intent.json")),
         &serde_json::json!({
-            "schema": 1, "started": chrono::Utc::now(),
+            "schema": 1, "started": awman_time::Utc::now(),
             "deadline_ms": deadline.saturating_duration_since(Instant::now()).as_millis(),
             "pid": null
         }),
@@ -77,7 +77,7 @@ pub fn output(
     let pid_path = dir.join(format!("{id}.process.json"));
     if let Err(e) = write_json(
         &pid_path,
-        &serde_json::json!({"pid":child.id(),"started":chrono::Utc::now()}),
+        &serde_json::json!({"pid":child.id(),"started":awman_time::Utc::now()}),
     ) {
         kill(&mut child);
         return Err(e.into());
@@ -207,7 +207,7 @@ struct Intent {
     name: String,
     root: String,
     destination: Option<String>,
-    started: chrono::DateTime<chrono::Utc>,
+    started: awman_time::DateTime<awman_time::Utc>,
 }
 fn intent(req: &ExerciseReq, kind: &str, destination: Option<&str>) -> Step<Intent> {
     private_dir(req.dir)?;
@@ -218,7 +218,7 @@ fn intent(req: &ExerciseReq, kind: &str, destination: Option<&str>) -> Step<Inte
         name: format!("awman-preflight-{token}"),
         root: format!("/tmp/awp-{token}"),
         destination: destination.map(str::to_owned),
-        started: chrono::Utc::now(),
+        started: awman_time::Utc::now(),
     };
     write_json(&req.dir.join("intent.json"), &i)?;
     Ok(i)
@@ -387,8 +387,8 @@ impl ExerciseOps for RealOps {
                 image_tag: format!("awman-smoke/guest:awr-{owner}"),
                 label: format!("awman.release.smoke.owner=awr-{owner}"),
                 root: req.dir.canonicalize().map_err(anyhow::Error::from)?,
-                deadline: (chrono::Utc::now()
-                    + chrono::Duration::seconds(req.deadline.as_secs() as i64))
+                deadline: (awman_time::Utc::now()
+                    + awman_time::Duration::seconds(req.deadline.as_secs() as i64))
                 .to_rfc3339(),
                 cli_path: cli.clone(),
                 cli_sha256: sha256_file(&cli)?,
@@ -823,7 +823,7 @@ esac
                 name: "foreign".into(),
                 root: "/tmp/unrelated".into(),
                 destination: Some("build@host".into()),
-                started: chrono::Utc::now(),
+                started: awman_time::Utc::now(),
             },
         )
         .unwrap();

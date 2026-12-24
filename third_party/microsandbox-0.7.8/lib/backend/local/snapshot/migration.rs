@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use awman_time::Utc;
 use microsandbox_db::pool::DbPools;
 use microsandbox_image::snapshot::migration::{
     V066_BACKUP_FILENAME, V066_DESCRIPTOR_FILENAME, V066PayloadIdentity, V066SourceInfo,
@@ -923,7 +923,7 @@ async fn insert_canonical_index_row<C>(
 where
     C: ConnectionTrait,
 {
-    let created_at = chrono::DateTime::parse_from_rfc3339(&candidate.target.capture.created_at)
+    let created_at = awman_time::DateTime::parse_from_rfc3339(&candidate.target.capture.created_at)
         .map_err(|error| MicrosandboxError::SnapshotMigration {
             code: "legacy_descriptor_malformed".into(),
             phase: "index_published".into(),

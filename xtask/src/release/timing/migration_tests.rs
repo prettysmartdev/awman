@@ -204,10 +204,10 @@ fn mixed_state_root_keeps_old_selections_separate_and_cross_contract_lineage_his
     for e in &mut successor.events {
         e.sample_id = "mixed".into();
         e.supersedes_attempt_id = Some("mixed-attempt".into());
-        e.observed_at += chrono::Duration::hours(1);
+        e.observed_at += awman_time::Duration::hours(1);
         if e.name() != "decision" {
             if let Some(stamp) = e.input.stamp.as_mut() {
-                stamp.at = stamp.at.map(|at| at + chrono::Duration::hours(1));
+                stamp.at = stamp.at.map(|at| at + awman_time::Duration::hours(1));
             }
         }
     }

@@ -7,7 +7,7 @@ use serde_json::json;
 pub const T0: &str = "2026-11-28T10:00:00Z";
 
 pub fn t(sec: i64) -> DateTime<Utc> {
-    T0.parse::<DateTime<Utc>>().unwrap() + chrono::Duration::seconds(sec)
+    T0.parse::<DateTime<Utc>>().unwrap() + awman_time::Duration::seconds(sec)
 }
 
 pub fn inventory(selection: SbxSelection) -> ExpectedPath {

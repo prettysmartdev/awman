@@ -107,8 +107,8 @@ pub(super) fn journal(v: Value) -> Step<Journal> {
         return Err(corrupt("unexpected native obligation"));
     }
     if j.decided_at_raw.as_deref().is_some_and(|raw| {
-        chrono::DateTime::parse_from_rfc3339(raw)
-            .map(|t| Some(t.to_utc()) != j.decided_at)
+        awman_time::DateTime::parse_from_rfc3339(raw)
+            .map(|t| Some(t.with_timezone(&awman_time::Utc)) != j.decided_at)
             .unwrap_or(true)
     }) {
         return Err(corrupt(
@@ -237,7 +237,7 @@ fn reconciled_smoke(dir: &Path, id: &str) -> bool {
     let Ok(sweep) = read_json::<Value>(&dir.join("resume-reconcile.json")) else {
         return false;
     };
-    let timestamp = |v: &Value| chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok();
+    let timestamp = |v: &Value| awman_time::DateTime::parse_from_rfc3339(v.as_str()?).ok();
     matches!(id, MAC | LINUX)
         && intent["obligation"] == id
         && sweep["schema"] == 1

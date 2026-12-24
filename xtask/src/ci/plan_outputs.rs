@@ -57,6 +57,15 @@ pub fn outputs(m: &Manifest, plan: &Plan) -> Result<BTreeMap<String, Value>> {
                     .collect::<Vec<_>>()
                     .join(","),
             );
+            let resources: BTreeSet<&str> = existing["host_resources"]
+                .as_str()
+                .unwrap_or("")
+                .split(',')
+                .chain(t.host_resources.split(','))
+                .filter(|resource| !resource.is_empty())
+                .collect();
+            existing["host_resources"] =
+                Value::String(resources.into_iter().collect::<Vec<_>>().join(","));
         } else {
             list.push(entry);
         }
@@ -111,7 +120,7 @@ mod tests {
     fn pr_plan_names_exactly_the_rendered_jobs() {
         let root = crate::gates::root();
         let m = manifest::load(&root).unwrap();
-        let today = chrono::Utc::now().date_naive();
+        let today = awman_time::Utc::now().date_naive();
         let plan = create(&m, "pr", request("pull_request"), today).unwrap();
         let o = outputs(&m, &plan).unwrap();
         let rendered: BTreeSet<String> = crate::gates::render::workflows::ci_test_jobs(&m)
@@ -147,7 +156,13 @@ mod tests {
     #[test]
     fn main_plan_uses_hosted_jobs_and_shards_have_entries() {
         let m = manifest::load(&crate::gates::root()).unwrap();
-        let plan = create(&m, "main", request("push"), chrono::Utc::now().date_naive()).unwrap();
+        let plan = create(
+            &m,
+            "main",
+            request("push"),
+            awman_time::Utc::now().date_naive(),
+        )
+        .unwrap();
         let o = outputs(&m, &plan).unwrap();
         let jobs: BTreeSet<String> = serde_json::from_value(o["jobs"].clone()).unwrap();
         assert!(jobs.iter().all(|job| !job.contains("ci-guest")));
@@ -167,7 +182,7 @@ mod tests {
             &m,
             "pr",
             request("pull_request"),
-            chrono::Utc::now().date_naive(),
+            awman_time::Utc::now().date_naive(),
         )
         .unwrap();
         let output = outputs(&m, &plan).unwrap();
@@ -206,5 +221,33 @@ mod tests {
                 .split(',')
                 .all(|suite| m.suites[suite].kind == "nextest")
         }));
+    }
+    #[test]
+    fn nightly_public_registry_grant_survives_merged_soak_suites() {
+        let m = manifest::load(&crate::gates::root()).unwrap();
+        let plan = create(
+            &m,
+            "nightly",
+            request("schedule"),
+            awman_time::Utc::now().date_naive(),
+        )
+        .unwrap();
+        let output = outputs(&m, &plan).unwrap();
+        let entries = output["shards"]["test-soak-linux-x64"].as_array().unwrap();
+        let registry = entries
+            .iter()
+            .find(|entry| {
+                entry["suites"]
+                    .as_str()
+                    .unwrap()
+                    .split(',')
+                    .any(|id| id == "soak-public-registry")
+            })
+            .unwrap();
+        assert!(registry["host_resources"]
+            .as_str()
+            .unwrap()
+            .split(',')
+            .any(|grant| grant == "public-network"));
     }
 }

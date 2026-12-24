@@ -3,7 +3,7 @@
 //! outcomes that must clear it.
 
 use super::*;
-use chrono::TimeZone;
+use awman_time::TimeZone;
 use serde_json::json;
 
 fn empty_store() -> TaskStore {
@@ -165,7 +165,7 @@ fn a_building_run_is_still_the_running_run() {
     assert_eq!(current.status, RunStatus::Running);
     assert_eq!(current.phase, Some(RunPhase::Building));
     assert_eq!(task_phase(&store), Some(RunPhase::Building));
-    let later = now() + chrono::Duration::hours(1);
+    let later = now() + awman_time::Duration::hours(1);
     assert!(store.due_for_evaluation(later).unwrap().is_empty());
 
     assert!(store.set_run_phase(&run, None).unwrap());

@@ -12,7 +12,7 @@
 use std::path::Path;
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use microsandbox_utils::log_text::{base64_decode, split_leading_timestamp, strip_ansi};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -347,7 +347,7 @@ impl ParserKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use awman_time::TimeZone;
 
     fn ts(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)

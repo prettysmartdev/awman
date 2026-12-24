@@ -402,7 +402,7 @@ impl ApiAdmission {
         })?;
         let command = command.map(|c| self.resolve_interaction(c)).transpose()?;
         let session_id = crate::data::ids::WorkerSessionId::new().to_string();
-        let created_at = crate::data::wire::format_timestamp(chrono::Utc::now());
+        let created_at = crate::data::wire::format_timestamp(awman_time::Utc::now());
         let session_dir = self.paths.session_dir(&session_id);
 
         // Validate and plan the session in Layer 2. The route only maps the typed
@@ -1000,7 +1000,7 @@ impl IdempotentAdmission {
             self.scope(),
             &self.key,
             &hash,
-            &chrono::Utc::now().to_rfc3339(),
+            &awman_time::Utc::now().to_rfc3339(),
             self.owner(),
         )?;
         if matches!(outcome, IdempotencyBegin::Fresh) {

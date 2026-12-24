@@ -968,7 +968,7 @@ impl LocalBackend {
         reason: run_entity::TerminationReason,
     ) -> MicrosandboxResult<()> {
         db.transaction(|txn| async move {
-            let now = chrono::Utc::now().naive_utc();
+            let now = awman_time::Utc::now().naive_utc();
 
             if let Some(run_id) = run_id {
                 run_entity::Entity::update_many()
@@ -1017,7 +1017,7 @@ impl LocalBackend {
             .col_expr(sandbox_entity::Column::Status, Expr::value(status))
             .col_expr(
                 sandbox_entity::Column::UpdatedAt,
-                Expr::value(chrono::Utc::now().naive_utc()),
+                Expr::value(awman_time::Utc::now().naive_utc()),
             )
             .filter(sandbox_entity::Column::Id.eq(sandbox_id))
             .filter(sandbox_entity::Column::Status.is_in(expected.iter().copied()))
@@ -1038,7 +1038,7 @@ impl LocalBackend {
                 .col_expr(sandbox_entity::Column::Status, Expr::value(status))
                 .col_expr(
                     sandbox_entity::Column::UpdatedAt,
-                    Expr::value(chrono::Utc::now().naive_utc()),
+                    Expr::value(awman_time::Utc::now().naive_utc()),
                 );
             if !status.has_active_runtime_state() {
                 update = microsandbox_db::catalog::clear_runtime_fields(&txn, update).await?;
@@ -1069,7 +1069,7 @@ impl LocalBackend {
             )
             .col_expr(
                 sandbox_entity::Column::UpdatedAt,
-                Expr::value(chrono::Utc::now().naive_utc()),
+                Expr::value(awman_time::Utc::now().naive_utc()),
             )
             .filter(sandbox_entity::Column::Id.eq(sandbox_id))
             .exec(db)
@@ -1096,7 +1096,7 @@ impl LocalBackend {
             )
             .col_expr(
                 sandbox_entity::Column::UpdatedAt,
-                Expr::value(chrono::Utc::now().naive_utc()),
+                Expr::value(awman_time::Utc::now().naive_utc()),
             )
             .filter(sandbox_entity::Column::Id.eq(sandbox_id))
             .filter(sandbox_entity::Column::Status.eq(SandboxStatus::Running))
