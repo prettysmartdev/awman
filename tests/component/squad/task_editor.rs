@@ -358,6 +358,8 @@ async fn local_editor_conflict_replay_and_rollback() {
     assert_eq!(admitted.id, run_id);
     gateway.delete(&task.name).await.unwrap();
     drop(gateway);
+    // Windows cannot remove the sandbox while the database is still open.
+    drop(store);
     sandbox.finish();
 }
 
