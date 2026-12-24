@@ -99,7 +99,7 @@ pub struct CheckoutAllocation {
     pub base_commit: Option<String>,
     /// Policy pinned when the names were generated (audit; never used to recompute).
     pub policy: NamingPolicy,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: awman_time::DateTime<awman_time::Utc>,
 }
 
 /// First 32 hex characters of SHA-256 over the JSON of `owner`. Struct and
@@ -447,12 +447,25 @@ mod tests {
             leaf_origin: NameOrigin::Generated,
             base_commit: None,
             policy: crate::data::checkout_paths::NamingPolicy::default(),
-            created_at: chrono::Utc::now(),
+            created_at: awman_time::Utc::now(),
         };
         let mut second = owner();
         second.project = Some("p".into());
         let gone = record(owner(), "awman-ENG-1", "awman/ENG-1");
         let live = record(second.clone(), "awman-ENG-1-2", "awman/ENG-1-2");
+        // Allocation records introduced with readable names must retain the
+        // timestamp bytes already written by the former chrono backend.
+        for timestamp in [
+            "2026-12-18T12:34:56Z",
+            "2026-12-18T12:34:56.123Z",
+            "2026-12-18T12:34:56.123456Z",
+            "2026-12-18T12:34:56.123456789Z",
+        ] {
+            let mut historical = serde_json::to_value(&gone).unwrap();
+            historical["createdAt"] = serde_json::json!(timestamp);
+            let decoded: CheckoutAllocation = serde_json::from_value(historical.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), historical);
+        }
         store.save(&gone).unwrap();
         store.save(&live).unwrap();
 

@@ -33,7 +33,10 @@ async fn linked(server: &FakeWorkServer) -> Arc<WspSession> {
 async fn claim(server: &FakeWorkServer, session: &WspSession, id: &str) -> awman_wsp::Lease {
     server
         .server()
-        .enqueue(awman_wsp::conformance::work_item(id), chrono::Utc::now())
+        .enqueue(
+            awman_wsp::conformance::work_item(id),
+            awman_time::Utc::now(),
+        )
         .unwrap();
     let ClaimOutcome::Leased(lease) = session.claim(Some(id), 0).await.unwrap() else {
         panic!("lease missing")
@@ -53,7 +56,7 @@ async fn configured_lease_lifetime_applies_to_claims_and_heartbeats() {
     let sandbox = support::sandbox(
         "worker::protocol::configured_lease_lifetime_applies_to_claims_and_heartbeats",
     );
-    let ttl = chrono::Duration::seconds(30);
+    let ttl = awman_time::Duration::seconds(30);
     let server = FakeWorkServer::start_with(
         &sandbox,
         Arc::new(awman_wsp::mock::MockWorkServer::new().with_lease_ttl(ttl)),
@@ -276,7 +279,7 @@ async fn terminal_relay_forwards_snapshot_then_output_and_stops_cleanly() {
         .server()
         .enqueue(
             awman_wsp::conformance::work_item("terminal"),
-            chrono::Utc::now(),
+            awman_time::Utc::now(),
         )
         .unwrap();
     server.server().set_terminal("terminal", true, false);

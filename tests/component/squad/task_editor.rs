@@ -342,7 +342,7 @@ async fn local_editor_conflict_replay_and_rollback() {
     draft.create.as_mut().unwrap().name = "running-task".into();
     draft.description = Change::Set("original".into());
     let (task, baseline) = saved(gateway.editor_save(&save(draft)).await.unwrap());
-    let now = chrono::Utc::now();
+    let now = awman_time::Utc::now();
     store.request_trigger(&task.name, now).unwrap();
     store.set_backoff(&task.name, Some(now)).unwrap();
     let run_id = store.start_run(&task.id, None, now).unwrap();

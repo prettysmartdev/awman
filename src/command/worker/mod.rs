@@ -40,8 +40,8 @@ use crate::engine::{
         session::{LeaseRef, WspSession},
     },
 };
+use awman_time::Utc;
 use awman_wsp::{ClaimOutcome, RegisterRequest, ReleaseReason, ReleaseRequest};
-use chrono::Utc;
 use std::{
     collections::BTreeMap,
     sync::{

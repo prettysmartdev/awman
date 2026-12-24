@@ -218,7 +218,7 @@ fn select<'m>(m: &'m Manifest, o: &Options, build: &str) -> Result<Vec<(&'m str,
 
 /// True when some gate places `suite` on `build`. A suite that no gate places
 /// on any build (tier-only suites such as soak) is accepted on every build.
-fn suite_runs_on_build(m: &Manifest, suite: &str, build: &str) -> bool {
+pub(crate) fn suite_runs_on_build(m: &Manifest, suite: &str, build: &str) -> bool {
     let mut placed = false;
     for gate in m.gates.values() {
         for cell in &gate.cells {
@@ -521,6 +521,21 @@ fn install_runner(root: &Path) -> Result<ExitCode> {
 
 // ── run ──────────────────────────────────────────────────────────────────────
 
+fn prepare_evidence_dir(root: &Path, requested: Option<&Path>) -> Result<Option<PathBuf>> {
+    requested
+        .map(|dir| {
+            let dir = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                root.join(dir)
+            };
+            std::fs::create_dir_all(&dir)?;
+            dir.canonicalize()
+                .context("resolve test evidence directory")
+        })
+        .transpose()
+}
+
 fn run_suites(root: &Path, o: &Options) -> Result<ExitCode> {
     let m = crate::manifest::load(root)?;
     artifact_input(o)?;
@@ -554,9 +569,9 @@ fn run_suites(root: &Path, o: &Options) -> Result<ExitCode> {
     if nextest && o.runner == Runner::Nextest {
         require_nextest(root, &m)?;
     }
-    if let Some(dir) = &o.evidence_dir {
-        std::fs::create_dir_all(dir)?;
-    }
+    // Nextest runs integration binaries from their package directories. Bind
+    // one absolute output path before crossing that working-directory boundary.
+    let evidence_dir = prepare_evidence_dir(root, o.evidence_dir.as_deref())?;
 
     let isolation = isolation::Run::new()?;
     let mut failed = Vec::new();
@@ -576,11 +591,10 @@ fn run_suites(root: &Path, o: &Options) -> Result<ExitCode> {
                 .env(&m.test_env["artifact"], path)
                 .env(&m.test_env["artifact_sha256"], digest);
         }
-        if let Some(dir) = &o.evidence_dir {
+        if let Some(dir) = &evidence_dir {
             command.env(&m.test_env["evidence"], dir);
         }
-        let expected = if let Some(dir) = o
-            .evidence_dir
+        let expected = if let Some(dir) = evidence_dir
             .as_ref()
             .filter(|_| o.runner == Runner::Nextest)
         {
@@ -641,7 +655,7 @@ fn run_suites(root: &Path, o: &Options) -> Result<ExitCode> {
             "expected": expected,
             "execution_ms": started.elapsed().as_millis() as u64,
         }));
-        if let (Some(dir), Runner::Nextest) = (&o.evidence_dir, o.runner) {
+        if let (Some(dir), Runner::Nextest) = (&evidence_dir, o.runner) {
             ensure!(
                 code != 0 || junit.is_file(),
                 "nextest passed but produced no current JUnit evidence at {}",
@@ -698,7 +712,7 @@ fn run_suites(root: &Path, o: &Options) -> Result<ExitCode> {
             failed.push(id.to_string());
         }
     }
-    if let Some(dir) = &o.evidence_dir {
+    if let Some(dir) = &evidence_dir {
         // The Actions controller authenticates and reconciles these raw records.
         // Invocation timings are diagnostic wall time, including runner startup.
         let run = serde_json::json!({
@@ -1114,6 +1128,37 @@ fn artifact_input(o: &Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn package_working_directory_cannot_redirect_test_records() {
+        use awman_test_support::{TestCase, TestSandbox};
+        let s = TestSandbox::for_test(TestCase::component("test::package_evidence_path"));
+        let package = s.work().join("crates/package");
+        std::fs::create_dir_all(&package).unwrap();
+        let dir = prepare_evidence_dir(&s.work(), Some(Path::new("evidence")))
+            .unwrap()
+            .unwrap();
+        assert!(dir.is_absolute());
+        s.command("sh")
+            .args([
+                "-c",
+                "printf 'record' > \"$AWMAN_TEST_EVIDENCE_DIR/generated.json\"",
+            ])
+            .env("AWMAN_TEST_EVIDENCE_DIR", &dir)
+            .current_dir(&package)
+            .run()
+            .assert_success();
+        assert_eq!(
+            std::fs::read(s.work().join("evidence/generated.json")).unwrap(),
+            b"record"
+        );
+        assert!(!package.join("evidence").exists());
+        assert!(prepare_evidence_dir(&s.work(), None).unwrap().is_none());
+        std::fs::write(s.work().join("occupied"), b"file").unwrap();
+        assert!(prepare_evidence_dir(&s.work(), Some(Path::new("occupied/evidence"))).is_err());
+        s.finish();
+    }
 
     #[test]
     fn all_blocked_suites_exit_as_infrastructure_but_failures_and_skips_do_not() {

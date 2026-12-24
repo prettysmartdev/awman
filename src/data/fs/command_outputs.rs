@@ -183,7 +183,7 @@ pub fn list_output_dir(
             modified_at: before
                 .modified()
                 .ok()
-                .map(|time| chrono::DateTime::<chrono::Utc>::from(time).to_rfc3339()),
+                .map(|time| awman_time::DateTime::<awman_time::Utc>::from(time).to_rfc3339()),
         });
         Ok(())
     })?;

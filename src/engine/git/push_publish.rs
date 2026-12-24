@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -442,8 +442,9 @@ impl PushPublisher {
                 ));
             }
             let first = *first_failure.get_or_insert_with(tokio::time::Instant::now);
-            let first =
-                now - chrono::Duration::from_std(first.elapsed()).unwrap_or(chrono::Duration::MAX);
+            let first = now
+                - awman_time::Duration::from_std(first.elapsed())
+                    .unwrap_or(awman_time::Duration::MAX);
             match self.policy.decide(attempt, class, now, first) {
                 PushRetryDecision::Retry {
                     after,

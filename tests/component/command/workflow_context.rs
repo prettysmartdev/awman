@@ -595,7 +595,7 @@ async fn scheduled_verdict_run(test: &'static str, proceed: bool, close: bool) {
     let (engines, runtime) = engines(&s, &session, Some(proceed), false);
     let store = Arc::new(TaskStore::open(&s.work().join("tasks.db")).unwrap());
     store.migrate().unwrap();
-    let now = chrono::Utc::now();
+    let now = awman_time::Utc::now();
     let task = Task {
         id: awman::data::ids::TaskId::new(),
         name: "scheduled-verdict".into(),

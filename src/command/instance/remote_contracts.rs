@@ -158,7 +158,7 @@ fn slot(step_name: &str, terminal: Option<TerminalId>) -> SlotSnapshot {
         container_name: String::new(),
         terminal_id: terminal,
         acp: None,
-        started_at: chrono::Utc::now(),
+        started_at: awman_time::Utc::now(),
         stats: None,
         program_status: None,
         stuck: false,
@@ -224,7 +224,7 @@ fn instance_snapshot(tabs: Vec<TabSnapshot>) -> InstanceSnapshot {
     InstanceSnapshot {
         state_seq: 0,
         instance_id: InstanceId::new(),
-        created_at: chrono::Utc::now(),
+        created_at: awman_time::Utc::now(),
         annotations: Annotations::new(),
         primary_frontend_kind: Some(FrontendKindWire::Tui),
         frontends: Vec::new(),

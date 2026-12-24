@@ -738,7 +738,9 @@ async fn check_source(
             );
             assert!(!launch.skill_warnings.is_empty(), "{context}");
             for warning in &launch.skill_warnings {
-                let other = warning.other.as_ref().expect("only collisions here");
+                let other = warning.other.as_ref().unwrap_or_else(|| {
+                    panic!("{context}: expected collision, got {warning:?}\n{output}")
+                });
                 assert!(
                     reports[0].contains(&other.path.display().to_string()),
                     "{context}: {other:?}\n{}",

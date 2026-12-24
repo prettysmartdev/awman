@@ -61,6 +61,67 @@ fn git_runs_with_the_sandbox_identity_and_config() {
 }
 
 #[test]
+fn git_commits_do_not_start_implicit_maintenance() {
+    let sandbox = sandbox("fixtures::git_commits_do_not_start_implicit_maintenance");
+    let repo = RepoBuilder::new(&sandbox, "app").init();
+    let trace_commit = |label: &str, enable_auto: bool| {
+        let trace = sandbox.tmp().join(format!("{label}.json"));
+        // Join the positive control's maintenance too: it proves the trace
+        // detects an automatic child without intentionally leaking one.
+        let mut args = vec![
+            "-c",
+            "maintenance.autoDetach=false",
+            "-c",
+            "gc.autoDetach=false",
+        ];
+        if enable_auto {
+            args.extend(["-c", "maintenance.auto=true"]);
+        }
+        args.extend(["commit", "-q", "--allow-empty", "-m", label]);
+        sandbox
+            .command("git")
+            .args(&args)
+            .current_dir(repo.path())
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+            .env("GIT_TRACE2_EVENT", &trace)
+            .run()
+            .assert_success();
+        let events: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(events.iter().any(|event| {
+            event["event"] == "start"
+                && event["argv"]
+                    .as_array()
+                    .is_some_and(|args| args.iter().any(|arg| arg == "commit"))
+        }));
+        events
+            .into_iter()
+            .filter(|event| {
+                event["event"] == "child_start"
+                    && event["argv"].as_array().is_some_and(|args| {
+                        args.iter().any(|arg| arg == "maintenance" || arg == "gc")
+                    })
+            })
+            .collect::<Vec<_>>()
+    };
+    let implicit = trace_commit("fixture-default", false);
+    assert!(implicit.is_empty(), "implicit maintenance: {implicit:?}");
+    let first = repo.head();
+    let explicit = trace_commit("foreground-positive-control", true);
+    assert!(
+        !explicit.is_empty(),
+        "trace did not observe the positive control"
+    );
+    assert_ne!(repo.head(), first);
+    assert!(repo.git(&["status", "--porcelain"]).is_empty());
+    sandbox.finish();
+}
+
+#[test]
 fn text_fixtures_land_in_the_repository() {
     let sandbox = sandbox("fixtures::text_fixtures_land_in_the_repository");
     let repo = RepoBuilder::new(&sandbox, "app").init();

@@ -30,6 +30,8 @@ try {
     if (-not (Test-Path $compiler)) { throw "BLOCKED[msvc-compiler]: $compiler is unavailable" }
     $linker = Join-Path $compilerDir "link.exe"
     if (-not (Test-Path $linker)) { throw "BLOCKED[msvc-linker]: $linker is unavailable" }
+    $scanner = Join-Path $compilerDir "dumpbin.exe"
+    if (-not (Test-Path $scanner)) { throw "BLOCKED[dependency-scanner]: native dumpbin.exe is unavailable" }
     # The hosted runner's Git Bash PATH has its own tools first. Make MSVC's
     # compiler and tools available to C build scripts in isolated test runs.
     $env:PATH = "$compilerDir;$env:PATH"
@@ -78,18 +80,26 @@ try {
     & $probe --fail --silent --show-error --max-time 10 --head https://github.com/ | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "BLOCKED[offline]: firewall probe baseline unavailable" }
     New-NetFirewallRule -Name $probeRule -DisplayName $probeRule -Program $probe -Direction Outbound -Action Block -Profile Any | Out-Null
-    & $probe --fail --silent --show-error --max-time 5 --head https://github.com/ | Out-Null
-    if ($LASTEXITCODE -eq 0) { throw "BLOCKED[offline]: outbound denial probe failed" }
+    # Only this probe expects a native failure. Do not let PowerShell turn that
+    # expected denial into a terminating error or suppress other native exits.
+    $denialExit = & {
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $probe --fail --silent --show-error --max-time 5 --head https://github.com/ | Out-Null
+        $LASTEXITCODE
+    }
+    if ($denialExit -eq 0) { throw "BLOCKED[offline]: outbound denial probe failed" }
     New-NetFirewallRule -Name $artifactRule -DisplayName $artifactRule -Program $exe -Direction Outbound -Action Block -Profile Any | Out-Null
     $rule = Get-NetFirewallRule -Name $artifactRule -PolicyStore ActiveStore
     $filter = $rule | Get-NetFirewallApplicationFilter
     if ($rule.Enabled -ne "True" -or $rule.Action -ne "Block" -or $filter.Program -ne $exe) {
         throw "BLOCKED[offline]: exact executable rule not active"
     }
-    $env:AWMAN_TEST_HOST_RESOURCES = "offline=windows-firewall"
+    $env:AWMAN_TEST_HOST_RESOURCES = "offline=windows-firewall,dependency-scanner=$scanner"
     $status = 0
     foreach ($suite in $Suites.Split(',')) {
-        cargo xtask test run --suite $suite --build $Build --artifact $exe --artifact-sha256 $Sha256 --evidence-dir (Join-Path $Evidence $suite)
+        # pwsh on hosted Windows does not define HOME. Use the same private
+        # runner canary as the regular test jobs; Git Bash resolves USERPROFILE.
+        & bash tools/ci-test-home.sh cargo xtask test run --suite $suite --build $Build --artifact $exe --artifact-sha256 $Sha256 --evidence-dir (Join-Path $Evidence $suite)
         if ($LASTEXITCODE -ne 0) { $status = $LASTEXITCODE }
     }
 } finally {

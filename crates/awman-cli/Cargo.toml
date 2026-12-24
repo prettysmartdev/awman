@@ -63,7 +63,7 @@ anyhow = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true }
 tracing-subscriber = { workspace = true }
-chrono = { workspace = true }
+awman-time = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # The shared fake CLI enables console VT output through a safe API.

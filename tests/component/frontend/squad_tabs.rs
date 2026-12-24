@@ -549,13 +549,15 @@ async fn two_live_presenters_restore_and_transfer_the_same_task_terminal() {
     let task: awman::data::fs::Task = serde_json::from_value(serde_json::json!({
         "id": TaskId::new(), "name": "daily", "description": "daily upkeep",
         "repo_scope": s.work(), "mount_scope": "directory", "overlays": [],
-        "interval_secs": 3600, "status": "active", "created_at": chrono::Utc::now(),
-        "updated_at": chrono::Utc::now()
+        "interval_secs": 3600, "status": "active", "created_at": awman_time::Utc::now(),
+        "updated_at": awman_time::Utc::now()
     }))
     .unwrap();
     let store = api.api.runtime.core().task_store();
     store.create(&task).unwrap();
-    let run_id = store.start_run(&task.id, None, chrono::Utc::now()).unwrap();
+    let run_id = store
+        .start_run(&task.id, None, awman_time::Utc::now())
+        .unwrap();
     let run = SquadRunStart {
         task: task.id.clone(),
         task_name: "daily".into(),

@@ -43,6 +43,15 @@ on:
       verdict:
         description: passed, failed or blocked
         value: ${{ jobs.gate.outputs.verdict }}
+      linux_x64_default_archive_sha256:
+        description: Independent Linux x64 default test archive digest
+        value: ${{ jobs.build-linux-x64-default.outputs.archive_sha256 }}
+      linux_x64_default_expected_sha256:
+        description: Independent Linux x64 default test inventory digest
+        value: ${{ jobs.build-linux-x64-default.outputs.expected_sha256 }}
+      linux_x64_default_binary_sha256:
+        description: Independent Linux x64 default debug executable digest
+        value: ${{ jobs.build-linux-x64-default.outputs.binary_sha256 }}
 
 # Read-only by default; no job in this file holds a write scope.
 permissions:
@@ -808,9 +817,18 @@ jobs:
           SHARD_N: ${{ matrix.shard.n }}
           AWMAN_TEST_HOST_RESOURCES: ${{ matrix.shard.host_resources }}
         run: |
+          if [ -n "${AWMAN_PRIVATE_REGISTRY_RESOURCES:-}" ]; then
+            export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES"
+          fi
           bash tools/ci-test-home.sh cargo xtask test run --suite "$SUITES" --build linux-x64-default \
             --archive archive/test-archive-linux-x64-default.tar.zst \
             --shard "$SHARD_I/$SHARD_N" --evidence-dir evidence
+      - name: Remove owned private registry and disposable credentials
+        if: ${{ always() }}
+        run: |
+          if [ -n "${{ env.AWMAN_PRIVATE_REGISTRY_RESOURCES }}" ] || [ -d "$RUNNER_TEMP/awman-private-registry-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]; then
+            bash ci/private-registry.sh cleanup
+          fi
       - name: Leak sweep (processes, containers, VMs, temp roots of this run)
         if: ${{ always() }}
         run: cargo xtask ci sweep
@@ -882,9 +900,18 @@ jobs:
           SHARD_N: ${{ matrix.shard.n }}
           AWMAN_TEST_HOST_RESOURCES: ${{ matrix.shard.host_resources }}
         run: |
+          if [ -n "${AWMAN_PRIVATE_REGISTRY_RESOURCES:-}" ]; then
+            export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES"
+          fi
           bash tools/ci-test-home.sh cargo xtask test run --suite "$SUITES" --build linux-arm64-builtin \
             --archive archive/test-archive-linux-arm64-builtin.tar.zst \
             --shard "$SHARD_I/$SHARD_N" --evidence-dir evidence
+      - name: Remove owned private registry and disposable credentials
+        if: ${{ always() }}
+        run: |
+          if [ -n "${{ env.AWMAN_PRIVATE_REGISTRY_RESOURCES }}" ] || [ -d "$RUNNER_TEMP/awman-private-registry-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]; then
+            bash ci/private-registry.sh cleanup
+          fi
       - name: Leak sweep (processes, containers, VMs, temp roots of this run)
         if: ${{ always() }}
         run: cargo xtask ci sweep
@@ -956,9 +983,18 @@ jobs:
           SHARD_N: ${{ matrix.shard.n }}
           AWMAN_TEST_HOST_RESOURCES: ${{ matrix.shard.host_resources }}
         run: |
+          if [ -n "${AWMAN_PRIVATE_REGISTRY_RESOURCES:-}" ]; then
+            export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES"
+          fi
           bash tools/ci-test-home.sh cargo xtask test run --suite "$SUITES" --build linux-x64-builtin \
             --archive archive/test-archive-linux-x64-builtin.tar.zst \
             --shard "$SHARD_I/$SHARD_N" --evidence-dir evidence
+      - name: Remove owned private registry and disposable credentials
+        if: ${{ always() }}
+        run: |
+          if [ -n "${{ env.AWMAN_PRIVATE_REGISTRY_RESOURCES }}" ] || [ -d "$RUNNER_TEMP/awman-private-registry-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]; then
+            bash ci/private-registry.sh cleanup
+          fi
       - name: Leak sweep (processes, containers, VMs, temp roots of this run)
         if: ${{ always() }}
         run: cargo xtask ci sweep
@@ -1030,9 +1066,18 @@ jobs:
           SHARD_N: ${{ matrix.shard.n }}
           AWMAN_TEST_HOST_RESOURCES: ${{ matrix.shard.host_resources }}
         run: |
+          if [ -n "${AWMAN_PRIVATE_REGISTRY_RESOURCES:-}" ]; then
+            export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES"
+          fi
           bash tools/ci-test-home.sh cargo xtask test run --suite "$SUITES" --build linux-x64-default \
             --archive archive/test-archive-linux-x64-default.tar.zst \
             --shard "$SHARD_I/$SHARD_N" --evidence-dir evidence
+      - name: Remove owned private registry and disposable credentials
+        if: ${{ always() }}
+        run: |
+          if [ -n "${{ env.AWMAN_PRIVATE_REGISTRY_RESOURCES }}" ] || [ -d "$RUNNER_TEMP/awman-private-registry-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]; then
+            bash ci/private-registry.sh cleanup
+          fi
       - name: Leak sweep (processes, containers, VMs, temp roots of this run)
         if: ${{ always() }}
         run: cargo xtask ci sweep
@@ -1104,9 +1149,18 @@ jobs:
           SHARD_N: ${{ matrix.shard.n }}
           AWMAN_TEST_HOST_RESOURCES: ${{ matrix.shard.host_resources }}
         run: |
+          if [ -n "${AWMAN_PRIVATE_REGISTRY_RESOURCES:-}" ]; then
+            export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES"
+          fi
           bash tools/ci-test-home.sh cargo xtask test run --suite "$SUITES" --build macos-arm64-default \
             --archive archive/test-archive-macos-arm64-default.tar.zst \
             --shard "$SHARD_I/$SHARD_N" --evidence-dir evidence
+      - name: Remove owned private registry and disposable credentials
+        if: ${{ always() }}
+        run: |
+          if [ -n "${{ env.AWMAN_PRIVATE_REGISTRY_RESOURCES }}" ] || [ -d "$RUNNER_TEMP/awman-private-registry-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]; then
+            bash ci/private-registry.sh cleanup
+          fi
       - name: Leak sweep (processes, containers, VMs, temp roots of this run)
         if: ${{ always() }}
         run: cargo xtask ci sweep
@@ -1178,9 +1232,18 @@ jobs:
           SHARD_N: ${{ matrix.shard.n }}
           AWMAN_TEST_HOST_RESOURCES: ${{ matrix.shard.host_resources }}
         run: |
+          if [ -n "${AWMAN_PRIVATE_REGISTRY_RESOURCES:-}" ]; then
+            export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES"
+          fi
           bash tools/ci-test-home.sh cargo xtask test run --suite "$SUITES" --build windows-x64-default \
             --archive archive/test-archive-windows-x64-default.tar.zst \
             --shard "$SHARD_I/$SHARD_N" --evidence-dir evidence
+      - name: Remove owned private registry and disposable credentials
+        if: ${{ always() }}
+        run: |
+          if [ -n "${{ env.AWMAN_PRIVATE_REGISTRY_RESOURCES }}" ] || [ -d "$RUNNER_TEMP/awman-private-registry-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]; then
+            bash ci/private-registry.sh cleanup
+          fi
       - name: Leak sweep (processes, containers, VMs, temp roots of this run)
         if: ${{ always() }}
         run: cargo xtask ci sweep
@@ -1252,9 +1315,18 @@ jobs:
           SHARD_N: ${{ matrix.shard.n }}
           AWMAN_TEST_HOST_RESOURCES: ${{ matrix.shard.host_resources }}
         run: |
+          if [ -n "${AWMAN_PRIVATE_REGISTRY_RESOURCES:-}" ]; then
+            export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES"
+          fi
           bash tools/ci-test-home.sh cargo xtask test run --suite "$SUITES" --build linux-x64-default \
             --archive archive/test-archive-linux-x64-default.tar.zst \
             --shard "$SHARD_I/$SHARD_N" --evidence-dir evidence
+      - name: Remove owned private registry and disposable credentials
+        if: ${{ always() }}
+        run: |
+          if [ -n "${{ env.AWMAN_PRIVATE_REGISTRY_RESOURCES }}" ] || [ -d "$RUNNER_TEMP/awman-private-registry-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]; then
+            bash ci/private-registry.sh cleanup
+          fi
       - name: Leak sweep (processes, containers, VMs, temp roots of this run)
         if: ${{ always() }}
         run: cargo xtask ci sweep
@@ -1285,11 +1357,6 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards)['test-soak-linux-x64-private-registry'] || fromJSON('[{"i":1,"n":1,"suites":""}]') }}
-    services:
-      registry:
-        image: registry:2.8.3
-        ports:
-          - 5000:5000
     env:
       GATE: ${{ needs.plan.outputs.gate }}
       AWMAN_TEST_LEASE: ${{ strategy.job-index }}
@@ -1305,6 +1372,8 @@ jobs:
           toolchain: "1.94.0"
       - name: Allocate this job attempt
         run: cargo xtask ci sweep --init
+      - name: Provision owned authenticated TLS registry
+        run: bash ci/private-registry.sh prepare
       - name: Download the test archive
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1331,9 +1400,18 @@ jobs:
           SHARD_N: ${{ matrix.shard.n }}
           AWMAN_TEST_HOST_RESOURCES: ${{ matrix.shard.host_resources }}
         run: |
+          if [ -n "${AWMAN_PRIVATE_REGISTRY_RESOURCES:-}" ]; then
+            export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES"
+          fi
           bash tools/ci-test-home.sh cargo xtask test run --suite "$SUITES" --build linux-x64-default \
             --archive archive/test-archive-linux-x64-default.tar.zst \
             --shard "$SHARD_I/$SHARD_N" --evidence-dir evidence
+      - name: Remove owned private registry and disposable credentials
+        if: ${{ always() }}
+        run: |
+          if [ -n "${{ env.AWMAN_PRIVATE_REGISTRY_RESOURCES }}" ] || [ -d "$RUNNER_TEMP/awman-private-registry-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]; then
+            bash ci/private-registry.sh cleanup
+          fi
       - name: Leak sweep (processes, containers, VMs, temp roots of this run)
         if: ${{ always() }}
         run: cargo xtask ci sweep
@@ -1405,9 +1483,18 @@ jobs:
           SHARD_N: ${{ matrix.shard.n }}
           AWMAN_TEST_HOST_RESOURCES: ${{ matrix.shard.host_resources }}
         run: |
+          if [ -n "${AWMAN_PRIVATE_REGISTRY_RESOURCES:-}" ]; then
+            export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES"
+          fi
           bash tools/ci-test-home.sh cargo xtask test run --suite "$SUITES" --build linux-x64-default \
             --archive archive/test-archive-linux-x64-default.tar.zst \
             --shard "$SHARD_I/$SHARD_N" --evidence-dir evidence
+      - name: Remove owned private registry and disposable credentials
+        if: ${{ always() }}
+        run: |
+          if [ -n "${{ env.AWMAN_PRIVATE_REGISTRY_RESOURCES }}" ] || [ -d "$RUNNER_TEMP/awman-private-registry-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]; then
+            bash ci/private-registry.sh cleanup
+          fi
       - name: Leak sweep (processes, containers, VMs, temp roots of this run)
         if: ${{ always() }}
         run: cargo xtask ci sweep
@@ -1479,9 +1566,18 @@ jobs:
           SHARD_N: ${{ matrix.shard.n }}
           AWMAN_TEST_HOST_RESOURCES: ${{ matrix.shard.host_resources }}
         run: |
+          if [ -n "${AWMAN_PRIVATE_REGISTRY_RESOURCES:-}" ]; then
+            export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES"
+          fi
           bash tools/ci-test-home.sh cargo xtask test run --suite "$SUITES" --build macos-arm64-default \
             --archive archive/test-archive-macos-arm64-default.tar.zst \
             --shard "$SHARD_I/$SHARD_N" --evidence-dir evidence
+      - name: Remove owned private registry and disposable credentials
+        if: ${{ always() }}
+        run: |
+          if [ -n "${{ env.AWMAN_PRIVATE_REGISTRY_RESOURCES }}" ] || [ -d "$RUNNER_TEMP/awman-private-registry-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]; then
+            bash ci/private-registry.sh cleanup
+          fi
       - name: Leak sweep (processes, containers, VMs, temp roots of this run)
         if: ${{ always() }}
         run: cargo xtask ci sweep
@@ -1553,9 +1649,18 @@ jobs:
           SHARD_N: ${{ matrix.shard.n }}
           AWMAN_TEST_HOST_RESOURCES: ${{ matrix.shard.host_resources }}
         run: |
+          if [ -n "${AWMAN_PRIVATE_REGISTRY_RESOURCES:-}" ]; then
+            export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES"
+          fi
           bash tools/ci-test-home.sh cargo xtask test run --suite "$SUITES" --build windows-x64-default \
             --archive archive/test-archive-windows-x64-default.tar.zst \
             --shard "$SHARD_I/$SHARD_N" --evidence-dir evidence
+      - name: Remove owned private registry and disposable credentials
+        if: ${{ always() }}
+        run: |
+          if [ -n "${{ env.AWMAN_PRIVATE_REGISTRY_RESOURCES }}" ] || [ -d "$RUNNER_TEMP/awman-private-registry-$GITHUB_JOB-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" ]; then
+            bash ci/private-registry.sh cleanup
+          fi
       - name: Leak sweep (processes, containers, VMs, temp roots of this run)
         if: ${{ always() }}
         run: cargo xtask ci sweep

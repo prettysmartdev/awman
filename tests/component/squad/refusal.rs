@@ -151,7 +151,7 @@ async fn runtime_refusal_precedes_task_allocation_and_every_runtime_call() {
     assert_eq!(error, "squad needs a container runtime handle for the runtime \"no-container-handle\", and this engine bundle was not given one.");
     let store = Arc::new(TaskStore::open(std::path::Path::new(":memory:")).unwrap());
     store.migrate().unwrap();
-    let now = chrono::Utc::now();
+    let now = awman_time::Utc::now();
     let existing = awman::data::fs::task_store::Task {
         id: awman::data::ids::TaskId::new(),
         name: "existing-task".into(),

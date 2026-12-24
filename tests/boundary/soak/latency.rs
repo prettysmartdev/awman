@@ -25,6 +25,11 @@ async fn daemon_status_round_trip_latency_is_recorded() {
         support::soak_sandbox("soak::latency::daemon_status_round_trip_latency_is_recorded");
     let docker = sandbox.require::<Docker>();
     sandbox.grant(&docker);
+    awman_test_support::fixtures::ConfigTree::new()
+        .global(serde_json::json!({
+            "daemon": {"features": {"engine": {"enabled": true}}}
+        }))
+        .write(&sandbox, None);
     let env = support::env_snapshot(&sandbox);
     let paths = DataPaths::from_env(&env).expect("data paths").daemon();
     let mut daemon = support::awman(&sandbox)

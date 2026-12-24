@@ -99,7 +99,7 @@ impl SquadPaths {
 pub struct TaskImageState {
     pub legacy_checked: bool,
     pub from: PathBuf,
-    pub at: chrono::DateTime<chrono::Utc>,
+    pub at: awman_time::DateTime<awman_time::Utc>,
 }
 
 /// What a legacy file is to the image it builds.
@@ -319,7 +319,7 @@ impl TaskImageContext {
         let state = TaskImageState {
             legacy_checked: true,
             from: from.to_path_buf(),
-            at: chrono::Utc::now(),
+            at: awman_time::Utc::now(),
         };
         let bytes = serde_json::to_vec_pretty(&state)
             .map_err(|e| DataError::Other(format!("{}: {e}", path.display())))?;

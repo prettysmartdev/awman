@@ -768,7 +768,7 @@ fn allocate_row(
                     .as_ref()
                     .or(row.existing.as_ref())
                     .map_or_else(|| accepted.policy.clone(), |a| a.policy.clone()),
-                created_at: chrono::Utc::now(),
+                created_at: awman_time::Utc::now(),
             };
             if let Err(error) = store.save(&allocation) {
                 // Cleanup takes this lock itself to forget records.

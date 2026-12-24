@@ -48,9 +48,8 @@ required-features = ["ts"]
 name = "config_patch"
 path = "tests/config_patch.rs"
 
-[dependencies.chrono]
-version = "0.4"
-features = ["serde"]
+[dependencies.awman-time]
+path = "../../crates/awman-time"
 
 [dependencies.dprint-plugin-typescript]
 version = "=0.95"

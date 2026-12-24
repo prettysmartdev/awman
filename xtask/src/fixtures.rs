@@ -69,6 +69,7 @@ struct Wanted {
     sha256: Option<String>,
     source: Option<String>,
     pending: Option<String>,
+    executable: bool,
 }
 
 fn wanted(m: &Manifest, tier: Option<&str>, store: &Path) -> Vec<Wanted> {
@@ -87,6 +88,7 @@ fn wanted(m: &Manifest, tier: Option<&str>, store: &Path) -> Vec<Wanted> {
             sha256: f.sha256.clone(),
             source: f.source.clone(),
             pending: f.pending.clone(),
+            executable: false,
         });
     }
     let previous_needed = tier.is_none_or(|t| {
@@ -109,6 +111,7 @@ fn wanted(m: &Manifest, tier: Option<&str>, store: &Path) -> Vec<Wanted> {
                     p.version, p.asset
                 )),
                 pending: p.pending.clone(),
+                executable: true,
             });
         }
     }
@@ -143,6 +146,9 @@ fn fetch(root: &Path, tier: Option<&str>, store: &Path) -> Result<ExitCode> {
             continue;
         };
         if w.path.is_file() && crate::evidence::digest::sha256_file(&w.path)? == digest {
+            if w.executable {
+                recipes::executable(&w.path)?;
+            }
             eprintln!("fixtures: {} present and verified", w.id);
             continue;
         }
@@ -153,7 +159,7 @@ fn fetch(root: &Path, tier: Option<&str>, store: &Path) -> Result<ExitCode> {
             ));
             continue;
         };
-        download_verified(url, digest, &w.path)?;
+        download_verified(url, digest, &w.path, w.executable)?;
         eprintln!("fixtures: {} fetched and verified", w.id);
     }
     report(blocked)
@@ -161,7 +167,7 @@ fn fetch(root: &Path, tier: Option<&str>, store: &Path) -> Result<ExitCode> {
 
 /// Downloads to a temporary name, verifies, then renames into place, so an
 /// incomplete or wrong file never sits at the fixture's path.
-fn download_verified(url: &str, digest: &str, path: &Path) -> Result<()> {
+fn download_verified(url: &str, digest: &str, path: &Path, executable: bool) -> Result<()> {
     let dir = path.parent().context("fixture path without a parent")?;
     std::fs::create_dir_all(dir)?;
     let partial = path.with_extension("partial");
@@ -184,12 +190,24 @@ fn download_verified(url: &str, digest: &str, path: &Path) -> Result<()> {
     if !status.success() {
         bail!("download failed: {url}");
     }
-    let actual = crate::evidence::digest::sha256_file(&partial)?;
+    place_verified(&partial, digest, path, executable)
+}
+
+/// Only digest-verified published executables gain execute permission. Archive
+/// fixtures keep their data-file mode; a mismatch cannot replace a cached asset.
+fn place_verified(partial: &Path, digest: &str, path: &Path, executable: bool) -> Result<()> {
+    let actual = crate::evidence::digest::sha256_file(partial)?;
     if actual != digest {
-        std::fs::remove_file(&partial)?;
-        bail!("{url}: SHA-256 {actual} does not match the pinned {digest}");
+        std::fs::remove_file(partial)?;
+        bail!(
+            "{}: SHA-256 {actual} does not match the pinned {digest}",
+            path.display()
+        );
     }
-    std::fs::rename(&partial, path)?;
+    if executable {
+        recipes::executable(partial)?;
+    }
+    std::fs::rename(partial, path)?;
     Ok(())
 }
 
@@ -268,4 +286,48 @@ fn publish_plan(root: &Path) -> Result<ExitCode> {
         serde_json::to_string_pretty(&serde_json::json!({"schema": 1, "items": items}))?
     );
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn downloaded_predecessors_gain_execute_permission_only_after_digest_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("download.partial");
+        let asset = dir.path().join("previous-awman");
+        let bytes = b"pinned published executable";
+        let digest = crate::evidence::digest::sha256(bytes);
+        let download = || {
+            std::fs::write(&partial, bytes).unwrap();
+            std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o644)).unwrap();
+        };
+        download();
+        place_verified(&partial, &digest, &asset, true).unwrap();
+        assert_eq!(std::fs::read(&asset).unwrap(), bytes);
+        assert_eq!(
+            std::fs::metadata(&asset).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        download();
+        let archive = dir.path().join("fixture.tar");
+        place_verified(&partial, &digest, &archive, false).unwrap();
+        assert_eq!(
+            std::fs::metadata(&archive).unwrap().permissions().mode() & 0o111,
+            0
+        );
+
+        download();
+        std::fs::write(&partial, b"corrupt replacement").unwrap();
+        assert!(place_verified(&partial, &digest, &asset, true).is_err());
+        assert!(!partial.exists());
+        assert_eq!(std::fs::read(&asset).unwrap(), bytes);
+        assert_eq!(
+            std::fs::metadata(&asset).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
 }

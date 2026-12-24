@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use awman_time::{DateTime, Utc};
 
 use super::EnvSource;
 use crate::command::commands::agents::AgentsTuiContext;
