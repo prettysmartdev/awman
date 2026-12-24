@@ -619,8 +619,9 @@ behalf of the invoking user, before any container exists.
 
 ### Crash-lease reconciliation (WI 0118)
 
-A crashed process can leave a project lifecycle marker. awman removes one automatically only on
-proof, at startup and before a project mutation or deletion:
+A crashed process can leave a project lifecycle marker. One-shot `clean` leaves these markers
+in place throughout discovery and removal. Other startup paths and project mutations or
+deletions require the following proof before automatic marker removal.
 
 - Reconciliation holds the marker's owner lock and an exclusive launch-exclusion lock:
   the setup lock for a writable-setup marker, otherwise the lifecycle lock. Idle tabs may
@@ -1272,6 +1273,143 @@ Implicit or unauthorized enablement, loss of provenance, a missing warning,
 a read-only or runtime refusal that can be bypassed, or a generic overlay
 obtaining the socket are security defects, not part of the accepted
 exception.
+
+## Cleanup safety
+
+`awman clean` deletes user data and runtime objects, so every rule here is a
+security rule. The command contract is in `aspec/uxui/cli.md` ("Cleanup
+(`clean`)") and the plan model in `design.md` ("Cleanup plan and
+inventories"). A violation of any rule below is a defect, not a trade-off.
+
+### What may be a candidate
+
+- Only awman-owned state under the resolved data home and the configured
+  builtin `stateDir` (resolved through `DataPaths` and configuration, which may
+  place it outside the default `~/.awman`), and only awman-owned objects in a
+  supported runtime family: Docker, Apple Containers and builtin. Docker
+  Sandboxes (`sbx`) was removed as a runtime; clean has no SBX inventory and
+  never lists, inspects or removes anything in one.
+- Ownership is proved by trusted ownership metadata (awman's labels, its own
+  store records) together with the established naming convention and a
+  type/identity check. A name or path match alone never authorizes a
+  destructive operation, and a label is not trusted without the matching
+  identity.
+- Global skills, settings profiles, credentials, API keys and auth state,
+  configuration, project definitions, the live database, release-private
+  staging and evidence, and any file clean does not recognize are never
+  candidates because of where they live.
+- Runtimes are inspected through the already configured local endpoint or
+  state root only. Clean never starts a daemon or service, never changes the
+  selected runtime, never enumerates other Docker contexts or remote hosts, and
+  never scans a parent directory. A missing or unreachable runtime is reported
+  as skipped.
+
+### Uncertainty retains
+
+- Absence of a reference is established only by a complete, readable,
+  authoritative source. A missing or corrupt index, an unreadable store, an
+  inaccessible owning repository, an incompatible builtin session protocol, a
+  lost runtime connection, a probe that timed out or was cancelled, and a
+  reference source that was not collected all yield *unknown*, and unknown
+  protects every candidate that source could have referenced. It is reported
+  as retained with the reason; it is never treated as "unused".
+- Age is never proof. Neither is a missing mirror file, a broken `.git`
+  pointer, or the fact that an object's owner cannot be found.
+- A failure in one category or store retains that category's affected
+  candidates and does not stop independent categories.
+
+### Live references
+
+A candidate is eligible only when nothing in the reference-root inventory
+refers to it: registered projects and their setup, base and agent image
+identities; active and resumable workflow runs, including failed runs that
+can resume; registered worktrees, worktree adoption and cleanup records and
+squad tasks; worker leases and installed lease images; live and stopped
+sessions and sandboxes, pending profile cleanup and native ownership records;
+image import, build and acquisition leases and pending receipts; and API
+session, terminal and execution lifecycle state. Images are matched by stable
+identity and digest as well as by tag, so a renamed or retargeted tag does not
+remove liveness. A layer is unreferenced only when no retained registration
+and no live or pending sandbox or import refers to it.
+
+### Enabled-builder source images are retained
+
+With `runtime.builtin.builder.enabled` and a `docker-local` or `apple-local`
+source, `source_freshness` consults the builder's store before every launch
+even when the builtin copy is installed, and a missing source image causes a
+rebuild. Clean therefore keeps, in both the builtin registry and the source
+store, the project/base and agent image identities (and the dependencies the
+next normal launch needs) of every live project, resumable workflow, existing
+worktree and squad task, and of every active or pending preparation and
+lease. They are reported as `retained: enabled builder source for <owner>`
+with size and store. `source_freshness` semantics are not changed to make
+these images disposable; treating a missing source as "no newer source" would
+need its own design and evidence. Other proven-unused builder images remain
+candidates.
+
+### Deletion
+
+- **No unscoped prune.** Clean never invokes a system, image, builder or
+  volume prune, nor any other operation that selects its own victims. Every
+  removal names one reviewed object by stable identity. Where a backend offers
+  only an unscoped prune for a category, or cannot prove ownership and non-use
+  of individual entries (builder cache, volumes), that category is reported
+  as unsupported and retained.
+- **The preview is a proposal.** It grants no permission over whatever later
+  exists at the same name or path. After confirmation or `--yes`, each
+  candidate is revalidated — identity, ownership and live references —
+  immediately before it is removed.
+- **Under the producer's exclusion.** Revalidation and removal happen while
+  holding the same per-store or per-resource lock or lease that the producers
+  of that resource take (image import, build and acquisition; catalogue and
+  layer-store mutation; session, workflow and worktree creation). Rechecking
+  without that exclusion is not sufficient. No store or runtime lock is held
+  while waiting for the user, and a lock that cannot be obtained within its
+  bound retains the candidate.
+- **Only the reviewed identity.** A candidate that changed or became active
+  is retained with the reason. One that is already gone is "already absent"
+  and earns no deletion credit. A replacement at the same name, tag or path
+  is never removed in its place.
+- **Confined, no-follow filesystem removal.** Paths are removed through the
+  existing confined no-follow helpers, relative to an owned root whose own
+  identity is rechecked at the mutation boundary. A symlink, reparse point or
+  substituted directory at the candidate or on the way to it is refused;
+  nothing is followed out of the owned root, and nothing outside it is
+  unlinked or truncated.
+  Platforms without identity-bound filesystem removal retain these entries as
+  unsupported at preview and mutation; a path-based recursive delete is never
+  a fallback. The current confined removal implementation supports Unix only.
+- **Order.** Stopped containers, sandboxes and sessions are removed before
+  images; images and image registrations before the layers they leave
+  unreferenced; associated files only once their owner's lifecycle allows it.
+  Layer reachability is recomputed after registrations are removed, under the
+  layer store's mutation lock; a shared layer is never removed because one of
+  its images was.
+- **Idempotent and interruptible.** Catalogue updates are atomic under the
+  catalogue's own lock. An interruption leaves a consistent catalogue and the
+  ownership evidence needed for a later run; running clean again converges.
+  Two concurrent clean runs never both take credit for one object.
+- **Dry run** performs no mutation of any kind.
+
+### Keychain
+
+The saved squad daemon environment is removed only with the explicit
+`--squad-env` flag, through the same preview and confirmation. Its values are
+never printed or logged.
+
+### Worktree teardown
+
+Workflow and session teardown reports the registration and the directory of
+an owned worktree as separate outcomes and removes the directory as part of a
+successful eligible cleanup. A directory that could not be removed is
+reported as incomplete teardown with enough identity retained for later
+reconciliation. Historical orphan directories are reclaimed only by clean,
+only under the configured worktree root, and only with no Git registration,
+no live or resumable owner and demonstrably no uncommitted, untracked or
+unpublished work as far as local remote-tracking information shows; no
+network fetch is made and missing publication evidence retains the
+directory. The dirty, unpushed, pre-existing and resumable protections of
+"Prelaunch worktree cleanup" are unchanged.
 
 ## Remote session push-back
 

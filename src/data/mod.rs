@@ -16,6 +16,7 @@ pub mod clock;
 // `data::InvocationStatus` names the in-memory session command status.
 pub mod checkout_allocation;
 pub mod checkout_paths;
+pub mod cleanup;
 pub mod command_status;
 pub mod config;
 pub mod context;

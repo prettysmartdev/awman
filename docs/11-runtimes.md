@@ -400,6 +400,8 @@ The project base image is built before dependent agent images in the same source
 
 If a required image stage fails or remains unfinished, `awman ready` reports `awman is not ready.` and exits with status 1, whether or not the builder is enabled. Pending build receipts are stored under the awman data home at `pending-builds/`; per-image build locks are under `locks/image-build/`. Two awman processes preparing the same store and reference take turns; the one that waits (a `chat` launch during a running `awman ready --build`, for example) prints `Waiting for another awman process to finish with <reference> in <store>…`. Source builds disable BuildKit provenance and SBOM attestations so the exported result has a verifiable single-platform image. Docker `npipe://` endpoints are unsupported for builtin image acquisition or building. A configured source is checked again when an image must be acquired; a cached builtin image is reused only when its identity matches the inspected source.
 
+While the builder is enabled, the source store's images are inputs the builtin runtime needs: a later rebuild reads them again. [`awman clean`](13-cleaning-up.md#images) therefore keeps the Docker or Apple Containers base and agent images of your projects, existing worktrees, resumable workflows and squad tasks, shown as `enabled builder source for <owner>`. If awman cannot work out which images those are, it keeps every image in that store.
+
 Docker builds require a local Docker CLI and daemon. If Docker Buildx is installed, its `default` builder must use the `docker` driver; other drivers fail with an actionable error. Apple builds require the Apple Containers CLI/service. The source store is used for building and importing, while agent sessions continue to run only in the builtin microVM.
 
 Importing enforces safety limits: a total archive of up to 32 GiB, up to 8 GiB per layer after decompression, up to 256 layers, and at least 1 GiB of free disk space. Archive metadata and the selected image's layers are validated before import: digests must match, the image must be for the host's Linux platform, and selected images with path traversal, writes through symlinks, device nodes, unsafe hard links, or malformed whiteouts are rejected (`image archive … rejected: <reason>`). Only the selected image and requested tag reach the runtime importer; unselected images and unrelated tags are excluded, while selected config and layer bytes are preserved. Plain and gzip-wrapped tars are supported; zstd-, xz-, or bzip2-wrapped archives, zstd-compressed layers, and non-distributable/foreign layers are refused with a reason naming the problem and, for zstd, the gzip re-export that works instead. Launching a session uses the already-imported image and never re-reads its source; only a launch with the builder enabled and its agent image missing acquires one first, as described above.
@@ -591,7 +593,7 @@ Report the output together with:
 - anything else using the same checkout, such as other sessions, an editor or your own Git commands;
 - the exact error text and roughly when it happened.
 
-See [Cleaning Up](13-cleaning-up.md#builtin-runtime-state) for reclaiming disk space.
+See [Cleaning Up](13-cleaning-up.md) for reclaiming disk space.
 
 ### Reading `ready` failures
 

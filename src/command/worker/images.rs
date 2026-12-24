@@ -166,7 +166,7 @@ impl ImagePreparationSink for BuildLog {
     }
 }
 
-fn owner_label(data_home: &Path) -> String {
+pub(crate) fn owner_label(data_home: &Path) -> String {
     crate::data::fs::hash::sha256_hex(data_home.to_string_lossy().as_bytes())
 }
 

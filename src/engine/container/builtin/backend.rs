@@ -438,35 +438,21 @@ impl BuiltinBackend {
             terminal_env_notice,
         })
     }
-    fn identities_path(&self) -> std::path::PathBuf {
-        self.paths.home.join("awman-images.json")
-    }
     fn identities(
         &self,
     ) -> Result<std::collections::BTreeMap<String, InstalledImageIdentity>, EngineError> {
-        let path = self.identities_path();
-        match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| EngineError::Config("invalid builtin image identity catalog".into())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-            Err(e) => Err(EngineError::io(path, e)),
-        }
+        Ok(
+            crate::data::builtin_state::ImageCatalogue::new(&self.paths.home)
+                .read()?
+                .unwrap_or_default(),
+        )
     }
     fn save_identities(
         &self,
         identities: &std::collections::BTreeMap<String, InstalledImageIdentity>,
     ) -> Result<(), EngineError> {
-        let bytes = serde_json::to_vec(identities)
-            .map_err(|_| EngineError::Other("cannot serialize image identities".into()))?;
-        let mut file = tempfile::NamedTempFile::new_in(&self.paths.home)
-            .map_err(|e| EngineError::io(&self.paths.home, e))?;
-        std::io::Write::write_all(&mut file, &bytes)
-            .map_err(|e| EngineError::io(file.path(), e))?;
-        file.as_file()
-            .sync_all()
-            .map_err(|e| EngineError::io(file.path(), e))?;
-        file.persist(self.identities_path())
-            .map_err(|e| EngineError::io(self.identities_path(), e.error))?;
+        crate::data::builtin_state::ImageCatalogue::new(&self.paths.home)
+            .save(identities, || Ok(()))?;
         Ok(())
     }
 }
@@ -987,6 +973,9 @@ impl ContainerBackend for BuiltinBackend {
         Ok(Vec::new())
     }
     fn remove_image(&self, id: &str) -> Result<(), EngineError> {
+        let _import = self
+            .paths
+            .import_lock_cancellable(&crate::engine::oci::CancelToken::new())?;
         // Resolve immutable IDs to owned tags, then take the same per-tag
         // fences as launches and imports. Never use a global force/prune.
         let tags: Vec<_> = {

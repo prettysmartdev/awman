@@ -13,22 +13,22 @@ mod agent_argv;
 #[cfg(test)]
 pub(crate) use agent_argv::AgentArgv;
 pub mod agent_version;
-mod apple;
+pub(crate) mod apple;
 pub(crate) mod attach_protocol;
 mod attach_socket;
-mod backend;
+pub(crate) mod backend;
 pub mod background;
-mod builtin;
+pub(crate) mod builtin;
 #[cfg(any(windows, test))]
 mod conpty_startup;
 mod deferred;
 pub mod display;
-mod docker;
+pub(crate) mod docker;
 mod exclusion_mounts;
 pub use docker::validate_attach_git_protection;
-mod host_cli_backend;
+pub(crate) mod host_cli_backend;
 pub mod host_env_denylist;
-mod image_metadata;
+pub(crate) mod image_metadata;
 pub mod instance;
 pub mod io_bridge;
 pub mod naming;

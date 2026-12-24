@@ -652,13 +652,12 @@ never see the fallback and never have anything persisted, set
 `daemon.features.squad.envPersistence` to `none` explicitly; an explicit `none` is never
 warned about.
 
-To remove a stored item, `awman clean` is the recommended route: it
-discovers the daemon's stored keychain item — listed as "Squad daemon
-environment" — alongside everything else it offers to remove, and clearing
-it is one of the choices in its confirmation summary; see [Cleaning
-Up](13-cleaning-up.md). This only removes what a future restart would read
-back — it does not touch what the *running* daemon currently holds in
-memory.
+To remove the stored item, run `awman clean --squad-env`. It lists the item in the usual
+[cleanup plan](13-cleaning-up.md#squad-environment) under "Squad daemon environment" and deletes
+it only after you confirm. Plain `awman clean`, even with `--yes`, leaves it alone. This removes
+only what a future restart would read back: a running daemon keeps the values it holds in memory,
+but a restarted one no longer has the stored copy and needs the values pushed again.
+`awman squad env --clear` removes the same item.
 
 If you need to remove it without going through awman, the manual commands
 are:

@@ -19,12 +19,14 @@ pub mod credential_socket;
 pub mod frontend;
 mod host_command;
 pub mod lease_transport;
+mod orphans;
 mod protected_layout;
 pub mod pull_request;
 pub mod push_publish;
 pub mod push_retry;
 pub mod remote_push;
 mod session_worktree;
+pub mod teardown;
 pub mod transport;
 
 pub use checkout_allocation::{
@@ -34,6 +36,7 @@ pub use checkout_allocation::{
 pub use frontend::{GitCommand, GitFrontend};
 pub use protected_layout::plan_layout;
 pub use session_worktree::{FetchLocalOutcome, WorktreeChanges, WorktreeEntry, WorktreeUpdate};
+pub use teardown::{DirectoryOutcome, TeardownMode, WorktreeTeardown};
 
 fn path_from_git_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
@@ -842,27 +845,15 @@ impl GitEngine {
         Ok(())
     }
 
+    /// Remove a worktree, discarding its contents: registration and
+    /// directory. A directory that could not be deleted is an error.
     pub fn remove_worktree(
         &self,
         git_root: &Path,
         worktree_path: &Path,
     ) -> Result<(), EngineError> {
-        let wt_str = worktree_path
-            .to_str()
-            .ok_or_else(|| EngineError::Git("worktree path not UTF-8".into()))?;
-        let output = host_command::command(&self.env, git_root)?
-            .args(["worktree", "remove", "--force", wt_str])
-            .current_dir(git_root)
-            .output()
-            .map_err(|e| EngineError::Git(format!("invoke `git worktree remove`: {e}")))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(EngineError::Git(format!(
-                "git worktree remove failed: {}",
-                stderr.trim()
-            )));
-        }
-        Ok(())
+        self.teardown_worktree(git_root, worktree_path, TeardownMode::Discard, None)?
+            .complete()
     }
 
     /// Squash-merge `branch` into the current branch and commit `Implement <branch>`.
@@ -1827,19 +1818,12 @@ impl GitEngine {
         base: &str,
         sink: &mut dyn GitFrontend,
     ) -> bool {
-        if worktree_path.join(".git").exists() {
-            let Some(path) = worktree_path.to_str() else {
-                return false;
-            };
-            let removed = run_git_logged(
-                &self.env,
-                &["worktree", "remove", "--force", path],
-                git_root,
-                sink,
-            );
-            if !matches!(removed, Ok(ref out) if out.status.success()) {
-                return false;
-            }
+        if worktree_path.join(".git").exists()
+            && self
+                .remove_worktree_logged(git_root, worktree_path, sink)
+                .is_err()
+        {
+            return false;
         }
         match self.try_branch_exists(git_root, branch) {
             Ok(false) => return true,
@@ -1853,29 +1837,15 @@ impl GitEngine {
         )
     }
 
+    /// [`Self::remove_worktree`], reported to `sink`.
     pub fn remove_worktree_logged(
         &self,
         git_root: &Path,
         worktree_path: &Path,
         sink: &mut dyn GitFrontend,
     ) -> Result<(), EngineError> {
-        let wt_str = worktree_path
-            .to_str()
-            .ok_or_else(|| EngineError::Git("worktree path not UTF-8".into()))?;
-        let output = run_git_logged(
-            &self.env,
-            &["worktree", "remove", "--force", wt_str],
-            git_root,
-            sink,
-        )?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(EngineError::Git(format!(
-                "git worktree remove failed: {}",
-                stderr.trim()
-            )));
-        }
-        Ok(())
+        self.teardown_worktree(git_root, worktree_path, TeardownMode::Discard, Some(sink))?
+            .complete()
     }
 
     /// Merge `branch` into the current branch. With `squash: true` this stages

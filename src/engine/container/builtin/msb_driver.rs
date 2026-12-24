@@ -309,6 +309,258 @@ fn isolated_backend(paths: &BuiltinPaths) -> Result<LocalBackend, EngineError> {
             reason: "isolated SDK configuration rejected".into(),
         })
 }
+
+/// Scoped cleanup uses the isolated SDK only after a read-only catalogue
+/// inspection and the awman import/image/catalogue fences. Opening the normal
+/// backend would extract payloads and perform upgrade/reconciliation work.
+pub(crate) fn cleanup_image(
+    root: &std::path::Path,
+    reviewed: &crate::data::builtin_state::RuntimeImage,
+) -> Result<(), crate::data::cleanup::RemovalOutcome> {
+    use crate::data::cleanup::{RemovalOutcome, RetainKind, Retention};
+    let retain = |kind, detail| RemovalOutcome::Retained(Retention::new(kind, detail));
+    let local = isolated_backend(&BuiltinPaths { home: root.into() }).map_err(|_| {
+        retain(
+            RetainKind::UnreadableMetadata,
+            "isolated builtin catalogue unavailable",
+        )
+    })?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| {
+            retain(
+                RetainKind::UnreadableMetadata,
+                "builtin control runtime unavailable",
+            )
+        })?;
+    runtime.block_on(async {
+        let detail = Image::inspect_local(&local, &reviewed.tag)
+            .await
+            .map_err(|_| retain(RetainKind::Changed, "runtime image absent or unreadable"))?;
+        if detail.handle.manifest_digest() != Some(reviewed.manifest.as_str())
+            || detail.config.as_ref().map(|c| c.digest.as_str()) != Some(reviewed.config.as_str())
+            || detail
+                .layers
+                .iter()
+                .map(|layer| layer.diff_id.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                != reviewed.layers
+        {
+            return Err(retain(
+                RetainKind::Changed,
+                "runtime image identity changed",
+            ));
+        }
+        match Image::remove_local(&local, &reviewed.tag, false).await {
+            Ok(()) => Ok(()),
+            Err(microsandbox::MicrosandboxError::ImageInUse(_)) => {
+                Err(retain(RetainKind::Active, "builtin image in use"))
+            }
+            Err(microsandbox::MicrosandboxError::ImageNotFound(_)) => {
+                Err(retain(RetainKind::Changed, "builtin image disappeared"))
+            }
+            Err(_) => Err(RemovalOutcome::Failed {
+                error: "scoped builtin image removal failed".into(),
+            }),
+        }
+    })
+}
+
+/// Paths the selected SDK image deletion can reclaim, without opening or
+/// initializing the cache during review. Match the pinned GlobalCache
+/// layout and its normalized reference spelling.
+pub(crate) fn cleanup_image_paths(
+    image: &crate::data::builtin_state::RuntimeImage,
+) -> Result<Vec<PathBuf>, EngineError> {
+    let reference: microsandbox_image::Reference =
+        image.tag.parse().map_err(|_| failure("image reference"))?;
+    let mut paths = vec![PathBuf::from("cache/manifests").join(format!(
+        "{}.json",
+        crate::data::fs::hash::sha256_hex(reference.to_string())
+    ))];
+    let digest = |raw: &str| -> Result<String, EngineError> {
+        raw.parse::<microsandbox_image::Digest>()
+            .map(|digest| digest.to_path_safe())
+            .map_err(|_| failure("image digest"))
+    };
+    let manifest = digest(&image.manifest)?;
+    paths.push(PathBuf::from("cache/fsmeta").join(format!("{manifest}.erofs")));
+    paths.push(PathBuf::from("cache/vmdk").join(format!("{manifest}.vmdk")));
+    for layer in &image.layers {
+        paths.push(PathBuf::from("cache/layers").join(format!("{}.erofs", digest(layer)?)));
+    }
+    Ok(paths)
+}
+
+/// Layer-only cleanup has no public SDK remover. Use the same SDK storage
+/// entry lease, then the data store's scoped orphan-only transaction.
+pub(crate) fn cleanup_layer(
+    state: &crate::data::builtin_state::BuiltinState,
+    layer: &crate::data::builtin_state::RuntimeLayer,
+    payload: Option<&crate::data::cleanup::ResourceIdentity>,
+    request: &crate::engine::cleanup::CleanupRequest,
+) -> crate::data::cleanup::RemovalOutcome {
+    use crate::data::builtin_state::{LayerRetirement, RuntimeCatalogue};
+    use crate::data::cleanup::{RemovalOutcome, RetainKind, Retention};
+    let retain = |kind, detail| RemovalOutcome::Retained(Retention::new(kind, detail));
+    let relative = match layer.relative_path() {
+        Ok(relative) => relative,
+        Err(_) => return retain(RetainKind::Changed, "invalid layer identity"),
+    };
+    let path = state.home.join(relative);
+    if state
+        .validate_storage_parent(std::path::Path::new("cache/layers"))
+        .is_err()
+    {
+        return retain(RetainKind::Changed, "unsafe SDK layer directory");
+    }
+    let _lease = match microsandbox_image::storage_lease::StorageLease::try_exclusive(&path) {
+        Ok(Some(lease)) => lease,
+        Ok(None) => return retain(RetainKind::Active, "SDK layer storage lease held"),
+        Err(_) => {
+            return retain(
+                RetainKind::UnreadableMetadata,
+                "SDK layer lease could not be acquired",
+            )
+        }
+    };
+    match RuntimeCatalogue::retire_layer(state, layer, payload, &mut request.control.data_check()) {
+        Ok(LayerRetirement::Removed) => RemovalOutcome::Deleted { reclaimed: None },
+        Ok(LayerRetirement::AlreadyAbsent) => RemovalOutcome::AlreadyAbsent,
+        Ok(LayerRetirement::Changed) => retain(RetainKind::Changed, "layer identity changed"),
+        Ok(LayerRetirement::Referenced) => retain(
+            RetainKind::Referenced,
+            "layer still has manifest references",
+        ),
+        Err(error) => RemovalOutcome::Failed {
+            error: error.to_string(),
+        },
+    }
+}
+
+/// The persisted SDK id is distinct from awman's deterministic sandbox
+/// name. The handle's own remove operation rechecks that id under SDK
+/// transition and lifecycle locks and refuses a newly running sandbox.
+pub(crate) fn cleanup_sandbox(
+    root: &std::path::Path,
+    reviewed: &crate::data::builtin_state::RuntimeSandbox,
+) -> crate::data::cleanup::RemovalOutcome {
+    use crate::data::cleanup::{RemovalOutcome, RetainKind, Retention};
+    let retain = |kind, detail| RemovalOutcome::Retained(Retention::new(kind, detail));
+    let state = crate::data::builtin_state::BuiltinState::at(root);
+    let hash = crate::data::fs::hash::sha256_hex(&reviewed.name);
+    for dir in [
+        PathBuf::from("run/locks"),
+        PathBuf::from("run/creation-locks"),
+        PathBuf::from("run/agent"),
+        PathBuf::from("run/sandboxes").join(&hash[..24]),
+        PathBuf::from("sandboxes")
+            .join(&reviewed.name)
+            .join("runtime"),
+    ] {
+        if state.validate_storage_parent(&dir).is_err() {
+            return retain(
+                RetainKind::Changed,
+                "unsafe builtin sandbox storage directory",
+            );
+        }
+    }
+    // Probe the exact SDK transition/lineage/lifecycle locks without waiting
+    // before the SDK's own generation-checked removal. The SDK reacquires
+    // these locks and checks persisted ownership before unlinking anything.
+    for lock in [
+        format!("run/locks/{}.lock", &hash[..32]),
+        format!("run/locks/{}.snapshot-lineage.lock", &hash[..32]),
+        format!("run/creation-locks/{}.lock", &hash[..32]),
+    ] {
+        match crate::data::image_build_lock::existing_lock_held(&root.join(lock)) {
+            Ok(false) => {}
+            Ok(true) => {
+                return retain(
+                    RetainKind::LockBusy,
+                    "builtin sandbox lifecycle operation active",
+                )
+            }
+            Err(_) => {
+                return retain(
+                    RetainKind::UnreadableMetadata,
+                    "builtin sandbox lock unreadable",
+                )
+            }
+        }
+    }
+    let local = match isolated_backend(&BuiltinPaths { home: root.into() }) {
+        Ok(local) => Arc::new(local) as Arc<dyn Backend>,
+        Err(_) => {
+            return retain(
+                RetainKind::UnreadableMetadata,
+                "isolated builtin catalogue unavailable",
+            )
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            return retain(
+                RetainKind::UnreadableMetadata,
+                "builtin control runtime unavailable",
+            )
+        }
+    };
+    runtime.block_on(async {
+        let handle = match local.sandboxes().get(local.clone(), &reviewed.name).await {
+            Ok(handle) => handle,
+            Err(microsandbox::MicrosandboxError::SandboxNotFound(_)) => {
+                return RemovalOutcome::AlreadyAbsent
+            }
+            Err(_) => {
+                return retain(
+                    RetainKind::UnreadableMetadata,
+                    "builtin sandbox inspection failed",
+                )
+            }
+        };
+        let info = match summary(&handle) {
+            Ok(info) => info,
+            Err(_) => return retain(RetainKind::UnreadableMetadata, "sandbox ownership changed"),
+        };
+        if handle.id().as_str() != format!("local:{}", reviewed.id)
+            || info.labels != reviewed.labels
+            || naming::check_protocol(&info.labels).is_err()
+        {
+            return retain(RetainKind::Changed, "sandbox identity or ownership changed");
+        }
+        if !matches!(
+            handle.status_snapshot(),
+            microsandbox::sandbox::SandboxStatus::Stopped
+                | microsandbox::sandbox::SandboxStatus::Crashed
+        ) {
+            return retain(RetainKind::Active, "sandbox became active");
+        }
+        if format!("{:?}", handle.status_snapshot()) != reviewed.status {
+            return retain(RetainKind::Changed, "sandbox terminal status changed");
+        }
+        match handle.remove().await {
+            Ok(()) => RemovalOutcome::Deleted { reclaimed: None },
+            Err(microsandbox::MicrosandboxError::SandboxNotFound(_)) => {
+                RemovalOutcome::AlreadyAbsent
+            }
+            Err(microsandbox::MicrosandboxError::SandboxReplaced { .. }) => {
+                retain(RetainKind::Changed, "sandbox was replaced")
+            }
+            Err(microsandbox::MicrosandboxError::SandboxStillRunning(_)) => {
+                retain(RetainKind::Active, "sandbox became active")
+            }
+            Err(_) => RemovalOutcome::Failed {
+                error: "scoped builtin sandbox removal failed".into(),
+            },
+        }
+    })
+}
 /// How long a stats call with no earlier reading waits for the runtime's next
 /// metrics sample (published once a second), and how often it looks.
 const CPU_SAMPLE_WAIT: Duration = Duration::from_millis(1500);

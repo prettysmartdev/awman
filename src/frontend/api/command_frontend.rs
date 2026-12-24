@@ -1817,7 +1817,7 @@ impl ConfigCommandFrontend for ApiDispatchFrontend {
 impl crate::command::commands::clean::CleanCommandFrontend for ApiDispatchFrontend {
     fn confirm_deletion(
         &mut self,
-        _summary: &crate::command::commands::clean::CleanSummary,
+        _plan: &crate::data::cleanup::CleanupReport,
     ) -> Result<bool, CommandError> {
         Ok(self.headless.confirm_deletion())
     }

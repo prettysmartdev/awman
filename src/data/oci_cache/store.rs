@@ -50,6 +50,64 @@ pub struct OciCacheStore {
 }
 
 impl OciCacheStore {
+    /// Inspect an existing cache at the trusted state spelling. Never creates
+    /// a cache, lock or staging directory.
+    #[cfg(unix)]
+    pub fn open_existing(state_dir: &Path) -> Result<Self, DataError> {
+        use crate::data::builtin_state::BuiltinState;
+        let root = state_dir.join(CACHE_DIR);
+        for dir in [
+            root.clone(),
+            root.join("images"),
+            root.join("refs"),
+            root.join("leases"),
+            root.join("tmp"),
+        ] {
+            BuiltinState::at(dir).validate_existing()?;
+        }
+        Ok(Self { root })
+    }
+
+    /// Strict listing used by cleanup rather than the cache hit/miss API.
+    pub fn inventory_dir(&self, dir: &Path) -> Result<Vec<DirEntry>, DataError> {
+        std::fs::read_dir(dir)
+            .map_err(|e| io_err(dir, e))?
+            .map(|entry| entry.map_err(|e| io_err(dir, e)))
+            .collect()
+    }
+
+    /// Validate lookup metadata without hashing archive payloads. An
+    /// unreadable ref cannot establish that all cache references are known.
+    pub fn checked_refs(
+        &self,
+        mut check: impl FnMut() -> Result<(), DataError>,
+    ) -> Result<Vec<(PathBuf, RefRecord)>, DataError> {
+        let mut refs = Vec::new();
+        for entry in self.inventory_dir(&self.refs_dir())? {
+            check()?;
+            let path = entry.path();
+            let Some(reference) = self.read_ref_at(&path)? else {
+                return Err(DataError::Other("unreadable OCI cache reference".into()));
+            };
+            if reference.version != super::RECORD_VERSION
+                || reference.record.version != super::RECORD_VERSION
+                || reference.record.archive_sha256 != reference.archive_sha256
+                || self.ref_path(&reference.key) != path
+                || crate::data::oci_identity::Digest::parse(&format!(
+                    "sha256:{}",
+                    reference.archive_sha256
+                ))
+                .is_err()
+            {
+                return Err(DataError::Other(
+                    "invalid OCI cache reference identity".into(),
+                ));
+            }
+            refs.push((path, reference));
+        }
+        Ok(refs)
+    }
+
     /// Open (creating, owner-only) the cache directories under `state_dir`.
     pub fn open(state_dir: &Path) -> Result<Self, DataError> {
         let root = state_dir.join(CACHE_DIR);

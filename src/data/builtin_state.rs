@@ -224,9 +224,13 @@ impl BuiltinState {
 }
 
 mod catalog_backup;
+mod images;
 pub use catalog_backup::{
     applied_migrations, CatalogBackup, CATALOG_BACKUP_MANIFEST, CATALOG_RESTORE_JOURNAL,
     RETIRED_SANDBOXES_DIR,
+};
+pub use images::{
+    ImageCatalogue, LayerRetirement, RuntimeCatalogue, RuntimeImage, RuntimeLayer, RuntimeSandbox,
 };
 
 /// Canonicalise the longest existing ancestor of `root`'s parent and re-append
@@ -263,6 +267,56 @@ fn canonical_parent(root: &Path) -> Result<PathBuf, DataError> {
 /// (a root-owned sticky parent is trusted), and the last one to be 0700.
 impl BuiltinState {
     pub fn secure_create(&self) -> Result<(), DataError> {
+        self.secure_directory(true)
+    }
+
+    /// Open an existing state root without creating directories or a marker.
+    pub fn existing(root: &Path) -> Result<Self, DataError> {
+        let state = Self::at(canonical_parent(root)?);
+        state.validate_existing()?;
+        Ok(state)
+    }
+
+    /// Validate the existing spelling without resolving a substituted link.
+    pub fn validate_existing(&self) -> Result<(), DataError> {
+        self.secure_directory(false)
+    }
+
+    /// Check an SDK storage directory below this state root, without
+    /// following links or crossing into a mounted filesystem. SDK-created
+    /// children may be 0755 within the private state root. Missing children
+    /// are allowed because the SDK creates them on a legitimate mutation.
+    pub fn validate_storage_parent(&self, relative: &Path) -> Result<(), DataError> {
+        use crate::data::fs::safe_tree::platform::{context_root, open_dir_at};
+        use nix::sys::stat::fstat;
+        self.validate_existing()?;
+        let mut dir = context_root(&self.home, false).map_err(|e| io_err(&self.home, e))?;
+        let root = fstat(&dir).map_err(|e| io_err(&self.home, e.into()))?;
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return Err(DataError::BuiltinState(
+                    "invalid SDK storage directory".into(),
+                ));
+            };
+            dir = match open_dir_at(&dir, name) {
+                Ok(dir) => dir,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(io_err(&self.home.join(relative), e)),
+            };
+            let metadata = fstat(&dir).map_err(|e| io_err(&self.home, e.into()))?;
+            if metadata.st_dev != root.st_dev
+                || metadata.st_uid != nix::unistd::geteuid().as_raw()
+                || metadata.st_mode & 0o022 != 0
+            {
+                return Err(DataError::BuiltinState(
+                    "unsafe SDK storage directory ownership or mount".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn secure_directory(&self, create: bool) -> Result<(), DataError> {
         let path = self.home.as_path();
         use nix::fcntl::{open, openat, OFlag};
         use nix::sys::stat::{mkdirat, Mode};
@@ -293,13 +347,15 @@ impl BuiltinState {
             ));
         }
         for (index, component) in parts.iter().enumerate() {
-            match mkdirat(
-                &directory,
-                Path::new(component),
-                Mode::from_bits_truncate(0o700),
-            ) {
-                Ok(()) | Err(nix::errno::Errno::EEXIST) => (),
-                Err(e) => return Err(io_err(path, e.into())),
+            if create {
+                match mkdirat(
+                    &directory,
+                    Path::new(component),
+                    Mode::from_bits_truncate(0o700),
+                ) {
+                    Ok(()) | Err(nix::errno::Errno::EEXIST) => (),
+                    Err(e) => return Err(io_err(path, e.into())),
+                }
             }
             directory = openat(&directory, Path::new(component), flags, Mode::empty())
             .map_err(|e| match e {

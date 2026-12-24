@@ -87,6 +87,8 @@ impl CommandOutcome {
             Self::ExecPrompt(outcome) => outcome.exit_code,
             Self::QueuePick(outcome) => outcome.exit_code.unwrap_or(1),
             Self::Agents(outcome) => outcome.exit_code(),
+            // Per-entry results stay in the outcome; one failed deletion is 1.
+            Self::Clean(outcome) => i32::from(outcome.errors > 0),
             // `remote exec --follow` reports the remote command's result.
             Self::Remote(outcome) => outcome.exit_code(),
             // `ReadyOutcome::ready` is `ReadySummary::is_ready()` (WI 0125):

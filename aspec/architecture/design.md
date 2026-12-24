@@ -417,6 +417,82 @@ backend capabilities (including build or import image acquisition), and
 frontends render shared outcomes. Docker-shaped argv is private to the CLI
 backends and is not the general runtime contract.
 
+### Cleanup plan and inventories
+
+`awman clean` is one command with one flow: discover, show, confirm, delete.
+Its safety rules are in `security.md` ("Cleanup safety") and its user contract
+in `aspec/uxui/cli.md` ("Cleanup (`clean`)"). The layers divide the work:
+
+- **Layer 0, `data::cleanup`** holds plain records and no decisions about a
+  runtime.
+  - *Plan.* A `CleanupCandidate` names its `CleanupCategory`, its
+    `CleanupStore` (a runtime family or the data home, with the endpoint or
+    state root that tells two apart), a `ResourceIdentity` (an immutable
+    runtime id, a store record with its revision, or a path confined to an
+    owned root with the node identities seen at review), a `ByteEstimate`, a
+    `Disposition` (eligible, retained with a `Retention` reason, or
+    unavailable) and the `SafetyFacts` removal must re-establish. A candidate
+    whose ownership rests on a name alone, or whose category is unknown, can
+    not be constructed as eligible.
+  - *Sizes.* An estimate is exact, estimated or unknown, with separate
+    logical and reclaimable figures and an optional dedup key. `ByteTotals`
+    counts storage sharing a key in one store once, never adds logical to
+    reclaimable, and counts unknown sizes instead of treating them as zero.
+  - *Outcome.* A `CleanupReport` is the preview and later the result of the
+    same entries: eligible, retained, unavailable, failed, already absent or
+    deleted, with deleted/retained/skipped/failed totals. An entry is
+    credited once. The report is an additive field of the existing `clean`
+    outcome; every record tolerates fields and kinds added later.
+  - *Reference roots.* `ReferenceRoots` is the read-only inventory of
+    everything that keeps an object alive, assembled from one reader per
+    source: registered projects, workflow runs, worktrees, squad tasks,
+    worker leases, sessions, image preparations, API session state and
+    context pins. A source is complete or unknown; a reader that fails, is
+    interrupted or was never run leaves its source unknown. An object is
+    unreferenced only when every source that could refer to its kind is
+    complete and none does. Images match by tag, image id and digest alike,
+    and an owner may keep a whole name family alive. `ProtectedImages` is
+    the enabled-builder source root set and fails closed in the same way.
+  - *Confined removal.* `data::cleanup::confined` inspects and removes one
+    reviewed path beneath an owned root through directory descriptors,
+    without following links, rechecking the root's and the candidate's
+    identity at the mutation boundary. On platforms without that primitive
+    (currently Windows), filesystem candidates are retained as unsupported
+    in both the plan and the removal result; path-based deletion is not a fallback.
+- **Layer 1, `engine::cleanup`** holds the mechanics, one `CleanupSource`
+  per store (builtin, Docker, Apple Containers, and the data-home sources for
+  worktrees, workflow context and API session data). A source offers a
+  bounded, cancellable, read-only `inventory` and a `remove_by_identity` that
+  takes the producer's exclusion, finds the object by identity, compares it
+  with the reviewed facts, rechecks liveness and removes exactly that
+  object. Both run off the async executor. This is a small fixed set, not a
+  plugin framework, and it has no source for the retired `sbx` runtime.
+  The saved Squad environment's source lives beside its storage owner in
+  `engine::squad::env_store::cleanup` and implements the same `CleanupSource`.
+- **Layer 2 startup** for one-shot cleanup binds the selected identity without
+  initializing the builtin backend, upgrading its state or reconciling
+  project leases. The individual inventories report unavailable runtimes.
+- **Layer 2, `CleanCommand`** resolves the data home, the builtin `stateDir`
+  and the runtime handles, collects the reference roots, runs every
+  inventory whatever `runtime.kind` selects, merges the result into one plan,
+  owns the confirmation and `--yes`/`--dry-run`/`--squad-env`, collects fresh
+  reference roots before each removal, and removes eligible candidates in
+  stage order: stopped objects, images, registrations, layers, caches, files,
+  keychain. It holds no store or runtime lock while the user is asked.
+- **Layer 3** renders the plan and results and deletes nothing itself.
+
+The exclusion per category is the producer's own: the runtime's atomic
+remove-by-id for runtime objects; the image build lock and lease-image lock
+for lease images; the builtin import lock, catalogue lock and exclusive image
+lease for builtin registrations and layers; the OCI cache lock and the
+archive's lease for cached archives; the checkout allocation lock for
+worktrees and the workflow context lease for run context and saved state.
+The shared database records confirmed session purges and guards API session
+removal. Migration backups use the database migration lock. Squad writers
+and cleanup in the same data home serialize keychain changes and cleanup
+compares the reviewed revision under that lock. Apple objects without an
+atomic identity-based removal operation remain inventory-only.
+
 ### Builtin backend capabilities and image sources
 
 The builtin backend imports Linux OCI images and executes cached images. Its

@@ -188,7 +188,10 @@ impl AgentRuntimeEngine for Runtime {
                 "image in use by external container".into(),
             ));
         }
-        self.images.lock().unwrap().remove(tag);
+        self.images
+            .lock()
+            .unwrap()
+            .retain(|name, image| name != tag && image.id != tag);
         Ok(())
     }
 }
@@ -568,7 +571,7 @@ impl crate::data::message::UserMessageSink for CleanSink {
 impl crate::command::commands::clean::CleanCommandFrontend for CleanSink {
     fn confirm_deletion(
         &mut self,
-        _: &crate::command::commands::clean::CleanSummary,
+        _: &crate::data::cleanup::CleanupReport,
     ) -> Result<bool, crate::command::error::CommandError> {
         panic!("dry run and --yes do not ask")
     }
@@ -603,6 +606,7 @@ async fn clean_lists_and_removes_only_unused_lease_images() {
         CleanFlags {
             yes: false,
             dry_run: true,
+            squad_env: false,
         },
         engines.clone(),
         session.clone(),
@@ -626,6 +630,7 @@ async fn clean_lists_and_removes_only_unused_lease_images() {
         CleanFlags {
             yes: true,
             dry_run: false,
+            squad_env: false,
         },
         engines,
         session,
@@ -634,8 +639,118 @@ async fn clean_lists_and_removes_only_unused_lease_images() {
     .await
     .unwrap();
     assert_eq!(outcome.deleted, 1);
-    assert_eq!(*runtime.removed.lock().unwrap(), ["cached"]);
+    assert_eq!(*runtime.removed.lock().unwrap(), ["id-cached"]);
+    assert!(!runtime.images.lock().unwrap().contains_key("cached"));
     assert!(runtime.images.lock().unwrap().contains_key("running"));
+}
+
+#[tokio::test]
+async fn clean_retains_reservations_with_missing_or_unknown_lease_state() {
+    use crate::command::commands::{
+        clean::{CleanCommand, CleanFlags},
+        Command,
+    };
+    let s=TestSandbox::for_test(TestCase::component("command::worker::image_contracts::clean_retains_reservations_with_missing_or_unknown_lease_state"));
+    let runtime = Arc::new(Runtime::default());
+    let db = db(&s);
+    let store = LeaseImageStore::open(db.clone()).unwrap();
+    let session = session(&s, "uncertain-lease", None);
+    let key = images::store_key(runtime.as_ref(), session.env())
+        .unwrap()
+        .describe();
+    let old = lease(&db, "unknown");
+    install(&runtime, &store, &key, &old, ("cached", 100, -1), true);
+    let mut engines = engines(&session, runtime.clone());
+    engines.container_runtime = None;
+    for sql in [
+        "UPDATE worker_leases SET state='future'",
+        "DELETE FROM worker_leases",
+    ] {
+        db.with_conn(|conn| {
+            conn.execute(sql, [])?;
+            Ok(())
+        })
+        .unwrap();
+        store.compact().unwrap();
+        assert!(store.in_use(&key).unwrap().contains("cached"));
+        let result = CleanCommand::new(
+            CleanFlags {
+                yes: true,
+                ..Default::default()
+            },
+            engines.clone(),
+            session.clone(),
+        )
+        .run_with_frontend(Box::new(CleanSink::default()))
+        .await
+        .unwrap();
+        assert_eq!(result.deleted, 0);
+        assert!(runtime.removed.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn clean_lists_and_removes_until_cancelled_then_converges() {
+    use crate::command::commands::{
+        clean::{CleanCommand, CleanFlags},
+        Command,
+    };
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::worker::image_contracts::clean_lists_and_removes_until_cancelled_then_converges",
+    ));
+    let runtime = Arc::new(Runtime::default());
+    let db = db(&s);
+    let store = LeaseImageStore::open(db.clone()).unwrap();
+    let session = session(&s, "cancel-clean", None);
+    let key = images::store_key(runtime.as_ref(), session.env())
+        .unwrap()
+        .describe();
+    for tag in ["one", "two"] {
+        let old = lease(&db, tag);
+        install(&runtime, &store, &key, &old, (tag, 100, -5), true);
+        ended(&db, old);
+    }
+    let mut engines = engines(&session, runtime.clone());
+    engines.container_runtime = None;
+    let command = || {
+        CleanCommand::new(
+            CleanFlags {
+                yes: true,
+                ..Default::default()
+            },
+            engines.clone(),
+            session.clone(),
+        )
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    runtime.hold_remove.store(true, Ordering::SeqCst);
+    let first = command().with_cancellation(cancel.clone());
+    let interrupt = async {
+        tokio::time::timeout(Duration::from_secs(15), runtime.remove_entered.notified())
+            .await
+            .unwrap();
+        cancel.cancel();
+        *runtime.release_remove.0.lock().unwrap() = true;
+        runtime.release_remove.1.notify_all();
+    };
+    let (result, ()) = tokio::join!(
+        first.run_with_frontend(Box::new(CleanSink::default())),
+        interrupt
+    );
+    assert!(matches!(
+        result,
+        Err(crate::command::error::CommandError::Aborted)
+    ));
+    assert_eq!(runtime.removed.lock().unwrap().len(), 1);
+    assert_eq!(
+        command()
+            .run_with_frontend(Box::new(CleanSink::default()))
+            .await
+            .unwrap()
+            .deleted,
+        1
+    );
+    assert_eq!(runtime.removed.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

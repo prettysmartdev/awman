@@ -12,6 +12,27 @@ pub struct LeaseImageStore {
 }
 
 impl LeaseImageStore {
+    /// The store in a database a worker already used, without creating any
+    /// table: read-only callers must leave the database as it is.
+    pub fn existing(db: Arc<SqliteSessionStore>) -> Result<Option<Self>, DataError> {
+        let (images, leases): (i64, bool) = db.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FILTER (WHERE name != 'worker_leases'),
+                        COUNT(*) FILTER (WHERE name='worker_leases')
+                 FROM sqlite_master WHERE type='table' AND name IN
+                 ('worker_leases', 'worker_lease_images', 'worker_lease_image_intents',
+                  'worker_lease_image_uses')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })?;
+        match (images, leases) {
+            (3, true) => Ok(Some(Self { db })),
+            (0, _) => Ok(None),
+            _ => Err(DataError::Other("incomplete worker image schema".into())),
+        }
+    }
+
     pub fn open(db: Arc<SqliteSessionStore>) -> Result<Self, DataError> {
         db.with_conn(|conn| {
             conn.execute_batch(
@@ -35,11 +56,18 @@ impl LeaseImageStore {
     /// Serializes reservations, record updates and eviction across processes.
     /// Never hold this while waiting for an image build lease.
     pub fn lock(data_home: &Path) -> Result<std::fs::File, DataError> {
+        Self::lock_checked(data_home, || Ok(()))
+    }
+
+    pub(crate) fn lock_checked(
+        data_home: &Path,
+        check: impl FnMut() -> Result<(), DataError>,
+    ) -> Result<std::fs::File, DataError> {
         let dir = data_home.join("locks");
         crate::data::fs::private_files::create_private_dir(&dir)?;
         crate::data::fs::private_files::lock_private_exclusive(
             &dir.join("lease-images.lock"),
-            || Ok(()),
+            check,
         )
     }
 
@@ -90,9 +118,9 @@ impl LeaseImageStore {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch("INSERT OR IGNORE INTO worker_lease_image_uses
                 SELECT store, tag, 'server:' || server, server FROM worker_lease_image_uses u
-                WHERE NOT EXISTS (SELECT 1 FROM worker_leases l WHERE l.id=u.lease AND l.state IN ('claimed','preparing','running','awaiting_input','pushing','reporting'));
+                WHERE EXISTS (SELECT 1 FROM worker_leases l WHERE l.id=u.lease AND l.state IN ('done','released','lost'));
                 DELETE FROM worker_lease_image_uses WHERE lease NOT LIKE 'server:%' AND
-                NOT EXISTS (SELECT 1 FROM worker_leases l WHERE l.id=worker_lease_image_uses.lease AND l.state IN ('claimed','preparing','running','awaiting_input','pushing','reporting'));")?;
+                EXISTS (SELECT 1 FROM worker_leases l WHERE l.id=worker_lease_image_uses.lease AND l.state IN ('done','released','lost'));")?;
             tx.commit()?;
             Ok(())
         })
@@ -130,10 +158,12 @@ impl LeaseImageStore {
             let rows = stmt.query_map(params![store, server], |r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
             Ok(rows)
         })?;
-        Ok(rows.iter().filter_map(|j| match serde_json::from_str(j) {
-            Ok(record) => Some(record),
-            Err(error) => { tracing::warn!(%error, "invalid lease image record; keeping image and continuing cleanup"); None }
-        }).collect())
+        rows.iter()
+            .map(|j| {
+                serde_json::from_str(j)
+                    .map_err(|_| DataError::Other("invalid worker image record".into()))
+            })
+            .collect()
     }
 
     pub fn servers(&self, store: &str) -> Result<Vec<String>, DataError> {
@@ -148,9 +178,21 @@ impl LeaseImageStore {
     /// No in-memory view or expiry guess can overlook another worker process.
     pub fn in_use(&self, store: &str) -> Result<BTreeSet<String>, DataError> {
         let active: BTreeSet<String> = self.db.with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT u.tag, l.state FROM worker_lease_image_uses u JOIN worker_leases l ON l.id=u.lease WHERE u.store=?1")?;
-            let rows = stmt.query_map(params![store], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
-            Ok(rows.into_iter().filter(|(_, state)| LeaseState::ACTIVE.iter().any(|s| s.as_str()==state)).map(|(tag,_)| tag).collect())
+            let mut stmt = conn.prepare(
+                "SELECT u.tag, coalesce(l.state,'') FROM worker_lease_image_uses u
+                 LEFT JOIN worker_leases l ON l.id=u.lease
+                 WHERE u.store=?1 AND u.lease != 'server:' || u.server",
+            )?;
+            let rows = stmt
+                .query_map(params![store], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows
+                .into_iter()
+                .filter(|(_, state)| LeaseState::parse(state).is_none_or(|s| s.is_active()))
+                .map(|(tag, _)| tag)
+                .collect())
         })?;
         Ok(active)
     }
@@ -164,14 +206,15 @@ impl LeaseImageStore {
             )?;
             tx.execute(
                 "DELETE FROM worker_lease_image_intents WHERE store=?1 AND tag=?2 AND NOT EXISTS (
-                    SELECT 1 FROM worker_lease_image_uses u JOIN worker_leases l ON l.id=u.lease
-                    WHERE u.store=?1 AND u.tag=?2 AND l.state IN ('claimed','preparing','running','awaiting_input','pushing','reporting'))",
+                    SELECT 1 FROM worker_lease_image_uses u LEFT JOIN worker_leases l ON l.id=u.lease
+                    WHERE u.store=?1 AND u.tag=?2 AND u.lease != 'server:' || u.server
+                    AND coalesce(l.state,'') NOT IN ('done','released','lost'))",
                 params![store, tag],
             )?;
             tx.execute(
-                "DELETE FROM worker_lease_image_uses WHERE store=?1 AND tag=?2 AND NOT EXISTS (
+                "DELETE FROM worker_lease_image_uses WHERE store=?1 AND tag=?2 AND (lease='server:' || server OR EXISTS (
                     SELECT 1 FROM worker_leases l WHERE l.id=worker_lease_image_uses.lease
-                    AND l.state IN ('claimed','preparing','running','awaiting_input','pushing','reporting'))",
+                    AND l.state IN ('done','released','lost')))",
                 params![store, tag],
             )?;
             tx.commit()?;

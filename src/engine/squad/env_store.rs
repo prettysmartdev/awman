@@ -14,6 +14,10 @@
 //! Nothing in this module is authoritative and nothing in it is fatal: see the
 //! three rules in [`crate::data::fs::daemon_env`].
 
+pub mod cleanup;
+
+use crate::data::fs::private_files::{create_private_dir, lock_private_timeout, LockMode};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::data::config::env::DaemonEnvMap;
@@ -31,18 +35,46 @@ pub struct KeychainStore {
     /// Hard cap on every call. Injectable so tests can drive a slow backend
     /// without a real keychain.
     cap: Duration,
+    root: Option<PathBuf>,
 }
 
 impl KeychainStore {
     pub fn new() -> Self {
         Self {
             cap: KEYCHAIN_CALL_CAP,
+            root: None,
         }
     }
 
     /// Same store with a different cap. Test seam for rule 1.
     pub fn with_cap(cap: Duration) -> Self {
-        Self { cap }
+        Self { cap, root: None }
+    }
+
+    pub(crate) fn with_root(mut self, root: PathBuf) -> Self {
+        self.root = Some(root);
+        self
+    }
+
+    pub(crate) fn mutation_lock(&self) -> Result<Option<std::fs::File>, DataError> {
+        let Some(root) = &self.root else {
+            return Ok(None);
+        };
+        let dir = root.join("locks");
+        create_private_dir(&dir)?;
+        let lock = lock_private_timeout(
+            &dir.join("environment.lock"),
+            LockMode::Exclusive,
+            Duration::from_millis(100),
+            || Ok(()),
+        )?;
+        lock.map(Some)
+            .ok_or_else(|| DataError::Other("saved squad environment is busy".into()))
+    }
+
+    pub(crate) fn clear_unlocked(&self) -> Result<(), DataError> {
+        keychain::keychain_clear(DAEMON_ENV_SERVICE, DAEMON_ENV_ACCOUNT, self.cap)
+            .map_err(|e| data_err("clear", &e))
     }
 
     /// Whether this platform has a keychain backend at all. Windows has none,
@@ -56,8 +88,12 @@ impl KeychainStore {
     /// `awman clean` needs presence, not readability: an item whose payload no
     /// longer parses is exactly the kind of leftover a user wants removed.
     pub fn item_present(&self) -> Result<bool, DataError> {
+        self.revision().map(|item| item.is_some())
+    }
+
+    pub(crate) fn revision(&self) -> Result<Option<String>, DataError> {
         keychain::keychain_lookup(DAEMON_ENV_SERVICE, DAEMON_ENV_ACCOUNT, self.cap)
-            .map(|item| item.is_some())
+            .map(|item| item.map(crate::data::fs::hash::sha256_hex))
             .map_err(|e| data_err("lookup", &e))
     }
 }
@@ -80,6 +116,7 @@ impl DaemonEnvStore for KeychainStore {
             DataError::Other(format!("keychain store: cannot serialize payload: {e}"))
         })?;
         let envelope = encode_go_keyring_payload(&json);
+        let _guard = self.mutation_lock()?;
         keychain::keychain_store(DAEMON_ENV_SERVICE, DAEMON_ENV_ACCOUNT, &envelope, self.cap)
             .map_err(|e| data_err("store", &e))
     }
@@ -102,8 +139,8 @@ impl DaemonEnvStore for KeychainStore {
     }
 
     fn clear(&self) -> Result<(), DataError> {
-        keychain::keychain_clear(DAEMON_ENV_SERVICE, DAEMON_ENV_ACCOUNT, self.cap)
-            .map_err(|e| data_err("clear", &e))
+        let _guard = self.mutation_lock()?;
+        self.clear_unlocked()
     }
 }
 
@@ -160,13 +197,17 @@ impl ResolvedEnvStore {
 /// do not. The probe's answer is carried back in
 /// [`ResolvedEnvStore::probed`] rather than discarded, so the caller does not
 /// have to read the same item a second time.
-pub fn resolve(config: &SquadConfig) -> ResolvedEnvStore {
+pub fn resolve(config: &SquadConfig, root: PathBuf) -> ResolvedEnvStore {
     let setting = config.env_persistence_or_default();
     if setting == EnvPersistenceSetting::Keychain && !KeychainStore::platform_supported() {
         // No probe to run: there is no binary to probe with.
         return ResolvedEnvStore::no_store(Some(FallbackReason::UnsupportedPlatform));
     }
-    resolve_with(setting, Box::new(KeychainStore::new()), KEYCHAIN_CALL_CAP)
+    resolve_with(
+        setting,
+        Box::new(KeychainStore::new().with_root(root)),
+        KEYCHAIN_CALL_CAP,
+    )
 }
 
 /// [`resolve`] against an injected backend, so the decision table is testable

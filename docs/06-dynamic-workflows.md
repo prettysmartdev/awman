@@ -429,6 +429,8 @@ This notice only appears when a run really did leave half of itself behind. A wo
 
 A dynamic run that finishes cleanly deletes both its saved workflow and its state, so the next run on that work item always starts from a fresh design — whether it finished on its first attempt or on a resume.
 
+[`awman clean`](13-cleaning-up.md) keeps the worktree, context directory and saved state of a run that can still be resumed.
+
 ---
 
 ## Flag rules

@@ -102,12 +102,17 @@ impl CommandInvocationPins {
     pub fn session_dirs(&self) -> Result<Vec<String>, DataError> {
         directory_names(&self.paths.sessions_dir())
     }
+    /// Every invocation any command still pins. An unreadable pin is an
+    /// error: the invocation it protects is unknown.
     pub fn pinned_invocations(&self) -> Result<BTreeSet<uuid::Uuid>, DataError> {
         let mut ids = BTreeSet::new();
         for session in self.session_dirs()? {
-            for (_, pin) in self.all_for_session(&session)? {
-                ids.insert(pin.invocation_id);
-                ids.extend(pin.previous);
+            for command in directory_names(&self.paths.session_commands_dir(&session))? {
+                let path = self.paths.command_invocation_pin_path(&session, &command);
+                if let Some(pin) = private_files::read_private_json::<InvocationPin>(&path)? {
+                    ids.insert(pin.invocation_id);
+                    ids.extend(pin.previous);
+                }
             }
         }
         Ok(ids)

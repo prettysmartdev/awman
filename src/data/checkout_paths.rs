@@ -11,6 +11,7 @@ use crate::data::error::DataError;
 use crate::data::fs::hash::sha256_hex;
 
 mod naming;
+pub mod teardown;
 pub use naming::*;
 
 fn ascii_component(name: &str) -> String {
@@ -176,12 +177,14 @@ impl WorktreePaths {
         self.repo_dir(git_root).join(name)
     }
 
+    /// `~/.awman/worktrees`: every repository's worktree parent.
+    pub fn root(&self) -> PathBuf {
+        self.home.join(".awman").join("worktrees")
+    }
+
     /// `~/.awman/worktrees/<dirname>-<hash8>/`.
     fn repo_dir(&self, git_root: &Path) -> PathBuf {
-        self.home
-            .join(".awman")
-            .join("worktrees")
-            .join(repo_key(git_root))
+        self.root().join(repo_key(git_root))
     }
 }
 

@@ -11,10 +11,13 @@ use anyhow::{Context, Result};
 
 use crate::command::dispatch::catalogue::CommandCatalogue;
 use crate::command::dispatch::{CommandFrontend, Engines};
+use crate::command::project::lease_reconcile::{LeaseReconciler, ProjectUseReconciler};
 use crate::data::config::env::EnvSnapshot;
+use crate::data::config::runtime::RuntimeSelection;
 use crate::data::config::ConfigOverrides;
 use crate::data::error::DataError;
 use crate::data::session::{GitRootResolver, Session, SessionOpenOptions};
+use crate::engine::container::ContainerRuntime;
 use crate::engine::error::EngineError;
 use crate::engine::git::GitEngine;
 
@@ -176,12 +179,24 @@ impl Startup {
         };
         // Runtime and monitor use only the already resolved process config.
         // The session retains repository settings for each individual launch.
-        let (detected, fatal_runtime_error) =
-            Engines::detect_effective(CommandCatalogue::get(), &process_config, &path_refs)
+        // Inventory owns all probes. Keep the configured identity even if
+        // the selected runtime cannot launch on this host.
+        let inventory = path_refs == ["clean"];
+        let (detected, fatal_runtime_error) = match process_config.runtime_selection() {
+            Ok(RuntimeSelection::BuiltinExperimental) if inventory => (
+                ContainerRuntime::builtin_inventory(process_config.env().clone()),
+                None,
+            ),
+            Ok(RuntimeSelection::AppleContainers) if inventory => (
+                ContainerRuntime::apple_handle(process_config.env().clone()),
+                None,
+            ),
+            _ => Engines::detect_effective(CommandCatalogue::get(), &process_config, &path_refs)
                 .map_err(|error| match error {
                     EngineError::UnknownRuntime { .. } => anyhow::Error::new(error),
                     other => anyhow::Error::new(other).context("failed to detect agent runtime"),
-                })?;
+                })?,
+        };
         // Opening the runtime may have upgraded the builtin state directory in
         // place; its notice is presented by the frontend that runs next.
         let notices = detected.take_notices();
@@ -189,17 +204,13 @@ impl Startup {
             .context("failed to construct engines")?;
         // Crash recovery runs before the frontend can mutate project state.
         // Unsupported/unreachable runtime inspection leaves markers intact.
-        if let Ok(projects) = crate::data::project::ProjectStore::from_env(session.env()) {
-            if let Ok(reconciler) = crate::command::project::lease_reconcile::LeaseReconciler::new(
-                session.env(),
-                engines.runtime.clone(),
-            ) {
-                for project in projects.discover().projects {
-                    let _ =
-                        crate::command::project::lease_reconcile::ProjectUseReconciler::reconcile(
-                            &reconciler,
-                            project.metadata.id,
-                        );
+        if !inventory {
+            if let Ok(projects) = crate::data::project::ProjectStore::from_env(session.env()) {
+                if let Ok(reconciler) = LeaseReconciler::new(session.env(), engines.runtime.clone())
+                {
+                    for project in projects.discover().projects {
+                        let _ = ProjectUseReconciler::reconcile(&reconciler, project.metadata.id);
+                    }
                 }
             }
         }

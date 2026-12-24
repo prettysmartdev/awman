@@ -199,6 +199,58 @@ impl CheckoutAllocationStore {
         Ok(Some(record))
     }
 
+    /// Every readable-as-a-whole record under `repo_key`. One record that
+    /// cannot be read, or that belongs elsewhere, is an error.
+    pub fn list_for_key(&self, repo_key: &str) -> Result<Vec<CheckoutAllocation>, DataError> {
+        let dir = self.root.join(repo_key);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(DataError::io(&dir, e)),
+        };
+        let mut records = Vec::new();
+        for entry in entries {
+            let path = entry.map_err(|e| DataError::io(&dir, e))?.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Some(raw) = read_private_json::<CheckoutAllocation>(&path)? else {
+                continue;
+            };
+            let record = self.load(&raw.repo_root, &raw.owner)?;
+            match record {
+                Some(record) if record.repo_key == repo_key => records.push(record),
+                Some(_) => {
+                    return Err(DataError::Other(format!(
+                        "checkout allocation record {} belongs to another repository",
+                        path.display()
+                    )))
+                }
+                None => {}
+            }
+        }
+        Ok(records)
+    }
+
+    /// Every record of every repository.
+    pub fn list(&self) -> Result<Vec<CheckoutAllocation>, DataError> {
+        let entries = match std::fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(DataError::io(&self.root, e)),
+        };
+        let mut records = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| DataError::io(&self.root, e))?;
+            if let Some(key) = entry.file_name().to_str() {
+                if entry.path().is_dir() {
+                    records.extend(self.list_for_key(key)?);
+                }
+            }
+        }
+        Ok(records)
+    }
+
     /// Atomically write `allocation` as its owner's record.
     pub fn save(&self, allocation: &CheckoutAllocation) -> Result<(), DataError> {
         if allocation.schema_version != CHECKOUT_ALLOCATION_SCHEMA {
@@ -310,24 +362,40 @@ impl CheckoutAllocationStore {
         self.lock_with_wait(repo_root, CHECKOUT_ALLOCATION_LOCK_WAIT)
     }
 
+    /// [`Self::lock_with_wait`] that tells "still held" (`Ok(None)`) from a
+    /// failure.
+    pub fn try_lock(
+        &self,
+        repo_root: &Path,
+        wait: Duration,
+    ) -> Result<Option<CheckoutAllocationLock>, DataError> {
+        let dir = self.repo_dir(repo_root);
+        create_private_dir(&dir)?;
+        let path = dir.join(CHECKOUT_ALLOCATION_LOCK_FILE);
+        Ok(
+            lock_private_timeout(&path, LockMode::Exclusive, wait, || Ok(()))?.map(|file| {
+                CheckoutAllocationLock {
+                    _file: file,
+                    repo_key: repo_key(repo_root),
+                }
+            }),
+        )
+    }
+
     /// [`Self::lock`] with an explicit bound.
     pub fn lock_with_wait(
         &self,
         repo_root: &Path,
         wait: Duration,
     ) -> Result<CheckoutAllocationLock, DataError> {
-        let dir = self.repo_dir(repo_root);
-        create_private_dir(&dir)?;
-        let path = dir.join(CHECKOUT_ALLOCATION_LOCK_FILE);
-        match lock_private_timeout(&path, LockMode::Exclusive, wait, || Ok(()))? {
-            Some(file) => Ok(CheckoutAllocationLock {
-                _file: file,
-                repo_key: repo_key(repo_root),
-            }),
+        match self.try_lock(repo_root, wait)? {
+            Some(lock) => Ok(lock),
             None => Err(DataError::Other(format!(
                 "another awman process is allocating a checkout in {} (lock {} still held after {}s); retry when it finishes",
                 repo_root.display(),
-                path.display(),
+                self.repo_dir(repo_root)
+                    .join(CHECKOUT_ALLOCATION_LOCK_FILE)
+                    .display(),
                 wait.as_secs()
             ))),
         }

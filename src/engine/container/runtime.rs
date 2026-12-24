@@ -213,6 +213,22 @@ impl ContainerRuntime {
         }))
     }
 
+    /// Preserve the process binding for one-shot cleanup. Opening the
+    /// normal backend here could create or upgrade the store before preview.
+    pub(crate) fn builtin_inventory(env: crate::data::config::env::EnvSnapshot) -> Arc<Self> {
+        let backend = super::deferred::DeferredBackend::new(Box::new(|| {
+            Err(EngineError::BuiltinRuntimeUnavailable {
+                reason: "cleanup uses read-only builtin discovery".into(),
+            })
+        }));
+        Arc::new(Self {
+            backend: Arc::new(backend),
+            phase_tools_cache: new_phase_tools_cache(&env),
+            agent_version_cache: Default::default(),
+            env,
+        })
+    }
+
     pub(super) fn open_builtin(
         open: Box<super::deferred::OpenBackend>,
     ) -> Result<Self, EngineError> {

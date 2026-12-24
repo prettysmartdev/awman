@@ -82,6 +82,47 @@ impl PendingBuiltImageStore {
         self.root.join(key.file_name())
     }
 
+    /// Every pending receipt, including tags absent from the installed
+    /// catalogue. An invalid receipt makes the result incomplete.
+    pub fn inventory(
+        &self,
+        mut check: impl FnMut() -> Result<(), DataError>,
+    ) -> Result<Vec<PendingBuiltImage>, DataError> {
+        use std::io::ErrorKind;
+        match std::fs::symlink_metadata(&self.root) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(DataError::io(&self.root, e)),
+            Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => {
+                return Err(DataError::Other("unsafe pending build directory".into()));
+            }
+            Ok(_) => {}
+        }
+        let mut receipts = Vec::new();
+        for entry in std::fs::read_dir(&self.root).map_err(|e| DataError::io(&self.root, e))? {
+            check()?;
+            let path = entry.map_err(|e| DataError::io(&self.root, e))?.path();
+            if !std::fs::symlink_metadata(&path)
+                .map_err(|e| DataError::io(&path, e))?
+                .is_file()
+            {
+                return Err(DataError::Other("unsafe pending build receipt".into()));
+            }
+            let Some(receipt) = crate::data::fs::private_files::read_private_approval_json::<
+                PendingBuiltImage,
+            >(&path, 1 << 20)?
+            else {
+                return Err(DataError::Other("pending build receipt disappeared".into()));
+            };
+            if path != self.path(&receipt.key) {
+                return Err(DataError::Other(
+                    "unrecognized pending build receipt".into(),
+                ));
+            }
+            receipts.push(receipt);
+        }
+        Ok(receipts)
+    }
+
     /// The receipt for `key`, if one is pending. A receipt that is unsafe,
     /// unreadable, or recorded for a different key is an error, so a damaged
     /// receipt can never silently allow a stale image.

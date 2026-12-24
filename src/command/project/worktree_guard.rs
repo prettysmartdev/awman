@@ -351,7 +351,7 @@ fn describe(worktree: &PrelaunchWorktree, result: &WorktreeCleanupResult) -> Use
         WorktreeCleanupResult::Failed { message } => (
             MessageLevel::Error,
             format!(
-                "could not clean up worktree {path} (branch {branch}): {message}. Inspect it before removing it with `git worktree remove`."
+                "could not clean up worktree {path} (branch {branch}): {message}. Inspect it before removing it."
             ),
         ),
     };

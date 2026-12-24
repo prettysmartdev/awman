@@ -447,6 +447,33 @@ impl WorkflowState {
         })
     }
 
+    /// Whether nothing is left to run or resume. Unlike
+    /// [`Self::is_complete`], a failed, cancelled or interrupted run is not
+    /// finished: its remaining steps, phases or publications can be resumed.
+    pub fn is_finished(&self) -> bool {
+        let phase_done = |steps: &[PhaseStepState]| {
+            steps.iter().all(|s| {
+                matches!(
+                    s.status,
+                    PhaseStepStatus::Succeeded | PhaseStepStatus::Skipped
+                )
+            })
+        };
+        self.schema_version == Self::schema_version()
+            && self
+                .steps
+                .iter()
+                .all(|step| self.step_states.contains_key(&step.name))
+            && self.cancelled_at.is_none()
+            && !self.needs_publication_retry()
+            && self
+                .step_states
+                .values()
+                .all(|s| matches!(s, StepState::Succeeded | StepState::Skipped))
+            && phase_done(&self.setup_step_states)
+            && phase_done(&self.teardown_step_states)
+    }
+
     /// Steps that were in `Running` state when persisted, indicating an
     /// interrupted/crashed run.
     pub fn interrupted_running_steps(&self) -> Vec<String> {

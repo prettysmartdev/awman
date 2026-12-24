@@ -17,7 +17,7 @@ use crate::data::merge_fix_prompt::has_conflict_markers;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::project::worktree_guard::{PrelaunchWorktree, WorktreeAdoptions, WorktreeOrigin};
 use crate::engine::error::{EngineError, MergeFailedDetail};
-use crate::engine::git::{squash_commit_message, GitEngine, GitFrontend};
+use crate::engine::git::{squash_commit_message, GitEngine, GitFrontend, TeardownMode};
 
 mod recreate;
 use recreate::RecreateCheckout;
@@ -895,15 +895,7 @@ impl WorktreeLifecycle {
                 }
             }
             PostWorkflowWorktreeAction::Discard => {
-                self.git_engine.remove_worktree_logged(
-                    &self.git_root,
-                    &self.worktree_path,
-                    frontend,
-                )?;
-                self.git_engine
-                    .delete_branch_logged(&self.git_root, &self.branch, frontend)?;
-                self.remove_allocation()?;
-                frontend.report_worktree_discarded(&self.branch);
+                self.discard_worktree(frontend)?;
                 *self.finalization.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some("discarded branch and worktree".into());
             }
@@ -923,18 +915,42 @@ impl WorktreeLifecycle {
         *self.finalization.lock().unwrap_or_else(|e| e.into_inner()) =
             Some("merged into the primary checkout".into());
         if frontend.confirm_worktree_cleanup(&self.branch, &self.worktree_path)? {
-            self.git_engine.remove_worktree_logged(
-                &self.git_root,
-                &self.worktree_path,
-                frontend,
-            )?;
-            self.git_engine
-                .delete_branch_logged(&self.git_root, &self.branch, frontend)?;
-            self.remove_allocation()?;
-            frontend.report_worktree_discarded(&self.branch);
+            self.discard_worktree(frontend)?;
         } else {
             frontend.report_worktree_kept(&self.worktree_path, &self.branch);
         }
+        Ok(())
+    }
+
+    /// Remove the worktree and delete its branch, as the user chose.
+    ///
+    /// When Git unregistered the worktree but its directory could not be
+    /// deleted, the branch still goes (that was authorised too), but the
+    /// checkout is not reported as discarded: its allocation record is kept
+    /// and the error names what remains.
+    fn discard_worktree(
+        &self,
+        frontend: &mut dyn WorktreeLifecycleFrontend,
+    ) -> Result<(), CommandError> {
+        let teardown = self.git_engine.teardown_worktree(
+            &self.git_root,
+            &self.worktree_path,
+            TeardownMode::Discard,
+            Some(&mut *frontend as &mut dyn GitFrontend),
+        )?;
+        let branch = self
+            .git_engine
+            .delete_branch_logged(&self.git_root, &self.branch, frontend);
+        if let Some(reason) = teardown.incomplete_reason() {
+            let branch = match branch {
+                Ok(()) => format!("branch '{}' was deleted", self.branch),
+                Err(e) => format!("branch '{}' was kept: {e}", self.branch),
+            };
+            return Err(CommandError::Other(format!("{reason}; {branch}")));
+        }
+        branch?;
+        self.remove_allocation()?;
+        frontend.report_worktree_discarded(&self.branch);
         Ok(())
     }
 
@@ -2151,3 +2167,6 @@ impl ProjectWorktreeSet {
         ProjectFinalizeOutcome { retained, removed }
     }
 }
+
+#[cfg(test)]
+mod tests;

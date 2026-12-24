@@ -1,193 +1,64 @@
-//! `CleanCommand` — remove Docker containers, workflow data files, and stale
-//! images left behind by previous awman runs.
+//! `CleanCommand`: remove what earlier awman runs left behind.
 //!
-//! The command runs a four-phase flow:
-//!   1. **Discovery** — enumerate deletable items across four categories:
-//!      stopped awman containers, completed repo workflow state files,
-//!      completed global context directories, and dangling awman images.
-//!   2. **Presentation** — build a structured [`CleanSummary`] grouped by
-//!      category.
-//!   3. **Confirmation** — the frontend confirms the deletion (CLI stdin
-//!      prompt / TUI dialog), unless `--dry-run` is set.
-//!   4. **Deletion** — remove items in a fixed order (containers, repo
-//!      workflow files, context directories, then images), treating each item
-//!      independently so a single failure does not abort the rest.
+//! One flow, one plan:
+//!   1. **Discover.** Collect the reference roots, then run every cleanup
+//!      source of this host, whatever `runtime.kind` selects, and merge what
+//!      they list into one [`CleanupPlan`]. Read-only.
+//!   2. **Show.** The same plan for `--dry-run`, the confirmation and
+//!      `--yes`: what would go, what is kept and why, what was skipped.
+//!   3. **Confirm**, unless `--yes`. No lock is held while the user decides.
+//!   4. **Delete** in stage order. The plan grants nothing by itself: the
+//!      roots are collected again and each source revalidates the reviewed
+//!      identity under its producer's lock. One failure stops nothing else.
 //!
-//! When Docker is unreachable the container/image categories are skipped with
-//! a warning; filesystem cleanup still runs.
+//! The mechanics and the safety rules live in `engine::cleanup`; this module
+//! decides which sources run and authorizes the deletion.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 
 use crate::command::commands::Command;
 use crate::command::dispatch::{BuildContext, Engines};
 use crate::command::error::CommandError;
+use crate::data::cleanup::{
+    CleanupCandidate, CleanupCategory, CleanupPlan, CleanupReport, CleanupStore, ProtectedImages,
+    RemovalOutcome, ResourceIdentity, RetainKind, Retention, StoreKind, StoreStatus,
+};
+use crate::data::error::DataError;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::session::Session;
+use crate::engine::agent_runtime::AgentRuntimeEngine;
+use crate::engine::cleanup::{
+    api_sessions::ApiSessionCleanup, apple::AppleCleanup, builtin_store::BuiltinStoreCleanup,
+    docker::DockerCleanup, migration_backups::MigrationBackupCleanup, roots, roots::RootInputs,
+    workflow_context::WorkflowContextCleanup, workflow_state::WorkflowStateCleanup,
+    worktrees::WorktreeCleanup, CleanupControl, CleanupRequest, CleanupSource,
+};
+use crate::engine::container::ContainerRuntime;
+use crate::engine::squad::env_store::cleanup::SquadEnvironmentCleanup;
+
+mod lease_images;
+#[cfg(test)]
+mod tests;
+
+/// Bound for one whole store inventory or root collection. Each runtime
+/// probe inside one has its own, shorter bound.
+const INVENTORY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Flags parsed for `awman clean`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CleanFlags {
     /// Skip the confirmation prompt (for scripting).
     pub yes: bool,
-    /// Enumerate and display what would be deleted without deleting anything.
+    /// Show the plan without deleting anything.
     pub dry_run: bool,
-}
-
-/// A stopped container eligible for removal.
-#[derive(Debug, Clone, Serialize)]
-pub struct CleanContainer {
-    pub id: String,
-    pub name: String,
-}
-
-/// A dangling image eligible for removal.
-#[derive(Debug, Clone, Serialize)]
-pub struct CleanImage {
-    pub id: String,
-    pub repo_tag: String,
-    pub size: String,
-}
-
-/// A filesystem path (workflow state file or context directory) eligible for
-/// removal, with a human-readable label for display.
-#[derive(Debug, Clone, Serialize)]
-pub struct CleanPath {
-    pub path: PathBuf,
-    pub label: String,
-}
-
-/// The squad daemon's stored payload environment in the OS keychain
-/// (WI 0116 §5c).
-///
-/// Not a path: the item lives in the OS keychain and is removed through
-/// `security` / `secret-tool` rather than by unlinking a file. The keychain
-/// protects it against other users on the machine and against an offline copy
-/// of the disk while locked — not against a process running as this user, which
-/// can read it back unprompted. That is the trade `docs/12-squad.md` states,
-/// and it is why the item is offered here at all.
-#[derive(Debug, Clone, Serialize)]
-pub struct CleanKeychainItem {
-    pub service: String,
-    pub account: String,
-    /// Human-readable description for the confirmation summary.
-    pub label: String,
-}
-
-/// The full set of items discovered for cleanup, grouped by category.
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct CleanSummary {
-    pub containers: Vec<CleanContainer>,
-    pub repo_workflows: Vec<CleanPath>,
-    pub context_dirs: Vec<CleanPath>,
-    /// Retained `awman.db*.pre-migration` backups left behind when the shared
-    /// database was relocated out of the legacy API root. They are never read
-    /// by awman; the live database at `DataPaths::db_path()` is never a
-    /// candidate here.
-    pub pre_migration_backups: Vec<CleanPath>,
-    /// The squad daemon's stored env payload, when one exists. Squad persists
-    /// `env(VAR)` values to the keychain by default so a daemon the OS
-    /// restarted still has them, and this is the recommended way to undo that.
-    pub squad_daemon_env: Vec<CleanKeychainItem>,
-    pub images: Vec<CleanImage>,
-    pub lease_images: Vec<CleanImage>,
-    /// Whether the container runtime was reachable during discovery. When
-    /// `false`, the container/image categories were skipped.
-    pub docker_available: bool,
-}
-
-impl CleanSummary {
-    /// Total number of deletable items across all categories.
-    pub fn total_items(&self) -> usize {
-        self.containers.len()
-            + self.repo_workflows.len()
-            + self.context_dirs.len()
-            + self.pre_migration_backups.len()
-            + self.squad_daemon_env.len()
-            + self.images.len()
-            + self.lease_images.len()
-    }
-
-    /// Whether there is nothing to clean.
-    pub fn is_empty(&self) -> bool {
-        self.total_items() == 0
-    }
-
-    /// Render the itemized summary as human-readable lines, grouped by
-    /// category. Categories with zero items are omitted. Shared by the CLI
-    /// stdout prompt and the TUI confirmation dialog body.
-    pub fn render(&self) -> String {
-        let mut lines: Vec<String> = Vec::new();
-        if !self.containers.is_empty() {
-            lines.push(format!("Stopped containers ({}):", self.containers.len()));
-            for c in &self.containers {
-                let short: String = c.id.chars().take(12).collect();
-                lines.push(format!("  - {} ({})", c.name, short));
-            }
-        }
-        if !self.repo_workflows.is_empty() {
-            lines.push(format!(
-                "Completed repo workflow files ({}):",
-                self.repo_workflows.len()
-            ));
-            for w in &self.repo_workflows {
-                lines.push(format!("  - {}", w.label));
-            }
-        }
-        if !self.context_dirs.is_empty() {
-            lines.push(format!(
-                "Completed workflow context directories ({}):",
-                self.context_dirs.len()
-            ));
-            for d in &self.context_dirs {
-                lines.push(format!("  - {}", d.label));
-            }
-        }
-        if !self.pre_migration_backups.is_empty() {
-            lines.push(format!(
-                "Pre-migration database backups ({}):",
-                self.pre_migration_backups.len()
-            ));
-            for b in &self.pre_migration_backups {
-                lines.push(format!("  - {}", b.label));
-            }
-        }
-        if !self.squad_daemon_env.is_empty() {
-            lines.push(format!(
-                "Squad daemon environment ({}):",
-                self.squad_daemon_env.len()
-            ));
-            for item in &self.squad_daemon_env {
-                lines.push(format!("  - {}", item.label));
-            }
-        }
-        if !self.images.is_empty() {
-            lines.push(format!("Dangling images ({}):", self.images.len()));
-            for i in &self.images {
-                let short: String = i.id.chars().take(12).collect();
-                lines.push(format!("  - {} {} ({})", short, i.repo_tag, i.size));
-            }
-        }
-        if !self.lease_images.is_empty() {
-            lines.push(format!("Lease images ({}):", self.lease_images.len()));
-            for image in &self.lease_images {
-                lines.push(format!("  - {} ({})", image.repo_tag, image.size));
-            }
-        }
-        lines.join("\n")
-    }
-}
-
-/// The result of the deletion phase.
-#[derive(Debug, Clone, Default)]
-pub struct CleanResult {
-    pub deleted: usize,
-    pub errors: usize,
-    /// Per-item error messages, one per failed deletion.
-    pub error_details: Vec<String>,
+    /// Also offer the squad environment saved in the OS keychain.
+    pub squad_env: bool,
 }
 
 /// Serializable outcome returned by `CleanCommand::run_with_frontend`.
@@ -196,20 +67,27 @@ pub struct CleanOutcome {
     pub dry_run: bool,
     pub nothing_to_clean: bool,
     pub deleted: usize,
+    /// Deletions that were attempted and failed. Non-zero is exit code 1.
     pub errors: usize,
+    /// Every plan entry with its result. Additive: a peer that does not know
+    /// the field still has the counts above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<CleanupReport>,
 }
 
-/// Frontend hooks specific to `awman clean`.
+/// Frontend hooks specific to `awman clean`. The wording comes from
+/// [`CleanupReport`]; a frontend chooses only where it goes.
 pub trait CleanCommandFrontend: UserMessageSink + Send + Sync {
-    /// Display the itemized summary, whether or not the user will be asked to
-    /// confirm it.
-    ///
-    /// Separate from [`confirm_deletion`](Self::confirm_deletion) because
-    /// `--yes` skips the question but not the list: the CLI prints the list on
-    /// stdout (so it survives redirected message output) even for a scripted
-    /// run. The default is silent, which is what the TUI wants — its dialog is
-    /// the display, and a `--yes` run has no dialog.
-    fn show_summary(&mut self, _summary: &CleanSummary) {}
+    /// Display the plan. Called for every run, also when nothing will be
+    /// asked (`--dry-run`, `--yes`, nothing eligible).
+    fn show_summary(&mut self, plan: &CleanupReport) {
+        for line in plan.render_plan().lines() {
+            self.write_message(UserMessage {
+                level: MessageLevel::Info,
+                text: line.to_string(),
+            });
+        }
+    }
 
     /// Confirm the deletion. Returns `Ok(true)` to proceed, `Ok(false)` to
     /// abort. Implementations may error (e.g. the CLI aborts when stdin is not
@@ -217,27 +95,22 @@ pub trait CleanCommandFrontend: UserMessageSink + Send + Sync {
     ///
     /// Only called when the user has *not* already answered with `--yes`;
     /// [`CleanCommand`] owns that rule, so no frontend re-reads the flag.
-    fn confirm_deletion(&mut self, summary: &CleanSummary) -> Result<bool, CommandError>;
+    fn confirm_deletion(&mut self, plan: &CleanupReport) -> Result<bool, CommandError>;
 
-    /// Report the final deletion result to the user. The default writes a
-    /// summary line plus one message per error via [`UserMessageSink`].
-    fn report_results(&mut self, result: &CleanResult) {
-        let level = if result.errors > 0 {
-            MessageLevel::Warning
-        } else {
-            MessageLevel::Success
-        };
-        self.write_message(UserMessage {
-            level,
-            text: format!(
-                "Deleted {} items. {} errors.",
-                result.deleted, result.errors
-            ),
-        });
-        for detail in &result.error_details {
+    /// Report what happened to each entry `plan` proposed, and the totals.
+    fn report_results(&mut self, plan: &CleanupReport, result: &CleanupReport) {
+        let lines = result.render_results(plan);
+        let last = lines.len().saturating_sub(1);
+        for (index, line) in lines.into_iter().enumerate() {
+            let level = match (line.failed, index == last) {
+                (true, _) => MessageLevel::Error,
+                (false, true) if result.has_failures() => MessageLevel::Warning,
+                (false, true) => MessageLevel::Success,
+                (false, false) => MessageLevel::Info,
+            };
             self.write_message(UserMessage {
-                level: MessageLevel::Error,
-                text: format!("  {detail}"),
+                level,
+                text: line.text,
             });
         }
     }
@@ -247,6 +120,19 @@ pub struct CleanCommand {
     flags: CleanFlags,
     engines: Engines,
     session: Session,
+    cancel: CancellationToken,
+}
+
+/// The sources of one run. The same ones preview and delete, so a store
+/// resolved for the review is the store that is deleted from.
+struct Sources {
+    inputs: RootInputs,
+    /// `None`: its configuration is unreadable, so what the builtin builder
+    /// needs from the runtime stores is not known.
+    builtin: Option<Arc<BuiltinStoreCleanup>>,
+    all: Vec<Arc<dyn CleanupSource>>,
+    /// Stores that could not even be constructed.
+    skipped: Vec<StoreStatus>,
 }
 
 impl CleanCommand {
@@ -255,7 +141,14 @@ impl CleanCommand {
             flags,
             engines,
             session,
+            cancel: CancellationToken::new(),
         }
+    }
+
+    /// Stop between two entries once `cancel` fires.
+    pub fn with_cancellation(mut self, cancel: CancellationToken) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     /// Construct from the catalogue-resolved input (WI 0113 F-10).
@@ -264,482 +157,250 @@ impl CleanCommand {
             CleanFlags {
                 yes: ctx.flags.bool("yes"),
                 dry_run: ctx.flags.bool("dry-run"),
+                squad_env: ctx.flags.bool("squad-env"),
             },
             ctx.engines.clone(),
             ctx.session.clone(),
-        ))
+        )
+        .with_cancellation(ctx.cancel.clone()))
     }
 
     pub fn flags(&self) -> &CleanFlags {
         &self.flags
     }
 
-    /// Discovery phase: collect all deletable items across the four categories.
-    /// Everything `awman clean` would remove, by category.
-    ///
-    /// Each category is its own method (WI 0114 F-51); this is the order they
-    /// are reported in.
-    fn discover(&self, sink: &mut dyn CleanCommandFrontend) -> CleanSummary {
-        let mut summary = CleanSummary::default();
-
-        self.discover_containers_and_images(sink, &mut summary);
-        self.discover_lease_images(sink, &mut summary);
-        let terminal_ids = self.discover_repo_workflow_state(sink, &mut summary);
-        self.discover_context_dirs(sink, &mut summary, &terminal_ids);
-        self.discover_pre_migration_backups_category(sink, &mut summary);
-        self.discover_squad_daemon_env_category(&mut summary);
-
-        summary
-    }
-
-    fn lease_image_store(
-        &self,
-    ) -> Result<Option<crate::data::worker::lease_image_store::LeaseImageStore>, CommandError> {
-        let paths = crate::data::fs::DataPaths::from_env(self.session.env())?;
-        if !paths.db_path().exists() {
-            return Ok(None);
-        }
-        let db = paths
-            .open_session_store(crate::data::fs::ApiPaths::from_env(self.session.env())?.root())?;
-        // Older installs may not yet have the lease side table.
-        crate::data::worker::lease_store::LeaseStore::open(db.clone())?;
-        Ok(Some(
-            crate::data::worker::lease_image_store::LeaseImageStore::open(db)?,
-        ))
-    }
-
-    fn discover_lease_images(
-        &self,
-        sink: &mut dyn CleanCommandFrontend,
-        summary: &mut CleanSummary,
-    ) {
-        let discover = || -> Result<Vec<CleanImage>, CommandError> {
-            if !crate::command::worker::images::supported(self.engines.runtime.as_ref()) {
-                return Ok(Vec::new());
-            }
-            let Some(store) = self.lease_image_store()? else {
-                return Ok(Vec::new());
-            };
-            let key = crate::command::worker::images::store_key(
-                self.engines.runtime.as_ref(),
-                self.session.env(),
-            )?
-            .describe();
-            let in_use = store.in_use(&key)?;
-            let mut result = Vec::new();
-            for record in store.records(&key, None)? {
-                if in_use.contains(&record.tag) {
-                    continue;
-                }
-                if let Some(image) = self.engines.runtime.inspect_image(&record.tag)? {
-                    if image.id == record.image_id {
-                        result.push(CleanImage {
-                            id: record.image_id,
-                            repo_tag: record.tag,
-                            size: format!("{} bytes", image.size_bytes),
-                        });
-                    }
-                }
-            }
-            Ok(result)
-        };
-        match discover() {
-            Ok(images) => summary.lease_images = images,
-            Err(error) => emit(
-                sink,
-                MessageLevel::Warning,
-                format!("clean: cannot list lease images: {error}"),
-            ),
+    fn check_cancelled(&self) -> Result<(), CommandError> {
+        match self.cancel.is_cancelled() {
+            true => Err(CommandError::Aborted),
+            false => Ok(()),
         }
     }
 
-    /// Categories 1 & 4: stopped containers and dangling images.
-    ///
-    /// One of `discover`'s labelled categories, lifted out by WI 0114 F-51.
-    fn discover_containers_and_images(
-        &self,
-        sink: &mut dyn CleanCommandFrontend,
-        summary: &mut CleanSummary,
-    ) {
-        // ─── Categories 1 & 4: containers and images ─────────────────────────
-        //
-        // Listing and removing stopped containers and dangling images are
-        // operations the runtime trait deliberately does not carry, so the
-        // typed `ContainerRuntime` handle does the work. Every backend keeps
-        // an image store. Only awman's own runtime is inspected: retired
-        // runtimes (Docker Sandboxes) are never discovered or deleted here,
-        // so an old sandbox and any unexported files in it stay untouched.
-        let image_store = self.engines.container_runtime.as_ref();
-        match image_store {
-            Some(runtime) if runtime.is_available() => {
-                summary.docker_available = true;
-                match runtime.list_stopped() {
-                    Ok(handles) => {
-                        summary.containers = handles
-                            .into_iter()
-                            .map(|h| CleanContainer {
-                                id: h.id,
-                                name: h.name,
-                            })
-                            .collect();
-                    }
-                    Err(e) => emit(
-                        sink,
-                        MessageLevel::Warning,
-                        format!("clean: failed to list stopped containers: {e}"),
-                    ),
-                }
-                match runtime.list_dangling_images() {
-                    Ok(images) => {
-                        summary.images = images
-                            .into_iter()
-                            .map(|i| CleanImage {
-                                id: i.id,
-                                repo_tag: i.repo_tag,
-                                size: i.size,
-                            })
-                            .collect();
-                    }
-                    Err(e) => emit(
-                        sink,
-                        MessageLevel::Warning,
-                        format!("clean: failed to list dangling images: {e}"),
-                    ),
-                }
-            }
-            _ => {
-                emit(
-                    sink,
-                    MessageLevel::Warning,
-                    "clean: container runtime unavailable; skipping container and image cleanup"
-                        .to_string(),
-                );
-            }
-        }
-    }
-
-    /// Category 2: completed repo workflow state files and directories.
-    ///
-    /// One of `discover`'s labelled categories, lifted out by WI 0114 F-51.
-    fn discover_repo_workflow_state(
-        &self,
-        sink: &mut dyn CleanCommandFrontend,
-        summary: &mut CleanSummary,
-    ) -> HashSet<uuid::Uuid> {
-        // ─── Category 2: completed repo workflow state files/directories ─────
-        //
-        // Engine workflow state is persisted as flat `<...>.json` files under
-        // `<git_root>/.awman/workflows/`. Older/future layouts may use one
-        // directory per workflow with a `state.json` file inside. A path is
-        // deletable when its parsed `WorkflowState` is complete (all steps in a
-        // terminal status). We also record the invocation ids of terminal
-        // workflows to cross-reference the global context directories below.
-        let mut terminal_ids: HashSet<uuid::Uuid> = HashSet::new();
-        let store = crate::data::WorkflowStateStore::at_git_root(self.session.git_root());
-        let wf_dir = store.dir();
-        if wf_dir.is_dir() {
-            match std::fs::read_dir(&wf_dir) {
-                Ok(entries) => {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        let file_type = match entry.file_type() {
-                            Ok(file_type) => file_type,
-                            Err(e) => {
-                                emit(
-                                    sink,
-                                    MessageLevel::Warning,
-                                    format!("clean: cannot inspect {}: {e}", path.display()),
-                                );
-                                continue;
-                            }
-                        };
-                        if file_type.is_file()
-                            && path.extension().and_then(|e| e.to_str()) == Some("json")
-                        {
-                            discover_repo_workflow_path(
-                                sink,
-                                summary,
-                                &mut terminal_ids,
-                                &path,
-                                &path,
-                            );
-                        } else if file_type.is_dir() {
-                            let state_path = path.join("state.json");
-                            discover_repo_workflow_path(
-                                sink,
-                                summary,
-                                &mut terminal_ids,
-                                &path,
-                                &state_path,
-                            );
-                        }
-                    }
-                }
-                Err(e) => emit(
-                    sink,
-                    MessageLevel::Warning,
-                    format!("clean: cannot read {}: {e}", wf_dir.display()),
-                ),
-            }
-        }
-        terminal_ids
-    }
-
-    /// Category 3: completed global context directories.
-    ///
-    /// One of `discover`'s labelled categories, lifted out by WI 0114 F-51.
-    fn discover_context_dirs(
-        &self,
-        sink: &mut dyn CleanCommandFrontend,
-        summary: &mut CleanSummary,
-        terminal_ids: &HashSet<uuid::Uuid>,
-    ) {
-        // ─── Category 3: completed global context directories ────────────────
-        //
-        // Per-invocation directories live under
-        // `~/.awman/context/workflows/{uuid}/`. There is no global workflow
-        // registry, so a directory is treated as complete only when its uuid
-        // matches a terminal workflow discovered above, or it carries a
-        // `completed` marker file. Directories we cannot prove complete are
-        // left untouched (conservative).
-        let pinned = match crate::data::fs::api_paths::ApiPaths::from_env(self.session.env())
-            .and_then(|paths| {
-                crate::data::context::CommandInvocationPins::new(paths).pinned_invocations()
-            }) {
-            Ok(pins) => pins,
-            Err(error) => {
-                tracing::warn!(%error, "cannot read context pins; preserving workflow scratch");
-                return;
+    /// Every store this host may have. Blocks: resolving the Docker endpoint
+    /// asks its CLI.
+    fn sources(&self, control: &CleanupControl) -> Sources {
+        let env = self.session.env().clone();
+        let mut skipped = Vec::new();
+        let builtin = match BuiltinStoreCleanup::from_config(&self.session.effective_config()) {
+            Ok(builtin) => Some(Arc::new(builtin)),
+            Err(e) => {
+                let store = CleanupStore::new(StoreKind::Builtin, "");
+                skipped.push(StoreStatus::unavailable(store, e.to_string()));
+                None
             }
         };
-        match crate::data::fs::ContextDirResolver::from_env(self.session.env()) {
-            Ok(resolver) => {
-                let ctx_root = resolver.workflow_dir(uuid::Uuid::nil());
-                if let Some(ctx_root) = ctx_root.parent() {
-                    if ctx_root.is_dir() {
-                        match std::fs::read_dir(ctx_root) {
-                            Ok(entries) => {
-                                for entry in entries.flatten() {
-                                    let path = entry.path();
-                                    let file_type = match entry.file_type() {
-                                        Ok(file_type) => file_type,
-                                        Err(e) => {
-                                            emit(
-                                                sink,
-                                                MessageLevel::Warning,
-                                                format!(
-                                                    "clean: cannot inspect {}: {e}",
-                                                    path.display()
-                                                ),
-                                            );
-                                            continue;
-                                        }
-                                    };
-                                    if !file_type.is_dir() {
-                                        continue;
-                                    }
-                                    let name = match path.file_name().and_then(|n| n.to_str()) {
-                                        Some(n) => n.to_string(),
-                                        None => continue,
-                                    };
-                                    if uuid::Uuid::parse_str(&name)
-                                        .is_ok_and(|id| pinned.contains(&id))
-                                    {
-                                        continue;
-                                    }
-                                    let matches_terminal = uuid::Uuid::parse_str(&name)
-                                        .map(|u| terminal_ids.contains(&u))
-                                        .unwrap_or(false);
-                                    let has_marker = path.join("completed").exists();
-                                    if matches_terminal || has_marker {
-                                        summary.context_dirs.push(CleanPath { label: name, path });
-                                    }
-                                }
-                            }
-                            Err(e) => emit(
-                                sink,
-                                MessageLevel::Warning,
-                                format!("clean: cannot read {}: {e}", ctx_root.display()),
-                            ),
-                        }
-                    }
-                }
-            }
-            Err(e) => emit(
-                sink,
-                MessageLevel::Warning,
-                format!("clean: cannot resolve context directories: {e}"),
-            ),
+        let root = self.session.git_root();
+        let inputs = RootInputs {
+            env: env.clone(),
+            invoking_repo: Some(root.canonicalize().unwrap_or_else(|_| root.to_path_buf())),
+            builtin_state_dir: builtin.as_ref().map(|b| b.state_dir().to_path_buf()),
+        };
+
+        let docker = Arc::new(DockerCleanup::resolve(env.clone(), control));
+        let mut all: Vec<Arc<dyn CleanupSource>> = vec![docker.clone()];
+        if AppleCleanup::possible(&env) || self.engines.runtime.runtime_name() == "apple-containers"
+        {
+            all.push(Arc::new(AppleCleanup::with_env(env.clone())));
         }
-    }
-
-    /// Category 5: retained pre-migration database backups.
-    ///
-    /// One of `discover`'s labelled categories, lifted out by WI 0114 F-51.
-    fn discover_pre_migration_backups_category(
-        &self,
-        sink: &mut dyn CleanCommandFrontend,
-        summary: &mut CleanSummary,
-    ) {
-        // ─── Category 5: retained pre-migration database backups ─────────────
-        //
-        // The database relocation renames the legacy originals aside as
-        // `awman.db{,-wal,-shm}.pre-migration` under the old API root. They are
-        // a one-release safety net that awman never reads. Only those three
-        // exact filenames are candidates, and the live shared database is
-        // explicitly excluded so this rule can never touch it.
-        discover_pre_migration_backups(self.session.env(), sink, summary);
-    }
-
-    /// Category 6: the squad daemon's stored environment.
-    ///
-    /// One of `discover`'s labelled categories, lifted out by WI 0114 F-51.
-    fn discover_squad_daemon_env_category(&self, summary: &mut CleanSummary) {
-        // ─── Category 6: the squad daemon's stored environment ───────────────
-        //
-        // Squad persists the values named by `env(VAR)` overlays to the OS
-        // keychain by default, so a daemon the OS restarted at login still has
-        // them. `awman clean` is the recommended way to undo that; the probe is
-        // capped and a platform with no keychain simply finds nothing.
-        discover_squad_daemon_env(summary);
-    }
-
-    /// Deletion phase: remove items in a fixed order, counting per-item
-    /// failures. Containers are removed before images so image removal is not
-    /// blocked by container references.
-    fn delete(&self, summary: &CleanSummary) -> CleanResult {
-        let mut result = CleanResult::default();
-
-        // 1. Stopped containers. `summary.containers` is only ever non-empty
-        // for a runtime with an image store (see `discover`).
-        if let Some(runtime) = self.engines.container_runtime.as_ref() {
-            for c in &summary.containers {
-                match runtime.remove_container(&c.id) {
-                    Ok(()) => result.deleted += 1,
-                    Err(e) => {
-                        result.errors += 1;
-                        result
-                            .error_details
-                            .push(format!("container {}: {e}", c.name));
-                    }
-                }
+        for runtime in self.lease_image_runtimes() {
+            let name = runtime.display_name();
+            let injected = self.engines.container_runtime.is_none()
+                && Arc::ptr_eq(&runtime, &self.engines.runtime);
+            match lease_images::LeaseImageCleanup::new(
+                runtime,
+                env.clone(),
+                (!injected).then(|| docker.clone()),
+            ) {
+                Ok(source) => all.extend(source.map(|s| Arc::new(s) as Arc<dyn CleanupSource>)),
+                Err(e) => skipped.push(StoreStatus {
+                    category: Some(CleanupCategory::LeaseImage),
+                    ..StoreStatus::unavailable(
+                        CleanupStore::new(StoreKind::DataHome, name),
+                        e.to_string(),
+                    )
+                }),
             }
         }
+        all.extend(builtin.clone().map(|b| b as Arc<dyn CleanupSource>));
 
-        // 2. Repo workflow files.
-        for w in &summary.repo_workflows {
-            match remove_path(&w.path) {
-                Ok(()) => result.deleted += 1,
-                Err(e) => {
-                    result.errors += 1;
-                    result
-                        .error_details
-                        .push(format!("{}: {e}", w.path.display()));
-                }
-            }
-        }
-
-        // 3. Global context directories.
-        for d in &summary.context_dirs {
-            match std::fs::remove_dir_all(&d.path) {
-                Ok(()) => result.deleted += 1,
-                Err(e) => {
-                    result.errors += 1;
-                    result
-                        .error_details
-                        .push(format!("{}: {e}", d.path.display()));
-                }
-            }
-        }
-
-        // 4. Retained pre-migration database backups.
-        for b in &summary.pre_migration_backups {
-            match remove_path(&b.path) {
-                Ok(()) => result.deleted += 1,
-                Err(e) => {
-                    result.errors += 1;
-                    result
-                        .error_details
-                        .push(format!("{}: {e}", b.path.display()));
-                }
-            }
-        }
-
-        // 5. The squad daemon's stored environment.
-        use crate::data::fs::daemon_env::DaemonEnvStore;
-        for item in &summary.squad_daemon_env {
-            match crate::engine::squad::env_store::KeychainStore::new().clear() {
-                Ok(()) => result.deleted += 1,
-                Err(e) => {
-                    result.errors += 1;
-                    result
-                        .error_details
-                        .push(format!("keychain {}/{}: {e}", item.service, item.account));
-                }
-            }
-        }
-
-        // 6. Dangling images (last, so container references are gone).
-        // `summary.images` is only ever non-empty for a runtime with an image
-        // store (see `discover`).
-        // `summary.images` is only ever non-empty for a runtime with an image
-        // store (see `discover`).
-        if let Some(runtime) = self.engines.container_runtime.as_ref() {
-            for img in &summary.images {
-                match runtime.remove_image(&img.id) {
-                    Ok(()) => result.deleted += 1,
-                    Err(e) => {
-                        result.errors += 1;
-                        result
-                            .error_details
-                            .push(format!("image {}: {e}", img.repo_tag));
-                    }
-                }
-            }
-        }
-
-        for image in &summary.lease_images {
-            let removal = || -> Result<bool, CommandError> {
-                let paths = crate::data::fs::DataPaths::from_env(self.session.env())?;
-                let Some(store) = self.lease_image_store()? else {
-                    return Ok(false);
-                };
-                let key = crate::command::worker::images::store_key(
-                    self.engines.runtime.as_ref(),
-                    self.session.env(),
-                )?;
-                if store.in_use(&key.describe())?.contains(&image.repo_tag) {
-                    return Ok(false);
-                }
-                let Some(record) = store
-                    .records(&key.describe(), None)?
-                    .into_iter()
-                    .find(|r| r.tag == image.repo_tag && r.image_id == image.id)
-                else {
-                    return Ok(false);
-                };
-                crate::command::worker::images::remove_owned(
-                    self.engines.runtime.as_ref(),
-                    &store,
-                    &key,
-                    paths.root(),
-                    &record,
-                )
-                .map_err(CommandError::from)
+        let mut data_home =
+            |source: Result<Arc<dyn CleanupSource>, DataError>, what: &str| match source {
+                Ok(source) => all.push(source),
+                Err(e) => skipped.push(StoreStatus::unavailable(
+                    CleanupStore::new(StoreKind::DataHome, what),
+                    e.to_string(),
+                )),
             };
-            match removal() {
-                Ok(true) => result.deleted += 1,
-                Ok(false) => {}
-                Err(error) => {
-                    result.errors += 1;
-                    result
-                        .error_details
-                        .push(format!("lease image {}: {error}", image.repo_tag));
-                }
-            }
+        data_home(
+            WorktreeCleanup::with_inputs(inputs.clone()).map(|s| Arc::new(s) as _),
+            "worktrees",
+        );
+        // Before the workflow state: for a run that did not record where its
+        // state is, only that state proves that it finished.
+        data_home(
+            WorkflowContextCleanup::with_inputs(inputs.clone()).map(|s| Arc::new(s) as _),
+            "workflow context",
+        );
+        if let Some(state) = WorkflowStateCleanup::with_inputs(inputs.clone()) {
+            data_home(Ok(Arc::new(state)), "workflow state");
         }
-        result
+        data_home(
+            ApiSessionCleanup::with_inputs(inputs.clone()).map(|s| Arc::new(s) as _),
+            "API sessions",
+        );
+        data_home(
+            MigrationBackupCleanup::from_env(&env).map(|s| Arc::new(s) as _),
+            "database backups",
+        );
+        if self.flags.squad_env {
+            data_home(
+                crate::data::fs::SquadPaths::from_env(&env).map(|paths| {
+                    Arc::new(SquadEnvironmentCleanup::host(paths.root().to_path_buf())) as _
+                }),
+                "squad environment",
+            );
+        }
+        Sources {
+            inputs,
+            builtin,
+            all,
+            skipped,
+        }
     }
+
+    /// The selected runtime, then the other families a worker may have built
+    /// lease images in.
+    fn lease_image_runtimes(&self) -> Vec<Arc<dyn AgentRuntimeEngine>> {
+        let env = self.session.env();
+        let selected = self.engines.runtime.clone();
+        let mut others: Vec<Arc<dyn AgentRuntimeEngine>> =
+            vec![ContainerRuntime::docker_handle(env.clone())];
+        if cfg!(target_os = "macos") {
+            others.push(ContainerRuntime::apple_handle(env.clone()));
+        }
+        others.retain(|other| other.runtime_name() != selected.runtime_name());
+        others.insert(0, selected);
+        others
+    }
+
+    /// What is alive right now. Taken once for the preview and again after
+    /// the confirmation.
+    async fn request(&self, sources: &Sources) -> CleanupRequest {
+        let control = CleanupControl::new(self.cancel.clone());
+        let bounded = control.with_timeout(INVENTORY_TIMEOUT);
+        let inputs = sources.inputs.clone();
+        // Listing the readers opens the shared database.
+        let readers = tokio::task::spawn_blocking(move || roots::readers(&inputs)).await;
+        let live = match readers {
+            Ok(readers) => roots::collect(readers, bounded.clone()).await,
+            Err(_panicked) => Default::default(),
+        };
+        let request = CleanupRequest::new(live, Arc::new(ProtectedImages::none()), bounded);
+        let protected = match sources.builtin.clone() {
+            Some(builtin) => {
+                let request = request.clone();
+                tokio::task::spawn_blocking(move || builtin.builder_source_images(&request))
+                    .await
+                    .ok()
+            }
+            None => None,
+        };
+        let protected = protected.unwrap_or_else(|| {
+            let mut all = ProtectedImages::none();
+            for store in [StoreKind::Docker, StoreKind::Apple, StoreKind::Builtin] {
+                all.protect_store(store, "the builtin configuration could not be read");
+            }
+            all
+        });
+        CleanupRequest::new(request.roots, Arc::new(protected), control)
+    }
+
+    /// Run every inventory at once and merge them in source order.
+    async fn discover(&self, sources: &Sources) -> CleanupPlan {
+        let request = self.request(sources).await;
+        let inventories = sources.all.iter().map(|source| {
+            let request = CleanupRequest {
+                control: request.control.with_timeout(INVENTORY_TIMEOUT),
+                ..request.clone()
+            };
+            crate::engine::cleanup::inventory(source.clone(), request)
+        });
+        let mut plan = CleanupPlan::default();
+        plan.merge(Vec::new(), sources.skipped.clone());
+        for inventory in futures_util::future::join_all(inventories).await {
+            inventory.merge_into(&mut plan);
+        }
+        drop_duplicate_lease_images(&mut plan);
+        plan
+    }
+
+    /// Remove the eligible entries of `plan`, recording each result.
+    async fn delete(&self, sources: &Sources, plan: &CleanupPlan, report: &mut CleanupReport) {
+        for candidate in plan.deletion_order() {
+            if self.cancel.is_cancelled() {
+                break;
+            }
+            // Even another removal in this stage may have taken a long time.
+            let request = self.request(sources).await;
+            let outcome = match owner(&sources.all, candidate) {
+                Some(source) => {
+                    crate::engine::cleanup::remove(source, candidate.clone(), request).await
+                }
+                None => RemovalOutcome::Retained(Retention::new(
+                    RetainKind::NotOwned,
+                    "no store owns this entry",
+                )),
+            };
+            report.record(&candidate.id, outcome);
+        }
+        report.retain_remaining("clean was cancelled before reaching it");
+    }
+
+    fn outcome(&self, report: CleanupReport, nothing_to_clean: bool) -> CleanOutcome {
+        let totals = report.totals();
+        CleanOutcome {
+            dry_run: self.flags.dry_run,
+            nothing_to_clean,
+            deleted: totals.deleted,
+            errors: totals.failed,
+            report: Some(report),
+        }
+    }
+}
+
+/// The source that listed `candidate`.
+fn owner(
+    sources: &[Arc<dyn CleanupSource>],
+    candidate: &CleanupCandidate,
+) -> Option<Arc<dyn CleanupSource>> {
+    sources
+        .iter()
+        .find(|s| s.store() == candidate.store && s.categories().contains(&candidate.category))
+        .cloned()
+}
+
+/// A lease image is listed from the worker's record. Its entry in the
+/// runtime's own image list is the same object.
+fn drop_duplicate_lease_images(plan: &mut CleanupPlan) {
+    let leased: HashSet<(StoreKind, String)> = plan
+        .candidates
+        .iter()
+        .filter(|c| c.category == CleanupCategory::LeaseImage)
+        .filter_map(|c| match &c.identity {
+            ResourceIdentity::StoreRecord { revision, .. } => {
+                Some((c.store.kind, revision.clone()?))
+            }
+            _ => None,
+        })
+        .collect();
+    plan.candidates.retain(|c| match &c.identity {
+        ResourceIdentity::RuntimeObject { id, .. }
+            if c.category == CleanupCategory::RuntimeImage && !c.is_eligible() =>
+        {
+            !leased.contains(&(c.store.kind, id.clone()))
+        }
+        _ => true,
+    });
 }
 
 #[async_trait]
@@ -751,220 +412,58 @@ impl Command for CleanCommand {
         self,
         mut frontend: Self::Frontend,
     ) -> Result<Self::Outcome, CommandError> {
-        // ── Discovery ────────────────────────────────────────────────────────
-        let summary = self.discover(frontend.as_mut());
+        let command = Arc::new(self);
+        let sources = {
+            let command = command.clone();
+            let control = CleanupControl::new(command.cancel.clone());
+            tokio::task::spawn_blocking(move || command.sources(&control))
+                .await
+                .map_err(|_panicked| CommandError::Other("clean: discovery failed".into()))?
+        };
+        let plan = command.discover(&sources).await;
+        // An interrupted inventory is incomplete, so it is not shown.
+        command.check_cancelled()?;
+        let preview = CleanupReport::preview(&plan);
+        frontend.show_summary(&preview);
 
-        // ── Nothing-to-clean fast path ───────────────────────────────────────
-        if summary.is_empty() {
-            emit(
-                frontend.as_mut(),
-                MessageLevel::Info,
-                "Nothing to clean.".to_string(),
-            );
-            return Ok(CleanOutcome {
-                dry_run: self.flags.dry_run,
-                nothing_to_clean: true,
-                deleted: 0,
-                errors: 0,
-            });
+        if preview.nothing_eligible() {
+            emit(frontend.as_mut(), "Nothing to clean.".to_string());
+            return Ok(command.outcome(preview, true));
         }
-
-        // ── Dry run: display and stop ────────────────────────────────────────
-        if self.flags.dry_run {
-            for line in summary.render().lines() {
-                emit(frontend.as_mut(), MessageLevel::Info, line.to_string());
-            }
+        if command.flags.dry_run {
             emit(
                 frontend.as_mut(),
-                MessageLevel::Info,
                 format!(
                     "Dry run: {} item(s) would be removed. Nothing was deleted.",
-                    summary.total_items()
+                    preview.totals().eligible
                 ),
             );
-            return Ok(CleanOutcome {
-                dry_run: true,
-                nothing_to_clean: false,
-                deleted: 0,
-                errors: 0,
-            });
+            return Ok(command.outcome(preview, false));
         }
-
-        // ── Confirmation ─────────────────────────────────────────────────────
-        //
-        // `--yes` is the user's answer, so the question is not asked. The rule
-        // lives here rather than in each frontend's `confirm_deletion` body,
-        // where both the CLI and the TUI used to re-read the flag themselves.
-        frontend.show_summary(&summary);
-        if !self.flags.yes && !frontend.confirm_deletion(&summary)? {
+        if !command.flags.yes && !frontend.confirm_deletion(&preview)? {
             emit(
                 frontend.as_mut(),
-                MessageLevel::Info,
                 "Aborted. Nothing was deleted.".to_string(),
             );
-            return Ok(CleanOutcome {
-                dry_run: false,
-                nothing_to_clean: false,
-                deleted: 0,
-                errors: 0,
-            });
+            let mut declined = preview;
+            declined.retain_remaining("the deletion was declined");
+            return Ok(command.outcome(declined, false));
         }
+        command.check_cancelled()?;
 
-        // ── Deletion ─────────────────────────────────────────────────────────
-        let result = self.delete(&summary);
-        frontend.report_results(&result);
-
-        let outcome = CleanOutcome {
-            dry_run: false,
-            nothing_to_clean: false,
-            deleted: result.deleted,
-            errors: result.errors,
-        };
-        if result.errors > 0 {
-            // Report the summary (already done above) but signal a non-zero
-            // exit code for scripts.
-            return Err(CommandError::Other(format!(
-                "clean: {} item(s) failed to delete",
-                result.errors
-            )));
-        }
-        Ok(outcome)
+        let mut report = preview.clone();
+        command.delete(&sources, &plan, &mut report).await;
+        frontend.report_results(&preview, &report);
+        command.check_cancelled()?;
+        Ok(command.outcome(report, false))
     }
 }
 
 /// Emit a message on a `CleanCommandFrontend` trait object. `write_message` is
 /// object-safe, unlike the `Sized`-bounded `UserMessageSink::info` helpers.
-fn emit(sink: &mut dyn CleanCommandFrontend, level: MessageLevel, text: String) {
-    sink.write_message(UserMessage { level, text });
+fn emit(sink: &mut dyn CleanCommandFrontend, text: String) {
+    sink.write_message(UserMessage {
+        level: MessageLevel::Info,
+        text,
+    });
 }
-
-/// Read and parse a workflow state file. Returns `None` when the file cannot be
-/// read or does not parse as a `WorkflowState`.
-fn read_workflow_state(path: &Path) -> Option<crate::data::workflow_state::WorkflowState> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-fn discover_repo_workflow_path(
-    sink: &mut dyn CleanCommandFrontend,
-    summary: &mut CleanSummary,
-    terminal_ids: &mut HashSet<uuid::Uuid>,
-    cleanup_path: &Path,
-    state_path: &Path,
-) {
-    match read_workflow_state(state_path) {
-        Some(state) => {
-            if state.is_complete() {
-                terminal_ids.insert(state.invocation_id);
-                summary.repo_workflows.push(CleanPath {
-                    label: file_label(cleanup_path),
-                    path: cleanup_path.to_path_buf(),
-                });
-            }
-            // Non-terminal workflows are left untouched.
-        }
-        None => emit(
-            sink,
-            MessageLevel::Warning,
-            format!(
-                "clean: skipping {} (no readable workflow state)",
-                cleanup_path.display()
-            ),
-        ),
-    }
-}
-
-/// Human-readable label for a filesystem path (its file name).
-fn file_label(path: &Path) -> String {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("<unknown>")
-        .to_string()
-}
-
-/// Remove a path, handling both files and directories.
-fn remove_path(path: &Path) -> std::io::Result<()> {
-    if path.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    }
-}
-
-/// Discover the three retained `*.pre-migration` database backups under the
-/// legacy API root. The live shared database is never a candidate: it lives
-/// under `DataPaths::db_path()` and carries no `.pre-migration` suffix, and the
-/// explicit inequality check below makes that guarantee unconditional.
-fn discover_pre_migration_backups(
-    env: &crate::data::config::env::EnvSnapshot,
-    sink: &mut dyn CleanCommandFrontend,
-    summary: &mut CleanSummary,
-) {
-    let api_paths = match crate::data::fs::ApiPaths::from_env(env) {
-        Ok(paths) => paths,
-        Err(e) => {
-            emit(
-                sink,
-                MessageLevel::Warning,
-                format!("clean: cannot resolve the API root: {e}"),
-            );
-            return;
-        }
-    };
-    collect_pre_migration_backups(&api_paths, summary);
-}
-
-/// Offer squad's stored daemon-env keychain item when one exists.
-///
-/// Presence, not readability: an item whose payload no longer parses is exactly
-/// the kind of leftover a user wants removed. A platform with no keychain, an
-/// uninstalled `secret-tool`, or a locked collection all resolve to "nothing to
-/// offer" — `clean` is not the place to explain a keychain problem, and the
-/// probe is capped so it can never hang the command.
-fn discover_squad_daemon_env(summary: &mut CleanSummary) {
-    use crate::data::fs::daemon_env::{DAEMON_ENV_ACCOUNT, DAEMON_ENV_SERVICE};
-    use crate::engine::squad::env_store::KeychainStore;
-
-    // Under test the keychain is the in-memory one, shared by the whole test
-    // binary: an item a concurrent squad daemon test stored there must not
-    // turn up in some `clean` test's count.
-    if cfg!(test) || !KeychainStore::platform_supported() {
-        return;
-    }
-    if KeychainStore::new().item_present().unwrap_or(false) {
-        summary.squad_daemon_env.push(CleanKeychainItem {
-            service: DAEMON_ENV_SERVICE.to_string(),
-            account: DAEMON_ENV_ACCOUNT.to_string(),
-            label: format!(
-                "squad daemon environment ({DAEMON_ENV_SERVICE}/{DAEMON_ENV_ACCOUNT}, OS keychain)"
-            ),
-        });
-    }
-}
-
-/// The pure half of the rule, so the never-touch-the-live-database guarantee is
-/// directly testable against a fixture rather than the process environment.
-fn collect_pre_migration_backups(
-    api_paths: &crate::data::fs::ApiPaths,
-    summary: &mut CleanSummary,
-) {
-    let live_db = api_paths.db_path();
-    for name in PRE_MIGRATION_BACKUP_FILENAMES {
-        let path = api_paths.root().join(name);
-        // Defensive: never offer a live database for deletion.
-        if path == live_db || !path.is_file() {
-            continue;
-        }
-        summary.pre_migration_backups.push(CleanPath {
-            label: name.to_string(),
-            path,
-        });
-    }
-}
-
-/// The exact backup filenames `DataPaths::migrate_legacy_db` leaves behind.
-const PRE_MIGRATION_BACKUP_FILENAMES: [&str; 3] = [
-    "awman.db.pre-migration",
-    "awman.db-wal.pre-migration",
-    "awman.db-shm.pre-migration",
-];

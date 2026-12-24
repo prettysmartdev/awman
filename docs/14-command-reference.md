@@ -962,14 +962,19 @@ Available via: CLI, TUI
 
 ## `awman clean`
 
-Remove stopped awman containers, completed workflow data, and dangling images.
+Remove what earlier awman runs left behind in every installed runtime and in awman's own data.
+
+Lists stopped awman containers, unreferenced awman images, orphaned worktrees, finished workflow data, closed API sessions and unused builtin runtime storage, whichever runtime is selected. Each entry shows its store, its size and, when it is kept, the reason. Only entries awman owns and nothing uses are deleted, after a confirmation. Exits 0 on success, 1 when a deletion failed and 2 when confirmation is needed but cannot be asked.
 
 Available via: CLI, TUI
 
+Runs without a working agent runtime — reachable even when the configured runtime cannot be started on this host.
+
 | Flag | Kind | Default | Implies | Conflicts | Frontends | Help |
 |---|---|---|---|---|---|---|
-| `-y, --yes` | bool | false | — | — | CLI, TUI, API | Skip the confirmation prompt (for scripting). |
-| `--dry-run` | bool | false | — | — | CLI, TUI, API | List what would be removed without deleting anything. |
+| `-y, --yes` | bool | false | — | — | CLI, TUI | Skip the confirmation prompt (for scripting). |
+| `--dry-run` | bool | false | — | — | CLI, TUI | List what would be removed without deleting anything. |
+| `--squad-env` | bool | false | — | — | CLI, TUI | Also remove the squad environment saved in the OS keychain. A running squad keeps its copy in memory; a restart loses it. |
 
 ---
 

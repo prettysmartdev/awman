@@ -39,6 +39,8 @@ mod exec_bridge;
 mod instance;
 #[cfg(awman_builtin)]
 mod msb_driver;
+#[cfg(awman_builtin)]
+pub(crate) use msb_driver::{cleanup_image, cleanup_image_paths, cleanup_layer, cleanup_sandbox};
 #[cfg(unix)]
 #[cfg_attr(not(awman_builtin), allow(dead_code))]
 mod naming;
@@ -110,6 +112,6 @@ pub(super) fn open(
 }
 
 /// Whether `(os, arch)` is one of [`RELEASED_TARGETS`].
-pub(super) fn is_released_target(os: &str, arch: &str) -> bool {
+pub(crate) fn is_released_target(os: &str, arch: &str) -> bool {
     RELEASED_TARGETS.contains(&(os, arch))
 }

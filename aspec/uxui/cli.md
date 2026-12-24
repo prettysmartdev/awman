@@ -570,6 +570,68 @@ by the error's stable code (for an unknown command, where `awman --help` is).
 A command relayed to the daemon prints the same: the CLI applies the same
 code-keyed table to the relayed code and message.
 
+## Cleanup (`clean`)
+
+`awman clean [--dry-run] [--yes] [--squad-env]` is the one cleanup command.
+There is no second cleanup command and no blanket prune. The safety rules are
+in `aspec/architecture/security.md` ("Cleanup safety") and the plan model in
+`aspec/architecture/design.md` ("Cleanup plan and inventories").
+
+- **Scope.** Clean inspects the data home, the configured builtin state
+  directory and every supported runtime family that is installed and reachable
+  on this host (Docker, Apple Containers and builtin), whatever `runtime.kind`
+  selects. It uses the already configured local endpoints and state roots; it
+  never starts a daemon or service, changes the selected runtime, enumerates
+  other Docker contexts or scans a parent directory. Docker Sandboxes (`sbx`) is
+  a retired runtime: it is never inspected, and nothing in it is listed or
+  removed.
+- **One plan.** Discovery is read-only and produces one typed plan. Every
+  entry names its category, its runtime or store, a size or the explicit word
+  `unknown`, and its disposition: *eligible*, *retained* with a concrete
+  reason, or *unavailable* (skipped) with a reason. `--dry-run`, the
+  confirmation and a `--yes` run all show this same plan; a frontend renders it
+  and derives no entry, reason, size or total of its own.
+- **Sizes.** A size is exact, estimated or unknown and is never invented.
+  Storage shared by several entries (layers, cache) is counted once in a
+  total. A logical image size is shown apart from the estimated reclaimable
+  bytes, and the two are never added together. A total that includes an
+  unknown size says so.
+- **`--dry-run`** prints the plan and exits 0. It deletes nothing, builds or
+  imports no image, starts no service and changes no registry or catalogue.
+- **Confirmation.** Without `--yes`, an interactive frontend asks one keyed
+  question for the whole plan (see "Prompt and dialog conventions");
+  declining deletes nothing and exits 0. Without `--yes` and without
+  interactive input the command refuses with class 2. A plan with nothing
+  eligible asks nothing; it still shows what was retained or skipped.
+- **`--yes`** answers that question only. It does not hide the plan and does
+  not skip any safety check or revalidation.
+- **`--squad-env`** is opt-in. Only with it does the plan include the saved
+  squad daemon environment in the OS keychain, in the same preview and
+  confirmation as everything else; `--dry-run --squad-env` previews it.
+  Plain `clean` and `clean --yes` never touch the keychain. The entry names
+  the keychain item and never prints a value, and states that a running squad
+  keeps its in-memory environment while a restart loses the stored copy.
+- **Results.** After deletion every plan entry has one result — *deleted*,
+  *already absent*, *retained*, *skipped* or *failed*, with a reason for all
+  but the first — followed by totals of deleted, retained, skipped and failed
+  entries. An entry that became active or changed after the preview is
+  retained with that reason; one that was removed meanwhile is "already
+  absent" and is not counted as deleted. One failure does not stop the
+  remaining entries.
+- **Exit codes.** 0 for a completed run, nothing eligible, a declined
+  confirmation or a dry run — retained, skipped and already-absent entries do
+  not change it, and neither does a missing or unreachable runtime, which is
+  a skipped entry rather than a class 3 failure. 1 when at least one deletion
+  that was attempted failed. 2 when confirmation was required and no
+  interactive input was available. Cancellation is 130.
+- **Parity.** The flags, the plan, the question and the results are the same
+  on the CLI, the TUI and every frontend attached to an instance, which asks
+  the question as a scrolling review. `clean` is refused as a daemon API
+  command and is not relayed: it deletes on the host it runs on, after that
+  user's answer. The plan and results
+  travel as additive fields of the existing command outcome; a peer that does
+  not know them still receives the counts it already understands.
+
 ## Prompt and dialog conventions
 
 - Every interactive choice shown to the user — a CLI stdin prompt or a TUI
