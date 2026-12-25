@@ -252,7 +252,7 @@ const HEAD: &str = r####"  full:
           cargo xtask ci install-tool cargo-llvm-cov
           echo "$PWD/target/xtask-tools" >> "$GITHUB_PATH"
       - name: Measure
-        run: cargo llvm-cov nextest --workspace --locked --no-report
+        run: cargo xtask test coverage
       - name: Report per layer
         run: |
           layers="data engine command frontend"
@@ -266,10 +266,15 @@ const HEAD: &str = r####"  full:
           done
           cargo llvm-cov report --lcov --output-path lcov.info
       - name: Upload coverage
+        if: ${{ always() }}
         uses: @@UPLOAD@@
         with:
           name: coverage-${{ github.sha }}
-          path: lcov.info
+          path: |
+            lcov.info
+            target/coverage-run.json
+            target/llvm-cov-target/nextest/default/junit.xml
+          if-no-files-found: error
           retention-days: 30
 
   repro-build:

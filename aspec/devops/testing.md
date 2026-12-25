@@ -658,3 +658,13 @@ boundaries and Linux replacement coverage. Nothing schedules it. A single run
 measures execution time; it does **not** establish p95 latency or long-term
 flake rate, cannot authorize release publication and does not satisfy the
 release command's separate provenance requirements.
+
+### Coverage entrypoint
+
+`cargo xtask test coverage` instruments the full workspace inventory with the
+runner's private HOME, XDG and temporary roots. Protocol observer executables
+are compiled without LLVM instrumentation so their exact environment and clean
+checkout assertions remain meaningful; product libraries and tests stay
+instrumented. Missing native hosts, exact artifacts or fixture grants remain
+blocked failures. Hosted coverage cannot substitute for an approved native
+Apple Containers host.

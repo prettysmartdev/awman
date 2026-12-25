@@ -328,6 +328,57 @@ pub(crate) fn check_run(
         .collect())
 }
 
+/// Discovery failed before complete inventories could be authenticated. This
+/// record is diagnostic only: no cells, satisfying gates or timings are invented.
+pub fn blocked_report(
+    m: &Manifest,
+    p: &Plan,
+    current: &Value,
+    run_id: Option<u64>,
+    attempt: Option<u64>,
+    error: String,
+) -> Result<GateEvidence> {
+    ensure!(
+        current["clean"] == true && current["commit"] == p.request.head_sha,
+        "failed evidence checkout differs from plan"
+    );
+    let tree = text(current, "tree")?;
+    ensure!(
+        tree.len() == 40 && tree.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid source tree"
+    );
+    Ok(GateEvidence {
+        schema: 1,
+        kind: "gate".into(),
+        gate: p.gate.clone(),
+        commit: p.request.head_sha.clone(),
+        tree: tree.into(),
+        satisfies: vec![],
+        manifest_sha256: m.version().into(),
+        run_id,
+        attempt,
+        manifest_version: m.version().into(),
+        plan_sha256: p.digest()?,
+        verdict: Outcome::Blocked,
+        cells: vec![],
+        missing: p
+            .cells
+            .iter()
+            .filter(|c| c.selected)
+            .map(|c| c.cell.id.clone())
+            .collect(),
+        errors: vec![error],
+        release_critical: vec![],
+        quarantine: p.quarantine.clone(),
+        overrides_applied: vec![],
+        queue_ms: None,
+        execution_ms: None,
+        p95_budget_minutes: m.gates[&p.gate].budget_minutes,
+        generated_at: awman_time::Utc::now(),
+        expires_at: None,
+    })
+}
+
 pub fn aggregate(root: &Path, m: &Manifest, p: &Plan) -> Result<GateEvidence> {
     ensure!(
         environment("GITHUB_ACTIONS")? == "true",
@@ -607,6 +658,53 @@ pub fn aggregate(root: &Path, m: &Manifest, p: &Plan) -> Result<GateEvidence> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn discovery_failure_is_typed_blocked_evidence_with_verified_identity() {
+        let m = crate::manifest::load(&crate::gates::root()).unwrap();
+        let request = plan::Request {
+            repository_id: "1".into(),
+            event: "workflow_dispatch".into(),
+            head_sha: "a".repeat(40),
+            base_sha: None,
+            paths: vec![],
+            diff_complete: true,
+            admitted_platforms: Default::default(),
+            suite_durations_ms: Default::default(),
+            suite_test_counts: Default::default(),
+            main_durations_ms: vec![],
+        };
+        let p = plan::create(&m, "main", request, awman_time::Utc::now().date_naive()).unwrap();
+        let current = json!({"commit":p.request.head_sha,"tree":"b".repeat(40),"clean":true});
+        let report = blocked_report(
+            &m,
+            &p,
+            &current,
+            Some(42),
+            Some(1),
+            "missing inventory".into(),
+        )
+        .unwrap();
+        let value = serde_json::to_value(report).unwrap();
+        let report: GateEvidence = serde_json::from_value(value).unwrap();
+        assert_eq!(report.verdict, Outcome::Blocked);
+        assert_eq!(report.tree, "b".repeat(40));
+        assert_eq!(report.plan_sha256, p.digest().unwrap());
+        assert_eq!(report.run_id, Some(42));
+        assert!(report.cells.is_empty() && report.satisfies.is_empty());
+        assert_eq!(
+            report.missing.len(),
+            p.cells.iter().filter(|c| c.selected).count()
+        );
+        assert_eq!((report.queue_ms, report.execution_ms), (None, None));
+        for bad in [
+            json!({"commit":"c".repeat(40),"tree":"b".repeat(40),"clean":true}),
+            json!({"commit":p.request.head_sha,"tree":"bad","clean":true}),
+            json!({"commit":p.request.head_sha,"tree":"b".repeat(40),"clean":false}),
+        ] {
+            assert!(blocked_report(&m, &p, &bad, None, None, "failed".into()).is_err());
+        }
+    }
+
     fn setup(dir: &Path) -> (Value, Value, Manifest, BTreeSet<String>) {
         let source = json!({"commit":"source", "clean":true});
         let producer = json!({"run_id":"42", "attempt":"2", "job":"test-unit-linux-x64"});
