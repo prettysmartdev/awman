@@ -273,7 +273,7 @@ const HEAD: &str = r####"  full:
           path: |
             lcov.info
             target/coverage-run.json
-            target/llvm-cov-target/nextest/default/junit.xml
+            target/coverage-junit.xml
           if-no-files-found: error
           retention-days: 30
 

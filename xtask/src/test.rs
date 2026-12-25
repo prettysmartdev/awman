@@ -75,8 +75,18 @@ fn coverage(root: &Path) -> Result<ExitCode> {
     // runtime mutates it and writes default.profraw after env_clear; compile only
     // those non-product executables without instrumentation.
     command.env("RUSTC_WRAPPER", root.join("ci/coverage-rustc.py"));
+    let junit = nextest_junit_path(root)?;
+    let retained_junit = root.join("target/coverage-junit.xml");
+    for path in [&junit, &retained_junit] {
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+    }
     let result = command.status();
     let swept = isolation.finish();
+    let junit_error = std::fs::copy(&junit, &retained_junit)
+        .err()
+        .map(|error| error.to_string());
     let status = result?;
     let record = serde_json::json!({
         "schema": 1, "kind": "coverage-invocation",
@@ -85,6 +95,7 @@ fn coverage(root: &Path) -> Result<ExitCode> {
         "command_exit": status.code(),
         "profile_pattern": profile,
         "isolation_error": swept.as_ref().err().map(|error| format!("{error:#}")),
+        "junit_error": junit_error,
         "scope": "full workspace; unavailable capabilities remain nonpassing",
     });
     std::fs::write(
@@ -92,6 +103,10 @@ fn coverage(root: &Path) -> Result<ExitCode> {
         serde_json::to_vec_pretty(&record)?,
     )?;
     swept?;
+    ensure!(
+        junit_error.is_none(),
+        "coverage JUnit unavailable: {junit_error:?}"
+    );
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
