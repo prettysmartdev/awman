@@ -220,13 +220,13 @@ struct ActiveParallelStep {
     /// lives inside the FuturesUnordered wait future.
     execution: Option<AgentExecution>,
     /// Standalone kill handle, extracted before the execution is moved into a
-    /// wait future. Used by the multi-step path to kill just this container.
+    /// wait future. Taken by the stop that uses it.
     cancel_handle: Option<CancelHandle>,
     /// The container's name, retained so a failure log can be named after it
     /// once the execution has been consumed by its wait future.
     container_name: String,
-    /// The container's runtime handle, retained so an external cancel can stop
-    /// it through the runtime (`AgentExecutionFactory::stop_agent`) after the
+    /// The container's runtime handle, retained so the engine can stop it
+    /// through the runtime (`AgentExecutionFactory::stop_agent`) after the
     /// execution has moved into its wait future.
     handle: AgentHandle,
     /// Rolling buffer of this container's recent combined stdout/stderr,
@@ -386,6 +386,8 @@ pub struct WorkflowEngine {
     workflow_context_permission: Option<OverlayPermission>,
     yolo: bool,
     non_interactive: bool,
+    /// No teardown may run: an `abort_on_failure` step failed, or an agent
+    /// that could not be stopped may still be changing the workspace.
     abort_on_failure_triggered: bool,
     last_exit_info: Option<AgentExitInfo>,
     /// Automatic credential refresh/retry is permitted once per workflow step.
@@ -1004,7 +1006,8 @@ impl WorkflowEngine {
     /// in its cancelled mode. Idempotent: a second call finds no live
     /// containers and only re-reports.
     pub async fn cancel_run(&mut self) -> Result<WorkflowOutcome, EngineError> {
-        self.stop_active_agents().await;
+        self.stop_active_steps(None).await;
+        self.active_steps.clear();
         self.abort_on_failure_triggered = false;
         self.msg_warning("Workflow cancelled");
         for s in &self.workflow.steps {
@@ -1021,29 +1024,62 @@ impl WorkflowEngine {
         Ok(outcome)
     }
 
-    /// Stop every container still in `active_steps` by the factory's one
-    /// stop sequence (interrupt, then stop and remove); a failed stop is
-    /// shown to the user.
-    async fn stop_active_agents(&mut self) {
-        let slots: Vec<ActiveParallelStep> = self.active_steps.drain(..).collect();
-        for slot in slots {
-            if slot.yolo_deadline.is_some() {
+    /// Stop the container of `step`, or of every active step, ending its
+    /// countdown. The slots stay for the caller to finalise or drop. One
+    /// result per stopped slot, in slot order.
+    async fn stop_active_steps(&mut self, step: Option<&str>) -> Vec<Result<(), EngineError>> {
+        let mut agents = Vec::new();
+        for slot in &mut self.active_steps {
+            if step.is_some_and(|name| name != slot.step_name) {
+                continue;
+            }
+            // Marked before the stop, so the exit it causes is an expected
+            // kill and writes no failure log.
+            slot.awman_killed = true;
+            if slot.yolo_deadline.take().is_some() {
                 self.frontend
                     .parallel_step_yolo_countdown_finished(&slot.step_name);
             }
-            let interrupt = slot.cancel_handle.or_else(|| {
-                slot.execution
-                    .as_ref()
-                    .and_then(AgentExecution::cancel_handle)
-            });
-            if let Err(e) = self.agent_factory.stop_agent(&slot.handle, interrupt).await {
+            agents.push((
+                format!("step '{}'", slot.step_name),
+                slot.handle.clone(),
+                slot.cancel_handle.take(),
+            ));
+        }
+        self.stop_agents(agents).await
+    }
+
+    /// Stop `agents` (what each is, its handle and its interrupt) at the same
+    /// time, by the factory's one stop sequence. Each failure is shown to the
+    /// user and returned: that agent may still be changing the workspace, so
+    /// the caller must not start anything else there.
+    async fn stop_agents(
+        &mut self,
+        agents: Vec<(String, AgentHandle, Option<CancelHandle>)>,
+    ) -> Vec<Result<(), EngineError>> {
+        let factory = &self.agent_factory;
+        let (labels, stops): (Vec<_>, Vec<_>) = agents
+            .into_iter()
+            .map(|(what, handle, interrupt)| {
+                (format!("{what} ({})", handle.name), async move {
+                    factory.stop_agent(&handle, interrupt).await
+                })
+            })
+            .unzip();
+        let results = futures_util::future::join_all(stops).await;
+        let cancelled = self.cancel_requested();
+        for (label, result) in labels.iter().zip(&results) {
+            if let Err(e) = result {
                 let error = self.redaction.redact(&e.to_string());
+                let prefix = if cancelled { "cancel: " } else { "" };
                 self.msg_warning(format!(
-                    "cancel: stopping step '{}' ({}) failed; it may still be running: {error}",
-                    slot.step_name, slot.container_name
+                    "{prefix}stopping {label} failed; it may still be running: {error}"
                 ));
+                // A cancelled run still tears down, in its cancelled mode.
+                self.abort_on_failure_triggered |= !cancelled;
             }
         }
+        results
     }
 
     /// Drive every step until the workflow finishes, the user pauses, or a

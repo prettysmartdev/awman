@@ -408,7 +408,8 @@ impl WorkflowEngine {
                     continue;
                 }
                 outcome.any_failed = true;
-                if abort {
+                // Also set by an on_failure agent that could not be stopped.
+                if abort || self.abort_on_failure_triggered {
                     outcome.aborted = true;
                     // A setup abort stops the whole run: the main phase must
                     // not start and teardown must not run. Teardown is already
@@ -707,6 +708,12 @@ impl WorkflowEngine {
             // The agent was stopped by a cancel: do not retry the step.
             if self.cancel_requested() {
                 self.set_phase_step_failed(kind, idx, "cancelled during on_failure remediation");
+                break;
+            }
+            // The agent could not be stopped and may still be changing the
+            // workspace: nothing else starts there.
+            if self.abort_on_failure_triggered {
+                self.set_phase_step_failed(kind, idx, "the on_failure agent could not be stopped");
                 break;
             }
 
@@ -1044,11 +1051,14 @@ impl WorkflowEngine {
     ) -> Result<i32, EngineError> {
         use crate::engine::agent_runtime::execution::KILLED_EXIT_CODE;
 
-        let mut cancel_handle = exec.cancel_handle();
-        let handle = exec.handle().clone();
         let cancel = self.cancel.clone();
         // This attempt's own completion rule; never shared with another.
         let mut watch = RemediationWatch {
+            agent: Some((
+                format!("'{label}'"),
+                exec.handle().clone(),
+                exec.cancel_handle(),
+            )),
             arm: super::program_status::CompletionArm::new(),
             last_report: None,
             tracker: exec.program_status_tracker(),
@@ -1078,12 +1088,7 @@ impl WorkflowEngine {
                 }
                 _ = cancel.cancelled() => {
                     self.msg_warning(format!("Cancel requested; stopping '{label}'"));
-                    if let Err(e) = self.agent_factory.stop_agent(&handle, cancel_handle.take()).await {
-                        let error = self.redaction.redact(&e.to_string());
-                        self.msg_warning(format!(
-                            "cancel: stopping '{label}' failed; it may still be running: {error}"
-                        ));
-                    }
+                    self.stop_agents(watch.agent.take().into_iter().collect()).await;
                     self.frontend.report_container_exited(KILLED_EXIT_CODE);
                     return Ok(KILLED_EXIT_CODE);
                 }
@@ -1092,7 +1097,7 @@ impl WorkflowEngine {
                         StuckEvent::Stuck => {}
                         StuckEvent::Reported(status) => {
                             if let Some(code) = self
-                                .remediation_reported(label, status, &mut watch, &cancel_handle, &mut wait_rx, &mut stuck_rx)
+                                .remediation_reported(label, status, &mut watch, &mut wait_rx, &mut stuck_rx)
                                 .await?
                             {
                                 return Ok(code);
@@ -1111,7 +1116,7 @@ impl WorkflowEngine {
                         }
                         MidStepYoloResult::Advanced => {
                             self.msg_info(format!("Yolo auto-advancing past '{label}'"));
-                            return Ok(self.reap_on_failure_agent(&cancel_handle, &mut wait_rx).await);
+                            return self.reap_on_failure_agent(&mut watch, &mut wait_rx).await;
                         }
                         // There is no control board during setup/teardown, so
                         // Ctrl-W only cancels the countdown, like Esc.
@@ -1120,7 +1125,7 @@ impl WorkflowEngine {
                         | MidStepYoloResult::Recovered => continue,
                         MidStepYoloResult::Reported(status) => {
                             if let Some(code) = self
-                                .remediation_reported(label, status, &mut watch, &cancel_handle, &mut wait_rx, &mut stuck_rx)
+                                .remediation_reported(label, status, &mut watch, &mut wait_rx, &mut stuck_rx)
                                 .await?
                             {
                                 return Ok(code);
@@ -1146,15 +1151,18 @@ impl WorkflowEngine {
     /// Stop the `on_failure` agent after a countdown expired and wait
     /// (bounded) for it to be reaped, so the failed phase step is never
     /// retried while the agent's container still runs. Reports the exit
-    /// with its real code when the runtime confirms it.
+    /// with its real code when the runtime confirms it. An error means the
+    /// agent may still be running, so the phase must not go on.
     async fn reap_on_failure_agent(
         &mut self,
-        cancel_handle: &Option<CancelHandle>,
+        watch: &mut RemediationWatch,
         wait_rx: &mut tokio::sync::oneshot::Receiver<Result<AgentExitInfo, EngineError>>,
-    ) -> i32 {
+    ) -> Result<i32, EngineError> {
         use crate::engine::agent_runtime::execution::KILLED_EXIT_CODE;
-        if let Some(ch) = cancel_handle {
-            let _ = ch.cancel();
+        let stopped = self.stop_agents(watch.agent.take().into_iter().collect());
+        if let Err(e) = stopped.await.into_iter().collect::<Result<(), _>>() {
+            self.frontend.report_container_exited(KILLED_EXIT_CODE);
+            return Err(e);
         }
         let code = match tokio::time::timeout(super::program_status::KILL_WAIT_LIMIT, wait_rx).await
         {
@@ -1168,7 +1176,7 @@ impl WorkflowEngine {
             }
         };
         self.frontend.report_container_exited(code);
-        code
+        Ok(code)
     }
 
     /// An `on_failure` agent reported its status (WI 0141; only watched under
@@ -1184,7 +1192,6 @@ impl WorkflowEngine {
         label: &str,
         status: Option<crate::data::program_status::EffectiveStatus>,
         watch: &mut RemediationWatch,
-        cancel_handle: &Option<CancelHandle>,
         wait_rx: &mut tokio::sync::oneshot::Receiver<Result<AgentExitInfo, EngineError>>,
         stuck_rx: &mut Option<tokio::sync::broadcast::Receiver<StuckEvent>>,
     ) -> Result<Option<i32>, EngineError> {
@@ -1226,9 +1233,7 @@ impl WorkflowEngine {
                 }
                 AgentCountdownEnd::Expired => {
                     self.msg_info(format!("Stopping '{label}' after its reported status"));
-                    return Ok(Some(
-                        self.reap_on_failure_agent(cancel_handle, wait_rx).await,
-                    ));
+                    return self.reap_on_failure_agent(watch, wait_rx).await.map(Some);
                 }
                 AgentCountdownEnd::Cancelled | AgentCountdownEnd::ShowControlBoard => {
                     // Esc or Ctrl-W dismisses this transition only.
@@ -1474,6 +1479,8 @@ const NO_CI_FAILURE_REPORT: &str =
 /// latest report (what a dismissal is for) and its tracker. Created per
 /// attempt, so a later attempt never inherits an earlier one's dismissal.
 struct RemediationWatch {
+    /// What to stop the agent with (`stop_agents`), until it is stopped.
+    agent: Option<(String, AgentHandle, Option<CancelHandle>)>,
     arm: super::program_status::CompletionArm,
     last_report: Option<crate::data::program_status::EffectiveStatus>,
     tracker: Option<crate::engine::agent_runtime::program_status::SharedProgramStatusTracker>,

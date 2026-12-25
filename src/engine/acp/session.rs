@@ -457,10 +457,7 @@ impl AcpSession {
     /// Reap the execution after the transport ended. An overflow is the
     /// session's result; otherwise the agent's exit info is.
     async fn finish_transport(&mut self) -> Result<AgentExitInfo, EngineError> {
-        let _ = self.cancel_now().await;
-        self.cancel.cancel();
-        let _ = self.execution.cancel();
-        let exit = self.execution.wait().await;
+        let exit = self.shutdown().await;
         match self.client.failure() {
             Some(overflow) => Err(overflow),
             None => exit,
@@ -1035,5 +1032,83 @@ mod project_delivery_tests {
             .await
             .unwrap();
         assert_eq!(prompts(&seen), ["task".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+
+    use crate::engine::agent_runtime::execution::{CancelHandle, ExecutionBackend};
+    use std::sync::{mpsc, Mutex as StdMutex};
+    use std::time::Duration;
+
+    /// Its cancel blocks, like a runtime CLI in a stop grace period, until
+    /// the test releases it; `outcome` says whether that happened in time.
+    #[derive(Clone)]
+    struct SlowStop {
+        started: tokio::sync::mpsc::UnboundedSender<()>,
+        release: Arc<StdMutex<mpsc::Receiver<()>>>,
+        outcome: mpsc::Sender<bool>,
+    }
+    impl ExecutionBackend for SlowStop {
+        fn wait_blocking(self: Box<Self>) -> Result<AgentExitInfo, EngineError> {
+            let now = chrono::DateTime::from_timestamp(0, 0).unwrap();
+            Ok(AgentExitInfo {
+                exit_code: 0,
+                signal: None,
+                started_at: now,
+                ended_at: now,
+            })
+        }
+        fn cancel(&self) -> Result<(), EngineError> {
+            self.cancel_handle().cancel()
+        }
+        fn cancel_handle(&self) -> CancelHandle {
+            let stop = self.clone();
+            CancelHandle::new(move || {
+                let _ = stop.started.send(());
+                let release = stop.release.lock().unwrap();
+                let released = release.recv_timeout(Duration::from_secs(10)).is_ok();
+                let _ = stop.outcome.send(released);
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ended_transport_stops_the_agent_off_the_async_worker() {
+        let (_frontend, transport) = AcpTransport::channel();
+        let (started, mut cancel_started) = tokio::sync::mpsc::unbounded_channel();
+        let (release_cancel, release) = mpsc::channel();
+        let (outcome, outcomes) = mpsc::channel();
+        let (stuck, _) = tokio::sync::broadcast::channel(4);
+        let execution = AgentExecution::new(
+            crate::data::session::AgentHandle {
+                id: "fake".into(),
+                name: "fake".into(),
+                image_tag: "fake:latest".into(),
+                started_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            },
+            Box::new(SlowStop {
+                started,
+                release: Arc::new(StdMutex::new(release)),
+                outcome,
+            }),
+            Arc::new(stuck),
+            None,
+        );
+        let mut acp = AcpSession::from_transport(execution, transport, PermissionPolicy::Ask);
+        // Only a free async worker can release the cancel it started.
+        let (exit, ()) = tokio::join!(acp.finish_transport(), async {
+            cancel_started.recv().await.unwrap();
+            let _ = release_cancel.send(());
+        });
+        assert_eq!(exit.unwrap().exit_code, 0);
+        assert_eq!(
+            outcomes.try_iter().collect::<Vec<_>>(),
+            [true],
+            "the cancel ran once, off the async worker"
+        );
     }
 }

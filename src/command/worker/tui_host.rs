@@ -1718,9 +1718,10 @@ impl ManualRun {
         }
         if let Some(job) = &self.record.job_id {
             crate::command::commands::api_server::owned_runtime::stop_command_containers(
-                self.runtime.as_ref(),
+                self.runtime.clone(),
                 job,
             )
+            .await
             .map_err(|e| e.to_string())?;
         }
         self.active.control.cancelled().cancel();

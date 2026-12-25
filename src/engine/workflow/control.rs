@@ -385,10 +385,9 @@ impl WorkflowEngine {
         self.handle_step_failure(step_name, exit_code).await
     }
 
-    pub(super) fn handle_mid_step_control_board(
+    pub(super) async fn handle_mid_step_control_board(
         &mut self,
         step_name: &str,
-        cancel_handle: &Option<crate::engine::agent_runtime::execution::CancelHandle>,
         wait_rx: &mut tokio::sync::oneshot::Receiver<(
             AgentExecution,
             Result<AgentExitInfo, EngineError>,
@@ -397,16 +396,16 @@ impl WorkflowEngine {
     ) -> Result<MidStepOutcome, EngineError> {
         let mut available = self.compute_available_actions()?;
         available.requested_by_user = requested_by_user;
-        self.handle_mid_step_board_with(step_name, cancel_handle, wait_rx, available)
+        self.handle_mid_step_board_with(step_name, wait_rx, available)
+            .await
     }
 
     /// [`Self::handle_mid_step_control_board`] with the board's actions
     /// supplied by the caller — a board opened because the agent reported
     /// `done`/`blocked`/`error` carries the report (WI 0141).
-    pub(super) fn handle_mid_step_board_with(
+    pub(super) async fn handle_mid_step_board_with(
         &mut self,
         step_name: &str,
-        cancel_handle: &Option<crate::engine::agent_runtime::execution::CancelHandle>,
         wait_rx: &mut tokio::sync::oneshot::Receiver<(
             AgentExecution,
             Result<AgentExitInfo, EngineError>,
@@ -426,6 +425,24 @@ impl WorkflowEngine {
             }
             Err(_) => None,
         };
+
+        if matches!(action, NextAction::FinishWorkflow) && !self.workflow_can_finish() {
+            return Err(EngineError::InvalidAdvanceAction(FINISH_UNAVAILABLE.into()));
+        }
+        let keeps_container = matches!(
+            action,
+            NextAction::Dismiss
+                | NextAction::RetryFailedStep { .. }
+                | NextAction::ContinueInCurrentContainer { .. }
+        );
+        if !keeps_container && already_finished.is_none() {
+            let stopped = self.kill_current_container().await;
+            // Pause and Abort end the run here. After anything else a step or
+            // teardown would start next to an agent that may still run.
+            if !matches!(action, NextAction::Pause | NextAction::Abort) {
+                stopped?;
+            }
+        }
 
         match action {
             NextAction::Dismiss | NextAction::RetryFailedStep { .. } => {
@@ -451,9 +468,6 @@ impl WorkflowEngine {
                 Ok(MidStepOutcome::Continue)
             }
             NextAction::Pause => {
-                if already_finished.is_none() {
-                    self.kill_current_container(cancel_handle);
-                }
                 self.state.set_status(step_name, StepState::Pending);
                 self.persist()?;
                 let outcome = WorkflowOutcome::Paused;
@@ -461,9 +475,6 @@ impl WorkflowEngine {
                 Ok(MidStepOutcome::WorkflowEnded(outcome))
             }
             NextAction::Abort => {
-                if already_finished.is_none() {
-                    self.kill_current_container(cancel_handle);
-                }
                 for s in &self.workflow.steps {
                     if !self.state.completed_steps.contains(&s.name) {
                         self.state.set_status(&s.name, StepState::Cancelled);
@@ -475,12 +486,6 @@ impl WorkflowEngine {
                 Ok(MidStepOutcome::WorkflowEnded(outcome))
             }
             NextAction::FinishWorkflow => {
-                if !self.workflow_can_finish() {
-                    return Err(EngineError::InvalidAdvanceAction(FINISH_UNAVAILABLE.into()));
-                }
-                if already_finished.is_none() {
-                    self.kill_current_container(cancel_handle);
-                }
                 for s in &self.workflow.steps {
                     if !self.state.completed_steps.contains(&s.name) {
                         self.state.set_status(&s.name, StepState::Skipped);
@@ -492,25 +497,16 @@ impl WorkflowEngine {
                 Ok(MidStepOutcome::WorkflowEnded(outcome))
             }
             NextAction::LaunchNext => {
-                if already_finished.is_none() {
-                    self.kill_current_container(cancel_handle);
-                }
                 self.state.set_status(step_name, StepState::Succeeded);
                 self.persist()?;
                 Ok(MidStepOutcome::LoopContinue)
             }
             NextAction::RestartCurrentStep => {
-                if already_finished.is_none() {
-                    self.kill_current_container(cancel_handle);
-                }
                 self.state.set_status(step_name, StepState::Pending);
                 self.persist()?;
                 Ok(MidStepOutcome::LoopContinue)
             }
             NextAction::CancelToPreviousStep => {
-                if already_finished.is_none() {
-                    self.kill_current_container(cancel_handle);
-                }
                 if let Some(prev) = self.previous_step_name() {
                     self.state.set_status(step_name, StepState::Cancelled);
                     self.state.set_status(&prev, StepState::Pending);

@@ -1058,16 +1058,27 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
         } else {
             None
         };
+        let stop_containers = || async {
+            if let Err(error) =
+                crate::command::commands::api_server::owned_runtime::stop_command_containers(
+                    self.shared.engines.runtime.clone(),
+                    &job_id,
+                )
+                .await
+            {
+                tracing::error!(%error, id = %job_id, "failed to stop cancelled command containers");
+            }
+        };
         tokio::select! {
             _ = &mut execution => {},
-            _ = cancel.cancelled() => { job_cancel.cancel(); let _ = crate::command::commands::api_server::owned_runtime::stop_command_containers(self.shared.engines.runtime.as_ref(), &job_id); execution.await; },
+            _ = cancel.cancelled() => { job_cancel.cancel(); stop_containers().await; execution.await; },
             _ = job_cancel.cancelled() => {
                 active.finish.lock().unwrap().release.get_or_insert((
                     if self.core_shutdown.is_cancelled() { ReleaseReason::Shutdown } else { ReleaseReason::Error }, Some("worker job cancelled by its owner".into()),
                 ));
                 cancel.cancel(); execution.await;
             },
-            _ = async { if let Some(ms) = timeout { tokio::time::sleep(Duration::from_millis(ms)).await; } else { std::future::pending::<()>().await; } } => { cancel.cancel(); job_cancel.cancel(); let _ = crate::command::commands::api_server::owned_runtime::stop_command_containers(self.shared.engines.runtime.as_ref(), &job_id); execution.await; },
+            _ = async { if let Some(ms) = timeout { tokio::time::sleep(Duration::from_millis(ms)).await; } else { std::future::pending::<()>().await; } } => { cancel.cancel(); job_cancel.cancel(); stop_containers().await; execution.await; },
         }
         terminal_stop.cancel();
         if let Some(terminal) = terminal {

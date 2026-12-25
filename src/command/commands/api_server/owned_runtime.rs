@@ -29,23 +29,49 @@ pub fn command_container_prefix(command_id: &str) -> String {
 }
 
 /// Stop and remove every running container launched for `command_id`, the
-/// way `agents kill` does. Returns how many were stopped.
-pub fn stop_command_containers(
+/// way `agents kill` does. Returns how many were stopped. Runs on the blocking
+/// pool, where it finishes even if the caller stops waiting.
+pub async fn stop_command_containers(
+    runtime: Arc<dyn AgentRuntimeEngine>,
+    command_id: &str,
+) -> Result<usize, EngineError> {
+    let command_id = command_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        stop_command_containers_blocking(runtime.as_ref(), &command_id)
+    })
+    .await
+    .map_err(|e| EngineError::Other(format!("the stop task failed: {e}")))?
+}
+
+/// The containers are stopped at the same time, so this takes about as long
+/// as the slowest one.
+fn stop_command_containers_blocking(
     runtime: &dyn AgentRuntimeEngine,
     command_id: &str,
 ) -> Result<usize, EngineError> {
+    use crate::engine::agent_runtime::session::stop_and_remove_agent;
     let handles = runtime.list_running_with_name_prefix(&command_container_prefix(command_id))?;
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let stops: Vec<_> = handles
+            .iter()
+            .map(|handle| scope.spawn(move || stop_and_remove_agent(runtime, handle)))
+            .collect();
+        stops
+            .into_iter()
+            .map(|stop| stop.join().expect("container stop panicked"))
+            .collect()
+    });
     let mut stopped = 0;
     let mut failure = None;
-    for handle in &handles {
-        match crate::engine::agent_runtime::session::stop_and_remove_agent(runtime, handle) {
+    for (handle, result) in handles.iter().zip(results) {
+        match result {
             Ok(_) => stopped += 1,
             Err(error) => {
                 tracing::warn!(
-                command_id,
-                container = %handle.name,
-                %error,
-                "Failed to stop a cancelled command's container"
+                    command_id,
+                    container = %handle.name,
+                    %error,
+                    "Failed to stop a cancelled command's container"
                 );
                 failure = Some(error);
             }
@@ -363,14 +389,15 @@ mod measurement_tests {
     //! `outputs_mounted`: only a guest that sees the command's own output
     //! directory at `/awman/output` can acknowledge the receipt. Resource
     //! metrics: a stopped agent or a failed probe reports them as
-    //! unavailable, never as zero.
+    //! unavailable, never as zero. Also the stop of a command's containers.
     use super::*;
     use crate::data::fs::api_command_log::CommandStateWriter;
     use crate::data::fs::ApiPaths;
     use crate::engine::agent_runtime::{AgentStats, ImageAcquisition};
     use crate::engine::container::options::{Entrypoint, OverlayPermission, OverlaySpec};
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
 
     static CAPS: Capabilities = Capabilities {
         image_acquisition: ImageAcquisition::Build,
@@ -386,6 +413,19 @@ mod measurement_tests {
         /// `Some` answers every stats probe; `None` fails it.
         stats: Option<AgentStats>,
         stats_probes: Mutex<Vec<String>>,
+        /// A stop finishes only once this many callers have arrived.
+        meet: usize,
+        arrivals: Mutex<usize>,
+        arrived: Condvar,
+        /// The agent whose stop fails.
+        stuck: Option<&'static str>,
+        stops: Mutex<Vec<String>>,
+    }
+    impl Recorder {
+        fn arrive(&self) {
+            *self.arrivals.lock().unwrap() += 1;
+            self.arrived.notify_all();
+        }
     }
     impl AgentRuntimeEngine for Recorder {
         fn remove_agent_checked(&self, _: &AgentHandle, _: &str) -> Result<(), EngineError> {
@@ -463,7 +503,7 @@ mod measurement_tests {
             Ok(self.stopped.clone())
         }
         fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
-            Ok(vec![])
+            Ok(self.running.clone())
         }
         fn stats(&self, handle: &AgentHandle) -> Result<AgentStats, EngineError> {
             self.stats_probes.lock().unwrap().push(handle.id.clone());
@@ -471,7 +511,23 @@ mod measurement_tests {
                 .clone()
                 .ok_or_else(|| EngineError::Other("stats probe failed".into()))
         }
-        fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+        fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
+            self.arrive();
+            let (_arrivals, waited) = self
+                .arrived
+                .wait_timeout_while(
+                    self.arrivals.lock().unwrap(),
+                    Duration::from_secs(10),
+                    |arrivals| *arrivals < self.meet,
+                )
+                .unwrap();
+            if waited.timed_out() {
+                return Err(EngineError::Other("the stops did not overlap".into()));
+            }
+            if self.stuck == Some(handle.id.as_str()) {
+                return Err(EngineError::Other(format!("{} is stuck", handle.id)));
+            }
+            self.stops.lock().unwrap().push(handle.id.clone());
             Ok(())
         }
         fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
@@ -711,5 +767,37 @@ mod measurement_tests {
                 assert_eq!(listing.files[0].path, "answer.json");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn containers_stop_together_and_off_the_async_worker() {
+        // Every stop waits for the other three and for the async task, which
+        // can only arrive if the one async worker is free meanwhile.
+        let runtime = Arc::new(Recorder {
+            running: ["a", "b", "c", "d"].map(handle).to_vec(),
+            meet: 5,
+            ..Default::default()
+        });
+        let (count, ()) = tokio::join!(stop_command_containers(runtime.clone(), "c1"), async {
+            runtime.arrive()
+        });
+        assert_eq!(count.unwrap(), 4);
+        assert_eq!(runtime.stops.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_failed_stop_is_returned_and_the_other_containers_are_still_stopped() {
+        let runtime = Arc::new(Recorder {
+            running: ["a", "b", "c"].map(handle).to_vec(),
+            stuck: Some("b"),
+            ..Default::default()
+        });
+        let error = stop_command_containers(runtime.clone(), "c1")
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("b is stuck"), "{error}");
+        let mut stopped = runtime.stops.lock().unwrap().clone();
+        stopped.sort();
+        assert_eq!(stopped, ["a", "c"]);
     }
 }
