@@ -1828,6 +1828,10 @@ singleton squad tab exists.
   The edit action supplies the selected task's immutable ID to the existing
   edit command. `squad edit` accepts a task name or full task ID. A removed
   task ID fails before the editor opens, even if its name has been reused.
+- **Dashboard selection.** Shade the selected card's body and use a thick
+  left edge on its solid rounded outline. Keep the `➡` before the task name.
+  Other cards have dashed outlines and the default background. Moving the
+  selection preserves each card's status colour, dimensions and body text layout.
 - **Ctrl-T while Squad is selected** starts a new Squad task through the same
   catalogue action as the dashboard's `n` key
   (`FrontendAction::NewSquadTask`); it never opens a directory-bound tab. It

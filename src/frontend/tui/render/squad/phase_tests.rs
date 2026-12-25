@@ -183,6 +183,55 @@ fn empty_and_unavailable_workflow_states_keep_the_run_detail_sections() {
 }
 
 #[test]
+fn selection_moves_the_shading_and_thick_edge_but_keeps_status_colours() {
+    let mut paused = task(None, None);
+    paused.status = TaskStatus::Paused;
+    paused.unmet_env.push("TOKEN".into());
+    let mut building = task(Some(RunStatus::Running), Some(RunPhase::Building));
+    building.name = "beta".into();
+    let tasks = [paused, building];
+    // Two 31-cell cards, a two-cell gap, and an extra row for Env.
+    let mut terminal = Terminal::new(TestBackend::new(64, 9)).unwrap();
+    for selected in [0, 1] {
+        terminal
+            .draw(|frame| {
+                render_task_grid(&tasks, selected, frame.area(), frame);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for (i, (x, colour)) in [(0, Color::DarkGray), (33, Color::Cyan)]
+            .into_iter()
+            .enumerate()
+        {
+            let focused = i == selected;
+            let edge = &buffer[(x, 1)];
+            assert_eq!(edge.fg, colour);
+            assert_eq!(edge.symbol(), if focused { "┃" } else { "┆" });
+            let bg = if focused {
+                Color::Indexed(236)
+            } else {
+                Color::Reset
+            };
+            for y in 1..=6 {
+                for col in x + 1..x + 30 {
+                    assert_eq!(buffer[(col, y)].bg, bg);
+                }
+            }
+        }
+        assert_eq!(buffer[(31, 1)].bg, Color::Reset);
+        assert_eq!(buffer[(34, 1)].fg, Color::Cyan);
+        assert_eq!(
+            buffer[(1, 6)].fg,
+            if selected == 0 {
+                Color::Indexed(250)
+            } else {
+                Color::DarkGray
+            }
+        );
+    }
+}
+
+#[test]
 fn building_ranks_where_running_does() {
     let mut building = task(Some(RunStatus::Running), Some(RunPhase::Building));
     building.trigger_requested_at = Some(at());

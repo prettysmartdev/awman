@@ -261,9 +261,7 @@ fn render_empty_state(area: Rect, frame: &mut Frame) {
     );
 }
 
-/// What a task card's *colour* says about the task (WI 0112 Part 3). One
-/// axis only — selection is the other axis (dashed vs solid outline, the
-/// `➡` marker) and never expresses state.
+/// The outline colour shows task status independently of selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CardStatus {
     /// `TaskStatus::Paused`. The user switched it off; outranks everything.
@@ -325,10 +323,13 @@ pub(crate) fn card_status(task: &Task) -> CardStatus {
     CardStatus::Active
 }
 
-/// The outline every *unselected* card is drawn with: rounded corners with
-/// dashed edges. Ratatui has no dashed `BorderType`, so it is a custom set.
-/// The selected card uses the ordinary solid `BorderType::Rounded`; dashed
-/// versus solid means only "not selected" versus "selected".
+/// The thicker left edge occupies the same cell as the dashed edge.
+const SELECTED_ROUNDED: ratatui::symbols::border::Set = ratatui::symbols::border::Set {
+    vertical_left: ratatui::symbols::line::THICK_VERTICAL,
+    ..ratatui::symbols::border::ROUNDED
+};
+
+/// Unselected cards have rounded corners with dashed edges.
 pub(crate) const DASHED_ROUNDED: ratatui::symbols::border::Set = ratatui::symbols::border::Set {
     top_left: "\u{256d}",
     top_right: "\u{256e}",
@@ -344,8 +345,8 @@ pub(crate) const DASHED_ROUNDED: ratatui::symbols::border::Set = ratatui::symbol
 /// title, then the same three fields the table used to show as columns
 /// (summary, last run, next evaluation) as body lines.
 ///
-/// Colour comes from [`card_status`]; selection is a solid (not dashed)
-/// outline plus the same `➡` title marker the active tab carries.
+/// Selection shades the body and adds a solid outline and the active tab's
+/// `➡` title marker. The outline keeps its [`card_status`] colour.
 fn render_task_card(task: &Task, is_selected: bool, area: Rect, frame: &mut Frame) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -368,7 +369,7 @@ fn render_task_card(task: &Task, is_selected: bool, area: Rect, frame: &mut Fram
         .borders(Borders::ALL)
         .border_style(border_style);
     let block = if is_selected {
-        block.border_type(BorderType::Rounded)
+        block.border_set(SELECTED_ROUNDED)
     } else {
         block.border_set(DASHED_ROUNDED)
     };
@@ -430,7 +431,18 @@ fn render_task_card(task: &Task, is_selected: bool, area: Rect, frame: &mut Fram
             inner.width,
         ));
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    let mut body_style = Style::default();
+    if is_selected {
+        // Pair the charcoal fill with light text even on light terminals.
+        // Lift only the grey labels so the build heading keeps its colour.
+        body_style = body_style.fg(Color::Indexed(255)).bg(Color::Indexed(236));
+        for span in lines.iter_mut().flat_map(|line| &mut line.spans) {
+            if span.style.fg == Some(Color::DarkGray) {
+                span.style.fg = Some(Color::Indexed(250));
+            }
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).style(body_style), inner);
 }
 
 pub(super) fn task_build_lines(task: &Task, width: u16) -> Option<Vec<Line<'static>>> {

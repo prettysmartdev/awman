@@ -922,11 +922,9 @@ above are shortcuts over the same path, not a separate one.
 
 ### Card colours
 
-Each card's outline colour is the task's state, and the selected card is the
-one drawn with a **solid** outline and a `➡` before its name — every other
-card is drawn dashed. Colour and selection are independent: a selected card
-keeps its state colour, and a paused card is dashed or solid for the same
-reason any other card is.
+The **selected card** has a shaded background, a solid outline with a thick
+left edge and a `➡` before its name. All other cards have dashed outlines.
+The outline colour always shows the task's state, even when you select it.
 
 | Colour | Meaning |
 |--------|---------|
