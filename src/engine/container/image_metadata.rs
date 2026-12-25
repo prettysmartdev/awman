@@ -127,7 +127,11 @@ pub(super) fn inspect_stdout(
     cli: ContainerCli,
     args: &[&str],
 ) -> Result<Option<Vec<u8>>, EngineError> {
-    match crate::engine::host_cli::checked_output(cli.command().args(args), cli.bin) {
+    match crate::engine::host_cli::checked_output(
+        cli.command().args(args),
+        cli.bin,
+        crate::engine::host_cli::CLI_TIMEOUT,
+    ) {
         Ok(output) => Ok(Some(output.stdout)),
         Err(EngineError::Container(detail))
             if {
@@ -159,7 +163,11 @@ pub(super) fn list_by_repo(
             "{{.ID}}",
         ]);
     }
-    let output = crate::engine::host_cli::checked_output(&mut command, cli.bin)?;
+    let output = crate::engine::host_cli::checked_output(
+        &mut command,
+        cli.bin,
+        crate::engine::host_cli::CLI_TIMEOUT,
+    )?;
     if !output.status.success() {
         return Err(EngineError::Container(format!(
             "{} image listing failed",
@@ -211,6 +219,7 @@ pub(super) fn remove_apple(cli: ContainerCli, reference: &str) -> Result<(), Eng
         let output = crate::engine::host_cli::checked_output(
             cli.command().args(["image", "list", "--format", "json"]),
             cli.bin,
+            crate::engine::host_cli::CLI_TIMEOUT,
         )?;
         if !output.status.success() {
             return Err(EngineError::Container(
@@ -249,6 +258,7 @@ pub(super) fn remove_apple(cli: ContainerCli, reference: &str) -> Result<(), Eng
         let output = crate::engine::host_cli::checked_output(
             cli.command().args(["image", "rm", &reference]),
             cli.bin,
+            crate::engine::host_cli::CLI_TIMEOUT,
         )?;
         if !output.status.success() {
             return Err(EngineError::Container("Apple image removal failed".into()));

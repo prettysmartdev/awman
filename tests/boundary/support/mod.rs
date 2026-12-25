@@ -67,5 +67,6 @@ pub mod project_mounts;
 pub mod protected_git;
 pub mod protected_git_probe;
 pub mod read_only;
+pub mod stop;
 pub mod workspace_exclusions;
 pub mod workspace_handle_telemetry;

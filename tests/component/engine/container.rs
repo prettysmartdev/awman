@@ -245,7 +245,9 @@ fn docker_and_apple_deliver_git_cache_credentials_only_on_private_stdin() {
         assert_eq!(exec.stdin, seed.expose().as_bytes());
         for call in &calls {
             assert!(!format!("{:?} {:?}", call.argv, call.env).contains(secret));
-            assert!(!call.argv.iter().any(|arg| arg == "-t" || arg == "--tty"));
+            // `stop -t` is the stop grace, not a TTY.
+            let stop = call.argv.first().is_some_and(|arg| arg == "stop");
+            assert!(stop || !call.argv.iter().any(|arg| arg == "-t" || arg == "--tty"));
         }
     }
 }

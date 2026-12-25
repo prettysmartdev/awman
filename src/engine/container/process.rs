@@ -66,6 +66,7 @@ pub(super) fn output_tail_for(
         .map(Arc::new)
         .map_err(|e| EngineError::io(home.join("spool/transcripts"), e))
 }
+use crate::engine::container::host_cli_backend::cli_stop_and_remove;
 use crate::engine::error::EngineError;
 
 /// The `Arc<Mutex<…>>` the I/O bridge hands back for a PTY-bridged run.
@@ -106,6 +107,12 @@ pub(super) struct ContainerCli {
     /// Environment set on every `build`, over the inherited environment.
     /// See [`Self::build_command`].
     pub build_env: &'static [(&'static str, &'static str)],
+    /// How long a stop waits after SIGTERM before it kills: the CLI's own
+    /// default, passed explicitly so awman's deadline can be set beyond it.
+    pub stop_grace: Duration,
+    /// Whether a container with this id or name exists in any state. An
+    /// error means the runtime could not be asked.
+    pub exists: fn(&ContainerCli, &str) -> Result<bool, EngineError>,
 }
 
 impl std::fmt::Debug for ContainerCli {
@@ -151,6 +158,8 @@ impl ContainerCli {
         start_delay: Duration::ZERO,
         post_wait: super::docker::clear_stdio_nonblocking,
         build_env: &[("DOCKER_BUILDKIT", "1")],
+        stop_grace: Duration::from_secs(10),
+        exists: super::docker::container_exists,
     };
 
     pub(super) const APPLE: ContainerCli = ContainerCli {
@@ -160,6 +169,8 @@ impl ContainerCli {
         start_delay: crate::engine::container::timing::APPLE_CONTAINER_START_DELAY,
         post_wait: no_post_wait,
         build_env: &[],
+        stop_grace: Duration::from_secs(5),
+        exists: super::apple::container_exists,
     };
 }
 
@@ -195,10 +206,9 @@ pub(super) type AttachHook = fn(AttachHookCtx<'_>) -> Option<AttachSocketGuard>;
 
 // ─── Bridge configuration ───────────────────────────────────────────────────
 
-/// Build a `BridgeConfig` for this container, including a cancel callback that
-/// runs `<bin> stop <name>` so the startup-grace detector can kill a container
-/// that never produced output. We construct the same `stop` invocation the
-/// backend's `cancel_handle` would issue.
+/// Build a `BridgeConfig` for this container. Its cancel callback is the
+/// backend's stop-then-remove, so the startup-grace detector can end a
+/// container that never produced output.
 pub(super) fn bridge_config_for(
     cli: ContainerCli,
     name: &ContainerName,
@@ -208,12 +218,10 @@ pub(super) fn bridge_config_for(
     let container_name = name.0.clone();
     let cancel_cli = cli.clone();
     let cancel: CancelFn = Arc::new(move || {
-        let _ = cancel_cli
-            .command()
-            .args(["stop", &container_name])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        if let Err(error) = cli_stop_and_remove(&cancel_cli, &container_name, cancel_cli.stop_grace)
+        {
+            tracing::warn!(container = %container_name, %error, "stopping a silent agent failed");
+        }
     });
     BridgeConfig {
         startup_timing: Default::default(),
@@ -732,25 +740,16 @@ pub(super) fn spawn_piped_interactive(
     .with_program_status(bridge.program_status))
 }
 
-/// `<bin> stop <name>` then `<bin> rm <name>`, both best-effort. `stop` SIGTERMs
-/// and then SIGKILLs after the runtime's own grace period; a nonzero exit (the
-/// container is already gone) is fine.
-///
-/// The one place the stop-then-remove pair is written: `ContainerExecution`'s
-/// cancel paths and `ContainerBackend::stop` all route through it.
-pub(super) fn stop_and_remove(cli: &ContainerCli, name: &str) {
-    let _ = cli
-        .command()
-        .args(["stop", name])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = cli
-        .command()
-        .args(["rm", name])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+/// Cancellation's stop: a stopped container that could not be removed is a
+/// failed cleanup the user must see.
+fn stop_and_require_removal(cli: &ContainerCli, name: &str) -> Result<(), EngineError> {
+    if cli_stop_and_remove(cli, name, cli.stop_grace)? {
+        return Ok(());
+    }
+    Err(EngineError::Container(format!(
+        "{name} stopped but {} could not remove it",
+        cli.bin
+    )))
 }
 
 // ─── The execution backend ──────────────────────────────────────────────────
@@ -929,16 +928,14 @@ impl ExecutionBackend for ContainerExecution {
     }
 
     fn cancel(&self) -> Result<(), EngineError> {
-        stop_and_remove(&self.cli, &self.container_name);
-        Ok(())
+        stop_and_require_removal(&self.cli, &self.container_name)
     }
 
     fn cancel_handle(&self) -> crate::engine::agent_runtime::execution::CancelHandle {
         let cli = self.cli.clone();
         let name = self.container_name.clone();
-        crate::engine::agent_runtime::execution::CancelHandle::new(move || {
-            stop_and_remove(&cli, &name);
-            Ok(())
+        crate::engine::agent_runtime::execution::CancelHandle::stopping(move || {
+            stop_and_require_removal(&cli, &name)
         })
     }
 

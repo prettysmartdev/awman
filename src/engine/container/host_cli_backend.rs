@@ -34,7 +34,12 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The error says why: the CLI is missing, the probe timed out, or it exited
 /// non-zero (daemon down, logged out, …).
 pub(super) fn cli_is_available(cli: ContainerCli, probe_args: &[&str]) -> Result<(), EngineError> {
-    crate::engine::host_cli::checked_output(cli.command().args(probe_args), cli.bin).map(|_| ())
+    crate::engine::host_cli::checked_output(
+        cli.command().args(probe_args),
+        cli.bin,
+        crate::engine::host_cli::CLI_TIMEOUT,
+    )
+    .map(|_| ())
 }
 
 /// Whether `tag` exists in the CLI's local image store
@@ -59,7 +64,6 @@ pub(super) fn cli_run_probe(
     cli: ContainerCli,
     request: &ProbeRequest<'_>,
 ) -> Result<String, EngineError> {
-    let _ = request.timeout; // checked_output uses the same bounded ten-second probe budget.
     let mut command = cli.command();
     command.args(["run", "--rm", "--network", "none"]);
     command.args([
@@ -71,7 +75,7 @@ pub(super) fn cli_run_probe(
         "sh",
     ]);
     command.args(request.tools);
-    let output = crate::engine::host_cli::checked_output(&mut command, cli.bin)?;
+    let output = crate::engine::host_cli::checked_output(&mut command, cli.bin, request.timeout)?;
     if !output.status.success() {
         return Err(EngineError::Container(format!(
             "{} phase-tools probe exited with {}",
@@ -86,6 +90,7 @@ pub(super) fn cli_image_id(cli: ContainerCli, tag: &str) -> Result<Option<String
         cli.command()
             .args(["image", "inspect", "--format", "{{.Id}}", tag]),
         cli.bin,
+        crate::engine::host_cli::CLI_TIMEOUT,
     )?;
     if !output.status.success() {
         return Ok(None);
@@ -456,6 +461,7 @@ pub(super) fn cli_remove(
             .stdout(Stdio::null())
             .stderr(Stdio::piped()),
         cli_bin,
+        crate::engine::host_cli::CLI_TIMEOUT,
     )?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -466,18 +472,56 @@ pub(super) fn cli_remove(
     Ok(())
 }
 
-/// Explicit user stop: keep immutable identity and propagate failures.
-/// Removal remains the command's separate best-effort operation.
-pub(super) fn cli_stop_checked(cli: ContainerCli, id: &str) -> Result<(), EngineError> {
-    let output =
-        crate::engine::host_cli::checked_output(cli.command().args(["stop", id]), cli.bin)?;
-    if !output.status.success() {
-        return Err(EngineError::Container(format!(
-            "{} stop {id} failed",
-            cli.bin
-        )));
+/// How long a refused stop or removal waits for the container to leave the
+/// runtime's listing before it is reported as still there.
+const REMOVAL_SETTLE: Duration = Duration::from_secs(2);
+
+/// Stop a container, then remove it: the one place Docker and Apple do so.
+/// `grace` is how long the runtime waits after SIGTERM before it kills; zero
+/// kills at once. The stop gets [`CLI_TIMEOUT`] beyond that grace to answer.
+///
+/// `Ok(true)` means the container is gone, including when it already was;
+/// `Ok(false)` that it stopped but is still there, because its removal was
+/// refused. A CLI that refused a step may only mean "no such container", so
+/// the container is then looked up. An error means it may still run: the
+/// stop was refused and it is still listed, or the runtime gave no answer
+/// (missing CLI, stopped daemon, deadline reached), which is never read as
+/// gone.
+pub(super) fn cli_stop_and_remove(
+    cli: &ContainerCli,
+    id: &str,
+    grace: Duration,
+) -> Result<bool, EngineError> {
+    use crate::engine::host_cli::{bounded_output, CLI_TIMEOUT};
+    let seconds = grace.as_secs().to_string();
+    let stop = bounded_output(
+        cli.command().args(["stop", "-t", &seconds, id]),
+        cli.bin,
+        grace + CLI_TIMEOUT,
+    )?;
+    let remove = bounded_output(cli.command().args(["rm", id]), cli.bin, CLI_TIMEOUT)?;
+    if stop.status.success() && remove.status.success() {
+        return Ok(true);
     }
-    Ok(())
+    // A container the runtime removes on exit can stay listed for a moment
+    // while that removal finishes.
+    let settled = Instant::now() + REMOVAL_SETTLE;
+    while (cli.exists)(cli, id)? {
+        if Instant::now() < settled {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        let refused = |step: &str, output: &std::process::Output| {
+            let reason = String::from_utf8_lossy(&output.stderr);
+            format!("{} {step} {id} failed: {}", cli.bin, reason.trim())
+        };
+        if stop.status.success() {
+            tracing::warn!(error = %refused("rm", &remove), "a stopped container was not removed");
+            return Ok(false);
+        }
+        return Err(EngineError::Container(refused("stop", &stop)));
+    }
+    Ok(true)
 }
 
 /// The image-store operations every host-CLI build backend (Docker, Apple)
@@ -526,3 +570,70 @@ macro_rules! host_cli_build_backend_ops {
     };
 }
 pub(super) use host_cli_build_backend_ops;
+
+#[cfg(all(test, unix))]
+mod deadline_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A `docker` that never answers.
+    fn hung_cli(s: &awman_test_support::TestSandbox) -> ContainerCli {
+        let bin = s.root().join("hung");
+        std::fs::create_dir_all(&bin).unwrap();
+        let docker = bin.join("docker");
+        std::fs::write(&docker, "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
+        std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env: std::collections::BTreeMap<String, String> = s
+            .env()
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
+        env.insert("PATH".into(), bin.display().to_string());
+        // Test isolation admits a fake only under the snapshot's temp root.
+        env.insert("TMPDIR".into(), s.root().display().to_string());
+        ContainerCli::DOCKER.in_env(
+            crate::data::config::env::EnvSnapshot::from_full_env(env)
+                .with_invocation(s.work(), vec!["awman".into()]),
+        )
+    }
+
+    #[test]
+    fn a_hung_cli_ends_at_the_deadline_its_call_was_given() {
+        let s = awman_test_support::TestSandbox::for_test(awman_test_support::TestCase::component(
+            "container::a_hung_cli_ends_at_the_deadline_its_call_was_given",
+        ));
+        let cli = hung_cli(&s);
+
+        // The probe's own timeout, not the ten seconds of other calls.
+        let started = Instant::now();
+        let error = cli_run_probe(
+            cli.clone(),
+            &ProbeRequest {
+                tools: &[],
+                image: "fixture",
+                script: "true",
+                timeout: Duration::from_millis(300),
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // A kill without a grace period: the CLI's ten seconds and no more.
+        // No answer is an error, never "gone".
+        let started = Instant::now();
+        let error = cli_stop_and_remove(&cli, "awman-hung", Duration::ZERO).unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        let took = started.elapsed();
+        assert!(
+            (Duration::from_secs(10)..Duration::from_secs(15)).contains(&took),
+            "{took:?}"
+        );
+        s.finish();
+    }
+}

@@ -11,6 +11,7 @@ mod agent_runtime;
 mod auth;
 mod conformance;
 mod container;
+mod container_stop;
 mod credential_refresh;
 mod credentials;
 mod fake_world;

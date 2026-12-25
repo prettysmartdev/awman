@@ -47,6 +47,13 @@ cancelled command reports a nonzero result even if the agent exits cleanly in
 response to the stop request. Detaching from an existing agent is a separate
 action and leaves it running.
 
+A stop, from a cancel or from `awman agents kill`, first asks the agent to
+exit and kills it if it has not after the runtime's grace period: 10 seconds
+on Docker, 5 on Apple Containers and 2 on the built-in runtime. awman then
+removes the container. A container that is already gone counts as stopped; a
+warning that an agent "may still be running" means the runtime did not confirm
+the stop.
+
 ---
 
 ## ACP launch mode

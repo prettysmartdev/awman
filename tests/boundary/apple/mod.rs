@@ -306,3 +306,30 @@ fn host_atomic_ref_and_index_replacement_is_seen_by_a_running_container() {
     drop(image);
     s.finish();
 }
+
+/// #191: cancelling or killing a real agent stops and removes its container
+/// and reports no failure, also when it ignores SIGTERM, and a container that
+/// is gone is stopped (shared proof: `support::stop`).
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(target_os = "macos"),
+    ignore = "not-applicable: Apple Containers exist only on macOS"
+)]
+async fn cancelling_or_killing_an_agent_stops_and_removes_its_container() {
+    use awman_test_support::capability::GuestFixtures;
+    let mut s =
+        support::sandbox("apple::cancelling_or_killing_an_agent_stops_and_removes_its_container");
+    let apple = s.require::<AppleContainers>();
+    s.grant(&apple);
+    let fixture = s.require::<GuestFixtures>();
+    let image = OwnedFixture::load(&s, &fixture.paths["guest-oci-base"]);
+    support::stop::prove(&support::stop::Proof {
+        runtime: std::sync::Arc::new(ContainerRuntime::apple_in(support::env_snapshot(&s))),
+        image: &image.tag,
+        grace: std::time::Duration::from_secs(5),
+        name: format!("awman-boundary-stop-{}", std::process::id()),
+    })
+    .await;
+    drop(image);
+    s.finish();
+}

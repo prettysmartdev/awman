@@ -163,11 +163,34 @@ pub fn check_collection_cancel() -> Result<(), crate::engine::error::EngineError
     }
 }
 
-/// Bounded output capture without pipe-reader threads that descendants can hold open.
-/// Cancellation kills and reaps the local CLI process group, never the agent.
+/// The deadline of a runtime CLI call that answers at once (list, inspect, rm).
+pub(crate) const CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`bounded_output`], with a non-zero exit as an error.
 pub(crate) fn checked_output(
     command: &mut std::process::Command,
     binary: &str,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, crate::engine::error::EngineError> {
+    let output = bounded_output(command, binary, timeout)?;
+    if !output.status.success() {
+        return Err(crate::engine::error::EngineError::Container(format!(
+            "{binary}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(output)
+}
+
+/// Output capture bounded by `timeout`, without pipe-reader threads that
+/// descendants can hold open. Cancellation kills and reaps the local CLI
+/// process group, never the agent. An error means the CLI gave no answer (it
+/// is missing, timed out or was cancelled); its exit status is the caller's
+/// to read.
+pub(crate) fn bounded_output(
+    command: &mut std::process::Command,
+    binary: &str,
+    timeout: std::time::Duration,
 ) -> Result<std::process::Output, crate::engine::error::EngineError> {
     use crate::engine::error::EngineError;
     use std::io::{Read, Seek};
@@ -200,7 +223,7 @@ pub(crate) fn checked_output(
             EngineError::Container(format!("{binary}: {e}"))
         }
     })?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         let error = check_collection_cancel().err().or_else(|| {
             (std::time::Instant::now() >= deadline)
@@ -238,12 +261,6 @@ pub(crate) fn checked_output(
         .rewind()
         .and_then(|_| stderr.read_to_end(&mut err))
         .map_err(|e| EngineError::Container(e.to_string()))?;
-    if !status.success() {
-        return Err(EngineError::Container(format!(
-            "{binary}: {}",
-            String::from_utf8_lossy(&err).trim()
-        )));
-    }
     Ok(std::process::Output {
         status,
         stdout: out,

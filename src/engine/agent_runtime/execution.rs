@@ -432,14 +432,33 @@ pub const KILLED_EXIT_CODE: i32 = 137;
 /// Standalone cancel handle — extracted before `wait()` moves the backend,
 /// so the engine can cancel an agent mid-step while the wait future is
 /// in flight. Backends produce these via `ExecutionBackend::cancel_handle`.
-pub struct CancelHandle(Box<dyn Fn() -> Result<(), EngineError> + Send + Sync>);
+pub struct CancelHandle {
+    cancel: Box<dyn Fn() -> Result<(), EngineError> + Send + Sync>,
+    stops_agent: bool,
+}
 
 impl CancelHandle {
+    /// A handle that may only end the local client; the runtime resource is
+    /// stopped separately.
     pub fn new(f: impl Fn() -> Result<(), EngineError> + Send + Sync + 'static) -> Self {
-        Self(Box::new(f))
+        Self {
+            cancel: Box::new(f),
+            stops_agent: false,
+        }
+    }
+    /// A handle whose `Ok` means the runtime resource is stopped and removed.
+    pub fn stopping(f: impl Fn() -> Result<(), EngineError> + Send + Sync + 'static) -> Self {
+        Self {
+            cancel: Box::new(f),
+            stops_agent: true,
+        }
     }
     pub fn cancel(&self) -> Result<(), EngineError> {
-        (self.0)()
+        (self.cancel)()
+    }
+    /// See [`Self::stopping`].
+    pub fn stops_agent(&self) -> bool {
+        self.stops_agent
     }
 }
 
