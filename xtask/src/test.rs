@@ -34,6 +34,7 @@ const PROFILE: &str = "default";
 pub fn run(args: &[String]) -> Result<ExitCode> {
     let root = crate::gates::root();
     match args.first().map(String::as_str) {
+        Some("coverage") => coverage(&root),
         Some("kit") => kit::build(&root, &args[1..]),
         Some("kit-run") => kit::run(&args[1..]),
         Some("kit-reconcile") => kit::reconcile(&args[1..]),
@@ -51,6 +52,47 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             Ok(ExitCode::from(2))
         }
     }
+}
+
+/// Instrument the full workspace under the same private entrypoint as suites.
+/// Missing native/artifact capabilities remain failures in the complete inventory.
+fn coverage(root: &Path) -> Result<ExitCode> {
+    let isolation = isolation::Run::new()?;
+    let mut command = Command::new("cargo");
+    command.current_dir(root).args([
+        "llvm-cov",
+        "nextest",
+        "--workspace",
+        "--locked",
+        "--no-report",
+    ]);
+    isolation.apply(&mut command);
+    let profiles = root.join("target/llvm-cov-target");
+    std::fs::create_dir_all(&profiles)?;
+    let profile = profiles.canonicalize()?.join("%m-%p.profraw");
+    command.env("LLVM_PROFILE_FILE", &profile);
+    // Protocol helpers must observe the exact supplied child environment. LLVM's
+    // runtime mutates it and writes default.profraw after env_clear; compile only
+    // those non-product executables without instrumentation.
+    command.env("RUSTC_WRAPPER", root.join("ci/coverage-rustc.py"));
+    let result = command.status();
+    let swept = isolation.finish();
+    let status = result?;
+    let record = serde_json::json!({
+        "schema": 1, "kind": "coverage-invocation",
+        "source": crate::evidence::actions::source(root)?,
+        "command": ["cargo", "llvm-cov", "nextest", "--workspace", "--locked", "--no-report"],
+        "command_exit": status.code(),
+        "profile_pattern": profile,
+        "isolation_error": swept.as_ref().err().map(|error| format!("{error:#}")),
+        "scope": "full workspace; unavailable capabilities remain nonpassing",
+    });
+    std::fs::write(
+        root.join("target/coverage-run.json"),
+        serde_json::to_vec_pretty(&record)?,
+    )?;
+    swept?;
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
 /// Command-line options shared by the subcommands.

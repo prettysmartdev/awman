@@ -145,7 +145,20 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
             let report = match actions::aggregate(&crate::gates::root(), &m, &p) {
                 Ok(report) => report,
                 Err(error) => {
-                    let report = serde_json::json!({"schema":1,"kind":"gate","gate":gate,"verdict":"blocked","errors":[format!("{error:#}")]});
+                    let report = actions::blocked_report(
+                        &m,
+                        &p,
+                        &actions::source(&crate::gates::root())?,
+                        std::env::var("GITHUB_RUN_ID")
+                            .ok()
+                            .map(|v| v.parse())
+                            .transpose()?,
+                        std::env::var("GITHUB_RUN_ATTEMPT")
+                            .ok()
+                            .map(|v| v.parse())
+                            .transpose()?,
+                        format!("{error:#}"),
+                    )?;
                     std::fs::write(
                         out.join("gate-evidence.json"),
                         serde_json::to_vec_pretty(&report)?,
