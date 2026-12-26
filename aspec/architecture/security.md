@@ -1237,15 +1237,32 @@ directory descriptors and without following links (`engine::git::file_list`).
 For line endings and other in-tree conversion, Git reads private copies that
 awman wrote. Commands that compare or add work tree files (`add`, `status`,
 work tree `diff`, `commit`) must not be used there: they start Git inside a
-nested repository, with that repository's own configuration. A submodule is
-recorded as the index has it, and what is left out is reported.
+nested repository, with that repository's own configuration. What is left out
+is reported.
+
+These commits record a submodule at the commit that is checked out in it.
+awman finds that commit itself (`engine::git::nested_head`): it reads `HEAD`,
+loose refs and `packed-refs` as plain files, never through a link, with size
+limits, and never the nested configuration. The submodule's Git directory must
+be a `.git` directory in the work tree, or lie below `modules/` in the outer
+checkout's own Git directory. The path in a `.git` file is only compared as
+text; the directory is then opened from awman's own path. For every other
+layout (a Git directory elsewhere, links, `commondir`, reftable, malformed or
+oversized files) the entry of the index stays, and a warning gives the reason.
+The commit's object is not looked up, as in Git. Workspace snapshots always
+keep the entry of the index.
 
 Commits in a live checkout (the user's own, or a session worktree) and staging
 after a merge-fix agent follow the same rules (`engine::git::live_commit`).
 awman changes a private copy of the index and replaces the live one under
 Git's own `index.lock`, only if it is still what was read. An entry whose file
 has the size, times and inode that the index records counts as unchanged, as
-in Git; index flags other than skip-worktree hide nothing. `git commit` runs
+in Git. Entries marked skip-worktree or assume-unchanged are left as they are,
+and changes outside a sparse checkout stay out with a warning. Git evaluates the
+sparse patterns in a private directory, with an empty work tree and its own
+index and object directory; if that fails, every changed path is left out.
+Commits of leftover files build the index from a commit instead, so these marks
+do not apply to them. `git commit` runs
 there, but only with an empty private directory as its work tree
 (`GIT_WORK_TREE`) and the private index: it still handles merge state,
 messages and identity, and finds no nested repository that it could enter.

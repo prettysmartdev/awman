@@ -276,8 +276,9 @@ credential refusal and remote rejection stop retrying. Git cannot undo a
 commit the remote accepted just before cancellation, but awman fences later
 work and reporting.
 
-The leftover commit does not include work inside submodules or other nested Git
-repositories. A submodule keeps the commit recorded in the checkout's index. The
+The leftover commit records each submodule at the commit that is checked out in
+it. It does not include uncommitted work inside submodules, or other nested Git
+repositories. The
 lease's log has a warning for each of them; see
 [Remote sessions](09-api-and-remote-mode.md) for the rules.
 

@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
+use super::nested_head::nested_head;
 use super::transport::{StdinWriter, TransportGuard};
 use crate::data::fs::git_metadata::MetadataSnapshot;
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
@@ -42,7 +43,7 @@ const MAX_ATTRIBUTES_BYTES: u64 = 100 << 20;
 /// a FIFO where Git expects one of those.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Something in the work tree that the index can't hold.
+/// Something in the work tree that the new index doesn't hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LeftOut {
     pub path: Vec<u8>,
@@ -51,18 +52,22 @@ pub(super) struct LeftOut {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeftOutKind {
-    /// A checked-out submodule. The index holds the commit that the agent's
-    /// index has for it, and nobody looked for other work inside it.
-    Submodule,
-    /// A submodule in a merge conflict. The index gets the commit that this
-    /// side has for it; only without one, the other side's.
-    UnmergedSubmodule,
+    /// A checked-out submodule. A commit gets what is checked out in it, a
+    /// snapshot what the agent's index has. Nobody looked for other work
+    /// inside. `unread` says why its commit is not known: then the index's
+    /// stays.
+    Submodule { unread: Option<&'static str> },
+    /// A submodule in a merge conflict. Without a readable commit, the index
+    /// gets the one that this side has for it; without that, the other side's.
+    UnmergedSubmodule { unread: Option<&'static str> },
     /// A repository that the outer one doesn't know, listed as `path/`.
     NestedRepository,
     /// A repository where the outer one expects a file.
     RepositoryInsteadOfFile,
     /// Files where the index has a submodule, but there is no repository.
     FilesWithoutSubmodule,
+    /// A change outside the area of a sparse checkout.
+    OutsideSparse,
 }
 
 /// How a file's bytes become a blob.
@@ -80,7 +85,8 @@ pub(super) enum Content {
 pub(super) struct FileList<'a> {
     /// Only read through [`WorkTree`], and listed by Git.
     pub work_tree: &'a Path,
-    /// The directory of the agent's `index` and its shared part.
+    /// The agent's Git directory, a linked worktree's own: it has the `index`,
+    /// the index's shared part, and the repositories of submodules.
     pub agent_index_dir: &'a Path,
     /// The index to build. Never the agent's own; replaced if it exists.
     pub index: PathBuf,
@@ -116,14 +122,32 @@ struct CopiedIndex {
 }
 
 /// A private work tree with an index of its own.
-struct Scratch(tempfile::TempDir);
+struct Scratch {
+    dir: tempfile::TempDir,
+    /// Whether Git also keeps new objects in here, and runs in the private work
+    /// tree. That needs a command with an absolute `GIT_DIR`.
+    separate: bool,
+}
 
 impl Scratch {
+    fn new(parent: &Path, separate: bool) -> Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("awman-files-")
+            .tempdir_in(parent)
+            .map_err(io)?;
+        let scratch = Self { dir, separate };
+        fs::create_dir(scratch.tree()).map_err(io)?;
+        fs::create_dir(scratch.objects()).map_err(io)?;
+        Ok(scratch)
+    }
     fn tree(&self) -> PathBuf {
-        self.0.path().join("tree")
+        self.dir.path().join("tree")
     }
     fn index(&self) -> PathBuf {
-        self.0.path().join("index")
+        self.dir.path().join("index")
+    }
+    fn objects(&self) -> PathBuf {
+        self.dir.path().join("objects")
     }
 }
 
@@ -188,7 +212,7 @@ impl FileList<'_> {
         self.copy_index(guard)?;
         let paths = self.list(placed, content, &mut left_out, guard)?;
         self.remove_index()?;
-        let entries = self.store_files(&paths, &mut left_out, guard)?;
+        let entries = self.store_files(&paths, content, &mut left_out, guard)?;
         let mut input = Vec::new();
         for entry in &entries {
             write_entry(&mut input, &entry.value, entry.path);
@@ -373,11 +397,13 @@ impl FileList<'_> {
     fn store_files<'p>(
         &self,
         paths: &'p BTreeMap<Vec<u8>, Option<Known>>,
+        content: Content,
         left_out: &mut Vec<LeftOut>,
         guard: &TransportGuard,
     ) -> Result<Vec<Entry<'p>>> {
         let root = WorkTree::open(self.work_tree).map_err(io)?;
         let accept = self.accept;
+        let places = (self.work_tree, self.agent_index_dir);
         let mut entries: Vec<Entry> = Vec::new();
         let mut stored: Vec<(&str, &[u8])> = Vec::new();
         let mut failure = None;
@@ -411,8 +437,17 @@ impl FileList<'_> {
                         stored.push(("120000", path));
                     }
                     WorkTreeEntry::Directory { empty } => {
-                        let kind = left_out_kind(&root, &relative, known.as_ref(), empty)
+                        let mut kind = left_out_kind(&root, &relative, known.as_ref(), empty)
                             .map_err(named)?;
+                        if let Some(known) = known.as_ref().filter(|_| has_mode("160000")) {
+                            let value = match content {
+                                Content::Raw => known.value.clone(),
+                                Content::Converted => {
+                                    submodule_entry(places, &root, &relative, known, &mut kind)
+                                }
+                            };
+                            entries.push(Entry { value, path });
+                        }
                         if let Some(kind) = kind {
                             let path = path.clone();
                             let item = LeftOut { path, kind };
@@ -421,11 +456,6 @@ impl FileList<'_> {
                                 return Err(std::io::Error::other("not accepted"));
                             }
                             left_out.push(item);
-                        }
-                        // The commit of a submodule, as the agent's index has it.
-                        if let Some(known) = known.as_ref().filter(|_| has_mode("160000")) {
-                            let value = known.value.clone();
-                            entries.push(Entry { value, path });
                         }
                         continue;
                     }
@@ -463,12 +493,7 @@ impl FileList<'_> {
         paths: &BTreeMap<Vec<u8>, Option<Known>>,
         guard: &TransportGuard,
     ) -> Result<Vec<u8>> {
-        let scratch = tempfile::Builder::new()
-            .prefix("awman-files-")
-            .tempdir_in(self.scratch_parent)
-            .map(Scratch)
-            .map_err(io)?;
-        fs::create_dir(scratch.tree()).map_err(io)?;
+        let scratch = Scratch::new(self.scratch_parent, false)?;
         let root = WorkTree::open(self.work_tree).map_err(io)?;
         let mut directories = HashSet::new();
         for file in files {
@@ -564,6 +589,11 @@ impl FileList<'_> {
             command
                 .env("GIT_WORK_TREE", plain(&scratch.tree()))
                 .env("GIT_INDEX_FILE", plain(&scratch.index()));
+            if scratch.separate {
+                command
+                    .env("GIT_OBJECT_DIRECTORY", plain(&scratch.objects()))
+                    .current_dir(plain(&scratch.tree()));
+            }
         }
         command.args(["-c", "core.untrackedCache=false"]).args(args);
         let output = guard.output_with_input(&mut command, input)?;
@@ -586,15 +616,38 @@ fn left_out_kind(
 ) -> std::io::Result<Option<LeftOutKind>> {
     let submodule = known.filter(|known| known.value.starts_with("160000"));
     if submodule.is_some_and(|known| known.stage != 0) {
-        return Ok(Some(LeftOutKind::UnmergedSubmodule));
+        return Ok(Some(LeftOutKind::UnmergedSubmodule { unread: None }));
     }
     let repository = !empty && !matches!(root.entry(&path.join(".git"))?, WorkTreeEntry::Absent);
     Ok(match (submodule.is_some(), repository) {
-        (true, true) => Some(LeftOutKind::Submodule),
+        (true, true) => Some(LeftOutKind::Submodule { unread: None }),
         (true, false) if !empty => Some(LeftOutKind::FilesWithoutSubmodule),
         (false, true) => Some(LeftOutKind::RepositoryInsteadOfFile),
         _ => None,
     })
+}
+
+/// The entry of the submodule at `path`: the commit that is checked out in it.
+/// If that can't be read, the known one, and `kind` says why.
+fn submodule_entry(
+    (work_tree, git_dir): (&Path, &Path),
+    root: &WorkTree,
+    path: &Path,
+    known: &Known,
+    kind: &mut Option<LeftOutKind>,
+) -> String {
+    let Some(LeftOutKind::Submodule { unread } | LeftOutKind::UnmergedSubmodule { unread }) = kind
+    else {
+        return known.value.clone();
+    };
+    let digits = known.value.len() - "160000 ".len();
+    match nested_head(work_tree, root, git_dir, path, digits) {
+        Ok(commit) => format!("160000 {commit}"),
+        Err(reason) => {
+            *unread = Some(reason);
+            known.value.clone()
+        }
+    }
 }
 
 /// Copy an open file of the work tree to the same place in a private tree.

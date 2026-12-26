@@ -1,12 +1,14 @@
 //! Change a copy of an index instead of building a new one.
 //!
 //! A commit in a live checkout has to respect what `git add` respects there:
-//! files outside a sparse checkout, and files whose content Git would only see
-//! through a filter that awman switches off, such as Git LFS. So an entry whose
-//! file has the recorded size, times and inode counts as unchanged, as in Git,
-//! and keeps that data for the user's next `git status`.
+//! files outside a sparse checkout, entries that the user marked as
+//! assume-unchanged, and files whose content Git would only see through a
+//! filter that awman switches off, such as Git LFS. So an entry whose file has
+//! the recorded size, times and inode counts as unchanged, as in Git, and keeps
+//! that data for the user's next `git status`.
 
 use super::*;
+use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const INTENT_TO_ADD: u32 = 1 << 29;
@@ -39,6 +41,7 @@ struct Settings {
     symlinks: bool,
     trust_ctime: bool,
     minimal_stat: bool,
+    sparse: bool,
 }
 
 impl FileList<'_> {
@@ -76,6 +79,7 @@ impl FileList<'_> {
         }
 
         let root = WorkTree::open(self.work_tree).map_err(io)?;
+        let places = (self.work_tree, self.agent_index_dir);
         let mut removed: Vec<(&[u8], &Known)> = Vec::new();
         let mut files: Vec<Entry> = Vec::new();
         let mut links: Vec<(&[u8], Vec<u8>)> = Vec::new();
@@ -83,9 +87,10 @@ impl FileList<'_> {
         for (path, known) in &paths {
             guard.check()?;
             let state = states.get(path);
-            // Git reports a file that is there although the sparse checkout
-            // leaves it out as an ordinary one.
-            if state.is_some_and(|state| state.skip_worktree) {
+            // The user asked Git not to look at these. A file that is there
+            // although the sparse checkout leaves it out has no such mark, as
+            // Git takes it away: see `outside_sparse`.
+            if state.is_some_and(|s| s.skip_worktree || s.flags & ASSUME_UNCHANGED != 0) {
                 continue;
             }
             let named = |error: std::io::Error| {
@@ -123,21 +128,45 @@ impl FileList<'_> {
                 }
                 WorkTreeEntry::Link(target) => links.push((path, target)),
                 WorkTreeEntry::Directory { empty } => {
-                    let kind = left_out_kind(&root, &relative, known, empty).map_err(named)?;
+                    let mut kind = left_out_kind(&root, &relative, known, empty).map_err(named)?;
+                    match known {
+                        Some(known) if !has_mode("160000") => removed.push((path, known)),
+                        Some(known) => {
+                            let value = submodule_entry(places, &root, &relative, known, &mut kind);
+                            if known.stage != 0 || value != known.value {
+                                written.insert(path, value);
+                            }
+                        }
+                        None => {}
+                    }
                     if let Some(kind) = kind {
                         let path = path.clone();
                         left_out.push(LeftOut { path, kind });
                     }
-                    match known {
-                        Some(known) if !has_mode("160000") => removed.push((path, known)),
-                        Some(known) if known.stage != 0 => {
-                            written.insert(path, known.value.clone());
-                        }
-                        _ => {}
-                    }
                 }
                 WorkTreeEntry::Absent => removed.extend(known.map(|known| (&path[..], known))),
             }
+        }
+
+        let mut outside = HashSet::new();
+        if settings.sparse {
+            let candidates = (removed.iter().map(|(path, _)| *path))
+                .chain(files.iter().map(|file| file.path))
+                .chain(links.iter().map(|(path, _)| *path))
+                .chain(written.keys().copied())
+                .collect();
+            outside = self.outside_sparse(candidates, guard)?;
+            // Whether a tracked file has changed is known only further down.
+            let new = |path: &[u8]| paths[path].is_none() && outside.contains(path);
+            let mut leave = |path: &[u8]| {
+                let is_new = new(path);
+                if is_new {
+                    left_out.push(outside_item(path));
+                }
+                !is_new
+            };
+            files.retain(|file| leave(file.path));
+            links.retain(|(path, _)| leave(path));
         }
 
         let mut stored = Vec::new();
@@ -159,6 +188,18 @@ impl FileList<'_> {
                 written.insert(path, value);
             }
         }
+        if !outside.is_empty() {
+            let mut leave = |path: &[u8]| {
+                let is_outside = outside.contains(path);
+                if is_outside {
+                    left_out.retain(|item| item.path != path);
+                    left_out.push(outside_item(path));
+                }
+                !is_outside
+            };
+            removed.retain(|(path, _)| leave(path));
+            written.retain(|path, _| leave(path));
+        }
         let changed = !removed.is_empty() || !written.is_empty();
         if changed {
             let stale = self.stale_entries(&states, copied.modified, guard)?;
@@ -176,6 +217,73 @@ impl FileList<'_> {
             changed,
             live: copied.snapshot,
         })
+    }
+
+    /// Which of these paths `git add` would leave out because the sparse
+    /// checkout doesn't cover them.
+    ///
+    /// Git decides, in a private directory: an index with just these paths
+    /// gets the marks of the sparse checkout, for an empty work tree. (There
+    /// is `git sparse-checkout check-rules`, but only since Git 2.42.) If that
+    /// fails, every path is left out rather than committed.
+    fn outside_sparse<'p>(
+        &self,
+        mut candidates: BTreeSet<&'p [u8]>,
+        guard: &TransportGuard,
+    ) -> Result<HashSet<&'p [u8]>> {
+        let rules = Path::new("info/sparse-checkout");
+        let git_dir = WorkTree::open(self.agent_index_dir).map_err(io)?;
+        // Without the file, Git takes everything.
+        if candidates.is_empty() || git_dir.is_missing(rules).map_err(io)? {
+            return Ok(HashSet::new());
+        }
+        let mut outside = HashSet::new();
+        while !candidates.is_empty() {
+            let Ok(marks) = self.sparse_marks(&candidates, guard) else {
+                guard.check()?;
+                break;
+            };
+            let before = candidates.len();
+            for entry in nul_separated(&marks) {
+                // `<tag> <path>`
+                let Some(path) = entry.get(2..).and_then(|path| candidates.take(path)) else {
+                    continue;
+                };
+                if entry.starts_with(b"S ") {
+                    outside.insert(path);
+                }
+            }
+            // An index can't hold both `a` and `a/b`. What is missing for that
+            // reason comes next.
+            if candidates.len() == before {
+                break;
+            }
+        }
+        outside.extend(candidates);
+        Ok(outside)
+    }
+
+    /// `ls-files -t` for these paths, with the marks of the sparse checkout.
+    fn sparse_marks(&self, paths: &BTreeSet<&[u8]>, guard: &TransportGuard) -> Result<Vec<u8>> {
+        // Any Git command takes the marks away again if it finds the files, and
+        // `ls-files` looks for them in the directory that it runs in.
+        let scratch = Scratch::new(self.scratch_parent, true)?;
+        let git = |args: &[&str], input: &[u8]| {
+            let mut write = |git: &mut dyn Write| git.write_all(input);
+            self.git_fed(Some(&scratch), args, Some(&mut write), guard)
+        };
+        let empty = git(&["hash-object", "-w", "--stdin"], b"")?;
+        let empty = String::from_utf8_lossy(&empty);
+        let mut entries = Vec::new();
+        for path in paths {
+            write_entry(&mut entries, &format!("100644 {}", empty.trim()), path);
+        }
+        git(&["update-index", "-z", "--index-info"], &entries)?;
+        git(
+            &["-c", "index.sparse=false", "sparse-checkout", "reapply"],
+            b"",
+        )?;
+        git(&["ls-files", "-t", "-z"], b"")
     }
 
     /// Entries whose file may have changed without other times. Git knows them
@@ -315,6 +423,7 @@ impl FileList<'_> {
             symlinks: true,
             trust_ctime: true,
             minimal_stat: false,
+            sparse: false,
         };
         // The last value counts, and one without `=` is true.
         for item in nul_separated(&self.git(&["config", "--list", "-z"], None, guard)?) {
@@ -325,11 +434,19 @@ impl FileList<'_> {
                 "core.filemode" => settings.file_mode = on,
                 "core.symlinks" => settings.symlinks = on,
                 "core.trustctime" => settings.trust_ctime = on,
+                "core.sparsecheckout" => settings.sparse = on,
                 "core.checkstat" => settings.minimal_stat = value == "minimal",
                 _ => {}
             }
         }
         Ok(settings)
+    }
+}
+
+fn outside_item(path: &[u8]) -> LeftOut {
+    LeftOut {
+        path: path.to_vec(),
+        kind: LeftOutKind::OutsideSparse,
     }
 }
 

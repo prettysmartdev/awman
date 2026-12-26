@@ -14,22 +14,22 @@ use awman_test_support::fixtures::Repo;
 use awman_test_support::TestSandbox;
 use std::path::{Path, PathBuf};
 
-fn engine(sandbox: &TestSandbox) -> GitEngine {
+pub(super) fn engine(sandbox: &TestSandbox) -> GitEngine {
     GitEngine::with_env(support::env_snapshot(sandbox))
 }
 
-fn sink() -> RecordingMessageSink {
+pub(super) fn sink() -> RecordingMessageSink {
     RecordingMessageSink::new()
 }
 
-fn git(sandbox: &TestSandbox, dir: &Path, args: &[&str]) -> String {
+pub(super) fn git(sandbox: &TestSandbox, dir: &Path, args: &[&str]) -> String {
     let output = sandbox.command("git").args(args).current_dir(dir).run();
     output.assert_success();
     output.stdout_text().trim().to_owned()
 }
 
 /// Commit everything in `dir` and return the warnings.
-fn commit_in(sandbox: &TestSandbox, dir: &Path) -> Result<Vec<String>, EngineError> {
+pub(super) fn commit_in(sandbox: &TestSandbox, dir: &Path) -> Result<Vec<String>, EngineError> {
     let mut sink = sink();
     engine(sandbox).commit_all_logged(dir, "work", &mut sink)?;
     Ok(warnings(&sink))
@@ -43,7 +43,7 @@ fn commit(sandbox: &TestSandbox, repo: &Repo<'_>) {
 }
 
 /// `ls-files` entries with their stage-independent flags: `H path`, `S path`.
-fn flags(repo: &Repo<'_>) -> Vec<String> {
+pub(super) fn flags(repo: &Repo<'_>) -> Vec<String> {
     repo.git(&["ls-files", "-t"])
         .lines()
         .map(str::to_owned)
@@ -52,7 +52,7 @@ fn flags(repo: &Repo<'_>) -> Vec<String> {
 
 /// An engine whose Git is a script, as in `leftovers::private_with_git`.
 #[cfg(unix)]
-fn engine_with_git(sandbox: &TestSandbox, cases: &str) -> GitEngine {
+pub(super) fn engine_with_git(sandbox: &TestSandbox, cases: &str) -> GitEngine {
     let bin = sandbox.root().join("shim");
     let mut env = sandbox.env().clone();
     let path = env.get_str("PATH").unwrap().to_owned();
@@ -158,11 +158,12 @@ fn commit_all_logged_starts_nothing_in_a_submodule() {
             assert!(infos[1].ends_with("] work"), "{infos:?}");
             assert!(infos[1].contains(&head[..7]), "{infos:?}");
 
-            // Only the submodule has changes: nothing to commit, as an error.
-            let error = git_engine
+            // Only the submodule has changes, and the warning says so: there
+            // is nothing to commit, and that is no error.
+            git_engine
                 .commit_all_logged(dir, "work", &mut sink)
-                .unwrap_err();
-            assert!(error.to_string().contains("nothing to commit"), "{error}");
+                .unwrap();
+            assert_eq!(warnings(&sink).len(), 2);
             assert_eq!(git_engine.head_sha(dir).unwrap(), head);
         },
     );
@@ -492,9 +493,10 @@ fn rerere_still_learns_how_a_conflict_was_resolved() {
 
 #[cfg(unix)]
 #[test]
-fn a_submodule_in_a_conflict_keeps_this_sides_commit() {
-    let sandbox =
-        sandbox("engine::live_commits::a_submodule_in_a_conflict_keeps_this_sides_commit");
+fn a_submodule_in_a_conflict_gets_the_commit_that_is_checked_out() {
+    let sandbox = sandbox(
+        "engine::live_commits::a_submodule_in_a_conflict_gets_the_commit_that_is_checked_out",
+    );
     let marker = Marker::new(&sandbox);
     let (repo, sub) = with_submodule(&sandbox, &marker);
     let first = sub.head();
@@ -519,16 +521,29 @@ fn a_submodule_in_a_conflict_keeps_this_sides_commit() {
     let _ = std::fs::remove_file(&marker.file);
     make_unreadable(&sandbox, repo.path());
     let _ = std::fs::remove_file(&marker.file);
-    let mut sink = sink();
-    engine(&sandbox)
-        .stage_paths_logged(repo.path(), &["sub".into()], &mut sink)
-        .unwrap();
-    marker.assert_not_run();
-    let warnings = warnings(&sink);
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
-    assert!(warnings[0].contains("submodule sub was in a merge conflict"));
-    let staged = repo.git(&["ls-files", "--stage", "sub"]);
-    assert_eq!(staged, format!("160000 {} 0\tsub", commits[1]));
+    let index = repo.path().join(".git/index");
+    let conflicted = std::fs::read(&index).unwrap();
+    let resolution = std::fs::read_to_string(sub.path().join(".git/refs/heads/work")).unwrap();
+    let resolution = resolution.trim();
+    assert!(!commits.iter().any(|commit| commit == resolution));
+    // Without a commit that awman can read, this side's stays.
+    for (reftable, expected) in [(false, resolution), (true, commits[1].as_str())] {
+        std::fs::write(&index, &conflicted).unwrap();
+        if reftable {
+            std::fs::create_dir(sub.path().join(".git/reftable")).unwrap();
+        }
+        let mut sink = sink();
+        engine(&sandbox)
+            .stage_paths_logged(repo.path(), &["sub".into()], &mut sink)
+            .unwrap();
+        marker.assert_not_run();
+        let warnings = warnings(&sink);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("submodule sub was in a merge conflict"));
+        assert_eq!(warnings[0].contains("could not read"), reftable);
+        let staged = repo.git(&["ls-files", "--stage", "sub"]);
+        assert_eq!(staged, format!("160000 {expected} 0\tsub"));
+    }
     sandbox.finish();
 }
 
@@ -774,31 +789,6 @@ fn unchanged_files_keep_their_index_data() {
 }
 
 #[test]
-fn a_sparse_checkout_does_not_lose_its_other_files() {
-    let sandbox = sandbox("engine::live_commits::a_sparse_checkout_does_not_lose_its_other_files");
-    let repo = base(&sandbox);
-    repo.write("in/f", "in")
-        .write("out/f", "out")
-        .write("out/g", "out");
-    repo.commit("directories");
-    repo.git(&["sparse-checkout", "set", "in"]);
-    assert!(!repo.path().join("out").exists());
-    repo.write("in/f", "edited");
-    commit(&sandbox, &repo);
-    assert_eq!(show(&sandbox, &repo, "in/f"), "edited");
-    assert_eq!(show(&sandbox, &repo, "out/f"), "out");
-    assert_eq!(repo.git(&["status", "--porcelain"]), "");
-    assert!(flags(&repo).contains(&"S out/f".to_owned()));
-
-    // A file that is there all the same is an ordinary one.
-    repo.write("out/f", "present");
-    commit(&sandbox, &repo);
-    assert_eq!(show(&sandbox, &repo, "out/f"), "present");
-    assert_eq!(show(&sandbox, &repo, "out/g"), "out");
-    sandbox.finish();
-}
-
-#[test]
 fn index_flags_keep_their_meaning() {
     let sandbox = sandbox("engine::live_commits::index_flags_keep_their_meaning");
     let repo = base(&sandbox);
@@ -810,7 +800,20 @@ fn index_flags_keep_their_meaning() {
     assert!(flags(&repo).contains(&"S a.txt".to_owned()));
     assert!(repo.git(&["ls-files", "-v"]).contains("h b.txt"));
 
-    // The flag only saves Git a look, and awman has looked.
+    // As for `git add`: neither the edit nor a deletion counts, and there is
+    // nothing else to commit.
+    repo.write("b.txt", "edited");
+    let error = commit_in(&sandbox, repo.path()).unwrap_err();
+    assert!(error.to_string().contains("nothing to commit"), "{error}");
+    std::fs::remove_file(repo.path().join("b.txt")).unwrap();
+    repo.write("new", "newer");
+    commit(&sandbox, &repo);
+    assert_eq!(show(&sandbox, &repo, "new"), "newer");
+    assert_eq!(show(&sandbox, &repo, "b.txt"), "b");
+    assert!(repo.git(&["ls-files", "-v"]).contains("h b.txt"));
+
+    // Without the mark, the file is an ordinary one again.
+    repo.git(&["update-index", "--no-assume-unchanged", "b.txt"]);
     repo.write("b.txt", "edited");
     commit(&sandbox, &repo);
     assert_eq!(show(&sandbox, &repo, "b.txt"), "edited");

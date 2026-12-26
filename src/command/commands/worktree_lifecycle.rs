@@ -8,6 +8,7 @@
 
 use crate::data::project::ProjectErrorCode;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::command::error::CommandError;
@@ -343,6 +344,9 @@ pub struct WorktreeLifecycle {
     /// The source checkout's uncommitted files were already reviewed for
     /// this run, so neither preparation nor the secondaries ask again.
     source_status_resolved: bool,
+    /// The commit before the merge left something out, so removing the
+    /// worktree would lose it.
+    work_left: Arc<std::sync::atomic::AtomicBool>,
     /// The whole project run's checkout set, verified together before recreation.
     project_recreation: Vec<RecreateCheckout>,
 }
@@ -416,6 +420,7 @@ impl WorktreeLifecycle {
             project_recreation: Vec::new(),
             allocation_mode: super::checkout_naming::AllocationMode::Unattended,
             finalization: Default::default(),
+            work_left: Default::default(),
         })
     }
 
@@ -863,6 +868,10 @@ impl WorktreeLifecycle {
                     )? {
                         self.git_engine
                             .commit_all_logged(&self.worktree_path, &msg, frontend)?;
+                        let left = self
+                            .git_engine
+                            .uncommitted_files_logged(&self.worktree_path, frontend)?;
+                        self.work_left.store(!left.is_empty(), Ordering::Relaxed);
                     }
                 }
                 self.git_engine
@@ -948,15 +957,20 @@ impl WorktreeLifecycle {
         Ok(())
     }
 
-    /// Keep a worktree that holds submodules or nested repositories: awman
-    /// does not look inside them, so removing it could lose work that nothing
-    /// reported. Returns whether it was kept; the frontend has been told.
+    /// Keep a worktree that holds changes which its commit left out, or
+    /// submodules or nested repositories: awman does not look inside them, so
+    /// removing it could lose work that nothing reported. Returns whether it was kept; the frontend has been told.
     fn keep_unchecked_worktree(&self, frontend: &mut dyn WorktreeLifecycleFrontend) -> bool {
         if !self.worktree_path.exists() {
             return false;
         }
         let unchecked = match self.git_engine.nested_repositories(&self.worktree_path) {
-            Ok(nested) if nested.is_empty() => return false,
+            Ok(nested) if nested.is_empty() => {
+                if !self.work_left.load(Ordering::Relaxed) {
+                    return false;
+                }
+                "it holds changes that are not in the commit".to_string()
+            }
             Ok(nested) => {
                 nested.report(frontend);
                 "it holds submodules or nested repositories that were not checked".to_string()

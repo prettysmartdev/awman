@@ -1253,13 +1253,30 @@ merge-back, it follows your ignore files, line-ending settings and commit
 identity as `git commit` does. It does not look inside submodules or other Git
 repositories in the checkout:
 
-- A submodule keeps the commit that the checkout's index has for it. To include
-  a newer one, commit inside the submodule and run `git add <path>` first. If
-  nothing else changed, awman reports that there is nothing to commit.
-- A submodule in a merge conflict keeps the commit of the merge target.
+- A submodule is recorded at the commit that is checked out in it, also if
+  nothing else changed. Uncommitted work inside it is not included.
+- If awman can't read that commit, the submodule keeps the one that the
+  checkout's index has for it, or in a merge conflict the one of the merge
+  target. Record another one with `git add <path>`. See
+  [Submodules and nested repositories](04-security-and-isolation.md#submodules-and-nested-repositories)
+  for the layouts that awman reads.
 - A repository that the checkout does not know as a submodule is left out.
 
-Each of these is named in a warning. The log shows one line for the commit
+Each of these is named in a warning.
+
+As with `git add`, some other changes stay out of the commit:
+
+- Files marked with `git update-index --assume-unchanged` or `--skip-worktree`
+  keep their committed version, without a warning.
+- In a sparse checkout, files outside its area are left out. One warning names
+  the first ten and counts the rest. Use `git add --sparse` to stage them
+  yourself.
+
+If a commit would contain nothing because everything was left out with a
+warning, awman makes no commit and the run continues. A worktree that still
+holds changes after its commit is kept after the merge.
+
+The log shows one line for the commit
 instead of the Git commands. If another Git command changes the index at the
 same moment, awman stops without committing; try again. If
 `merge.autoStash` set changes aside for a merge that awman concludes, they are

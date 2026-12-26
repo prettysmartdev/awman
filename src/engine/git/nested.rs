@@ -62,11 +62,7 @@ impl NestedRepositories {
 
     /// The paths in one line, shortened like [`Self::notices`].
     pub fn summary(&self) -> String {
-        let mut text = self.paths[..self.paths.len().min(NAMED_LIMIT)].join(", ");
-        if self.paths.len() > NAMED_LIMIT {
-            text.push_str(&format!(" and {} more", self.paths.len() - NAMED_LIMIT));
-        }
-        text
+        summary(&self.paths)
     }
 
     /// Write [`Self::notices`] to `sink` as warnings.
@@ -138,8 +134,17 @@ fn records(output: &[u8]) -> impl Iterator<Item = &[u8]> {
     output.split(|b| *b == 0).filter(|r| !r.is_empty())
 }
 
+/// These paths in one line, and only a number for those after the first ten.
+pub(super) fn summary(paths: &[String]) -> String {
+    let mut text = paths[..paths.len().min(NAMED_LIMIT)].join(", ");
+    if paths.len() > NAMED_LIMIT {
+        text.push_str(&format!(" and {} more", paths.len() - NAMED_LIMIT));
+    }
+    text
+}
+
 /// A path for a message: control characters are escaped.
-fn display(path: &[u8]) -> String {
+pub(super) fn display(path: &[u8]) -> String {
     let mut text = String::new();
     for c in String::from_utf8_lossy(path).chars() {
         match c.is_control() {

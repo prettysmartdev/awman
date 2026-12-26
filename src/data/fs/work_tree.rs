@@ -41,6 +41,21 @@ impl WorkTree {
         let (name, parents) = names.split_last().ok_or(io::ErrorKind::InvalidInput)?;
         platform::entry(&self.0, parents, name)
     }
+
+    /// Whether nothing at all is at a path that [`Self::entry`] calls absent:
+    /// no link on the way to it, and no FIFO or device.
+    pub fn is_missing(&self, relative: &Path) -> io::Result<bool> {
+        let mut path = std::path::PathBuf::new();
+        for part in relative.components() {
+            path.push(part);
+            match self.entry(&path)? {
+                WorkTreeEntry::Directory { .. } => {}
+                WorkTreeEntry::Absent => return platform::is_missing(&self.0, &path),
+                WorkTreeEntry::File { .. } | WorkTreeEntry::Link(_) => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
 }
 
 #[cfg(unix)]
@@ -79,6 +94,24 @@ mod platform {
                 Ok(WorkTreeEntry::Absent)
             }
             result => result,
+        }
+    }
+
+    /// Each parent has just been a directory.
+    pub(super) fn is_missing(root: &Root, path: &Path) -> io::Result<bool> {
+        let mut dir = root.try_clone()?;
+        let parents = path.parent().unwrap_or(Path::new(""));
+        for parent in parents {
+            dir = match open_dir_at(&dir, parent) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+                result => result?,
+            };
+        }
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        match fstatat(&dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Err(Errno::ENOENT) => Ok(true),
+            Err(error) => Err(error.into()),
+            Ok(_) => Ok(false),
         }
     }
 
@@ -183,6 +216,11 @@ mod platform {
         }
     }
 
+    /// Each parent has just been a directory, and there are no special files.
+    pub(super) fn is_missing(_: &Root, _: &Path) -> io::Result<bool> {
+        Ok(true)
+    }
+
     fn is_absent_or_link(error: &io::Error) -> bool {
         matches!(
             error.kind(),
@@ -202,6 +240,9 @@ mod platform {
         Err(io::ErrorKind::Unsupported.into())
     }
     pub(super) fn entry(_: &Root, _: &[&OsStr], _: &OsStr) -> io::Result<WorkTreeEntry> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    pub(super) fn is_missing(_: &Root, _: &Path) -> io::Result<bool> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }

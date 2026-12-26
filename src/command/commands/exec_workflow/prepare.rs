@@ -2406,22 +2406,13 @@ fn report_cancelled_checkouts(
             .map(|checkout| checkout.branch.clone())
             .or_else(|| git.current_branch(&repo.host_path))
             .unwrap_or_else(|| "detached HEAD".into());
-        if let Ok(nested) = git.nested_repositories(&repo.host_path) {
-            nested.report(&mut **frontend.lock().unwrap());
-        }
-        let state = match git.is_clean(&repo.host_path) {
-            Ok(true) => "no uncommitted changes",
-            Ok(false) => "uncommitted changes",
-            Err(_) => "state unknown",
-        };
-        frontend.lock().unwrap().write_message(UserMessage {
-            level: MessageLevel::Warning,
-            text: format!(
-                "Repository {}: cancelled; retained at {} (branch {branch}; {state}); not merged, pushed or published",
-                repo.slug,
-                repo.host_path.display()
-            ),
-        });
+        report_cancelled_checkout(
+            git,
+            &repo.slug.to_string(),
+            &repo.host_path,
+            &branch,
+            &mut **frontend.lock().unwrap(),
+        );
     }
     if kept > 0 {
         frontend.lock().unwrap().write_message(UserMessage {
@@ -2429,6 +2420,31 @@ fn report_cancelled_checkouts(
             text: format!("cancellation kept {kept} checkout(s); review them before removing"),
         });
     }
+}
+
+/// The state says nothing about repositories inside, so name those first.
+fn report_cancelled_checkout<S: UserMessageSink + ?Sized>(
+    git: &crate::engine::git::GitEngine,
+    slug: &str,
+    path: &std::path::Path,
+    branch: &str,
+    sink: &mut S,
+) {
+    if let Ok(nested) = git.nested_repositories(path) {
+        nested.report(sink);
+    }
+    let state = match git.is_clean(path) {
+        Ok(true) => "no uncommitted changes",
+        Ok(false) => "uncommitted changes",
+        Err(_) => "state unknown",
+    };
+    sink.write_message(UserMessage {
+        level: MessageLevel::Warning,
+        text: format!(
+            "Repository {slug}: cancelled; retained at {} (branch {branch}; {state}); not merged, pushed or published",
+            path.display()
+        ),
+    });
 }
 
 struct CleanupOnlyFactory;
@@ -2458,6 +2474,37 @@ impl crate::engine::workflow::factory::AgentExecutionFactory for CleanupOnlyFact
     ) -> Result<(), EngineError> {
         // It launches nothing, so it has nothing to stop.
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cancelled_checkout_tests {
+    use super::*;
+    use awman_test_support::{fixtures::RepoBuilder, TestCase, TestSandbox};
+
+    #[test]
+    fn a_cancelled_checkout_names_the_submodule_that_was_not_checked() {
+        let s = TestSandbox::for_test(TestCase::component(
+            "command::commands::exec_workflow::prepare::cancelled_checkout_tests::a_cancelled_checkout_names_the_submodule_that_was_not_checked",
+        ));
+        let env: std::collections::BTreeMap<_, _> = (s.env().iter())
+            .map(|(k, v)| (k.to_string_lossy().into(), v.to_string_lossy().into()))
+            .collect();
+        let git = crate::engine::git::GitEngine::with_env(
+            crate::data::config::env::EnvSnapshot::from_full_env(env),
+        );
+        let repo = RepoBuilder::new(&s, "web").file("a", "a").init();
+        let sub = RepoBuilder::at(&s, repo.path().join("sub"))
+            .file("f", "f")
+            .init();
+        repo.commit("record sub");
+        sub.write("f", "edited inside");
+        let mut sink = crate::data::message::RecordingMessageSink::new();
+        report_cancelled_checkout(&git, "web", repo.path(), "main", &mut sink);
+        let texts: Vec<_> = sink.all().into_iter().map(|m| m.text).collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        assert!(texts[0].starts_with("sub: awman did not check inside"));
+        assert!(texts[1].contains("(branch main; no uncommitted changes)"));
     }
 }
 

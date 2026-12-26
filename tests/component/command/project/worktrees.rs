@@ -351,6 +351,18 @@ fn an_unused_worktree_with_a_populated_submodule_is_kept_and_named() {
     let naming = |start: &str| report.0.iter().filter(|m| m.starts_with(start)).count();
     assert_eq!(naming(notice), 1);
     assert_eq!(naming("kept worktree "), 1, "{:#?}", report.0);
+
+    // Kept for another reason, or because a publication asked for it: the
+    // report of its state still names the submodule, once.
+    std::fs::write(web.join("work"), "work").unwrap();
+    for requested in [&[][..], &[checkouts[1].binding][..]] {
+        let mut report = Sink::default();
+        let outcome = set.finalize_secondaries_retaining(requested, &mut report);
+        assert_eq!(outcome.retained.len(), 1, "{:#?}", report.0);
+        assert!(outcome.retained[0].dirty);
+        let named = report.0.iter().filter(|m| m.starts_with(notice)).count();
+        assert_eq!(named, 1, "{requested:?}: {:#?}", report.0);
+    }
 }
 
 #[test]

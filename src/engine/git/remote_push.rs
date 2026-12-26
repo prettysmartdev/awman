@@ -1152,15 +1152,28 @@ pub(super) fn left_out_warning(item: &LeftOut) -> String {
     let path = String::from_utf8_lossy(&item.path);
     let path = path.escape_debug();
     match item.kind {
-        LeftOutKind::Submodule => format!(
-            "submodule {path}: awman did not look inside it; work there that was not committed \
-             in the submodule and recorded in this repository with `git add {path}` is not in \
-             this commit and stays in the workspace"
+        LeftOutKind::Submodule { unread: None } => format!(
+            "submodule {path}: awman did not look inside it; only the commit that is checked out \
+             there is recorded, and work that was not committed in the submodule stays in the \
+             workspace"
         ),
-        LeftOutKind::UnmergedSubmodule => format!(
-            "submodule {path} was in a merge conflict: awman did not look inside it and kept the \
-             commit that this side of the merge has for it, or the other side's if there is none; \
-             record another one with `git add {path}`"
+        LeftOutKind::Submodule {
+            unread: Some(reason),
+        } => format!(
+            "submodule {path}: awman could not read which commit is checked out there ({reason}) \
+             and kept the one that the index has for it; record another one with `git add {path}`. \
+             awman did not look inside it for other work"
+        ),
+        LeftOutKind::UnmergedSubmodule { unread: None } => format!(
+            "submodule {path} was in a merge conflict: awman did not look inside it and recorded \
+             the commit that is checked out there; record another one with `git add {path}`"
+        ),
+        LeftOutKind::UnmergedSubmodule {
+            unread: Some(reason),
+        } => format!(
+            "submodule {path} was in a merge conflict: awman could not read which commit is \
+             checked out there ({reason}) and kept the commit that this side of the merge has for \
+             it, or the other side's if there is none; record another one with `git add {path}`"
         ),
         LeftOutKind::NestedRepository | LeftOutKind::RepositoryInsteadOfFile => format!(
             "{path} is a Git repository of its own; awman did not look inside it, and nothing of \
@@ -1169,6 +1182,10 @@ pub(super) fn left_out_warning(item: &LeftOut) -> String {
         LeftOutKind::FilesWithoutSubmodule => format!(
             "{path} is recorded as a submodule, but it has files and is no Git repository; these \
              files are not in this commit and stay in the workspace"
+        ),
+        LeftOutKind::OutsideSparse => format!(
+            "{path} is outside the sparse checkout; it is not in this commit and stays in the \
+             workspace"
         ),
     }
 }

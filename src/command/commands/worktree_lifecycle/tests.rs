@@ -193,6 +193,9 @@ fn a_discard_that_leaves_the_directory_is_an_error_and_keeps_the_record() {
 struct Answering {
     action: PostWorkflowWorktreeAction,
     target: DirtyMergeTargetDecision,
+    /// Whether to commit what is uncommitted, and how often that was asked.
+    commit: bool,
+    commit_asked: usize,
     warnings: Vec<String>,
     errors: Vec<String>,
     kept: usize,
@@ -205,6 +208,8 @@ impl Answering {
         Self {
             action,
             target: DirtyMergeTargetDecision::Stash,
+            commit: false,
+            commit_asked: 0,
             warnings: vec![],
             errors: vec![],
             kept: 0,
@@ -236,7 +241,11 @@ impl WorktreeLifecycleFrontend for Answering {
         _: &[String],
         _: &str,
     ) -> Result<PreWorktreeDecision, CommandError> {
-        unreachable!()
+        assert!(self.commit);
+        self.commit_asked += 1;
+        Ok(PreWorktreeDecision::Commit {
+            message: "before".into(),
+        })
     }
     fn ask_existing_worktree(
         &mut self,
@@ -258,7 +267,8 @@ impl WorktreeLifecycleFrontend for Answering {
         _: &[String],
         _: &str,
     ) -> Result<Option<String>, CommandError> {
-        Ok(None)
+        self.commit_asked += 1;
+        Ok(self.commit.then(|| "work".into()))
     }
     fn ask_merge_mode(&mut self, _: &str) -> Result<WorktreeMergeMode, CommandError> {
         Ok(WorktreeMergeMode::Merge)
@@ -429,4 +439,80 @@ fn a_merge_that_asks_for_a_signature_check_changes_nothing() {
     assert_eq!(repo.git(&["stash", "list"]), "", "not stashed for nothing");
     assert_eq!(std::fs::read(repo.path().join("a")).unwrap(), b"local");
     assert!(!repo.path().join("b").exists());
+}
+
+/// The user sees `?? nest/`, chooses to commit, and there is nothing that
+/// awman commits: neither a new worktree nor the merge fails for that.
+#[test]
+fn a_commit_that_only_leaves_something_out_does_not_stop_the_run() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::commands::worktree_lifecycle::tests::a_commit_that_only_leaves_something_out_does_not_stop_the_run",
+    ));
+    let repo = RepoBuilder::new(&s, "app").file("a", "a").init();
+    let checkout = Checkout::new(&s, repo.path());
+    checkout.commit();
+    let nest = |root: &Path| {
+        RepoBuilder::at(&s, root.join("nest")).file("f", "f").init();
+    };
+    nest(repo.path());
+    let head = repo.head();
+    let left_out = "nest/ is a Git repository of its own";
+
+    let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+    frontend.commit = true;
+    WorktreeLifecycle::from_allocation(checkout.git.clone(), &checkout.allocation)
+        .unwrap()
+        .resolve_source_status(&mut frontend)
+        .unwrap();
+    assert_eq!(frontend.commit_asked, 1);
+    assert!(frontend.warned(left_out), "{:?}", frontend.warnings);
+    assert_eq!(repo.head(), head);
+
+    // The same for the worktree, and then for the merge target.
+    nest(&checkout.allocation.worktree_path);
+    let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+    frontend.commit = true;
+    frontend.target = DirtyMergeTargetDecision::Commit {
+        message: "target".into(),
+    };
+    checkout.finish(&mut frontend).unwrap();
+    assert_eq!(frontend.commit_asked, 1);
+    let named = |w: &&String| w.starts_with(left_out);
+    assert_eq!(frontend.warnings.iter().filter(named).count(), 2);
+    assert!(repo.path().join("b").exists(), "merged");
+    assert_eq!((checkout.left(), frontend.kept), (KEPT, 1));
+}
+
+/// Removing the worktree after the merge would lose what was left out.
+#[test]
+fn a_merged_worktree_with_files_outside_the_sparse_checkout_is_kept() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::commands::worktree_lifecycle::tests::a_merged_worktree_with_files_outside_the_sparse_checkout_is_kept",
+    ));
+    let repo = RepoBuilder::new(&s, "app")
+        .file("a", "a")
+        .file("in/f", "f")
+        .init();
+    let checkout = Checkout::new(&s, repo.path());
+    let worktree = &checkout.allocation.worktree_path;
+    s.command("git")
+        .args(["sparse-checkout", "set", "in"])
+        .current_dir(worktree)
+        .run()
+        .assert_success();
+    std::fs::write(worktree.join("in/new"), "new").unwrap();
+    std::fs::create_dir(worktree.join("out")).unwrap();
+    std::fs::write(worktree.join("out/new"), "new").unwrap();
+
+    let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+    frontend.commit = true;
+    checkout.finish(&mut frontend).unwrap();
+
+    assert!(repo.path().join("in/new").exists(), "merged");
+    assert!(!repo.path().join("out").exists());
+    assert!(frontend.warned("not in this commit, because they are outside the sparse checkout"));
+    assert!(frontend.warned("worktree kept at "));
+    assert_eq!((frontend.cleanup_asked, frontend.kept), (0, 1));
+    assert_eq!(checkout.left(), KEPT);
+    assert!(worktree.join("out/new").exists());
 }

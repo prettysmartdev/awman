@@ -23,6 +23,7 @@ pub mod lease_transport;
 mod live_commit;
 mod merge_config;
 mod nested;
+mod nested_head;
 mod orphans;
 mod protected_layout;
 pub mod pull_request;
@@ -1695,9 +1696,10 @@ impl GitEngine {
             .collect())
     }
 
-    /// Commit every change of the work tree that isn't ignored. Nothing to
-    /// commit is an error. Git never looks into a nested repository; what is
-    /// left out is reported as a warning.
+    /// Commit every change of the work tree that isn't ignored. Git never looks
+    /// into a nested repository; what is left out is reported as a warning.
+    /// Nothing to commit is an error, unless there was such a warning: what
+    /// the caller saw as a change can then be exactly what was left out.
     pub fn commit_all_logged(
         &self,
         path: &Path,
@@ -1938,7 +1940,7 @@ impl GitEngine {
             |code, output| merge_failed_with(branch, worktree_path, git_root, &args, code, output);
         match self.commit_live(git_root, commit, sink) {
             Ok(CommitResult::Committed) => Ok(()),
-            Ok(CommitResult::Nothing) => Err(failed(1, "nothing to commit".into())),
+            Ok(CommitResult::Nothing { .. }) => Err(failed(1, "nothing to commit".into())),
             Ok(CommitResult::Failed(output)) => Err(merge_failed(
                 branch,
                 worktree_path,
@@ -2125,7 +2127,8 @@ impl GitEngine {
 
     /// Stage these literal paths. A path one side of the merge deleted is
     /// staged as a deletion, as `git add` does for any removed tracked file. A
-    /// submodule in conflict keeps this side's commit, with a warning.
+    /// submodule in conflict gets the commit that is checked out in it. What
+    /// is outside a sparse checkout is not staged, with a warning.
     pub fn stage_paths_logged(
         &self,
         git_root: &Path,
@@ -2502,7 +2505,7 @@ impl GitEngine {
             empty_merge: false,
         };
         match self.commit_live(repo, commit, sink)? {
-            CommitResult::Nothing => return Ok(CommitAllOutcome::NothingToCommit),
+            CommitResult::Nothing { .. } => return Ok(CommitAllOutcome::NothingToCommit),
             result => result.into_result()?,
         }
         Ok(CommitAllOutcome::Committed {

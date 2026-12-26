@@ -150,6 +150,9 @@ When awman checks a checkout on your machine for changes, it does not run Git in
 - **"Not checked" notice.** Where a clean checkout matters (before a worktree is created, merged, fast-forwarded or published, and when a kept checkout is reported), awman warns for each submodule with files on disk and each untracked repository: `<path>: awman did not check inside this submodule/nested repository`. Look there yourself with `git -C <path> status`.
 - **Worktrees are kept.** awman does not remove a worktree that holds one, also when you choose discard or cleanup after a merge. It names the path and the `git worktree remove --force` command to use when you need nothing in it. `awman clean` likewise keeps an ended API session whose clone holds one. (`--on-existing-worktree recreate` still deletes the worktree.)
 - **No automatic stash.** `git stash` always looks inside submodules, so awman does not stash a merge target that holds one: the merge stops, the worktree is kept, and you stash or commit the changes yourself.
+- **Commits.** When awman commits a checkout, it records the commit that each submodule has checked out, but not uncommitted work inside it, and leaves an untracked repository out. A warning names each of them. awman reads the submodule's commit itself instead of asking Git; if it can't, the submodule keeps the commit that the index has for it, and the warning says why.
+
+awman can read the commit when the submodule's Git directory is where Git puts it: a `.git` directory in the submodule, or a directory below `modules/` in the Git directory of the checkout. It does not read it through symbolic links, from a Git directory elsewhere, from a linked worktree of another repository, or from the `reftable` ref format. Use `git add <path>` to record the commit in these cases.
 
 An empty submodule directory, as in a new worktree, does not count.
 

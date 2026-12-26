@@ -29,7 +29,7 @@ pub(super) fn base(sandbox: &TestSandbox) -> Repo<'_> {
         .init()
 }
 
-fn private(sandbox: &TestSandbox, repo: &Path) -> RemotePushGit {
+pub(super) fn private(sandbox: &TestSandbox, repo: &Path) -> RemotePushGit {
     GitEngine::with_env(support::env_snapshot(sandbox))
         .isolate_remote_push(repo, URL)
         .unwrap()
@@ -230,17 +230,18 @@ fn a_submodules_configuration_starts_nothing_during_push_back() {
     assert_eq!(repo.head(), head);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("submodule sub: awman did not look inside it"));
-    assert!(warnings[0].contains("`git add sub`"));
 
-    // A newer commit in there is not recorded until the agent does that.
+    // A newer commit in there is recorded, also if nothing else changed.
     sub.git(&["commit", "-q", "--allow-empty", "-m", "newer"]);
     std::fs::remove_file(&marker.file).unwrap();
-    repo.write("new.txt", "new");
     assert_eq!(commit(&sandbox, repo.path()), warnings);
     marker.assert_not_run();
     assert_ne!(repo.head(), head);
-    assert_eq!(entry(&repo, "HEAD", "sub"), before);
-    assert!(committed(&repo).contains(&"100644 new.txt".to_owned()));
+    assert_eq!(
+        repo.git(&["diff", "--name-only", &head, "HEAD"]).trim(),
+        "sub"
+    );
+    assert!(entry(&repo, "HEAD", "sub").contains(&sub.head()));
     assert_eq!(
         std::fs::read_to_string(repo.path().join("sub/work.txt")).unwrap(),
         "new"
@@ -255,8 +256,9 @@ fn a_submodules_configuration_starts_nothing_during_a_lease_commit() {
         "engine::leftovers::a_submodules_configuration_starts_nothing_during_a_lease_commit",
     );
     let marker = Marker::new(&sandbox);
-    let (repo, _) = with_submodule(&sandbox, &marker);
-    let before = entry(&repo, "HEAD", "sub");
+    let (repo, sub) = with_submodule(&sandbox, &marker);
+    sub.git(&["commit", "-q", "--allow-empty", "-m", "newer"]);
+    std::fs::remove_file(&marker.file).unwrap();
     repo.write("new.txt", "new");
     let mut sink = RecordingMessageSink::new();
     private(&sandbox, repo.path())
@@ -269,7 +271,7 @@ fn a_submodules_configuration_starts_nothing_during_a_lease_commit() {
         .unwrap();
     marker.assert_not_run();
     assert_eq!(warnings(&sink).len(), 1);
-    assert_eq!(entry(&repo, "HEAD", "sub"), before);
+    assert!(entry(&repo, "HEAD", "sub").contains(&sub.head()));
     assert_eq!(
         repo.git(&["log", "-1", "--format=%an <%ae>|%cn <%ce>|%s"])
             .trim(),
@@ -436,6 +438,19 @@ fn ordinary_leftovers_of_every_kind_are_committed() {
     commit(&sandbox, repo.path());
     assert_eq!(repo.git(&["rev-parse", "HEAD~1"]).trim(), head);
     assert_eq!(repo.git(&["rev-parse", "main"]).trim(), head);
+    sandbox.finish();
+}
+
+/// The index is built anew for these commits, so the mark that the agent's own
+/// index has never applied to them. (`live_commits` has the other case.)
+#[test]
+fn a_file_marked_as_assume_unchanged_is_committed() {
+    let sandbox = sandbox("engine::leftovers::a_file_marked_as_assume_unchanged_is_committed");
+    let repo = base(&sandbox);
+    repo.git(&["update-index", "--assume-unchanged", "b.txt"]);
+    repo.write("b.txt", "edited");
+    commit(&sandbox, repo.path());
+    assert_eq!(show(&sandbox, &repo, "b.txt"), "edited");
     sandbox.finish();
 }
 

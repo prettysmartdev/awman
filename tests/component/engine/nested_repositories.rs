@@ -166,6 +166,33 @@ fn queries_neither_run_nor_report_anything_inside_a_nested_repository() {
     sandbox.finish();
 }
 
+/// The comparison of an orphaned directory with a commit stops at a submodule
+/// that has files. A name that is no UTF-8 gets past that check.
+#[cfg(target_os = "linux")]
+#[test]
+fn comparing_an_orphaned_directory_runs_nothing_inside_a_submodule() {
+    use std::os::unix::ffi::OsStrExt;
+    let sandbox = sandbox(
+        "engine::nested_repositories::comparing_an_orphaned_directory_runs_nothing_inside_a_submodule",
+    );
+    let w = World::new(&sandbox);
+    w.edit_inside();
+    let odd = w.path().join(std::ffi::OsStr::from_bytes(b"nest\xff"));
+    std::fs::rename(w.nest.path(), odd).unwrap();
+    w.top.git(&["add", "-A"]);
+    w.top.git(&["commit", "-q", "-m", "another name"]);
+    let _ = std::fs::remove_file(&w.marker);
+    engine(&sandbox)
+        .work_beyond_commit(w.path(), &w.top.head(), w.path())
+        .unwrap();
+    assert!(!w.filter_ran());
+
+    // Control: plain Git does run the filter here.
+    w.top.git(&["status", "--porcelain"]);
+    assert!(w.filter_ran());
+    sandbox.finish();
+}
+
 #[test]
 fn a_submodule_at_another_commit_is_still_reported() {
     let sandbox =

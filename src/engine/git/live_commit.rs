@@ -14,7 +14,8 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use super::file_list::{nul_separated, parents, plain, split_entry, write_copy};
-use super::file_list::{FileList, LeftOut, Updated};
+use super::file_list::{FileList, LeftOut, LeftOutKind, Updated};
+use super::nested::{display, summary};
 use super::remote_push::{left_out_warning, publish_error};
 use super::transport::TransportGuard;
 use super::{host_command, log_git_output, path_from_git_bytes, GitEngine, GitFrontend};
@@ -45,17 +46,21 @@ pub(super) struct Commit<'a> {
 
 pub(super) enum CommitResult {
     Committed,
-    Nothing,
+    /// With `warned`, something was left out, and the warnings named it.
+    Nothing {
+        warned: bool,
+    },
     /// `git commit` refused, and its output was reported.
     Failed(Output),
 }
 
 impl CommitResult {
-    /// The error of the callers for which nothing to commit is one, too.
+    /// The error of the callers for which nothing to commit is one, too, but
+    /// not when what they saw as a change was left out with a warning.
     pub(super) fn into_result(self) -> Result<()> {
         let reason = match &self {
-            Self::Committed => return Ok(()),
-            Self::Nothing => "nothing to commit".into(),
+            Self::Committed | Self::Nothing { warned: true } => return Ok(()),
+            Self::Nothing { warned: false } => "nothing to commit".into(),
             Self::Failed(output) => String::from_utf8_lossy(&output.stderr),
         };
         Err(EngineError::Git(format!(
@@ -106,7 +111,9 @@ impl GitEngine {
         if updated.changed {
             pending.commit().map_err(index_error)?;
         }
-        info(sink, format!("staged {}", paths.join(", ")));
+        if updated.changed {
+            info(sink, format!("staged {}", paths.join(", ")));
+        }
         Ok(())
     }
 
@@ -131,7 +138,8 @@ impl GitEngine {
             if updated.changed {
                 pending.commit().map_err(index_error)?;
             }
-            return Ok(CommitResult::Nothing);
+            let warned = !updated.left_out.is_empty();
+            return Ok(CommitResult::Nothing { warned });
         }
         checkout.copy_resolved_files()?;
         checkout.keep_autostash(sink)?;
@@ -367,10 +375,22 @@ impl<'a> Checkout<'a> {
 }
 
 fn warn_left_out(items: &[LeftOut], sink: &mut dyn GitFrontend) {
-    for item in items {
+    let (outside, others): (Vec<_>, Vec<_>) = items
+        .iter()
+        .partition(|item| item.kind == LeftOutKind::OutsideSparse);
+    let mut texts: Vec<_> = others.into_iter().map(left_out_warning).collect();
+    if !outside.is_empty() {
+        let paths: Vec<_> = outside.iter().map(|item| display(&item.path)).collect();
+        texts.push(format!(
+            "not in this commit, because they are outside the sparse checkout (they stay in the \
+             workspace; `git add --sparse` stages them): {}",
+            summary(&paths)
+        ));
+    }
+    for text in texts {
         sink.write_message(UserMessage {
             level: MessageLevel::Warning,
-            text: left_out_warning(item),
+            text,
         });
     }
 }
