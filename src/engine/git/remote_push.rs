@@ -84,7 +84,7 @@ pub struct RemotePushGit {
     private: tempfile::TempDir,
     private_identity: Option<crate::data::mount_authority::SourceIdentity>,
     preserve_private: std::sync::atomic::AtomicBool,
-    repo: PathBuf,
+    pub(super) repo: PathBuf,
     original: Option<(PathBuf, PathBuf)>,
     transport: HostGitTransport,
     remote: SafeRemote,
@@ -582,7 +582,11 @@ impl RemotePushGit {
                 .unwrap_or_else(|| TransportGuard::new(tokio_util::sync::CancellationToken::new())),
         )
     }
-    fn command_guarded(&self, transport: bool, guard: &TransportGuard) -> Result<Command> {
+    pub(super) fn command_guarded(
+        &self,
+        transport: bool,
+        guard: &TransportGuard,
+    ) -> Result<Command> {
         const PUSH_SETTINGS: [&str; 4] = [
             "-c",
             "push.followTags=false",
@@ -673,8 +677,8 @@ impl RemotePushGit {
         Ok(output)
     }
 
-    /// One `ls-remote` or `push` through the shared transport runner.
-    fn run_transport(
+    /// One `ls-remote`, `fetch` or `push` through the shared transport runner.
+    pub(super) fn run_transport(
         &self,
         args: &[&str],
         sink: &mut dyn GitFrontend,
@@ -682,6 +686,7 @@ impl RemotePushGit {
     ) -> Result<Output> {
         let op = match args.first().copied() {
             Some("ls-remote") => GitTransportOp::LsRemote,
+            Some("fetch") => GitTransportOp::Fetch,
             Some("push") => GitTransportOp::Push,
             _ => {
                 return Err(EngineError::Git(
@@ -956,7 +961,7 @@ impl RemotePushGit {
         Ok(())
     }
 
-    fn save_commit(&self) -> Result<()> {
+    pub(super) fn save_commit(&self) -> Result<()> {
         // Copy inert commit objects/index back even if the subsequent push fails.
         // The original metadata is never used as a Git execution context.
         let metadata = self.repo.join(".git");
@@ -1008,11 +1013,12 @@ impl RemotePushGit {
             {
                 return Err(EngineError::Git("unsafe HEAD ref".into()));
             }
-            // Branch refs go through Git's own `<ref>.lock` and a rename.
-            copy_regular(
-                &self.private.path().join(reference),
-                &common.join(reference),
-            )?;
+            // Branch refs go through Git's own `<ref>.lock` and a rename. A ref
+            // that is still packed has not moved since the private copy.
+            let source = self.private.path().join(reference);
+            if source.try_exists().map_err(io)? {
+                copy_regular(&source, &common.join(reference))?;
+            }
         }
         index
             .commit()

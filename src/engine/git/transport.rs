@@ -1,6 +1,6 @@
 //! One host transport path for push sessions and pulled leases.
 use std::collections::BTreeMap;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -395,12 +395,29 @@ impl TransportGuard {
     /// Local Git and config probes share cancellation and the attempt budget.
     /// Capture to files so a full pipe cannot prevent process termination.
     pub(super) fn output(&self, command: &mut Command) -> Result<Output> {
+        self.output_with_input(command, None)
+    }
+    pub(super) fn output_with_input(
+        &self,
+        command: &mut Command,
+        input: Option<&[u8]>,
+    ) -> Result<Output> {
         self.check()?;
         let io = |e| EngineError::Git(format!("local Git process: {e}"));
+        let stdin = match input {
+            None => Stdio::null(),
+            Some(bytes) => {
+                let mut file = tempfile::tempfile().map_err(io)?;
+                file.write_all(bytes)
+                    .and_then(|_| file.rewind())
+                    .map_err(io)?;
+                file.into()
+            }
+        };
         let mut stdout = tempfile::tempfile().map_err(io)?;
         let mut stderr = tempfile::tempfile().map_err(io)?;
         command
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(stdout.try_clone().map_err(io)?)
             .stderr(stderr.try_clone().map_err(io)?);
         #[cfg(unix)]
@@ -563,11 +580,22 @@ impl GitEngine {
         sink: &mut dyn GitFrontend,
         guard: &TransportGuard,
     ) -> Result<BTreeMap<String, String>> {
+        self.ls_remote_matching(url, &["--heads", "--tags"], &[], transport, sink, guard)
+    }
+    pub(super) fn ls_remote_matching(
+        &self,
+        url: &str,
+        options: &[&str],
+        patterns: &[&str],
+        transport: &HostGitTransport,
+        sink: &mut dyn GitFrontend,
+        guard: &TransportGuard,
+    ) -> Result<BTreeMap<String, String>> {
         transport.check_url(url)?;
         let scratch = tempfile::tempdir().map_err(|e| EngineError::Git(e.to_string()))?;
         let output = transport.run(
             transport.command_guarded(self.env(), scratch.path(), "origin", guard)?,
-            &["ls-remote", "--heads", "--tags", "--", url],
+            &[&["ls-remote"], options, &["--", url], patterns].concat(),
             GitTransportOp::LsRemote,
             &SafeRemote::from_url(url),
             sink,
