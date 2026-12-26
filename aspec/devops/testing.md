@@ -686,3 +686,12 @@ process output in a distinct directory under `target/coverage-records`, named
 by `records_dir` in `coverage-run.json`. The hosted artifact keeps these alongside
 fresh JUnit even when coverage fails. Records from concurrent or earlier local
 invocations are preserved separately; they do not satisfy the current invocation.
+
+When coverage receives an explicit Docker endpoint grant, it allocates the same
+unarmed, CLI-pinned ownership reservation used by native kits before running the
+workspace. The artifact test must still prove the reserved names are absent,
+arm the reservation and audit its actual resources. Coverage reconciles only
+those reserved resources afterward; leaked objects or unverifiable cleanup fail
+the invocation and retain its private root for recovery. The invocation record
+includes the reconciliation error and retained root. No reservation is allocated
+without that endpoint grant, and no missing native capability becomes a pass.

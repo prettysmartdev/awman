@@ -1049,6 +1049,7 @@ struct RuntimeService {
     cli: PathBuf,
     runtime: &'static str,
     engine: Option<String>,
+    private_home: Option<PathBuf>,
 }
 fn runtime_cli(name: &str) -> Result<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -1071,6 +1072,7 @@ impl RuntimeService {
         let service = Self {
             cli,
             runtime,
+            private_home: None,
             engine: (runtime == "docker").then(|| {
                 std::env::var("DOCKER_HOST")
                     .unwrap_or_else(|_| "unix:///var/run/docker.sock".into())
@@ -1112,9 +1114,23 @@ impl Service for RuntimeService {
             "DOCKER_TLS_VERIFY",
             "DOCKER_CERT_PATH",
         ] {
+            if self.private_home.is_some()
+                && [
+                    "HOME",
+                    "XDG_RUNTIME_DIR",
+                    "DOCKER_TLS_VERIFY",
+                    "DOCKER_CERT_PATH",
+                ]
+                .contains(&name)
+            {
+                continue;
+            }
             if let Some(value) = std::env::var_os(name) {
                 c.env(name, value);
             }
+        }
+        if let Some(home) = &self.private_home {
+            c.env("HOME", home).env("USERPROFILE", home);
         }
         if let Some(engine) = &self.engine {
             c.env("DOCKER_HOST", engine);
@@ -1187,6 +1203,97 @@ fn reserve_runtime(
     }
     .write(out)
 }
+/// The same owned reservation used by native kits, for the Docker artifact
+/// case selected by full coverage. This allocates names, not a passing result:
+/// the test must prove absence, arm the reservation and audit actual resources.
+pub(super) struct CoverageRuntime {
+    service: RuntimeService,
+    out: PathBuf,
+    tmproot: PathBuf,
+    retention: super::isolation::RootRetention,
+    reconciled: bool,
+}
+impl CoverageRuntime {
+    pub(super) fn prepare(
+        out: &Path,
+        tmproot: &Path,
+        resources: Option<&str>,
+        private_home: &Path,
+        retention: super::isolation::RootRetention,
+    ) -> Result<Option<Self>> {
+        let grants: BTreeMap<_, _> = resources
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.split_once('=').unwrap_or((s, "")))
+            .map(|(key, value)| (key.trim(), value.trim()))
+            .collect();
+        let Some(engine) = grants.get("docker") else {
+            return Ok(None);
+        };
+        ensure!(
+            !engine.is_empty() && !engine.contains(['\n', '\r']),
+            "coverage Docker grant must name its endpoint"
+        );
+        let service = RuntimeService {
+            cli: runtime_cli("docker")?,
+            runtime: "docker",
+            engine: Some((*engine).into()),
+            private_home: Some(private_home.into()),
+        };
+        service.identity()?;
+        // Matches the existing 45-minute coverage job budget. It is a
+        // reservation lifetime through compilation, not a test timeout change.
+        reserve_runtime(out, tmproot, &service, 45 * 60)?;
+        Ok(Some(Self {
+            service,
+            out: out.into(),
+            tmproot: tmproot.into(),
+            retention,
+            reconciled: false,
+        }))
+    }
+    pub(super) fn finish(&mut self) -> Result<()> {
+        let cli = runtime_cli("docker");
+        self.finish_with_cli(cli)
+    }
+    fn finish_with_cli(&mut self, cli: Result<PathBuf>) -> Result<()> {
+        self.reconciled = true;
+        let result = (|| {
+            let mut service = validate_reserved_runtime_service(
+                crate::manifest::release_policy::DOCKER_NATIVE,
+                &self.out,
+                &self.tmproot,
+                &cli?,
+            )?;
+            service.private_home = self.service.private_home.clone();
+            ensure!(
+                service.engine == self.service.engine,
+                "reserved Docker endpoint changed"
+            );
+            let leaked = reconcile_runtime(&self.out, &self.tmproot, &service)?;
+            ensure!(!leaked, "coverage runtime objects leaked and were removed");
+            Ok(())
+        })();
+        if result.is_err() {
+            self.retention.preserve();
+        }
+        result
+    }
+}
+impl Drop for CoverageRuntime {
+    fn drop(&mut self) {
+        if !self.reconciled {
+            if let Err(error) = self.finish() {
+                eprintln!(
+                    "coverage runtime reconciliation failed; private root retained: {error:#}"
+                );
+            }
+        }
+    }
+}
+
 fn reconcile_runtime(out: &Path, tmproot: &Path, cli: &RuntimeService) -> Result<bool> {
     let r = runtime_owned::Reservation::read(out, tmproot)?;
     ensure!(
@@ -1228,6 +1335,7 @@ fn validate_reserved_runtime_service(
         cli: cli.canonicalize()?,
         runtime: expected,
         engine: r.engine,
+        private_home: None,
     })
 }
 
@@ -1274,6 +1382,79 @@ pub(super) fn reconcile(args: &[String]) -> Result<ExitCode> {
 mod runtime_tests {
     use super::*;
     use awman_test_support::{TestCase, TestSandbox};
+    #[test]
+    fn coverage_without_a_named_docker_grant_never_allocates_a_reservation() {
+        let s = TestSandbox::for_test(TestCase::component(
+            "test::kit::runtime_tests::coverage_without_a_named_docker_grant_never_allocates_a_reservation",
+        ));
+        for grants in [None, Some("offline,network=loopback")] {
+            let runtime = CoverageRuntime::prepare(
+                &s.work(),
+                &s.tmp(),
+                grants,
+                &s.home(),
+                super::super::isolation::RootRetention::default(),
+            )
+            .unwrap();
+            assert!(runtime.is_none());
+            assert!(!s.work().join("runtime-owned.json").exists());
+        }
+        assert!(CoverageRuntime::prepare(
+            &s.work(),
+            &s.tmp(),
+            Some("docker="),
+            &s.home(),
+            super::super::isolation::RootRetention::default(),
+        )
+        .is_err());
+        s.finish();
+    }
+
+    #[test]
+    fn changed_coverage_runtime_cli_fails_and_retains_the_private_root() {
+        let s = TestSandbox::for_test(TestCase::component(
+            "test::kit::runtime_tests::changed_coverage_runtime_cli_fails_and_retains_the_private_root",
+        ));
+        let isolation = super::super::isolation::Run::for_roots(
+            s.home(),
+            None,
+            &super::super::temp_root::short_parent(),
+        )
+        .unwrap();
+        let root = isolation.root_path().to_owned();
+        let tmproot = isolation.temp_root();
+        let retention = isolation.retention();
+        let cli = s.work().join("reserved-cli");
+        std::fs::write(&cli, "original private CLI").unwrap();
+        let service = RuntimeService {
+            cli: cli.canonicalize().unwrap(),
+            runtime: "docker",
+            engine: Some("unix:///private-test/docker.sock".into()),
+            private_home: Some(isolation.private_home()),
+        };
+        reserve_runtime(&s.work(), &tmproot, &service, 60).unwrap();
+        let mut runtime = CoverageRuntime {
+            service,
+            out: s.work(),
+            tmproot,
+            retention: retention.clone(),
+            reconciled: false,
+        };
+        std::fs::write(&cli, "substituted CLI must never run").unwrap();
+        let error = runtime
+            .finish_with_cli(Ok(cli.canonicalize().unwrap()))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("changed"), "{error:#}");
+        assert!(retention.is_preserved());
+        isolation.finish().unwrap();
+        assert!(root.is_dir());
+        assert!(s.work().join("runtime-owned.json").is_file());
+        assert!(!s.work().join("runtime-reconcile.json").exists());
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+        s.finish();
+    }
+
     #[test]
     fn runtime_contracts_grant_only_their_service_and_cleanup_overrides_blocking() {
         use crate::manifest::release_policy::{APPLE_NATIVE, DOCKER_NATIVE};

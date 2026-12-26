@@ -70,6 +70,22 @@ fn coverage(root: &Path) -> Result<ExitCode> {
     ]);
     isolation.apply(&mut command);
     command.env(&manifest.test_env["evidence"], &records);
+    let resources = std::env::var_os(&manifest.test_env["host_resources"])
+        .map(|value| {
+            value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("host resource grants must be UTF-8"))
+        })
+        .transpose()?;
+    let retention = isolation.retention();
+    let run_root = isolation.root_path().to_owned();
+    let mut runtime = kit::CoverageRuntime::prepare(
+        &records,
+        &isolation.temp_root(),
+        resources.as_deref(),
+        &isolation.private_home(),
+        retention.clone(),
+    )?;
     let profiles = root.join("target/llvm-cov-target");
     std::fs::create_dir_all(&profiles)?;
     let profile = profiles.canonicalize()?.join("%m-%p.profraw");
@@ -86,16 +102,22 @@ fn coverage(root: &Path) -> Result<ExitCode> {
         }
     }
     let result = command.status();
+    let runtime_reconciled = runtime
+        .as_mut()
+        .map_or(Ok(()), kit::CoverageRuntime::finish);
+    let retained_root = retention.is_preserved().then_some(run_root);
     let swept = isolation.finish();
     let junit_error = std::fs::copy(&junit, &retained_junit)
         .err()
         .map(|error| error.to_string());
-    let status = result?;
     let record = serde_json::json!({
         "schema": 1, "kind": "coverage-invocation",
         "source": crate::evidence::actions::source(root)?,
         "command": ["cargo", "llvm-cov", "nextest", "--workspace", "--locked", "--no-report"],
-        "command_exit": status.code(),
+        "command_exit": result.as_ref().ok().and_then(|status| status.code()),
+        "command_error": result.as_ref().err().map(|error| error.to_string()),
+        "runtime_reconcile_error": runtime_reconciled.as_ref().err().map(|error| format!("{error:#}")),
+        "retained_run_root": retained_root,
         "profile_pattern": profile,
         "records_dir": records,
         "isolation_error": swept.as_ref().err().map(|error| format!("{error:#}")),
@@ -106,7 +128,9 @@ fn coverage(root: &Path) -> Result<ExitCode> {
         root.join("target/coverage-run.json"),
         serde_json::to_vec_pretty(&record)?,
     )?;
+    let status = result?;
     swept?;
+    runtime_reconciled?;
     ensure!(
         junit_error.is_none(),
         "coverage JUnit unavailable: {junit_error:?}"

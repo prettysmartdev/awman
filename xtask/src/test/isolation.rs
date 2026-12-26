@@ -4,6 +4,10 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 type Snapshot = BTreeMap<PathBuf, (u64, Option<std::time::SystemTime>)>;
@@ -76,6 +80,19 @@ fn inherited_input(name: &str) -> bool {
         || name.starts_with("LLVM_")
 }
 
+/// A runtime fixture can retain its private root when reconciliation fails.
+/// The root remains private and its host processes are still swept.
+#[derive(Clone, Default)]
+pub(super) struct RootRetention(Arc<AtomicBool>);
+impl RootRetention {
+    pub(super) fn preserve(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+    pub(super) fn is_preserved(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 pub struct Run {
     root: tempfile::TempDir,
     home: PathBuf,
@@ -83,9 +100,11 @@ pub struct Run {
     /// `finish` ran its leak sweep; otherwise dropping the run sweeps, so an
     /// early error or timeout never removes the roots under live processes.
     swept: bool,
+    retention: RootRetention,
 }
 impl Drop for Run {
     fn drop(&mut self) {
+        self.root.disable_cleanup(self.retention.is_preserved());
         if !self.swept {
             cleanup_owned_processes(self.root.path());
         }
@@ -129,7 +148,20 @@ impl Run {
             home,
             before,
             swept: false,
+            retention: RootRetention::default(),
         })
+    }
+    pub(super) fn retention(&self) -> RootRetention {
+        self.retention.clone()
+    }
+    pub(super) fn root_path(&self) -> &Path {
+        self.root.path()
+    }
+    pub(super) fn private_home(&self) -> PathBuf {
+        self.root.path().join("home")
+    }
+    pub(super) fn temp_root(&self) -> PathBuf {
+        self.root.path().join("tmp")
     }
     pub fn apply(&self, cmd: &mut Command) {
         let tool_path = cmd
@@ -198,7 +230,12 @@ impl Run {
             leaks.is_empty(),
             "run-owned processes survived their test deadline and were killed: {leaks:?}"
         );
-        std::fs::remove_dir_all(self.root.path()).context("remove run-owned test directories")
+        if self.retention.is_preserved() {
+            self.root.disable_cleanup(true);
+            Ok(())
+        } else {
+            std::fs::remove_dir_all(self.root.path()).context("remove run-owned test directories")
+        }
     }
 }
 
