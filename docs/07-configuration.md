@@ -1243,7 +1243,7 @@ Three keys set the time budgets for [`--automation`](03-agent-sessions.md#automa
 | Key | Default | Meaning |
 |---|---|---|
 | `agents.automation.startupTimeout` | `120s` | How long an automation launch may take to become ready for its task. Distinct from the first-output grace period used by ordinary launches |
-| `agents.automation.cancelTimeout` | `15s` | Total time allowed to stop an owned agent after a cancellation is accepted: a graceful interrupt first, then a forced stop of only that agent's own resources. The default leaves room for Docker's 10-second stop grace period |
+| `agents.automation.cancelTimeout` | `20s` | Total time allowed to stop an owned agent after a cancellation is accepted: a graceful interrupt first, then a forced stop of only that agent's own resources. The default leaves room for Docker's 10-second stop grace period |
 | `agents.automation.outputDrainTimeout` | `5s` | How long to collect remaining output after the agent exits; it may not exceed the cancel timeout |
 
 Values must be between `1s` and `1h`. There are no timeout command-line flags; use `--set`, for example `awman exec prompt --settings-profile ci --automation --set agents.automation.startupTimeout=300s "…"`, or the derived variables such as `AWMAN_AGENTS_AUTOMATION_STARTUP_TIMEOUT=300s`. The keys can be set without enabling automation. Profile-backed launches without `--automation` use the same cancel and drain budgets when closing a profile, and do not gain automation's startup and admission requirements. Normal turns have no fixed duration limit.
@@ -1441,7 +1441,7 @@ the obsolete entries are dropped the next time awman writes the global config.
 | `agents.hostSettings.overrides.*.maxEntries` | int 1..1000000 | `null` | repo | no | no | `AWMAN_AGENTS_HOST_SETTINGS_OVERRIDES_<NAME>_MAX_ENTRIES` | Entry limit for the named agent's settings copy. |
 | `agents.hostSettings.overrides.*.exclude` | list<string> | `[]` | repo | no | no | `AWMAN_AGENTS_HOST_SETTINGS_OVERRIDES_<NAME>_EXCLUDE` | HOME-relative files or folders of the named agent's settings that are not copied. |
 | `agents.automation.startupTimeout` | duration | `"120s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_STARTUP_TIMEOUT` | How long an automation launch may take to become ready for a task (1s to 1h). |
-| `agents.automation.cancelTimeout` | duration | `"15s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_CANCEL_TIMEOUT` | Total time to stop an owned agent after cancellation is accepted (1s to 1h). |
+| `agents.automation.cancelTimeout` | duration | `"20s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_CANCEL_TIMEOUT` | Total time to stop an owned agent after cancellation is accepted (1s to 1h). |
 | `agents.automation.outputDrainTimeout` | duration | `"5s"` | task | no | no | `AWMAN_AGENTS_AUTOMATION_OUTPUT_DRAIN_TIMEOUT` | How long to collect remaining output after an agent exits; at most the cancel timeout. |
 | `runtime.kind` | enum `docker\|apple\|builtin` | `"docker"` | global | no | no | `AWMAN_RUNTIME_KIND` | Agent runtime; `builtin` is experimental. |
 | `runtime.baseImage` | string | `null` | repo | no | no | `AWMAN_RUNTIME_BASE_IMAGE` | Base image tag for setup and teardown containers. |

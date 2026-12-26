@@ -1736,7 +1736,7 @@ until `agents.automation.startupTimeout`.
   `--agent-session`), never an automatic replay. Profile export and cleanup are confirmed
   separately: an unconfirmed or abandoned cleanup is not upgraded to success on restart.
 - **Timeouts.** `agents.automation.startupTimeout` (default `120s`),
-  `cancelTimeout` (`15s`) and `outputDrainTimeout` (`5s`, at most the cancel
+  `cancelTimeout` (`20s`) and `outputDrainTimeout` (`5s`, at most the cancel
   timeout) are set through [configuration](07-configuration.md#automation-timeouts)
   or `--set`; there are no timeout flags. Ordinary turns have no time limit.
 - **Inactivity is advisory.** `agents.stuckTimeout` only reports a quiet agent as stuck
