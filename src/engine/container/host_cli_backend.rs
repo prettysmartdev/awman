@@ -472,6 +472,30 @@ pub(super) fn cli_remove(
     Ok(())
 }
 
+/// `inspect` one container. A refusal for a container the runtime no longer
+/// lists is `AgentNotFound`: it was removed since the caller listed it. Any
+/// other refusal, and a runtime that cannot be asked, stays an error.
+pub(super) fn cli_inspect(
+    cli: &ContainerCli,
+    format: &[&str],
+    id: &str,
+) -> Result<std::process::Output, EngineError> {
+    let out = crate::engine::host_cli::bounded_output(
+        cli.command().arg("inspect").args(format).arg(id),
+        cli.bin,
+        crate::engine::host_cli::CLI_TIMEOUT,
+    )?;
+    if out.status.success() {
+        return Ok(out);
+    }
+    if !(cli.exists)(cli, id)? {
+        return Err(EngineError::AgentNotFound { id: id.into() });
+    }
+    Err(EngineError::Container(
+        "resource identity inspection failed".into(),
+    ))
+}
+
 /// How long a refused stop or removal waits for the container to leave the
 /// runtime's listing before it is reported as still there.
 const REMOVAL_SETTLE: Duration = Duration::from_secs(2);

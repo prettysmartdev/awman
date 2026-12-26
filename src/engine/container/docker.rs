@@ -431,18 +431,7 @@ impl ContainerBackend for DockerBackend {
         key: &str,
     ) -> Result<Option<String>, EngineError> {
         let format = format!("{{{{index .Config.Labels \"{key}\"}}}}");
-        let cli = self.cli();
-        let out = crate::engine::host_cli::checked_output(
-            cli.command()
-                .args(["inspect", "--format", &format, &handle.id]),
-            cli.bin,
-            crate::engine::host_cli::CLI_TIMEOUT,
-        )?;
-        if !out.status.success() {
-            return Err(EngineError::Container(
-                "resource identity inspection failed".into(),
-            ));
-        }
+        let out = host_cli_backend::cli_inspect(&self.cli(), &["--format", &format], &handle.id)?;
         let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         Ok((!value.is_empty() && value != "<no value>").then_some(value))
     }

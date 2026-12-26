@@ -641,8 +641,19 @@ async fn reconcile_inner(
         let resources = running.iter().chain(stopped.iter()).collect::<Vec<_>>();
         let mut found = None;
         let mut same_name_without_label = false;
+        // A resource that vanished after its listing is skipped: another
+        // execution's container, removed on exit, says nothing about this one.
+        let label_of = |handle: &crate::engine::agent_runtime::AgentHandle| match runtime
+            .resource_label(handle, EXECUTION_LABEL)
+        {
+            Ok(label) => Ok(Some(label)),
+            Err(EngineError::AgentNotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        };
         for handle in &resources {
-            let label = runtime.resource_label(handle, EXECUTION_LABEL)?;
+            let Some(label) = label_of(handle)? else {
+                continue;
+            };
             if label.as_deref() == Some(owner_probe.execution_id.as_str()) {
                 if found.is_some() {
                     return Ok(false);
@@ -665,17 +676,19 @@ async fn reconcile_inner(
             // both generation and execution ownership before deleting anything.
             let running_now = runtime.list_running_all()?;
             let stopped_now = runtime.list_stopped()?;
-            if let Some(current) = running_now
+            let listed = running_now
                 .iter()
                 .chain(stopped_now.iter())
-                .find(|h| h.id == handle.id)
-            {
+                .find(|h| h.id == handle.id);
+            let current = match listed {
+                Some(listed) => label_of(listed)?.map(|label| (listed, label)),
+                None => None,
+            };
+            if let Some((current, label)) = current {
                 if current.started_at != handle.started_at || current.name != handle.name {
                     return Ok(false);
                 }
-                if runtime.resource_label(current, EXECUTION_LABEL)?.as_deref()
-                    != Some(owner_probe.execution_id.as_str())
-                {
+                if label.as_deref() != Some(owner_probe.execution_id.as_str()) {
                     return Ok(false);
                 }
                 if let Some(error) = stop_error {
@@ -691,7 +704,9 @@ async fn reconcile_inner(
                 let remaining_running = runtime.list_running_all()?;
                 let remaining_stopped = runtime.list_stopped()?;
                 for remaining in remaining_running.iter().chain(remaining_stopped.iter()) {
-                    let label = runtime.resource_label(remaining, EXECUTION_LABEL)?;
+                    let Some(label) = label_of(remaining)? else {
+                        continue;
+                    };
                     if label.as_deref() == Some(owner_probe.execution_id.as_str())
                         || (remaining.name == owner_probe.resource_name && label.is_none())
                     {
@@ -703,7 +718,9 @@ async fn reconcile_inner(
                 // Absence of the old id alone is insufficient if ownership
                 // moved to another resource while stop was in progress.
                 for remaining in running_now.iter().chain(stopped_now.iter()) {
-                    let label = runtime.resource_label(remaining, EXECUTION_LABEL)?;
+                    let Some(label) = label_of(remaining)? else {
+                        continue;
+                    };
                     if label.as_deref() == Some(owner_probe.execution_id.as_str())
                         || (remaining.name == owner_probe.resource_name && label.is_none())
                     {

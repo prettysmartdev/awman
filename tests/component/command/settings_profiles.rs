@@ -23,6 +23,8 @@ struct Resources {
     label: Option<String>,
     running: bool,
     unavailable: bool,
+    /// Still listed, but gone by the time it is inspected.
+    vanished: bool,
     stops: usize,
     removes: usize,
     stop_uncertain: bool,
@@ -102,8 +104,12 @@ impl AgentRuntimeEngine for Runtime {
     fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
         self.list_running_all()
     }
-    fn resource_label(&self, _: &AgentHandle, _: &str) -> Result<Option<String>, EngineError> {
-        Ok(self.resources.lock().unwrap().label.clone())
+    fn resource_label(&self, h: &AgentHandle, _: &str) -> Result<Option<String>, EngineError> {
+        let r = self.resources.lock().unwrap();
+        if r.vanished {
+            return Err(EngineError::AgentNotFound { id: h.id.clone() });
+        }
+        Ok(r.label.clone())
     }
     fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
         let mut r = self.resources.lock().unwrap();
@@ -593,6 +599,45 @@ async fn runtime_listing_miss_keeps_profile_closing() {
     .unwrap();
     assert_eq!(m.state, ProfileState::Closing);
     assert_eq!(m.cleanup.unwrap().reason, CleanupReason::LivenessUnknown);
+    assert_eq!(runtime.resources.lock().unwrap().stops, 0);
+}
+
+/// Another execution's container, removed between the listing and its
+/// inspect, says nothing about this execution: the finished run still closes.
+#[tokio::test]
+#[cfg(unix)] // settings profiles are unix-only
+async fn a_resource_that_vanishes_after_its_listing_does_not_fail_the_close() {
+    let s = TestSandbox::new();
+    let session = session(&s);
+    let runtime = Runtime::new();
+    let p = start(&session, "review", runtime.clone()).await;
+    {
+        let mut r = runtime.resources.lock().unwrap();
+        r.handle = Some(AgentHandle {
+            id: "another-agent".into(),
+            name: "another-agent".into(),
+            image_tag: "test".into(),
+            started_at: chrono::Utc::now(),
+        });
+        r.vanished = true;
+    }
+    drop(p);
+    let lease = layout(&session, "review")
+        .try_lock(Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    let spec = first_party("claude").unwrap().profile_state.unwrap();
+    let m = reconcile(
+        &lease,
+        lease.read_manifest().unwrap().unwrap(),
+        ReconcileMode::StopOwned,
+        runtime.clone(),
+        &spec,
+        TurnStateAtExit::Unknown,
+    )
+    .await
+    .unwrap();
+    assert_eq!(m.state, ProfileState::Inactive, "{:?}", m.cleanup);
     assert_eq!(runtime.resources.lock().unwrap().stops, 0);
 }
 

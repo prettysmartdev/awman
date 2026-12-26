@@ -553,17 +553,7 @@ impl ContainerBackend for AppleBackend {
         handle: &AgentHandle,
         key: &str,
     ) -> Result<Option<String>, EngineError> {
-        let cli = self.cli();
-        let out = crate::engine::host_cli::checked_output(
-            cli.command().args(["inspect", &handle.id]),
-            cli.bin,
-            crate::engine::host_cli::CLI_TIMEOUT,
-        )?;
-        if !out.status.success() {
-            return Err(EngineError::Container(
-                "resource identity inspection failed".into(),
-            ));
-        }
+        let out = host_cli_backend::cli_inspect(&self.cli(), &[], &handle.id)?;
         let value: serde_json::Value = serde_json::from_slice(&out.stdout)
             .map_err(|e| EngineError::Container(e.to_string()))?;
         let row = value.as_array().and_then(|v| v.first()).unwrap_or(&value);
