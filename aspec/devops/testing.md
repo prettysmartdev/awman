@@ -52,8 +52,12 @@ matching CI platform (see [cicd.md](cicd.md)).
 
 The scheduled coverage job prepares the hosted Linux Docker engine, loopback
 registry and SSH transport, grants public-network and enforced-offline tests,
-and supplies a digest-verified release-profile builtin executable built from
-that run's source. These grants do not provide Apple Containers or a native
+fetches the pinned artifact-tier guest fixtures and predecessor, and supplies a
+digest-verified release-profile builtin executable built from that run's source.
+It also prepares the same owned TLS/authenticated read-only registry as the
+private-registry soak, merges its disposable credential/CA grants into the
+coverage invocation, and always removes only its owned registry and credentials.
+These grants do not provide Apple Containers or a native
 hypervisor. The full workspace remains selected and unavailable native
 capabilities remain nonpassing; a hosted coverage result cannot substitute for
 an approved native host.

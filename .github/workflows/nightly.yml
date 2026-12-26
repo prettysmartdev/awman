@@ -275,7 +275,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends openssh-server
-          cargo xtask fixtures fetch --tier boundary
+          cargo xtask fixtures fetch --tier artifact
           bash tools/msb-payloads/fetch.sh x86_64-unknown-linux-gnu
           cargo build --locked --release -p awman-cli --bin awman --features builtin-runtime
           echo "AWMAN_TEST_ARTIFACT=$PWD/target/release/awman" >> "$GITHUB_ENV"
@@ -286,10 +286,18 @@ jobs:
           cargo xtask test install-runner
           cargo xtask ci install-tool cargo-llvm-cov
           echo "$PWD/target/xtask-tools" >> "$GITHUB_PATH"
+      - name: Prepare the owned authenticated registry
+        run: bash ci/private-registry.sh prepare
       - name: Measure
         env:
           AWMAN_TEST_HOST_RESOURCES: docker=unix:///var/run/docker.sock,local-registry=127.0.0.1:5000,git-transports,public-network,offline
-        run: cargo xtask test coverage
+        run: |
+          : "${AWMAN_PRIVATE_REGISTRY_RESOURCES:?private registry setup did not record resources}"
+          export AWMAN_TEST_HOST_RESOURCES="$AWMAN_TEST_HOST_RESOURCES,$AWMAN_PRIVATE_REGISTRY_RESOURCES"
+          cargo xtask test coverage
+      - name: Remove the owned private registry and disposable credentials
+        if: ${{ always() }}
+        run: bash ci/private-registry.sh cleanup
       - name: Report per layer
         run: |
           layers="data engine command frontend"
