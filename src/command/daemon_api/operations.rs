@@ -392,8 +392,9 @@ impl Operation {
         ) || self.pull()
             || self.owner_local_automation()
     }
-    /// WI 0070: owner-local automation records. A network caller gets 403
-    /// (a known owner-only operation), not a disguised 404.
+    /// WI 0070: owner-local automation records, and workspace snapshots. A
+    /// network caller gets 403 (a known owner-only operation), not a disguised
+    /// 404.
     pub fn owner_local_automation(self) -> bool {
         matches!(
             self,
@@ -401,6 +402,7 @@ impl Operation {
                 | Self::WorkerCommandsTurns
                 | Self::WorkerCommandsCredentialsUpdate
                 | Self::WorkerCommandsCredentialsGet
+                | Self::WorkerSnapshotsRelease
         )
     }
     /// The pull routes (WI 0143) remain owner-socket only.

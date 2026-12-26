@@ -149,13 +149,15 @@ impl<'a> World<'a> {
         epoch: u64,
         keep: Option<&SnapshotId>,
     ) -> Result<Vec<SnapshotId>, EngineError> {
-        self.method().remove_older(
+        let done = self.method().remove_older(
             &key(),
             epoch,
             keep,
             &mut RecordingMessageSink::new(),
             &guard(),
-        )
+        )?;
+        assert_eq!(done.failed, []);
+        Ok(done.removed)
     }
 
     /// Another machine: a fresh clone of the remote.
@@ -823,7 +825,8 @@ fn removal_respects_epoch_and_keep() {
         .unwrap()
         .unwrap();
     world.store(&git, &other.id).unwrap();
-    let foreign = taken[0].id.ref_name() + "x";
+    let name = taken[0].id.ref_name();
+    let foreign = format!("{}/foreign", name.rsplit_once('/').unwrap().0);
     let head = world.repo.head();
     world
         .repo
@@ -934,10 +937,42 @@ fn storing_fetching_and_removing_work_over_http() {
         std::fs::read_to_string(clone.join("new.txt")).unwrap(),
         "new"
     );
-    let removed = method.remove_older(&key(), 1, None, sink, guard).unwrap();
-    assert_eq!(removed, std::slice::from_ref(&id));
+    let done = method.remove_older(&key(), 1, None, sink, guard).unwrap();
+    assert_eq!(done.removed, std::slice::from_ref(&id));
     assert!(!method.is_stored(&id, sink, guard).unwrap());
     drop(server);
+    sandbox.finish();
+}
+
+#[test]
+fn a_snapshot_whose_ref_has_a_lookalike_is_left_alone() {
+    let sandbox = sandbox("engine::snapshot::a_snapshot_whose_ref_has_a_lookalike_is_left_alone");
+    let world = World::new(&sandbox);
+    let ids = [1, 2, 3].map(|n| {
+        world.repo.write("new.txt", format!("version {n}"));
+        world.stored(n, None).id
+    });
+    let lookalikes = [
+        format!("refs/heads/{}", ids[0].ref_name()),
+        ids[1].ref_name() + "x",
+    ];
+    for name in &lookalikes {
+        let head = world.repo.head();
+        world
+            .repo
+            .git(&["--git-dir", world.url(), "update-ref", name, &head]);
+    }
+    let sink = &mut RecordingMessageSink::new();
+    let done = world
+        .method()
+        .remove_older(&key(), 3, None, sink, &guard())
+        .unwrap();
+    assert_eq!(done.removed, [ids[2].clone()]);
+    assert_eq!(done.failed, ids[..2]);
+    assert!(world.is_stored(&ids[0]) && world.is_stored(&ids[1]));
+    for name in &lookalikes {
+        assert!(world.remote_refs().contains(name), "{name}");
+    }
     sandbox.finish();
 }
 

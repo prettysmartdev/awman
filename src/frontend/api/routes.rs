@@ -1237,7 +1237,7 @@ pub const ROUTES: &[RouteSpec] = &[
         method: "POST",
         path: "/v1/worker/snapshots/release",
         op: Operation::WorkerSnapshotsRelease,
-        local_only: false,
+        local_only: true,
         capability: None,
     },
     // WI 0143 pull routes: the daemon's own API only (local listener).

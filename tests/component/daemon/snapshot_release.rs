@@ -2,7 +2,7 @@
 //! names, and `POST /v1/worker/snapshots/release` against a real remote.
 #![cfg(unix)]
 use super::session_git_auth::{assert_not_persisted, git_auth, sandbox, seed, start, TOKEN};
-use super::support::Api;
+use super::support::{Api, Served};
 use awman::command::daemon_api::{keys, Operation};
 use awman::data::daemon_state::StopMode;
 use awman::data::workspace_snapshot::{SnapshotId, SnapshotKey};
@@ -10,6 +10,8 @@ use awman_test_support::fakes::FakeGitHttp;
 use awman_test_support::fixtures::Repo;
 use awman_test_support::{wait_for_async, TestSandbox};
 use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -21,6 +23,30 @@ fn api_key(s: &TestSandbox, server: &Api) -> String {
     let key = keys::keys_create(&server.api, "worker").unwrap().key;
     s.redact(&key);
     key
+}
+
+/// A daemon with its owner-only listener, the only one that serves snapshots.
+async fn start_for_owner(s: &TestSandbox) -> (Api, Served) {
+    let server = start(s).await;
+    let owner = server.serve_owner_on_private_address(s).await;
+    (server, owner)
+}
+
+async fn release(server: &Api, owner: &Served, body: Value) -> (u16, Value) {
+    server
+        .request_at(&owner.base, "POST", RELEASE, None, None, Some(body))
+        .await
+}
+
+fn configure_remote(s: &TestSandbox, repo: &Repo<'_>, key: &str, value: &str) {
+    let remote = s.root().join(REMOTE);
+    repo.git(&["--git-dir", remote.to_str().unwrap(), "config", key, value]);
+}
+
+/// The file of a snapshot's ref on the remote, which has no packed refs.
+fn ref_file(s: &TestSandbox, id: &str) -> PathBuf {
+    let id: SnapshotId = id.parse().unwrap();
+    s.root().join(REMOTE).join(id.ref_name())
 }
 
 /// Store a snapshot ref of `key` on the remote, as another machine did.
@@ -58,10 +84,10 @@ async fn status_names_the_snapshot_method_in_use_and_the_readable_ones() {
     let key = api_key(&s, &server);
     let expected = json!({"method": "git-refs", "readable": ["git-refs"]});
     let (_, status) = server.get("/v1/status", Some(&key)).await;
-    assert_eq!(status["features"]["worker"]["snapshots"], expected);
-    assert!(status["features"]["engine"].get("snapshots").is_none());
-    let (_, feature) = server.get("/v1/features/worker", Some(&key)).await;
-    assert_eq!(feature["snapshots"], expected);
+    assert_eq!(status["snapshots"], expected);
+    // Sessions can't take snapshots yet, so clients aren't told that they can.
+    let capabilities = status["capabilities"].as_array().unwrap();
+    assert!(!capabilities.contains(&json!("workspace_snapshots")));
     server.shutdown().await;
 }
 
@@ -70,23 +96,22 @@ async fn release_removes_only_what_its_owner_no_longer_needs() {
     let s =
         sandbox("daemon::snapshot_release::release_removes_only_what_its_owner_no_longer_needs");
     let repo = seed(&s);
-    let [old, older, kept, newer, next_owner] =
+    let [_, _, kept, newer, next_owner] =
         [(1, 1), (1, 2), (2, 1), (2, 2), (3, 1)].map(|(e, n)| stored(&repo, "thread-42", e, n));
     let other_key = stored(&repo, "thread-7", 1, 1);
     let http = FakeGitHttp::builder(&s, &s.root().join("remotes"))
         .basic_auth("alice", TOKEN)
         .start();
-    let server = start(&s).await;
-    let key = api_key(&s, &server);
-    let post = |body: Value| server.request("POST", RELEASE, Some(&key), None, Some(body));
+    let (server, owner) = start_for_owner(&s).await;
+    let post = |body: Value| release(&server, &owner, body);
 
     let (code, released) = post(
         json!({"repo_url": http.url("origin.git"), "key": "thread-42",
-        "epoch": 2, "keep": kept, "git_auth": git_auth(TOKEN)}),
+        "lease_epoch": 2, "keep": kept, "git_auth": git_auth(TOKEN)}),
     )
     .await;
     assert_eq!(code, 200, "{released}");
-    assert_eq!(released, json!({"removed": sorted(&[&old, &older])}));
+    assert_eq!(released, json!({"removed": 2, "failed": 0}));
     assert_eq!(
         on_remote(&s, &repo),
         sorted(&[&kept, &newer, &next_owner, &other_key])
@@ -97,23 +122,16 @@ async fn release_removes_only_what_its_owner_no_longer_needs() {
     assert!(users.iter().all(|user| user == "alice"), "{users:?}");
 
     // Without `git_auth`, awman uses what Git on this host can reach.
-    let remote = s.root().join(REMOTE);
-    repo.git(&[
-        "--git-dir",
-        remote.to_str().unwrap(),
-        "config",
-        "http.receivepack",
-        "true",
-    ]);
+    configure_remote(&s, &repo, "http.receivepack", "true");
     let open = FakeGitHttp::start(&s, &s.root().join("remotes"));
-    let all =
-        json!({"repo_url": open.url("origin.git"), "key": "thread-42", "epoch": 2, "keep": null});
+    let all = json!({"repo_url": open.url("origin.git"), "key": "thread-42", "lease_epoch": 2, "keep": null});
     let (code, released) = post(all.clone()).await;
     assert_eq!(code, 200, "{released}");
-    assert_eq!(released, json!({"removed": sorted(&[&kept, &newer])}));
+    assert_eq!(released, json!({"removed": 2, "failed": 0}));
     assert_eq!(on_remote(&s, &repo), sorted(&[&next_owner, &other_key]));
-    assert_eq!(post(all).await, (200, json!({"removed": []})));
+    assert_eq!(post(all).await, (200, json!({"removed": 0, "failed": 0})));
 
+    owner.stop().await;
     server.shutdown().await;
     assert_not_persisted(s.root(), TOKEN);
 }
@@ -138,31 +156,29 @@ async fn a_refused_release_says_why_and_removes_nothing() {
         .start();
     let wrong = "test-secret-snapshot-wrong";
     s.redact(wrong);
-    let server = start(&s).await;
-    let key = api_key(&s, &server);
-    let base = json!({"repo_url": http.url("origin.git"), "key": "thread-42", "epoch": 9,
+    let (server, owner) = start_for_owner(&s).await;
+    let base = json!({"repo_url": http.url("origin.git"), "key": "thread-42", "lease_epoch": 9,
         "keep": null, "git_auth": git_auth(TOKEN)});
-    // The remote accepts the caller but no change to these refs.
-    let remote = s.root().join(REMOTE);
-    repo.git(&[
-        "--git-dir",
-        remote.to_str().unwrap(),
-        "config",
-        "receive.hideRefs",
-        "refs/awman",
-    ]);
+    // JSON has no other way to write a number that is too large or no integer.
+    let epochs = ["-1", "1.5", "9007199254740992", "18446744073709551616"];
+    let bad_epochs = epochs.map(|epoch| {
+        let change = format!("{{\"lease_epoch\": {epoch}}}");
+        let change = serde_json::from_str(&change).unwrap();
+        (change, 400, "snapshot_invalid")
+    });
 
     for (change, status, code) in [
         (json!({"keep": "nonsense"}), 400, "snapshot_invalid"),
         (json!({"keep": ids[1]}), 400, "snapshot_invalid"),
         (json!({"key": ""}), 400, "snapshot_invalid"),
-        (json!({"epoch": -1}), 400, "invalid_request"),
+        (json!({"key": "é".repeat(201)}), 400, "snapshot_invalid"),
+        (json!({"lease_epoch": "9"}), 400, "invalid_request"),
         (
             json!({"keep": "s3.1.anything"}),
             409,
             "snapshot_method_unavailable",
         ),
-        (json!({"keep": missing}), 409, "snapshot_not_found"),
+        (json!({"keep": missing}), 404, "snapshot_not_found"),
         (json!({"repo_url": " "}), 400, "session_repo_url_empty"),
         (
             json!({"repo_url": "file:///srv/r.git"}),
@@ -195,13 +211,18 @@ async fn a_refused_release_says_why_and_removes_nothing() {
             502,
             "push_unreachable",
         ),
-        (json!({}), 502, "push_failed"),
-    ] {
+        (
+            json!({"repo_url": http.url("absent.git")}),
+            502,
+            "push_failed",
+        ),
+    ]
+    .into_iter()
+    .chain(bad_epochs)
+    {
         let mut body = base.clone();
         super::support::merge(&mut body, change);
-        let (got, answer) = server
-            .request("POST", RELEASE, Some(&key), None, Some(body))
-            .await;
+        let (got, answer) = release(&server, &owner, body).await;
         assert_eq!((got, &answer["code"]), (status, &json!(code)), "{answer}");
         for secret in [TOKEN, wrong] {
             assert!(!answer.to_string().contains(secret), "{code}");
@@ -213,16 +234,21 @@ async fn a_refused_release_says_why_and_removes_nothing() {
     // A forgotten `keep` must not mean "remove all".
     let mut body = base.clone();
     body.as_object_mut().unwrap().remove("keep");
-    let (code, answer) = server
-        .request("POST", RELEASE, Some(&key), None, Some(body))
-        .await;
+    let (code, answer) = release(&server, &owner, body).await;
     assert_eq!(code, 400, "{answer}");
-    let (code, _) = server
-        .request("POST", RELEASE, None, None, Some(base))
-        .await;
-    assert_eq!(code, 401);
-
     assert_eq!(on_remote(&s, &repo), sorted(&[&ids[0], &ids[1]]));
+
+    // The ends of both ranges are accepted.
+    for (key, epoch) in [
+        ("é".repeat(200), 9_007_199_254_740_991_u64),
+        ("k".into(), 0),
+    ] {
+        let mut body = base.clone();
+        super::support::merge(&mut body, json!({"key": key, "lease_epoch": epoch}));
+        let answer = release(&server, &owner, body).await;
+        assert_eq!(answer, (200, json!({"removed": 0, "failed": 0})));
+    }
+    owner.stop().await;
     server.shutdown().await;
     for secret in [TOKEN, wrong] {
         assert_not_persisted(s.root(), secret);
@@ -234,7 +260,7 @@ fn stalled(s: &TestSandbox) -> (TcpListener, Value) {
     let listener = s.ports().tcp_listener();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/r.git", listener.local_addr().unwrap());
-    let body = json!({"repo_url": url, "key": "thread-42", "epoch": 1, "keep": null});
+    let body = json!({"repo_url": url, "key": "thread-42", "lease_epoch": 1, "keep": null});
     (TcpListener::from_std(listener).unwrap(), body)
 }
 
@@ -258,20 +284,13 @@ async fn release_is_refused_whenever_session_creation_is() {
             "network":{"listeners":{"component":{"features":["engine","worker"]}}}}}),
     )
     .await;
-    let key = api_key(&s, &server);
+    let owner = server.serve_owner_on_private_address(&s).await;
     let session = json!({"session_type": "remote", "repo_url": body["repo_url"]});
+    let sessions = "/v1/worker/sessions";
     let created = server
-        .request(
-            "POST",
-            "/v1/worker/sessions",
-            Some(&key),
-            None,
-            Some(session),
-        )
+        .request_at(&owner.base, "POST", sessions, None, None, Some(session))
         .await;
-    let released = server
-        .request("POST", RELEASE, Some(&key), None, Some(body))
-        .await;
+    let released = release(&server, &owner, body).await;
     assert_eq!(
         (released.0, &released.1["code"]),
         (503, &json!("feature_disabled"))
@@ -285,6 +304,7 @@ async fn release_is_refused_whenever_session_creation_is() {
         std::io::ErrorKind::WouldBlock,
         "Git reached the remote"
     );
+    owner.stop().await;
     server.shutdown().await;
 }
 
@@ -292,9 +312,8 @@ async fn release_is_refused_whenever_session_creation_is() {
 async fn a_client_disconnect_ends_git_and_frees_its_slot() {
     let s = sandbox("daemon::snapshot_release::a_client_disconnect_ends_git_and_frees_its_slot");
     let (remote, body) = stalled(&s);
-    let server = start(&s).await;
-    let key = api_key(&s, &server);
-    let post = || server.request("POST", RELEASE, Some(&key), None, Some(body.clone()));
+    let (server, owner) = start_for_owner(&s).await;
+    let post = || release(&server, &owner, body.clone());
     let running = futures_util::future::join_all([post(), post(), post(), post()]);
     let accept = async {
         let mut connections = Vec::new();
@@ -319,6 +338,7 @@ async fn a_client_disconnect_ends_git_and_frees_its_slot() {
         (answer["code"] != "worker_busy").then(|| assert_eq!(code, 502, "{answer}"))
     })
     .await;
+    owner.stop().await;
     server.shutdown().await;
 }
 
@@ -326,17 +346,162 @@ async fn a_client_disconnect_ends_git_and_frees_its_slot() {
 async fn stopping_the_daemon_ends_git() {
     let s = sandbox("daemon::snapshot_release::stopping_the_daemon_ends_git");
     let (remote, body) = stalled(&s);
+    let (server, owner) = start_for_owner(&s).await;
+    let ((code, answer), ()) = tokio::join!(release(&server, &owner, body), async {
+        let connection = remote.accept().await.unwrap().0;
+        // What the first interrupt does; it waits for running jobs only.
+        server.api.runtime.shutdown(StopMode::Drain).await;
+        git_ended(connection).await;
+    });
+    assert_eq!((code, &answer["code"]), (503, &json!("feature_disabled")));
+    owner.stop().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_network_key_cannot_release_snapshots() {
+    let s = sandbox("daemon::snapshot_release::a_network_key_cannot_release_snapshots");
+    let (remote, body) = stalled(&s);
     let server = start(&s).await;
     let key = api_key(&s, &server);
-    let ((code, answer), ()) = tokio::join!(
-        server.request("POST", RELEASE, Some(&key), None, Some(body)),
-        async {
-            let connection = remote.accept().await.unwrap().0;
-            // What the first interrupt does; it waits for running jobs only.
-            server.api.runtime.shutdown(StopMode::Drain).await;
-            git_ended(connection).await;
-        }
+    let (code, answer) = server
+        .request("POST", RELEASE, Some(&key), None, Some(body.clone()))
+        .await;
+    assert_eq!((code, &answer["code"]), (403, &json!("forbidden")));
+    let (code, _) = server
+        .request("POST", RELEASE, None, None, Some(body))
+        .await;
+    assert_eq!(code, 401);
+    let remote = remote.into_std().unwrap();
+    assert_eq!(
+        remote.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "Git reached the remote"
     );
-    assert_eq!((code, &answer["code"]), (503, &json!("feature_disabled")));
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_remote_refuses_to_delete_is_counted_as_failed() {
+    use std::os::unix::fs::PermissionsExt;
+    let s =
+        sandbox("daemon::snapshot_release::what_the_remote_refuses_to_delete_is_counted_as_failed");
+    let repo = seed(&s);
+    let ids = [1, 2, 3].map(|n| stored(&repo, "thread-42", 1, n));
+    configure_remote(&s, &repo, "http.receivepack", "true");
+    // The remote says no to one, and never mentions another when it is pushed to.
+    let hook = s.root().join(REMOTE).join("hooks/update");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ncase $1 in */1-1-*) exit 1;; esac\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let hooks = hook.parent().unwrap().to_str().unwrap();
+    configure_remote(&s, &repo, "core.hooksPath", hooks);
+    let hidden: SnapshotId = ids[1].parse().unwrap();
+    configure_remote(&s, &repo, "receive.hideRefs", &hidden.ref_name());
+    let http = FakeGitHttp::start(&s, &s.root().join("remotes"));
+    let (server, owner) = start_for_owner(&s).await;
+    let body = json!({"repo_url": http.url("origin.git"), "key": "thread-42",
+        "lease_epoch": 1, "keep": null});
+    let answer = release(&server, &owner, body).await;
+    assert_eq!(answer, (200, json!({"removed": 1, "failed": 2})));
+    assert_eq!(on_remote(&s, &repo), sorted(&[&ids[0], &ids[1]]));
+    owner.stop().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_releases_of_one_key_at_once_both_succeed() {
+    let s = sandbox("daemon::snapshot_release::two_releases_of_one_key_at_once_both_succeed");
+    let repo = seed(&s);
+    let ids = [1, 2, 3].map(|n| stored(&repo, "thread-42", 1, n));
+    configure_remote(&s, &repo, "http.receivepack", "true");
+    // The first push has read the refs when another release removes one.
+    let taken = ref_file(&s, &ids[0]);
+    let raced = AtomicBool::new(false);
+    let http = FakeGitHttp::builder(&s, &s.root().join("remotes"))
+        .fault(move |request| {
+            if request.is_push_rpc() && !raced.swap(true, Ordering::SeqCst) {
+                std::fs::remove_file(&taken).unwrap();
+            }
+            None
+        })
+        .start();
+    let (server, owner) = start_for_owner(&s).await;
+    let body = json!({"repo_url": http.url("origin.git"), "key": "thread-42",
+        "lease_epoch": 1, "keep": null});
+    let answer = release(&server, &owner, body.clone()).await;
+    assert_eq!(answer, (200, json!({"removed": 3, "failed": 0})));
+
+    for n in 1..=20 {
+        stored(&repo, "thread-42", 1, n);
+    }
+    let both = tokio::join!(
+        release(&server, &owner, body.clone()),
+        release(&server, &owner, body)
+    );
+    for (code, answer) in [both.0, both.1] {
+        assert_eq!((code, &answer["failed"]), (200, &json!(0)), "{answer}");
+    }
+    assert_eq!(on_remote(&s, &repo), [""; 0]);
+    owner.stop().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_with_the_name_of_a_removed_snapshot_survives_a_race() {
+    let s = sandbox(
+        "daemon::snapshot_release::a_branch_with_the_name_of_a_removed_snapshot_survives_a_race",
+    );
+    let repo = seed(&s);
+    let id = stored(&repo, "thread-42", 1, 1);
+    configure_remote(&s, &repo, "http.receivepack", "true");
+    // After the refs were listed, the snapshot goes and such a branch appears.
+    let hidden = ref_file(&s, &id);
+    let name = id.parse::<SnapshotId>().unwrap().ref_name();
+    let branch = s.root().join(REMOTE).join("refs/heads").join(name);
+    let moved = branch.clone();
+    let raced = AtomicBool::new(false);
+    let http = FakeGitHttp::builder(&s, &s.root().join("remotes"))
+        .fault(move |request| {
+            if request.service() == Some("git-receive-pack") && !raced.swap(true, Ordering::SeqCst)
+            {
+                std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+                std::fs::rename(&hidden, &moved).unwrap();
+            }
+            None
+        })
+        .start();
+    let (server, owner) = start_for_owner(&s).await;
+    let body = json!({"repo_url": http.url("origin.git"), "key": "thread-42",
+        "lease_epoch": 1, "keep": null});
+    let answer = release(&server, &owner, body).await;
+    assert!(branch.is_file(), "the branch was deleted");
+    assert_eq!(answer, (200, json!({"removed": 1, "failed": 0})));
+    owner.stop().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_snapshots_are_removed_in_several_pushes() {
+    let s = sandbox("daemon::snapshot_release::many_snapshots_are_removed_in_several_pushes");
+    let repo = seed(&s);
+    let head = repo.head();
+    let refs: Vec<_> = (1..=301)
+        .map(|n| SnapshotId::new(SnapshotKey::new("thread-42"), 1, n, &head).unwrap())
+        .map(|id| format!("HEAD:{}", id.ref_name()))
+        .collect();
+    let mut push = vec!["push", "-q", "origin"];
+    push.extend(refs.iter().map(String::as_str));
+    repo.git(&push);
+    configure_remote(&s, &repo, "http.receivepack", "true");
+    let http = FakeGitHttp::start(&s, &s.root().join("remotes"));
+    let (server, owner) = start_for_owner(&s).await;
+    let body = json!({"repo_url": http.url("origin.git"), "key": "thread-42",
+        "lease_epoch": 1, "keep": null});
+    let answer = release(&server, &owner, body).await;
+    assert_eq!(answer, (200, json!({"removed": 301, "failed": 0})));
+    assert_eq!(http.receive_packs(), 3);
+    assert_eq!(on_remote(&s, &repo), [""; 0]);
+    owner.stop().await;
     server.shutdown().await;
 }
