@@ -107,7 +107,7 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
         if let Err(error) = self.shared.store.fail_lost_snapshots() {
             tracing::error!(%error, "Failed to end the snapshots of an earlier run");
         }
-        self.shared.snapshots.start();
+        self.shared.snapshots.gate.start();
         self.pull_handle(core)?;
         let pull = self.pull.get().expect("pull initialized").clone();
         let stop = CancellationToken::new();
@@ -140,6 +140,7 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
                 )
                 .with_executor(executor.clone())
                 .with_daemon_settings(live_daemon_settings(shared.clone()))
+                .with_snapshots(shared.snapshots.clone())
             };
             pull.recover()
                 .await
@@ -262,7 +263,7 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
     async fn drain(&self) {
         // Repeating a release is safe, and a snapshot that isn't stored then
         // fails, so stopping never waits for a remote.
-        self.shared.snapshots.stop();
+        self.shared.snapshots.gate.stop();
         if let Some(stop) = self.stop.lock().unwrap().take() {
             stop.cancel();
         }
@@ -275,7 +276,7 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
         }
     }
     async fn stop_now(&self) {
-        self.shared.snapshots.stop();
+        self.shared.snapshots.gate.stop();
         if let Some(stop) = self.stop.lock().unwrap().take() {
             stop.cancel();
         }

@@ -5,6 +5,7 @@
 //! and is then `pending`: a commit in a private Git directory on this machine.
 //! One background job for each session stores them in that order.
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -18,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::worker::WorkerApi;
 use super::worker_snapshots::{check_epoch, parse_epoch, parse_id, parse_id_of};
-use super::worker_snapshots::{remote_failure, remove_older};
+use super::worker_snapshots::{remote_failure, remove_older, SnapshotGate};
 use crate::command::commands::api_server::admission::AdmissionError;
 use crate::command::commands::api_server::SetupReadiness;
 use crate::command::dispatch::ephemeral_secrets::SessionGitCredential;
@@ -27,7 +28,9 @@ use crate::command::session_git_transport::{
     credential_socket_dir, git_auth_scope, transport_for_credential,
 };
 use crate::data::error::DataError;
-use crate::data::fs::api_db::{failure_codes, SessionCommandAdmission, SqliteSessionStore};
+use crate::data::fs::api_db::{
+    failure_codes, SessionCommandAdmission, SessionRecord, SqliteSessionStore,
+};
 use crate::data::fs::hash::sha256_hex;
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::git_transport::GitAuthSpec;
@@ -41,7 +44,8 @@ use crate::engine::git::push_retry::{
 };
 use crate::engine::git::remote_push::RemotePushGit;
 use crate::engine::git::snapshot::{GitRefs, SnapshotMethod};
-use crate::engine::git::transport::TransportGuard;
+use crate::engine::git::transport::{HostGitTransport, TransportGuard};
+use crate::engine::git::GitEngine;
 
 /// How often a running store looks whether its session was closed.
 const CLOSE_CHECK: Duration = Duration::from_millis(200);
@@ -84,6 +88,7 @@ impl SnapshotView {
 /// The snapshot work of one daemon that belongs to sessions.
 #[derive(Default)]
 pub struct SessionSnapshotWork {
+    pub gate: SnapshotGate,
     lanes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Lane>>>>,
     /// Marked whenever the state of any snapshot changed.
     changed: watch::Sender<()>,
@@ -114,6 +119,17 @@ impl Lane {
     fn is_idle(&self) -> bool {
         self.last.as_ref().is_none_or(JoinHandle::is_finished)
     }
+
+    /// Run `job` in the background, after all that came before it.
+    fn queue(&mut self, job: impl Future<Output = ()> + Send + 'static) {
+        let previous = self.last.take();
+        self.last = Some(tokio::spawn(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            job.await;
+        }));
+    }
 }
 
 /// Take a snapshot of the session's workspace as it is now.
@@ -139,7 +155,7 @@ pub async fn take(
         .and_then(|taken| taken)
         .or_else(|error| {
             check_open(&api.store, session)?;
-            match api.snapshots.is_stopped() {
+            match api.snapshots.gate.is_stopped() {
                 true => Err(AdmissionError::FeatureDisabled),
                 false => Err(AdmissionError::CommandAdmission(error)),
             }
@@ -195,8 +211,8 @@ async fn state_of(
     id: &SnapshotId,
     until: Option<Instant>,
 ) -> Result<SnapshotRow, AdmissionError> {
-    let mut changes = api.session_snapshots.changed.subscribe();
-    let stop = api.snapshots.token();
+    let mut changes = api.snapshots.changed.subscribe();
+    let stop = api.snapshots.gate.token();
     loop {
         let row = api.store.snapshot(session, id).map_err(storage)?;
         let row =
@@ -213,17 +229,24 @@ async fn state_of(
     }
 }
 
-struct Taking {
+/// The store of a session's snapshots, for one owner of its key.
+struct Remote {
     store: Arc<SqliteSessionStore>,
-    work: Arc<SessionSnapshotWork>,
-    stop: CancellationToken,
     session: String,
-    clone: PathBuf,
     key: SnapshotKey,
     epoch: u64,
+    method: GitRefs,
+    stop: CancellationToken,
+    /// Whether to give up when the session is closed.
+    until_closed: bool,
+}
+
+struct Taking {
+    to: Remote,
+    work: Arc<SessionSnapshotWork>,
+    clone: PathBuf,
     /// The newest snapshot that the caller has kept.
     stored: Option<SnapshotId>,
-    method: GitRefs,
 }
 
 impl Taking {
@@ -260,19 +283,22 @@ impl Taking {
             let sockets = credential_socket_dir(&api.engines);
             let transport = transport_for_credential(secrets, &sockets, credential.as_ref())?;
             Ok(Self {
-                store: api.store.clone(),
-                work: api.session_snapshots.clone(),
-                stop: api.snapshots.token(),
-                session: session.into(),
-                clone: record.cloned_path.unwrap_or(record.workdir).into(),
-                key,
-                epoch,
-                stored,
-                method: GitRefs {
-                    engine: (*api.engines.git_engine).clone(),
-                    url,
-                    transport,
+                to: Remote {
+                    store: api.store.clone(),
+                    session: session.into(),
+                    key,
+                    epoch,
+                    method: GitRefs {
+                        engine: (*api.engines.git_engine).clone(),
+                        url,
+                        transport,
+                    },
+                    stop: api.snapshots.gate.token(),
+                    until_closed: true,
                 },
+                work: api.snapshots.clone(),
+                clone: record.cloned_path.unwrap_or(record.workdir).into(),
+                stored,
             })
         };
         prepare().map_err(refused)
@@ -280,29 +306,30 @@ impl Taking {
 
     /// The ID, and whether it is a new one.
     async fn run(self) -> Result<(SnapshotId, bool), CommandError> {
-        let lane = self.work.lane(&self.session);
+        let lane = self.work.lane(&self.to.session);
         let mut lane = lane.lock().await;
-        check_epoch(&self.store, &self.session, self.epoch)?;
+        check_epoch(&self.to.store, &self.to.session, self.to.epoch)?;
         if let Some(id) = &self.stored {
-            if self.store.snapshot_is_unsafe(id)? {
+            if self.to.store.snapshot_is_unsafe(id)? {
                 return Err(CommandError::SnapshotPending { id: id.to_string() });
             }
         }
-        let last = self.store.last_snapshot(&self.session)?;
+        let last = self.to.store.last_snapshot(&self.to.session)?;
         let last = last.filter(SnapshotRow::can_be_named_again);
         let base = last.as_ref().map(|row| WorkspaceSnapshot {
             id: row.id.clone(),
             tree: row.tree.clone(),
             head: row.head.clone(),
         });
-        let number = self
-            .store
-            .next_snapshot_number(&self.session, &self.key, self.epoch)?;
-        let placed = self.store.placed_files(&self.session)?;
+        let number =
+            self.to
+                .store
+                .next_snapshot_number(&self.to.session, &self.to.key, self.to.epoch)?;
+        let placed = self.to.store.placed_files(&self.to.session)?;
         let taken = {
-            let (clone, method) = (self.clone.clone(), self.method.clone());
-            let (key, epoch) = (self.key.clone(), self.epoch);
-            let guard = TransportGuard::new(self.stop.clone());
+            let (clone, method) = (self.clone.clone(), self.to.method.clone());
+            let (key, epoch) = (self.to.key.clone(), self.to.epoch);
+            let guard = TransportGuard::new(self.to.stop.clone());
             tokio::task::spawn_blocking(move || {
                 let placed = still_placed(&clone, &placed);
                 let mut git = method.engine.isolate_remote_push_guarded(
@@ -321,7 +348,9 @@ impl Taking {
         let (id, taken) = match (taken, last) {
             (Some((git, new)), _) => {
                 let kind = SnapshotKind::Taken;
-                self.store.insert_snapshot(&self.session, kind, &new)?;
+                self.to
+                    .store
+                    .insert_snapshot(&self.to.session, kind, &new)?;
                 (new.id.clone(), Some((git, new.id)))
             }
             (None, Some(last)) => (last.id, None),
@@ -334,13 +363,7 @@ impl Taking {
             .filter(|id| lane.cleaned.lock().expect("lane lock").as_ref() != Some(id));
         if changed || clean.is_some() {
             let cleaned = lane.cleaned.clone();
-            let previous = lane.last.take();
-            lane.last = Some(tokio::spawn(async move {
-                if let Some(previous) = previous {
-                    let _ = previous.await;
-                }
-                self.finish(taken, clean, cleaned).await;
-            }));
+            lane.queue(self.finish(taken, clean, cleaned));
         }
         Ok((id, changed))
     }
@@ -354,17 +377,17 @@ impl Taking {
         cleaned: Arc<Mutex<Option<SnapshotId>>>,
     ) {
         if let Some((git, id)) = taken {
-            let result = self.store_retrying(Arc::new(git), &id).await;
-            if self.stop.is_cancelled() {
+            let result = self.to.store_retrying(Arc::new(git), &id).await;
+            if self.to.stop.is_cancelled() {
                 // It stays `pending` until the next start says that it failed.
                 return;
             }
             if let Err(error) = &result {
-                tracing::warn!(session_id = %self.session, code = error.code, message = %error.message, "A workspace snapshot was not stored");
+                tracing::warn!(session_id = %self.to.session, code = error.code, message = %error.message, "A workspace snapshot was not stored");
             }
             let failed = result.is_err();
-            if let Err(error) = self.store.finish_snapshot(&self.session, &id, result) {
-                tracing::error!(session_id = %self.session, %error, "Failed to record a snapshot's state");
+            if let Err(error) = self.to.store.finish_snapshot(&self.to.session, &id, result) {
+                tracing::error!(session_id = %self.to.session, %error, "Failed to record a snapshot's state");
             }
             self.work.changed.send_replace(());
             if failed {
@@ -373,13 +396,20 @@ impl Taking {
         }
         let Some(keep) = clean else { return };
         let deadline = Instant::now() + PUSH_FIRST_ATTEMPT_TIMEOUT;
-        let mut guard = TransportGuard::new(self.stop.clone());
+        let mut guard = TransportGuard::new(self.to.stop.clone());
         guard.attempt_end = Some(deadline);
         let removal = tokio::task::spawn_blocking({
             let keep = keep.clone();
             move || {
-                let (key, epoch) = (&self.key, self.epoch);
-                remove_older(&self.store, &self.method, key, epoch, Some(&keep), &guard)
+                let (key, epoch) = (&self.to.key, self.to.epoch);
+                remove_older(
+                    &self.to.store,
+                    &self.to.method,
+                    key,
+                    epoch,
+                    Some(&keep),
+                    &guard,
+                )
             }
         })
         .await;
@@ -398,7 +428,9 @@ impl Taking {
             Err(error) => tracing::error!(%error, "Snapshot clean-up panicked"),
         }
     }
+}
 
+impl Remote {
     /// Store it with the retries of a push at the end of a command.
     async fn store_retrying(
         &self,
@@ -461,12 +493,13 @@ impl Taking {
 
     fn is_open(&self) -> bool {
         // An unreadable store says nothing about the session.
-        !matches!(
-            self.store.command_admission(&self.session),
-            Ok(SessionCommandAdmission::Closing
-                | SessionCommandAdmission::Closed
-                | SessionCommandAdmission::NotFound)
-        )
+        !self.until_closed
+            || !matches!(
+                self.store.command_admission(&self.session),
+                Ok(SessionCommandAdmission::Closing
+                    | SessionCommandAdmission::Closed
+                    | SessionCommandAdmission::NotFound)
+            )
     }
 
     /// Wait until the session is closed or closing.
@@ -478,6 +511,106 @@ impl Taking {
                 return;
             }
         }
+    }
+}
+
+/// Notes awman's own pushes from a session with snapshots, so that a session
+/// that starts from an older one knows whose work is in the branch.
+pub(crate) struct PushNote {
+    to: Remote,
+    work: Arc<SessionSnapshotWork>,
+}
+
+impl SessionSnapshotWork {
+    /// `None` if no snapshot can be older than the push.
+    pub(crate) fn push_note(
+        self: &Arc<Self>,
+        store: &Arc<SqliteSessionStore>,
+        session: &SessionRecord,
+        engine: &GitEngine,
+        transport: &HostGitTransport,
+        cancel: &CancellationToken,
+    ) -> Option<PushNote> {
+        let key = SnapshotKey::new(&session.snapshots.as_ref()?.key);
+        let epoch = store.snapshot_epoch(&session.id).unwrap_or_else(|error| {
+            tracing::error!(session_id = %session.id, %error, "Failed to read the snapshot epoch");
+            None
+        });
+        Some(PushNote {
+            to: Remote {
+                store: store.clone(),
+                session: session.id.clone(),
+                key,
+                epoch: epoch?,
+                method: GitRefs {
+                    engine: engine.clone(),
+                    url: session.repo_url.clone()?,
+                    transport: transport.clone(),
+                },
+                stop: cancel.clone(),
+                until_closed: false,
+            },
+            work: self.clone(),
+        })
+    }
+}
+
+impl PushNote {
+    /// The session's next number, for `commit`. A failure must not stop a push.
+    pub(crate) async fn reserve(self, commit: &str) -> Option<(Self, SnapshotId)> {
+        let Remote {
+            store,
+            session,
+            key,
+            epoch,
+            ..
+        } = &self.to;
+        let lane = self.work.lane(session);
+        // Not between the number and the record of a snapshot.
+        let _lane = lane.lock().await;
+        let reserve = || -> Result<SnapshotId, CommandError> {
+            let number = store.next_snapshot_number(session, key, *epoch)?;
+            let id = SnapshotId::new(key.clone(), *epoch, number, commit)
+                .map_err(|error| CommandError::Other(error.to_string()))?;
+            let (tree, head) = (String::new(), String::new());
+            let id = WorkspaceSnapshot { id, tree, head };
+            store.insert_snapshot(session, SnapshotKind::Seen, &id)?;
+            Ok(id.id)
+        };
+        match reserve() {
+            Ok(id) => Some((self, id)),
+            Err(error) => {
+                tracing::error!(session_id = %session, %error, "awman's push is not noted");
+                None
+            }
+        }
+    }
+
+    /// After the push: `sent` if it carried the ref. Then remove earlier ones in
+    /// the background.
+    pub(crate) async fn finish(self, git: Arc<RemotePushGit>, id: SnapshotId, sent: bool) {
+        let session = self.to.session.clone();
+        if !sent {
+            if let Err(error) = self.to.store_retrying(git.clone(), &id).await {
+                tracing::warn!(session_id = %session, code = error.code, message = %error.message, "awman's push is not noted");
+                return;
+            }
+        }
+        let work = self.work.clone();
+        let mut guard = TransportGuard::new(work.gate.token());
+        let removal = async move {
+            guard.attempt_end = Some(Instant::now() + PUSH_FIRST_ATTEMPT_TIMEOUT);
+            let removal = tokio::task::spawn_blocking(move || {
+                self.to.method.remove_earlier_pushes(&git, &id, &guard)
+            });
+            // The next push finds them again.
+            match removal.await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => tracing::info!(%error, "Earlier notes were not removed"),
+                Err(error) => tracing::error!(%error, "The removal of earlier notes panicked"),
+            }
+        };
+        work.lane(&session).lock().await.queue(removal);
     }
 }
 

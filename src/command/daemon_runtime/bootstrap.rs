@@ -152,7 +152,6 @@ impl DaemonRuntime {
             started_at: core.started_at(),
             setup_stopping: std::sync::atomic::AtomicBool::new(false),
             snapshots: Default::default(),
-            session_snapshots: Default::default(),
             task_handles: tokio::sync::Mutex::new(Vec::new()),
             engines: engines.clone(),
             sessions: recovered.sessions.clone(),

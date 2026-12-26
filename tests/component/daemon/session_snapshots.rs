@@ -868,3 +868,197 @@ async fn a_restart_while_a_snapshot_is_put_back_leaves_no_ready_session() {
     drop(http);
     world.finish().await;
 }
+
+impl Session<'_> {
+    /// Run a command whose agent did what the test has done in the clone.
+    async fn command(&self) -> Value {
+        let id = self.path.rsplit('/').next().unwrap();
+        let body = json!({"session_id": id, "subcommand": "exec prompt",
+            "args": ["--agent", "claude", "go"]});
+        let (status, created) = self
+            .world
+            .ask("POST", "/v1/worker/commands", Some(body))
+            .await;
+        assert!((200..300).contains(&status), "{created}");
+        let path = format!("/v1/worker/commands/{}", created["id"].as_str().unwrap());
+        let ended = wait_for_async("the command ends", Duration::from_secs(30), || async {
+            let (_, command) = self.world.ask("GET", &path, None).await;
+            let ended = ["done", "error", "cancelled"].contains(&command["status"].as_str()?);
+            ended.then_some(command)
+        })
+        .await;
+        assert_eq!(ended["status"], "done", "{ended}");
+        ended
+    }
+}
+
+impl World {
+    /// Commit what awman places in a clone, so that a command which changes
+    /// nothing has nothing to push.
+    async fn keep_placed_files(&self) {
+        let session = self.ready(json!({"branch": "placed"})).await;
+        self.git(&session.clone, &["add", "-A"]);
+        self.git(&session.clone, &["commit", "-q", "-m", "placed"]);
+        let url = self.remote_dir();
+        self.git(
+            &session.clone,
+            &["push", "-q", url.to_str().unwrap(), "HEAD:main"],
+        );
+    }
+
+    /// The refs that note awman's own pushes, by their commits.
+    fn noted(&self) -> Vec<SnapshotId> {
+        let ids = self.stored();
+        let ids = ids.iter().map(|id| id.parse::<SnapshotId>().unwrap());
+        ids.filter(|id| {
+            let subject = self.remote(&["log", "-1", "--format=%s", id.commit()]);
+            subject != "awman workspace snapshot"
+        })
+        .collect()
+    }
+
+    fn branch(&self) -> String {
+        self.remote(&["rev-parse", "refs/heads/work/42"])
+    }
+
+    /// Earlier ones go in the background.
+    async fn one_noted(&self, commit: &str) {
+        wait_for_async("one push is noted", Duration::from_secs(10), || async {
+            let noted = self.noted();
+            (noted.len() == 1 && noted[0].commit() == commit).then_some(())
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pushed_turn_is_newer_than_the_snapshot_before_it() {
+    let world = World::start(
+        "daemon::session_snapshots::a_pushed_turn_is_newer_than_the_snapshot_before_it",
+    )
+    .await;
+    // Nothing is noted for a session that has never had a snapshot.
+    let session = world.ready(json!({"push": true})).await;
+    session.write("first.txt", "1");
+    session.command().await;
+    assert_eq!(world.stored(), [""; 0]);
+
+    // Both turns change a file, and the second one deletes one of the first.
+    session.write("a", "turn 1");
+    session.write("new.txt", "turn 1");
+    let first = session.take(1, true).await;
+    session.write("a", "turn 2");
+    std::fs::remove_file(session.clone.join("new.txt")).unwrap();
+    session.command().await;
+    assert_eq!(world.noted().len(), 1);
+    assert_eq!(world.noted()[0].commit(), world.branch());
+    let next = world.from(&first).await;
+    assert_eq!(
+        (next.head(), next.read("a")),
+        (world.branch(), Some("turn 2".into()))
+    );
+    assert_eq!(next.read("new.txt"), None);
+    let status = world.git(&next.clone, &["status", "--porcelain", "a", "new.txt"]);
+    assert_eq!(status, "");
+
+    // Nothing changed since the push, and still it has an ID of its own.
+    let second = session.take(1, true).await;
+    assert_eq!(session.take(1, false).await, second);
+    // The next push from there is no conflict.
+    let next = world
+        .ready(json!({"push": true, "snapshots": {"key": "thread-42", "from": second}}))
+        .await;
+    next.write("a", "turn 3");
+    next.command().await;
+    assert_eq!(world.remote(&["show", "work/42:a"]), "turn 3");
+    world.one_noted(&world.branch()).await;
+
+    // A turn that undoes what a snapshot holds has nothing to push.
+    next.write("again.txt", "same");
+    let third = next.take(1, true).await;
+    std::fs::remove_file(next.clone.join("again.txt")).unwrap();
+    let before = world.branch();
+    next.command().await;
+    assert_eq!(world.branch(), before);
+    world.one_noted(&before).await;
+    let last = world.from(&third).await;
+    assert_eq!(last.read("again.txt"), None);
+    // The same change once more is a new one.
+    next.write("again.txt", "same");
+    assert_ne!(next.take(1, true).await, third);
+
+    let release =
+        json!({"repo_url": world.host.url, "key": "thread-42", "lease_epoch": 1, "keep": null});
+    let (_, released) = world.ask("POST", RELEASE, Some(release)).await;
+    assert_eq!(released, json!({"removed": 5, "failed": 0}));
+    assert_eq!(world.stored(), [""; 0]);
+    drop((session, next, last));
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_is_noted_before_the_branch_is_on_the_remote() {
+    let world = World::start(
+        "daemon::session_snapshots::a_push_is_noted_before_the_branch_is_on_the_remote",
+    )
+    .await;
+    world.keep_placed_files().await;
+    let session = world.ready(json!({"push": true})).await;
+    session.write("undone.txt", "1");
+    let id = session.take(1, true).await;
+    std::fs::remove_file(session.clone.join("undone.txt")).unwrap();
+    session.command().await;
+    assert_eq!(world.remote(&["branch", "--list", "work/42"]), "");
+    world.one_noted(&session.head()).await;
+    let next = world.from(&id).await;
+    assert_eq!(next.read("undone.txt"), None);
+    drop((session, next));
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_that_takes_less_still_gets_the_branch() {
+    let world =
+        World::start("daemon::session_snapshots::a_remote_that_takes_less_still_gets_the_branch")
+            .await;
+    let lost = Arc::new(AtomicBool::new(false));
+    let once = lost.clone();
+    let http = FakeGitHttp::builder(&world.host.s, &world.host.s.root().join("remotes"))
+        .fault(move |request| {
+            (request.is_push_rpc() && once.swap(false, Ordering::SeqCst))
+                .then_some(GitHttpFault::ApplyThenDrop)
+        })
+        .start();
+    let session = world
+        .ready(json!({"push": true, "repo_url": http.url("origin.git")}))
+        .await;
+    session.write("a", "0");
+    session.take(1, true).await;
+
+    // The remote pushed both, and its answer got lost.
+    lost.store(true, Ordering::SeqCst);
+    session.write("a", "1");
+    session.command().await;
+    assert!(!lost.load(Ordering::SeqCst), "nothing was lost");
+    assert_eq!(world.remote(&["show", "work/42:a"]), "1");
+    world.one_noted(&world.branch()).await;
+
+    world.remote(&["config", "receive.advertiseAtomic", "false"]);
+    session.write("a", "2");
+    session.command().await;
+    assert_eq!(world.remote(&["show", "work/42:a"]), "2");
+    world.one_noted(&world.branch()).await;
+
+    // Now it refuses the hidden ref, with and without atomic pushes.
+    world.remote(&["config", "receive.hideRefs", "refs/awman"]);
+    for (atomic, text) in [("false", "3"), ("true", "4")] {
+        world.remote(&["config", "receive.advertiseAtomic", atomic]);
+        session.write("a", text);
+        session.command().await;
+        assert_eq!(world.remote(&["show", "work/42:a"]), text);
+        assert_ne!(world.noted()[0].commit(), world.branch());
+    }
+    drop(session);
+    drop(http);
+    world.finish().await;
+}

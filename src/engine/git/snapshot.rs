@@ -13,11 +13,12 @@ use std::ops::Bound;
 use std::path::Path;
 
 use super::remote_push::RemotePushGit;
-use super::transport::{HostGitTransport, StdinWriter, TransportGuard};
+use super::transport::{HostGitTransport, StdinWriter, TransportGuard, NO_ATOMIC_PUSH};
 use super::{GitEngine, GitFrontend, FALLBACK_COMMIT_EMAIL, FALLBACK_COMMIT_NAME};
 use crate::data::fs::git_metadata::{GitMetadataCopy, MAX_FILE_BYTES};
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::git_transport::{GitTransportOp, SafeRemote};
+use crate::data::message::RecordingMessageSink;
 use crate::data::workspace_snapshot::{SnapshotGap, SnapshotId, SnapshotKey, WorkspaceSnapshot};
 use crate::engine::error::EngineError;
 
@@ -26,6 +27,15 @@ type Result<T> = std::result::Result<T, EngineError>;
 /// Files are kept byte for byte: no line-ending, encoding or keyword change
 /// and no filter, whatever the repository's own attributes ask for.
 const RAW_CONTENT: &str = "* -text -filter -ident !working-tree-encoding\n";
+
+/// The option and the refspec that create the ref of `id`. An empty lease means
+/// "must not exist yet". Without it, a push could still fast-forward a ref that
+/// is already there.
+fn create_only(id: &SnapshotId) -> [String; 2] {
+    let name = id.ref_name();
+    let refspec = format!("{}:{name}", id.commit());
+    [format!("--force-with-lease={name}:"), refspec]
+}
 
 const SNAPSHOT_MESSAGE: &str = "awman workspace snapshot";
 
@@ -112,12 +122,8 @@ impl SnapshotMethod for GitRefs {
         sink: &mut dyn GitFrontend,
         guard: &TransportGuard,
     ) -> Result<()> {
-        let name = id.ref_name();
-        // An empty lease means "must not exist yet". Without it, a push could
-        // still fast-forward a ref that is already there.
-        let create_only = format!("--force-with-lease={name}:");
-        let refspec = format!("{}:{name}", id.commit());
-        source.run_transport(&["push", &create_only, "origin", &refspec], sink, guard)?;
+        let [lease, refspec] = create_only(id);
+        source.run_transport(&["push", &lease, "origin", &refspec], sink, guard)?;
         Ok(())
     }
 
@@ -199,6 +205,45 @@ impl SnapshotMethod for GitRefs {
             .filter_map(|name| SnapshotId::from_ref(name))
             .filter(|id| id.key() == key && id.may_remove(epoch, keep))
             .collect();
+        self.remove(key, &refs, old, sink, guard)
+    }
+}
+
+impl GitRefs {
+    /// Remove the refs of `key` that note an earlier push than `noted` does. A
+    /// snapshot's commit is never in the history of a pushed one.
+    pub fn remove_earlier_pushes(
+        &self,
+        git: &RemotePushGit,
+        noted: &SnapshotId,
+        guard: &TransportGuard,
+    ) -> Result<SnapshotRemoval> {
+        let sink = &mut RecordingMessageSink::new();
+        let refs = self.refs_of(noted.key(), sink, guard)?;
+        let mut old = Vec::new();
+        // Nothing may go before the new one is there.
+        if refs.contains_key(&noted.ref_name()) {
+            for id in refs.keys().filter_map(|name| SnapshotId::from_ref(name)) {
+                if id.key() == noted.key()
+                    && id.may_remove(noted.epoch(), Some(noted))
+                    && git.is_ancestor(id.commit(), noted.commit(), guard)?
+                {
+                    old.push(id);
+                }
+            }
+        }
+        self.remove(noted.key(), &refs, old, sink, guard)
+    }
+
+    /// `refs` is what the remote has for the key, and `old` are those to go.
+    fn remove(
+        &self,
+        key: &SnapshotKey,
+        refs: &BTreeMap<String, String>,
+        old: Vec<SnapshotId>,
+        sink: &mut dyn GitFrontend,
+        guard: &TransportGuard,
+    ) -> Result<SnapshotRemoval> {
         // Over HTTP, Git refuses a whole push if a branch or tag has the full
         // name of one of its refs, such as `refs/heads/refs/awman/…`.
         let ambiguous: HashSet<_> = refs
@@ -274,9 +319,7 @@ impl SnapshotMethod for GitRefs {
             _ => Ok(SnapshotRemoval { removed, failed }),
         }
     }
-}
 
-impl GitRefs {
     /// All refs that `ls-remote` lists for the key, also ones that only look so.
     fn refs_of(
         &self,
@@ -318,6 +361,42 @@ impl GitRefs {
 }
 
 impl RemotePushGit {
+    /// [`Self::push_head`], which in the same push also creates the ref that
+    /// notes it. `false` if the remote refuses that ref: the branch matters
+    /// more, so it is pushed alone.
+    pub fn push_head_noted(
+        &self,
+        branch: &str,
+        noted: &SnapshotId,
+        sink: &mut dyn GitFrontend,
+        guard: &TransportGuard,
+    ) -> Result<bool> {
+        let head = format!("HEAD:refs/heads/{branch}");
+        let [lease, note] = create_only(noted);
+        let refused = |error: &EngineError| {
+            !matches!(
+                error,
+                EngineError::GitAuth { .. } | EngineError::GitTransport { .. }
+            ) && guard.check().is_ok()
+        };
+        let args = ["push", "--atomic", &lease, "origin", &head, &note];
+        let noted = match self.run_transport(&args, sink, guard) {
+            Ok(_) => return guard.check().map(|()| true),
+            // The ref first: its commit changes nothing without the branch.
+            Err(error) if error.to_string().contains(NO_ATOMIC_PUSH) => {
+                match self.run_transport(&["push", &lease, "origin", &note], sink, guard) {
+                    Ok(_) => true,
+                    Err(error) if refused(&error) => false,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) if refused(&error) => false,
+            Err(error) => return Err(error),
+        };
+        self.push_head(branch, sink, guard)?;
+        Ok(noted)
+    }
+
     /// Save every tracked and untracked file that Git doesn't ignore as one
     /// commit on top of the agent's `HEAD`, or return `None` when neither the
     /// files nor `HEAD` changed since `previous`. The commit exists only in
@@ -448,9 +527,9 @@ impl RemotePushGit {
     }
 
     /// Make the clone hold the files of `tree`: `head` becomes `HEAD` of the
-    /// checked-out branch, and the difference stays
-    /// as changes that are not staged. Only another commit of a submodule is a
-    /// staged change, because nothing else can hold it. Files that Git doesn't know are left.
+    /// checked-out branch, and the difference stays as changes that are not
+    /// staged. Only another commit of a submodule is a staged change, because
+    /// nothing else can hold it. Files that Git doesn't know are left.
     ///
     /// No agent may be running in the clone: this writes the work tree by path,
     /// and would follow a directory that is swapped for a link.

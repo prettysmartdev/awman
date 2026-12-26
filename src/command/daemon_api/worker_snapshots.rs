@@ -108,7 +108,7 @@ pub async fn release(
     if !api.push_enabled() {
         return Err(AdmissionError::FeatureDisabled);
     }
-    let cancel = api.snapshots.token();
+    let cancel = api.snapshots.gate.token();
     let _cancel_on_drop = cancel.clone().drop_guard();
     run(api, request, git_auth, cancel.clone())
         .await
@@ -231,7 +231,7 @@ async fn run(
         )?,
         url,
     };
-    let slot = Arc::clone(&api.snapshots.slots)
+    let slot = Arc::clone(&api.snapshots.gate.slots)
         .try_acquire_owned()
         .map_err(|_| CommandError::SnapshotReleaseBusy)?;
     let deadline = std::time::Instant::now() + PUSH_FIRST_ATTEMPT_TIMEOUT;

@@ -163,6 +163,15 @@ impl SqliteSessionStore {
         })
     }
 
+    /// `None` until the session has seen one.
+    pub fn snapshot_epoch(&self, session: &str) -> Result<Option<u64>, DataError> {
+        self.with_conn(|conn| {
+            let sql = "SELECT snapshot_epoch FROM sessions WHERE id = ?1";
+            let epoch: Option<i64> = conn.query_row(sql, [session], |row| row.get(0))?;
+            Ok(epoch.map(|epoch| epoch as u64))
+        })
+    }
+
     /// Record a snapshot as the session's last one. One that was just taken is
     /// `pending`, any other is stored already.
     pub fn insert_snapshot(

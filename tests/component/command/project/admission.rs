@@ -95,7 +95,6 @@ fn fixture_with_setup(
         started_at: std::time::Instant::now(),
         setup_stopping: Default::default(),
         snapshots: Default::default(),
-        session_snapshots: Default::default(),
         task_handles: Default::default(),
         engines,
         sessions,
