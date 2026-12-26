@@ -1138,7 +1138,7 @@ impl ExecWorkflowCommand {
             // (without `on_failure` remediation). Not when an agent could not
             // be stopped: it may still be changing the workspace.
             let mut teardown_outcome = crate::engine::workflow::PhaseOutcome::default();
-            if cancelled && engine.agent_not_stopped() {
+            if cancelled && !teardown_steps.is_empty() && engine.agent_not_stopped() {
                 shared.lock().unwrap().keep_cancel_cleanup();
             }
             if !teardown_steps.is_empty() && !engine.abort_on_failure_triggered() {
