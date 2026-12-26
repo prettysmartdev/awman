@@ -30,7 +30,7 @@ use super::file_list::{nul_separated, parents, split_entry};
 use super::live_commit::{info, nul_joined, Checkout};
 use super::nested::{display, IGNORE_NESTED_EDITS};
 use super::session_worktree::observe;
-use super::{host_command, path_from_git_bytes, GitEngine, GitFrontend};
+use super::{host_command, index_times, path_from_git_bytes, GitEngine, GitFrontend};
 use crate::data::fs::git_metadata::PendingMetadataPublication;
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::message::{MessageLevel, UserMessage};
@@ -566,11 +566,18 @@ impl<'a> Merge<'a> {
     ) -> Result<std::result::Result<Kept, Merged>> {
         let changes = self.changes(&self.head, tree)?;
         self.refresh()?;
-        let locked = match self.checkout.lock_index() {
-            Ok(locked) => locked,
+        let mut locked = match self.checkout.lock_index() {
+            Ok(locked) => Some(locked),
             Err(error) => return Ok(Err(refused(128, &cause(&error)))),
         };
-        let kept = match self.apply(tree, exit_code, &changes, &BTreeMap::new(), sink)? {
+        let kept = match self.apply(
+            tree,
+            exit_code,
+            &changes,
+            &BTreeMap::new(),
+            &mut locked,
+            sink,
+        )? {
             Ok(kept) => kept,
             Err(refused) => return Ok(Err(refused)),
         };
@@ -582,17 +589,22 @@ impl<'a> Merge<'a> {
     /// anything failed, take the files back, and keep the lock until then.
     fn publish(
         &self,
-        mut locked: PendingMetadataPublication,
+        mut locked: Option<PendingMetadataPublication>,
         kept: &Kept,
         result: Result<()>,
     ) -> Result<()> {
-        result
-            .and_then(|()| self.checkout.save_index(MERGED))
-            .and_then(|()| self.checkout.fill_lock(&mut locked))
-            .map_err(|error| self.undo(kept, &error, false))?;
-        self.checkout
-            .publish_index(locked)
-            .map_err(|error| self.undo(kept, &error, false))
+        let publish = || {
+            result?;
+            self.checkout.save_index(MERGED)?;
+            if let Some(filled) = &mut locked {
+                let index = self.checkout.read_index(MERGED)?;
+                self.checkout.fill_lock(filled, &index)?;
+            }
+            locked
+                .take()
+                .map_or(Ok(()), |locked| self.checkout.publish_index(locked))
+        };
+        publish().map_err(|error| self.undo(kept, &error, false, &mut locked))
     }
 
     /// Change the files and the private index from `HEAD` to `tree`, while the
@@ -606,6 +618,7 @@ impl<'a> Merge<'a> {
         exit_code: i32,
         changes: &[Change],
         conflicts: &BTreeMap<Vec<u8>, Vec<String>>,
+        locked: &mut Option<PendingMetadataPublication>,
         sink: &mut dyn GitFrontend,
     ) -> Result<std::result::Result<Kept, Merged>> {
         if let Some(reason) = self.nested_in_the_way(changes)? {
@@ -613,6 +626,11 @@ impl<'a> Merge<'a> {
         }
         let moved_submodules = self.moved_submodules(changes)?;
         self.checkout.save_index(SAVED)?;
+        if index_times::is_split(&self.checkout.read_index(SAVED)?.bytes) {
+            let args = ["update-index", "--force-write-index"];
+            checked("update-index", self.checkout.run_on_files(&args, b"")?)?;
+            self.checkout.save_index(SAVED)?;
+        }
         let args = ["read-tree", "-n", "-m", "-u", &self.head, tree];
         let output = self.checkout.run_on_files(&args, b"")?;
         if !output.status.success() {
@@ -623,9 +641,14 @@ impl<'a> Merge<'a> {
         let nothing = |error: EngineError| {
             EngineError::Git(format!("nothing was merged: {}", self.reason(&error)))
         };
-        let kept = self.keep(tree, conflicts.keys()).map_err(nothing)?;
         let old = commit_of(&self.checkout, "ORIG_HEAD")?;
-        self.set_ref("ORIG_HEAD", &self.head).map_err(nothing)?;
+        let kept = self.keep(tree, changes, conflicts.keys(), locked, sink);
+        let kept = kept.map_err(nothing)?;
+        if let Err(error) = self.set_ref("ORIG_HEAD", &self.head) {
+            let root = WorkTree::open(self.checkout.root()).map_err(io)?;
+            self.record_times(&kept, &root, locked);
+            return Err(nothing(error));
+        }
         // This writes one file after the other, and is not a refusal any more.
         let args = ["read-tree", "-m", "-u", &self.head, tree];
         let output = self.checkout.run_on_files(&args, b"");
@@ -644,7 +667,7 @@ impl<'a> Merge<'a> {
         let output = match output {
             Ok(output) => output,
             Err(error) => {
-                let error = self.undo(&kept, &error, cut_short);
+                let error = self.undo(&kept, &error, cut_short, locked);
                 // Only tidiness: a leftover `ORIG_HEAD` does no harm.
                 let _ = match &old {
                     Some(old) => self.set_ref("ORIG_HEAD", old),
@@ -856,12 +879,19 @@ impl<'a> Merge<'a> {
         self.refresh()?;
         // Until the new index is complete, nobody can commit the files with
         // conflict markers as if they were resolved.
-        let locked = self.checkout.lock_index()?;
+        let mut locked = Some(self.checkout.lock_index()?);
         let changes = self.changes(&self.head, &computed.tree)?;
         if let Some(refused) = self.outside_in_the_way(computed)? {
             return Ok(refused);
         }
-        let kept = match self.apply(&computed.tree, 2, &changes, &computed.unmerged, sink)? {
+        let kept = match self.apply(
+            &computed.tree,
+            2,
+            &changes,
+            &computed.unmerged,
+            &mut locked,
+            sink,
+        )? {
             Ok(kept) => kept,
             Err(refused) => return Ok(refused),
         };

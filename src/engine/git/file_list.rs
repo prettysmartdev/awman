@@ -393,7 +393,7 @@ impl FileList<'_> {
                         )));
                     }
                     file.take(length).read_to_end(&mut bytes).map_err(io)?;
-                    fs::write(target, &bytes).map_err(io)?;
+                    write_new(target, &bytes, metadata.modified().ok()).map_err(io)?;
                 }
                 WorkTreeEntry::Absent if name == "index" => {}
                 _ => {
@@ -705,9 +705,18 @@ pub(super) fn write_copy(
     guard: &TransportGuard,
 ) -> Result<()> {
     let length = file.metadata().map_err(io)?.len();
-    let target = tree.join(path);
-    fs::create_dir_all(target.parent().unwrap_or(tree)).map_err(io)?;
-    let mut target = fs::File::create(target).map_err(io)?;
+    // Not through a link that someone has put there.
+    let tree = WorkTree::open(&tree.canonicalize().map_err(io)?).map_err(io)?;
+    let above = path.parent().unwrap_or(Path::new(""));
+    let mut target = tree
+        .create_directories(above)
+        .and_then(|()| tree.remove_file(path))
+        .or_else(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(error),
+        })
+        .and_then(|()| tree.create_file(path))
+        .map_err(io)?;
     let mut rest = file.take(length);
     while rest.limit() > 0 {
         guard.check()?;
@@ -716,6 +725,22 @@ pub(super) fn write_copy(
         }
     }
     Ok(())
+}
+
+/// Write a file that is only awman's in place of what is there. A link there is
+/// not followed.
+pub(super) fn write_new(
+    path: &Path,
+    bytes: &[u8],
+    modified: Option<std::time::SystemTime>,
+) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut file = fs::File::create_new(path)?;
+    file.write_all(bytes)?;
+    modified.map_or(Ok(()), |modified| file.set_modified(modified))
 }
 
 /// The directories above a path, without the root.

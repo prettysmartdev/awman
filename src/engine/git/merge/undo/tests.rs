@@ -99,6 +99,106 @@ fn a_squash_that_cannot_be_taken_back_keeps_its_message() {
     s.finish();
 }
 
+fn kept(at: &Path) -> Kept {
+    Kept {
+        places: BTreeMap::new(),
+        no_directories: BTreeSet::new(),
+        directories: BTreeMap::new(),
+        merged: at.join("merged"),
+        old: OldFiles::new(at, b"reserved").unwrap(),
+    }
+}
+
+/// Another process can put links into the directory with the old files.
+#[test]
+fn no_old_file_is_written_or_read_through_a_link() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let at = sandbox.path().canonicalize().unwrap();
+    std::fs::write(at.join("outside"), "outside").unwrap();
+    for name in ["root", "merged"] {
+        std::fs::create_dir(at.join(name)).unwrap();
+        std::fs::write(at.join(name).join("f"), "old").unwrap();
+    }
+    let root = WorkTree::open(&at.join("root")).unwrap();
+    let merged = WorkTree::open(&at.join("merged")).unwrap();
+    let link = |kept: &Kept, name: &str| {
+        let _ = std::fs::remove_file(kept.old.path.join(name));
+        std::os::unix::fs::symlink(at.join("outside"), kept.old.path.join(name)).unwrap();
+    };
+    let paths = || BTreeSet::from([b"f".to_vec()]);
+
+    let mut at_first = kept(&at);
+    link(&at_first, "untracked-0-f");
+    assert!(at_first.fill(&root, paths(), &Entries::new()).is_err());
+    link(&at_first, RESERVED);
+    assert!(at_first.old.reserve(b"reserved").is_err());
+
+    // One in place of a file that awman moves aside is replaced itself.
+    let kept = kept(&at);
+    link(&kept, "aside-0");
+    let removal = remove_written(&root, &kept, &merged, b"f", false, 0);
+    assert!(matches!(removal, Removal::Done));
+    // One in place of an old file is no old file.
+    link(&kept, "0-f");
+    let put = kept
+        .old
+        .tree
+        .put_file(Path::new("0-f"), &root, Path::new("f"));
+    assert!(put.is_err());
+    assert!(!at.join("root/f").exists());
+    drop((at_first, kept));
+    assert_eq!(std::fs::read(at.join("outside")).unwrap(), b"outside");
+    let left = WorkTree::open(&at).unwrap().names(Path::new("")).unwrap();
+    assert_eq!(left.len(), 3, "{left:?}");
+}
+
+/// The directories of a merge that was killed go, but not one that is in use,
+/// and not the only copy of an ignored file.
+#[test]
+fn leftovers_are_removed_unless_someone_needs_them() {
+    let sandbox = tempfile::tempdir().unwrap();
+    let at = sandbox.path().canonicalize().unwrap();
+    let in_git = |name: &str| at.join(name);
+    std::fs::create_dir(in_git("elsewhere")).unwrap();
+    std::fs::write(in_git("elsewhere/reserve"), "").unwrap();
+    std::os::unix::fs::symlink(in_git("elsewhere"), in_git("awman-merge-link")).unwrap();
+    std::fs::write(in_git("ignored"), "ignored").unwrap();
+    for (name, files) in [
+        ("empty", &[][..]),
+        ("killed", &["reserve", "0-f", "aside-0"]),
+        ("linked", &["reserve", "untracked-0-ignored"]),
+        ("only", &["reserve", "untracked-0-ignored"]),
+        ("on-purpose", &["0-f"]),
+    ] {
+        let directory = in_git(&format!("awman-merge-{name}"));
+        std::fs::create_dir(&directory).unwrap();
+        for file in files {
+            match name {
+                "linked" if *file != RESERVED => {
+                    std::fs::hard_link(in_git("ignored"), directory.join(file)).unwrap();
+                }
+                _ => std::fs::write(directory.join(file), "old").unwrap(),
+            }
+        }
+    }
+    let used = OldFiles::new(&at, b"reserved").unwrap();
+    let only = in_git("awman-merge-only");
+    assert_eq!(remove_leftovers(&at).unwrap(), vec![only.clone()]);
+    let mut left = WorkTree::open(&at).unwrap().names(Path::new("")).unwrap();
+    left.retain(|name| name.to_string_lossy().starts_with(OLD_FILES));
+    left.sort();
+    let mut expected = vec![
+        used.path.file_name().unwrap().to_owned(),
+        "awman-merge-link".into(),
+        "awman-merge-on-purpose".into(),
+        "awman-merge-only".into(),
+    ];
+    expected.sort();
+    assert_eq!(left, expected);
+    assert!(in_git("elsewhere/reserve").exists() && in_git("ignored").exists());
+    assert_eq!(std::fs::read_dir(only).unwrap().count(), 2);
+}
+
 /// A file or link that is saved after the comparison is put back.
 #[test]
 fn a_file_is_compared_again_before_it_is_removed() {
@@ -114,16 +214,13 @@ fn a_file_is_compared_again_before_it_is_removed() {
     std::fs::write(at.join("root/edited"), "mine").unwrap();
     std::fs::write(at.join("root/begun"), "mer").unwrap();
     std::os::unix::fs::symlink("mine", at.join("root/link")).unwrap();
-    let kept = Kept {
-        places: BTreeMap::new(),
-        no_directories: BTreeSet::new(),
-        merged: at.join("merged"),
-        directory: tempfile::tempdir_in(&at).unwrap(),
-    };
+    let kept = kept(&at);
     let root = WorkTree::open(&at.join("root")).unwrap();
     let merged = WorkTree::open(&kept.merged).unwrap();
-    let remove =
-        |path: &str, partial| remove_written(&root, &kept, &merged, path.as_bytes(), partial);
+    let remove = |path: &str, partial| {
+        let removal = remove_written(&root, &kept, &merged, path.as_bytes(), partial, 0);
+        matches!(removal, Removal::Done)
+    };
     for name in ["edited", "begun", "link"] {
         assert!(!remove(name, false), "{name}");
     }

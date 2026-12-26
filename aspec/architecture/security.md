@@ -1316,23 +1316,46 @@ commands in the work tree and follows `branch.<name>.mergeOptions`.
   them changed, and a full disk stops every further Git command. So awman
   prepares the way back before the files change (`engine::git::merge::undo`),
   and if that fails, nothing changes. `read-tree` first writes the files of the
-  merge to a private directory. The index before and after that shows which
-  paths change, also those that only the patterns of a sparse checkout add or
-  remove. The old files, with ignored ones in the way, are kept in a directory
+  merge to a private directory, with the `.gitattributes` files of the work tree
+  that the index doesn't have. The index before and after that shows which paths
+  change, also those that only the patterns of a sparse checkout add or remove.
+  The old files, with ignored ones in the way, are kept in a directory
   `awman-merge-*` in the Git directory: as hard links, or as copies where links
-  are not possible or the index marks a file as skip-worktree or
-  assume-unchanged. A merge deletes this directory when it ends. If awman itself
-  is killed, it stays.
+  are not possible. awman creates, reads and removes everything there relative to
+  the open directory, never through a link, and creates only new files. This
+  needs space for the new files in the temporary directory and in the work tree
+  together with the old ones, and for the old ones in a Git directory on another
+  file system.
+- A hard link changes a time of a file. awman's Git runs no filters and can't
+  compare a filtered file with its blob, so awman records the new times itself
+  (`engine::git::index_times`), in the private index and, after a failure, in the
+  live one while it is locked. It does that only for an entry whose data matched
+  the file before the link, and only if nothing but the data that the link or a
+  copy changes differs (the changed time; for a file put back as a copy also its
+  inode and owner). The data of symbolic links is not recorded.
+  A local change is still one, `core.trustCtime` stays as it is, and marks such
+  as assume-unchanged stay.
 - After a failure, awman compares each path with what was there before and with
   what the merge writes. This needs no Git command, and no disk space where the
   old files are hard links. A file of the merge is moved aside, compared again
-  and removed, and then the old files are put back. No step follows a link in
-  place of a directory. A file with other content stays, and the error names it.
-  A file with only the beginning of the merge's content is removed if Git's
-  error says that it could not be written, or if Git was killed and there is
-  only one such file; in the latter case, awman can't tell it from a file that
-  someone made shorter in that moment. A path that can't be put back doesn't
-  stop the others, and the error names it as missing.
+  and removed, and then the old files are put back. If the Git directory is on
+  another file system, the file is compared again in its place just before it is
+  removed, and a change between these two steps is lost. No step follows a link
+  in place of a directory. A file with other content stays, and the error names
+  it. A file with only the beginning of the merge's content is removed if Git
+  reported that it could not write a file, if the disk is full, or if Git was
+  killed and there is only one such file. awman can't tell it from a file that
+  someone made shorter in that moment. A path that can't be put back doesn't stop
+  the others, and the error names it as missing; no unfinished copy stays there.
+  Directories get their permissions back, but not another owner or an ACL.
+  FIFOs, sockets and devices below a replaced ignored directory have no copy, and
+  the error names them.
+- A merge deletes `awman-merge-*` when it ends, unless a file could not be
+  put back from it; then the error names the directory. If awman itself is killed, the
+  directory stays. The next merge in the same checkout deletes it while it holds the lock of the
+  index, without following a link, if it still has the mark (`reserve`) and no
+  process has that locked. One with the only copy of an ignored file stays, and
+  awman warns about it.
 - If a step after the replacement of the live index fails, such as moving the
   branch, awman does the same and puts the old index back. If something was
   staged meanwhile, `git read-tree` takes only the merge out of the index. If

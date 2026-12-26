@@ -1284,15 +1284,53 @@ If a merge can't be completed for another reason, for example because the disk i
 full, because a step takes longer than ten minutes, or because another program
 moved or locked the branch meanwhile, awman takes its changes back and the error
 gives the reason. Before it changes a file, awman keeps the old files and writes
-the new ones to a temporary directory. The disk with your temporary files needs
-space for that, and without it nothing is changed.
+the new ones to a temporary directory. If that fails, for example because there
+is not enough space, nothing is changed. The merge needs space for:
+
+- the new files, on the disk with your temporary files;
+- the new files again, on the disk with the work tree, where the old ones stay
+  until the merge ends;
+- the old files, on the disk with the Git directory, but only if that is another
+  one than the disk with the work tree, or if it has no hard links;
+- a few megabytes for the merge itself, on the first and the last of these.
 
 If the error says that the files are as they were, that includes ignored files
-that the merge had replaced. A file that you changed in that moment stays as it
-is, and the error names it. The error also names files that are missing because
-they could not be put back, for example because there is a new file in place of
-their directory. All other files are taken back. If awman could not take back
-the index, the error says that the result of the merge is still there.
+that the merge had replaced. Otherwise, the error names:
+
+- files that you or a program changed in that moment. They stay as they are.
+- files that are missing because they could not be put back, for example because
+  there is a new file in place of their directory.
+- FIFOs, sockets and devices in an ignored directory that the merge had
+  replaced. awman has no copy of them.
+
+It names the first ten of each and counts the others. If one of the old files is
+only in awman's directory `awman-merge-*` in the Git directory, awman keeps that
+directory, and the error says where it is. Delete it when you have what you need
+from it. All other files are taken back. If awman could not take back the index,
+the error says that the result of the merge is still there.
+
+When Git can't write a file, it can leave the beginning of it, or an empty file.
+awman then removes each file of the merge that has only the beginning of its new
+content, and puts the old one back. If you or a program made such a file shorter
+in that moment, awman can't tell the difference, and takes that back as well.
+
+If awman itself is killed during a merge, it can't take anything back. It can
+leave `index.lock` in the Git directory; awman never removes a lock that it does
+not hold, so delete that file before the next merge. The next merge in the same
+checkout removes the directory `awman-merge-*` that is left. If that has the only
+copy of an ignored file, awman keeps it, and warns at each merge until you delete
+it.
+
+Two cases need a step from you before a merge goes ahead:
+
+- A file with a content filter (as Git LFS uses) that was checked out in the
+  same second as the last change of the index can count as edited, because awman's
+  Git runs no filters to compare it. Run `git status` once in the checkout, then
+  merge again.
+- A symbolic link that you marked with `--assume-unchanged` or `--skip-worktree`,
+  and that a failed merge had changed, is put back with new file data. The next
+  merge then reports it as not up to date. Remove the mark, run `git status`, and
+  set the mark again.
 
 If the merge failed, awman keeps the worktree and can ask whether to launch a
 merge-fix agent. `--on-merge-failure` or `worktree.mergeFix.onFailure` accepts

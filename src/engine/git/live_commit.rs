@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use super::file_list::{checked, nul_separated, parents, plain, split_entry, write_copy};
+use super::file_list::{
+    checked, nul_separated, parents, plain, split_entry, write_copy, write_new,
+};
 use super::file_list::{FileList, LeftOut, LeftOutKind, Updated};
 use super::nested::{display, summary, IGNORE_NESTED_EDITS};
 use super::remote_push::{left_out_warning, publish_error};
@@ -105,6 +107,13 @@ pub(super) struct Checkout<'a> {
     private: PathBuf,
     guard: TransportGuard,
     _private: tempfile::TempDir,
+}
+
+/// An index and its time. Git compares that with the time of each file, to
+/// notice a change made in the same clock tick, so every copy needs it.
+pub(super) struct PrivateIndex {
+    pub bytes: Vec<u8>,
+    pub modified: std::time::SystemTime,
 }
 
 impl GitEngine {
@@ -208,7 +217,7 @@ impl<'a> Checkout<'a> {
         fs::create_dir(path.join("tree")).map_err(io)?;
         // Without the file, Git would take the one of `HEAD` or the index, and
         // find the repositories of submodules in the live Git directory.
-        fs::File::create(path.join("tree/.gitmodules")).map_err(io)?;
+        fs::File::create_new(path.join("tree/.gitmodules")).map_err(io)?;
         Ok(Self {
             engine,
             root,
@@ -293,11 +302,6 @@ impl<'a> Checkout<'a> {
         Ok(path)
     }
 
-    pub(super) fn private_size(&self, name: &str) -> Result<usize> {
-        let metadata = fs::metadata(self.private.join(name)).map_err(io)?;
-        Ok(metadata.len() as usize)
-    }
-
     pub(super) fn remove_private(&self, name: &str) {
         let _ = fs::remove_file(self.private.join(name));
     }
@@ -305,7 +309,7 @@ impl<'a> Checkout<'a> {
     /// Write a private file for Git to read, and return its path.
     pub(super) fn private_file(&self, name: &str, content: &[u8]) -> Result<PathBuf> {
         let path = plain(&self.private.join(name));
-        fs::write(&path, content).map_err(io)?;
+        write_new(&path, content, None).map_err(io)?;
         Ok(path)
     }
 
@@ -381,16 +385,20 @@ impl<'a> Checkout<'a> {
 
     /// Lock the live index, and make the private one a copy of it.
     pub(super) fn lock_index(&self) -> Result<PendingMetadataPublication> {
+        // The copy has the time of the original. Git compares it with the times of
+        // the files, to notice a change made in the same clock tick.
         let updated = self.files().copy_live_index(&self.guard)?;
-        let pending = self.lock(&updated).map_err(index_error)?;
-        copy_time(&self.index_dir.join("index"), &self.private.join("index"))?;
-        Ok(pending)
+        self.lock(&updated).map_err(index_error)
     }
 
-    /// Write the private index to the lock of the live one.
-    pub(super) fn fill_lock(&self, pending: &mut PendingMetadataPublication) -> Result<()> {
-        let index = self.private.join("index");
-        pending.replace(&index).map_err(index_error)
+    /// Write a private index to the lock of the live one.
+    pub(super) fn fill_lock(
+        &self,
+        pending: &mut PendingMetadataPublication,
+        index: &PrivateIndex,
+    ) -> Result<()> {
+        let result = pending.replace(&index.bytes, index.modified);
+        result.map_err(index_error)
     }
 
     /// Replace the live index by what [`Self::fill_lock`] has written.
@@ -405,17 +413,27 @@ impl<'a> Checkout<'a> {
         }
     }
 
-    /// Whether the private index is byte for byte a saved one.
-    pub(super) fn is_index(&self, name: &str) -> Result<bool> {
-        let read = |name| fs::read(self.private.join(name)).map_err(io);
-        Ok(read("index")? == read(name)?)
+    /// Read the private index, or a saved one.
+    pub(super) fn read_index(&self, name: &str) -> Result<PrivateIndex> {
+        let private = WorkTree::open(&self.private).map_err(io)?;
+        let WorkTreeEntry::File { mut file, .. } = private.entry(Path::new(name)).map_err(io)?
+        else {
+            return Err(io(std::io::ErrorKind::NotFound.into()));
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(io)?;
+        let modified = file.metadata().and_then(|m| m.modified()).map_err(io)?;
+        Ok(PrivateIndex { bytes, modified })
+    }
+
+    pub(super) fn write_index(&self, name: &str, index: &PrivateIndex) -> Result<()> {
+        let path = self.private.join(name);
+        write_new(&path, &index.bytes, Some(index.modified)).map_err(io)
     }
 
     /// Keep a copy of the private index for [`Self::restore_index`].
     pub(super) fn save_index(&self, name: &str) -> Result<()> {
-        let (index, saved) = (self.private.join("index"), self.private.join(name));
-        fs::copy(&index, &saved).map_err(io)?;
-        copy_time(&index, &saved)
+        self.write_index(name, &self.read_index("index")?)
     }
 
     /// Go back to a saved private index, also after a Git command that was
@@ -425,9 +443,7 @@ impl<'a> Checkout<'a> {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(io(error)),
             _ => {}
         }
-        let (index, saved) = (self.private.join("index"), self.private.join(name));
-        fs::copy(&saved, &index).map_err(io)?;
-        copy_time(&saved, &index)
+        self.write_index("index", &self.read_index(name)?)
     }
 
     /// Run Git with the private index, on the files in another directory.
@@ -629,17 +645,6 @@ pub(super) fn nul_joined(paths: &[&[u8]]) -> Vec<u8> {
         joined.push(0);
     }
     joined
-}
-
-/// Git compares the index's time with each file's to notice a change made in the
-/// same clock tick, so a copy of an index needs the time of the original.
-fn copy_time(from: &Path, to: &Path) -> Result<()> {
-    let copy = || {
-        let modified = fs::metadata(from)?.modified()?;
-        let to = fs::File::options().write(true).open(to)?;
-        to.set_modified(modified)
-    };
-    copy().map_err(io)
 }
 
 fn index_error(error: MetadataPublishError) -> EngineError {

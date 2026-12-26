@@ -358,7 +358,7 @@ impl FileList<'_> {
         let mut names = String::new();
         for (number, (_, target)) in links.iter().enumerate() {
             let file = scratch.path().join(number.to_string());
-            fs::write(&file, target).map_err(io)?;
+            write_new(&file, target, None).map_err(io)?;
             names.push_str(&format!("{}\n", plain(&file).display()));
         }
         let args = ["hash-object", "-w", "--no-filters", "--stdin-paths"];

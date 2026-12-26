@@ -776,6 +776,12 @@ fn unchanged_files_keep_their_index_data() {
     assert_ne!(before, "mtime: 0:0");
     // Written in the same second as the index: Git can't trust its times.
     repo.write("fresh", "1").commit("fresh");
+    let written = std::fs::metadata(repo.path().join("fresh")).unwrap();
+    let index = std::fs::File::options()
+        .write(true)
+        .open(repo.path().join(".git/index"))
+        .unwrap();
+    index.set_modified(written.modified().unwrap()).unwrap();
     repo.write("a.txt", "x");
     let paths = ["a.txt".to_owned()];
     engine(&sandbox)

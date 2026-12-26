@@ -2028,7 +2028,17 @@ fn a_file_that_cannot_be_put_back_is_named_and_does_not_stop_others() {
             .to_string();
         assert!(error.contains("are missing"), "{error}");
         assert!(error.contains("nothing is in its way): d/a; "), "{error}");
-        assert!(error.contains("are left as they are: d: "), "{error}");
+        assert!(error.contains("are left as they are: d; "), "{error}");
+        let old = error.split("the old files are in ").nth(1).unwrap();
+        let old = Path::new(old.split(": ").next().unwrap());
+        let old: Vec<_> = std::fs::read_dir(old)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let kept = old
+            .iter()
+            .find(|entry| entry.file_name().to_string_lossy().ends_with("-a"));
+        assert_eq!(std::fs::read(kept.unwrap().path()).unwrap(), b"a\n");
         let mut after = state(&sandbox, repo.path());
         assert_eq!(after.remove("file d").unwrap(), "100644 \"mine\\n\"");
         for name in ["file d", "file d/a", "status"] {
@@ -2163,6 +2173,289 @@ fn ignored_files_are_back_after_a_failed_merge() {
         let ours = |name: std::ffi::OsString| name.to_string_lossy().starts_with("awman-");
         assert!(!left.any(|entry| ours(entry.unwrap().file_name())));
     }
+    sandbox.finish();
+}
+
+/// The error output of Git ends when the disk is full, and it doesn't give every
+/// name back as it is. Many files can be incomplete, and none was made shorter by
+/// someone else then.
+#[cfg(unix)]
+#[test]
+fn many_unwritten_files_with_any_name_are_taken_back() {
+    use std::os::unix::ffi::OsStringExt;
+    let sandbox = sandbox("engine::merges::many_unwritten_files_with_any_name_are_taken_back");
+    let repo = start(&sandbox, sandbox.work().join("repo"));
+    let mut names: Vec<Vec<u8>> = (0..1500)
+        .map(|number| format!("a directory with a long name/{number:04}").into_bytes())
+        .collect();
+    for name in ["'quoted'", "end'", "new\nline", "tab\t", "umlaut \u{fc}"] {
+        names.push(name.into());
+    }
+    if cfg!(target_os = "linux") {
+        names.push(b"latin \xfc".to_vec());
+    }
+    let write = |content: &str| {
+        for name in &names {
+            let path = repo.path().join(std::ffi::OsString::from_vec(name.clone()));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+    };
+    write("old\n");
+    repo.commit("many files");
+    repo.create_branch("side").checkout("side");
+    write("new and longer\n");
+    repo.commit("on side");
+    repo.checkout("main");
+    let before = state(&sandbox, repo.path());
+    // Git may write no file at all, and the end of its output is lost.
+    let case = "*\" read-tree -m -u \"*) (trap '' XFSZ; ulimit -f 0; \
+                git \"$@\" 2>&1) | head -c 5000 >&2; exit 128;;";
+    let engine = engine_with_git(&sandbox, case);
+    let error = engine
+        .merge_branch_logged(repo.path(), "side", repo.path(), false, &mut sink())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("and the files are as they were"), "{error}");
+    assert!(error.contains(" more lines"), "{error}");
+    assert!(error.len() < 2000, "{error}");
+    let mut after = state(&sandbox, repo.path());
+    after.remove("state ORIG_HEAD");
+    let wrong = differences("many", &before, &after);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    merge(&sandbox, repo.path(), false).unwrap();
+    sandbox.finish();
+}
+
+/// awman's Git runs no filters, so it can't see that a filtered file has no
+/// local change except by its times.
+#[cfg(unix)]
+#[test]
+fn a_filtered_file_is_merged_also_after_a_failure() {
+    use std::os::unix::fs::MetadataExt;
+    let sandbox = sandbox("engine::merges::a_filtered_file_is_merged_also_after_a_failure");
+    for kind in ["merge", "squash", "fast-forward"] {
+        for fails in [None, Some("read-tree -m -u"), Some("update-ref -m")] {
+            if (kind, fails) == ("squash", Some("update-ref -m")) {
+                continue;
+            }
+            let name = format!("{kind} {}", fails.unwrap_or("").len());
+            let repo = start(&sandbox, sandbox.work().join(&name));
+            repo.git(&["config", "filter.upper.clean", "tr A-Z a-z"]);
+            repo.git(&["config", "filter.upper.smudge", "tr a-z A-Z"]);
+            repo.write(".gitattributes", "*.up filter=upper\n")
+                .write("w.up", "HELLO\n")
+                .commit("filtered");
+            repo.create_branch("side").checkout("side");
+            repo.write("w.up", "HELLO\nMORE\n").commit("on side");
+            repo.checkout("main");
+            if kind != "fast-forward" {
+                repo.write("m", "m\n").commit("on main");
+            }
+            assert_eq!(repo.git(&["cat-file", "-p", "HEAD:w.up"]), "hello");
+            // Git compares the times of files in seconds. A file that is as old
+            // as the index is compared by its content.
+            let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+            let file = std::fs::File::options()
+                .write(true)
+                .open(repo.path().join("w.up"))
+                .unwrap();
+            file.set_modified(hour_ago).unwrap();
+            repo.git(&["update-index", "-q", "--refresh"]);
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let squash = kind == "squash";
+            if let Some(fails) = fails {
+                let before = state(&sandbox, repo.path());
+                // Git compares it with the times of the files.
+                let index = || std::fs::metadata(repo.path().join(".git/index")).unwrap();
+                let written = index().modified().unwrap();
+                let engine = engine_with_git(&sandbox, &fail_at(fails, ""));
+                let error = engine
+                    .merge_branch_logged(repo.path(), "side", repo.path(), squash, &mut sink())
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("and the files are as they were"), "{error}");
+                // Before `git status` can refresh the index. The time is that of
+                // the last change, which is the removal of a hard link.
+                let data = repo.git(&["ls-files", "--debug", "w.up"]);
+                let file = std::fs::metadata(repo.path().join("w.up")).unwrap();
+                let changed = format!("ctime: {}:{}\n", file.ctime(), file.ctime_nsec());
+                assert!(data.contains(&changed), "{name}: {changed}{data}");
+                assert_eq!(index().modified().unwrap(), written, "{name}");
+                assert_eq!(repo.git(&["diff-files", "--name-only"]), "", "{name}");
+                let mut after = state(&sandbox, repo.path());
+                after.remove("state ORIG_HEAD");
+                let wrong = differences(&name, &before, &after);
+                assert!(wrong.is_empty(), "{wrong:#?}");
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+            }
+            merge(&sandbox, repo.path(), squash).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let merged = std::fs::read_to_string(repo.path().join("w.up")).unwrap();
+            assert_eq!(merged.to_lowercase(), "hello\nmore\n");
+        }
+    }
+
+    // A real edit is still one, also with the size and the time of the file.
+    let repo = start(&sandbox, sandbox.work().join("edited"));
+    mergeable(&repo);
+    let file = repo.path().join("f");
+    let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    repo.git(&["update-index", "-q", "--refresh"]);
+    let edited = std::fs::read_to_string(&file).unwrap().to_uppercase();
+    std::fs::write(&file, &edited).unwrap();
+    let written = std::fs::File::options().write(true).open(&file).unwrap();
+    written.set_modified(time).unwrap();
+    let error = failure(merge(&sandbox, repo.path(), false).unwrap_err());
+    assert!(!error.started);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+    sandbox.finish();
+}
+
+/// `git update-index --refresh` leaves entries with these marks as they are, so
+/// the new times of the files are recorded without it.
+#[cfg(unix)]
+#[test]
+fn a_marked_file_does_not_stop_the_next_merge() {
+    let sandbox = sandbox("engine::merges::a_marked_file_does_not_stop_the_next_merge");
+    for mark in ["--assume-unchanged", "--skip-worktree"] {
+        for kind in ["merge", "conflict"] {
+            for next in ["git", "awman"] {
+                let name = format!("{mark} {kind} {next}");
+                let repo = start(&sandbox, sandbox.work().join(&name));
+                writing(&repo, kind);
+                repo.git(&["update-index", mark, "a", "f"]);
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+                let before = state(&sandbox, repo.path());
+                let engine = engine_with_git(&sandbox, &fail_at("read-tree -m -u", ""));
+                let result = engine.merge_branch_logged(
+                    repo.path(),
+                    "side",
+                    repo.path(),
+                    false,
+                    &mut sink(),
+                );
+                assert!(matches!(result, Err(EngineError::Git(_))), "{result:?}");
+                let mut after = state(&sandbox, repo.path());
+                after.remove("state ORIG_HEAD");
+                let wrong = differences(&name, &before, &after);
+                assert!(wrong.is_empty(), "{wrong:#?}");
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+                let conflict = kind == "conflict";
+                if next == "git" {
+                    let args = ["merge", "--no-edit", "side"];
+                    let output = try_git(&sandbox, repo.path(), &args);
+                    assert_eq!(output.exit.success(), !conflict, "{name}");
+                } else {
+                    match merge(&sandbox, repo.path(), false) {
+                        Ok(_) if !conflict => {}
+                        Err(EngineError::MergeFailed(detail)) if detail.started => {}
+                        other => panic!("{name}: {other:?}"),
+                    }
+                }
+                let a = std::fs::read(repo.path().join("a")).unwrap();
+                assert_eq!(a, b"a, side\n", "{name}");
+                let unmerged = repo.git(&["ls-files", "-u"]);
+                assert_eq!(!unmerged.is_empty(), conflict, "{name}");
+            }
+        }
+    }
+    sandbox.finish();
+}
+
+/// Git also takes attributes from a file that is not in the index.
+#[cfg(unix)]
+#[test]
+fn converted_files_are_taken_back() {
+    let sandbox = sandbox("engine::merges::converted_files_are_taken_back");
+    let repo = start(&sandbox, sandbox.work().join("repo"));
+    repo.write("deep/er/a", "a\n").write("deep/b", "b\n");
+    repo.commit("more files");
+    repo.create_branch("side").checkout("side");
+    repo.write("deep/er/a", "side\n").write("deep/b", "side\n");
+    repo.write("deep/er/new", "side\n").commit("on side");
+    repo.checkout("main");
+    repo.write(".gitattributes", "* text\n")
+        .write("deep/.gitattributes", "* eol=crlf\n");
+    // A part of the index is in another file.
+    repo.git(&["update-index", "--split-index"]);
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let before = state(&sandbox, repo.path());
+    let look = format!(
+        "cp '{0}/deep/er/new' '{0}/../seen'; ",
+        repo.path().display()
+    );
+    let engine = engine_with_git(&sandbox, &fail_at("read-tree -m -u", &look));
+    let error = engine
+        .merge_branch_logged(repo.path(), "side", repo.path(), false, &mut sink())
+        .unwrap_err()
+        .to_string();
+    let seen = std::fs::read(sandbox.work().join("seen")).unwrap();
+    assert_eq!(seen, b"side\r\n");
+    assert!(error.contains("and the files are as they were"), "{error}");
+    let mut after = state(&sandbox, repo.path());
+    after.remove("state ORIG_HEAD");
+    let wrong = differences("converted", &before, &after);
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    // As a merge that was killed leaves it.
+    let leftover = repo.path().join(".git/awman-merge-old");
+    std::fs::create_dir(&leftover).unwrap();
+    std::fs::write(leftover.join("reserve"), "").unwrap();
+    merge(&sandbox, repo.path(), false).unwrap();
+    assert!(!leftover.exists());
+    sandbox.finish();
+}
+
+/// A directory that a merge removes, two names of one file, and a FIFO.
+#[cfg(unix)]
+#[test]
+fn directories_and_links_are_as_before_after_a_failed_merge() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox =
+        sandbox("engine::merges::directories_and_links_are_as_before_after_a_failed_merge");
+    let repo = start(&sandbox, sandbox.work().join("repo"));
+    repo.write("private/deep/a", "a\n").write("one", "same\n");
+    std::fs::hard_link(repo.path().join("one"), repo.path().join("two")).unwrap();
+    repo.write(".gitignore", "/ignored\n").commit("more files");
+    repo.create_branch("side").checkout("side");
+    remove(&repo, "private/deep/a");
+    remove(&repo, "two");
+    repo.write("one", "side\n").write("two", "side\n");
+    repo.write("ignored", "side\n")
+        .git(&["add", "-f", "ignored"]);
+    repo.commit("on side");
+    repo.checkout("main");
+    remove(&repo, "two");
+    std::fs::hard_link(repo.path().join("one"), repo.path().join("two")).unwrap();
+    std::fs::create_dir_all(repo.path().join("private/deep")).unwrap();
+    let mode = |name: &str| {
+        let metadata = std::fs::metadata(repo.path().join(name)).unwrap();
+        metadata.permissions().mode() & 0o777
+    };
+    for (name, mode) in [("private", 0o700), ("private/deep", 0o750)] {
+        let permissions = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(repo.path().join(name), permissions).unwrap();
+    }
+    std::fs::create_dir(repo.path().join("ignored")).unwrap();
+    let fifo = repo.path().join("ignored/fifo");
+    sandbox.command("mkfifo").arg(&fifo).run().assert_success();
+    // `two` still is the old file: only `one` was written.
+    let old = repo.path().join("one").display().to_string();
+    let link = format!(
+        "rm '{0}/two'; ln '{0}/../old' '{0}/two'; ",
+        repo.path().display()
+    );
+    std::fs::hard_link(&old, sandbox.work().join("old")).unwrap();
+    let engine = engine_with_git(&sandbox, &fail_at("read-tree -m -u", &link));
+    let error = engine
+        .merge_branch_logged(repo.path(), "side", repo.path(), false, &mut sink())
+        .unwrap_err()
+        .to_string();
+    let special = "were no regular files, and awman has no copy of them: ignored/fifo: ";
+    assert!(error.contains(special), "{error}");
+    assert!(!error.contains("changed meanwhile"), "{error}");
+    assert_eq!((mode("private"), mode("private/deep")), (0o700, 0o750));
+    assert_eq!(repo.git(&["status", "--porcelain"]), "");
     sandbox.finish();
 }
 

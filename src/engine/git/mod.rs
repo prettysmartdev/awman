@@ -19,6 +19,7 @@ pub mod credential_socket;
 mod file_list;
 pub mod frontend;
 mod host_command;
+mod index_times;
 pub mod lease_transport;
 mod live_commit;
 mod merge;
