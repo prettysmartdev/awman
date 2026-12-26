@@ -1653,3 +1653,32 @@ fn an_index_over_several_packs_is_left_out() {
     drop(git);
     sandbox.finish();
 }
+
+/// A sparse file costs an agent nothing, and its copy costs the host all of it.
+#[cfg(unix)]
+#[test]
+fn a_ref_that_is_too_large_is_not_copied() {
+    let s = sandbox("engine::snapshot::a_ref_that_is_too_large_is_not_copied");
+    let world = World::new(&s);
+    let refs = world.repo.path().join(".git/refs/heads");
+    std::fs::create_dir_all(refs.join("deep/er")).unwrap();
+    std::fs::write(refs.join("deep/er/one"), world.repo.head()).unwrap();
+    let isolate = || {
+        let engine = world.method().engine;
+        engine.isolate_snapshot(
+            world.repo.path(),
+            world.url(),
+            world.transport(),
+            guard(),
+            None,
+        )
+    };
+    let git = isolate().unwrap();
+    assert!(git.metadata_dir().join("refs/heads/deep/er/one").is_file());
+    let large = std::fs::File::create(refs.join("large")).unwrap();
+    large.set_len(200 << 20).unwrap();
+    let error = isolate().err().expect("copied").to_string();
+    assert!(error.contains("ref is too large"), "{error}");
+    drop((git, world));
+    s.finish();
+}

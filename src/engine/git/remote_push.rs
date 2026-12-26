@@ -3,12 +3,14 @@
 //! operations use no system/global config; transport alone uses host credentials.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use super::transport::{CredentialSource, HostGitTransport, TransportGuard};
 use super::{CommitIdentity, GitCommand, GitEngine, GitFrontend};
 use crate::data::fs::git_metadata::{GitMetadataCopy, MetadataPublishError, MetadataSnapshot};
+use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::git_transport::{GitTransportOp, SafeRemote};
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::engine::error::EngineError;
@@ -167,6 +169,48 @@ fn copy_regular(source: &Path, dest: &Path) -> Result<()> {
             dest.display()
         ))
     })
+}
+
+/// A loose ref is one line. More than this is none.
+const MAX_REF_BYTES: u64 = 64 << 10;
+
+/// Copy the loose refs. An agent can put files of any size and number there,
+/// so each is limited, and so are all together.
+fn copy_refs(metadata: &Path, to: &Path) -> Result<()> {
+    const MAX_REFS: usize = 200_000;
+    let root = WorkTree::open(metadata).map_err(io)?;
+    let mut left = MAX_REFS;
+    let mut todo = vec![PathBuf::from("refs")];
+    while let Some(directory) = todo.pop() {
+        // A ref that Git is packing at this moment is in `packed-refs` then.
+        let Some(names) = root.list(&directory, left).map_err(io)? else {
+            continue;
+        };
+        left -= names.len();
+        fs::create_dir_all(to.join(&directory)).map_err(io)?;
+        for name in names {
+            let at = directory.join(&name);
+            match root.entry(&at).map_err(io)? {
+                WorkTreeEntry::Directory { .. } => todo.push(at),
+                WorkTreeEntry::Absent => {}
+                _ if name.as_encoded_bytes().ends_with(b".lock") => {}
+                WorkTreeEntry::File { file, .. } => {
+                    let mut bytes = Vec::new();
+                    file.take(MAX_REF_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(io)?;
+                    if bytes.len() as u64 > MAX_REF_BYTES {
+                        return Err(EngineError::Git("a Git ref is too large".into()));
+                    }
+                    fs::write(to.join(&at), bytes).map_err(io)?;
+                }
+                WorkTreeEntry::Link(_) => {
+                    return Err(EngineError::Git("a Git ref is a link".into()));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// All but `info`, which can name objects elsewhere on the host.
@@ -402,7 +446,8 @@ impl GitEngine {
             head: Some(head),
             index: Some(snapshot(&metadata.join("index"))?),
         };
-        for name in ["refs", "packed-refs", "shallow"] {
+        copy_refs(metadata, dir)?;
+        for name in ["packed-refs", "shallow"] {
             let source = metadata.join(name);
             if source.try_exists().map_err(|error| io_at(&source, error))? {
                 copy_regular(&source, &dir.join(name))?;
