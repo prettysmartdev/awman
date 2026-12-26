@@ -2024,7 +2024,11 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
 
         // Cleanup has finished. Retire its recovery recipe before publishing
         // the terminal row; a crash after this point needs no repeated cleanup.
-        if let Err(error) = self.paths.remove_command_cleanup(&session_id, &command_id) {
+        // A cancelled run that skipped teardown beside an agent it could not
+        // stop keeps the recipe, and the next start finishes that teardown.
+        if state_writer.cleanup_kept() {
+            tracing::warn!(%command_id, "Cancelled teardown is kept for the next start");
+        } else if let Err(error) = self.paths.remove_command_cleanup(&session_id, &command_id) {
             tracing::warn!(%error, "Failed to retire command cleanup recipe");
         }
         context_finish

@@ -480,18 +480,21 @@ const REMOVAL_SETTLE: Duration = Duration::from_secs(2);
 /// `grace` is how long the runtime waits after SIGTERM before it kills; zero
 /// kills at once. The stop gets [`CLI_TIMEOUT`] beyond that grace to answer.
 ///
-/// `Ok(true)` means the container is gone, including when it already was;
-/// `Ok(false)` that it stopped but is still there, because its removal was
-/// refused. A CLI that refused a step may only mean "no such container", so
-/// the container is then looked up. An error means it may still run: the
-/// stop was refused and it is still listed, or the runtime gave no answer
-/// (missing CLI, stopped daemon, deadline reached), which is never read as
-/// gone.
+/// `Ok` means the container no longer runs: the runtime stopped it, or
+/// refused and does not list it. After a stop the runtime accepted, a
+/// removal or lookup that fails is a cleanup warning, not a failed stop:
+/// the runtime may still be removing a remove-on-exit container. An error
+/// means it may still run: the stop was refused and it is still listed, or
+/// the runtime gave no answer (missing CLI, stopped daemon, deadline
+/// reached), which is never read as gone.
+///
+/// A launch whose `run` process is still alive is stopped through
+/// `process::stop_launch`, since its container may not exist yet.
 pub(super) fn cli_stop_and_remove(
     cli: &ContainerCli,
     id: &str,
     grace: Duration,
-) -> Result<bool, EngineError> {
+) -> Result<(), EngineError> {
     use crate::engine::host_cli::{bounded_output, CLI_TIMEOUT};
     let seconds = grace.as_secs().to_string();
     let stop = bounded_output(
@@ -499,29 +502,36 @@ pub(super) fn cli_stop_and_remove(
         cli.bin,
         grace + CLI_TIMEOUT,
     )?;
-    let remove = bounded_output(cli.command().args(["rm", id]), cli.bin, CLI_TIMEOUT)?;
-    if stop.status.success() && remove.status.success() {
-        return Ok(true);
-    }
+    let stopped = stop.status.success();
+    let leftover = |error: &dyn std::fmt::Display| {
+        tracing::warn!(container = id, %error, "a stopped container was not removed");
+        Ok(())
+    };
+    let refused = |step: &str, output: &std::process::Output| {
+        let reason = String::from_utf8_lossy(&output.stderr);
+        EngineError::Container(format!("{} {step} {id} failed: {}", cli.bin, reason.trim()))
+    };
+    let remove = match bounded_output(cli.command().args(["rm", id]), cli.bin, CLI_TIMEOUT) {
+        Ok(remove) if stopped && remove.status.success() => return Ok(()),
+        Ok(remove) => remove,
+        Err(error) if stopped => return leftover(&error),
+        Err(error) => return Err(error),
+    };
     // A container the runtime removes on exit can stay listed for a moment
     // while that removal finishes.
     let settled = Instant::now() + REMOVAL_SETTLE;
-    while (cli.exists)(cli, id)? {
-        if Instant::now() < settled {
-            std::thread::sleep(Duration::from_millis(100));
-            continue;
+    loop {
+        match (cli.exists)(cli, id) {
+            Ok(false) => return Ok(()),
+            Ok(true) if Instant::now() < settled => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(true) if stopped => return leftover(&refused("rm", &remove)),
+            Ok(true) => return Err(refused("stop", &stop)),
+            Err(error) if stopped => return leftover(&error),
+            Err(error) => return Err(error),
         }
-        let refused = |step: &str, output: &std::process::Output| {
-            let reason = String::from_utf8_lossy(&output.stderr);
-            format!("{} {step} {id} failed: {}", cli.bin, reason.trim())
-        };
-        if stop.status.success() {
-            tracing::warn!(error = %refused("rm", &remove), "a stopped container was not removed");
-            return Ok(false);
-        }
-        return Err(EngineError::Container(refused("stop", &stop)));
     }
-    Ok(true)
 }
 
 /// The image-store operations every host-CLI build backend (Docker, Apple)

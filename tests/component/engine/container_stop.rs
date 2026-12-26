@@ -123,6 +123,11 @@ fn a_stop_reports_gone_only_when_the_runtime_confirmed_it(
         fake.on(&["rm"]).stderr("in use\n").exit(1);
         runtime.stop(&handle()).unwrap();
 
+        // Stopped, and then the removal or the lookup gives no usable
+        // answer: still stopped, the rest is cleanup.
+        fake.on(&[list]).stderr("cannot connect\n").exit(1);
+        runtime.stop(&handle()).unwrap();
+
         // The runtime is down: every call fails, which is not "gone".
         fake.on(&["stop"]).stderr("cannot connect\n").exit(1);
         fake.on(&["rm"]).stderr("cannot connect\n").exit(1);
@@ -176,16 +181,45 @@ impl SessionFrontend for Session {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn cancelling_a_run_stops_and_removes_its_container_once_without_a_failure() {
+    cancel_a_run(
+        "engine::container_stop::cancelling_a_run_stops_and_removes_its_container_once_without_a_failure",
+        false,
+    )
+    .await;
+}
+
+/// `run` has started but its container does not exist yet: the runtime
+/// refuses the stop and lists nothing. That is not "gone" while `run` lives,
+/// so the stop is repeated and reaches the container once it appears.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancel_before_the_container_exists_stops_it_once_it_appears() {
+    cancel_a_run(
+        "engine::container_stop::a_cancel_before_the_container_exists_stops_it_once_it_appears",
+        true,
+    )
+    .await;
+}
+
+async fn cancel_a_run(test: &'static str, before_the_container_exists: bool) {
     for (bin, grace, list, _) in RUNTIMES {
-        let mut s = crate::support::sandbox(
-            "engine::container_stop::cancelling_a_run_stops_and_removes_its_container_once_without_a_failure",
-        );
+        let mut s = crate::support::sandbox(test);
         opt_in(&mut s);
         let fake = s.install_fake(crate::support::fake_cli_exe(), bin);
         fake.on(&["run"]).hold_until_released();
         // The stop ends the held `run`, as stopping a real container does.
-        fake.on(&["stop"]).touch(&fake.dir().join("release"));
-        fake.on(&["rm"]);
+        let exists = {
+            let fake = fake.clone();
+            move || {
+                fake.on(&["stop"]).touch(&fake.dir().join("release"));
+                fake.on(&["rm"]);
+            }
+        };
+        if before_the_container_exists {
+            fake.on(&["stop"]).stderr("no such container\n").exit(1);
+            fake.on(&["rm"]).stderr("no such container\n").exit(1);
+        } else {
+            exists();
+        }
         fake.on(&[list])
             .stdout(if bin == "docker" { "" } else { "[]" });
         let runtime = std::sync::Arc::new(runtime(&s, bin));
@@ -215,8 +249,16 @@ async fn cancelling_a_run_stops_and_removes_its_container_once_without_a_failure
             runtime.clone() as std::sync::Arc<dyn AgentRuntimeEngine>,
             Box::new(io),
             async move {
+                let limit = std::time::Duration::from_secs(20);
                 tokio::task::spawn_blocking(move || {
-                    started.wait_until_held(std::time::Duration::from_secs(20))
+                    started.wait_until_held(limit);
+                    if before_the_container_exists {
+                        // It appears after the first stop, removal and lookup.
+                        std::thread::spawn(move || {
+                            started.wait_for_calls(4, limit);
+                            exists();
+                        });
+                    }
                 })
                 .await
                 .unwrap();
@@ -233,7 +275,11 @@ async fn cancelling_a_run_stops_and_removes_its_container_once_without_a_failure
                 .filter(|call| call.argv.first().is_some_and(|arg| arg == verb))
                 .count()
         };
-        assert_eq!((count("stop"), count("rm")), (1, 1), "{bin}");
+        if before_the_container_exists {
+            assert!(count("stop") > 1, "{bin}: the stop was repeated");
+        } else {
+            assert_eq!((count("stop"), count("rm")), (1, 1), "{bin}");
+        }
         assert!(fake
             .calls()
             .iter()

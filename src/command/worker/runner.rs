@@ -1067,11 +1067,18 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
                 .await
             {
                 tracing::error!(%error, id = %job_id, "failed to stop cancelled command containers");
-                // The work server must not take the workspace as free.
-                active.finish.lock().unwrap().release.get_or_insert((
-                    ReleaseReason::Error,
+                // The work server must not take the workspace as free,
+                // whoever cancelled the job.
+                let mut finish = active.finish.lock().unwrap();
+                let (reason, cause) = finish
+                    .release
+                    .take()
+                    .unwrap_or((ReleaseReason::Error, None));
+                let cause = cause.map(|cause| format!("{cause}; ")).unwrap_or_default();
+                finish.release = Some((
+                    reason,
                     Some(format!(
-                        "the job's containers could not be stopped: {error}"
+                        "{cause}the job's containers could not be stopped: {error}"
                     )),
                 ));
             }
@@ -1083,7 +1090,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
                 active.finish.lock().unwrap().release.get_or_insert((
                     if self.core_shutdown.is_cancelled() { ReleaseReason::Shutdown } else { ReleaseReason::Error }, Some("worker job cancelled by its owner".into()),
                 ));
-                cancel.cancel(); execution.await;
+                cancel.cancel(); stop_containers().await; execution.await;
             },
             _ = async { if let Some(ms) = timeout { tokio::time::sleep(Duration::from_millis(ms)).await; } else { std::future::pending::<()>().await; } } => { cancel.cancel(); job_cancel.cancel(); stop_containers().await; execution.await; },
         }

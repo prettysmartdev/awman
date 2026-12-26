@@ -33,8 +33,9 @@
 //! genuinely differ.
 
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::data::session::AgentHandle;
 use crate::engine::agent_runtime::execution::{
@@ -568,15 +569,17 @@ pub(super) fn spawn_pty_bridged(
             .find(|(key, _)| key == crate::data::git_layout::GIT_PROTECTION_LABEL)
             .map(|(_, value)| value.clone()),
         cli,
-        child: None,
-        pty_child: Some(child),
+        run: RunProcess::watch(prompt_files, move || {
+            let mut child = child;
+            let code = child.wait()?.exit_code();
+            Ok((code.try_into().unwrap_or(-1), None))
+        }),
         pty_master: Some(master_arc),
         stdin_injector: Some(bridge.stdin_injector),
         container_name: instance.name.0.clone(),
         started_at,
         attach_socket,
         leases,
-        prompt_files,
     };
     Ok(AgentExecution::new(
         handle,
@@ -640,15 +643,13 @@ pub(super) fn spawn_piped(
             .find(|(key, _)| key == crate::data::git_layout::GIT_PROTECTION_LABEL)
             .map(|(_, value)| value.clone()),
         cli,
-        child: Some(child),
-        pty_child: None,
+        run: RunProcess::piped(prompt_files, child),
         pty_master: None,
         stdin_injector: None,
         container_name: instance.name.0.clone(),
         started_at,
         attach_socket: None,
         leases,
-        prompt_files,
     };
     Ok(AgentExecution::new(
         handle,
@@ -721,15 +722,13 @@ pub(super) fn spawn_piped_interactive(
             .find(|(key, _)| key == crate::data::git_layout::GIT_PROTECTION_LABEL)
             .map(|(_, value)| value.clone()),
         cli,
-        child: Some(child),
-        pty_child: None,
+        run: RunProcess::piped(prompt_files, child),
         pty_master: None,
         stdin_injector: Some(bridge.stdin_injector),
         container_name: instance.name.0.clone(),
         started_at,
         attach_socket: None,
         leases,
-        prompt_files,
     };
     Ok(AgentExecution::new(
         handle,
@@ -740,16 +739,68 @@ pub(super) fn spawn_piped_interactive(
     .with_program_status(bridge.program_status))
 }
 
-/// Cancellation's stop: a stopped container that could not be removed is a
-/// failed cleanup the user must see.
-fn stop_and_require_removal(cli: &ContainerCli, name: &str) -> Result<(), EngineError> {
-    if cli_stop_and_remove(cli, name, cli.stop_grace)? {
-        return Ok(());
+/// The runtime CLI's own `run` process of one launch. A thread waits on it
+/// from the start, so a stop can tell whether the launch has ended. The
+/// thread also keeps the launch's temporary mounts until then, which the
+/// guest can read for as long as its container runs, waited on or not.
+struct RunProcess {
+    exited: Arc<AtomicBool>,
+    /// Exit code and, for a piped run, the signal that ended it.
+    status: std::thread::JoinHandle<std::io::Result<(i32, Option<i32>)>>,
+}
+
+impl RunProcess {
+    fn watch(
+        prompt_files: Vec<PromptFileGuard>,
+        wait: impl FnOnce() -> std::io::Result<(i32, Option<i32>)> + Send + 'static,
+    ) -> Self {
+        let exited = Arc::new(AtomicBool::new(false));
+        let flag = exited.clone();
+        let status = std::thread::spawn(move || {
+            let status = wait();
+            flag.store(true, Ordering::SeqCst);
+            drop(prompt_files);
+            status
+        });
+        Self { exited, status }
     }
-    Err(EngineError::Container(format!(
-        "{name} stopped but {} could not remove it",
-        cli.bin
-    )))
+
+    fn piped(prompt_files: Vec<PromptFileGuard>, mut child: std::process::Child) -> Self {
+        Self::watch(prompt_files, move || {
+            let status = child.wait()?;
+            #[cfg(unix)]
+            let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+            #[cfg(not(unix))]
+            let signal = None;
+            Ok((status.code().unwrap_or(-1), signal))
+        })
+    }
+}
+
+/// Cancellation's stop. Until this launch's `run` process has exited, its
+/// container may not exist yet, or be created and not started, and the
+/// runtime then answers a stop as if nothing were left to stop. So the stop
+/// is repeated until that process ends, and a launch that outlives the
+/// deadline is reported as possibly still running.
+fn stop_launch(cli: &ContainerCli, name: &str, run_exited: &AtomicBool) -> Result<(), EngineError> {
+    let deadline = Instant::now() + cli.stop_grace + crate::engine::host_cli::CLI_TIMEOUT;
+    loop {
+        let stop = cli_stop_and_remove(cli, name, cli.stop_grace);
+        // The `run` process ends a moment after its container does.
+        let retry = Instant::now() + Duration::from_secs(1);
+        while !run_exited.load(Ordering::SeqCst) && Instant::now() < retry {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if run_exited.load(Ordering::SeqCst) {
+            return stop;
+        }
+        if Instant::now() >= deadline {
+            return stop.and(Err(EngineError::Container(format!(
+                "{} run of {name} has not ended",
+                cli.bin
+            ))));
+        }
+    }
 }
 
 // ─── The execution backend ──────────────────────────────────────────────────
@@ -765,11 +816,7 @@ pub(super) struct ContainerExecution {
     /// Which CLI owns this container — the binary `cancel` shells out to and
     /// the name that appears in this backend's error messages.
     cli: ContainerCli,
-    /// Set when running with piped stdio.
-    child: Option<std::process::Child>,
-    /// Set when running PTY-bridged. `portable_pty::Child` has its own wait
-    /// API and cannot be unified with `std::process::Child`.
-    pty_child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    run: RunProcess,
     /// Master PTY end. Held alive so the resize task can call into it and so
     /// the PTY isn't torn down before the child has finished writing.
     pty_master: Option<PtyMaster>,
@@ -791,88 +838,30 @@ pub(super) struct ContainerExecution {
     /// drop. Not read directly — held purely for its `Drop`.
     #[allow(dead_code)]
     leases: Vec<CredentialLease>,
-    /// This launch's temporary mounts. Released when the child
-    /// exits: `wait_blocking` consumes this backend then, and an unwaited drop
-    /// hands them to a thread that outlasts the child.
-    prompt_files: Vec<PromptFileGuard>,
-}
-
-impl Drop for ContainerExecution {
-    /// An execution dropped unwaited leaves its container running for a later
-    /// reattach, and the guest can still read its temporary mounts. Keep
-    /// them until the CLI child exits. When awman exits first the thread dies
-    /// with it and the files stay on disk for that guest.
-    fn drop(&mut self) {
-        let prompt_files = std::mem::take(&mut self.prompt_files);
-        let child = self.child.take();
-        let pty_child = self.pty_child.take();
-        if prompt_files.is_empty() || (child.is_none() && pty_child.is_none()) {
-            return;
-        }
-        std::thread::spawn(move || {
-            if let Some(mut child) = child {
-                let _ = child.wait();
-            }
-            if let Some(mut child) = pty_child {
-                let _ = child.wait();
-            }
-            drop(prompt_files);
-        });
-    }
 }
 
 impl ExecutionBackend for ContainerExecution {
-    fn wait_blocking(mut self: Box<Self>) -> Result<AgentExitInfo, EngineError> {
-        // PTY-bridged path: wait on the portable-pty child.
-        if let Some(mut child) = self.pty_child.take() {
-            let status = child
-                .wait()
-                .map_err(|e| EngineError::Container(format!("wait {} (pty): {e}", self.cli.bin)))?;
-            // Drop the master AFTER the child exits so the reader thread sees
-            // EOF cleanly.
-            self.pty_master = None;
-            // Close the attach rendezvous socket now that the container has
-            // exited, rather than leaving it to the eventual drop of `self`.
-            drop(self.attach_socket.take());
-            let exit_code = status.exit_code().try_into().unwrap_or(-1);
-            return Ok(AgentExitInfo {
-                exit_code,
-                signal: None,
-                started_at: self.started_at,
-                ended_at: chrono::Utc::now(),
-            });
+    fn wait_blocking(self: Box<Self>) -> Result<AgentExitInfo, EngineError> {
+        let mut this = *self;
+        let (exit_code, signal) = this
+            .run
+            .status
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("the waiting thread panicked")))
+            .map_err(|e| EngineError::Container(format!("wait {}: {e}", this.cli.bin)))?;
+        // Drop the PTY master AFTER the child exits so the reader thread sees
+        // EOF cleanly. A piped run instead gets the backend hook: after an
+        // interactive run, docker leaves stdio in O_NONBLOCK mode on Unix.
+        if this.pty_master.take().is_none() {
+            (this.cli.post_wait)();
         }
-
-        // Piped path: wait on std::process::Child.
-        let mut child = self
-            .child
-            .take()
-            .ok_or_else(|| EngineError::Container("execution already waited".into()))?;
-        let status = child
-            .wait()
-            .map_err(|e| EngineError::Container(format!("wait {}: {e}", self.cli.bin)))?;
-
-        // Backend hook: after an interactive run, docker leaves stdio in
-        // O_NONBLOCK mode on Unix. Restore it.
-        (self.cli.post_wait)();
-
-        // Piped runs never open an attach socket, but drop it explicitly for
-        // symmetry with the PTY-bridged path above.
-        drop(self.attach_socket.take());
-
-        let exit_code = status.code().unwrap_or(-1);
-        #[cfg(unix)]
-        let signal = {
-            use std::os::unix::process::ExitStatusExt;
-            status.signal()
-        };
-        #[cfg(not(unix))]
-        let signal = None;
-
+        // Close the attach rendezvous socket now that the container has
+        // exited, rather than leaving it to the eventual drop of `this`.
+        drop(this.attach_socket.take());
         Ok(AgentExitInfo {
             exit_code,
             signal,
-            started_at: self.started_at,
+            started_at: this.started_at,
             ended_at: chrono::Utc::now(),
         })
     }
@@ -928,14 +917,15 @@ impl ExecutionBackend for ContainerExecution {
     }
 
     fn cancel(&self) -> Result<(), EngineError> {
-        stop_and_require_removal(&self.cli, &self.container_name)
+        stop_launch(&self.cli, &self.container_name, &self.run.exited)
     }
 
     fn cancel_handle(&self) -> crate::engine::agent_runtime::execution::CancelHandle {
         let cli = self.cli.clone();
         let name = self.container_name.clone();
+        let run_exited = self.run.exited.clone();
         crate::engine::agent_runtime::execution::CancelHandle::stopping(move || {
-            stop_and_require_removal(&cli, &name)
+            stop_launch(&cli, &name, &run_exited)
         })
     }
 

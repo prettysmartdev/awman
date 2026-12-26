@@ -1995,6 +1995,11 @@ impl ExecWorkflowCommandFrontend for ApiDispatchFrontend {
         }
         Ok(())
     }
+    fn keep_cancel_cleanup(&mut self) {
+        if let Some(writer) = &self.state_writer {
+            writer.keep_cleanup();
+        }
+    }
     fn report_workflow_summary(&mut self, summary: &WorkflowSummary) {
         self.event_bus.emit(EventPayload::StatusMessage {
             phase: "workflow".to_string(),

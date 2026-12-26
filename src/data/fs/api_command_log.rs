@@ -31,6 +31,7 @@ use crate::data::fs::api_paths::ApiPaths;
 #[derive(Clone)]
 pub struct CommandStateWriter {
     worktree: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    cleanup_kept: std::sync::Arc<std::sync::atomic::AtomicBool>,
     contributions: std::sync::Arc<std::sync::Mutex<ResultContributions>>,
     mount_receipts: std::sync::Arc<std::sync::Mutex<Vec<tempfile::NamedTempFile>>>,
     paths: ApiPaths,
@@ -130,6 +131,7 @@ impl CommandStateWriter {
     ) -> Self {
         Self {
             worktree: Default::default(),
+            cleanup_kept: Default::default(),
             contributions: Default::default(),
             mount_receipts: Default::default(),
             paths,
@@ -271,6 +273,17 @@ impl CommandStateWriter {
     pub fn write(&self, state: &impl serde::Serialize) -> Result<(), DataError> {
         self.paths
             .write_command_workflow_state(&self.session_id, &self.command_id, state)
+    }
+
+    /// The saved cleanup is still owed: teardown did not run beside an agent
+    /// that may still be running, so the next start finishes it.
+    pub fn keep_cleanup(&self) {
+        self.cleanup_kept
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn cleanup_kept(&self) -> bool {
+        self.cleanup_kept.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn write_cleanup(

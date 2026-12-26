@@ -707,7 +707,7 @@ Before teardown starts, awman re-checks the [workflow prerequisites](#workflow-p
 
 ### Teardown on cancel
 
-When an API client [cancels a running command](09-api-and-remote-mode.md#cancel-a-command), the workflow stops, and teardown still runs so cleanup steps are kept. The publishing steps `push_branch`, `create_pull_request` and `poll_ci` are skipped, and no `on_failure` retry or remediation is started. The command ends `cancelled` with exit code 130. If awman could not confirm that an agent stopped, teardown is skipped too: the agent may still be changing the workspace, and the warning names its step and container.
+When an API client [cancels a running command](09-api-and-remote-mode.md#cancel-a-command), the workflow stops, and teardown still runs so cleanup steps are kept. The publishing steps `push_branch`, `create_pull_request` and `poll_ci` are skipped, and no `on_failure` retry or remediation is started. The command ends `cancelled` with exit code 130. If awman could not confirm that an agent stopped, teardown is skipped too: the agent may still be changing the workspace, and the warning names its step and container. The daemon keeps that teardown and runs it at its next start.
 
 ### Workspace exclusions and containers
 

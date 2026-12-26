@@ -449,7 +449,7 @@ impl ContainerBackend for DockerBackend {
     fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
         // A stopped container that was not removed is left to `remove_agent`.
         let cli = self.cli();
-        host_cli_backend::cli_stop_and_remove(&cli, &handle.id, cli.stop_grace).map(|_| ())
+        host_cli_backend::cli_stop_and_remove(&cli, &handle.id, cli.stop_grace)
     }
 
     fn remove_agent_checked(
@@ -568,7 +568,7 @@ impl ContainerBackend for DockerBackend {
 
     fn stop_and_remove(&self, id: &str) -> Result<(), EngineError> {
         let cli = self.cli();
-        host_cli_backend::cli_stop_and_remove(&cli, id, cli.stop_grace).map(|_| ())
+        host_cli_backend::cli_stop_and_remove(&cli, id, cli.stop_grace)
     }
 
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
