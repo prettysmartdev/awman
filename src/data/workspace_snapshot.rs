@@ -177,6 +177,16 @@ fn is_hex(text: &str, lengths: &[usize]) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// `snapshots` of a session, as its creator sent it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSnapshots {
+    /// Names the line of work that the snapshots belong to.
+    pub key: String,
+    /// The snapshot to start from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
 /// Why a snapshot would leave out files of the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

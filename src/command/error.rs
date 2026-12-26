@@ -572,6 +572,20 @@ pub enum CommandError {
     #[error("the workspace changed while the snapshot was taken ({path}); try again")]
     SnapshotWorkspaceChanged { path: String },
 
+    #[error("snapshots are only for this computer's owner, over the local listener")]
+    SnapshotsOwnerOnly,
+
+    #[error("the session was created without snapshots")]
+    SnapshotsNotEnabled,
+
+    /// The caller's epoch is lower than one that the session has seen.
+    #[error("lease_epoch {epoch} is lower than one that this session has seen")]
+    SnapshotLeaseLost { epoch: u64 },
+
+    /// `stored` or `keep` names a snapshot that no other machine has yet.
+    #[error("snapshot '{id}' is not stored (yet), so older ones must stay")]
+    SnapshotPending { id: String },
+
     #[error("too many snapshot releases are running; try again later")]
     SnapshotReleaseBusy,
 
@@ -1086,6 +1100,10 @@ impl CommandError {
         | CommandError::SnapshotIncomplete { .. }
         | CommandError::SnapshotEmptyRepository
         | CommandError::SnapshotWorkspaceChanged { .. }
+        | CommandError::SnapshotsOwnerOnly
+        | CommandError::SnapshotsNotEnabled
+        | CommandError::SnapshotLeaseLost { .. }
+        | CommandError::SnapshotPending { .. }
         | CommandError::SnapshotReleaseBusy
         | CommandError::SnapshotRemoteFailed { .. }
         | CommandError::CredentialsLost
@@ -1171,6 +1189,8 @@ impl CommandError {
             | "snapshot_incomplete"
             | "snapshot_empty_repository"
             | "snapshot_workspace_changed"
+            | "snapshots_not_enabled"
+            | "snapshot_pending"
             | "merge_target_dirty"
             | "merge_conflict"
             | "worktree_exists"
@@ -1225,7 +1245,7 @@ impl CommandError {
                 // An unfamiliar remote code remains intact, but never claims a
                 // caller-error HTTP status just because its exit value is 2/4.
                 Self::Relayed(_) => 500,
-                Self::SnapshotReleaseBusy => 409,
+                Self::SnapshotReleaseBusy | Self::SnapshotLeaseLost { .. } => 409,
                 Self::SnapshotRemoteFailed { .. } => 502,
                 _ => match self.exit_code() {
                     2 => 400,
@@ -1418,6 +1438,10 @@ impl CommandError {
             | CommandError::SnapshotIncomplete { .. }
             | CommandError::SnapshotEmptyRepository
             | CommandError::SnapshotWorkspaceChanged { .. }
+            | CommandError::SnapshotsOwnerOnly
+            | CommandError::SnapshotsNotEnabled
+            | CommandError::SnapshotLeaseLost { .. }
+            | CommandError::SnapshotPending { .. }
             | CommandError::SnapshotReleaseBusy
             | CommandError::RemoteSessionMissing
             | CommandError::WorkItemNotFound { .. }
@@ -1670,6 +1694,10 @@ impl CommandError {
             CommandError::SnapshotIncomplete { .. } => "snapshot_incomplete",
             CommandError::SnapshotEmptyRepository => "snapshot_empty_repository",
             CommandError::SnapshotWorkspaceChanged { .. } => "snapshot_workspace_changed",
+            CommandError::SnapshotsOwnerOnly => "forbidden",
+            CommandError::SnapshotsNotEnabled => "snapshots_not_enabled",
+            CommandError::SnapshotLeaseLost { .. } => "lease_lost",
+            CommandError::SnapshotPending { .. } => "snapshot_pending",
             CommandError::SnapshotReleaseBusy => "worker_busy",
             CommandError::SnapshotRemoteFailed { code, .. } => code,
             CommandError::CommandSecretsLost => "secrets_lost",

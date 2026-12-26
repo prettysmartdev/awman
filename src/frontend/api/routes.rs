@@ -91,6 +91,8 @@ struct CreateSessionRequest {
     #[serde(default)]
     project: Option<crate::data::project::ProjectLaunchRef>,
     #[serde(default)]
+    snapshots: Option<crate::data::workspace_snapshot::SessionSnapshots>,
+    #[serde(default)]
     labels: Labels,
     /// WI 0145: decoded before the generic body by `git_auth::SessionBody`.
     #[serde(skip)]
@@ -125,6 +127,9 @@ pub struct SessionResponse {
     /// caller credential. Never the credential itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_auth: Option<serde_json::Value>,
+    /// As the session's creator sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshots: Option<crate::data::workspace_snapshot::SessionSnapshots>,
     #[serde(default)]
     #[serde(deserialize_with = "crate::command::daemon_api::worker::stored_labels")]
     labels: Labels,
@@ -186,6 +191,7 @@ impl From<SessionRecord> for SessionResponse {
             base_ref: s.base_ref,
             merge_refs: s.merge_refs,
             push: s.push,
+            snapshots: s.snapshots,
             git_auth: s
                 .git_auth_kind
                 .map(|kind| serde_json::json!({ "kind": kind })),
@@ -1974,6 +1980,7 @@ async fn create_submission(
             push: body.push,
             git_auth: body.git_auth.0,
             project: body.project,
+            snapshots: body.snapshots,
         },
         labels: body.labels,
     };

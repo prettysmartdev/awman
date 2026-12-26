@@ -26,6 +26,8 @@ use crate::data::session_status::SessionStatus;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
     pub project_id: Option<String>,
+    /// `snapshots` as the session's creator sent it.
+    pub snapshots: Option<crate::data::workspace_snapshot::SessionSnapshots>,
     pub context_key: Option<String>,
     pub id: String,
     pub workdir: String,
@@ -793,12 +795,13 @@ impl SqliteSessionStore {
         Self::add_column_if_missing(conn, "idempotency_keys", "resource_kind", "TEXT")?;
         Self::add_column_if_missing(conn, "idempotency_keys", "resource_id", "TEXT")?;
         Self::add_column_if_missing(conn, "commands", "active_execution_id", "TEXT")?;
+        crate::data::session_snapshots::migrate(conn)?;
         crate::data::automation_store::migrate(conn)?;
         crate::data::fs::schema_version::migrate_ids(conn)?;
         Ok(())
     }
 
-    fn add_column_if_missing(
+    pub(in crate::data) fn add_column_if_missing(
         conn: &Connection,
         table: &str,
         column: &str,
@@ -933,7 +936,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots \
              FROM sessions WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], session_record_from_row)?;
@@ -965,7 +968,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots \
              FROM sessions ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], session_record_from_row)?;
@@ -987,7 +990,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots \
              FROM sessions WHERE status = ?1 ORDER BY created_at",
         )?;
         let rows = stmt.query_map(params![status.as_str()], session_record_from_row)?;
@@ -1078,7 +1081,7 @@ impl SqliteSessionStore {
         labels: &[LabelSelector],
     ) -> Result<Vec<SessionRecord>, DataError> {
         let mut sql = String::from(
-            "SELECT id,workdir,created_at,status,closed_at,setup_status,session_type,cloned_path,repo_url,branch,base_ref,merge_refs,push,git_auth_kind,context_key,project_id FROM sessions s WHERE 1=1",
+            "SELECT id,workdir,created_at,status,closed_at,setup_status,session_type,cloned_path,repo_url,branch,base_ref,merge_refs,push,git_auth_kind,context_key,project_id,snapshots FROM sessions s WHERE 1=1",
         );
         let mut args: Vec<Value> = Vec::new();
         if let Some(status) = status {
@@ -1137,7 +1140,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots \
              FROM sessions \
              WHERE setup_status IN ('initializing', 'cloning_repository', \
                                     'setting_up_branch', 'merging_refs', 'running_ready') \
@@ -2079,6 +2082,9 @@ fn status_column<T>(
 fn session_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
     Ok(SessionRecord {
         project_id: row.get(15)?,
+        snapshots: row
+            .get::<_, Option<String>>(16)?
+            .and_then(|json| serde_json::from_str(&json).ok()),
         id: row.get(0)?,
         workdir: row.get(1)?,
         created_at: row.get(2)?,

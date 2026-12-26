@@ -1141,6 +1141,7 @@ mod persistence_contracts {
                 push: false,
                 mount_authority: None,
                 project: None,
+                snapshots: None,
             },
             engines.clone(),
             sessions.clone(),

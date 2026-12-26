@@ -326,7 +326,6 @@ impl RemotePushGit {
         placed: &[String],
         guard: &TransportGuard,
     ) -> Result<Option<WorkspaceSnapshot>> {
-        // LEASE FENCE: once leases exist, check here that `epoch` is current.
         guard.check()?;
         self.prepare_snapshot_metadata()?;
         let head = self

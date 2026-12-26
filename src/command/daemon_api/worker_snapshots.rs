@@ -14,11 +14,11 @@ use crate::command::session_create::{validate_repo_url, DEFAULT_REPO_URL_SCHEMES
 use crate::command::session_git_transport::{
     credential_socket_dir, git_auth_scope, git_failure_code, transport_for_credential,
 };
-use crate::data::fs::api_db::failure_codes;
+use crate::data::fs::api_db::{failure_codes, SqliteSessionStore};
 use crate::data::git_transport::GitAuthSpec;
 use crate::data::message::RecordingMessageSink;
 use crate::data::workspace_snapshot::{
-    SnapshotId, SnapshotIdError, SnapshotKey, SnapshotMethodName,
+    SessionSnapshots, SnapshotId, SnapshotIdError, SnapshotKey, SnapshotMethodName,
 };
 use crate::engine::error::EngineError;
 use crate::engine::git::push_retry::PUSH_FIRST_ATTEMPT_TIMEOUT;
@@ -118,6 +118,72 @@ pub async fn release(
         })
 }
 
+fn invalid(reason: impl Into<String>) -> CommandError {
+    CommandError::SnapshotInvalid {
+        reason: reason.into(),
+    }
+}
+
+fn parse_key(key: &str) -> Result<SnapshotKey, CommandError> {
+    if !(1..=MAX_KEY_CHARS).contains(&key.chars().count()) {
+        return Err(invalid("key must have 1 to 200 characters"));
+    }
+    Ok(SnapshotKey::new(key))
+}
+
+fn parse_epoch(epoch: &serde_json::Number) -> Result<u64, CommandError> {
+    epoch
+        .as_u64()
+        .filter(|epoch| *epoch <= MAX_LEASE_EPOCH)
+        .ok_or_else(|| invalid("lease_epoch must be a whole number from 0 to 9007199254740991"))
+}
+
+fn parse_id(field: &str, id: &str) -> Result<SnapshotId, CommandError> {
+    match id.parse::<SnapshotId>() {
+        Ok(id) if id.epoch() <= MAX_LEASE_EPOCH && id.number() < MAX_LEASE_EPOCH => Ok(id),
+        Ok(_) | Err(SnapshotIdError::Invalid) => {
+            Err(invalid(format!("{field} is not a snapshot ID")))
+        }
+        Err(SnapshotIdError::UnknownMethod { method }) => {
+            Err(CommandError::SnapshotMethodUnavailable { method })
+        }
+    }
+}
+
+fn parse_id_of(key: &SnapshotKey, field: &str, id: &str) -> Result<SnapshotId, CommandError> {
+    let id = parse_id(field, id)?;
+    if id.key() != key {
+        return Err(invalid(format!("{field} is a snapshot of another key")));
+    }
+    Ok(id)
+}
+
+/// Check `snapshots` of a new session, and return its `from`.
+pub fn validate_snapshots(
+    snapshots: &SessionSnapshots,
+) -> Result<Option<SnapshotId>, CommandError> {
+    parse_key(&snapshots.key)?;
+    let from = snapshots.from.as_deref();
+    from.map(|from| parse_id("from", from)).transpose()
+}
+
+/// A session that starts from a snapshot of its own key has seen its epoch.
+pub fn first_epoch(snapshots: &SessionSnapshots) -> Option<u64> {
+    let from: SnapshotId = snapshots.from.as_deref()?.parse().ok()?;
+    (*from.key() == SnapshotKey::new(&snapshots.key)).then(|| from.epoch())
+}
+
+/// The one check that a caller still owns the session's line of work: before
+/// a snapshot is taken, and again before it is pushed. Until sessions have
+/// owner leases, the caller's own number counts, which only goes up.
+#[allow(dead_code)]
+fn check_epoch(store: &SqliteSessionStore, session: &str, epoch: u64) -> Result<(), CommandError> {
+    match store.raise_snapshot_epoch(session, epoch)? {
+        true => Ok(()),
+        false => Err(CommandError::SnapshotLeaseLost { epoch }),
+    }
+}
+
 /// Remove the key's snapshots up to `lease_epoch` that are older than `keep`, or all
 /// of them without one. `git_auth` serves this request only.
 async fn run(
@@ -128,33 +194,14 @@ async fn run(
 ) -> Result<SnapshotsReleased, CommandError> {
     let url = request.repo_url;
     validate_repo_url(&url, DEFAULT_REPO_URL_SCHEMES, git_auth.is_some())?;
-    let invalid = |reason: &str| CommandError::SnapshotInvalid {
-        reason: reason.into(),
-    };
-    if !(1..=MAX_KEY_CHARS).contains(&request.key.chars().count()) {
-        return Err(invalid("key must have 1 to 200 characters"));
-    }
+    let key = parse_key(&request.key)?;
     // Compared with the snapshots only and stored nowhere: a release needs no
     // lease and locks out no session.
-    let epoch = request
-        .lease_epoch
-        .as_u64()
-        .filter(|epoch| *epoch <= MAX_LEASE_EPOCH)
-        .ok_or_else(|| invalid("lease_epoch must be a whole number from 0 to 9007199254740991"))?;
-    let key = SnapshotKey::new(&request.key);
+    let epoch = parse_epoch(&request.lease_epoch)?;
     let keep = request
         .keep
-        .map(|id| id.parse::<SnapshotId>())
-        .transpose()
-        .map_err(|error| match error {
-            SnapshotIdError::Invalid => invalid("keep is not a snapshot ID"),
-            SnapshotIdError::UnknownMethod { method } => {
-                CommandError::SnapshotMethodUnavailable { method }
-            }
-        })?;
-    if keep.as_ref().is_some_and(|keep| *keep.key() != key) {
-        return Err(invalid("keep is a snapshot of another key"));
-    }
+        .map(|id| parse_id_of(&key, "keep", &id))
+        .transpose()?;
     // A `keep` that a session here still has as `pending` or `failed` is to be
     // `409 snapshot_pending`. There is none until sessions take snapshots.
     let credential = git_auth
