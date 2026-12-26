@@ -1448,14 +1448,23 @@ What a snapshot holds:
   `sparse_checkout`, `submodule_changes` or `nested_repository`. A submodule
   that is too large to check counts as `submodule_changes`.
 
-Each session takes one snapshot at a time and stores them in order. Each stored
-one is a push to the repository. GitHub recommends at most 6 pushes a minute for
-one repository, which many sessions on one repository can pass, and it refuses
-files over 100 MB. Closing a session removes no stored snapshot.
+Each session takes one snapshot at a time and stores them in order. Storing one
+is a push to the repository. If `stored` names a newer snapshot than before, the
+clean-up is a second push, when there is anything to remove. So a caller that
+sends `stored` each time makes two pushes for each snapshot. GitHub recommends
+at most 6 pushes a minute for one repository, which is about three such
+snapshots a minute for all sessions together, and it refuses files over 100 MB.
+Closing a session removes no stored snapshot.
+
+A snapshot fails if it would have to copy more than 10 GiB of Git objects that
+are new since the session's last one.
 
 With `push: true`, awman also creates such a ref for the commit that it pushes
-after a command, so that it knows its own work later. It keeps the last one of
-the key and removes it together with the snapshots; `removed` counts it too.
+after a command, so that it knows its own work later. The ref goes in the same
+push as the branch, and removing the one before it is a push of its own. If
+there is nothing to push but the ref, awman tries that once. A failure is only
+logged, and the command succeeds all the same. awman keeps the last one of the
+key and removes it together with the snapshots; `removed` counts it too.
 
 | `code` | HTTP status | Meaning |
 |--------|-------------|---------|
@@ -1469,7 +1478,8 @@ the key and removes it together with the snapshots; `removed` counts it too.
 | `snapshot_pending` | 409 | `stored` names a snapshot that is `pending` or `failed`. Nothing is taken or removed |
 | `snapshot_method_unavailable` | 409 | This awman does not have the method that made the ID |
 | `credentials_lost` | 409 | The session's Git credentials were lost in a restart. Send `git_auth` |
-| `feature_disabled` | 503 | Worker push is disabled, or the worker is draining or recovering |
+| `feature_disabled` | 503 | Worker push is disabled, or the worker is draining |
+| `feature_degraded` | 503 | The worker is recovering from a crash. Try again later |
 
 #### Release snapshots
 
@@ -1512,8 +1522,8 @@ pushes to one repository, such as 6 a minute on GitHub, so release snapshots as
 you go instead of collecting thousands of them.
 
 The route follows the same switch as creating a session: while worker push is
-disabled, or the worker is draining or recovering, it is refused with the same
-`503` answer. A release takes at most two minutes, and ends early when the
+disabled or the worker is draining, it is refused with `503 feature_disabled`,
+and while the worker is recovering with `503 feature_degraded`. A release takes at most two minutes, and ends early when the
 client disconnects or the daemon stops. Some of the snapshots may then already
 be gone, so repeat the request.
 

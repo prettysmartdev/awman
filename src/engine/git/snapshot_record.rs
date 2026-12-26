@@ -383,15 +383,18 @@ mod tests {
         settle("new.txt");
         let (git, taken) = take(Some(&second), 3);
         let third = (git, taken.expect("the content changed"));
+        let before_mode = stamp("new.txt");
         // Only the mode.
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         settle("new.txt");
         take(Some(&third), 4).1.expect("the mode changed");
-        fs::remove_file(&path).unwrap();
-        let (git, _) = take(Some(&third), 5);
-        assert!(!git.files.files.contains_key(&b"new.txt"[..]));
-        drop((first, second, third, git));
+        // What the workspace no longer has is forgotten.
+        let mut files = third.0.files.clone();
+        assert!(files.known(b"new.txt", &before_mode).is_some());
+        files.keep_only(&BTreeMap::from([(b"a".to_vec(), None)]));
+        assert!(files.known(b"new.txt", &before_mode).is_none());
+        drop((first, second, third));
         sandbox.finish();
     }
 }

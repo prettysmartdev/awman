@@ -1420,6 +1420,33 @@ When a remote API session is created with `push: true`, awman pushes the session
 - **Untrusted metadata:** agents can write the clone's `.git`, so absence of hooks immediately after clone provides no protection. Push-back imports only inert objects and refs into a private Git directory outside the mount, rejects symlinks/special files in imported metadata, disables hooks and fsmonitor explicitly, and never imports the clone's config, index, alternates, attributes, or signing/transport helpers. Work-tree staging/committing uses no system/global config, preventing configured filters from executing on agent files. Only identity values and the inert object format are preserved; transport uses a newly authored `origin` pinned to the session's persisted `repo_url`, with trusted host credentials. No agent-authored configuration is evaluated as host commands. Commit objects and the resulting index/ref are copied back without executing Git in the writable clone.
 - **Scope:** only `refs/heads/<session branch>` on `origin` is pushed, and only when the session was explicitly created with `push: true`. Explicit workflow `push_branch` steps execute in the container, accept branch names rather than force options/refspecs, and delimit positional arguments with `--`.
 
+### Workspace snapshots
+
+A snapshot is taken on the host, from a clone that an agent may be changing at
+that moment, and is then pushed where others can read it. So these rules hold:
+
+- **No program from the clone runs.** Git works in a private directory outside
+  the mount, with none of the clone's configuration, hooks, filters or
+  attributes. The same holds for every submodule.
+- **No file from outside the clone gets into a snapshot.** Git only lists paths.
+  awman opens each one itself, relative to the clone and without following a
+  link in any component, so a directory that is swapped for a link leads
+  nowhere. Git's alternates are never copied.
+- **No name from outside the clone gets into an error.** Git lists by path and
+  can follow such a link. awman confirms with the same reader that a path is the
+  clone's before it names it, and never passes on what Git prints while listing.
+- **Copying is bounded.** Of the clone's Git objects, at most 10 GiB are copied
+  for one snapshot. All submodules together may cost 100 repositories, 1 GiB and
+  200,000 entries. A file is copied up to the size it had when it was opened,
+  and cancelling stops a copy.
+- **An unchanged file is skipped only where its times are reliable**: on ext4,
+  XFS and Btrfs under Linux. Everywhere else every file is read again.
+- **Clean-up removes only what the caller no longer needs**: never a snapshot of
+  a later owner, the one just taken, or one still on its way.
+
+Snapshots are for the local owner only. Anyone who can read the repository can
+read the ones stored there.
+
 ### Host Git configuration and session credentials
 
 Every host-side Git network operation disables the system Git configuration. A
