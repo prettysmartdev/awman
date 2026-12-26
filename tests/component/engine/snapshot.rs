@@ -948,13 +948,13 @@ fn storing_fetching_and_removing_work_over_http() {
 fn a_removal_spares_every_ref_with_a_similar_name() {
     let sandbox = sandbox("engine::snapshot::a_removal_spares_every_ref_with_a_similar_name");
     let world = World::new(&sandbox);
-    let ids = [1, 2, 3].map(|n| {
+    let ids = [1, 2, 3, 4].map(|n| {
         world.repo.write("new.txt", format!("version {n}"));
         world.stored(n, None).id
     });
     let lookalikes = [
         format!("refs/heads/{}", ids[0].ref_name()),
-        format!("refs/tags/{}", ids[0].ref_name()),
+        format!("refs/tags/{}", ids[3].ref_name()),
         ids[1].ref_name() + "x",
     ];
     for name in &lookalikes {
@@ -966,12 +966,16 @@ fn a_removal_spares_every_ref_with_a_similar_name() {
     let sink = &mut RecordingMessageSink::new();
     let done = world
         .method()
-        .remove_older(&key(), 3, None, sink, &guard())
+        .remove_older(&key(), 4, None, sink, &guard())
         .unwrap();
-    assert_eq!(done.removed, [ids[0].clone(), ids[2].clone()]);
-    // Its pattern would match the longer name too.
-    assert_eq!(done.failed, [ids[1].clone()]);
-    assert!(world.is_stored(&ids[1]));
+    assert_eq!(done.removed, [ids[2].clone()]);
+    // Git would refuse the push over HTTP, or the pattern of the second one
+    // would match the longer name too.
+    let failed = [&ids[0], &ids[1], &ids[3]].map(Clone::clone);
+    assert_eq!(done.failed, failed);
+    for id in &failed {
+        assert!(world.is_stored(id));
+    }
     for name in &lookalikes {
         assert!(world.remote_refs().contains(name), "{name}");
     }

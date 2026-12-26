@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 const RELEASE: &str = "/v1/worker/snapshots/release";
@@ -136,6 +136,31 @@ async fn release_removes_only_what_its_owner_no_longer_needs() {
     assert_not_persisted(s.root(), TOKEN);
 }
 
+/// The URL of a web server that answers every request, but not as Git does.
+fn not_a_git_server(s: &TestSandbox) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = s.ports().tcp_listener();
+    let url = format!("http://{}/r.git", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let listener = TcpListener::from_std(listener).unwrap();
+    let server = tokio::spawn(async move {
+        while let Ok((mut connection, _)) = listener.accept().await {
+            let _ = connection.read(&mut [0; 4096]).await;
+            let page = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n<html>\n";
+            let _ = connection.write_all(page.as_bytes()).await;
+        }
+    });
+    (url, server)
+}
+
+/// Every SSH connection ends as that of a host which has no such repository.
+fn refuse_ssh(s: &TestSandbox) {
+    let command = "echo 'ERROR: Repository not found.' >&2; exit 1; :";
+    s.command("git")
+        .args(["config", "--global", "core.sshCommand", command])
+        .run()
+        .assert_success();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_release_says_why_and_removes_nothing() {
     let s = sandbox("daemon::snapshot_release::a_refused_release_says_why_and_removes_nothing");
@@ -154,6 +179,8 @@ async fn a_refused_release_says_why_and_removes_nothing() {
     let down = FakeGitHttp::builder(&s, &root)
         .fail_before_response(usize::MAX)
         .start();
+    let (not_git, web) = not_a_git_server(&s);
+    refuse_ssh(&s);
     let wrong = "test-secret-snapshot-wrong";
     s.redact(wrong);
     let (server, owner) = start_for_owner(&s).await;
@@ -216,6 +243,16 @@ async fn a_refused_release_says_why_and_removes_nothing() {
             502,
             "push_failed",
         ),
+        (
+            json!({"repo_url": not_git, "git_auth": null}),
+            502,
+            "push_failed",
+        ),
+        (
+            json!({"repo_url": "ssh://git@git.example/absent.git", "git_auth": null}),
+            502,
+            "push_failed",
+        ),
     ]
     .into_iter()
     .chain(bad_epochs)
@@ -250,6 +287,8 @@ async fn a_refused_release_says_why_and_removes_nothing() {
         let answer = release(&server, &owner, body).await;
         assert_eq!(answer, (200, json!({"removed": 0, "failed": 0})));
     }
+    web.abort();
+    let _ = web.await;
     owner.stop().await;
     server.shutdown().await;
     for secret in [TOKEN, wrong] {
@@ -486,6 +525,33 @@ async fn a_branch_with_the_name_of_a_removed_snapshot_survives_a_race() {
     let answer = release(&server, &owner, body).await;
     assert!(branch.is_file(), "the branch was deleted");
     assert_eq!(answer, (200, json!({"removed": 1, "failed": 0})));
+    owner.stop().await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_or_tag_with_the_full_name_of_a_snapshot_keeps_only_that_one() {
+    let s = sandbox(
+        "daemon::snapshot_release::a_branch_or_tag_with_the_full_name_of_a_snapshot_keeps_only_that_one",
+    );
+    let repo = seed(&s);
+    configure_remote(&s, &repo, "http.receivepack", "true");
+    let http = FakeGitHttp::start(&s, &s.root().join("remotes"));
+    let (server, owner) = start_for_owner(&s).await;
+    for (key, kind) in [("thread-42", "refs/heads"), ("thread-7", "refs/tags")] {
+        let ids = [1, 2].map(|n| stored(&repo, key, 1, n));
+        let name = ids[0].parse::<SnapshotId>().unwrap().ref_name();
+        let same = format!("{kind}/{name}");
+        repo.git(&["push", "origin", &format!("HEAD:{same}")]);
+        let body = json!({"repo_url": http.url("origin.git"), "key": key,
+            "lease_epoch": 1, "keep": null});
+        let answer = release(&server, &owner, body).await;
+        assert_eq!(answer, (200, json!({"removed": 1, "failed": 1})), "{kind}");
+        let remote = s.root().join(REMOTE);
+        assert!(remote.join(&same).is_file(), "{same} was deleted");
+        assert!(ref_file(&s, &ids[0]).is_file());
+        assert!(!ref_file(&s, &ids[1]).exists());
+    }
     owner.stop().await;
     server.shutdown().await;
 }

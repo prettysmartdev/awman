@@ -1377,9 +1377,9 @@ again, so repeating a request is safe. If the remote refuses the whole request
 and nothing is gone, the answer is `push_failed` instead.
 
 Do not create refs of your own whose names begin with the full name of a
-snapshot's ref, such as `<ref>x`. If awman sees one, it keeps the snapshot and
-counts it as failed. One that is created during the clean-up can be deleted
-with the snapshot. awman never makes such names itself, and branches and tags
+snapshot's ref, such as `<ref>x`, or branches and tags with that full name. If
+awman sees one, it keeps the snapshot and counts it as failed. One such as
+`<ref>x` that is created during the clean-up can be deleted with the snapshot. awman never makes such names itself, and branches and tags
 are never deleted.
 
 awman deletes at most 150 refs in one push. Some hosts recommend a limit on the
@@ -1414,8 +1414,12 @@ shown:
 ```sh
 git ls-remote <url> 'refs/awman/snapshots/*'
 git init --bare empty.git
-git -C empty.git push --prune <url> '*:<ref>*'
+git --git-dir=empty.git push --prune <url> '*:<ref>*'
 ```
+
+If `git ls-remote` shows object IDs of 64 characters instead of 40, the
+repository uses SHA-256. Create the empty one with
+`git init --bare --object-format=sha256 empty.git` then.
 
 Use the full name of the ref, and keep the quotes and both `*`. Do not use
 `git push --delete <ref>`: if the ref is already gone, Git deletes a branch with

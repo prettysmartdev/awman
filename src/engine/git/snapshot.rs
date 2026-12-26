@@ -136,7 +136,7 @@ impl SnapshotMethod for GitRefs {
             &self.transport,
             sink,
             guard,
-        )?;
+        )??;
         Ok(refs.get(&name).is_some_and(|commit| commit == id.commit()))
     }
 
@@ -179,14 +179,15 @@ impl SnapshotMethod for GitRefs {
         guard: &TransportGuard,
     ) -> Result<SnapshotRemoval> {
         let list = |sink: &mut dyn GitFrontend| {
-            self.engine.ls_remote_matching(
+            let refs = self.engine.ls_remote_matching(
                 &self.url,
                 &["--refs"],
                 &[&key.ref_pattern()],
                 &self.transport,
                 sink,
                 guard,
-            )
+            )?;
+            self.answered(refs, GitTransportOp::LsRemote, guard)
         };
         let refs = list(sink)?;
         if let Some(keep) = keep {
@@ -199,9 +200,16 @@ impl SnapshotMethod for GitRefs {
             .filter_map(|name| SnapshotId::from_ref(name))
             .filter(|id| id.key() == key && id.may_remove(epoch, keep))
             .collect();
+        // Over HTTP, Git refuses a whole push if a branch or tag has the full
+        // name of one of its refs, such as `refs/heads/refs/awman/…`.
+        let ambiguous: HashSet<_> = refs
+            .keys()
+            .filter_map(|name| Some(&name[name.find("/refs/awman/")? + 1..]))
+            .collect();
         let names: Vec<_> = old
             .iter()
             .map(SnapshotId::ref_name)
+            .filter(|name| !ambiguous.contains(name.as_str()))
             // The pattern below would match a longer name too.
             .filter(|name| {
                 let after = (Bound::Excluded(name.as_str()), Bound::Unbounded);
@@ -239,7 +247,7 @@ impl SnapshotMethod for GitRefs {
             let mut args = vec!["push".to_string(), "--prune".into(), "--".into()];
             args.push(self.url.clone());
             args.extend(names.iter().map(|name| format!("*:{name}*")));
-            let pushed = self.transport.run(
+            let pushed = self.transport.run_to_end(
                 self.transport
                     .command_guarded(env, scratch.path(), "origin", guard)?,
                 &args.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -247,14 +255,12 @@ impl SnapshotMethod for GitRefs {
                 &SafeRemote::from_url(&self.url),
                 sink,
                 guard,
-            );
-            match pushed {
+            )?;
+            match self.answered(pushed, GitTransportOp::Push, guard) {
                 // The list below tells what a refusal left, or another clean-up
                 // at the same time removed first.
                 Ok(_) => {}
-                Err(error @ (EngineError::GitRejected { .. } | EngineError::Git(_))) => {
-                    refusal = Some(error)
-                }
+                Err(error @ EngineError::GitRejected { .. }) => refusal = Some(error),
                 Err(error) => return Err(error),
             }
         }
@@ -267,6 +273,29 @@ impl SnapshotMethod for GitRefs {
         match refusal {
             Some(error) if removed.is_empty() => Err(error),
             _ => Ok(SnapshotRemoval { removed, failed }),
+        }
+    }
+}
+
+impl GitRefs {
+    /// What Git ended with, for a clean-up. Not every refusal has a class of its
+    /// own: a missing repository over SSH, or a server that isn't Git, is only
+    /// a failed Git process. Running out of time is no refusal.
+    fn answered<T>(
+        &self,
+        result: Result<T>,
+        op: GitTransportOp,
+        guard: &TransportGuard,
+    ) -> Result<T> {
+        match result {
+            Err(EngineError::Git(message)) if !guard.remaining_timeout().is_zero() => {
+                Err(EngineError::GitRejected {
+                    operation: op.as_str().into(),
+                    remote: SafeRemote::from_url(&self.url).to_string(),
+                    message,
+                })
+            }
+            result => result,
         }
     }
 }
