@@ -9,6 +9,7 @@
 
 mod args;
 mod cache;
+mod coverage_shipping;
 mod digest;
 mod flake;
 mod lint_notice;
@@ -26,6 +27,7 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage: cargo xtask ci <helper> [args]
 
+  coverage-shipping --dir DIR --binary-sha256 SHA --provenance-sha256 SHA
   cache-key --build ID [--scope S]           exact cache key over every declared input
   cache-stats --build ID --key K --hit B --out DIR
   digest record --out FILE name=path...      record SHA-256 of build outputs
@@ -53,6 +55,7 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
             print!("{USAGE}");
             Ok(ExitCode::SUCCESS)
         }
+        "coverage-shipping" => coverage_shipping::run(&root, rest),
         "cache-key" => cache::key_command(&root, rest),
         "cache-stats" => cache::stats_command(rest),
         "digest" => digest::run(rest),

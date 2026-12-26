@@ -240,6 +240,8 @@ const HEAD: &str = r####"  full:
 
   coverage:
     name: Coverage per layer (diagnostic)
+    needs: artifact-linux-x64-release
+    if: ${{ always() && needs.artifact-linux-x64-release.outputs.coverage_artifact != '' }}
     runs-on: @@RUNS_ON@@
     timeout-minutes: 45
     services:
@@ -250,15 +252,23 @@ const HEAD: &str = r####"  full:
     steps:
 @@CHECKOUT@@
 @@RUST@@
-      - name: Prepare hosted boundary resources and the exact shipping executable
+      - name: Download the same-run shipping executable
+        uses: @@DOWNLOAD@@
+        with:
+          name: ${{ needs.artifact-linux-x64-release.outputs.coverage_artifact }}
+          path: target/coverage-shipping-input
+      - name: Verify shipping bytes and source before use
+        env:
+          BINARY_SHA256: ${{ needs.artifact-linux-x64-release.outputs.coverage_binary_sha256 }}
+          PROVENANCE_SHA256: ${{ needs.artifact-linux-x64-release.outputs.coverage_provenance_sha256 }}
+        run: |
+          cargo xtask ci coverage-shipping --dir target/coverage-shipping-input --binary-sha256 "$BINARY_SHA256" --provenance-sha256 "$PROVENANCE_SHA256" >> "$GITHUB_ENV"
+          chmod u+x target/coverage-shipping-input/awman
+      - name: Prepare hosted boundary resources
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends openssh-server
           cargo xtask fixtures fetch --tier artifact
-          bash tools/msb-payloads/fetch.sh x86_64-unknown-linux-gnu
-          cargo build --locked --release -p awman-cli --bin awman --features builtin-runtime
-          echo "AWMAN_TEST_ARTIFACT=$PWD/target/release/awman" >> "$GITHUB_ENV"
-          echo "AWMAN_TEST_ARTIFACT_SHA256=$(shasum -a 256 target/release/awman | cut -d' ' -f1)" >> "$GITHUB_ENV"
       - name: Install tools
         run: |
           rustup component add llvm-tools-preview
@@ -475,7 +485,12 @@ fn artifacts(m: &Manifest) -> Result<(Vec<String>, String)> {
         let p = &m.platforms[&b.platform];
         let job = format!("artifact-{build}");
         jobs.push(job.clone());
-        text.push_str(&format!("\n  {job}:\n    name: Scheduled artifact {build}\n    runs-on: {}\n    timeout-minutes: 45\n    steps:\n{}\n{}\n", runs_on(&p.runs_on), indent(&checkout_ref(false, "${{ github.sha }}"), 6), indent(&rust(&p.toolchain, &[]), 6)));
+        let coverage_outputs = if build == "linux-x64-release" {
+            "    outputs:\n      coverage_artifact: ${{ steps.coverage-input.outputs.artifact_name }}\n      coverage_binary_sha256: ${{ steps.coverage-input.outputs.binary_sha256 }}\n      coverage_provenance_sha256: ${{ steps.coverage-input.outputs.provenance_sha256 }}\n"
+        } else {
+            ""
+        };
+        text.push_str(&format!("\n  {job}:\n    name: Scheduled artifact {build}\n    runs-on: {}\n    timeout-minutes: 45\n{coverage_outputs}    steps:\n{}\n{}\n", runs_on(&p.runs_on), indent(&checkout_ref(false, "${{ github.sha }}"), 6), indent(&rust(&p.toolchain, &[]), 6)));
         if b.features == "builtin" {
             text.push_str(&format!("      - name: Verified payload\n        run: bash tools/msb-payloads/fetch.sh {}\n", p.triple));
         }
@@ -493,6 +508,22 @@ fn artifacts(m: &Manifest) -> Result<(Vec<String>, String)> {
             "      - name: Build shipping executable\n        run: cargo {cargo}\n"
         ));
         let binary = a["binary"].as_str().expect("binary");
+        if build == "linux-x64-release" {
+            text.push_str(&tpl(r####"      - name: Stage exact shipping input for coverage
+        id: coverage-input
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --quiet HEAD --
+          stage=target/coverage-shipping
+          test ! -e "$stage"
+          mkdir -p "$stage"
+          cp @@BINARY@@ "$stage/awman"
+          printf '{"schema":1,"source":"%s","tree":"%s","run_id":"%s","attempt":%s,"job":"artifact-linux-x64-release","build":"linux-x64-release"}\n' "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$stage/source.json"
+          cargo xtask ci digest record --out "$stage/digests.json" "binary=$stage/awman" "provenance=$stage/source.json" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=coverage-shipping-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+"####, &[("BINARY", binary)]));
+            text.push_str(&format!("      - name: Retain exact shipping input\n        uses: {UPLOAD}\n        with:\n          name: ${{{{ steps.coverage-input.outputs.artifact_name }}}}\n          path: target/coverage-shipping\n          if-no-files-found: error\n          retention-days: 30\n"));
+        }
         if a["sign"] == true {
             text.push_str(&format!("      - name: Sign once before validation\n        run: bash tools/macos-sign.sh {binary}\n"));
         }

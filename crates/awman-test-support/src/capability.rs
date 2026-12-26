@@ -459,6 +459,26 @@ pub struct GuestFixtures {
     /// Fixture ID → verified path.
     pub paths: BTreeMap<String, PathBuf>,
 }
+impl GuestFixtures {
+    /// The manifest uses architecture-specific IDs; native kits project their
+    /// already verified fixture under the logical `guest-oci-base` name.
+    pub fn oci_base(&self) -> Result<&Path, String> {
+        self.oci_base_for_arch(std::env::consts::ARCH)
+    }
+
+    fn oci_base_for_arch(&self, arch: &str) -> Result<&Path, String> {
+        let id = match arch {
+            "x86_64" => "guest-oci-base-amd64",
+            "aarch64" => "guest-oci-base",
+            _ => return Err(format!("no OCI guest fixture architecture for {arch}")),
+        };
+        self.paths
+            .get(id)
+            .or_else(|| self.paths.get("guest-oci-base"))
+            .map(PathBuf::as_path)
+            .ok_or_else(|| format!("verified OCI guest fixture {id} is unavailable"))
+    }
+}
 impl Capability for GuestFixtures {
     const ID: &'static str = "guest-fixtures";
     fn probe(_ctx: &ProbeContext) -> Result<Self, String> {
@@ -716,6 +736,36 @@ mod tests {
             require::<AwmanBinary>(Tier::Component, &ctx());
         });
         assert!(text.starts_with("BLOCKED[awman-binary]: "), "{text}");
+    }
+
+    #[test]
+    fn oci_fixture_selection_preserves_concrete_architecture_and_kit_alias() {
+        let fixtures = GuestFixtures {
+            paths: BTreeMap::from([
+                ("guest-oci-base".into(), PathBuf::from("arm-or-kit.tar")),
+                ("guest-oci-base-amd64".into(), PathBuf::from("amd64.tar")),
+            ]),
+        };
+        assert_eq!(
+            fixtures.oci_base_for_arch("x86_64").unwrap(),
+            Path::new("amd64.tar")
+        );
+        assert_eq!(
+            fixtures.oci_base_for_arch("aarch64").unwrap(),
+            Path::new("arm-or-kit.tar")
+        );
+        let kit = GuestFixtures {
+            paths: BTreeMap::from([("guest-oci-base".into(), PathBuf::from("verified-kit.tar"))]),
+        };
+        assert_eq!(
+            kit.oci_base_for_arch("x86_64").unwrap(),
+            Path::new("verified-kit.tar")
+        );
+        assert!(kit.oci_base_for_arch("unsupported").is_err());
+        let empty = GuestFixtures {
+            paths: BTreeMap::new(),
+        };
+        assert!(empty.oci_base_for_arch("x86_64").is_err());
     }
 
     #[test]

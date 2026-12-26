@@ -195,7 +195,9 @@ pub fn smoke(runtime: &str, id: &'static str) {
     };
     let private = s.work().join("owned-fixture.tar");
     runtime_owned::private_archive(
-        &fixtures.paths["guest-oci-base"],
+        fixtures
+            .oci_base()
+            .unwrap_or_else(|e| panic!("BLOCKED[guest-fixtures]: {e}")),
         &private,
         &owned.r.image_tag,
         runtime == "docker",

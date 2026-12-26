@@ -886,3 +886,65 @@ fn stress_archives_get_independent_build_digests_across_the_workflow_call() {
             .contains(&format!("--expect \"{name}=${env}\"")));
     }
 }
+
+#[test]
+fn coverage_reuses_shipping_bytes_with_independent_source_and_digest_checks() {
+    let outputs: BTreeMap<_, _> = render::workflows::outputs(&manifest())
+        .unwrap()
+        .into_iter()
+        .collect();
+    let nightly: serde_yaml::Value =
+        serde_yaml::from_str(&outputs[".github/workflows/nightly.yml"]).unwrap();
+    let coverage = &nightly["jobs"]["coverage"];
+    assert_eq!(
+        coverage["needs"].as_str(),
+        Some("artifact-linux-x64-release")
+    );
+    assert_eq!(coverage["timeout-minutes"].as_i64(), Some(45));
+    let producer = &nightly["jobs"]["artifact-linux-x64-release"];
+    let stage = producer["steps"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .find(|step| step["id"].as_str() == Some("coverage-input"))
+        .unwrap();
+    let stage_command = stage["run"].as_str().unwrap();
+    assert!(stage_command.contains("git diff --quiet HEAD --"));
+    assert!(stage_command.contains("$GITHUB_RUN_ID"));
+    assert!(stage_command.contains("$GITHUB_RUN_ATTEMPT"));
+    let steps = coverage["steps"].as_sequence().unwrap();
+    let verify = steps
+        .iter()
+        .find(|step| step["name"].as_str() == Some("Verify shipping bytes and source before use"))
+        .unwrap();
+    for (name, env) in [
+        ("binary", "BINARY_SHA256"),
+        ("provenance", "PROVENANCE_SHA256"),
+    ] {
+        assert_eq!(
+            producer["outputs"][format!("coverage_{name}_sha256")].as_str(),
+            Some(format!("${{{{ steps.coverage-input.outputs.{name}_sha256 }}}}").as_str())
+        );
+        assert_eq!(
+            verify["env"][env].as_str(),
+            Some(
+                format!(
+                    "${{{{ needs.artifact-linux-x64-release.outputs.coverage_{name}_sha256 }}}}"
+                )
+                .as_str()
+            )
+        );
+        assert!(verify["run"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("--{name}-sha256 \"${env}\"")));
+    }
+    let command = verify["run"].as_str().unwrap();
+    assert!(command.find("coverage-shipping --dir").unwrap() < command.find("chmod").unwrap());
+    assert!(steps.iter().any(|s| s["run"]
+        .as_str()
+        .is_some_and(|c| c.contains("cargo xtask test coverage"))));
+    assert!(!steps
+        .iter()
+        .any(|s| s["run"].as_str().is_some_and(|c| c.contains("cargo build"))));
+}

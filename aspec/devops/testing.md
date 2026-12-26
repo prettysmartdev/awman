@@ -695,3 +695,12 @@ those reserved resources afterward; leaked objects or unverifiable cleanup fail
 the invocation and retain its private root for recovery. The invocation record
 includes the reconciliation error and retained root. No reservation is allocated
 without that endpoint grant, and no missing native capability becomes a pass.
+
+Coverage consumes the Linux shipping job's exact executable from the same workflow
+and source, instead of compiling it twice. Independent job-output digests bind
+both binary bytes and provenance; the consumer verifies the source, tree, run,
+producer attempt and build before making the downloaded file executable. The
+coverage job retains its 45-minute budget and complete workspace selection.
+Guest OCI lookup accepts the manifest's architecture-specific fixture ID and the
+native kit's verified logical projection; fixture bytes and digest checks remain
+unchanged.
