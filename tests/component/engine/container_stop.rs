@@ -170,6 +170,13 @@ fn a_container_that_vanished_since_its_listing_is_not_found() {
             "{bin}"
         );
 
+        if bin == "container" {
+            // Apple Containers 0.12 answers an empty list instead of failing.
+            fake.on(&["inspect"]).stdout("[]");
+            assert!(matches!(label(), Err(EngineError::AgentNotFound { .. })));
+            fake.on(&["inspect"]).stderr("not found\n").exit(1);
+        }
+
         // Still listed: the inspect failed for another reason.
         fake.on(&[list]).stdout(listed);
         assert!(matches!(label(), Err(EngineError::Container(_))), "{bin}");

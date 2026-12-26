@@ -556,6 +556,12 @@ impl ContainerBackend for AppleBackend {
         let out = host_cli_backend::cli_inspect(&self.cli(), &[], &handle.id)?;
         let value: serde_json::Value = serde_json::from_slice(&out.stdout)
             .map_err(|e| EngineError::Container(e.to_string()))?;
+        // Apple Containers 0.12 answers `[]` for a container that is gone.
+        if value.as_array().is_some_and(Vec::is_empty) {
+            return Err(EngineError::AgentNotFound {
+                id: handle.id.clone(),
+            });
+        }
         let row = value.as_array().and_then(|v| v.first()).unwrap_or(&value);
         let labels = row
             .pointer("/configuration/labels")
