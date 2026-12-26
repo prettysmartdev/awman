@@ -155,10 +155,14 @@ pub enum EngineError {
     #[error("cannot take a workspace snapshot of a repository without commits")]
     SnapshotEmptyRepository,
 
-    /// Git keeps no files of a repository inside the work tree, so a snapshot
-    /// would silently lose them.
-    #[error("cannot take a workspace snapshot: {path} is a Git repository of its own; remove it, or have Git ignore it")]
+    /// Git keeps no files of a repository inside the work tree, nor of what
+    /// its index takes for a submodule, so a snapshot would silently lose them.
+    #[error("cannot take a workspace snapshot: Git treats {path} as a repository of its own and doesn't see its files; remove it, or have Git ignore it")]
     SnapshotNestedRepository { path: String },
+
+    /// The agent changed a file or directory at the wrong moment, twice.
+    #[error("cannot take a workspace snapshot: the workspace changed while it was read ({path}); try again")]
+    SnapshotWorkspaceChanged { path: String },
 
     /// A `git merge` (or the squash merge's commit) exited non-zero. Carries
     /// the exact command and its output so the merge-fix agent's prompt and
@@ -1116,6 +1120,7 @@ impl EngineError {
             | EngineError::SnapshotNotFound { .. }
             | EngineError::SnapshotEmptyRepository
             | EngineError::SnapshotNestedRepository { .. }
+            | EngineError::SnapshotWorkspaceChanged { .. }
             | EngineError::MergeFailed(..)
             | EngineError::MergeRefConflict { .. }
             | EngineError::AgentTerminalStarting { .. }

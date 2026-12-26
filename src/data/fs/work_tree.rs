@@ -16,7 +16,9 @@ pub enum WorkTreeEntry {
     },
     /// A symbolic link, with its target as Git stores it.
     Link(Vec<u8>),
-    Directory,
+    Directory {
+        empty: bool,
+    },
     /// Nothing that Git could track: gone, behind a link, a FIFO or a device.
     Absent,
 }
@@ -88,7 +90,15 @@ mod platform {
         // Looked at first, because only opening a FIFO or device has effects.
         let kind = fstatat(&dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)?.st_mode;
         match SFlag::from_bits_truncate(kind & SFlag::S_IFMT.bits()) {
-            SFlag::S_IFDIR => return Ok(WorkTreeEntry::Directory),
+            SFlag::S_IFDIR => {
+                let mut listing = nix::dir::Dir::from_fd(open_dir_at(&dir, name)?)?;
+                for entry in listing.iter() {
+                    if !matches!(entry?.file_name().to_bytes(), b"." | b"..") {
+                        return Ok(WorkTreeEntry::Directory { empty: false });
+                    }
+                }
+                return Ok(WorkTreeEntry::Directory { empty: true });
+            }
             SFlag::S_IFLNK => {
                 return match readlinkat(&dir, name) {
                     Ok(target) => Ok(WorkTreeEntry::Link(target.into_vec())),
@@ -156,7 +166,9 @@ mod platform {
             }
         }
         match pinned(&path) {
-            Ok(file) if file.metadata()?.is_dir() => Ok(WorkTreeEntry::Directory),
+            Ok(file) if file.metadata()?.is_dir() => Ok(WorkTreeEntry::Directory {
+                empty: std::fs::read_dir(&path)?.next().is_none(),
+            }),
             Ok(file) => Ok(WorkTreeEntry::File {
                 file,
                 executable: None,

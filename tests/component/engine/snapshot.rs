@@ -83,6 +83,32 @@ impl<'a> World<'a> {
         self.private_at(self.repo.path(), self.url())
     }
 
+    /// A private directory whose Git is a script: `cases` are the arms of a
+    /// `case` over its arguments, and anything else goes to the real Git.
+    #[cfg(unix)]
+    fn private_with_git(&self, cases: &str) -> RemotePushGit {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = self.sandbox.root().join("shim");
+        std::fs::create_dir_all(&bin).unwrap();
+        let mut env = self.sandbox.env().clone();
+        let path = env.get_str("PATH").unwrap().to_owned();
+        env.prepend_path(&bin);
+        let script =
+            format!("#!/bin/sh\nPATH='{path}'\ncase \" $* \" in\n{cases}\nesac\nexec git \"$@\"\n");
+        std::fs::write(bin.join("git"), script).unwrap();
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.join("git"), executable).unwrap();
+        let env = env
+            .iter()
+            .map(|(k, v)| (k.to_str().unwrap().into(), v.to_str().unwrap().into()))
+            .collect();
+        let env = awman::data::config::env::EnvSnapshot::from_full_env(env)
+            .with_invocation(self.sandbox.work(), vec!["awman".into()]);
+        GitEngine::with_env(env)
+            .isolate_remote_push_guarded(self.repo.path(), self.url(), self.transport(), guard())
+            .unwrap()
+    }
+
     fn take(&self, git: &mut RemotePushGit, epoch: u64) -> WorkspaceSnapshot {
         git.take_snapshot(&key(), epoch, None, &[], &guard())
             .unwrap()
@@ -362,7 +388,6 @@ fn an_empty_repository_and_a_nested_one_are_typed_errors() {
 #[cfg(unix)]
 #[test]
 fn a_directory_swapped_for_a_link_never_brings_in_a_host_file() {
-    use std::os::unix::fs::PermissionsExt;
     let sandbox =
         sandbox("engine::snapshot::a_directory_swapped_for_a_link_never_brings_in_a_host_file");
     let world = World::new(&sandbox);
@@ -375,19 +400,6 @@ fn a_directory_swapped_for_a_link_never_brings_in_a_host_file() {
     world.repo.write("d/tracked", "agent").commit("d");
     world.repo.write("d/untracked", "agent");
 
-    let bin = sandbox.root().join("shim");
-    std::fs::create_dir(&bin).unwrap();
-    let mut env = sandbox.env().clone();
-    let path = env.get_str("PATH").unwrap().to_owned();
-    env.prepend_path(&bin);
-    let env = env
-        .iter()
-        .map(|(k, v)| (k.to_str().unwrap().into(), v.to_str().unwrap().into()))
-        .collect::<std::collections::BTreeMap<String, String>>();
-    let engine = GitEngine::with_env(
-        awman::data::config::env::EnvSnapshot::from_full_env(env)
-            .with_invocation(sandbox.work(), vec!["awman".into()]),
-    );
     let swap = format!(
         "mv '{0}/d' '{1}'; ln -s '{2}' '{0}/d'",
         clone.display(),
@@ -406,15 +418,7 @@ fn a_directory_swapped_for_a_link_never_brings_in_a_host_file() {
             vec![".gitignore", "a.txt", "b.txt", "d/tracked", "d/untracked"],
         ),
     ] {
-        let script = format!(
-            "#!/bin/sh\nPATH='{path}'\ncase \" $* \" in\n{action}\nesac\nexec git \"$@\"\n"
-        );
-        std::fs::write(bin.join("git"), script).unwrap();
-        let executable = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(bin.join("git"), executable).unwrap();
-        let mut git = engine
-            .isolate_remote_push_guarded(clone, world.url(), world.transport(), guard())
-            .unwrap();
+        let mut git = world.private_with_git(&action);
         let taken = world.take(&mut git, 1);
         assert!(clone.join("d").is_symlink(), "the swap happened");
         assert_eq!(world.files(&git, taken.id.commit()), expected);
@@ -451,6 +455,135 @@ fn a_fifo_counts_as_deleted_and_a_split_index_is_read() {
         world.files(&git, taken.id.commit()),
         [".gitignore", "b.txt", "ignored"]
     );
+    sandbox.finish();
+}
+
+/// The script holds up awman by not reading: a file larger than the pipe is
+/// then half read, and changes at exactly that point.
+#[cfg(unix)]
+#[test]
+fn a_workspace_that_changes_while_it_is_read_is_read_once_more() {
+    let sandbox =
+        sandbox("engine::snapshot::a_workspace_that_changes_while_it_is_read_is_read_once_more");
+    let world = World::new(&sandbox);
+    let content = "x".repeat(1 << 20);
+    world.repo.write("d", &content).commit("large");
+    let d = world.repo.path().join("d").display().to_string();
+    let t = sandbox.root().join("state").display().to_string();
+    let start = format!("dd bs=1000 count=1 of='{t}.head' 2>&-");
+
+    // The file gets shorter, once.
+    let once = format!(
+        "*' fast-import '*) if mkdir '{t}.once' 2>&-; then {start}; : > '{d}'; cat > '{t}.rest'; exit 1; fi;;"
+    );
+    let mut git = world.private_with_git(&once);
+    let taken = world.take(&mut git, 1);
+    assert!(Path::new(&format!("{t}.once")).exists());
+    assert!(world
+        .files(&git, taken.id.commit())
+        .contains(&"d".to_owned()));
+
+    // It gets shorter every time.
+    world.repo.write("d", &content);
+    let always = format!(
+        "*' fast-import '*) {start}; cp '{d}' '{t}.d'; : > '{d}'; cat > '{t}.rest'; cp '{t}.d' '{d}'; exit 1;;"
+    );
+    let changed = |cases: &str| {
+        let result = world
+            .private_with_git(cases)
+            .take_snapshot(&key(), 1, None, &[], &guard());
+        match result {
+            Err(EngineError::SnapshotWorkspaceChanged { path }) => path,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(changed(&always), "d");
+
+    // A directory when listed, then a file, and then a directory again.
+    std::fs::rename(&d, format!("{t}.file")).unwrap();
+    world.repo.write("d/x", "x");
+    let to_file = format!("mv '{d}' '{t}.dir'; mv '{t}.file' '{d}'");
+    let to_dir = format!("mv '{d}' '{t}.file'; mv '{t}.dir' '{d}'");
+    let swap = format!(
+        "*' --others '*) git \"$@\"; {to_file}; exit 0;;\n\
+         *' fast-import '*) {start}; {to_dir}; cat '{t}.head' - | git \"$@\"; exit;;"
+    );
+    assert_eq!(changed(&swap), "d/x");
+    sandbox.finish();
+}
+
+#[test]
+fn the_host_users_own_ignore_rules_do_not_apply() {
+    let sandbox = sandbox("engine::snapshot::the_host_users_own_ignore_rules_do_not_apply");
+    let world = World::new(&sandbox);
+    let home = PathBuf::from(sandbox.env().get("HOME").unwrap());
+    let config = sandbox
+        .env()
+        .get("XDG_CONFIG_HOME")
+        .map_or_else(|| home.join(".config"), PathBuf::from);
+    assert!(config.starts_with(sandbox.root()));
+    std::fs::create_dir_all(config.join("git")).unwrap();
+    std::fs::write(config.join("git/ignore"), "*.log\n").unwrap();
+    world.repo.write("x.log", "the agent's");
+    assert!(
+        !world.repo.git(&["status", "--porcelain"]).contains("x.log"),
+        "the rule is in force for Git itself"
+    );
+    let mut git = world.private();
+    let taken = world.take(&mut git, 1);
+    assert!(world
+        .files(&git, taken.id.commit())
+        .contains(&"x.log".to_owned()));
+    sandbox.finish();
+}
+
+#[test]
+fn only_the_index_files_in_use_are_copied_and_their_size_is_bounded() {
+    let sandbox = sandbox(
+        "engine::snapshot::only_the_index_files_in_use_are_copied_and_their_size_is_bounded",
+    );
+    let world = World::new(&sandbox);
+    let sparse = |name: &str| {
+        let file = std::fs::File::create(world.repo.path().join(".git").join(name)).unwrap();
+        file.set_len(300 << 20).unwrap();
+    };
+    let unused = format!("sharedindex.{}", "0".repeat(40));
+    sparse(&unused);
+    let mut git = world.private();
+    world.take(&mut git, 1);
+    assert!(!git.metadata_dir().join(&unused).exists());
+
+    let mut git = world.private();
+    sparse("index");
+    let error = git
+        .take_snapshot(&key(), 1, None, &[], &guard())
+        .unwrap_err();
+    assert!(error.to_string().contains("too large"), "{error}");
+    sandbox.finish();
+}
+
+#[test]
+fn files_under_a_submodule_entry_without_a_submodule_are_not_lost_silently() {
+    let sandbox = sandbox(
+        "engine::snapshot::files_under_a_submodule_entry_without_a_submodule_are_not_lost_silently",
+    );
+    let world = World::new(&sandbox);
+    let entry = format!("160000,{},sub", world.repo.head());
+    world
+        .repo
+        .git(&["update-index", "--add", "--cacheinfo", &entry]);
+    let sub = world.repo.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let mut git = world.private();
+    let taken = world.take(&mut git, 1);
+    assert!(world
+        .files(&git, taken.id.commit())
+        .contains(&"sub".to_owned()));
+    std::fs::write(sub.join("work"), "the agent's").unwrap();
+    match git.take_snapshot(&key(), 1, None, &[], &guard()) {
+        Err(EngineError::SnapshotNestedRepository { path }) => assert_eq!(path, "sub"),
+        other => panic!("{other:?}"),
+    }
     sandbox.finish();
 }
 
@@ -689,6 +822,16 @@ fn removal_respects_epoch_and_keep() {
         .repo
         .git(&["--git-dir", world.url(), "update-ref", &foreign, &head]);
 
+    // The length of a name says nothing of the repository's kind of hash.
+    let long = SnapshotId::new(key(), 1, 9, &"b".repeat(64)).unwrap();
+    world.repo.git(&[
+        "--git-dir",
+        world.url(),
+        "update-ref",
+        &long.ref_name(),
+        &head,
+    ]);
+
     // `keep` isn't on the remote: nothing goes.
     world.repo.write("new.txt", "never stored");
     let absent = world.take(&mut world.private(), 3).id;
@@ -700,7 +843,7 @@ fn removal_respects_epoch_and_keep() {
     // A late owner of epoch 1 can only remove what epoch 1 made.
     assert_eq!(
         world.remove(1, Some(&taken[2].id)).unwrap(),
-        [taken[0].id.clone()]
+        [taken[0].id.clone(), long]
     );
     assert_eq!(world.remove(1, None).unwrap(), []);
     assert_eq!(

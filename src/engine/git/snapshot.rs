@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
+use std::path::Path;
 
 use super::remote_push::RemotePushGit;
 use super::transport::{HostGitTransport, StdinWriter, TransportGuard};
@@ -24,6 +25,13 @@ type Result<T> = std::result::Result<T, EngineError>;
 /// Files are kept byte for byte: no line-ending, encoding or keyword change
 /// and no filter, whatever the repository's own attributes ask for.
 const RAW_CONTENT: &str = "* -text -filter -ident !working-tree-encoding\n";
+
+/// Far above what a real index needs. An agent can make a file of any size.
+const MAX_INDEX_BYTES: u64 = 256 << 20;
+
+/// Listing reads no file but ignore rules, so it is quick unless an agent put
+/// a FIFO where Git expects one of those.
+const LISTING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A snapshot, with what tells whether a workspace has changed since.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,8 +192,9 @@ impl SnapshotMethod for GitRefs {
         let mut init =
             super::host_command::command_guarded(&env.for_lease_git(), scratch.path(), guard)?;
         init.args(["init", "--quiet", "--bare", "--template="]);
-        // Git pushes only between repositories with the same kind of hash.
-        if old[0].commit().len() == 64 {
+        // Git pushes only between repositories with the same kind of hash. The
+        // remote's own IDs tell which; a ref can have any name.
+        if refs.values().any(|object| object.len() == 64) {
             init.arg("--object-format=sha256");
         }
         init.arg(".");
@@ -215,6 +224,8 @@ impl RemotePushGit {
     /// `placed` are paths, relative to the root, that awman itself put in the
     /// clone. They stay as they are in `HEAD`, which normally means absent.
     ///
+    /// Of a submodule, only the commit in the agent's index is kept.
+    ///
     /// The caller has to keep to this:
     /// - Record each snapshot taken, stored or not, and pass the last one as
     ///   `previous`. Without it, the numbers of an epoch in use start again at
@@ -236,7 +247,13 @@ impl RemotePushGit {
         let head = self
             .resolve_object("HEAD", guard)?
             .ok_or(EngineError::SnapshotEmptyRepository)?;
-        self.index_workspace(placed, guard)?;
+        // A command may be running, so one badly timed change is no surprise.
+        match self.index_workspace(placed, guard) {
+            Err(EngineError::SnapshotWorkspaceChanged { .. }) => {
+                self.index_workspace(placed, guard)?
+            }
+            result => result?,
+        }
         let tree = self.snapshot_text(&["write-tree"], guard)?;
         let previous = previous.filter(|previous| previous.id.key() == key);
         if previous.is_some_and(|previous| previous.tree == tree && previous.head == head) {
@@ -272,6 +289,9 @@ impl RemotePushGit {
     /// Put a fetched snapshot into the clone: its files in the work tree, the
     /// agent's commit as `HEAD` of the checked-out branch, and the difference
     /// as changes that are not staged. Files that Git doesn't know are left.
+    ///
+    /// No agent may be running in the clone: this writes the work tree by path,
+    /// and would follow a directory that is swapped for a link.
     pub fn restore_snapshot(
         &mut self,
         id: &SnapshotId,
@@ -347,6 +367,18 @@ impl RemotePushGit {
             args.extend(placed.iter().map(String::as_str));
             entries.extend_from_slice(&self.snapshot_git(&args, None, guard)?);
         }
+        let paths = nul_separated(&entries)
+            .map(|entry| Ok(split_entry(entry)?.1))
+            .collect::<Result<HashSet<_>>>()?;
+        for path in &paths {
+            // Read as a file first, and then as a directory.
+            let mut parents = (0..path.len()).filter(|end| path[*end] == b'/');
+            if parents.any(|end| paths.contains(&path[..end])) {
+                return Err(EngineError::SnapshotWorkspaceChanged {
+                    path: String::from_utf8_lossy(path).into_owned(),
+                });
+            }
+        }
         self.snapshot_git(
             &["update-index", "-z", "--index-info"],
             Some(&entries),
@@ -356,14 +388,11 @@ impl RemotePushGit {
         // reports success.
         let indexed = self.snapshot_git(&["ls-files", "-z"], None, guard)?;
         let indexed: HashSet<_> = nul_separated(&indexed).collect();
-        for entry in nul_separated(&entries) {
-            let (_, path) = split_entry(entry)?;
-            if !indexed.contains(path) {
-                return Err(EngineError::Git(format!(
-                    "workspace snapshot: Git can't hold the path {}",
-                    String::from_utf8_lossy(path)
-                )));
-            }
+        if let Some(path) = paths.difference(&indexed).next() {
+            return Err(EngineError::Git(format!(
+                "workspace snapshot: Git can't hold the path {}",
+                String::from_utf8_lossy(path)
+            )));
         }
         Ok(())
     }
@@ -377,17 +406,12 @@ impl RemotePushGit {
         placed: &[String],
         guard: &TransportGuard,
     ) -> Result<BTreeMap<Vec<u8>, Option<String>>> {
-        let private = self.metadata_dir();
-        let metadata = self.repo.join(".git");
-        // A split index keeps most entries in a file of its own.
-        for file in fs::read_dir(&metadata).map_err(io)? {
-            let name = file.map_err(io)?.file_name();
-            if name.to_string_lossy().starts_with("sharedindex.") {
-                GitMetadataCopy::mirror(&metadata.join(&name), &private.join(&name)).map_err(io)?;
-            }
-        }
-        let index = private.join("index");
-        GitMetadataCopy::mirror(&metadata.join("index"), &index).map_err(io)?;
+        let index = self.metadata_dir().join("index");
+        self.copy_index(guard)?;
+        let guard = &TransportGuard {
+            timeout: guard.timeout.min(LISTING_TIMEOUT),
+            ..guard.clone()
+        };
         let tracked = self.snapshot_git(&["ls-files", "--stage", "-z"], None, guard)?;
         let untracked = self.snapshot_git(
             &["ls-files", "-z", "--others", "--exclude-standard"],
@@ -420,6 +444,57 @@ impl RemotePushGit {
         Ok(paths)
     }
 
+    /// Copy the agent's index, and the shared part that a split index names.
+    /// The index comes first: the agent may write a new pair at any moment,
+    /// and Git keeps the shared part of the old one.
+    fn copy_index(&self, guard: &TransportGuard) -> Result<()> {
+        let metadata = self.repo.join(".git");
+        let source = WorkTree::open(&metadata).map_err(io)?;
+        let copy = |name: &str| -> Result<Vec<u8>> {
+            guard.check()?;
+            let mut bytes = Vec::new();
+            match source.entry(Path::new(name)).map_err(io)? {
+                WorkTreeEntry::File { file, .. } => {
+                    let length = file.metadata().map_err(io)?.len();
+                    if length > MAX_INDEX_BYTES {
+                        return Err(EngineError::Git(format!(
+                            "workspace snapshot: the Git index file {name} is too large"
+                        )));
+                    }
+                    file.take(length).read_to_end(&mut bytes).map_err(io)?;
+                    fs::write(self.metadata_dir().join(name), &bytes).map_err(io)?;
+                }
+                WorkTreeEntry::Absent if name == "index" => {}
+                _ => {
+                    return Err(EngineError::Git(format!(
+                        "workspace snapshot: the Git index file {name} is not a file"
+                    )))
+                }
+            }
+            Ok(bytes)
+        };
+        let index = self.metadata_dir().join("index");
+        if index.exists() {
+            fs::remove_file(&index).map_err(io)?;
+        }
+        // The `link` extension: its name, its length, and the shared part's ID.
+        let index = copy("index")?;
+        let named = index.windows(4).enumerate();
+        for (at, _) in named.filter(|(_, name)| name == b"link") {
+            for length in [20, 32] {
+                let Some(id) = index.get(at + 8..at + 8 + length) else {
+                    continue;
+                };
+                let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+                let name = format!("sharedindex.{id}");
+                if metadata.join(&name).is_file() {
+                    copy(&name)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Store what is at each path now, all through one Git process, and return
     /// the index entries. A path with nothing that Git can track counts as
     /// deleted, also when it is a FIFO or a device.
@@ -431,6 +506,7 @@ impl RemotePushGit {
         let root = WorkTree::open(&self.repo).map_err(io)?;
         let mut entries = Vec::new();
         let mut stored: Vec<(&str, &[u8])> = Vec::new();
+        let mut failure = None;
         let mut write = |git: &mut dyn Write| {
             for (path, known) in paths {
                 let named = |error: std::io::Error| {
@@ -449,9 +525,10 @@ impl RemotePushGit {
                         let length = file.metadata().map_err(named)?.len();
                         write!(git, "blob\nmark :1\ndata {length}\n")?;
                         if std::io::copy(&mut file.take(length), git)? != length {
-                            return Err(named(std::io::Error::other(
-                                "the file became shorter while it was read",
-                            )));
+                            failure = Some(EngineError::SnapshotWorkspaceChanged {
+                                path: String::from_utf8_lossy(path).into_owned(),
+                            });
+                            return Err(std::io::Error::other("the file became shorter"));
                         }
                         stored.push((mode, path));
                     }
@@ -460,9 +537,18 @@ impl RemotePushGit {
                         git.write_all(&target)?;
                         stored.push(("120000", path));
                     }
-                    WorkTreeEntry::Directory => {
+                    WorkTreeEntry::Directory { empty } => {
                         // The commit of a submodule, as the agent's index has it.
                         if let Some(known) = known.as_ref().filter(|k| k.starts_with("160000")) {
+                            // Git doesn't list files here, even when there is
+                            // no submodule that they could belong to.
+                            let git = root.entry(&relative.join(".git")).map_err(named)?;
+                            if !empty && matches!(git, WorkTreeEntry::Absent) {
+                                failure = Some(EngineError::SnapshotNestedRepository {
+                                    path: String::from_utf8_lossy(path).into_owned(),
+                                });
+                                return Err(std::io::Error::other("not a submodule"));
+                            }
                             write_entry(&mut entries, known, path);
                         }
                         continue;
@@ -474,7 +560,11 @@ impl RemotePushGit {
             git.write_all(b"done\n")
         };
         let args = ["fast-import", "--quiet", "--done"];
-        let objects = self.snapshot_git_fed(&args, Some(&mut write), guard)?;
+        let objects = self.snapshot_git_fed(&args, Some(&mut write), guard);
+        if let Some(failure) = failure {
+            return Err(failure);
+        }
+        let objects = objects?;
         let objects = String::from_utf8_lossy(&objects);
         if objects.lines().count() != stored.len() {
             return Err(EngineError::Git(
@@ -530,7 +620,11 @@ impl RemotePushGit {
         guard: &TransportGuard,
     ) -> Result<Vec<u8>> {
         let mut command = self.command_guarded(false, guard)?;
-        command.args(["-c", "core.untrackedCache=false"]).args(args);
+        command
+            .args(["-c", "core.untrackedCache=false"])
+            // Without it, Git applies the ignore file in the host user's HOME.
+            .args(["-c", "core.excludesFile=/dev/null"])
+            .args(args);
         let output = guard.output_with_input(&mut command, input)?;
         // The subcommand comes after any `-c key=value` and `--option`.
         let mut names = args
