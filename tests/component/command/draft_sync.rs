@@ -1132,10 +1132,7 @@ mod linear_sync {
     #[tokio::test(flavor = "multi_thread")]
     async fn inflight_linear_update_settles_before_final_upload_of_the_latest_version() {
         let mut f = LinearDraft::start("command::draft_sync::linear_sync::inflight_linear_update_settles_before_final_upload_of_the_latest_version").await;
-        f.api.script(
-            "AwmanIssueUpdate",
-            Reply::Delayed(Duration::from_millis(800)),
-        );
+        let response = f.api.hold_next_response("AwmanIssueUpdate", LIMIT);
         f.edit("Live request");
         f.wait_updates(1).await;
         f.edit("Latest during request");
@@ -1147,6 +1144,7 @@ mod linear_sync {
             "stop must settle the provider response"
         );
         assert_eq!(f.updates(), 1, "one mutation in flight");
+        response.release();
         let stopped = tokio::time::timeout(LIMIT, stop)
             .await
             .unwrap()

@@ -10,7 +10,7 @@ use awman_test_support::TestSandbox;
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
 use wiremock::{
@@ -68,6 +68,18 @@ pub enum Reply {
     Redirect(String),
     /// Answer normally, but only after `delay`.
     Delayed(Duration),
+    /// A response held until its owner explicitly releases it.
+    Held(Arc<Mutex<mpsc::Receiver<()>>>, Duration),
+}
+
+/// Owns one pending response. Dropping it unblocks the server with a failing
+/// response, so a failed assertion cannot leave a request or worker alive.
+pub struct HeldResponse(mpsc::SyncSender<()>);
+
+impl HeldResponse {
+    pub fn release(self) {
+        self.0.send(()).expect("held Linear response expired");
+    }
 }
 
 #[derive(Default)]
@@ -235,6 +247,20 @@ impl Respond for Responder {
         match scripted {
             None => state.answer(&operation, &variables),
             Some(Reply::Delayed(delay)) => state.answer(&operation, &variables).set_delay(delay),
+            Some(Reply::Held(receiver, timeout)) => {
+                let response = state.answer(&operation, &variables);
+                // Keep request history readable while this response is held.
+                drop(state);
+                // Wiremock owns a dedicated thread for this server. A bounded
+                // channel wait holds only this response's server until its test
+                // releases it; dropping the owner disconnects the channel.
+                let released = receiver.lock().unwrap().recv_timeout(timeout);
+                if released.is_ok() {
+                    response
+                } else {
+                    ResponseTemplate::new(500).set_body_string("held Linear response not released")
+                }
+            }
             Some(Reply::Json(status, value)) => ResponseTemplate::new(status).set_body_json(value),
             Some(Reply::Raw(status, text)) => {
                 ResponseTemplate::new(status).set_body_raw(text, "application/json")
@@ -287,6 +313,17 @@ impl LinearFake {
             .mount(&server)
             .await;
         Self { server, state }
+    }
+
+    /// Hold the next response on this fake's dedicated server thread. The
+    /// deadline fails closed; release the response or drop the owner handle.
+    pub fn hold_next_response(&self, operation: &str, timeout: Duration) -> HeldResponse {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        self.script(
+            operation,
+            Reply::Held(Arc::new(Mutex::new(receiver)), timeout),
+        );
+        HeldResponse(sender)
     }
 
     /// Set `LINEAR_API_KEY` and `AWMAN_TEST_LINEAR_API_URL` on the sandbox env
