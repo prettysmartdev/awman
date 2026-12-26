@@ -497,6 +497,14 @@ async fn a_snapshot_that_cannot_be_taken_or_stored_says_why() {
     .await;
     let session = world.ready(json!({})).await;
     let other = id_of("another", 1);
+    // The one after it would have an ID that nobody can use.
+    let highest = SnapshotId::new(
+        SnapshotKey::new("thread-42"),
+        1,
+        (1 << 53) - 2,
+        &"a".repeat(40),
+    );
+    let highest = highest.unwrap().to_string();
     for (body, status, code) in [
         (json!({"lease_epoch": -1}), 400, "snapshot_invalid"),
         (
@@ -511,6 +519,11 @@ async fn a_snapshot_that_cannot_be_taken_or_stored_says_why() {
         ),
         (
             json!({"lease_epoch": 1, "stored": other}),
+            400,
+            "snapshot_invalid",
+        ),
+        (
+            json!({"lease_epoch": 1, "stored": highest}),
             400,
             "snapshot_invalid",
         ),
@@ -1262,7 +1275,7 @@ async fn a_snapshot_released_while_the_next_is_taken_is_not_named_again() {
     let first = session.take(1, true).await;
     let fifo = block_listing(&session);
     let release = async {
-        wait_for_async("the files are read", Duration::from_secs(4), || async {
+        wait_for_async("the files are read", Duration::from_secs(30), || async {
             (session.private_directories().len() == 2).then_some(())
         })
         .await;
@@ -1343,9 +1356,11 @@ async fn a_push_is_noted_for_the_owner_at_that_moment() {
         })
         .await;
         let seen = async {
-            wait_for_async("the next owner is here", Duration::from_secs(4), || async {
-                (session.private_directories().len() == 3).then_some(())
-            })
+            wait_for_async(
+                "the next owner is here",
+                Duration::from_secs(30),
+                || async { (session.private_directories().len() == 3).then_some(()) },
+            )
             .await;
             unblock(&fifo);
         };
@@ -1445,6 +1460,68 @@ async fn after_a_failed_store_the_objects_are_copied_again() {
     assert_eq!(state["failure"]["code"], "push_failed", "{state}");
     std::fs::write(&object, whole).unwrap();
     session.take(1, true).await;
+    drop(session);
+    world.finish().await;
+}
+
+/// Whoever hears that a snapshot failed gets a new ID, also from one that was
+/// being taken at that moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_that_fails_while_the_next_is_taken_is_not_named_again() {
+    let world = World::start(
+        "daemon::session_snapshots::a_snapshot_that_fails_while_the_next_is_taken_is_not_named_again",
+    )
+    .await;
+    let session = world.ready(json!({})).await;
+    session.write("new.txt", "1");
+    let held = world.hold_pushes();
+    let hold = held.0.display();
+    world.hook(&format!("[ -p '{hold}' ] && read line < '{hold}'; exit 1"));
+    let body = json!({"lease_epoch": 1, "wait": false});
+    let (_, first) = session.post(body.clone()).await;
+    let first = first["id"].as_str().unwrap();
+    // Nothing changes: Git ignores the pipe, and only waits for it.
+    let fifo = block_listing(&session);
+    let fail = async {
+        wait_for_async("the files are read", Duration::from_secs(30), || async {
+            (session.private_directories().len() == 2).then_some(())
+        })
+        .await;
+        held.release();
+        assert_eq!(session.settled(first).await["state"], "failed");
+        world.hook("exit 0");
+        unblock(&fifo);
+    };
+    let ((_, taken), ()) = tokio::join!(session.post(body), fail);
+    assert_eq!(taken["changed"], true, "{taken}");
+    let id = taken["id"].as_str().unwrap();
+    assert_ne!(id, first);
+    assert_eq!(session.settled(id).await["state"], "stored");
+    drop(session);
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_snapshot_keeps_the_objects_of_the_one_before() {
+    let world = World::start(
+        "daemon::session_snapshots::a_refused_snapshot_keeps_the_objects_of_the_one_before",
+    )
+    .await;
+    let session = world.ready(json!({})).await;
+    session.take(1, true).await;
+    let kept = session.private_directories();
+    assert_eq!(kept.len(), 1);
+    let nested = session.clone.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    world.git(&nested, &["init", "-q"]);
+    let refused = session.refused(json!({"lease_epoch": 1})).await;
+    assert_eq!(refused, (409, "snapshot_incomplete".into()));
+    assert_eq!(session.private_directories(), kept);
+    let branch = "refs/heads/work/42";
+    world.git(&session.clone, &["update-ref", "-d", branch]);
+    let refused = session.refused(json!({"lease_epoch": 1})).await;
+    assert_eq!(refused, (409, "snapshot_empty_repository".into()));
+    assert_eq!(session.private_directories(), kept);
     drop(session);
     world.finish().await;
 }

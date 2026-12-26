@@ -1573,6 +1573,59 @@ fn copying_objects_is_bounded_and_can_be_cancelled() {
     sandbox.finish();
 }
 
+/// Or the directory could grow by the limit with each snapshot. Sparse files,
+/// which are linked.
+#[test]
+#[cfg(unix)]
+fn linked_objects_count_as_much_as_copied_ones() {
+    let sandbox = sandbox("engine::snapshot::linked_objects_count_as_much_as_copied_ones");
+    let world = World::new(&sandbox);
+    let isolate = |kept: Option<&RemotePushGit>| {
+        let (url, transport) = (world.url(), world.transport());
+        let engine = world.method().engine;
+        engine.isolate_snapshot(world.repo.path(), url, transport, guard(), kept)
+    };
+    let kept = isolate(None).unwrap();
+    let packs = kept.metadata_dir().join("objects/pack");
+    std::fs::create_dir_all(&packs).unwrap();
+    let pack = |name: &str| {
+        let file = std::fs::File::create(packs.join(name)).unwrap();
+        file.set_len(6 << 30).unwrap();
+        let clone = format!(".git/objects/pack/{name}");
+        world.repo.write(&clone, "the kept one is used");
+    };
+    pack("pack-1.pack");
+    drop(isolate(Some(&kept)).unwrap());
+    pack("pack-2.pack");
+    let error = isolate(Some(&kept)).map(drop).unwrap_err().to_string();
+    assert!(error.contains("10 GiB"), "{error}");
+    drop(kept);
+    sandbox.finish();
+}
+
+/// Files, because the tests may run as root, which can delete any directory.
+#[test]
+fn what_cannot_be_deleted_does_not_keep_the_other_private_directories() {
+    let sandbox = sandbox(
+        "engine::snapshot::what_cannot_be_deleted_does_not_keep_the_other_private_directories",
+    );
+    let world = World::new(&sandbox);
+    let parent = sandbox.root().join("left");
+    let at = |name: &str| parent.join(format!("awman-push-{name}"));
+    // Around them, in whatever order they are listed.
+    std::fs::create_dir_all(at("first")).unwrap();
+    for number in 0..20 {
+        std::fs::write(at(&number.to_string()), "").unwrap();
+    }
+    std::fs::create_dir_all(at("last/objects")).unwrap();
+    let engine = world.method().engine;
+    engine
+        .delete_private_directories(&parent.join("clone"))
+        .unwrap();
+    assert!(!at("first").exists() && !at("last").exists());
+    sandbox.finish();
+}
+
 /// Git finds everything without it, and it can name packs that are gone.
 #[test]
 fn an_index_over_several_packs_is_left_out() {

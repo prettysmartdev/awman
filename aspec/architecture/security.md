@@ -1435,8 +1435,8 @@ that moment, and is then pushed where others can read it. So these rules hold:
 - **No name from outside the clone gets into an error.** Git lists by path and
   can follow such a link. awman confirms with the same reader that a path is the
   clone's before it names it, and never passes on what Git prints while listing.
-- **Copying is bounded.** Of the clone's Git objects, at most 10 GiB are copied
-  for one snapshot. All submodules together may cost 100 repositories, 1 GiB and
+- **Copying is bounded.** A private directory holds at most 10 GiB of the
+  clone's Git objects, also counting those linked from the one before it. All submodules together may cost 100 repositories, 1 GiB and
   200,000 entries. A file is copied up to the size it had when it was opened,
   and cancelling stops a copy.
 - **An unchanged file is skipped only where its times are reliable**: on ext4,

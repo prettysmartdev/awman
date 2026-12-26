@@ -90,7 +90,9 @@ repository.
 A session that has taken a snapshot keeps a private copy of its Git data in a
 directory named `awman-push-…` beside its clone, which makes the next snapshot
 cheaper. It is deleted when the session closes or the daemon stops, and what a
-killed daemon leaves is deleted when the worker starts again.
+killed daemon leaves is deleted when the worker starts again. If a container of
+the session may still use it then, because a command is still marked as running
+or being cleaned up, it goes with a later start or when the session closes.
 [`awman clean`](13-cleaning-up.md) removes the whole directory of an ended
 session, but never a snapshot in a repository:
 [release](09-api-and-remote-mode.md#release-snapshots) those you no longer need.

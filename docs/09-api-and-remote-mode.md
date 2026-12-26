@@ -1456,8 +1456,7 @@ at most 6 pushes a minute for one repository, which is about three such
 snapshots a minute for all sessions together, and it refuses files over 100 MB.
 Closing a session removes no stored snapshot.
 
-A snapshot fails if it would have to copy more than 10 GiB of Git objects that
-are new since the session's last one.
+A snapshot fails if the clone has more than 10 GiB of Git objects.
 
 With `push: true`, awman also creates such a ref for the commit that it pushes
 after a command, so that it knows its own work later. The ref goes in the same
@@ -1468,7 +1467,7 @@ key and removes it together with the snapshots; `removed` counts it too.
 
 | `code` | HTTP status | Meaning |
 |--------|-------------|---------|
-| `snapshot_invalid` | 400 | An ID that awman cannot read, a `stored` of another key, or a `key` or `lease_epoch` out of range |
+| `snapshot_invalid` | 400 | An ID that awman cannot read, a `stored` of another key or with the highest number an ID can have, or a `key` or `lease_epoch` out of range |
 | `snapshot_not_found` | 404 | The session does not know the ID, or awman has removed the snapshot |
 | `snapshots_not_enabled` | 409 | The session was created without `snapshots` |
 | `lease_lost` | 409 | `lease_epoch` is lower than one that the session has seen, or than the one in a `from` with the same key |

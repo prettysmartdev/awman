@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::worker::WorkerApi;
-use super::worker_snapshots::{check_epoch, parse_epoch, parse_id, parse_id_of};
+use super::worker_snapshots::{check_epoch, check_number, parse_epoch, parse_id, parse_id_of};
 use super::worker_snapshots::{remote_failure, remove_older, SnapshotGate};
 use crate::command::commands::api_server::admission::AdmissionError;
 use crate::command::commands::api_server::SetupReadiness;
@@ -101,7 +101,7 @@ struct Lane {
     /// The last background job. The next one waits for it.
     last: Option<JoinHandle<()>>,
     /// The private Git directory of the last snapshot, which makes the next one
-    /// cheaper. Not after a failure: what is in it may be the reason.
+    /// cheaper. Not after a failure that an object in it may have caused.
     kept: Option<Arc<RemotePushGit>>,
     /// The `stored` whose older ones are gone.
     cleaned: Arc<Mutex<Option<SnapshotId>>>,
@@ -338,16 +338,21 @@ impl Taking {
                 return Err(CommandError::SnapshotPending { id: id.to_string() });
             }
         }
-        let last = || -> Result<Option<SnapshotRow>, CommandError> {
-            let last = self.to.store.last_snapshot(&self.to.session)?;
-            Ok(last.filter(SnapshotRow::can_be_named_again))
-        };
+        let (key, epoch, stored) = (&self.to.key, self.to.epoch, self.stored.as_ref());
+        let number = (self.to.store).next_snapshot_number(&self.to.session, key, epoch, stored)?;
+        check_number(number)?;
+        let last = || self.to.store.last_snapshot(&self.to.session);
         let (git, taken, last) = loop {
             let base = last()?;
-            let (git, taken) = self.read(lane.kept.take(), base.as_ref()).await?;
-            lane.kept = Some(git.clone());
-            // A release may have removed the last one meanwhile.
-            if taken.is_some() || last()?.is_some() {
+            let failure = base.as_ref().and_then(|row| row.failure.as_ref());
+            if failure.is_some_and(may_be_a_bad_object) {
+                // Its job may not have dropped it yet.
+                lane.kept = None;
+            }
+            let base = base.filter(SnapshotRow::can_be_named_again);
+            let (git, taken) = self.read(&mut lane.kept, number, base.as_ref()).await?;
+            // The last one may have failed or been released meanwhile.
+            if taken.is_some() || last()?.is_some_and(|row| row.can_be_named_again()) {
                 break (git, taken, base);
             }
         };
@@ -375,17 +380,15 @@ impl Taking {
     }
 
     /// The new snapshot, if anything changed since `last`, and the private
-    /// directory that holds it.
+    /// directory that holds it, which is then also the `kept` one.
     async fn read(
         &self,
-        kept: Option<Arc<RemotePushGit>>,
+        kept: &mut Option<Arc<RemotePushGit>>,
+        number: u64,
         last: Option<&SnapshotRow>,
     ) -> Result<(Arc<RemotePushGit>, Option<WorkspaceSnapshot>), CommandError> {
         let (key, epoch) = (self.to.key.clone(), self.to.epoch);
-        let store = &self.to.store;
-        let number =
-            store.next_snapshot_number(&self.to.session, &key, epoch, self.stored.as_ref())?;
-        let placed = store.placed_files(&self.to.session)?;
+        let placed = self.to.store.placed_files(&self.to.session)?;
         let base = last.map(|row| WorkspaceSnapshot {
             id: row.id.clone(),
             tree: row.tree.clone(),
@@ -393,21 +396,33 @@ impl Taking {
         });
         let (clone, method) = (self.clone.clone(), self.to.method.clone());
         let guard = TransportGuard::new(self.to.stop.clone());
+        let before = kept.take();
         let read = tokio::task::spawn_blocking(move || {
             let placed = still_placed(&clone, &placed);
-            let mut git = method.engine.isolate_snapshot(
-                &clone,
-                &method.url,
-                method.transport.clone(),
-                guard.clone(),
-                kept.as_deref(),
-            )?;
-            let taken = git.take_snapshot(&key, epoch, number, base.as_ref(), &placed, &guard)?;
-            Ok::<_, EngineError>((Arc::new(git), taken))
+            let read = || -> Result<_, EngineError> {
+                let mut git = method.engine.isolate_snapshot(
+                    &clone,
+                    &method.url,
+                    method.transport.clone(),
+                    guard.clone(),
+                    before.as_deref(),
+                )?;
+                let taken =
+                    git.take_snapshot(&key, epoch, number, base.as_ref(), &placed, &guard)?;
+                Ok((Arc::new(git), taken))
+            };
+            let read = read();
+            let keep = match &read {
+                Ok((git, _)) => Some(git.clone()),
+                Err(error) if is_refusal(error) => before,
+                Err(_) => None,
+            };
+            (keep, read)
         });
-        let read = read
+        let (keep, read) = read
             .await
             .map_err(|error| CommandError::Other(error.to_string()))?;
+        *kept = keep;
         Ok(read?)
     }
 
@@ -430,11 +445,16 @@ impl Taking {
             }
             if let Err(error) = &result {
                 tracing::warn!(session_id = %self.to.session, code = error.code, message = %error.message, "A workspace snapshot was not stored");
-                self.work.drop_kept(&self.to.session).await;
             }
             let failed = result.is_err();
+            let bad_object = result.as_ref().is_err_and(may_be_a_bad_object);
             if let Err(error) = self.to.store.finish_snapshot(&self.to.session, &id, result) {
                 tracing::error!(session_id = %self.to.session, %error, "Failed to record a snapshot's state");
+            }
+            // Only now: this waits for a snapshot that is being taken, which
+            // must learn that the last one failed.
+            if bad_object {
+                self.work.drop_kept(&self.to.session).await;
             }
             self.work.changed.send_replace(());
             if failed {
@@ -693,6 +713,23 @@ fn failure(error: CommandError) -> SnapshotFailure {
     }
 }
 
+/// Whether the store may have failed because of an object in the private
+/// directory. Not if the remote never answered.
+fn may_be_a_bad_object(failure: &SnapshotFailure) -> bool {
+    failure.code != failure_codes::PUSH_UNREACHABLE
+}
+
+/// Whether the workspace can't be taken as it is, which says nothing about the
+/// objects of the snapshot before.
+fn is_refusal(error: &EngineError) -> bool {
+    matches!(
+        error,
+        EngineError::SnapshotIncomplete { .. }
+            | EngineError::SnapshotWorkspaceChanged { .. }
+            | EngineError::SnapshotEmptyRepository
+    )
+}
+
 /// The files of `placed`, each with the hash of what awman wrote, that are
 /// still awman's. One that the agent changed is the agent's work.
 fn still_placed(clone: &Path, placed: &BTreeMap<String, String>) -> Vec<String> {
@@ -713,4 +750,23 @@ pub(crate) fn hash_of(root: &WorkTree, path: &str) -> Option<String> {
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= MAX_BYTES).then(|| sha256_hex(&bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_remote_that_never_answered_says_nothing_about_the_objects() {
+        for (code, suspect) in [
+            (failure_codes::PUSH_UNREACHABLE, false),
+            (failure_codes::PUSH_FAILED, true),
+        ] {
+            let error = CommandError::SnapshotRemoteFailed {
+                code,
+                message: String::new(),
+            };
+            assert_eq!(may_be_a_bad_object(&failure(error)), suspect, "{code}");
+        }
+    }
 }

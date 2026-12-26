@@ -153,6 +153,16 @@ pub(super) fn parse_id(field: &str, id: &str) -> Result<SnapshotId, CommandError
     }
 }
 
+/// Refuse a number whose ID [`parse_id`] would not take back.
+pub(super) fn check_number(number: u64) -> Result<(), CommandError> {
+    if number < MAX_LEASE_EPOCH {
+        return Ok(());
+    }
+    Err(invalid(
+        "no snapshot of this lease_epoch can be newer than the last one or `stored`",
+    ))
+}
+
 pub(super) fn parse_id_of(
     key: &SnapshotKey,
     field: &str,

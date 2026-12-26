@@ -886,18 +886,31 @@ impl ApiSessionLifecycle {
     }
 
     /// Delete what an earlier daemon that was killed left beside the clones of
-    /// sessions with snapshots. Only before the worker accepts any work.
+    /// sessions with snapshots. Only before the worker accepts any work. One
+    /// that is skipped goes with the next start or with its session.
     pub fn delete_private_directories(&self) -> Result<(), CommandError> {
         for session in self.store.list_sessions()? {
-            // A container that is yet to be stopped may use one of them.
-            if session.snapshots.is_some()
-                && session.setup_status.is_terminal()
-                && self.pending_cleanup_command(&session.id)?.is_none()
-            {
-                self.delete_private_directories_of(&session);
+            if session.snapshots.is_none() || !session.setup_status.is_terminal() {
+                continue;
+            }
+            match self.may_have_container(&session.id) {
+                Ok(false) => self.delete_private_directories_of(&session),
+                Ok(true) => {}
+                Err(error) => {
+                    tracing::warn!(session_id = %session.id, %error, "Private Git directories are not deleted")
+                }
             }
         }
         Ok(())
+    }
+
+    /// Whether a container that is yet to be stopped may use one of the
+    /// session's private directories.
+    fn may_have_container(&self, session_id: &str) -> Result<bool, CommandError> {
+        Ok(
+            has_command(&self.store, session_id, CommandStatus::Running)?
+                || self.pending_cleanup_command(session_id)?.is_some(),
+        )
     }
 
     fn delete_private_directories_of(&self, session: &crate::data::fs::api_db::SessionRecord) {
@@ -1170,17 +1183,25 @@ fn has_unfinished_command(
 ) -> Result<bool, CommandError> {
     // The `Queued` filter also selects rows with the legacy `pending` spelling.
     for status in [CommandStatus::Running, CommandStatus::Queued] {
-        let rows = store.list_commands_filtered(&crate::data::fs::api_db::CommandListFilter {
-            session_id: Some(session_id),
-            status: Some(status),
-            labels: &[],
-            limit: 1,
-        })?;
-        if !rows.is_empty() {
+        if has_command(store, session_id, status)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn has_command(
+    store: &SqliteSessionStore,
+    session_id: &str,
+    status: CommandStatus,
+) -> Result<bool, CommandError> {
+    let rows = store.list_commands_filtered(&crate::data::fs::api_db::CommandListFilter {
+        session_id: Some(session_id),
+        status: Some(status),
+        labels: &[],
+        limit: 1,
+    })?;
+    Ok(!rows.is_empty())
 }
 
 /// Close a session at bootstrap the way `ApiSessionLifecycle::close` finishes
@@ -1240,6 +1261,85 @@ fn readiness_from_state(
         other => SetupReadiness::Pending {
             status: other.as_str().to_string(),
         },
+    }
+}
+
+#[cfg(test)]
+mod private_directory_tests {
+    use super::*;
+    use crate::data::session::SessionKind;
+    use crate::data::workspace_snapshot::SessionSnapshots;
+
+    /// A daemon that is killed leaves them all. One session's trouble keeps only
+    /// that session's directories.
+    #[test]
+    fn only_a_session_whose_containers_are_gone_loses_its_directories() {
+        let id = "command::api_server::private_directory_tests::only_a_session_whose_containers_are_gone_loses_its_directories";
+        let s =
+            awman_test_support::TestSandbox::for_test(awman_test_support::TestCase::component(id));
+        let text = |text: &std::ffi::OsStr| text.to_string_lossy().into_owned();
+        let env = s.env().iter().map(|(k, v)| (text(k), text(v))).collect();
+        let env = crate::data::config::EnvSnapshot::from_instance_env(env, s.work(), vec![]);
+        let lifecycle = ApiSessionLifecycle::new(
+            Arc::new(SqliteSessionStore::open(&s.work()).unwrap()),
+            Engines::for_env(env.clone()).unwrap(),
+            Arc::new(SessionManager::in_memory(env.clone())),
+            ApiPaths::from_env(&env).unwrap(),
+        );
+        let store = &lifecycle.store;
+        // The first ones that are listed must not stop the others.
+        let names = ["unreadable", "running", "idle", "queued", "unreadable-2"];
+        let left = names.map(|name| {
+            let parent = s.work().join(name);
+            let left = parent.join("awman-push-left");
+            std::fs::create_dir_all(&left).unwrap();
+            let clone = parent.join("clone");
+            let clone = clone.to_str().unwrap();
+            let row = crate::data::fs::api_db::NewSessionRow {
+                id: name,
+                workdir: clone,
+                created_at: "2026-12-10T00:00:00Z",
+                setup_status: SessionSetupStatus::Ready,
+                kind: SessionKind::Remote,
+                cloned_path: Some(clone),
+            };
+            store.insert_session_full(row).unwrap();
+            let snapshots = SessionSnapshots {
+                key: "key".into(),
+                from: None,
+            };
+            store.enable_snapshots(name, &snapshots, None).unwrap();
+            left
+        });
+        let command = |session: &str| {
+            let command = format!("{session}-command");
+            store
+                .insert_command(&command, session, "exec", "[]", "log")
+                .unwrap();
+            command
+        };
+        command("running");
+        store.claim_next_command("worker").unwrap().unwrap();
+        command("queued");
+        for session in ["unreadable", "unreadable-2"] {
+            let command = command(session);
+            let now = "2026-12-10T00:00:00Z";
+            store
+                .complete_command(&command, CommandStatus::Cancelled, Some(130), Some(now))
+                .unwrap();
+            let state = lifecycle
+                .paths
+                .command_workflow_state_path(session, &command);
+            std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+            std::fs::write(state.with_file_name("cleanup.json"), "{").unwrap();
+        }
+
+        lifecycle.delete_private_directories().unwrap();
+        assert_eq!(
+            left.map(|left| left.exists()),
+            [true, true, false, false, true]
+        );
+        s.finish();
     }
 }
 

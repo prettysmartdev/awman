@@ -260,7 +260,7 @@ impl GitEngine {
     }
 
     /// Delete the private directories beside `clone` that are left there. None
-    /// of them may be in use.
+    /// of them may be in use. One that can't be deleted is only logged.
     pub fn delete_private_directories(&self, clone: &Path) -> Result<()> {
         let Some(parent) = clone.parent().filter(|parent| parent.is_dir()) else {
             return Ok(());
@@ -269,7 +269,10 @@ impl GitEngine {
             let entry = entry.map_err(|error| io_at(parent, error))?;
             let name = entry.file_name();
             if name.to_string_lossy().starts_with(PRIVATE_PREFIX) {
-                self.delete_directory(&entry.path())?;
+                let path = entry.path();
+                if let Err(error) = self.delete_directory(&path) {
+                    tracing::warn!(path = %path.display(), %error, "Failed to delete a private Git directory");
+                }
             }
         }
         Ok(())

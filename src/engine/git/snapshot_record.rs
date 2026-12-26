@@ -26,8 +26,9 @@ const SETTLED: Duration = Duration::from_secs(60);
 /// More names than this in one directory of objects is no Git repository.
 pub(super) const MAX_NAMES: usize = 1_000_000;
 
-/// What one snapshot may copy of the clone's objects. More fails it, so that an
-/// agent can't fill the host's disk.
+/// The clone's objects that one private directory may hold, copied or linked.
+/// More fails the snapshot, so that an agent can't fill the host's disk with
+/// many small steps either.
 const MAX_OBJECT_BYTES: u64 = 10 << 30;
 
 /// How much is copied before awman looks again whether to stop.
@@ -167,6 +168,15 @@ fn bring_objects(
     let from = Path::new(".git/objects");
     let unsafe_directory = || EngineError::Git("unsafe Git objects directory".into());
     let mut left = MAX_OBJECT_BYTES;
+    let mut take = |length: u64| -> Result<()> {
+        left = left.checked_sub(length).ok_or_else(|| {
+            let limit = MAX_OBJECT_BYTES >> 30;
+            EngineError::Git(format!(
+                "workspace snapshot: the clone has more than {limit} GiB of Git objects"
+            ))
+        })?;
+        Ok(())
+    };
     let names = root.list(from, MAX_NAMES).map_err(io)?;
     for directory in names.ok_or_else(unsafe_directory)? {
         // `info` can name objects elsewhere on the host.
@@ -182,20 +192,17 @@ fn bring_objects(
         for name in names.iter().filter(|name| is_object(name)) {
             guard.check()?;
             let below = Path::new(&directory).join(name);
-            let link = |kept: &Path| fs::hard_link(kept.join(&below), to.join(&below)).is_ok();
+            let to = to.join(&below);
+            let link = |kept: &Path| fs::hard_link(kept.join(&below), &to).is_ok();
             if kept.is_some_and(link) {
+                take(fs::symlink_metadata(&to).map_err(io)?.len())?;
                 continue;
             }
             match root.entry(&from.join(&below)).map_err(io)? {
                 WorkTreeEntry::File { file, .. } => {
                     let length = file.metadata().map_err(io)?.len();
-                    left = left.checked_sub(length).ok_or_else(|| {
-                        let limit = MAX_OBJECT_BYTES >> 30;
-                        EngineError::Git(format!(
-                            "workspace snapshot: more than {limit} GiB of new Git objects"
-                        ))
-                    })?;
-                    copy_file(&file, length, &to.join(&below), guard)?;
+                    take(length)?;
+                    copy_file(&file, length, &to, guard)?;
                 }
                 // Git may be packing them at this moment.
                 WorkTreeEntry::Absent => {}
