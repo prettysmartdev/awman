@@ -12,6 +12,7 @@ use crate::data::config::units::DurationStr;
 use crate::data::config::work_servers::ResolvedWorkServer;
 use crate::data::daemon_state::FeatureName;
 use crate::data::fs::daemon_env::EnvPersistenceSetting;
+use crate::data::workspace_snapshot::SnapshotMethodName;
 
 /// How a job interacts with its user: an attachable terminal session, or
 /// headless (no prompts; defaults answer them).
@@ -87,6 +88,7 @@ section!(SquadFeatureConfig {
 section!(WorkerFeatureConfig {
     enabled: bool,
     max_concurrent_jobs: usize,
+    snapshot_method: SnapshotMethodName,
     push: WorkerPushConfig,
     pull: WorkerPullConfig,
 });
@@ -160,6 +162,7 @@ pub struct SquadSettings {
 pub struct WorkerSettings {
     pub enabled: bool,
     pub max_concurrent_jobs: usize,
+    pub snapshot_method: SnapshotMethodName,
     pub push_enabled: bool,
     pub push_interaction: Interaction,
     pub push_allow_override: bool,
@@ -214,6 +217,7 @@ impl DaemonSettings {
             worker: WorkerSettings {
                 enabled: worker.enabled.unwrap_or(false),
                 max_concurrent_jobs: worker.max_concurrent_jobs.unwrap_or(2),
+                snapshot_method: worker.snapshot_method.unwrap_or_default(),
                 push_enabled: push.enabled.unwrap_or(true),
                 push_interaction: push.interaction.unwrap_or(Interaction::Headless),
                 push_allow_override: push.allow_override.unwrap_or(true),

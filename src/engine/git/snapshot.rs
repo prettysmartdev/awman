@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::ops::Bound;
 
 use super::file_list::{checked, nul_separated, Content, LeftOut, LeftOutKind};
 use super::remote_push::RemotePushGit;
@@ -24,6 +25,9 @@ type Result<T> = std::result::Result<T, EngineError>;
 /// and no filter, whatever the repository's own attributes ask for.
 const RAW_CONTENT: &str = "* -text -filter -ident !working-tree-encoding\n";
 
+/// A command line has a limit, and so may a server.
+const MAX_REFS_PER_PUSH: usize = 150;
+
 /// A snapshot, with what tells whether a workspace has changed since.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceSnapshot {
@@ -31,6 +35,15 @@ pub struct WorkspaceSnapshot {
     pub tree: String,
     /// The commit that the agent was on.
     pub head: String,
+}
+
+/// What a clean-up did with the snapshots that it was allowed to remove.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SnapshotRemoval {
+    /// Gone from the store, whoever removed them.
+    pub removed: Vec<SnapshotId>,
+    /// Still there. The next clean-up tries again.
+    pub failed: Vec<SnapshotId>,
 }
 
 /// Where snapshots are kept.
@@ -63,7 +76,7 @@ pub trait SnapshotMethod: Send + Sync {
     ) -> Result<()>;
 
     /// Remove the snapshots of `key` that [`SnapshotId::may_remove`] allows,
-    /// and return them. A `keep` that is not stored is
+    /// and say which are gone. A `keep` that is not stored is
     /// [`EngineError::SnapshotNotFound`], and nothing is removed.
     fn remove_older(
         &self,
@@ -72,7 +85,7 @@ pub trait SnapshotMethod: Send + Sync {
         keep: Option<&SnapshotId>,
         sink: &mut dyn GitFrontend,
         guard: &TransportGuard,
-    ) -> Result<Vec<SnapshotId>>;
+    ) -> Result<SnapshotRemoval>;
 }
 
 /// `git-refs`: each snapshot is a commit under a hidden ref of its own, in the
@@ -114,7 +127,7 @@ impl SnapshotMethod for GitRefs {
             &self.transport,
             sink,
             guard,
-        )?;
+        )??;
         Ok(refs.get(&name).is_some_and(|commit| commit == id.commit()))
     }
 
@@ -155,15 +168,19 @@ impl SnapshotMethod for GitRefs {
         keep: Option<&SnapshotId>,
         sink: &mut dyn GitFrontend,
         guard: &TransportGuard,
-    ) -> Result<Vec<SnapshotId>> {
-        let refs = self.engine.ls_remote_matching(
-            &self.url,
-            &["--refs"],
-            &[&key.ref_pattern()],
-            &self.transport,
-            sink,
-            guard,
-        )?;
+    ) -> Result<SnapshotRemoval> {
+        let list = |sink: &mut dyn GitFrontend| {
+            let refs = self.engine.ls_remote_matching(
+                &self.url,
+                &["--refs"],
+                &[&key.ref_pattern()],
+                &self.transport,
+                sink,
+                guard,
+            )?;
+            self.answered(refs, GitTransportOp::LsRemote, guard)
+        };
+        let refs = list(sink)?;
         if let Some(keep) = keep {
             if refs.get(&keep.ref_name()).map(String::as_str) != Some(keep.commit()) {
                 return Err(not_found(keep));
@@ -174,8 +191,30 @@ impl SnapshotMethod for GitRefs {
             .filter_map(|name| SnapshotId::from_ref(name))
             .filter(|id| id.key() == key && id.may_remove(epoch, keep))
             .collect();
-        if old.is_empty() {
-            return Ok(old);
+        // Over HTTP, Git refuses a whole push if a branch or tag has the full
+        // name of one of its refs, such as `refs/heads/refs/awman/…`.
+        let ambiguous: HashSet<_> = refs
+            .keys()
+            .filter_map(|name| Some(&name[name.find("/refs/awman/")? + 1..]))
+            .collect();
+        let names: Vec<_> = old
+            .iter()
+            .map(SnapshotId::ref_name)
+            .filter(|name| !ambiguous.contains(name.as_str()))
+            // The pattern below would match a longer name too.
+            .filter(|name| {
+                let after = (Bound::Excluded(name.as_str()), Bound::Unbounded);
+                let mut next = refs.range::<str, _>(after);
+                !next
+                    .next()
+                    .is_some_and(|(other, _)| other.starts_with(name.as_str()))
+            })
+            .collect();
+        if names.is_empty() {
+            return Ok(SnapshotRemoval {
+                removed: Vec::new(),
+                failed: old,
+            });
         }
         // There may be no clone here, and a deletion needs no objects.
         let scratch = tempfile::tempdir().map_err(io)?;
@@ -190,18 +229,65 @@ impl SnapshotMethod for GitRefs {
         }
         init.arg(".");
         checked("init", guard.output(&mut init)?)?;
-        let mut args = vec!["push".to_string(), "--".into(), self.url.clone()];
-        args.extend(old.iter().map(|id| format!(":{}", id.ref_name())));
-        self.transport.run(
-            self.transport
-                .command_guarded(env, scratch.path(), "origin", guard)?,
-            &args.iter().map(String::as_str).collect::<Vec<_>>(),
-            GitTransportOp::Push,
-            &SafeRemote::from_url(&self.url),
-            sink,
-            guard,
-        )?;
-        Ok(old)
+        let mut refusal = None;
+        for names in names.chunks(MAX_REFS_PER_PUSH) {
+            // Git looks up the name in `:<name>` as it does any short name: if
+            // the ref is already gone, that deletes `refs/heads/<name>`. Only a
+            // pattern is matched against full names, and `--prune` deletes what
+            // it matches, because this repository has no refs.
+            let mut args = vec!["push".to_string(), "--prune".into(), "--".into()];
+            args.push(self.url.clone());
+            args.extend(names.iter().map(|name| format!("*:{name}*")));
+            let pushed = self.transport.run_to_end(
+                self.transport
+                    .command_guarded(env, scratch.path(), "origin", guard)?,
+                &args.iter().map(String::as_str).collect::<Vec<_>>(),
+                GitTransportOp::Push,
+                &SafeRemote::from_url(&self.url),
+                sink,
+                guard,
+            )?;
+            match self.answered(pushed, GitTransportOp::Push, guard) {
+                // The list below tells what a refusal left, or another clean-up
+                // at the same time removed first.
+                Ok(_) => {}
+                Err(error @ EngineError::GitRejected { .. }) => refusal = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+        guard.check()?;
+        // A remote may also keep a ref without saying so.
+        let left = list(sink)?;
+        let (failed, removed): (Vec<_>, Vec<_>) = old
+            .into_iter()
+            .partition(|id| left.contains_key(&id.ref_name()));
+        match refusal {
+            Some(error) if removed.is_empty() => Err(error),
+            _ => Ok(SnapshotRemoval { removed, failed }),
+        }
+    }
+}
+
+impl GitRefs {
+    /// What Git ended with, for a clean-up. Not every refusal has a class of its
+    /// own: a missing repository over SSH, or a server that isn't Git, is only
+    /// a failed Git process. Running out of time is no refusal.
+    fn answered<T>(
+        &self,
+        result: Result<T>,
+        op: GitTransportOp,
+        guard: &TransportGuard,
+    ) -> Result<T> {
+        match result {
+            Err(EngineError::Git(message)) if !guard.remaining_timeout().is_zero() => {
+                Err(EngineError::GitRejected {
+                    operation: op.as_str().into(),
+                    remote: SafeRemote::from_url(&self.url).to_string(),
+                    message,
+                })
+            }
+            result => result,
+        }
     }
 }
 

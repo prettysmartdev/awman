@@ -3,11 +3,27 @@
 
 use std::{fmt, str::FromStr};
 
+use serde::{Deserialize, Serialize};
+
 use crate::data::fs::hash::sha256_hex;
 
 const GIT_REFS: &str = "git-refs";
 const GIT_REFS_VERSION: &str = "1";
 const REF_ROOT: &str = "refs/awman/snapshots";
+
+/// `daemon.features.worker.snapshotMethod`: how new snapshots are stored. An ID
+/// names its own method, so a change never affects a snapshot that exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SnapshotMethodName {
+    #[default]
+    GitRefs,
+}
+
+impl SnapshotMethodName {
+    /// The methods whose IDs this awman can use.
+    pub const READABLE: &[Self] = &[Self::GitRefs];
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SnapshotIdError {

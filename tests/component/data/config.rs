@@ -345,6 +345,40 @@ fn invalid_config_is_rejected_before_save_and_sensitive_values_are_masked() {
 }
 
 #[test]
+fn the_snapshot_method_is_git_refs_unless_set_and_no_repository_can_choose_it() {
+    use awman::data::workspace_snapshot::SnapshotMethodName;
+    let file = |method: &str, kind| {
+        ConfigFile::from_value(
+            json!({"daemon":{"features":{"worker":{"snapshotMethod":method}}}}),
+            kind,
+        )
+    };
+    for global in [
+        ConfigFile::default(),
+        file("git-refs", FileKind::Global).unwrap(),
+    ] {
+        let config = EffectiveConfig::from_files(
+            global,
+            ConfigFile::default(),
+            FlagConfig::default(),
+            EnvSnapshot::empty(),
+        )
+        .unwrap();
+        assert_eq!(
+            config.daemon().worker.snapshot_method,
+            SnapshotMethodName::GitRefs
+        );
+    }
+    for (method, kind) in [("s3", FileKind::Global), ("git-refs", FileKind::Repo)] {
+        let error = file(method, kind).unwrap_err().to_string();
+        assert!(
+            error.contains("daemon.features.worker.snapshotMethod"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn older_config_documents_keep_their_wire_values_when_rewritten() {
     // This is the schema-1 file shape persisted by the previous config writer.
     let old = r#"{"agents":{"default":"codex"},"tui":{"scrollbackLines":4096}}"#;
