@@ -202,7 +202,14 @@ impl SnapshotMethod for GitRefs {
         let names: Vec<_> = old
             .iter()
             .map(SnapshotId::ref_name)
-            .filter(|name| !has_lookalike(&refs, name))
+            // The pattern below would match a longer name too.
+            .filter(|name| {
+                let after = (Bound::Excluded(name.as_str()), Bound::Unbounded);
+                let mut next = refs.range::<str, _>(after);
+                !next
+                    .next()
+                    .is_some_and(|(other, _)| other.starts_with(name.as_str()))
+            })
             .collect();
         if names.is_empty() {
             return Ok(SnapshotRemoval {
@@ -223,6 +230,7 @@ impl SnapshotMethod for GitRefs {
         }
         init.arg(".");
         checked("init", guard.output(&mut init)?)?;
+        let mut refusal = None;
         for names in names.chunks(MAX_REFS_PER_PUSH) {
             // Git looks up the name in `:<name>` as it does any short name: if
             // the ref is already gone, that deletes `refs/heads/<name>`. Only a
@@ -243,28 +251,24 @@ impl SnapshotMethod for GitRefs {
             match pushed {
                 // The list below tells what a refusal left, or another clean-up
                 // at the same time removed first.
-                Ok(_) | Err(EngineError::GitRejected { .. } | EngineError::Git(_)) => {}
+                Ok(_) => {}
+                Err(error @ (EngineError::GitRejected { .. } | EngineError::Git(_))) => {
+                    refusal = Some(error)
+                }
                 Err(error) => return Err(error),
             }
         }
         guard.check()?;
         // A remote may also keep a ref without saying so.
         let left = list(sink)?;
-        let (failed, removed) = old
+        let (failed, removed): (Vec<_>, Vec<_>) = old
             .into_iter()
             .partition(|id| left.contains_key(&id.ref_name()));
-        Ok(SnapshotRemoval { removed, failed })
+        match refusal {
+            Some(error) if removed.is_empty() => Err(error),
+            _ => Ok(SnapshotRemoval { removed, failed }),
+        }
     }
-}
-
-/// Whether deleting the ref `name` could touch another one: a branch that Git
-/// also finds under this name, or a ref whose name only begins with it.
-fn has_lookalike(refs: &BTreeMap<String, String>, name: &str) -> bool {
-    refs.contains_key(&format!("refs/heads/{name}"))
-        || refs
-            .range::<str, _>((Bound::Excluded(name), Bound::Unbounded))
-            .next()
-            .is_some_and(|(other, _)| other.starts_with(name))
 }
 
 impl RemotePushGit {

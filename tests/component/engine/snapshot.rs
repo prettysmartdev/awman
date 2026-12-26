@@ -945,8 +945,8 @@ fn storing_fetching_and_removing_work_over_http() {
 }
 
 #[test]
-fn a_snapshot_whose_ref_has_a_lookalike_is_left_alone() {
-    let sandbox = sandbox("engine::snapshot::a_snapshot_whose_ref_has_a_lookalike_is_left_alone");
+fn a_removal_spares_every_ref_with_a_similar_name() {
+    let sandbox = sandbox("engine::snapshot::a_removal_spares_every_ref_with_a_similar_name");
     let world = World::new(&sandbox);
     let ids = [1, 2, 3].map(|n| {
         world.repo.write("new.txt", format!("version {n}"));
@@ -954,6 +954,7 @@ fn a_snapshot_whose_ref_has_a_lookalike_is_left_alone() {
     });
     let lookalikes = [
         format!("refs/heads/{}", ids[0].ref_name()),
+        format!("refs/tags/{}", ids[0].ref_name()),
         ids[1].ref_name() + "x",
     ];
     for name in &lookalikes {
@@ -967,9 +968,10 @@ fn a_snapshot_whose_ref_has_a_lookalike_is_left_alone() {
         .method()
         .remove_older(&key(), 3, None, sink, &guard())
         .unwrap();
-    assert_eq!(done.removed, [ids[2].clone()]);
-    assert_eq!(done.failed, ids[..2]);
-    assert!(world.is_stored(&ids[0]) && world.is_stored(&ids[1]));
+    assert_eq!(done.removed, [ids[0].clone(), ids[2].clone()]);
+    // Its pattern would match the longer name too.
+    assert_eq!(done.failed, [ids[1].clone()]);
+    assert!(world.is_stored(&ids[1]));
     for name in &lookalikes {
         assert!(world.remote_refs().contains(name), "{name}");
     }

@@ -232,10 +232,12 @@ async fn a_refused_release_says_why_and_removes_nothing() {
         }
     }
     // A forgotten `keep` must not mean "remove all".
-    let mut body = base.clone();
-    body.as_object_mut().unwrap().remove("keep");
-    let (code, answer) = release(&server, &owner, body).await;
-    assert_eq!(code, 400, "{answer}");
+    for required in ["keep", "lease_epoch"] {
+        let mut body = base.clone();
+        body.as_object_mut().unwrap().remove(required);
+        let (code, answer) = release(&server, &owner, body).await;
+        assert_eq!(code, 400, "{answer}");
+    }
     assert_eq!(on_remote(&s, &repo), sorted(&[&ids[0], &ids[1]]));
 
     // The ends of both ranges are accepted.
@@ -402,8 +404,15 @@ async fn what_the_remote_refuses_to_delete_is_counted_as_failed() {
     let (server, owner) = start_for_owner(&s).await;
     let body = json!({"repo_url": http.url("origin.git"), "key": "thread-42",
         "lease_epoch": 1, "keep": null});
-    let answer = release(&server, &owner, body).await;
+    let answer = release(&server, &owner, body.clone()).await;
     assert_eq!(answer, (200, json!({"removed": 1, "failed": 2})));
+    assert_eq!(on_remote(&s, &repo), sorted(&[&ids[0], &ids[1]]));
+
+    // Refusing everything is no partial success.
+    std::fs::rename(&hook, hook.with_file_name("pre-receive")).unwrap();
+    std::fs::write(hook.with_file_name("pre-receive"), "#!/bin/sh\nexit 1\n").unwrap();
+    let (code, answer) = release(&server, &owner, body).await;
+    assert_eq!((code, &answer["code"]), (502, &json!("push_failed")));
     assert_eq!(on_remote(&s, &repo), sorted(&[&ids[0], &ids[1]]));
     owner.stop().await;
     server.shutdown().await;
@@ -486,22 +495,26 @@ async fn many_snapshots_are_removed_in_several_pushes() {
     let s = sandbox("daemon::snapshot_release::many_snapshots_are_removed_in_several_pushes");
     let repo = seed(&s);
     let head = repo.head();
-    let refs: Vec<_> = (1..=301)
-        .map(|n| SnapshotId::new(SnapshotKey::new("thread-42"), 1, n, &head).unwrap())
-        .map(|id| format!("HEAD:{}", id.ref_name()))
-        .collect();
-    let mut push = vec!["push", "-q", "origin"];
-    push.extend(refs.iter().map(String::as_str));
-    repo.git(&push);
     configure_remote(&s, &repo, "http.receivepack", "true");
     let http = FakeGitHttp::start(&s, &s.root().join("remotes"));
     let (server, owner) = start_for_owner(&s).await;
     let body = json!({"repo_url": http.url("origin.git"), "key": "thread-42",
         "lease_epoch": 1, "keep": null});
-    let answer = release(&server, &owner, body).await;
-    assert_eq!(answer, (200, json!({"removed": 301, "failed": 0})));
-    assert_eq!(http.receive_packs(), 3);
-    assert_eq!(on_remote(&s, &repo), [""; 0]);
+    let mut before = 0;
+    for (count, pushes) in [(150, 1), (151, 2), (301, 3)] {
+        let refs: Vec<_> = (1..=count)
+            .map(|n| SnapshotId::new(SnapshotKey::new("thread-42"), 1, n, &head).unwrap())
+            .map(|id| format!("HEAD:{}", id.ref_name()))
+            .collect();
+        let mut push = vec!["push", "-q", "origin"];
+        push.extend(refs.iter().map(String::as_str));
+        repo.git(&push);
+        let answer = release(&server, &owner, body.clone()).await;
+        assert_eq!(answer, (200, json!({"removed": count, "failed": 0})));
+        assert_eq!(http.receive_packs() - before, pushes);
+        before = http.receive_packs();
+        assert_eq!(on_remote(&s, &repo), [""; 0]);
+    }
     owner.stop().await;
     server.shutdown().await;
 }

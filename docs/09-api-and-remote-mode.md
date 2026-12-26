@@ -1373,10 +1373,14 @@ The answer is HTTP 200 with two counts:
 `removed` counts the snapshots that are gone, also if another request removed
 them at the same time. `failed` counts the ones that are still there, for
 example because the remote refused to delete them. The next call tries them
-again, so repeating a request is safe. A snapshot also counts as failed while
-the repository has a branch with the same name as its hidden ref, or another ref
-whose name begins with that name; awman leaves it alone rather than risk
-deleting the wrong ref.
+again, so repeating a request is safe. If the remote refuses the whole request
+and nothing is gone, the answer is `push_failed` instead.
+
+Do not create refs of your own whose names begin with the full name of a
+snapshot's ref, such as `<ref>x`. If awman sees one, it keeps the snapshot and
+counts it as failed. One that is created during the clean-up can be deleted
+with the snapshot. awman never makes such names itself, and branches and tags
+are never deleted.
 
 awman deletes at most 150 refs in one push. Some hosts recommend a limit on the
 pushes to one repository, such as 6 a minute on GitHub, so release snapshots as
@@ -1398,19 +1402,24 @@ If the request fails before the remote is changed, nothing is removed:
 | `worker_busy` | 409 | Four releases are already running; try again later |
 | `git_auth_failed` | 422 | The Git credentials were refused or unavailable |
 | `push_unreachable` | 502 | The remote could not be reached or did not answer in time. The removal may still have happened if the connection was lost during it, so repeat the request |
-| `push_failed` | 502 | The remote answered, but its refs could not be read, for example because there is no such repository |
+| `push_failed` | 502 | The remote refused the whole request, or there is no such repository. Nothing was removed |
 
 When the space comes back is up to the Git server. Many servers keep data that
 no ref points to for some time, or for good.
 
 To clean up by hand, for example after an owner that is gone for good, list the
-refs and delete the ones you do not need. Run the second command inside any Git
-repository:
+refs and delete the ones you do not need. Push from a new, empty repository, as
+shown:
 
 ```sh
 git ls-remote <url> 'refs/awman/snapshots/*'
-git push <url> --delete <ref>
+git init --bare empty.git
+git -C empty.git push --prune <url> '*:<ref>*'
 ```
+
+Use the full name of the ref, and keep the quotes and both `*`. Do not use
+`git push --delete <ref>`: if the ref is already gone, Git deletes a branch with
+the same name instead.
 
 ---
 

@@ -211,11 +211,6 @@ fn remote_failure(error: EngineError, timed_out: bool) -> CommandError {
             code: failure_codes::PUSH_UNREACHABLE,
             message,
         },
-        // The remote answered, but not as a repository does, such as with 404.
-        (EngineError::Git(_), _) => CommandError::SnapshotRemoteFailed {
-            code: failure_codes::PUSH_FAILED,
-            message,
-        },
         _ => error.into(),
     }
 }
@@ -231,9 +226,8 @@ mod tests {
             remote_failure(stalled(), true),
             CommandError::SnapshotRemoteFailed { code, .. } if code == failure_codes::PUSH_UNREACHABLE
         ));
-        assert!(matches!(
-            remote_failure(stalled(), false),
-            CommandError::SnapshotRemoteFailed { code, .. } if code == failure_codes::PUSH_FAILED
-        ));
+        // Not known to be the remote's answer, so it may be this machine's fault.
+        let local = EngineError::Git("workspace snapshot: git init failed".into());
+        assert_eq!(remote_failure(local, false).http_status(), 500);
     }
 }
