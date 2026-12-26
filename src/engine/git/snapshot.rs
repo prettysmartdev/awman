@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use super::remote_push::RemotePushGit;
-use super::snapshot_record::{FileRecord, FileStamp};
+use super::snapshot_record::{FileRecord, FileStamp, MAX_NAMES};
 use super::transport::{HostGitTransport, StdinWriter, TransportGuard, NO_ATOMIC_PUSH};
 use super::{GitEngine, GitFrontend, FALLBACK_COMMIT_EMAIL, FALLBACK_COMMIT_NAME};
 use crate::data::fs::git_metadata::{GitMetadataCopy, MAX_FILE_BYTES};
@@ -95,13 +95,15 @@ pub trait SnapshotMethod: Send + Sync {
     ) -> Result<Vec<SnapshotId>>;
 
     /// Remove the snapshots of `key` that [`SnapshotId::may_remove`] allows,
-    /// and say which are gone. A `keep` that is not stored is
+    /// and say which are gone. `going` gets them first, and may leave out
+    /// some. A `keep` that is not stored is
     /// [`EngineError::SnapshotNotFound`], and nothing is removed.
     fn remove_older(
         &self,
         key: &SnapshotKey,
         epoch: u64,
         keep: Option<&SnapshotId>,
+        going: &mut dyn FnMut(&mut Vec<SnapshotId>) -> Result<()>,
         sink: &mut dyn GitFrontend,
         guard: &TransportGuard,
     ) -> Result<SnapshotRemoval>;
@@ -193,6 +195,7 @@ impl SnapshotMethod for GitRefs {
         key: &SnapshotKey,
         epoch: u64,
         keep: Option<&SnapshotId>,
+        going: &mut dyn FnMut(&mut Vec<SnapshotId>) -> Result<()>,
         sink: &mut dyn GitFrontend,
         guard: &TransportGuard,
     ) -> Result<SnapshotRemoval> {
@@ -202,11 +205,12 @@ impl SnapshotMethod for GitRefs {
                 return Err(not_found(keep));
             }
         }
-        let old: Vec<_> = refs
+        let mut old: Vec<_> = refs
             .keys()
             .filter_map(|name| SnapshotId::from_ref(name))
             .filter(|id| id.key() == key && id.may_remove(epoch, keep))
             .collect();
+        going(&mut old)?;
         self.remove(key, &refs, old, sink, guard)
     }
 }
@@ -614,7 +618,9 @@ impl RemotePushGit {
     fn index_workspace(&mut self, placed: &[String], guard: &TransportGuard) -> Result<()> {
         let paths = self.list_workspace(placed, guard)?;
         let mut files = std::mem::take(&mut self.files);
-        let stored = self.store_files(Path::new(""), &[], &paths, Some(&mut files), guard);
+        files.keep_only(&paths);
+        let reading = Reading::Recorded(&mut files);
+        let stored = self.store_files(Path::new(""), &[], &paths, reading, guard);
         self.files = files;
         let (mut entries, submodules) = stored?;
         self.check_submodules(submodules, guard)?;
@@ -667,18 +673,31 @@ impl RemotePushGit {
             timeout: guard.timeout.min(LISTING_TIMEOUT),
             ..guard.clone()
         };
-        let tracked = self.snapshot_git(&["ls-files", "-t", "--stage", "-z"], None, guard)?;
-        let untracked = self.snapshot_git(
-            &["ls-files", "-z", "--others", "--exclude-standard"],
-            None,
-            guard,
-        )?;
+        let list = |args: &[&str]| {
+            let output = self.snapshot_output(args, None, guard)?;
+            // Git walks the work tree by path, so what it says can name
+            // directories of the host.
+            output
+                .status
+                .success()
+                .then_some(output.stdout)
+                .ok_or_else(|| {
+                    EngineError::Git("workspace snapshot: Git could not list the files".into())
+                })
+        };
+        let tracked = list(&["ls-files", "-t", "--stage", "-z"])?;
+        let untracked = list(&["ls-files", "-z", "--others", "--exclude-standard"])?;
         if index.exists() {
             fs::remove_file(&index).map_err(io)?;
         }
         // Git names a repository inside the work tree as one directory. Its
         // files can't be in the snapshot, and must not be missing silently.
         if let Some(nested) = nul_separated(&untracked).find(|path| path.ends_with(b"/")) {
+            let root = WorkTree::open(&self.repo).map_err(io)?;
+            let git = super::path_from_git_bytes(nested).join(".git");
+            if matches!(root.entry(&git), Ok(WorkTreeEntry::Absent) | Err(_)) {
+                return Err(unnamed_change());
+            }
             return Err(EngineError::SnapshotIncomplete {
                 path: String::from_utf8_lossy(nested).into_owned(),
                 reason: SnapshotGap::NestedRepository,
@@ -763,13 +782,13 @@ impl RemotePushGit {
     ///
     /// The paths are below `tree`, a directory of the clone. `place` may name
     /// another Git directory to store in. A file that can't be read is
-    /// [`EngineError::Io`]. One that `record` knows isn't read again.
+    /// [`EngineError::Io`].
     pub(super) fn store_files(
         &self,
         tree: &Path,
         place: &[&str],
         paths: &BTreeMap<Vec<u8>, Option<Tracked>>,
-        mut record: Option<&mut FileRecord>,
+        mut reading: Reading<'_>,
         guard: &TransportGuard,
     ) -> Result<(Vec<u8>, Submodules)> {
         let root = WorkTree::open(&self.repo).map_err(io)?;
@@ -790,7 +809,13 @@ impl RemotePushGit {
                 let entry = match root.entry(&relative) {
                     Ok(entry) => entry,
                     Err(error) => {
-                        failure = Some(unreadable(error));
+                        // A path that only the work tree has may be the host's.
+                        let named = known.is_some() || is_listed(&root, &relative);
+                        failure = Some(if named {
+                            unreadable(error)
+                        } else {
+                            unnamed_change()
+                        });
                         return Err(std::io::Error::other("unreadable"));
                     }
                 };
@@ -803,13 +828,23 @@ impl RemotePushGit {
                             "100644"
                         };
                         let metadata = file.metadata()?;
-                        let stamp = record.as_ref().and_then(|_| FileStamp::of(&metadata));
-                        let read = record.as_deref().zip(stamp.as_ref());
-                        if let Some(entry) = read.and_then(|(record, s)| record.known(path, s)) {
-                            write_entry(&mut entries, entry, path);
-                            continue;
-                        }
                         let length = metadata.len();
+                        let mut stamp = None;
+                        match &mut reading {
+                            Reading::Recorded(record) => {
+                                stamp = record.stamp(&file, &metadata);
+                                let known = stamp.as_ref().and_then(|s| record.known(path, s));
+                                if let Some(entry) = known {
+                                    write_entry(&mut entries, entry, path);
+                                    continue;
+                                }
+                            }
+                            Reading::Limited(left) if length > **left => {
+                                failure = Some(incomplete(SnapshotGap::SubmoduleChanges));
+                                return Err(std::io::Error::other("too large"));
+                            }
+                            Reading::Limited(left) => **left -= length,
+                        }
                         write!(git, "blob\nmark :1\ndata {length}\n")?;
                         if std::io::copy(&mut file.take(length), git)? != length {
                             failure = Some(EngineError::SnapshotWorkspaceChanged {
@@ -866,7 +901,7 @@ impl RemotePushGit {
         for (object, (mode, path, stamp)) in objects.lines().zip(stored) {
             let entry = format!("{mode} {object}");
             write_entry(&mut entries, &entry, path);
-            if let Some((record, stamp)) = record.as_deref_mut().zip(stamp) {
+            if let (Reading::Recorded(record), Some(stamp)) = (&mut reading, stamp) {
                 record.note(path, stamp, now, entry);
             }
         }
@@ -948,6 +983,14 @@ impl RemotePushGit {
     }
 }
 
+/// How [`RemotePushGit::store_files`] reads files.
+pub(super) enum Reading<'a> {
+    /// Not those that the record knows.
+    Recorded(&'a mut FileRecord),
+    /// At most so many bytes. More is [`SnapshotGap::SubmoduleChanges`].
+    Limited(&'a mut u64),
+}
+
 /// The path and the recorded commit of each submodule with files.
 pub(super) type Submodules = Vec<(Vec<u8>, String)>;
 
@@ -956,6 +999,20 @@ pub(super) struct Tracked {
     /// `<mode> <object>`
     pub(super) entry: String,
     pub(super) sparse: bool,
+}
+
+/// A change at a path that may not be the workspace's own.
+fn unnamed_change() -> EngineError {
+    EngineError::SnapshotWorkspaceChanged {
+        path: "a directory".into(),
+    }
+}
+
+/// Whether the work tree itself has something at this path, readable or not.
+fn is_listed(root: &WorkTree, path: &Path) -> bool {
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let names = root.list(parent, MAX_NAMES).ok().flatten();
+    names.is_some_and(|names| names.iter().any(|name| Some(&**name) == path.file_name()))
 }
 
 fn checked(what: &str, output: std::process::Output) -> Result<Vec<u8>> {

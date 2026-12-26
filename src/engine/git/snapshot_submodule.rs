@@ -9,8 +9,9 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-use super::remote_push::RemotePushGit;
-use super::snapshot::{io, nul_separated, split_entry, write_entry, Submodules, Tracked};
+use super::remote_push::{RemotePushGit, PRIVATE_PREFIX};
+use super::snapshot::{io, nul_separated, split_entry, write_entry, Reading, Submodules, Tracked};
+use super::snapshot_record::copy_file;
 use super::transport::TransportGuard;
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::workspace_snapshot::SnapshotGap;
@@ -92,7 +93,7 @@ impl RemotePushGit {
         }
         limits.submodules -= 1;
         let private = tempfile::Builder::new()
-            .prefix("awman-push-")
+            .prefix(PRIVATE_PREFIX)
             .tempdir_in(self.metadata_dir().parent().expect("made in a directory"))
             .map_err(io)?;
         let (dir, files) = (private.path().join("git"), private.path().join("files"));
@@ -167,7 +168,13 @@ impl RemotePushGit {
         if index != expected {
             return Ok(None);
         }
-        let (found, nested) = match self.store_files(&tree, &place, &tracked, None, guard) {
+        let (found, nested) = match self.store_files(
+            &tree,
+            &place,
+            &tracked,
+            Reading::Limited(&mut limits.bytes),
+            guard,
+        ) {
             Err(EngineError::Io { .. }) => return Ok(None),
             result => result?,
         };
@@ -273,8 +280,7 @@ impl Limits {
                         return Ok(false);
                     }
                     self.bytes -= length;
-                    let mut copy = fs::File::create(&to).map_err(io)?;
-                    std::io::copy(&mut file.take(length), &mut copy).map_err(io)?;
+                    copy_file(&file, length, &to, guard)?;
                 }
                 Ok(WorkTreeEntry::Directory { .. }) => {
                     let Ok(Some(names)) = root.list(&from, self.entries) else {

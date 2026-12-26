@@ -241,7 +241,7 @@ async fn run(
     let store = api.store.clone();
     let removal = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        remove_older(&store, &method, &key, epoch, keep.as_ref(), &guard)
+        remove_older(&store, &method, &key, epoch, keep.as_ref(), None, &guard)
     })
     .await
     .map_err(|error| CommandError::Other(error.to_string()))??;
@@ -251,26 +251,30 @@ async fn run(
     })
 }
 
-/// Remove what [`SnapshotId::may_remove`] allows, and note in the sessions here
-/// what is gone, so that none of them names it again. That is noted first: a
-/// snapshot that is taken meanwhile must not name one that is about to go.
+/// Remove what [`SnapshotId::may_remove`] allows, but not `spare` or anything
+/// that is still on its way, and note in the repository's sessions here what is
+/// gone, so that none of them names it again. That is noted first: a snapshot
+/// that is taken meanwhile must not name one that is about to go.
 pub(super) fn remove_older(
     store: &SqliteSessionStore,
     method: &GitRefs,
     key: &SnapshotKey,
     epoch: u64,
     keep: Option<&SnapshotId>,
+    spare: Option<&SnapshotId>,
     guard: &TransportGuard,
 ) -> Result<SnapshotRemoval, CommandError> {
-    let may_go = |id: &SnapshotId| id.key() == key && id.may_remove(epoch, keep);
-    store.mark_snapshots_removed(true, may_go)?;
+    let mut going = |ids: &mut Vec<SnapshotId>| {
+        let pending = store.pending_snapshots()?;
+        ids.retain(|id| Some(id) != spare && !pending.contains(id));
+        store.mark_snapshots_removed(true, &method.url, ids)?;
+        Ok(())
+    };
     let sink = &mut RecordingMessageSink::new();
-    let result = method.remove_older(key, epoch, keep, sink, guard);
-    match &result {
-        Ok(removal) => store.mark_snapshots_removed(false, |id| removal.failed.contains(id))?,
-        Err(EngineError::SnapshotNotFound { .. }) => store.mark_snapshots_removed(false, may_go)?,
-        // Some may be gone.
-        Err(_) => {}
+    let result = method.remove_older(key, epoch, keep, &mut going, sink, guard);
+    // After an error, some may be gone.
+    if let Ok(removal) = &result {
+        store.mark_snapshots_removed(false, &method.url, &removal.failed)?;
     }
     let timed_out = guard.remaining_timeout().is_zero();
     result.map_err(|error| remote_failure(error, timed_out))

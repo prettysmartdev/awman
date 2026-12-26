@@ -79,6 +79,9 @@ impl PrivateGitMount {
     }
 }
 
+/// The names of private directories, which are beside the clone.
+pub(super) const PRIVATE_PREFIX: &str = "awman-push-";
+
 pub struct RemotePushGit {
     env: crate::data::config::env::EnvSnapshot,
     private: tempfile::TempDir,
@@ -256,6 +259,22 @@ impl GitEngine {
         Ok(isolated)
     }
 
+    /// Delete the private directories beside `clone` that are left there. None
+    /// of them may be in use.
+    pub fn delete_private_directories(&self, clone: &Path) -> Result<()> {
+        let Some(parent) = clone.parent().filter(|parent| parent.is_dir()) else {
+            return Ok(());
+        };
+        for entry in fs::read_dir(parent).map_err(|error| io_at(parent, error))? {
+            let entry = entry.map_err(|error| io_at(parent, error))?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(PRIVATE_PREFIX) {
+                self.delete_directory(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn isolate_remote_push(&self, repo: &Path, url: &str) -> Result<RemotePushGit> {
         let metadata = repo.join(".git");
         if !fs::symlink_metadata(&metadata).map_err(io)?.is_dir() {
@@ -349,7 +368,7 @@ impl GitEngine {
             .parent()
             .ok_or_else(|| EngineError::Git("clone has no parent directory".into()))?;
         let private = tempfile::Builder::new()
-            .prefix("awman-push-")
+            .prefix(PRIVATE_PREFIX)
             .tempdir_in(parent)
             .map_err(|error| io_at(parent, error))?;
         let git = RemotePushGit {

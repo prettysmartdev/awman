@@ -266,7 +266,7 @@ pub(crate) async fn publish_after_success(
     let outcome = publisher.run(&cancel, &mut NoGate, &sink).await?;
     if let Some((note, id)) = noted {
         let sent = matches!(outcome, PushOutcome::Pushed { .. });
-        note.finish(prepared.git.clone(), id, sent).await;
+        note.finish(prepared.git.clone(), id, sent, deadline).await;
     }
     let pushed = |sha: String| {
         PushBackOutcome::Pushed(PushedRef {

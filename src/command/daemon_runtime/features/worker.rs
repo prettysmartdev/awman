@@ -107,6 +107,11 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
         if let Err(error) = self.shared.store.fail_lost_snapshots() {
             tracing::error!(%error, "Failed to end the snapshots of an earlier run");
         }
+        let lifecycle = self.shared.lifecycle();
+        let deleted = tokio::task::spawn_blocking(move || lifecycle.delete_private_directories());
+        if let Ok(Err(error)) = deleted.await {
+            tracing::error!(%error, "Failed to look for private Git directories of an earlier run");
+        }
         self.shared.snapshots.gate.start();
         self.pull_handle(core)?;
         let pull = self.pull.get().expect("pull initialized").clone();

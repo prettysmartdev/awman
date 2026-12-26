@@ -160,6 +160,7 @@ impl<'a> World<'a> {
             &key(),
             epoch,
             keep,
+            &mut |_| Ok(()),
             &mut RecordingMessageSink::new(),
             &guard(),
         )?;
@@ -463,6 +464,48 @@ fn a_directory_swapped_for_a_link_never_brings_in_a_host_file() {
         std::fs::remove_file(clone.join("d")).unwrap();
         std::fs::rename(&saved, clone.join("d")).unwrap();
     }
+    sandbox.finish();
+}
+
+/// Git walks the work tree by path. Here the directory is one of the host while
+/// Git lists it, and a link to that one before and after: what Git says is the
+/// same as when it follows a link that an agent puts there at that moment.
+#[cfg(unix)]
+#[test]
+fn a_directory_swapped_while_it_is_listed_names_nothing_of_the_host() {
+    let sandbox = sandbox(
+        "engine::snapshot::a_directory_swapped_while_it_is_listed_names_nothing_of_the_host",
+    );
+    let world = World::new(&sandbox);
+    RepoBuilder::new(&sandbox, "../host/secret-project")
+        .file("f", "f")
+        .init();
+    let host = sandbox.root().join("host").display().to_string();
+    let d = world.repo.path().join("d").display().to_string();
+    world.repo.write("d/x", "agent");
+    let listed = sandbox.root().join("listed").display().to_string();
+    let swapped = format!(
+        "*' --others '*) rm '{d}' 2>&- || mv '{d}' '{d}.saved'; mv '{host}' '{d}'; \
+         git \"$@\" | tee '{listed}'; mv '{d}' '{host}'; ln -s '{host}' '{d}'; exit 0;;"
+    );
+    // Or Git gives up, and says where.
+    let refused = format!(
+        "*' --others '*) echo \"fatal: Invalid path '{host}/secret-project'\" >&2; exit 128;;"
+    );
+    for (script, changed) in [(swapped, true), (refused, false)] {
+        let error = world
+            .private_with_git(&script)
+            .take_snapshot(&key(), 1, 1, None, &[], &guard())
+            .unwrap_err();
+        match &error {
+            EngineError::SnapshotWorkspaceChanged { .. } if changed => {}
+            EngineError::Git(_) if !changed => {}
+            other => panic!("{other:?}"),
+        }
+        assert!(!format!("{error} {error:?}").contains("secret"), "{error}");
+    }
+    let listed = std::fs::read_to_string(listed).unwrap();
+    assert!(listed.contains("d/secret-project/\0"), "nothing to hide");
     sandbox.finish();
 }
 
@@ -913,7 +956,7 @@ fn transport_and_credential_failures_keep_their_types() {
             method.is_stored(&id, sink, guard).unwrap_err(),
             method.fetch(&id, &git, sink, guard).unwrap_err(),
             method
-                .remove_older(&key(), 1, None, sink, guard)
+                .remove_older(&key(), 1, None, &mut |_| Ok(()), sink, guard)
                 .unwrap_err(),
         ] {
             let typed = match error {
@@ -957,7 +1000,9 @@ fn storing_fetching_and_removing_work_over_http() {
         std::fs::read_to_string(clone.join("new.txt")).unwrap(),
         "new"
     );
-    let done = method.remove_older(&key(), 1, None, sink, guard).unwrap();
+    let done = method
+        .remove_older(&key(), 1, None, &mut |_| Ok(()), sink, guard)
+        .unwrap();
     assert_eq!(done.removed, std::slice::from_ref(&id));
     assert!(!method.is_stored(&id, sink, guard).unwrap());
     drop(server);
@@ -986,7 +1031,7 @@ fn a_removal_spares_every_ref_with_a_similar_name() {
     let sink = &mut RecordingMessageSink::new();
     let done = world
         .method()
-        .remove_older(&key(), 4, None, sink, &guard())
+        .remove_older(&key(), 4, None, &mut |_| Ok(()), sink, &guard())
         .unwrap();
     assert_eq!(done.removed, [ids[2].clone()]);
     // Git would refuse the push over HTTP, or the pattern of the second one
@@ -1333,6 +1378,34 @@ fn a_submodule_that_costs_too_much_is_refused() {
     sandbox.finish();
 }
 
+/// The files that it tracks count as well, and before they are read.
+#[cfg(unix)]
+#[test]
+fn a_large_file_in_a_submodule_is_not_read() {
+    let sandbox = sandbox("engine::snapshot::a_large_file_in_a_submodule_is_not_read");
+    let world = World::new(&sandbox);
+    let sub = with_submodule(&world);
+    let file = std::fs::OpenOptions::new().write(true).open(sub.join("f"));
+    file.unwrap().set_len(2 << 30).unwrap();
+    let count = sandbox.root().join("count");
+    let script = format!(
+        "*' --git-dir='*' fast-import '*) wc -c > '{}'; exit 1;;",
+        count.display()
+    );
+    let error = world
+        .private_with_git(&script)
+        .take_snapshot(&key(), 1, 1, None, &[], &guard())
+        .unwrap_err();
+    let gap = SnapshotGap::SubmoduleChanges;
+    assert!(
+        matches!(&error, EngineError::SnapshotIncomplete { path, reason } if path == "sub" && *reason == gap),
+        "{error:?}"
+    );
+    let count = std::fs::read_to_string(count).unwrap();
+    assert!(count.trim().parse::<u64>().unwrap() < 1 << 20, "{count}");
+    sandbox.finish();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_fault_of_this_machine_is_no_change_in_a_submodule() {
@@ -1446,5 +1519,84 @@ fn a_kept_directory_gives_the_objects_that_were_copied_before() {
     world.store(&next, &second.id).unwrap();
     assert!(world.is_stored(&second.id));
     drop(next);
+    sandbox.finish();
+}
+
+/// Sparse files, so that they take no space here. A copy would.
+#[test]
+#[cfg(unix)]
+fn copying_objects_is_bounded_and_can_be_cancelled() {
+    let sandbox = sandbox("engine::snapshot::copying_objects_is_bounded_and_can_be_cancelled");
+    let world = World::new(&sandbox);
+    let pack = world.repo.path().join(".git/objects/pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    let file = std::fs::File::create(pack.join("pack-x.pack")).unwrap();
+    let (clone, url) = (world.repo.path().to_path_buf(), world.url().to_owned());
+    let (engine, transport) = (world.method().engine, world.transport());
+    let isolate = |guard: &TransportGuard| {
+        let transport = transport.clone();
+        let git = engine.isolate_snapshot(&clone, &url, transport, guard.clone(), None);
+        git.map(drop)
+    };
+    let copies = || {
+        let entries = std::fs::read_dir(sandbox.work()).unwrap();
+        let entries = entries.map(|entry| entry.unwrap().path());
+        entries
+            .filter(|path| path.to_string_lossy().contains("awman-push-"))
+            .collect::<Vec<_>>()
+    };
+
+    file.set_len(11 << 30).unwrap();
+    let error = isolate(&guard()).unwrap_err().to_string();
+    assert!(error.contains("10 GiB"), "{error}");
+
+    file.set_len(8 << 30).unwrap();
+    let guard = guard();
+    std::thread::scope(|scope| {
+        let copying = scope.spawn(|| isolate(&guard));
+        let limit = std::time::Duration::from_secs(5);
+        awman_test_support::wait_for("the copy begins", limit, || {
+            let copy = copies().pop()?.join("objects/pack/pack-x.pack");
+            (std::fs::metadata(copy).ok()?.len() > 0).then_some(())
+        });
+        guard.cancel.cancel();
+        awman_test_support::wait_for("the copy ends", limit, || {
+            copying.is_finished().then_some(())
+        });
+        assert!(copying.join().unwrap().is_err());
+    });
+    assert_eq!(
+        copies(),
+        [""; 0].map(PathBuf::from),
+        "a copy was left behind"
+    );
+    sandbox.finish();
+}
+
+/// Git finds everything without it, and it can name packs that are gone.
+#[test]
+fn an_index_over_several_packs_is_left_out() {
+    let sandbox = sandbox("engine::snapshot::an_index_over_several_packs_is_left_out");
+    let world = World::new(&sandbox);
+    world.repo.git(&["repack", "-q", "-a", "-d"]);
+    world.repo.git(&["multi-pack-index", "write"]);
+    world
+        .repo
+        .write(".git/objects/pack/multi-pack-index.d/chain", "x");
+    let (url, transport) = (world.url(), world.transport());
+    let engine = world.method().engine;
+    let mut git = engine
+        .isolate_snapshot(world.repo.path(), url, transport, guard(), None)
+        .unwrap();
+    let packs = std::fs::read_dir(git.metadata_dir().join("objects/pack")).unwrap();
+    for pack in packs {
+        let name = pack.unwrap().file_name();
+        assert!(name.to_string_lossy().starts_with("pack-"), "{name:?}");
+    }
+    world.repo.write("new.txt", "new");
+    let taken = world.take(&mut git, 1);
+    world.store(&git, &taken.id).unwrap();
+    assert!(world.is_stored(&taken.id));
+    drop(git);
     sandbox.finish();
 }

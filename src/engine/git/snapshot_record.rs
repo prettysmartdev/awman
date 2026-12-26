@@ -2,7 +2,7 @@
 //! clone's Git objects, and its own record of the files it has read. Never the
 //! agent's index, which can say anything.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::remote_push::RemotePushGit;
-use super::snapshot::io;
+use super::snapshot::{io, Tracked};
 use super::transport::{HostGitTransport, TransportGuard};
 use super::GitEngine;
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
@@ -24,12 +24,19 @@ type Result<T> = std::result::Result<T, EngineError>;
 const SETTLED: Duration = Duration::from_secs(60);
 
 /// More names than this in one directory of objects is no Git repository.
-const MAX_NAMES: usize = 1_000_000;
+pub(super) const MAX_NAMES: usize = 1_000_000;
+
+/// What one snapshot may copy of the clone's objects. More fails it, so that an
+/// agent can't fill the host's disk.
+const MAX_OBJECT_BYTES: u64 = 10 << 30;
+
+/// How much is copied before awman looks again whether to stop.
+const COPY_STEP: u64 = 16 << 20;
 
 /// Any write, rename or `chmod` changes one of these: a program can set the
 /// time of the last change to the content, but not that of the inode.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) struct FileStamp {
     device: u64,
     inode: u64,
@@ -40,23 +47,17 @@ pub(super) struct FileStamp {
 }
 
 impl FileStamp {
-    #[cfg(unix)]
-    pub(super) fn of(file: &fs::Metadata) -> Option<Self> {
+    #[cfg(target_os = "linux")]
+    fn of(file: &fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
-        Some(Self {
+        Self {
             device: file.dev(),
             inode: file.ino(),
             size: file.size(),
             mode: file.mode(),
             modified: (file.mtime(), file.mtime_nsec()),
             changed: (file.ctime(), file.ctime_nsec()),
-        })
-    }
-
-    /// Without the time of the inode's last change, nothing is certain.
-    #[cfg(not(unix))]
-    pub(super) fn of(_: &fs::Metadata) -> Option<Self> {
-        None
+        }
     }
 
     fn settled(&self, now: SystemTime, after: Duration) -> bool {
@@ -73,6 +74,19 @@ impl FileStamp {
 pub(super) struct FileRecord {
     files: HashMap<Vec<u8>, (FileStamp, String)>,
     settled: Duration,
+    #[cfg(target_os = "linux")]
+    keeps_times: fn(&fs::File) -> bool,
+}
+
+/// Whether the file system moves the times also for a write through a memory
+/// map. tmpfs doesn't, and of others it isn't known.
+#[cfg(target_os = "linux")]
+fn keeps_times(file: &fs::File) -> bool {
+    use nix::sys::statfs::{fstatfs, FsType, BTRFS_SUPER_MAGIC, EXT4_SUPER_MAGIC};
+    const XFS: FsType = FsType(0x5846_5342);
+    fstatfs(file).is_ok_and(|found| {
+        [EXT4_SUPER_MAGIC, XFS, BTRFS_SUPER_MAGIC].contains(&found.filesystem_type())
+    })
 }
 
 impl Default for FileRecord {
@@ -80,11 +94,29 @@ impl Default for FileRecord {
         Self {
             files: HashMap::new(),
             settled: SETTLED,
+            #[cfg(target_os = "linux")]
+            keeps_times,
         }
     }
 }
 
 impl FileRecord {
+    /// `None` if a change of the file might not show in it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn stamp(&self, file: &fs::File, metadata: &fs::Metadata) -> Option<FileStamp> {
+        (self.keeps_times)(file).then(|| FileStamp::of(metadata))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn stamp(&self, _: &fs::File, _: &fs::Metadata) -> Option<FileStamp> {
+        None
+    }
+
+    /// Forget the files that the workspace no longer has.
+    pub(super) fn keep_only(&mut self, paths: &BTreeMap<Vec<u8>, Option<Tracked>>) {
+        self.files.retain(|path, _| paths.contains_key(path));
+    }
+
     /// What the file held when it had the same stamp.
     pub(super) fn known(&self, path: &[u8], stamp: &FileStamp) -> Option<&str> {
         let (known, entry) = self.files.get(path)?;
@@ -134,6 +166,7 @@ fn bring_objects(
     let root = WorkTree::open(repo).map_err(io)?;
     let from = Path::new(".git/objects");
     let unsafe_directory = || EngineError::Git("unsafe Git objects directory".into());
+    let mut left = MAX_OBJECT_BYTES;
     let names = root.list(from, MAX_NAMES).map_err(io)?;
     for directory in names.ok_or_else(unsafe_directory)? {
         // `info` can name objects elsewhere on the host.
@@ -154,9 +187,15 @@ fn bring_objects(
                 continue;
             }
             match root.entry(&from.join(&below)).map_err(io)? {
-                WorkTreeEntry::File { mut file, .. } => {
-                    let mut copy = fs::File::create(to.join(&below)).map_err(io)?;
-                    std::io::copy(&mut file.by_ref(), &mut copy).map_err(io)?;
+                WorkTreeEntry::File { file, .. } => {
+                    let length = file.metadata().map_err(io)?.len();
+                    left = left.checked_sub(length).ok_or_else(|| {
+                        let limit = MAX_OBJECT_BYTES >> 30;
+                        EngineError::Git(format!(
+                            "workspace snapshot: more than {limit} GiB of new Git objects"
+                        ))
+                    })?;
+                    copy_file(&file, length, &to.join(&below), guard)?;
                 }
                 // Git may be packing them at this moment.
                 WorkTreeEntry::Absent => {}
@@ -167,10 +206,37 @@ fn bring_objects(
     Ok(())
 }
 
-/// And not a file that Git is still writing.
+/// And not a file that Git is still writing, nor an index over several packs:
+/// each pack has its own, and only this one changes under the same name.
 fn is_object(name: &OsStr) -> bool {
     let name = name.as_encoded_bytes();
-    !name.starts_with(b"tmp_") && !name.ends_with(b".lock")
+    ![&b"tmp_"[..], b"multi-pack-index"]
+        .iter()
+        .any(|start| name.starts_with(start))
+        && !name.ends_with(b".lock")
+}
+
+/// Copy the `length` bytes that the file had when it was opened. An agent can
+/// make it grow or shrink meanwhile.
+pub(super) fn copy_file(
+    file: &fs::File,
+    length: u64,
+    to: &Path,
+    guard: &TransportGuard,
+) -> Result<()> {
+    let mut copy = fs::File::create(to).map_err(io)?;
+    let mut left = length;
+    while left > 0 {
+        guard.check()?;
+        let step = std::io::copy(&mut file.take(left.min(COPY_STEP)), &mut copy).map_err(io)?;
+        if step == 0 {
+            return Err(EngineError::SnapshotWorkspaceChanged {
+                path: "its Git objects".into(),
+            });
+        }
+        left -= step;
+    }
+    Ok(())
 }
 
 impl RemotePushGit {
@@ -199,7 +265,7 @@ impl RemotePushGit {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::data::message::RecordingMessageSink;
@@ -227,6 +293,16 @@ mod tests {
         assert!(!settled(2000, 1), "from the future");
     }
 
+    /// A write through a memory map changes no time there.
+    #[test]
+    fn a_file_in_memory_has_no_stamp() {
+        let name = c"awman";
+        let file = nix::sys::memfd::memfd_create(name, nix::sys::memfd::MFdFlags::MFD_CLOEXEC);
+        let file = fs::File::from(file.unwrap());
+        let metadata = file.metadata().unwrap();
+        assert_eq!(FileRecord::default().stamp(&file, &metadata), None);
+    }
+
     #[test]
     fn a_file_is_read_again_only_if_it_changed() {
         let id = "engine::snapshot_record::a_file_is_read_again_only_if_it_changed";
@@ -252,13 +328,15 @@ mod tests {
                 .isolate_snapshot(repo.path(), url, transport, guard.clone(), kept)
                 .unwrap();
             git.files.settled = Duration::ZERO;
+            // The tests may run on any file system.
+            git.files.keeps_times = |_| true;
             let (key, last) = (SnapshotKey::new("key"), last.map(|(_, taken)| taken));
             let taken = git.take_snapshot(&key, 1, number, last, &[], &guard);
             (git, taken.unwrap())
         };
         let stamp = |file: &str| {
             let path = repo.path().join(file);
-            FileStamp::of(&fs::symlink_metadata(path).unwrap()).unwrap()
+            FileStamp::of(&fs::symlink_metadata(path).unwrap())
         };
         let settle = |file: &str| {
             awman_test_support::wait_for("a settled file", Duration::from_secs(5), || {
@@ -310,7 +388,10 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         settle("new.txt");
         take(Some(&third), 4).1.expect("the mode changed");
-        drop((first, second, third));
+        fs::remove_file(&path).unwrap();
+        let (git, _) = take(Some(&third), 5);
+        assert!(!git.files.files.contains_key(&b"new.txt"[..]));
+        drop((first, second, third, git));
         sandbox.finish();
     }
 }

@@ -223,13 +223,40 @@ impl Session<'_> {
         self.world.ask("GET", &path, None).await
     }
 
+    /// The state once it is final, however long that takes on this machine.
+    async fn settled(&self, id: &str) -> Value {
+        wait_for_async("the state is final", Duration::from_secs(30), || async {
+            let (_, state) = self.get(id, 1000).await;
+            (state["state"] != "pending").then_some(state)
+        })
+        .await
+    }
+
+    /// Take one, and wait until its state is final: its ID, whether it is a new
+    /// one, and the state.
+    async fn post_settled(&self, mut body: Value) -> (String, Value, Value) {
+        super::support::merge(&mut body, json!({"wait": false}));
+        let (status, taken) = self.post(body).await;
+        assert!([200, 202].contains(&status), "{taken}");
+        let id = taken["id"].as_str().unwrap().to_owned();
+        let state = self.settled(&id).await;
+        (id, taken["changed"].clone(), state)
+    }
+
     /// Take one that has to be stored, and return its ID.
     async fn take(&self, epoch: u64, changed: bool) -> String {
-        let (status, taken) = self.post(json!({"lease_epoch": epoch})).await;
-        let id = taken["id"].as_str().unwrap_or_default().to_owned();
-        let expected = json!({"id": id, "state": "stored", "changed": changed, "failure": null});
-        assert_eq!((status, taken), (200, expected));
+        let (id, new, state) = self.post_settled(json!({"lease_epoch": epoch})).await;
+        let expected = json!({"id": id, "state": "stored", "failure": null});
+        assert_eq!((new, state), (json!(changed), expected));
         id
+    }
+
+    /// awman's private directories beside the clone.
+    fn private_directories(&self) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(self.clone.parent().unwrap()).unwrap();
+        let entries = entries.map(|entry| entry.unwrap().path());
+        let private = |path: &PathBuf| path.to_string_lossy().contains("/awman-push-");
+        entries.filter(private).collect()
     }
 
     async fn refused(&self, body: Value) -> (u16, String) {
@@ -414,7 +441,7 @@ async fn a_pending_snapshot_is_the_only_one_that_can_be_lost() {
     assert_eq!(release(&second_id).await.1["code"], "snapshot_pending");
 
     held.release();
-    let (_, stored) = session.get(&second_id, 4000).await;
+    let stored = session.settled(&second_id).await;
     assert_eq!(stored["state"], "stored", "{stored}");
     // In order: the first one was there before.
     assert_eq!(session.get(&first_id, 0).await.1["state"], "stored");
@@ -450,7 +477,7 @@ async fn a_pending_snapshot_is_the_only_one_that_can_be_lost() {
     session.write("new.txt", "4");
     let (_, last) = session.post(json!({"lease_epoch": 1, "wait": false})).await;
     session.close().await;
-    let (_, state) = session.get(last["id"].as_str().unwrap(), 4000).await;
+    let state = session.settled(last["id"].as_str().unwrap()).await;
     assert_eq!(
         (&state["state"], &state["failure"]["code"]),
         (&json!("failed"), &json!("session_closed"))
@@ -523,6 +550,14 @@ async fn a_snapshot_that_cannot_be_taken_or_stored_says_why() {
     .unwrap();
     assert_eq!(world.stored(), [""; 0]);
 
+    // Nothing is committed.
+    let head = session.head();
+    let branch = "refs/heads/work/42";
+    world.git(&session.clone, &["update-ref", "-d", branch]);
+    let refused = session.refused(json!({"lease_epoch": 1})).await;
+    assert_eq!(refused, (409, "snapshot_empty_repository".into()));
+    world.git(&session.clone, &["update-ref", branch, &head]);
+
     // The remote refuses it, and then takes the same files under a new ID.
     world.hook("exit 1");
     let (status, answer) = session.post(json!({"lease_epoch": 1})).await;
@@ -589,14 +624,10 @@ async fn storing_uses_the_sessions_credentials_and_tries_again() {
     session.write("new.txt", "2");
     let refused = session.refused(json!({"lease_epoch": 1})).await;
     assert_eq!(refused, (409, "credentials_lost".into()));
-    let (status, taken) = session
-        .post(json!({"lease_epoch": 1, "git_auth": auth}))
+    let (_, _, taken) = session
+        .post_settled(json!({"lease_epoch": 1, "git_auth": auth}))
         .await;
-    assert_eq!(
-        (status, &taken["state"]),
-        (200, &json!("stored")),
-        "{taken}"
-    );
+    assert_eq!(taken["state"], "stored", "{taken}");
     assert_eq!(world.stored().len(), 2);
     let refused = session.refused(json!({"lease_epoch": 1})).await;
     assert_eq!(refused, (409, "credentials_lost".into()));
@@ -604,8 +635,8 @@ async fn storing_uses_the_sessions_credentials_and_tries_again() {
     session.write("new.txt", "3");
     let wrong = "test-secret-snapshot-wrong";
     world.host.s.redact(wrong);
-    let (_, failed) = session
-        .post(json!({"lease_epoch": 1, "git_auth": git_auth(wrong)}))
+    let (_, _, failed) = session
+        .post_settled(json!({"lease_epoch": 1, "git_auth": git_auth(wrong)}))
         .await;
     assert_eq!(failed["failure"]["code"], "git_auth_failed", "{failed}");
     assert_eq!(session.get(&first, 0).await.1["state"], "stored");
@@ -635,7 +666,7 @@ async fn an_owner_that_lost_its_epoch_stores_nothing_more() {
     }
     held.release();
     // The first push had begun. The second one's owner was gone by then.
-    let (_, last) = session.get(&ids[2], 4000).await;
+    let last = session.settled(&ids[2]).await;
     assert_eq!(last["state"], "stored");
     let (_, second) = session.get(&ids[1], 0).await;
     assert_eq!(
@@ -1114,6 +1145,306 @@ async fn a_snapshot_during_a_command_changes_nothing_that_the_agent_sees() {
     let commit = first.parse::<SnapshotId>().unwrap();
     let staged = format!("{}:staged.txt", commit.commit());
     assert_eq!(world.remote(&["show", &staged]), "and changed since");
+    drop(session);
+    world.finish().await;
+}
+
+impl World {
+    async fn release(&self, repository: &str, epoch: u64) -> Value {
+        let body = json!({"repo_url": self.host.http.url(repository), "key": "thread-42",
+            "lease_epoch": epoch, "keep": null});
+        let (status, released) = self.ask("POST", RELEASE, Some(body)).await;
+        assert_eq!(status, 200, "{released}");
+        released
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_clean_up_never_removes_the_snapshot_that_was_just_taken() {
+    let world = World::start(
+        "daemon::session_snapshots::a_clean_up_never_removes_the_snapshot_that_was_just_taken",
+    )
+    .await;
+    let closed = world.ready(json!({})).await;
+    closed.write("new.txt", "1");
+    closed.take(12, true).await;
+    closed.write("new.txt", "2");
+    let kept = closed.take(12, true).await;
+    closed.close().await;
+
+    // A new session without `from` doesn't know the numbers, but its caller does.
+    let session = world.ready(json!({})).await;
+    session.write("new.txt", "3");
+    let body = json!({"lease_epoch": 12, "stored": kept});
+    let (taken, _, state) = session.post_settled(body).await;
+    assert_eq!(state["state"], "stored", "{state}");
+    assert_eq!(taken.parse::<SnapshotId>().unwrap().number(), 3);
+    // The next one is stored after that clean-up.
+    session.write("new.txt", "4");
+    let next = session.take(12, true).await;
+    assert_eq!(world.stored(), [kept, taken, next]);
+
+    // The caller has kept one of a later owner.
+    let commit = world.remote(&["rev-parse", "main"]);
+    world.note_own(14, 1, &commit);
+    let later = SnapshotId::new(SnapshotKey::new("thread-42"), 14, 1, &commit).unwrap();
+    let later = later.to_string();
+    session.write("new.txt", "5");
+    let body = json!({"lease_epoch": 12, "stored": later});
+    let (taken, _, _) = session.post_settled(body).await;
+    session.write("new.txt", "6");
+    let next = session.take(12, true).await;
+    assert_eq!(world.stored(), [taken, next, later]);
+    drop((closed, session));
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_knows_exactly_which_of_its_snapshots_are_gone() {
+    let world = World::start(
+        "daemon::session_snapshots::a_session_knows_exactly_which_of_its_snapshots_are_gone",
+    )
+    .await;
+    let session = world.ready(json!({})).await;
+    session.write("new.txt", "1");
+    let first = session.take(1, true).await;
+    session.write("new.txt", "2");
+    let second = session.take(1, true).await;
+    let released = world.release("origin.git", 1).await;
+    assert_eq!(released, json!({"removed": 2, "failed": 0}));
+
+    // The clean-up doesn't find what the caller names, and removes nothing.
+    session.write("new.txt", "3");
+    let body = json!({"lease_epoch": 1, "stored": second});
+    let (third, _, _) = session.post_settled(body).await;
+    session.write("new.txt", "4");
+    let last = session.take(1, true).await;
+    for gone in [&first, &second] {
+        assert_eq!(session.get(gone, 0).await.1["code"], "snapshot_not_found");
+    }
+
+    // The same key, and even the same snapshots, in another repository.
+    let other = world.host.s.root().join("remotes/other.git");
+    world.remote(&["clone", "-q", "--mirror", ".", other.to_str().unwrap()]);
+    world.git(&other, &["config", "http.receivepack", "true"]);
+    let released = world.release("other.git", 1).await;
+    assert_eq!(released, json!({"removed": 2, "failed": 0}));
+    assert_eq!(session.get(&third, 0).await.1["state"], "stored");
+    assert_eq!(session.take(1, false).await, last);
+    drop(session);
+    world.finish().await;
+}
+
+/// Git waits here for as long as nobody writes to it.
+fn block_listing(session: &Session<'_>) -> PathBuf {
+    let fifo = session.clone.join(".gitignore");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+    fifo
+}
+
+/// Let Git go on, now and later: the writer stays.
+fn unblock(fifo: &Path) {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fifo);
+    std::mem::forget(file.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_released_while_the_next_is_taken_is_not_named_again() {
+    let world = World::start(
+        "daemon::session_snapshots::a_snapshot_released_while_the_next_is_taken_is_not_named_again",
+    )
+    .await;
+    let session = world.ready(json!({})).await;
+    session.write("new.txt", "1");
+    let first = session.take(1, true).await;
+    let fifo = block_listing(&session);
+    let release = async {
+        wait_for_async("the files are read", Duration::from_secs(4), || async {
+            (session.private_directories().len() == 2).then_some(())
+        })
+        .await;
+        world.release("origin.git", 1).await;
+        unblock(&fifo);
+    };
+    let body = json!({"lease_epoch": 1, "wait": false});
+    let ((_, taken), ()) = tokio::join!(session.post(body), release);
+    assert_eq!(taken["changed"], true, "{taken}");
+    let id = taken["id"].as_str().unwrap();
+    assert_ne!(id, first);
+    assert_eq!(session.settled(id).await["state"], "stored");
+    assert_eq!(world.stored(), [id]);
+    drop(session);
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_directories_go_with_a_restart_and_with_their_session() {
+    let mut world = World::start(
+        "daemon::session_snapshots::private_directories_go_with_a_restart_and_with_their_session",
+    )
+    .await;
+    let session = world.ready(json!({})).await;
+    session.take(1, true).await;
+    assert_eq!(session.private_directories().len(), 1);
+    let (path, clone) = (session.path.clone(), session.clone.clone());
+    // A daemon that is killed leaves them.
+    let left = clone.parent().unwrap().join("awman-push-left/objects");
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::write(left.join("x"), "x").unwrap();
+    world.restart().await;
+    let session = Session {
+        world: &world,
+        path,
+        clone,
+    };
+    assert_eq!(session.private_directories(), [""; 0].map(PathBuf::from));
+    session.take(1, false).await;
+
+    std::fs::create_dir_all(&left).unwrap();
+    session.close().await;
+    wait_for_async("they are gone", Duration::from_secs(10), || async {
+        session.private_directories().is_empty().then_some(())
+    })
+    .await;
+    drop(session);
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_is_noted_for_the_owner_at_that_moment() {
+    let id = "daemon::session_snapshots::a_push_is_noted_for_the_owner_at_that_moment";
+    let options = Options {
+        pull: false,
+        push_sessions: true,
+        ..Options::default()
+    };
+    let world = World::with_agent(id, options, |docker| {
+        docker.on(&["run"]).hold_until_released();
+    })
+    .await;
+    let session = world.ready(json!({"push": true})).await;
+    session.write("new.txt", "1");
+    session.take(1, true).await;
+    session.write("new.txt", "2");
+    let next_owner = async {
+        wait_for_async("the agent runs", Duration::from_secs(20), || async {
+            let calls = world.host.docker.calls();
+            calls.iter().any(|call| call.held).then_some(())
+        })
+        .await;
+        // The push stops where it looks for files to commit.
+        let fifo = block_listing(&session);
+        world.host.docker.release();
+        wait_for_async("the push begins", Duration::from_secs(20), || async {
+            (session.private_directories().len() == 2).then_some(())
+        })
+        .await;
+        let seen = async {
+            wait_for_async("the next owner is here", Duration::from_secs(4), || async {
+                (session.private_directories().len() == 3).then_some(())
+            })
+            .await;
+            unblock(&fifo);
+        };
+        let body = json!({"lease_epoch": 2, "wait": false});
+        let ((status, taken), ()) = tokio::join!(session.post(body), seen);
+        assert_eq!(status, 202, "{taken}");
+    };
+    tokio::join!(session.command(), next_owner);
+    world.one_noted(&world.branch()).await;
+    let noted = &world.noted()[0];
+    assert_eq!((noted.epoch(), noted.number()), (2, 2));
+    drop(session);
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_note_that_fails_is_tried_once_and_changes_no_command() {
+    let world = World::start(
+        "daemon::session_snapshots::a_note_that_fails_is_tried_once_and_changes_no_command",
+    )
+    .await;
+    world.keep_placed_files().await;
+    let (down, tried) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (is_down, count) = (down.clone(), tried.clone());
+    let http = FakeGitHttp::builder(&world.host.s, &world.host.s.root().join("remotes"))
+        .fault(move |request| {
+            (request.is_push_rpc() && is_down.load(Ordering::SeqCst)).then(|| {
+                count.fetch_add(1, Ordering::SeqCst);
+                GitHttpFault::DropBeforeResponse
+            })
+        })
+        .start();
+    let session = world
+        .ready(json!({"push": true, "repo_url": http.url("origin.git")}))
+        .await;
+    session.write("undone.txt", "1");
+    let id = session.take(1, true).await;
+    std::fs::remove_file(session.clone.join("undone.txt")).unwrap();
+    down.store(true, Ordering::SeqCst);
+    session.command().await;
+    assert_eq!(tried.load(Ordering::SeqCst), 1);
+    assert_eq!(world.stored(), [id]);
+    drop(session);
+    drop(http);
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_awman_placed_stays_out_also_if_the_host_ignores_it() {
+    let world = World::start(
+        "daemon::session_snapshots::a_file_that_awman_placed_stays_out_also_if_the_host_ignores_it",
+    )
+    .await;
+    let env = world.host.s.env();
+    let home = PathBuf::from(env.get("HOME").unwrap());
+    let config = env.get("XDG_CONFIG_HOME");
+    let config = config.map_or_else(|| home.join(".config"), PathBuf::from);
+    assert!(config.starts_with(world.host.s.root()));
+    std::fs::create_dir_all(config.join("git")).unwrap();
+    std::fs::write(config.join("git/ignore"), "*\n").unwrap();
+    let session = world.ready(json!({})).await;
+    session.write("new.txt", "new");
+    let id: SnapshotId = session.take(1, true).await.parse().unwrap();
+    let files = world.remote(&["ls-tree", "-r", "--name-only", id.commit()]);
+    assert_eq!(files, "a\nnew.txt");
+    drop(session);
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_failed_store_the_objects_are_copied_again() {
+    let world = World::start(
+        "daemon::session_snapshots::after_a_failed_store_the_objects_are_copied_again",
+    )
+    .await;
+    let session = world.ready(json!({})).await;
+    let git = |args: &[&str]| world.git(&session.clone, args);
+    session.write("gone.txt", "only in the history");
+    git(&["add", "gone.txt"]);
+    git(&["commit", "-q", "-m", "one"]);
+    let object = git(&["rev-parse", "HEAD:gone.txt"]);
+    git(&["rm", "-q", "gone.txt"]);
+    git(&["commit", "-q", "-m", "two"]);
+    let (directory, name) = object.split_at(2);
+    let object = session
+        .clone
+        .join(".git/objects")
+        .join(directory)
+        .join(name);
+    let whole = std::fs::read(&object).unwrap();
+    std::fs::remove_file(&object).unwrap();
+    std::fs::write(&object, "broken").unwrap();
+    let (_, _, state) = session.post_settled(json!({"lease_epoch": 1})).await;
+    assert_eq!(state["failure"]["code"], "push_failed", "{state}");
+    std::fs::write(&object, whole).unwrap();
+    session.take(1, true).await;
     drop(session);
     world.finish().await;
 }

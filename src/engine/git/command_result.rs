@@ -64,9 +64,12 @@ fn text(
 }
 
 impl GitEngine {
-    /// The files that Git neither tracks nor ignores.
+    /// The files that Git neither tracks nor ignores. As in a snapshot, the
+    /// ignore file of the host's user doesn't count.
     pub fn untracked_files(&self, root: &Path) -> Result<Vec<String>, EngineError> {
-        let args = ["ls-files", "--others", "--exclude-standard", "-z"];
+        let no_global = ["-c", "core.excludesFile=/dev/null"];
+        let list = ["ls-files", "--others", "--exclude-standard", "-z"];
+        let args = [&no_global[..], &list].concat();
         let listed = read(self.env(), root, &args)?;
         let names = listed
             .split(|byte| *byte == 0)

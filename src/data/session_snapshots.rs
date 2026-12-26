@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use super::error::DataError;
 use super::fs::api_db::SqliteSessionStore;
+use super::worker::paths::same_remote;
 use super::workspace_snapshot::{SessionSnapshots, SnapshotId, SnapshotKey, WorkspaceSnapshot};
 
 /// Where a snapshot is.
@@ -258,18 +259,20 @@ impl SqliteSessionStore {
         })
     }
 
-    /// One more than the highest number of `epoch` that the session has seen.
+    /// One more than the highest number of `epoch` that the session has seen, or
+    /// that its caller has `kept`, maybe from another session.
     pub fn next_snapshot_number(
         &self,
         session: &str,
         key: &SnapshotKey,
         epoch: u64,
+        kept: Option<&SnapshotId>,
     ) -> Result<u64, DataError> {
         let rows = self.snapshots_where("session_id = ?1", session)?;
-        let numbers = rows
-            .iter()
-            .filter(|(_, row)| row.id.key() == key && row.id.epoch() == epoch)
-            .map(|(_, row)| row.id.number());
+        let seen = rows.iter().map(|(_, row)| &row.id).chain(kept);
+        let numbers = seen
+            .filter(|id| id.key() == key && id.epoch() == epoch)
+            .map(SnapshotId::number);
         Ok(numbers.max().unwrap_or(0) + 1)
     }
 
@@ -281,23 +284,40 @@ impl SqliteSessionStore {
             .any(|(_, row)| row.stage != SnapshotStage::Stored))
     }
 
-    /// Note in every session here that the stored snapshots which `gone` picks
-    /// are removed, or with `removed: false` that they are there after all.
+    /// The snapshots that are still on their way from a session here.
+    pub fn pending_snapshots(&self) -> Result<Vec<SnapshotId>, DataError> {
+        let rows = self.snapshots_where("state = ?1", "pending")?;
+        Ok(rows.into_iter().map(|(_, row)| row.id).collect())
+    }
+
+    /// Note in every session of the repository that these snapshots are
+    /// removed, or with `removed: false` that they are there after all.
     pub fn mark_snapshots_removed(
         &self,
         removed: bool,
-        gone: impl Fn(&SnapshotId) -> bool,
+        repo_url: &str,
+        ids: &[SnapshotId],
     ) -> Result<(), DataError> {
-        for (position, row) in self.snapshots_where("state = ?1", "stored")? {
-            if row.removed != removed && gone(&row.id) {
-                self.with_conn(|conn| {
-                    let sql = "UPDATE session_snapshots SET removed = ?2 WHERE position = ?1";
-                    conn.execute(sql, params![position, removed])?;
-                    Ok(())
-                })?;
-            }
+        if ids.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let sessions = self.list_sessions()?;
+        let here = sessions.iter().filter(|session| {
+            let url = session.repo_url.as_deref().unwrap_or_default();
+            session.snapshots.is_some() && (url == repo_url || same_remote(url, repo_url))
+        });
+        self.with_conn(|conn| {
+            let mut mark = conn.prepare(
+                "UPDATE session_snapshots SET removed = ?3 \
+                 WHERE session_id = ?1 AND id = ?2 AND state = 'stored'",
+            )?;
+            for session in here {
+                for id in ids {
+                    mark.execute(params![session.id, id.to_string(), removed])?;
+                }
+            }
+            Ok(())
+        })
     }
 
     fn snapshots_where(

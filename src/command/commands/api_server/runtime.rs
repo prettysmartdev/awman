@@ -885,6 +885,31 @@ impl ApiSessionLifecycle {
         Ok(None)
     }
 
+    /// Delete what an earlier daemon that was killed left beside the clones of
+    /// sessions with snapshots. Only before the worker accepts any work.
+    pub fn delete_private_directories(&self) -> Result<(), CommandError> {
+        for session in self.store.list_sessions()? {
+            // A container that is yet to be stopped may use one of them.
+            if session.snapshots.is_some()
+                && session.setup_status.is_terminal()
+                && self.pending_cleanup_command(&session.id)?.is_none()
+            {
+                self.delete_private_directories_of(&session);
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_private_directories_of(&self, session: &crate::data::fs::api_db::SessionRecord) {
+        let Some(clone) = &session.cloned_path else {
+            return;
+        };
+        let git = &self.engines.git_engine;
+        if let Err(error) = git.delete_private_directories(std::path::Path::new(clone)) {
+            tracing::warn!(session_id = %session.id, %error, "Failed to delete a private Git directory");
+        }
+    }
+
     async fn finish_close(
         &self,
         session_id: &str,
@@ -908,7 +933,12 @@ impl ApiSessionLifecycle {
             .ephemeral_secrets
             .remove_session_git_auth(session_id);
         if let Some(work) = &self.snapshots {
-            work.forget(session_id);
+            let (lifecycle, session) = (self.clone(), session.clone());
+            work.forget(session_id, move || {
+                if session.snapshots.is_some() {
+                    lifecycle.delete_private_directories_of(&session);
+                }
+            });
         }
         if let Some(session) = self.sessions.get_by_key(session_id) {
             let id = session.read().await.id();
