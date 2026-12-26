@@ -27,6 +27,7 @@ mod host_settings;
 mod image_prep;
 mod issue;
 mod leftovers;
+mod live_commits;
 mod network;
 mod oci;
 mod oci_doubles;

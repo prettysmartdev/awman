@@ -395,7 +395,9 @@ fn accept(item: &LeftOut) -> Result<()> {
                 path: String::from_utf8_lossy(&item.path).into_owned(),
             })
         }
-        LeftOutKind::Submodule | LeftOutKind::RepositoryInsteadOfFile => Ok(()),
+        LeftOutKind::Submodule
+        | LeftOutKind::UnmergedSubmodule
+        | LeftOutKind::RepositoryInsteadOfFile => Ok(()),
     }
 }
 

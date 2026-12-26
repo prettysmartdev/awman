@@ -20,6 +20,7 @@ mod file_list;
 pub mod frontend;
 mod host_command;
 pub mod lease_transport;
+mod live_commit;
 mod orphans;
 mod protected_layout;
 pub mod pull_request;
@@ -36,6 +37,7 @@ pub use checkout_allocation::{
     ALLOCATION_RACE_RETRIES,
 };
 pub use frontend::{GitCommand, GitFrontend};
+use live_commit::{Commit, CommitResult, LogSink};
 pub use protected_layout::plan_layout;
 pub use session_worktree::{FetchLocalOutcome, WorktreeChanges, WorktreeEntry, WorktreeUpdate};
 pub use teardown::{DirectoryOutcome, TeardownMode, WorktreeTeardown};
@@ -255,11 +257,24 @@ fn merge_failed(
 ) -> EngineError {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = [stdout.trim(), stderr.trim()]
+    // A signal-terminated git has no exit code; report it as a failure.
+    let exit_code = output.status.code().unwrap_or(1);
+    let output = [stdout.trim(), stderr.trim()]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
+    merge_failed_with(branch, worktree_path, git_root, args, exit_code, output)
+}
+
+fn merge_failed_with(
+    branch: &str,
+    worktree_path: &Path,
+    git_root: &Path,
+    args: &[&str],
+    exit_code: i32,
+    output: String,
+) -> EngineError {
     EngineError::MergeFailed(Box::new(MergeFailedDetail {
         branch: branch.to_string(),
         worktree_path: worktree_path.to_path_buf(),
@@ -276,9 +291,8 @@ fn merge_failed(
             }))
             .collect::<Vec<_>>()
             .join(" "),
-        // A signal-terminated git has no exit code; report it as a failure.
-        exit_code: output.status.code().unwrap_or(1),
-        output: combined,
+        exit_code,
+        output,
     }))
 }
 
@@ -881,51 +895,12 @@ impl GitEngine {
                 &output,
             ));
         }
-        let message = squash_commit_message(branch);
-        let args = ["commit", "-m", &message];
-        let output = host_command::command(&self.env, git_root)?
-            .args(args)
-            .current_dir(git_root)
-            .output()
-            .map_err(|e| EngineError::Git(format!("invoke `git commit`: {e}")))?;
-        if !output.status.success() {
-            return Err(merge_failed(
-                branch,
-                worktree_path,
-                git_root,
-                &args,
-                &output,
-            ));
-        }
-        Ok(())
+        self.commit_squash(git_root, branch, worktree_path, &mut LogSink)
     }
 
+    /// As [`Self::commit_all_logged`], with warnings in awman's own log.
     pub fn commit_all(&self, path: &Path, message: &str) -> Result<(), EngineError> {
-        let add = host_command::command(&self.env, path)?
-            .args(["add", "-A"])
-            .current_dir(path)
-            .output()
-            .map_err(|e| EngineError::Git(format!("invoke `git add -A`: {e}")))?;
-        if !add.status.success() {
-            let stderr = String::from_utf8_lossy(&add.stderr);
-            return Err(EngineError::Git(format!(
-                "git add -A failed: {}",
-                stderr.trim()
-            )));
-        }
-        let commit = host_command::command(&self.env, path)?
-            .args(["commit", "-m", message])
-            .current_dir(path)
-            .output()
-            .map_err(|e| EngineError::Git(format!("invoke `git commit`: {e}")))?;
-        if !commit.status.success() {
-            let stderr = String::from_utf8_lossy(&commit.stderr);
-            return Err(EngineError::Git(format!(
-                "git commit failed: {}",
-                stderr.trim()
-            )));
-        }
-        Ok(())
+        self.commit_all_logged(path, message, &mut LogSink)
     }
 
     pub fn delete_branch(&self, git_root: &Path, branch: &str) -> Result<(), EngineError> {
@@ -1689,29 +1664,22 @@ impl GitEngine {
             .collect())
     }
 
+    /// Commit every change of the work tree that isn't ignored. Nothing to
+    /// commit is an error. Git never looks into a nested repository; what is
+    /// left out is reported as a warning.
     pub fn commit_all_logged(
         &self,
         path: &Path,
         message: &str,
         sink: &mut dyn GitFrontend,
     ) -> Result<(), EngineError> {
-        let add = run_git_logged(&self.env, &["add", "-A"], path, sink)?;
-        if !add.status.success() {
-            let stderr = String::from_utf8_lossy(&add.stderr);
-            return Err(EngineError::Git(format!(
-                "git add -A failed: {}",
-                stderr.trim()
-            )));
-        }
-        let commit = run_git_logged(&self.env, &["commit", "-m", message], path, sink)?;
-        if !commit.status.success() {
-            let stderr = String::from_utf8_lossy(&commit.stderr);
-            return Err(EngineError::Git(format!(
-                "git commit failed: {}",
-                stderr.trim()
-            )));
-        }
-        Ok(())
+        let commit = Commit {
+            stage_all: true,
+            overrides: &[],
+            args: &["commit", "-m", message],
+            empty_merge: true,
+        };
+        self.commit_live(path, commit, sink)?.into_result()
     }
 
     /// `git stash push --include-untracked -m <message>` at `git_root`.
@@ -1897,19 +1865,39 @@ impl GitEngine {
             });
             return Ok(());
         }
+        self.commit_squash(git_root, branch, worktree_path, sink)
+    }
+
+    /// Commit what `git merge --squash` staged.
+    fn commit_squash(
+        &self,
+        git_root: &Path,
+        branch: &str,
+        worktree_path: &Path,
+        sink: &mut dyn GitFrontend,
+    ) -> Result<(), EngineError> {
         let message = squash_commit_message(branch);
         let args = ["commit", "-m", &message];
-        let output = run_git_logged(&self.env, &args, git_root, sink)?;
-        if !output.status.success() {
-            return Err(merge_failed(
+        let commit = Commit {
+            stage_all: false,
+            overrides: &[],
+            args: &args,
+            empty_merge: true,
+        };
+        let failed =
+            |code, output| merge_failed_with(branch, worktree_path, git_root, &args, code, output);
+        match self.commit_live(git_root, commit, sink) {
+            Ok(CommitResult::Committed) => Ok(()),
+            Ok(CommitResult::Nothing) => Err(failed(1, "nothing to commit".into())),
+            Ok(CommitResult::Failed(output)) => Err(merge_failed(
                 branch,
                 worktree_path,
                 git_root,
                 &args,
                 &output,
-            ));
+            )),
+            Err(error) => Err(failed(1, error.to_string())),
         }
-        Ok(())
     }
 
     /// Current commit identity, used to detect an agent replacing a pending squash.
@@ -2079,8 +2067,9 @@ impl GitEngine {
         .unwrap_or(false)
     }
 
-    /// `git --literal-pathspecs add -- <paths>`. A path one side of the merge deleted is staged
-    /// as a deletion, as `git add` does for any removed tracked file.
+    /// Stage these literal paths. A path one side of the merge deleted is
+    /// staged as a deletion, as `git add` does for any removed tracked file. A
+    /// submodule in conflict keeps this side's commit, with a warning.
     pub fn stage_paths_logged(
         &self,
         git_root: &Path,
@@ -2090,17 +2079,7 @@ impl GitEngine {
         if paths.is_empty() {
             return Ok(());
         }
-        let mut args = vec!["--literal-pathspecs", "add", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        let output = run_git_logged(&self.env, &args, git_root, sink)?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(EngineError::Git(format!(
-                "git add failed: {}",
-                stderr.trim()
-            )));
-        }
-        Ok(())
+        self.stage_live(git_root, paths, sink)
     }
 
     /// Complete a resolved merge: `git commit --no-edit` when `message` is
@@ -2116,15 +2095,13 @@ impl GitEngine {
             None => vec!["commit", "--no-edit"],
             Some(m) => vec!["commit", "-m", m],
         };
-        let output = run_git_logged(&self.env, &args, git_root, sink)?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(EngineError::Git(format!(
-                "git commit failed: {}",
-                stderr.trim()
-            )));
-        }
-        Ok(())
+        let commit = Commit {
+            stage_all: false,
+            overrides: &[],
+            args: &args,
+            empty_merge: true,
+        };
+        self.commit_live(git_root, commit, sink)?.into_result()
     }
 
     pub fn delete_branch_logged(
@@ -2451,25 +2428,15 @@ impl GitEngine {
         identity: &CommitIdentity,
         sink: &mut dyn GitFrontend,
     ) -> Result<CommitAllOutcome, EngineError> {
-        let output = run_git_logged(&self.env, &["add", "-A", "--", "."], repo, sink)?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(EngineError::Git(format!(
-                "git add -A failed: {}",
-                stderr.trim()
-            )));
-        }
-        if !self.has_staged_changes_logged(repo, sink)? {
-            return Ok(CommitAllOutcome::NothingToCommit);
-        }
-        let args = with_overrides(identity, &["commit", "-m", message]);
-        let output = run_git_logged(&self.env, &args, repo, sink)?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(EngineError::Git(format!(
-                "git commit failed: {}",
-                stderr.trim()
-            )));
+        let commit = Commit {
+            stage_all: true,
+            overrides: &identity.overrides,
+            args: &["commit", "-m", message],
+            empty_merge: false,
+        };
+        match self.commit_live(repo, commit, sink)? {
+            CommitResult::Nothing => return Ok(CommitAllOutcome::NothingToCommit),
+            result => result.into_result()?,
         }
         Ok(CommitAllOutcome::Committed {
             sha: self.head_sha(repo)?,

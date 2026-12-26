@@ -185,7 +185,7 @@ fn snapshot(path: &Path) -> Result<MetadataSnapshot> {
 
 /// Surface a refused or failed publication, including a directory-sync failure
 /// after a complete replacement. awman never resets or rebuilds the index.
-fn publish_error(what: &str, error: MetadataPublishError) -> EngineError {
+pub(super) fn publish_error(what: &str, error: MetadataPublishError) -> EngineError {
     let hint = match &error {
         MetadataPublishError::Locked(_) => {
             " (wait for the other Git command to finish; if none is running, \
@@ -1146,9 +1146,9 @@ impl RemotePushGit {
     }
 }
 
-/// What the user has to know about work that a leftover commit doesn't hold.
+/// What the user has to know about work that a commit doesn't hold.
 /// The agent chose the path, so control characters in it are escaped.
-fn left_out_warning(item: &LeftOut) -> String {
+pub(super) fn left_out_warning(item: &LeftOut) -> String {
     let path = String::from_utf8_lossy(&item.path);
     let path = path.escape_debug();
     match item.kind {
@@ -1156,6 +1156,11 @@ fn left_out_warning(item: &LeftOut) -> String {
             "submodule {path}: awman did not look inside it; work there that was not committed \
              in the submodule and recorded in this repository with `git add {path}` is not in \
              this commit and stays in the workspace"
+        ),
+        LeftOutKind::UnmergedSubmodule => format!(
+            "submodule {path} was in a merge conflict: awman did not look inside it and kept the \
+             commit that this side of the merge has for it, or the other side's if there is none; \
+             record another one with `git add {path}`"
         ),
         LeftOutKind::NestedRepository | LeftOutKind::RepositoryInsteadOfFile => format!(
             "{path} is a Git repository of its own; awman did not look inside it, and nothing of \

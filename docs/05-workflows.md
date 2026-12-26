@@ -1237,6 +1237,24 @@ requires a staged result and retains the non-conflicting staged changes.
 An empty result, discarded index, or agent-authored squash commit cannot
 establish completion safely, so awman keeps the worktree for manual review.
 
+When awman commits your changes, before a worktree is created or during the
+merge-back, it follows your ignore files, line-ending settings and commit
+identity as `git commit` does. It does not look inside submodules or other Git
+repositories in the checkout:
+
+- A submodule keeps the commit that the checkout's index has for it. To include
+  a newer one, commit inside the submodule and run `git add <path>` first. If
+  nothing else changed, awman reports that there is nothing to commit.
+- A submodule in a merge conflict keeps the commit of the merge target.
+- A repository that the checkout does not know as a submodule is left out.
+
+Each of these is named in a warning. The log shows one line for the commit
+instead of the Git commands. If another Git command changes the index at the
+same moment, awman stops without committing; try again. If
+`merge.autoStash` set changes aside for a merge that awman concludes, they are
+kept in the stash list and a warning says so; restore them with
+`git stash pop`.
+
 For `exec workflow` on the API, headless defaults are `fail` for a dirty merge
 target and `keep` after a merge failure; explicitly pass `ask`, `commit`,
 `stash`, `agent`, or `keep` as appropriate to select another policy.

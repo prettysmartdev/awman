@@ -7,8 +7,10 @@
 //! handles objects. awman reads the files, without following links, and host
 //! Git never runs in a nested repository.
 //!
-//! Workspace snapshots and commits of leftover files both use this. It needs
-//! no private Git directory: [`FileList`] says where everything is.
+//! Workspace snapshots and commits of leftover files build a new index with
+//! [`FileList::build_index`]. Commits in a user's own checkout or a session
+//! worktree change a copy of the index with [`FileList::update_index`]. No
+//! private Git directory is needed: [`FileList`] says where everything is.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -18,8 +20,12 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use super::transport::{StdinWriter, TransportGuard};
+use crate::data::fs::git_metadata::MetadataSnapshot;
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::engine::error::EngineError;
+
+mod update;
+pub(super) use update::Updated;
 
 type Result<T> = std::result::Result<T, EngineError>;
 
@@ -48,6 +54,9 @@ pub(super) enum LeftOutKind {
     /// A checked-out submodule. The index holds the commit that the agent's
     /// index has for it, and nobody looked for other work inside it.
     Submodule,
+    /// A submodule in a merge conflict. The index gets the commit that this
+    /// side has for it; only without one, the other side's.
+    UnmergedSubmodule,
     /// A repository that the outer one doesn't know, listed as `path/`.
     NestedRepository,
     /// A repository where the outer one expects a file.
@@ -98,6 +107,12 @@ struct Entry<'p> {
     /// `<mode> <object>`.
     value: String,
     path: &'p [u8],
+}
+
+/// The agent's index when it was copied.
+struct CopiedIndex {
+    snapshot: MetadataSnapshot,
+    modified: Option<std::time::SystemTime>,
 }
 
 /// A private work tree with an index of its own.
@@ -170,7 +185,9 @@ impl FileList<'_> {
         guard: &TransportGuard,
     ) -> Result<Vec<LeftOut>> {
         let mut left_out = Vec::new();
+        self.copy_index(guard)?;
         let paths = self.list(placed, content, &mut left_out, guard)?;
+        self.remove_index()?;
         let entries = self.store_files(&paths, &mut left_out, guard)?;
         let mut input = Vec::new();
         for entry in &entries {
@@ -232,8 +249,8 @@ impl FileList<'_> {
         Ok(())
     }
 
-    /// Every path that belongs in the index, with what the agent's index has
-    /// for it: a file that was added despite an ignore rule is known only
+    /// Every path that belongs in the index, with what [`Self::index`], a copy
+    /// of the agent's index, has for it: a file that was added despite an ignore rule is known only
     /// there. The index flags are left out, as they could hide changes.
     fn list(
         &self,
@@ -242,7 +259,6 @@ impl FileList<'_> {
         left_out: &mut Vec<LeftOut>,
         guard: &TransportGuard,
     ) -> Result<BTreeMap<Vec<u8>, Option<Known>>> {
-        self.copy_index(guard)?;
         let guard = &TransportGuard {
             timeout: guard.timeout.min(LISTING_TIMEOUT),
             ..guard.clone()
@@ -253,7 +269,6 @@ impl FileList<'_> {
             None,
             guard,
         )?;
-        self.remove_index()?;
         let mut paths = BTreeMap::new();
         for path in nul_separated(&untracked) {
             // Git names a repository inside the work tree as one directory.
@@ -276,7 +291,8 @@ impl FileList<'_> {
                 .and_then(|(value, stage)| Some((value.to_owned(), stage.parse().ok()?)))
                 .ok_or_else(|| EngineError::Git("unreadable index entry".into()))?;
             // In a conflict, a commit goes on from this side, not from theirs.
-            if stage == 3 && content == Content::Converted && paths.contains_key(path) {
+            let ours = |known: &Option<Known>| known.as_ref().is_some_and(|k| k.stage == 2);
+            if stage == 3 && content == Content::Converted && paths.get(path).is_some_and(ours) {
                 continue;
             }
             paths.insert(path.to_vec(), Some(Known { value, stage }));
@@ -300,14 +316,17 @@ impl FileList<'_> {
     /// Copy the agent's index, and the shared part that a split index names.
     /// The index comes first: the agent may write a new pair at any moment,
     /// and Git keeps the shared part of the old one.
-    fn copy_index(&self, guard: &TransportGuard) -> Result<()> {
+    fn copy_index(&self, guard: &TransportGuard) -> Result<CopiedIndex> {
         let source = WorkTree::open(self.agent_index_dir).map_err(io)?;
-        let copy = |name: &str, target: &Path| -> Result<Vec<u8>> {
+        let mut modified = None;
+        let mut copy = |name: &str, target: &Path| -> Result<Vec<u8>> {
             guard.check()?;
             let mut bytes = Vec::new();
             match source.entry(Path::new(name)).map_err(io)? {
                 WorkTreeEntry::File { file, .. } => {
-                    let length = file.metadata().map_err(io)?.len();
+                    let metadata = file.metadata().map_err(io)?;
+                    modified = modified.or(metadata.modified().ok());
+                    let length = metadata.len();
                     if length > MAX_INDEX_BYTES {
                         return Err(EngineError::Git(format!(
                             "workspace files: the Git index file {name} is too large"
@@ -341,7 +360,11 @@ impl FileList<'_> {
                 }
             }
         }
-        Ok(())
+        let snapshot = match modified {
+            Some(_) => MetadataSnapshot::of_bytes(&index),
+            None => MetadataSnapshot::absent(),
+        };
+        Ok(CopiedIndex { snapshot, modified })
     }
 
     /// Store what is at each path now, all through one Git process, and return
@@ -388,21 +411,8 @@ impl FileList<'_> {
                         stored.push(("120000", path));
                     }
                     WorkTreeEntry::Directory { empty } => {
-                        // The files of an ordinary directory have paths of
-                        // their own. Git doesn't list those of a repository, nor
-                        // those where the index has a submodule.
-                        let submodule = has_mode("160000");
-                        let repository = !empty
-                            && !matches!(
-                                root.entry(&relative.join(".git")).map_err(named)?,
-                                WorkTreeEntry::Absent
-                            );
-                        let kind = match (submodule, repository) {
-                            (true, true) => Some(LeftOutKind::Submodule),
-                            (true, false) if !empty => Some(LeftOutKind::FilesWithoutSubmodule),
-                            (false, true) => Some(LeftOutKind::RepositoryInsteadOfFile),
-                            _ => None,
-                        };
+                        let kind = left_out_kind(&root, &relative, known.as_ref(), empty)
+                            .map_err(named)?;
                         if let Some(kind) = kind {
                             let path = path.clone();
                             let item = LeftOut { path, kind };
@@ -413,7 +423,7 @@ impl FileList<'_> {
                             left_out.push(item);
                         }
                         // The commit of a submodule, as the agent's index has it.
-                        if let Some(known) = known.as_ref().filter(|_| submodule) {
+                        if let Some(known) = known.as_ref().filter(|_| has_mode("160000")) {
                             let value = known.value.clone();
                             entries.push(Entry { value, path });
                         }
@@ -565,8 +575,35 @@ impl FileList<'_> {
     }
 }
 
+/// Why a directory at a listed path has something that the index can't hold.
+/// The files of an ordinary directory have paths of their own. Git doesn't list
+/// those of a repository, nor those where the index has a submodule.
+fn left_out_kind(
+    root: &WorkTree,
+    path: &Path,
+    known: Option<&Known>,
+    empty: bool,
+) -> std::io::Result<Option<LeftOutKind>> {
+    let submodule = known.filter(|known| known.value.starts_with("160000"));
+    if submodule.is_some_and(|known| known.stage != 0) {
+        return Ok(Some(LeftOutKind::UnmergedSubmodule));
+    }
+    let repository = !empty && !matches!(root.entry(&path.join(".git"))?, WorkTreeEntry::Absent);
+    Ok(match (submodule.is_some(), repository) {
+        (true, true) => Some(LeftOutKind::Submodule),
+        (true, false) if !empty => Some(LeftOutKind::FilesWithoutSubmodule),
+        (false, true) => Some(LeftOutKind::RepositoryInsteadOfFile),
+        _ => None,
+    })
+}
+
 /// Copy an open file of the work tree to the same place in a private tree.
-fn write_copy(file: fs::File, tree: &Path, path: &Path, guard: &TransportGuard) -> Result<()> {
+pub(super) fn write_copy(
+    file: fs::File,
+    tree: &Path,
+    path: &Path,
+    guard: &TransportGuard,
+) -> Result<()> {
     let length = file.metadata().map_err(io)?.len();
     let target = tree.join(path);
     fs::create_dir_all(target.parent().unwrap_or(tree)).map_err(io)?;
@@ -582,14 +619,14 @@ fn write_copy(file: fs::File, tree: &Path, path: &Path, guard: &TransportGuard) 
 }
 
 /// The directories above a path, without the root.
-fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
     (0..path.len())
         .filter(|end| path[*end] == b'/')
         .map(|end| &path[..end])
 }
 
 /// Git for Windows doesn't accept the `\\?\` prefix of a canonical path.
-fn plain(path: &Path) -> PathBuf {
+pub(super) fn plain(path: &Path) -> PathBuf {
     match path.to_str().and_then(|path| path.strip_prefix(r"\\?\")) {
         Some(plain) if cfg!(windows) => plain.into(),
         _ => path.into(),
@@ -608,7 +645,7 @@ pub(super) fn checked(what: &str, output: Output) -> Result<Vec<u8>> {
 
 /// Split an entry of `ls-files --stage` or `ls-tree` into the fields before
 /// the tab and the path.
-fn split_entry(entry: &[u8]) -> Result<(String, &[u8])> {
+pub(super) fn split_entry(entry: &[u8]) -> Result<(String, &[u8])> {
     let tab = entry.iter().position(|byte| *byte == b'\t');
     let tab = tab.ok_or_else(|| EngineError::Git("unreadable index entry".into()))?;
     let fields = String::from_utf8_lossy(&entry[..tab]).into_owned();

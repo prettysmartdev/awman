@@ -1,0 +1,391 @@
+//! Stage and commit in a live checkout: the user's own, or a session worktree.
+//!
+//! An agent can write the work tree, and Git commands that look at it enter
+//! each nested repository, with that repository's own configuration. So the
+//! index is built from files that awman reads itself ([`super::file_list`]),
+//! and `git commit` runs with an empty private directory as its work tree. It
+//! finds no nested repository there, and still does everything else as usual:
+//! merge state, messages, identity and reflog.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::Duration;
+
+use super::file_list::{nul_separated, parents, plain, split_entry, write_copy};
+use super::file_list::{FileList, LeftOut, Updated};
+use super::remote_push::{left_out_warning, publish_error};
+use super::transport::TransportGuard;
+use super::{host_command, log_git_output, path_from_git_bytes, GitEngine, GitFrontend};
+use crate::data::fs::git_metadata::{
+    GitMetadataCopy, MetadataPublishError, PendingMetadataPublication,
+};
+use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
+use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
+use crate::engine::error::EngineError;
+
+type Result<T> = std::result::Result<T, EngineError>;
+
+/// One Git command reads or writes at most this long. Large files take time.
+const TIMEOUT: Duration = Duration::from_secs(600);
+
+/// What `git commit` is to do.
+#[derive(Clone, Copy)]
+pub(super) struct Commit<'a> {
+    /// Stage the whole work tree first. Without it, the index is committed.
+    pub stage_all: bool,
+    /// `-c key=value` arguments.
+    pub overrides: &'a [String],
+    /// The arguments from `commit` on.
+    pub args: &'a [&'a str],
+    /// Conclude a merge also if the result equals `HEAD`.
+    pub empty_merge: bool,
+}
+
+pub(super) enum CommitResult {
+    Committed,
+    Nothing,
+    /// `git commit` refused, and its output was reported.
+    Failed(Output),
+}
+
+impl CommitResult {
+    /// The error of the callers for which nothing to commit is one, too.
+    pub(super) fn into_result(self) -> Result<()> {
+        let reason = match &self {
+            Self::Committed => return Ok(()),
+            Self::Nothing => "nothing to commit".into(),
+            Self::Failed(output) => String::from_utf8_lossy(&output.stderr),
+        };
+        Err(EngineError::Git(format!(
+            "git commit failed: {}",
+            reason.trim()
+        )))
+    }
+}
+
+/// For callers without a frontend.
+pub(super) struct LogSink;
+
+impl UserMessageSink for LogSink {
+    fn write_message(&mut self, message: UserMessage) {
+        match message.level {
+            MessageLevel::Warning | MessageLevel::Error => tracing::warn!("{}", message.text),
+            _ => tracing::debug!("{}", message.text),
+        }
+    }
+    fn replay_queued(&mut self) {}
+}
+
+impl GitFrontend for LogSink {}
+
+/// A checkout, and a private directory for everything that awman makes.
+struct Checkout<'a> {
+    engine: &'a GitEngine,
+    root: PathBuf,
+    git_dir: PathBuf,
+    /// The directory of the live index. A linked worktree has its own.
+    index_dir: PathBuf,
+    private: PathBuf,
+    guard: TransportGuard,
+    _private: tempfile::TempDir,
+}
+
+impl GitEngine {
+    /// `git add` for exactly these paths, each a file or a directory.
+    pub(super) fn stage_live(
+        &self,
+        root: &Path,
+        paths: &[String],
+        sink: &mut dyn GitFrontend,
+    ) -> Result<()> {
+        let checkout = Checkout::open(self, root)?;
+        let (updated, pending) = checkout.stage(Some(paths))?;
+        warn_left_out(&updated.left_out, sink);
+        if updated.changed {
+            pending.commit().map_err(index_error)?;
+        }
+        info(sink, format!("staged {}", paths.join(", ")));
+        Ok(())
+    }
+
+    /// `git commit`, after `git add -A` if asked. The live index stays locked
+    /// during the commit, and is only replaced after it.
+    pub(super) fn commit_live(
+        &self,
+        root: &Path,
+        commit: Commit<'_>,
+        sink: &mut dyn GitFrontend,
+    ) -> Result<CommitResult> {
+        let checkout = Checkout::open(self, root)?;
+        let (updated, pending) = if commit.stage_all {
+            checkout.stage(None)?
+        } else {
+            let updated = checkout.files().copy_live_index(&checkout.guard)?;
+            let pending = checkout.lock(&updated).map_err(index_error)?;
+            (updated, pending)
+        };
+        warn_left_out(&updated.left_out, sink);
+        if !checkout.has_changes(commit.empty_merge)? {
+            if updated.changed {
+                pending.commit().map_err(index_error)?;
+            }
+            return Ok(CommitResult::Nothing);
+        }
+        checkout.copy_resolved_files()?;
+        checkout.keep_autostash(sink)?;
+        let mut args: Vec<&str> = commit.overrides.iter().map(String::as_str).collect();
+        args.extend(commit.args);
+        let output = checkout.run(&args)?;
+        if !output.status.success() {
+            log_git_output(&output, sink);
+            return Ok(CommitResult::Failed(output));
+        }
+        if updated.changed {
+            pending.commit().map_err(|error| {
+                let error = index_error(error);
+                EngineError::Git(format!("the commit was made, but not its index: {error}"))
+            })?;
+        }
+        // `[<branch> <commit>] <subject>`; the changed files follow it.
+        let text = String::from_utf8_lossy(&output.stdout);
+        info(sink, text.lines().next().unwrap_or_default().into());
+        Ok(CommitResult::Committed)
+    }
+}
+
+impl<'a> Checkout<'a> {
+    fn open(engine: &'a GitEngine, root: &Path) -> Result<Self> {
+        if !root.join(".git").exists() {
+            return Err(EngineError::Git(format!(
+                "{} is not the top directory of a Git checkout",
+                root.display()
+            )));
+        }
+        let root = root.canonicalize().map_err(io)?;
+        let output = host_command::observation_command(&engine.env, &root)?
+            .args(["rev-parse", "--git-dir", "--git-path", "index"])
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .map_err(io)?;
+        if !output.status.success() {
+            return Err(EngineError::Git(format!(
+                "git rev-parse failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        let mut lines = output.stdout.split(|byte| *byte == b'\n');
+        // Relative answers are relative to `root`.
+        let mut next = || {
+            let line = lines.next().unwrap_or_default();
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            root.join(path_from_git_bytes(line))
+        };
+        let git_dir = next().canonicalize().map_err(io)?;
+        let index = next();
+        let index_dir = index.parent().unwrap_or(&git_dir);
+        let index_dir = index_dir.canonicalize().map_err(io)?;
+        let private = tempfile::tempdir().map_err(io)?;
+        let path = private.path().canonicalize().map_err(io)?;
+        fs::create_dir(path.join("tree")).map_err(io)?;
+        Ok(Self {
+            engine,
+            root,
+            git_dir,
+            index_dir,
+            private: path,
+            guard: TransportGuard {
+                timeout: TIMEOUT,
+                ..TransportGuard::new(Default::default())
+            },
+            _private: private,
+        })
+    }
+
+    fn files(&self) -> FileList<'_> {
+        FileList {
+            work_tree: &self.root,
+            agent_index_dir: &self.index_dir,
+            index: self.private.join("index"),
+            scratch_parent: &self.private,
+            command: Box::new(|guard| self.command(&self.root, guard)),
+            accept: |_| Ok(()),
+        }
+    }
+
+    fn command(&self, work_tree: &Path, guard: &TransportGuard) -> Result<Command> {
+        let mut command = host_command::command_guarded(&self.engine.env, &self.root, guard)?;
+        // The shared part of a split index would go to the live Git directory.
+        // The variables take precedence over `core.worktree`.
+        command
+            .args(["-c", "core.splitIndex=false"])
+            .env("GIT_DIR", plain(&self.git_dir))
+            .env("GIT_WORK_TREE", plain(work_tree))
+            .env("GIT_INDEX_FILE", plain(&self.private.join("index")));
+        Ok(command)
+    }
+
+    /// The work tree for `git commit`: empty, but for [`Self::copy_resolved_files`].
+    fn empty_tree(&self) -> PathBuf {
+        self.private.join("tree")
+    }
+
+    /// Run Git where it can't see the real work tree.
+    fn run(&self, args: &[&str]) -> Result<Output> {
+        let tree = self.empty_tree();
+        let mut command = self.command(&tree, &self.guard)?;
+        command
+            .current_dir(plain(&tree))
+            .env("GIT_EDITOR", ":")
+            .args(["-c", "status.submoduleSummary=false"])
+            .args(args);
+        self.guard.output(&mut command)
+    }
+
+    /// As [`Self::run`], for a command that prints one line, or fails.
+    fn text(&self, args: &[&str]) -> Result<Option<String>> {
+        let output = self.run(args)?;
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok(output.status.success().then_some(text))
+    }
+
+    /// Update a copy of the index, and lock the live one with it.
+    fn stage(&self, only: Option<&[String]>) -> Result<(Updated, PendingMetadataPublication)> {
+        let mut again = true;
+        loop {
+            let updated = self.files().update_index(only, &self.guard)?;
+            match self.lock(&updated) {
+                Ok(pending) => return Ok((updated, pending)),
+                // An editor may run `git status` at any moment, which rewrites
+                // the index. `git add` would have kept it from that.
+                Err(MetadataPublishError::Changed(_)) if again => again = false,
+                Err(error) => return Err(index_error(error)),
+            }
+        }
+    }
+
+    /// Take Git's lock of the live index, which has to be as it was read.
+    fn lock(
+        &self,
+        updated: &Updated,
+    ) -> std::result::Result<PendingMetadataPublication, MetadataPublishError> {
+        let live = self.index_dir.join("index");
+        let index = self.private.join("index");
+        if index.exists() {
+            GitMetadataCopy::prepare(&index, &live, &updated.live)
+        } else {
+            GitMetadataCopy::prepare_from(&mut std::io::empty(), &live, Some(&updated.live))
+        }
+    }
+
+    fn has_changes(&self, empty_merge: bool) -> Result<bool> {
+        let files = self.files();
+        let tree = files.text(&["write-tree"], &self.guard)?;
+        let head = match self.text(&["rev-parse", "--quiet", "--verify", "HEAD^{tree}"])? {
+            Some(head) => head,
+            // No commit yet: the empty tree.
+            None => files.text(&["hash-object", "-t", "tree", "--stdin"], &self.guard)?,
+        };
+        Ok(tree != head || (empty_merge && self.resolve("MERGE_HEAD")?.is_some()))
+    }
+
+    fn resolve(&self, name: &str) -> Result<Option<String>> {
+        self.text(&["rev-parse", "--quiet", "--verify", name])
+    }
+
+    /// `git commit` tells rerere how conflicts were resolved, and rerere reads
+    /// the files that it recorded. Put copies where it looks. Only paths with
+    /// a file in the index, and none below a submodule, so that this never
+    /// makes a nested repository.
+    fn copy_resolved_files(&self) -> Result<()> {
+        let metadata = WorkTree::open(&self.index_dir).map_err(io)?;
+        let WorkTreeEntry::File { file, .. } = metadata.entry(Path::new("MERGE_RR")).map_err(io)?
+        else {
+            return Ok(());
+        };
+        let mut recorded = Vec::new();
+        file.take(1 << 20).read_to_end(&mut recorded).map_err(io)?;
+        if recorded.is_empty() {
+            return Ok(());
+        }
+        let listed = self
+            .files()
+            .git(&["ls-files", "--stage", "-z"], None, &self.guard)?;
+        let (mut files, mut submodules) = (Vec::new(), Vec::new());
+        for entry in nul_separated(&listed) {
+            let (fields, path) = split_entry(entry)?;
+            match fields.starts_with("160000") {
+                true => submodules.push(path),
+                false => files.push(path),
+            }
+        }
+        let root = WorkTree::open(&self.root).map_err(io)?;
+        for entry in nul_separated(&recorded) {
+            let Ok((_, path)) = split_entry(entry) else {
+                continue;
+            };
+            if files.contains(&path) && !parents(path).any(|parent| submodules.contains(&parent)) {
+                let path = path_from_git_bytes(path);
+                if let WorkTreeEntry::File { file, .. } = root.entry(&path).map_err(io)? {
+                    write_copy(file, &self.empty_tree(), &path, &self.guard)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Git applies the changes that `merge.autoStash` set aside when the merge
+    /// is concluded. In the empty work tree they would be lost, so they go to
+    /// the stash list, where Git puts them if it can't apply them.
+    fn keep_autostash(&self, sink: &mut dyn GitFrontend) -> Result<()> {
+        let Some(stash) = self.resolve("MERGE_AUTOSTASH")? else {
+            return Ok(());
+        };
+        let store = self.run(&["stash", "store", "-m", "autostash", &stash])?;
+        if !store.status.success() {
+            return Err(EngineError::Git(format!(
+                "git stash store failed: {}",
+                String::from_utf8_lossy(&store.stderr).trim()
+            )));
+        }
+        let delete = self.run(&["update-ref", "-d", "MERGE_AUTOSTASH", &stash])?;
+        if !delete.status.success() {
+            return Err(EngineError::Git(format!(
+                "git update-ref failed: {}",
+                String::from_utf8_lossy(&delete.stderr).trim()
+            )));
+        }
+        sink.write_message(UserMessage {
+            level: MessageLevel::Warning,
+            text: "the changes that Git set aside before the merge (merge.autoStash) are in the \
+                   stash list; run `git stash pop` to restore them"
+                .into(),
+        });
+        Ok(())
+    }
+}
+
+fn warn_left_out(items: &[LeftOut], sink: &mut dyn GitFrontend) {
+    for item in items {
+        sink.write_message(UserMessage {
+            level: MessageLevel::Warning,
+            text: left_out_warning(item),
+        });
+    }
+}
+
+fn info(sink: &mut dyn GitFrontend, text: String) {
+    sink.write_message(UserMessage {
+        level: MessageLevel::Info,
+        text,
+    });
+}
+
+fn index_error(error: MetadataPublishError) -> EngineError {
+    publish_error("Git index", error)
+}
+
+fn io(error: std::io::Error) -> EngineError {
+    EngineError::Git(format!("commit: {error}"))
+}

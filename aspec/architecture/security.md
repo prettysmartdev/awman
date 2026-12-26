@@ -1235,6 +1235,18 @@ work tree `diff`, `commit`) must not be used there: they start Git inside a
 nested repository, with that repository's own configuration. A submodule is
 recorded as the index has it, and what is left out is reported.
 
+Commits in a live checkout (the user's own, or a session worktree) and staging
+after a merge-fix agent follow the same rules (`engine::git::live_commit`).
+awman changes a private copy of the index and replaces the live one under
+Git's own `index.lock`, only if it is still what was read. An entry whose file
+has the size, times and inode that the index records counts as unchanged, as
+in Git; index flags other than skip-worktree hide nothing. `git commit` runs
+there, but only with an empty private directory as its work tree
+(`GIT_WORK_TREE`) and the private index: it still handles merge state,
+messages and identity, and finds no nested repository that it could enter.
+Changes that `merge.autoStash` set aside go to the stash list, because Git
+would apply them to the empty directory.
+
 ### The `docker()` host-control grant
 
 `docker()` gives the agent the host Docker daemon. It is the one accepted

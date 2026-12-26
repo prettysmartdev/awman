@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 /// Recorded only; nothing here fetches or pushes.
 const URL: &str = "https://git.example/unused.git";
 
-fn sandbox(id: &'static str) -> TestSandbox {
+pub(super) fn sandbox(id: &'static str) -> TestSandbox {
     let sandbox = support::sandbox(id);
     sandbox.require::<LocalGit>();
     sandbox
 }
 
-fn base(sandbox: &TestSandbox) -> Repo<'_> {
+pub(super) fn base(sandbox: &TestSandbox) -> Repo<'_> {
     RepoBuilder::new(sandbox, "repo")
         .file("a.txt", "a")
         .file("b.txt", "b")
@@ -54,7 +54,7 @@ fn commit_with(git: &RemotePushGit) -> Result<Vec<String>, EngineError> {
     Ok(warnings(&sink))
 }
 
-fn warnings(sink: &RecordingMessageSink) -> Vec<String> {
+pub(super) fn warnings(sink: &RecordingMessageSink) -> Vec<String> {
     sink.all()
         .into_iter()
         .filter(|message| message.level == MessageLevel::Warning)
@@ -63,7 +63,7 @@ fn warnings(sink: &RecordingMessageSink) -> Vec<String> {
 }
 
 /// `<mode> <path>` of every entry of `HEAD`.
-fn committed(repo: &Repo<'_>) -> Vec<String> {
+pub(super) fn committed(repo: &Repo<'_>) -> Vec<String> {
     repo.git(&["ls-tree", "-r", "-z", "HEAD"])
         .split('\0')
         .filter_map(|entry| entry.split_once('\t'))
@@ -76,7 +76,7 @@ fn entry(repo: &Repo<'_>, revision: &str, path: &str) -> String {
 }
 
 /// The exact content of a committed file; `Repo::git` trims its output.
-fn show(sandbox: &TestSandbox, repo: &Repo<'_>, path: &str) -> String {
+pub(super) fn show(sandbox: &TestSandbox, repo: &Repo<'_>, path: &str) -> String {
     let output = sandbox
         .command("git")
         .args(["cat-file", "blob", &format!("HEAD:{path}")])
@@ -109,7 +109,7 @@ fn private_with_git(sandbox: &TestSandbox, repo: &Path, cases: &str) -> RemotePu
 }
 
 #[cfg(unix)]
-fn script(path: &Path, body: &str) {
+pub(super) fn script(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -118,15 +118,15 @@ fn script(path: &Path, body: &str) {
 
 /// A program that only records that it ran, in a file of the sandbox.
 #[cfg(unix)]
-struct Marker {
-    file: PathBuf,
+pub(super) struct Marker {
+    pub(super) file: PathBuf,
     program: String,
     hooks: PathBuf,
 }
 
 #[cfg(unix)]
 impl Marker {
-    fn new(sandbox: &TestSandbox) -> Self {
+    pub(super) fn new(sandbox: &TestSandbox) -> Self {
         let file = sandbox.root().join("marker");
         let program = sandbox.root().join("programs/record");
         let hooks = sandbox.root().join("programs/hooks");
@@ -165,7 +165,7 @@ impl Marker {
 
     /// A repository with a filtered file that has other content of the same
     /// size, so that Git has to run the filter to compare it.
-    fn nested<'a>(&self, sandbox: &'a TestSandbox, name: &str) -> Repo<'a> {
+    pub(super) fn nested<'a>(&self, sandbox: &'a TestSandbox, name: &str) -> Repo<'a> {
         let nested = RepoBuilder::new(sandbox, name)
             .file(".gitattributes", "*.txt filter=record diff=record\n")
             .file("work.txt", "old")
@@ -179,7 +179,7 @@ impl Marker {
 
     /// Record the nested repository `name` as a submodule in a commit of
     /// `repo`. Its `HEAD` is what the entry says, so Git compares its files.
-    fn record(&self, repo: &Repo<'_>, name: &str, nested: &Repo<'_>) {
+    pub(super) fn record(&self, repo: &Repo<'_>, name: &str, nested: &Repo<'_>) {
         let entry = format!("160000,{},{name}", nested.head());
         repo.git(&["update-index", "--add", "--cacheinfo", &entry]);
         repo.git(&["commit", "-q", "-m", "a submodule"]);
@@ -189,12 +189,12 @@ impl Marker {
         self.assert_ran_and_reset();
     }
 
-    fn assert_ran_and_reset(&self) {
+    pub(super) fn assert_ran_and_reset(&self) {
         assert!(self.file.exists(), "the nested configuration has no effect");
         std::fs::remove_file(&self.file).unwrap();
     }
 
-    fn assert_not_run(&self) {
+    pub(super) fn assert_not_run(&self) {
         let ran = std::fs::read_to_string(&self.file).unwrap_or_default();
         assert!(ran.is_empty(), "host Git started: {ran}");
     }
@@ -203,7 +203,10 @@ impl Marker {
 /// A clone with a checked-out submodule that has uncommitted work and a
 /// configuration that names programs.
 #[cfg(unix)]
-fn with_submodule<'a>(sandbox: &'a TestSandbox, marker: &Marker) -> (Repo<'a>, Repo<'a>) {
+pub(super) fn with_submodule<'a>(
+    sandbox: &'a TestSandbox,
+    marker: &Marker,
+) -> (Repo<'a>, Repo<'a>) {
     let repo = base(sandbox);
     let sub = marker.nested(sandbox, "repo/sub");
     marker.record(&repo, "sub", &sub);
