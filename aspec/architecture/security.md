@@ -1223,6 +1223,18 @@ filtered by name.
   blocked or unsupported, not protected.
 - **Host Docker access.** See below.
 
+### Host Git and nested repositories
+
+Commits of leftover files and workspace snapshots never run host Git in a
+nested repository. Git only lists paths and stores objects, from a copy of the
+index in a private Git directory. awman reads each file itself, through held
+directory descriptors and without following links (`engine::git::file_list`).
+For line endings and other in-tree conversion, Git reads private copies that
+awman wrote. Commands that compare or add work tree files (`add`, `status`,
+work tree `diff`, `commit`) must not be used there: they start Git inside a
+nested repository, with that repository's own configuration. A submodule is
+recorded as the index has it, and what is left out is reported.
+
 ### The `docker()` host-control grant
 
 `docker()` gives the agent the host Docker daemon. It is the one accepted

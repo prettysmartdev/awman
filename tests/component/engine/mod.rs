@@ -26,6 +26,7 @@ mod host_cli;
 mod host_settings;
 mod image_prep;
 mod issue;
+mod leftovers;
 mod network;
 mod oci;
 mod oci_doubles;

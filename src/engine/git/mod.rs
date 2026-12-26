@@ -16,6 +16,7 @@ pub mod auth_classify;
 pub mod checkout_allocation;
 mod command_result;
 pub mod credential_socket;
+mod file_list;
 pub mod frontend;
 mod host_command;
 pub mod lease_transport;

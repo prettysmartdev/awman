@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use super::file_list::{Content, FileList, LeftOut, LeftOutKind};
 use super::transport::{CredentialSource, HostGitTransport, TransportGuard};
 use super::{CommitIdentity, GitCommand, GitEngine, GitFrontend};
 use crate::data::fs::git_metadata::{GitMetadataCopy, MetadataPublishError, MetadataSnapshot};
@@ -86,6 +87,8 @@ pub struct RemotePushGit {
     preserve_private: std::sync::atomic::AtomicBool,
     pub(super) repo: PathBuf,
     original: Option<(PathBuf, PathBuf)>,
+    /// Where the agent's Git keeps the index of this work tree.
+    index_dir: PathBuf,
     transport: HostGitTransport,
     remote: SafeRemote,
     local_guard: Option<TransportGuard>,
@@ -233,6 +236,7 @@ impl GitEngine {
     ) -> Result<RemotePushGit> {
         let mut isolated = self.isolate_transport(&source.repo, &source.common, url)?;
         isolated.original = Some((source.common.clone(), source.admin.clone()));
+        isolated.index_dir = source.admin.clone();
         // A linked worktree has a distinct HEAD and index.
         isolated.mirror_admin()?;
         Ok(isolated)
@@ -327,6 +331,7 @@ impl GitEngine {
             preserve_private: std::sync::atomic::AtomicBool::new(false),
             repo: repo.to_path_buf(),
             original: None,
+            index_dir: repo.join(".git"),
             transport,
             remote: SafeRemote::from_url(url),
             local_guard,
@@ -336,7 +341,7 @@ impl GitEngine {
         fs::create_dir_all(dir.join("objects"))
             .map_err(|error| io_at(&dir.join("objects"), error))?;
         fs::create_dir_all(dir.join("refs")).map_err(|error| io_at(&dir.join("refs"), error))?;
-        // The private index is rebuilt from HEAD before any commit; only the
+        // The private index is rebuilt before any commit; only the
         // destination's identity is recorded so copy-back cannot clobber it.
         let head = mirror(&metadata.join("HEAD"), &dir.join("HEAD"))?;
         if head.is_absent() {
@@ -945,20 +950,66 @@ impl RemotePushGit {
             level: MessageLevel::Info,
             text,
         });
-        // Start at HEAD so staging reflects the worktree's current state.
-        self.run_guarded(&["read-tree", "HEAD"], false, sink, guard)?;
-        self.run_guarded(&["add", "-A", "--", "."], false, sink, guard)?;
-        // --exit-code=1 means changes, so use the name list rather than swallowing
-        // failures of diff as if they meant an empty index.
-        let changed =
-            self.text_guarded(&["diff", "--cached", "--name-only"], false, sink, guard)?;
-        if !changed.is_empty() {
-            let mut commit: Vec<&str> = identity.overrides.iter().map(String::as_str).collect();
-            commit.extend(["commit", "-m", message]);
-            self.run_guarded(&commit, false, sink, guard)?;
+        // Only a snapshot writes this file, and it switches conversion off.
+        let attributes = self.private.path().join("info/attributes");
+        if attributes.exists() {
+            fs::remove_file(&attributes).map_err(io)?;
+        }
+        let guard = &self.plumbing_guard(guard);
+        let head = self
+            .resolve_object("HEAD^{commit}", guard)?
+            .ok_or_else(|| {
+                EngineError::Git(
+                    "cannot commit leftover files: the repository has no commit to add them to"
+                        .into(),
+                )
+            })?;
+        let files = self.file_list(|_| Ok(()));
+        for item in files.build_index(&[], Content::Converted, guard)? {
+            sink.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: left_out_warning(&item),
+            });
+        }
+        if let Some(commit) = files.commit_index(&head, message, &identity.overrides, guard)? {
             self.save_commit()?;
+            sink.write_message(UserMessage {
+                level: MessageLevel::Info,
+                text: format!("committed leftover files as {commit}"),
+            });
         }
         Ok(())
+    }
+
+    /// The guard of the lease or of this helper, for local Git commands.
+    fn plumbing_guard(&self, lease: Option<&LeaseGitGuard>) -> TransportGuard {
+        match (lease, &self.local_guard) {
+            (Some(lease), _) => lease.into(),
+            (None, Some(local)) => local.clone(),
+            (None, None) => TransportGuard {
+                timeout: std::time::Duration::from_secs(120),
+                ..TransportGuard::new(tokio_util::sync::CancellationToken::new())
+            },
+        }
+    }
+
+    /// The files of the clone, with an index in the private directory.
+    pub(super) fn file_list(&self, accept: fn(&LeftOut) -> Result<()>) -> FileList<'_> {
+        FileList {
+            work_tree: &self.repo,
+            agent_index_dir: &self.index_dir,
+            index: self.private.path().join("index"),
+            // A sibling of the clone, like the private directory. That one can
+            // be mounted in a container.
+            scratch_parent: self.repo.parent().expect("clone has a parent"),
+            command: Box::new(|guard| {
+                let mut command = self.command_guarded(false, guard)?;
+                // Without it, Git applies the ignore file in the host user's HOME.
+                command.args(["-c", "core.excludesFile=/dev/null"]);
+                Ok(command)
+            }),
+            accept,
+        }
     }
 
     pub(super) fn save_commit(&self) -> Result<()> {
@@ -1092,6 +1143,28 @@ impl RemotePushGit {
             fs::write(&source, format!("{sha}\n")).map_err(io)?;
         }
         copy_regular(&source, &metadata.join(reference))
+    }
+}
+
+/// What the user has to know about work that a leftover commit doesn't hold.
+/// The agent chose the path, so control characters in it are escaped.
+fn left_out_warning(item: &LeftOut) -> String {
+    let path = String::from_utf8_lossy(&item.path);
+    let path = path.escape_debug();
+    match item.kind {
+        LeftOutKind::Submodule => format!(
+            "submodule {path}: awman did not look inside it; work there that was not committed \
+             in the submodule and recorded in this repository with `git add {path}` is not in \
+             this commit and stays in the workspace"
+        ),
+        LeftOutKind::NestedRepository | LeftOutKind::RepositoryInsteadOfFile => format!(
+            "{path} is a Git repository of its own; awman did not look inside it, and nothing of \
+             it is in this commit; it stays in the workspace"
+        ),
+        LeftOutKind::FilesWithoutSubmodule => format!(
+            "{path} is recorded as a submodule, but it has files and is no Git repository; these \
+             files are not in this commit and stay in the workspace"
+        ),
     }
 }
 

@@ -164,6 +164,10 @@ pub enum EngineError {
     #[error("cannot take a workspace snapshot: the workspace changed while it was read ({path}); try again")]
     SnapshotWorkspaceChanged { path: String },
 
+    /// As above, while awman read the files for something else than a snapshot.
+    #[error("the workspace changed while its files were read ({path}); try again")]
+    WorkspaceChanged { path: String },
+
     /// A `git merge` (or the squash merge's commit) exited non-zero. Carries
     /// the exact command and its output so the merge-fix agent's prompt and
     /// the frontend can show what failed. Conflicts and failures that never
@@ -1121,6 +1125,7 @@ impl EngineError {
             | EngineError::SnapshotEmptyRepository
             | EngineError::SnapshotNestedRepository { .. }
             | EngineError::SnapshotWorkspaceChanged { .. }
+            | EngineError::WorkspaceChanged { .. }
             | EngineError::MergeFailed(..)
             | EngineError::MergeRefConflict { .. }
             | EngineError::AgentTerminalStarting { .. }

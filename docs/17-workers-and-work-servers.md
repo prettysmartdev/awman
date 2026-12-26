@@ -276,6 +276,11 @@ credential refusal and remote rejection stop retrying. Git cannot undo a
 commit the remote accepted just before cancellation, but awman fences later
 work and reporting.
 
+The leftover commit does not include work inside submodules or other nested Git
+repositories. A submodule keeps the commit recorded in the checkout's index. The
+lease's log has a warning for each of them; see
+[Remote sessions](09-api-and-remote-mode.md) for the rules.
+
 Recording a lease's leftover commit also follows Git's locking. If the run left
 an `index.lock` or `HEAD.lock` in the lease checkout, or the index changed while
 awman was preparing the commit, nothing is pushed and the lease reports
