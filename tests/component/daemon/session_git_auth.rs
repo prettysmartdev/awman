@@ -15,14 +15,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-const TOKEN: &str = "test-secret-daemon-session-token";
+pub(super) const TOKEN: &str = "test-secret-daemon-session-token";
 
 fn worker_config() -> Value {
     json!({"daemon":{"features":{"worker":{"enabled":true,"push":{"enabled":true}}},
         "network":{"listeners":{"component":{"features":["engine","worker"]}}}}})
 }
 
-fn sandbox(id: &'static str) -> TestSandbox {
+pub(super) fn sandbox(id: &'static str) -> TestSandbox {
     let s = support::sandbox(id);
     s.require::<LocalGit>();
     s.require::<Loopback>();
@@ -41,17 +41,17 @@ fn with_helper(server: Api) -> Api {
     server
 }
 
-async fn start(s: &TestSandbox) -> Api {
+pub(super) async fn start(s: &TestSandbox) -> Api {
     with_helper(Api::with_config(s, worker_config()).await)
 }
 
-fn git_auth(password: &str) -> Value {
+pub(super) fn git_auth(password: &str) -> Value {
     json!({"kind":"basic","username":"alice","password":password})
 }
 
 /// Every file under `root` (database, logs, setup state, idempotency
 /// records, clones) is free of `secret` and of its Basic encoding.
-fn assert_not_persisted(root: &Path, secret: &str) {
+pub(super) fn assert_not_persisted(root: &Path, secret: &str) {
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(format!("alice:{secret}"));
     let mut stack = vec![root.to_path_buf()];
@@ -110,7 +110,7 @@ async fn wait_terminal(server: &Api, key: &str, command_id: &str) -> Value {
     .await
 }
 
-fn seed(s: &TestSandbox) -> awman_test_support::fixtures::Repo<'_> {
+pub(super) fn seed(s: &TestSandbox) -> awman_test_support::fixtures::Repo<'_> {
     let seed = RepoBuilder::new(s, "seed").file("a", "a").init();
     seed.bare_remote("origin");
     seed.create_branch("feature");

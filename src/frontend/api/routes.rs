@@ -758,7 +758,9 @@ where
 
 // ─── Router ──────────────────────────────────────────────────────────────────
 
-use crate::command::daemon_api::{worker, DaemonApi, Feature, FeatureState, Operation};
+use crate::command::daemon_api::{
+    worker, worker_snapshots, DaemonApi, Feature, FeatureState, Operation,
+};
 use axum::routing::{MethodFilter, MethodRouter};
 /// The only path/method catalogue served by either daemon process.
 #[derive(Debug, Clone, Copy)]
@@ -1231,6 +1233,13 @@ pub const ROUTES: &[RouteSpec] = &[
         local_only: false,
         capability: None,
     },
+    RouteSpec {
+        method: "POST",
+        path: "/v1/worker/snapshots/release",
+        op: Operation::WorkerSnapshotsRelease,
+        local_only: true,
+        capability: None,
+    },
     // WI 0143 pull routes: the daemon's own API only (local listener).
     RouteSpec {
         method: "POST",
@@ -1692,6 +1701,7 @@ fn worker_route(op: Operation, filter: MethodFilter) -> MethodRouter<Arc<AppStat
             axum::routing::on(filter, crate::frontend::api::outputs::handle_get_output)
         }
         Operation::WorkerRunsCreate => axum::routing::on(filter, handle_create_run),
+        Operation::WorkerSnapshotsRelease => axum::routing::on(filter, handle_release_snapshots),
         _ => unreachable!("non-worker operation"),
     }
 }
@@ -1924,6 +1934,24 @@ async fn handle_create_run(
         },
     )
     .await
+}
+
+async fn handle_release_snapshots(
+    State(state): State<Arc<AppState>>,
+    input: Result<Json<super::git_auth::SessionBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let body = match super::git_auth::decode(input) {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    let request = match serde_json::from_value(body.value) {
+        Ok(request) => request,
+        Err(error) => return bad_request(error.to_string()),
+    };
+    match worker_snapshots::release(&state, request, body.git_auth.0).await {
+        Ok(released) => Json(released).into_response(),
+        Err(error) => admission_error(error, ""),
+    }
 }
 
 async fn create_submission(

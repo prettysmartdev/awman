@@ -8,6 +8,7 @@ mod init_api;
 mod read_only_status;
 mod reload;
 mod session_git_auth;
+mod snapshot_release;
 pub(crate) mod support;
 // Local transport permissions are applicable on Unix; Windows owner-DACL
 // coverage is a native-platform matrix obligation.

@@ -420,6 +420,47 @@ impl SessionCreatePlan {
     }
 }
 
+/// Check a repository URL that a request names: an accepted scheme, nothing
+/// secret in it, and one that `git_auth` can serve if the request has it.
+pub fn validate_repo_url(
+    repo_url: &str,
+    allowed_schemes: &[impl AsRef<str>],
+    git_auth: bool,
+) -> Result<(), CommandError> {
+    use crate::data::git_transport::SafeRemote;
+    use crate::engine::git::transport::{CredentialSource, HostGitTransport};
+    if repo_url.trim().is_empty() {
+        return Err(CommandError::SessionRepoUrlEmpty);
+    }
+    if SafeRemote::url_has_credentials(repo_url) || SafeRemote::url_has_parameters(repo_url) {
+        return Err(CommandError::SessionRefInvalid {
+            field: "repo_url",
+            value: SafeRemote::from_url(repo_url).to_string(),
+            reason: "userinfo, query strings and fragments are not accepted; use git_auth or host Git credentials"
+                .into(),
+        });
+    }
+    let lower = repo_url.to_lowercase();
+    if !allowed_schemes
+        .iter()
+        .any(|scheme| lower.starts_with(scheme.as_ref()))
+    {
+        return Err(CommandError::SessionRepoUrlInvalidScheme {
+            url: repo_url.into(),
+        });
+    }
+    // `git@host` without a path is a local directory to Git.
+    HostGitTransport::user(CredentialSource::Ambient)
+        .check_url(repo_url)
+        .map_err(|_| CommandError::SessionRepoUrlInvalidScheme {
+            url: repo_url.into(),
+        })?;
+    if git_auth {
+        crate::command::session_git_transport::git_auth_scope(repo_url)?;
+    }
+    Ok(())
+}
+
 impl SessionCreateRequest {
     /// Validate this request against `policy`, returning a resolved plan or a
     /// typed [`CommandError`].
@@ -521,31 +562,7 @@ impl SessionCreateRequest {
                     .repo_url
                     .clone()
                     .ok_or(CommandError::SessionRepoUrlRequired)?;
-                if repo_url.trim().is_empty() {
-                    return Err(CommandError::SessionRepoUrlEmpty);
-                }
-                if crate::data::git_transport::SafeRemote::url_has_credentials(&repo_url)
-                    || crate::data::git_transport::SafeRemote::url_has_parameters(&repo_url)
-                {
-                    return Err(CommandError::SessionRefInvalid {
-                        field: "repo_url",
-                        value: crate::data::git_transport::SafeRemote::from_url(&repo_url)
-                            .to_string(),
-                        reason: "userinfo, query strings and fragments are not accepted; use git_auth or host Git credentials"
-                            .into(),
-                    });
-                }
-                let lower = repo_url.to_lowercase();
-                let scheme_ok = policy
-                    .allowed_schemes
-                    .iter()
-                    .any(|scheme| lower.starts_with(scheme.as_str()));
-                if !scheme_ok {
-                    return Err(CommandError::SessionRepoUrlInvalidScheme { url: repo_url });
-                }
-                if self.git_auth.is_some() {
-                    crate::command::session_git_transport::git_auth_scope(&repo_url)?;
-                }
+                validate_repo_url(&repo_url, &policy.allowed_schemes, self.git_auth.is_some())?;
                 let branch = match self.branch.as_deref().map(str::trim) {
                     Some(b) => {
                         branch_name_problem(b).map_or(Ok(()), |reason| {

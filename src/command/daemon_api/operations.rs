@@ -106,6 +106,7 @@ pub enum Operation {
     WorkerCommandsCredentialsUpdate,
     WorkerCommandsCredentialsGet,
     WorkerRunsCreate,
+    WorkerSnapshotsRelease,
     WorkerServersList,
     WorkerServersGet,
     WorkerQueueList,
@@ -204,7 +205,7 @@ impl Operation {
             Self::WorkerCommandsWorkflow => Feature::Worker,
             Self::WorkerCommandsOutputs => Feature::Worker,
             Self::WorkerCommandsOutput => Feature::Worker,
-            Self::WorkerRunsCreate => Feature::Worker,
+            Self::WorkerRunsCreate | Self::WorkerSnapshotsRelease => Feature::Worker,
             Self::WorkerServersList
             | Self::WorkerServersGet
             | Self::WorkerQueueList
@@ -304,6 +305,7 @@ impl Operation {
             Self::WorkerCommandsOutputs => "worker.commands.outputs",
             Self::WorkerCommandsOutput => "worker.commands.output",
             Self::WorkerRunsCreate => "worker.runs.create",
+            Self::WorkerSnapshotsRelease => "worker.snapshots.release",
             Self::WorkerServersList => "worker.servers.list",
             Self::WorkerServersGet => "worker.servers.get",
             Self::WorkerQueueList => "worker.queue.list",
@@ -342,6 +344,8 @@ impl Operation {
                 | Self::WorkerSessionsCreate
                 | Self::WorkerCommandsCreate
                 | Self::WorkerRunsCreate
+                // Reaches a caller-named remote, so it is gated like a session.
+                | Self::WorkerSnapshotsRelease
                 | Self::WorkerQueueClaim
                 | Self::SquadTasksCreate
                 | Self::SquadRunsCreate
@@ -388,8 +392,9 @@ impl Operation {
         ) || self.pull()
             || self.owner_local_automation()
     }
-    /// WI 0070: owner-local automation records. A network caller gets 403
-    /// (a known owner-only operation), not a disguised 404.
+    /// WI 0070: owner-local automation records, and workspace snapshots. A
+    /// network caller gets 403 (a known owner-only operation), not a disguised
+    /// 404.
     pub fn owner_local_automation(self) -> bool {
         matches!(
             self,
@@ -397,6 +402,7 @@ impl Operation {
                 | Self::WorkerCommandsTurns
                 | Self::WorkerCommandsCredentialsUpdate
                 | Self::WorkerCommandsCredentialsGet
+                | Self::WorkerSnapshotsRelease
         )
     }
     /// The pull routes (WI 0143) remain owner-socket only.

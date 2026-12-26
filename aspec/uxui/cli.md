@@ -869,6 +869,12 @@ the one retired-settings mechanism (`src/data/config/retired.rs`):
 A stored `headless` therefore stops applying and the warning says why. The
 worker push and pull interaction settings are unchanged.
 
+`daemon.features.worker.snapshotMethod` says how new workspace snapshots are
+stored: `git-refs`, the default and only value. It is global only, so a
+repository can't choose where its files go. `GET /v1/status` names the method
+in use and the ones this awman can read under `snapshots`.
+Snapshots are for the owner-only local listener; a network key gets `403`.
+
 ### Workspace exclusions
 
 Use `workspace.excludedDirs` and `workspace.excludedFiles` in global,
