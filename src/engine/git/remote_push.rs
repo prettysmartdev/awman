@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use super::file_list::{Content, FileList, LeftOut, LeftOutKind};
+use super::file_list::{Content, FileList, LeftOut, LeftOutKind, LISTING_TIMEOUT};
 use super::transport::{CredentialSource, HostGitTransport, TransportGuard};
 use super::{CommitIdentity, GitCommand, GitEngine, GitFrontend};
 use crate::data::fs::git_metadata::{GitMetadataCopy, MetadataPublishError, MetadataSnapshot};
@@ -1008,6 +1008,7 @@ impl RemotePushGit {
                 command.args(["-c", "core.excludesFile=/dev/null"]);
                 Ok(command)
             }),
+            listing_timeout: LISTING_TIMEOUT,
             accept,
         }
     }

@@ -217,13 +217,8 @@ pub(super) fn git_observe_content_ok<S: AsRef<OsStr>>(
     cwd: &Path,
     args: &[S],
 ) -> Result<String, EngineError> {
-    let (mut command, _private_index) =
-        host_command::private_index_observation_command(snapshot, cwd)?;
-    let output = host_command::bounded_output(
-        command.args(args),
-        crate::engine::cleanup::control::DEFAULT_PROBE_TIMEOUT,
-        "Git observation",
-    )?;
+    let output = host_command::PrivateIndex::open(snapshot, cwd)?
+        .output_within(args, crate::engine::cleanup::control::DEFAULT_PROBE_TIMEOUT)?;
     if !output.status.success() {
         return Err(failed(args, &output));
     }

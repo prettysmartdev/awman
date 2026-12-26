@@ -36,12 +36,14 @@ pub(super) type StartGit<'a> = Box<dyn Fn(&TransportGuard) -> Result<Command> + 
 /// Far above what a real index needs. An agent can make a file of any size.
 const MAX_INDEX_BYTES: u64 = 256 << 20;
 
+const ATTRIBUTES: &[u8] = b".gitattributes";
+
 /// Git ignores an attributes file above this size.
 const MAX_ATTRIBUTES_BYTES: u64 = 100 << 20;
 
-/// Listing reads no file but ignore rules, so it is quick unless an agent put
-/// a FIFO where Git expects one of those.
-const LISTING_TIMEOUT: Duration = Duration::from_secs(60);
+/// Listing reads no file but ignore rules, so in an agent's clone it is quick
+/// unless the agent put a FIFO where Git expects one of those.
+pub(super) const LISTING_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Something in the work tree that the new index doesn't hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +99,9 @@ pub(super) struct FileList<'a> {
     /// `work_tree` as its work tree. It has to switch off every program that
     /// the repository's configuration could name.
     pub command: StartGit<'a>,
+    /// Listing the work tree may take this long, but never longer than the
+    /// guard allows.
+    pub listing_timeout: Duration,
     /// An error here stops the build; otherwise the item is in its result.
     pub accept: fn(&LeftOut) -> Result<()>,
 }
@@ -106,6 +111,24 @@ struct Known {
     /// `<mode> <object>`.
     value: String,
     stage: u8,
+}
+
+/// Every entry of the agent's index, with its path.
+type Tracked = Vec<(Vec<u8>, Known)>;
+
+impl Known {
+    /// `<mode> <object> <stage>`
+    fn parse(fields: &str) -> Result<Self> {
+        fields
+            .rsplit_once(' ')
+            .and_then(|(value, stage)| {
+                Some(Self {
+                    value: value.to_owned(),
+                    stage: stage.parse().ok()?,
+                })
+            })
+            .ok_or_else(|| EngineError::Git("unreadable index entry".into()))
+    }
 }
 
 /// An entry of the new index.
@@ -210,7 +233,8 @@ impl FileList<'_> {
     ) -> Result<Vec<LeftOut>> {
         let mut left_out = Vec::new();
         self.copy_index(guard)?;
-        let paths = self.list(placed, content, &mut left_out, guard)?;
+        let tracked = self.tracked(guard)?;
+        let paths = self.list(tracked, placed, content, &mut left_out, guard)?;
         self.remove_index()?;
         let entries = self.store_files(&paths, content, &mut left_out, guard)?;
         let mut input = Vec::new();
@@ -233,7 +257,7 @@ impl FileList<'_> {
                 })
                 .collect();
             if !changed.is_empty() {
-                let converted = self.convert(&changed, &paths, guard)?;
+                let converted = self.convert(&changed, &paths, &HashMap::new(), guard)?;
                 self.git(
                     &["update-index", "-z", "--index-info"],
                     Some(&converted),
@@ -260,8 +284,7 @@ impl FileList<'_> {
             Some(entries),
             guard,
         )?;
-        // Git skips a path that it doesn't allow, such as `git~1`, and still
-        // reports success.
+        // See `refused_path`; another example is `git~1`.
         let indexed = self.git(&["ls-files", "-z"], None, guard)?;
         let indexed: HashSet<_> = nul_separated(&indexed).collect();
         if let Some(path) = paths.difference(&indexed).next() {
@@ -273,25 +296,39 @@ impl FileList<'_> {
         Ok(())
     }
 
-    /// Every path that belongs in the index, with what [`Self::index`], a copy
-    /// of the agent's index, has for it: a file that was added despite an ignore rule is known only
-    /// there. The index flags are left out, as they could hide changes.
+    /// The entries of [`Self::index`], a copy of the agent's index. Flags are
+    /// left out, as they could hide changes.
+    fn tracked(&self, guard: &TransportGuard) -> Result<Tracked> {
+        let guard = &self.listing_guard(guard);
+        nul_separated(&self.git(&["ls-files", "--stage", "-z"], None, guard)?)
+            .map(|entry| {
+                let (fields, path) = split_entry(entry)?;
+                Ok((path.to_vec(), Known::parse(&fields)?))
+            })
+            .collect()
+    }
+
+    fn listing_guard(&self, guard: &TransportGuard) -> TransportGuard {
+        TransportGuard {
+            timeout: guard.timeout.min(self.listing_timeout),
+            ..guard.clone()
+        }
+    }
+
+    /// Every path that belongs in the index, with what the agent's index has
+    /// for it: a file that was added despite an ignore rule is `tracked` only.
     fn list(
         &self,
+        tracked: Tracked,
         placed: &[String],
         content: Content,
         left_out: &mut Vec<LeftOut>,
         guard: &TransportGuard,
     ) -> Result<BTreeMap<Vec<u8>, Option<Known>>> {
-        let guard = &TransportGuard {
-            timeout: guard.timeout.min(LISTING_TIMEOUT),
-            ..guard.clone()
-        };
-        let tracked = self.git(&["ls-files", "--stage", "-z"], None, guard)?;
         let untracked = self.git(
             &["ls-files", "-z", "--others", "--exclude-standard"],
             None,
-            guard,
+            &self.listing_guard(guard),
         )?;
         let mut paths = BTreeMap::new();
         for path in nul_separated(&untracked) {
@@ -308,18 +345,14 @@ impl FileList<'_> {
                 paths.insert(path.to_vec(), None);
             }
         }
-        for entry in nul_separated(&tracked) {
-            let (fields, path) = split_entry(entry)?;
-            let (value, stage) = fields
-                .rsplit_once(' ')
-                .and_then(|(value, stage)| Some((value.to_owned(), stage.parse().ok()?)))
-                .ok_or_else(|| EngineError::Git("unreadable index entry".into()))?;
+        for (path, known) in tracked {
             // In a conflict, a commit goes on from this side, not from theirs.
             let ours = |known: &Option<Known>| known.as_ref().is_some_and(|k| k.stage == 2);
-            if stage == 3 && content == Content::Converted && paths.get(path).is_some_and(ours) {
+            let is_theirs = known.stage == 3 && content == Content::Converted;
+            if is_theirs && paths.get(&path).is_some_and(ours) {
                 continue;
             }
-            paths.insert(path.to_vec(), Some(Known { value, stage }));
+            paths.insert(path, Some(known));
         }
         paths.retain(|path, _| {
             !placed.iter().any(|placed| {
@@ -487,19 +520,32 @@ impl FileList<'_> {
     /// The index entries of `files` with Git's own content conversion. Git
     /// reads them by path, so it gets private copies that awman wrote, and
     /// nothing else: no link and no repository.
+    ///
+    /// `sparse_attributes` are the entries of `.gitattributes` files that a
+    /// sparse checkout leaves out. Git reads them from its index then.
     fn convert(
         &self,
         files: &[&Entry<'_>],
         paths: &BTreeMap<Vec<u8>, Option<Known>>,
+        sparse_attributes: &HashMap<Vec<u8>, String>,
         guard: &TransportGuard,
     ) -> Result<Vec<u8>> {
         let scratch = Scratch::new(self.scratch_parent, false)?;
         let root = WorkTree::open(self.work_tree).map_err(io)?;
         let mut directories = HashSet::new();
+        let (mut old, mut names) = (Vec::new(), Vec::new());
         for file in files {
             for directory in parents(file.path).chain([&b""[..]]) {
                 if directories.insert(directory) {
-                    let path = super::path_from_git_bytes(directory).join(".gitattributes");
+                    let mut name = directory.to_vec();
+                    if !name.is_empty() {
+                        name.push(b'/');
+                    }
+                    name.extend_from_slice(ATTRIBUTES);
+                    if let Some(value) = sparse_attributes.get(&name) {
+                        write_entry(&mut old, value, &name);
+                    }
+                    let path = super::path_from_git_bytes(&name);
                     if let WorkTreeEntry::File { file, .. } = root.entry(&path).map_err(io)? {
                         if file.metadata().map_err(io)?.len() <= MAX_ATTRIBUTES_BYTES {
                             write_copy(file, &scratch.tree(), &path, guard)?;
@@ -510,7 +556,6 @@ impl FileList<'_> {
         }
         // Git leaves the line endings of a file alone if its old blob already
         // had CRLF, so it has to know the old blob.
-        let (mut old, mut names) = (Vec::new(), Vec::new());
         for file in files {
             let path = super::path_from_git_bytes(file.path);
             let WorkTreeEntry::File { file: bytes, .. } = root.entry(&path).map_err(io)? else {
@@ -528,7 +573,9 @@ impl FileList<'_> {
             let mut write = |git: &mut dyn Write| git.write_all(input);
             self.git_fed(Some(&scratch), args, Some(&mut write), guard)
         };
-        git(&["update-index", "-z", "--index-info"], &old)?;
+        if !old.is_empty() {
+            git(&["update-index", "-z", "--index-info"], &old)?;
+        }
         git(&["update-index", "--add", "-z", "--stdin"], &names)?;
         let listed = git(&["ls-files", "--stage", "-z"], b"")?;
         let mut objects = HashMap::new();
@@ -539,12 +586,9 @@ impl FileList<'_> {
         }
         let mut entries = Vec::new();
         for file in files {
-            let object = objects.get(file.path).ok_or_else(|| {
-                EngineError::Git(format!(
-                    "workspace files: Git did not store {}",
-                    String::from_utf8_lossy(file.path)
-                ))
-            })?;
+            let object = objects
+                .get(file.path)
+                .ok_or_else(|| refused_path(file.path, paths[file.path].is_some()))?;
             // The mode is what awman saw, not that of its copy.
             let mode = &file.value[.."100644".len()];
             write_entry(&mut entries, &format!("{mode} {object}"), file.path);
@@ -680,10 +724,19 @@ pub(super) fn parents(path: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 /// Git for Windows doesn't accept the `\\?\` prefix of a canonical path.
 pub(super) fn plain(path: &Path) -> PathBuf {
-    match path.to_str().and_then(|path| path.strip_prefix(r"\\?\")) {
+    match path.to_str().and_then(without_verbatim_prefix) {
         Some(plain) if cfg!(windows) => plain.into(),
         _ => path.into(),
     }
+}
+
+/// `C:\dir` for `\\?\C:\dir`, and `\\server\share` for `\\?\UNC\server\share`.
+fn without_verbatim_prefix(path: &str) -> Option<String> {
+    let path = path.strip_prefix(r"\\?\")?;
+    Some(match path.strip_prefix(r"UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => path.to_owned(),
+    })
 }
 
 pub(super) fn checked(what: &str, output: Output) -> Result<Vec<u8>> {
@@ -718,6 +771,24 @@ pub(super) fn nul_separated(output: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|item| !item.is_empty())
 }
 
+/// Git skips a path that it doesn't allow, such as one below `.git`, and still
+/// reports success. With an index entry for one, each commit would fail, so say
+/// how to remove the entry.
+fn refused_path(path: &[u8], in_index: bool) -> EngineError {
+    let shown = super::nested::display(path);
+    let advice = match in_index {
+        true => format!(
+            "The Git index has an entry for it; remove that with `git rm --cached -f -- \
+             '{shown}'`, which keeps the file"
+        ),
+        false => "Move it, rename it or let Git ignore it".to_owned(),
+    };
+    EngineError::Git(format!(
+        "workspace files: Git doesn't accept the path {shown} and did not store it. {advice}, \
+         then retry"
+    ))
+}
+
 fn changed(path: &[u8]) -> EngineError {
     EngineError::WorkspaceChanged {
         path: String::from_utf8_lossy(path).into_owned(),
@@ -726,4 +797,17 @@ fn changed(path: &[u8]) -> EngineError {
 
 fn io(error: std::io::Error) -> EngineError {
     EngineError::Git(format!("workspace files: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_verbatim_prefix as plain;
+
+    #[test]
+    fn a_canonical_windows_path_gets_the_form_that_git_accepts() {
+        assert_eq!(plain(r"\\?\C:\a b\c").unwrap(), r"C:\a b\c");
+        assert_eq!(plain(r"\\?\UNC\host\share\c").unwrap(), r"\\host\share\c");
+        assert_eq!(plain(r"C:\a"), None);
+        assert_eq!(plain("/a/b"), None);
+    }
 }

@@ -78,6 +78,17 @@ impl<'a> World<'a> {
     }
 }
 
+/// Repository settings that ask Git to look inside.
+const INSIDE: &[(&str, &str)] = &[
+    ("submodule.nest.path", "nest"),
+    ("submodule.nest.ignore", "none"),
+    ("submodule.nest.active", "true"),
+    ("submodule.recurse", "true"),
+    ("diff.ignoreSubmodules", "none"),
+    ("diff.submodule", "log"),
+    ("status.submoduleSummary", "true"),
+];
+
 /// Each query, with whether it reports `nest` as changed.
 type Query = fn(&GitEngine, &World) -> bool;
 const QUERIES: &[(&str, Query)] = &[
@@ -142,16 +153,7 @@ fn queries_neither_run_nor_report_anything_inside_a_nested_repository() {
     let mut wrong = Vec::new();
     for configured in [false, true] {
         if configured {
-            // Repository settings that ask Git to look inside.
-            for (key, value) in [
-                ("submodule.nest.path", "nest"),
-                ("submodule.nest.ignore", "none"),
-                ("submodule.nest.active", "true"),
-                ("submodule.recurse", "true"),
-                ("diff.ignoreSubmodules", "none"),
-                ("diff.submodule", "log"),
-                ("status.submoduleSummary", "true"),
-            ] {
+            for (key, value) in INSIDE {
                 w.top.git(&["config", key, value]);
             }
         }
@@ -175,7 +177,7 @@ fn queries_neither_run_nor_report_anything_inside_a_nested_repository() {
 }
 
 /// The comparison of an orphaned directory with a commit stops at a submodule
-/// that has files. A name that is no UTF-8 gets past that check.
+/// that has files, also when its name is no UTF-8.
 #[cfg(target_os = "linux")]
 #[test]
 fn comparing_an_orphaned_directory_runs_nothing_inside_a_submodule() {
@@ -190,13 +192,110 @@ fn comparing_an_orphaned_directory_runs_nothing_inside_a_submodule() {
     w.top.git(&["add", "-A"]);
     w.top.git(&["commit", "-q", "-m", "another name"]);
     let _ = std::fs::remove_file(&w.marker);
-    engine(&sandbox)
+    let reason = engine(&sandbox)
         .work_beyond_commit(w.path(), &w.top.head(), w.path())
         .unwrap();
     assert!(!w.filter_ran());
+    let reason = reason.expect("the edit in the submodule is work");
+    assert!(reason.starts_with("it holds files of the submodule nest"));
 
     // Control: plain Git does run the filter here.
     w.top.git(&["status", "--porcelain"]);
+    assert!(w.filter_ran());
+    sandbox.finish();
+}
+
+/// Each way in which awman checks out a branch: `base` has the same submodule
+/// commit, `moved` another one, and `new` does not exist yet.
+type Checkout = fn(&GitEngine, &Path) -> Result<(), EngineError>;
+const CHECKOUTS: &[(&str, Checkout)] = &[
+    ("existing branch", |git, dir| {
+        git.checkout_or_create_branch(dir, "base").map(|_| ())
+    }),
+    ("new branch", |git, dir| {
+        git.checkout_or_create_branch(dir, "new").map(|_| ())
+    }),
+    ("existing branch, logged", |git, dir| {
+        git.checkout_or_create_branch_logged(dir, "moved", &mut RecordingMessageSink::new())
+            .map(|_| ())
+    }),
+    ("new branch, logged", |git, dir| {
+        git.checkout_or_create_branch_logged(dir, "new", &mut RecordingMessageSink::new())
+            .map(|_| ())
+    }),
+    ("remote branch, same commit", |git, dir| {
+        git.checkout_remote_branch_logged(dir, "base", &mut RecordingMessageSink::new())
+            .map(|_| ())
+    }),
+    ("remote branch, other commit", |git, dir| {
+        git.checkout_remote_branch_logged(dir, "moved", &mut RecordingMessageSink::new())
+            .map(|_| ())
+    }),
+    ("start point", |git, dir| {
+        git.create_branch_from_logged(dir, "new", "base", &mut RecordingMessageSink::new())
+    }),
+];
+
+/// Git ends a checkout with a list of the local changes, and starts another
+/// Git in each submodule for it, unless it is told to be quiet.
+#[test]
+fn a_checkout_starts_nothing_inside_a_nested_repository() {
+    let sandbox = sandbox(
+        "engine::nested_repositories::a_checkout_starts_nothing_inside_a_nested_repository",
+    );
+    let w = World::new(&sandbox);
+    w.top.create_branch("base");
+    w.top.create_branch("moved").checkout("moved");
+    w.nest
+        .git(&["commit", "-q", "--allow-empty", "-m", "moved on"]);
+    w.top.git(&["commit", "-q", "-a", "-m", "move nest"]);
+    w.top.checkout("main");
+    // Git only looks for edits in a submodule at the recorded commit.
+    w.nest.git(&["reset", "-q", "--hard", "HEAD~1"]);
+    for name in ["base", "moved"] {
+        let remote = format!("refs/remotes/origin/{name}");
+        w.top.git(&["update-ref", &remote, name]);
+    }
+    w.edit_inside();
+    w.top.write("a", "local\n");
+    RepoBuilder::at(&sandbox, w.path().join("untracked"))
+        .file("f", "f")
+        .init();
+
+    let git = engine(&sandbox);
+    let back = || {
+        let args = ["-c", "submodule.recurse=false", "checkout", "-q", "main"];
+        w.top.git(&args);
+    };
+    let mut wrong = Vec::new();
+    for configured in [false, true] {
+        if configured {
+            for (key, value) in INSIDE {
+                w.top.git(&["config", key, value]);
+            }
+        }
+        for (name, checkout) in CHECKOUTS {
+            back();
+            let _ = std::fs::remove_file(&w.marker);
+            checkout(&git, w.path()).unwrap();
+            assert_ne!(w.top.git(&["branch", "--show-current"]), "main", "{name}");
+            if w.filter_ran() {
+                wrong.push(format!("{name} (configured: {configured})"));
+            }
+            assert_eq!(std::fs::read(w.path().join("a")).unwrap(), b"local\n");
+            assert_eq!(std::fs::read(w.nest.path().join("f")).unwrap(), b"bbbb");
+            back();
+            if !w.top.git(&["branch", "--list", "new"]).is_empty() {
+                w.top.git(&["branch", "-D", "new"]);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    // Control: a checkout that isn't quiet does run the filter here.
+    let _ = std::fs::remove_file(&w.marker);
+    w.top
+        .git(&["-c", "submodule.recurse=false", "checkout", "base"]);
     assert!(w.filter_ran());
     sandbox.finish();
 }

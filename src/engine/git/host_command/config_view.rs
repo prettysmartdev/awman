@@ -34,7 +34,7 @@ const SHARED: [&str; 9] = [
 
 /// `core.*` settings that change what a query reports or how it reads the
 /// repository. None of them names a program.
-const CORE: [&str; 34] = [
+const CORE: [&str; 38] = [
     "abbrev",
     "attributesfile",
     "autocrlf",
@@ -43,13 +43,17 @@ const CORE: [&str; 34] = [
     "checkroundtripencoding",
     "checkstat",
     "commitgraph",
+    "compression",
     "deltabasecachelimit",
     "eol",
     "excludesfile",
     "filemode",
+    "fsync",
+    "fsyncmethod",
     "ignorecase",
     "ignorestat",
     "logallrefupdates",
+    "loosecompression",
     "longpaths",
     "maxtreedepth",
     "multipackindex",
@@ -90,18 +94,22 @@ fn keep(section: &[u8], name: &[u8], variable: &[u8]) -> bool {
 }
 
 /// The private directory behind a query. Keep it until the query has ended.
-pub(super) struct ConfigView {
+pub struct ConfigView {
     _dir: tempfile::TempDir,
-    git_dir: PathBuf,
+    /// The live Git directory, a linked worktree's own.
+    pub git_dir: PathBuf,
     common_dir: PathBuf,
     work_tree: Option<PathBuf>,
     /// The live index of the checkout.
-    pub(super) index: PathBuf,
+    pub index: PathBuf,
+    /// The overrides that a command with this view needs. They stay right as
+    /// long as the view exists, because no one but awman writes its settings.
+    pins: config_scan::Pins,
 }
 
 impl ConfigView {
     /// Read the layout and configuration of the repository at `cwd` once.
-    pub(super) fn new(snapshot: &EnvSnapshot, cwd: &Path, guard: &TransportGuard) -> Result<Self> {
+    pub fn new(snapshot: &EnvSnapshot, cwd: &Path, guard: &TransportGuard) -> Result<Self> {
         // First, because it also reports a broken configuration and a Git that
         // is too old in the same words as every other command.
         let config = view_config(&config_scan::list(snapshot, cwd, guard)?);
@@ -165,17 +173,20 @@ impl ConfigView {
         for name in SHARED {
             std::os::unix::fs::symlink(common.join(name), common_dir.join(name)).map_err(create)?;
         }
-        Ok(Self {
+        let mut view = Self {
             git_dir: path(git_dir),
             index: path(index),
             _dir: dir,
             common_dir,
             work_tree,
-        })
+            pins: Default::default(),
+        };
+        view.pins = config_scan::scan(snapshot, cwd, guard, &view.env())?;
+        Ok(view)
     }
 
     /// The environment that makes Git use this view.
-    pub(super) fn env(&self) -> Vec<(&'static str, OsString)> {
+    fn env(&self) -> Vec<(&'static str, OsString)> {
         let mut env = vec![
             ("GIT_DIR", self.git_dir.clone().into_os_string()),
             ("GIT_COMMON_DIR", self.common_dir.clone().into_os_string()),
@@ -186,8 +197,11 @@ impl ConfigView {
         env
     }
 
-    pub(super) fn apply(&self, command: &mut Command) {
+    /// A command that reads its configuration from this view.
+    pub fn command(&self, snapshot: &EnvSnapshot, cwd: &Path) -> Result<Command> {
+        let mut command = super::hardened_command(snapshot, cwd, &self.pins)?;
         command.envs(self.env());
+        Ok(command)
     }
 }
 

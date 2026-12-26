@@ -1216,8 +1216,10 @@ filtered by name.
 - **Nested repositories and submodules** inside the workspace are the
   agent's writable data; only the selected repository's registry and
   linkage are protected.
-  Host `status` and worktree `diff` use `--ignore-submodules=dirty`, so Git
-  starts nothing inside them; callers that need a clean tree report what was
+  Host `status` and worktree `diff` use `--ignore-submodules=dirty` and
+  `checkout` uses `--quiet`, so Git starts nothing inside them (see
+  [Host Git and nested repositories](#host-git-and-nested-repositories) for
+  what it still reads); callers that need a clean tree report what was
   not checked and keep such a worktree. Host `stash` is refused when one is
   present. Host merges run without the work tree (see below), and are refused
   when the Git configuration asks for a signature check.
@@ -1229,6 +1231,13 @@ filtered by name.
 - **Host Docker access.** See below.
 
 ### Host Git and nested repositories
+
+Host Git starts no program inside a nested repository: neither another Git nor
+a program that the nested configuration names. `status`, `diff` and `checkout`
+still read some files of a nested repository themselves, in the same process:
+`HEAD`, refs, and `config` for the repository's format. That tells them which
+commit a submodule has checked out. It is reading only, but a Git directory
+that Git can't parse can make such a command fail.
 
 Commits of leftover files and workspace snapshots never run host Git in a
 nested repository. Git only lists paths and stores objects, from a copy of the
@@ -1257,10 +1266,12 @@ after a merge-fix agent follow the same rules (`engine::git::live_commit`).
 awman changes a private copy of the index and replaces the live one under
 Git's own `index.lock`, only if it is still what was read. An entry whose file
 has the size, times and inode that the index records counts as unchanged, as
-in Git. Entries marked skip-worktree or assume-unchanged are left as they are,
-and changes outside a sparse checkout stay out with a warning. Git evaluates the
+in Git, and awman does not open it. Entries marked skip-worktree or
+assume-unchanged are left as they are, and changes outside a sparse checkout stay out with a warning. Git evaluates the
 sparse patterns in a private directory, with an empty work tree and its own
 index and object directory; if that fails, every changed path is left out.
+A `.gitattributes` file that the sparse checkout leaves out still applies: Git
+gets its entry of the index.
 Commits of leftover files build the index from a commit instead, so these marks
 do not apply to them. `git commit` runs
 there, but only with an empty private directory as its work tree
@@ -1498,8 +1509,9 @@ trusted for host transport.
 
 #### Programs named by repository configuration
 
-An agent can write a repository's configuration, so no host Git command starts a
-program that it names. `src/engine/git/host_command.rs` is the only constructor.
+An agent can write a repository's configuration, so host Git commands are built
+to start no program that it names, apart from the remaining window below.
+`src/engine/git/host_command.rs` is the only constructor.
 
 - **Fixed settings** turn off the hooks directory, fsmonitor, signing, automatic
   maintenance, external diff, submodule recursion and the `ext` protocol. Hook
@@ -1518,16 +1530,29 @@ program that it names. `src/engine/git/host_command.rs` is the only constructor.
   is missing. `GIT_NO_LAZY_FETCH` (Git 2.45) prevents it; the overrides cover
   versions that do not know the variable.
 - **Queries that compare content while an agent may run** go through
-  `private_index_observation_command`. On Unix, Git then reads a private
-  configuration file that awman writes. It holds only an allowlist of settings
-  that describe the repository, none of which names a program, so a change of
-  the repository's configuration during the query has no effect. Objects, refs,
-  HEAD and attributes stay the live ones.
+  `PrivateIndex`. On Unix, Git then reads a private configuration file that
+  awman writes (`ConfigView`). It holds only an allowlist of settings that
+  describe the repository, none of which names a program, so a change of the
+  repository's configuration during the query has no effect. Objects, refs, HEAD
+  and attributes stay the live ones.
+- **One view for each operation.** The queries of one operation (a refresh of
+  the TUI's summary, a command result, a commit in a live checkout) share a view
+  and the overrides for the user's global drivers. That is safe because nobody
+  else writes the view. A global `includeIf "onbranch:…"` is followed whether or
+  not it holds, as the branch can change in between. awman assumes that the
+  user's global configuration does not change during an operation. No such result
+  is kept for commands that read the live configuration: each has its own query.
+- **Time limits.** Each of these queries ends after at most 60 seconds: Git
+  waits without end if an ignore file is a FIFO. awman copies an index only if
+  it is a regular file. In a commit of a live checkout, each command may take
+  ten minutes, because the checkout can be large.
 - **Remaining window.** Every other command reads the live configuration after
   the query that named its drivers. A process that rewrites the configuration
   between the two can add a driver the command does not override. This applies
-  to commands that change the repository, to observations not made through that
-  function, and to all commands on Windows.
+  to commands that change the repository (`checkout`, `stash`, `reset`,
+  `worktree add`, and `write-tree` and `commit` at the end of a commit), to
+  observations not made through `PrivateIndex`, and to all commands on Windows,
+  where making a view needs a privilege.
 - **Minimum version.** The overrides need Git 2.31. An older host Git ignores
   them, so awman checks in the same query that they took effect and refuses to
   continue otherwise.

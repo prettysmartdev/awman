@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
 
-use super::file_list::{nul_separated, parents, plain, split_entry, write_copy};
+use super::file_list::{checked, nul_separated, parents, plain, split_entry, write_copy};
 use super::file_list::{FileList, LeftOut, LeftOutKind, Updated};
 use super::nested::{display, summary};
 use super::remote_push::{left_out_warning, publish_error};
@@ -89,6 +89,10 @@ impl GitFrontend for LogSink {}
 pub(super) struct Checkout<'a> {
     engine: &'a GitEngine,
     root: PathBuf,
+    /// The repository's settings, read once. Every command uses this copy,
+    /// except for those that [`Self::command`] makes.
+    #[cfg(unix)]
+    view: host_command::ConfigView,
     git_dir: PathBuf,
     /// The directory of the live index. A linked worktree has its own.
     index_dir: PathBuf,
@@ -134,7 +138,10 @@ impl GitEngine {
             (updated, pending)
         };
         warn_left_out(&updated.left_out, sink);
-        if !checkout.has_changes(commit.empty_merge)? {
+        let [head, merge, stash] =
+            checkout.resolve(["HEAD^{tree}", "MERGE_HEAD", "MERGE_AUTOSTASH"])?;
+        let empty_merge = commit.empty_merge && merge.is_some();
+        if !checkout.has_changes(head.as_deref())? && !empty_merge {
             if updated.changed {
                 pending.commit().map_err(index_error)?;
             }
@@ -142,7 +149,9 @@ impl GitEngine {
             return Ok(CommitResult::Nothing { warned });
         }
         checkout.copy_resolved_files()?;
-        checkout.keep_autostash(sink)?;
+        if let Some(stash) = stash {
+            checkout.keep_autostash(&stash, sink)?;
+        }
         let mut args: Vec<&str> = commit.overrides.iter().map(String::as_str).collect();
         args.extend(commit.args);
         let output = checkout.run(&args)?;
@@ -172,26 +181,17 @@ impl<'a> Checkout<'a> {
             )));
         }
         let root = root.canonicalize().map_err(io)?;
-        let output = host_command::observation_command(&engine.env, &root)?
-            .args(["rev-parse", "--git-dir", "--git-path", "index"])
-            .env_remove("GIT_INDEX_FILE")
-            .output()
-            .map_err(io)?;
-        if !output.status.success() {
-            return Err(EngineError::Git(format!(
-                "git rev-parse failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        let mut lines = output.stdout.split(|byte| *byte == b'\n');
-        // Relative answers are relative to `root`.
-        let mut next = || {
-            let line = lines.next().unwrap_or_default();
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            root.join(path_from_git_bytes(line))
+        let guard = TransportGuard {
+            timeout: TIMEOUT,
+            ..TransportGuard::new(Default::default())
         };
-        let git_dir = next().canonicalize().map_err(io)?;
-        let index = next();
+        #[cfg(unix)]
+        let view = host_command::ConfigView::new(&engine.env, &root, &guard)?;
+        #[cfg(unix)]
+        let (git_dir, index) = (view.git_dir.clone(), view.git_dir.join("index"));
+        #[cfg(not(unix))]
+        let (git_dir, index) = layout(engine, &root, &guard)?;
+        let git_dir = git_dir.canonicalize().map_err(io)?;
         let index_dir = index.parent().unwrap_or(&git_dir);
         let index_dir = index_dir.canonicalize().map_err(io)?;
         let private = tempfile::tempdir().map_err(io)?;
@@ -200,13 +200,12 @@ impl<'a> Checkout<'a> {
         Ok(Self {
             engine,
             root,
+            #[cfg(unix)]
+            view,
             git_dir,
             index_dir,
             private: path,
-            guard: TransportGuard {
-                timeout: TIMEOUT,
-                ..TransportGuard::new(Default::default())
-            },
+            guard,
             _private: private,
         })
     }
@@ -217,13 +216,32 @@ impl<'a> Checkout<'a> {
             agent_index_dir: &self.index_dir,
             index: self.private.join("index"),
             scratch_parent: &self.private,
-            command: Box::new(|guard| self.command(&self.root, guard)),
+            command: Box::new(|guard| self.plumbing(&self.root, guard)),
+            // The user's own files: a large checkout may take its time.
+            listing_timeout: TIMEOUT,
             accept: |_| Ok(()),
         }
     }
 
-    fn command(&self, work_tree: &Path, guard: &TransportGuard) -> Result<Command> {
-        let mut command = host_command::command_guarded(&self.engine.env, &self.root, guard)?;
+    /// A command that reads or stores objects and changes the private index.
+    /// On Unix it reads the settings of [`Self::view`].
+    fn plumbing(&self, work_tree: &Path, guard: &TransportGuard) -> Result<Command> {
+        guard.check()?;
+        #[cfg(unix)]
+        let command = self.view.command(&self.engine.env, &self.root)?;
+        #[cfg(not(unix))]
+        let command = host_command::command_guarded(&self.engine.env, &plain(&self.root), guard)?;
+        Ok(self.placed(command, work_tree))
+    }
+
+    /// A command that may change the repository, with the live configuration.
+    fn command(&self, work_tree: &Path) -> Result<Command> {
+        let root = plain(&self.root);
+        let command = host_command::command_guarded(&self.engine.env, &root, &self.guard)?;
+        Ok(self.placed(command, work_tree))
+    }
+
+    fn placed(&self, mut command: Command, work_tree: &Path) -> Command {
         // The shared part of a split index would go to the live Git directory.
         // The variables take precedence over `core.worktree`.
         command
@@ -231,7 +249,7 @@ impl<'a> Checkout<'a> {
             .env("GIT_DIR", plain(&self.git_dir))
             .env("GIT_WORK_TREE", plain(work_tree))
             .env("GIT_INDEX_FILE", plain(&self.private.join("index")));
-        Ok(command)
+        command
     }
 
     /// The work tree for `git commit`: empty, but for [`Self::copy_resolved_files`].
@@ -265,7 +283,7 @@ impl<'a> Checkout<'a> {
 
     pub(super) fn run_with(&self, args: &[&str], input: &[u8]) -> Result<Output> {
         let tree = self.empty_tree();
-        let mut command = self.command(&tree, &self.guard)?;
+        let mut command = self.command(&tree)?;
         command
             .current_dir(plain(&tree))
             .env("GIT_EDITOR", ":")
@@ -283,6 +301,22 @@ impl<'a> Checkout<'a> {
         let output = self.run(args)?;
         let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         Ok(output.status.success().then_some(text))
+    }
+
+    /// The object that each revision names, if there is one.
+    fn resolve<const N: usize>(&self, revisions: [&str; N]) -> Result<[Option<String>; N]> {
+        let input = revisions.join("\n") + "\n";
+        let args = ["cat-file", "--batch-check=%(objectname)"];
+        let output = self
+            .files()
+            .git(&args, Some(input.as_bytes()), &self.guard)?;
+        let output = String::from_utf8_lossy(&output);
+        // Without an object, the answer is `<revision> missing`.
+        let mut objects = output.lines().map(|line| {
+            let is_object = !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_hexdigit());
+            is_object.then(|| line.to_owned())
+        });
+        Ok(revisions.map(|_| objects.next().flatten()))
     }
 
     /// Update a copy of the index, and lock the live one with it.
@@ -314,19 +348,20 @@ impl<'a> Checkout<'a> {
         }
     }
 
-    fn has_changes(&self, empty_merge: bool) -> Result<bool> {
-        let files = self.files();
-        let tree = files.text(&["write-tree"], &self.guard)?;
-        let head = match self.text(&["rev-parse", "--quiet", "--verify", "HEAD^{tree}"])? {
-            Some(head) => head,
+    /// Whether the index differs from the tree `head`.
+    fn has_changes(&self, head: Option<&str>) -> Result<bool> {
+        // In a partial clone, Git has to know from the live configuration that
+        // blobs may be missing.
+        let tree = checked("write-tree", self.run(&["write-tree"])?)?;
+        let tree = String::from_utf8_lossy(&tree);
+        Ok(match head {
+            Some(head) => tree.trim() != head,
             // No commit yet: the empty tree.
-            None => files.text(&["hash-object", "-t", "tree", "--stdin"], &self.guard)?,
-        };
-        Ok(tree != head || (empty_merge && self.resolve("MERGE_HEAD")?.is_some()))
-    }
-
-    fn resolve(&self, name: &str) -> Result<Option<String>> {
-        self.text(&["rev-parse", "--quiet", "--verify", name])
+            None => {
+                let args = ["hash-object", "-t", "tree", "--stdin"];
+                tree.trim() != self.files().text(&args, &self.guard)?
+            }
+        })
     }
 
     /// `git commit` tells rerere how conflicts were resolved, and rerere reads
@@ -373,18 +408,15 @@ impl<'a> Checkout<'a> {
     /// Git applies the changes that `merge.autoStash` set aside when the merge
     /// is concluded. In the empty work tree they would be lost, so they go to
     /// the stash list, where Git puts them if it can't apply them.
-    fn keep_autostash(&self, sink: &mut dyn GitFrontend) -> Result<()> {
-        let Some(stash) = self.resolve("MERGE_AUTOSTASH")? else {
-            return Ok(());
-        };
-        let store = self.run(&["stash", "store", "-m", "autostash", &stash])?;
+    fn keep_autostash(&self, stash: &str, sink: &mut dyn GitFrontend) -> Result<()> {
+        let store = self.run(&["stash", "store", "-m", "autostash", stash])?;
         if !store.status.success() {
             return Err(EngineError::Git(format!(
                 "git stash store failed: {}",
                 String::from_utf8_lossy(&store.stderr).trim()
             )));
         }
-        let delete = self.run(&["update-ref", "-d", "MERGE_AUTOSTASH", &stash])?;
+        let delete = self.run(&["update-ref", "-d", "MERGE_AUTOSTASH", stash])?;
         if !delete.status.success() {
             return Err(EngineError::Git(format!(
                 "git update-ref failed: {}",
@@ -399,6 +431,31 @@ impl<'a> Checkout<'a> {
         });
         Ok(())
     }
+}
+
+/// The checkout's Git directory and its index. A configuration view, which
+/// knows both, needs links, and those need a privilege on Windows.
+#[cfg(not(unix))]
+fn layout(engine: &GitEngine, root: &Path, guard: &TransportGuard) -> Result<(PathBuf, PathBuf)> {
+    let mut command = host_command::observation_command(&engine.env, &plain(root))?;
+    command
+        .args(["rev-parse", "--git-dir", "--git-path", "index"])
+        .env_remove("GIT_INDEX_FILE");
+    let output = guard.output(&mut command)?;
+    if !output.status.success() {
+        return Err(EngineError::Git(format!(
+            "git rev-parse failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let mut lines = output.stdout.split(|byte| *byte == b'\n');
+    // Relative answers are relative to `root`.
+    let mut next = || {
+        let line = lines.next().unwrap_or_default();
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        root.join(path_from_git_bytes(line))
+    };
+    Ok((next(), next()))
 }
 
 fn warn_left_out(items: &[LeftOut], sink: &mut dyn GitFrontend) {

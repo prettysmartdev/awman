@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::file_list::nul_separated;
 use super::session_worktree::{failed, observe};
 use super::{path_from_git_bytes, GitEngine};
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
@@ -95,10 +96,10 @@ impl GitEngine {
         let untracked = list(&["ls-files", "-z", "--others", "--exclude-standard"])?;
 
         // Git names a repository as one directory, and nothing else so.
-        let mut paths: Vec<String> = records(&untracked)
+        let mut paths: Vec<String> = nul_separated(&untracked)
             .filter_map(|path| path.strip_suffix(b"/").map(display))
             .collect();
-        let mut submodules = records(&tracked)
+        let mut submodules = nul_separated(&tracked)
             .filter(|record| record.starts_with(b"160000 "))
             // `<mode> <object> <stage>\t<path>`
             .filter_map(|record| record.splitn(2, |b| *b == b'\t').nth(1))
@@ -128,10 +129,6 @@ impl GitEngine {
             paths,
         })
     }
-}
-
-fn records(output: &[u8]) -> impl Iterator<Item = &[u8]> {
-    output.split(|b| *b == 0).filter(|r| !r.is_empty())
 }
 
 /// These paths in one line, and only a number for those after the first ten.

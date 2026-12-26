@@ -8,6 +8,7 @@
 //! that data for the user's next `git status`.
 
 use super::*;
+use crate::data::fs::work_tree::FileStat;
 use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,6 +35,8 @@ struct State {
     size: u32,
     flags: u32,
 }
+
+type States = HashMap<Vec<u8>, State>;
 
 /// The repository's settings about what its file system can tell.
 struct Settings {
@@ -70,10 +73,12 @@ impl FileList<'_> {
         guard: &TransportGuard,
     ) -> Result<Updated> {
         let copied = self.copy_index(guard)?;
-        let states = self.states(guard)?;
+        let (tracked, states) = self.states(guard)?;
         let settings = self.settings(guard)?;
+        let stale = stale_entries(&tracked, &states, copied.modified);
+        let sparse_attributes = sparse_attributes(&tracked, &states);
         let mut left_out = Vec::new();
-        let mut paths = self.list(&[], Content::Converted, &mut left_out, guard)?;
+        let mut paths = self.list(tracked, &[], Content::Converted, &mut left_out, guard)?;
         if let Some(only) = only {
             select(only, &mut paths, &mut left_out)?;
         }
@@ -102,6 +107,16 @@ impl FileList<'_> {
             let known = known.as_ref();
             let has_mode = |mode: &str| known.is_some_and(|k| k.value.starts_with(mode));
             let relative = crate::engine::git::path_from_git_bytes(path);
+            // Most files of a checkout are unchanged. Don't even open them.
+            if let Some(state) = state.filter(|state| !state.may_be_stale(copied.modified)) {
+                if let Some(file) = root.stat_file(&relative).map_err(named)? {
+                    if has_mode(mode(file.executable, &settings, has_mode("100755")))
+                        && state.matches(&file, &settings)
+                    {
+                        continue;
+                    }
+                }
+            }
             match root.entry(&relative).map_err(named)? {
                 WorkTreeEntry::File { file, .. } if !settings.symlinks && has_mode("120000") => {
                     let mut target = Vec::new();
@@ -110,21 +125,9 @@ impl FileList<'_> {
                         .map_err(named)?;
                     links.push((path, target));
                 }
-                WorkTreeEntry::File { file, executable } => {
-                    let executable = executable
-                        .filter(|_| settings.file_mode)
-                        .unwrap_or_else(|| has_mode("100755"));
-                    let mode = if executable { "100755" } else { "100644" };
-                    let metadata = file.metadata().map_err(named)?;
-                    let unchanged = has_mode(mode)
-                        && state.is_some_and(|state| {
-                            !state.may_be_stale(copied.modified)
-                                && state.matches(&metadata, &settings)
-                        });
-                    if !unchanged {
-                        let value = mode.to_owned();
-                        files.push(Entry { value, path });
-                    }
+                WorkTreeEntry::File { executable, .. } => {
+                    let value = mode(executable, &settings, has_mode("100755")).to_owned();
+                    files.push(Entry { value, path });
                 }
                 WorkTreeEntry::Link(target) => links.push((path, target)),
                 WorkTreeEntry::Directory { empty } => {
@@ -172,7 +175,7 @@ impl FileList<'_> {
         let mut stored = Vec::new();
         if !files.is_empty() {
             let files: Vec<_> = files.iter().collect();
-            stored = self.convert(&files, &paths, guard)?;
+            stored = self.convert(&files, &paths, &sparse_attributes, guard)?;
         }
         self.store_links(&links, &mut stored, guard)?;
         for entry in nul_separated(&stored) {
@@ -202,7 +205,6 @@ impl FileList<'_> {
         }
         let changed = !removed.is_empty() || !written.is_empty();
         if changed {
-            let stale = self.stale_entries(&states, copied.modified, guard)?;
             let gone: HashSet<&[u8]> = removed.iter().map(|(path, _)| *path).collect();
             for (path, value) in &stale {
                 if !gone.contains(path.as_slice()) {
@@ -210,7 +212,7 @@ impl FileList<'_> {
                     entry.or_insert_with(|| value.clone());
                 }
             }
-            self.apply(&removed, &written, guard)?;
+            self.apply(&removed, &written, &paths, guard)?;
         }
         Ok(Updated {
             left_out,
@@ -286,37 +288,11 @@ impl FileList<'_> {
         git(&["ls-files", "-t", "-z"], b"")
     }
 
-    /// Entries whose file may have changed without other times. Git knows them
-    /// by the time of the index file, which a new file loses. So they have to
-    /// be written without that data, and the next `git status` reads the files.
-    fn stale_entries(
-        &self,
-        states: &HashMap<Vec<u8>, State>,
-        index: Option<SystemTime>,
-        guard: &TransportGuard,
-    ) -> Result<Vec<(Vec<u8>, String)>> {
-        let mut stale = Vec::new();
-        for entry in nul_separated(&self.git(&["ls-files", "--stage", "-z"], None, guard)?) {
-            let (fields, path) = split_entry(entry)?;
-            let Some(value) = fields.strip_suffix(" 0") else {
-                continue;
-            };
-            let is_stale = states.get(path).is_some_and(|state| {
-                !state.skip_worktree
-                    && state.flags & (INTENT_TO_ADD | ASSUME_UNCHANGED) == 0
-                    && index.is_some_and(|index| state.mtime.0 >= time(index).0)
-            });
-            if is_stale && !value.starts_with("160000") {
-                stale.push((path.to_vec(), value.to_owned()));
-            }
-        }
-        Ok(stale)
-    }
-
     fn apply(
         &self,
         removed: &[(&[u8], &Known)],
         written: &BTreeMap<&[u8], String>,
+        paths: &BTreeMap<Vec<u8>, Option<Known>>,
         guard: &TransportGuard,
     ) -> Result<()> {
         let mut input = Vec::new();
@@ -335,7 +311,6 @@ impl FileList<'_> {
             "--index-info",
         ];
         self.git(&args, Some(&input), guard)?;
-        // Git skips a path that it doesn't allow, and still reports success.
         let listed = self.git(&["ls-files", "--stage", "-z"], None, guard)?;
         let mut indexed = HashMap::new();
         for entry in nul_separated(&listed) {
@@ -351,10 +326,10 @@ impl FileList<'_> {
             .map(|(path, _)| *path)
             .find(|path| indexed.contains_key(path));
         match missing.or(kept) {
-            Some(path) => Err(EngineError::Git(format!(
-                "workspace files: Git did not update the index for {}",
-                String::from_utf8_lossy(path)
-            ))),
+            Some(path) => {
+                let in_index = paths.get(path).is_none_or(Option::is_some);
+                Err(refused_path(path, in_index))
+            }
             None => Ok(()),
         }
     }
@@ -393,13 +368,13 @@ impl FileList<'_> {
         Ok(())
     }
 
-    /// The flags and file data of every merged entry.
-    fn states(&self, guard: &TransportGuard) -> Result<HashMap<Vec<u8>, State>> {
+    /// Every entry of the index, and the flags and file data of the merged ones.
+    fn states(&self, guard: &TransportGuard) -> Result<(Tracked, States)> {
         let args = ["ls-files", "-t", "--stage", "--debug", "-z"];
         let output = self.git(&args, None, guard)?;
         let unreadable = || EngineError::Git("unreadable index entry data".into());
         // `<tag> <mode> <object> <stage>\t<path>\0`, and then five lines.
-        let mut states = HashMap::new();
+        let (mut entries, mut states) = (Vec::new(), HashMap::new());
         let mut rest = &output[..];
         while let Some(end) = rest.iter().position(|byte| *byte == 0) {
             let (fields, path) = split_entry(&rest[..end])?;
@@ -413,8 +388,10 @@ impl FileList<'_> {
                 let state = State::parse(data, skip_worktree).ok_or_else(unreadable)?;
                 states.insert(path.to_vec(), state);
             }
+            let (_, fields) = fields.split_once(' ').ok_or_else(unreadable)?;
+            entries.push((path.to_vec(), Known::parse(fields)?));
         }
-        Ok(states)
+        Ok((entries, states))
     }
 
     fn settings(&self, guard: &TransportGuard) -> Result<Settings> {
@@ -440,6 +417,54 @@ impl FileList<'_> {
             }
         }
         Ok(settings)
+    }
+}
+
+/// Entries whose file may have changed without other times. Git knows them
+/// by the time of the index file, which a new file loses. So they have to be
+/// written without that data, and the next `git status` reads the files.
+fn stale_entries(
+    tracked: &[(Vec<u8>, Known)],
+    states: &States,
+    index: Option<SystemTime>,
+) -> Vec<(Vec<u8>, String)> {
+    let is_stale = |path: &Vec<u8>, known: &Known| {
+        known.stage == 0
+            && !known.value.starts_with("160000")
+            && states.get(path).is_some_and(|state| {
+                !state.skip_worktree
+                    && state.flags & (INTENT_TO_ADD | ASSUME_UNCHANGED) == 0
+                    && index.is_some_and(|index| state.mtime.0 >= time(index).0)
+            })
+    };
+    tracked
+        .iter()
+        .filter(|(path, known)| is_stale(path, known))
+        .map(|(path, known)| (path.clone(), known.value.clone()))
+        .collect()
+}
+
+/// The `.gitattributes` files that the sparse checkout leaves out. They still
+/// apply: Git reads them from the index.
+fn sparse_attributes(tracked: &[(Vec<u8>, Known)], states: &States) -> HashMap<Vec<u8>, String> {
+    let is_attributes = |path: &Vec<u8>| {
+        path.strip_suffix(ATTRIBUTES)
+            .is_some_and(|directory| directory.is_empty() || directory.ends_with(b"/"))
+    };
+    tracked
+        .iter()
+        .filter(|(path, known)| is_attributes(path) && known.value.starts_with("100"))
+        .filter(|(path, _)| states.get(path).is_some_and(|state| state.skip_worktree))
+        .map(|(path, known)| (path.clone(), known.value.clone()))
+        .collect()
+}
+
+/// The mode that `git add` gives a file.
+fn mode(executable: Option<bool>, settings: &Settings, was_executable: bool) -> &'static str {
+    let executable = executable.filter(|_| settings.file_mode);
+    match executable.unwrap_or(was_executable) {
+        true => "100755",
+        false => "100644",
     }
 }
 
@@ -516,45 +541,24 @@ impl State {
         }
     }
 
-    fn matches(&self, file: &fs::Metadata, settings: &Settings) -> bool {
+    fn matches(&self, file: &FileStat, settings: &Settings) -> bool {
         let same_time = |recorded: (u32, u32), found: (u32, u32)| {
             recorded.0 == found.0 && (recorded.1 == 0 || recorded.1 == found.1)
         };
+        // Git for Windows records no inode or owner.
+        let same_inode = file.inode.as_ref().is_none_or(|inode| {
+            settings.minimal_stat
+                || (self.inode == inode.number as u32
+                    && self.uid == inode.uid
+                    && self.gid == inode.gid
+                    && (!settings.trust_ctime || same_time(self.ctime, inode.changed)))
+        });
         // An entry without data, and one that Git marked as unsure, has size 0.
         self.size != 0
             && self.flags & INTENT_TO_ADD == 0
-            && self.size == file.len() as u32
-            && file
-                .modified()
-                .is_ok_and(|m| same_time(self.mtime, time(m)))
-            && self.same_inode(file, settings, same_time)
-    }
-
-    #[cfg(unix)]
-    fn same_inode(
-        &self,
-        file: &fs::Metadata,
-        settings: &Settings,
-        same_time: impl Fn((u32, u32), (u32, u32)) -> bool,
-    ) -> bool {
-        use std::os::unix::fs::MetadataExt;
-        settings.minimal_stat
-            || (self.inode == file.ino() as u32
-                && self.uid == file.uid()
-                && self.gid == file.gid()
-                && (!settings.trust_ctime
-                    || same_time(self.ctime, (file.ctime() as u32, file.ctime_nsec() as u32))))
-    }
-
-    /// Git for Windows records no inode or owner.
-    #[cfg(not(unix))]
-    fn same_inode(
-        &self,
-        _: &fs::Metadata,
-        _: &Settings,
-        _: impl Fn((u32, u32), (u32, u32)) -> bool,
-    ) -> bool {
-        true
+            && self.size == file.size as u32
+            && same_time(self.mtime, file.modified)
+            && same_inode
     }
 }
 

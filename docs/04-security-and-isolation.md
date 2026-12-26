@@ -144,7 +144,7 @@ A `checkout_create_branch` setup step is skipped with a warning in a worktree ru
 
 ### Submodules and nested repositories
 
-When awman checks a checkout on your machine for changes, it does not run Git inside submodules or other Git repositories in it, because Git would then use settings stored in that inner repository. So:
+When awman checks a checkout on your machine for changes, it does not run Git inside submodules or other Git repositories in it, because Git would then use settings stored in that inner repository. Git and awman only read which commit is checked out there. So:
 
 - **Status and changed files.** A submodule is listed when it is at another commit. Uncommitted edits inside it are not listed, in the TUI, in prompts or in command results. An untracked repository is listed as one directory.
 - **"Not checked" notice.** Where a clean checkout matters (before a worktree is created, merged, fast-forwarded or published, and when a kept checkout is reported), awman warns for each submodule with files on disk and each untracked repository: `<path>: awman did not check inside this submodule/nested repository`. Look there yourself with `git -C <path> status`.
@@ -169,7 +169,9 @@ An empty submodule directory, as in a new worktree, does not count.
 
 ### Host-side Git
 
-Git commands awman runs on the host (creating worktrees, merging back, committing) never execute repository-supplied code: hooks (including hooks defined in Git configuration), fsmonitor, external diff/merge drivers and content filters are disabled, and so are commit, tag and push signing and automatic maintenance. Commits awman makes on the host are therefore unsigned; sign them yourself afterwards if your branch policy requires it. Git commands an agent runs inside its container use the repository's normal configuration.
+Git commands awman runs on the host (creating worktrees, merging back, committing) are set up not to execute repository-supplied code: hooks (including hooks defined in Git configuration), fsmonitor, external diff/merge drivers and content filters are disabled, and so are commit, tag and push signing and automatic maintenance. Commits awman makes on the host are therefore unsigned; sign them yourself afterwards if your branch policy requires it. Git commands an agent runs inside its container use the repository's normal configuration.
+
+awman reads the repository's Git configuration right before each such command. A change that a running agent makes in that moment is not covered, so let agents finish before you merge or commit through awman. Checks for changes (status and diffs) don't have this limit on macOS and Linux, because they use a private copy of the settings; on Windows they do.
 
 This needs Git 2.31 or newer on the host. awman refuses to run an older Git in a repository and names the version it found; update Git and retry. Worktree sessions need Git 2.36 or newer, and merges Git 2.38 or newer: merging a worktree back, and `merge_refs` of remote sessions. awman also refuses a repository whose Git configuration has a conditional include (`includeIf`) that names something other than a regular file, such as a pipe or device, or more than 64 conditional files. The error says what to change.
 

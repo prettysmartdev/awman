@@ -195,7 +195,12 @@ pub(super) fn scan(
         // The probe reads the configuration that applies in `cwd`. A command
         // such as `worktree add` also reads what applies in a linked
         // worktree, so follow every condition the repository names.
-        if entry.from_repository {
+        //
+        // A view's overrides serve several commands. The agent can check out
+        // another branch between them, so a condition of the user's own
+        // configuration on the branch is followed as well.
+        let on_branch = !view.is_empty() && entry.key.starts_with(b"includeif.onbranch:");
+        if entry.from_repository || on_branch {
             files.follow(entry)?;
             if entry.key == b"extensions.worktreeconfig" {
                 files.follow_worktree_configs()?;

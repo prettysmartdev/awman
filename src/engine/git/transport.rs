@@ -421,7 +421,8 @@ impl TransportGuard {
         }
         let (mut child, job) = spawn_contained(command).map_err(io)?;
         let mut job = Some(job);
-        let end = std::time::Instant::now() + self.remaining_timeout();
+        let start = std::time::Instant::now();
+        let end = start + self.remaining_timeout();
         let stdin = child.stdin.take();
         // Killing the process closes the pipe, which ends the writer too.
         let (status, written) = std::thread::scope(|scope| {
@@ -449,7 +450,7 @@ impl TransportGuard {
                 if let Some(status) = child.try_wait().map_err(io)? {
                     break status;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                host_command::pause(start);
             };
             let written = writer.map_or(Ok(()), |writer| {
                 writer

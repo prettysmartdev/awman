@@ -1012,3 +1012,99 @@ fn a_file_that_becomes_a_repository_during_the_commit_does_no_harm() {
     assert!(warnings[0].contains("a.txt is a Git repository of its own"));
     sandbox.finish();
 }
+
+/// Most commands of a commit share one reading of the configuration. Neither a
+/// later change of it nor another branch makes them start a program.
+#[cfg(unix)]
+#[test]
+fn a_filter_that_is_configured_during_a_commit_does_not_run() {
+    let sandbox =
+        sandbox("engine::live_commits::a_filter_that_is_configured_during_a_commit_does_not_run");
+    let marker = Marker::new(&sandbox);
+    let program = sandbox.root().join("programs/record");
+    let repo = base(&sandbox);
+    repo.write(".gitattributes", "* filter=mark\n");
+    repo.commit("attributes");
+    repo.create_branch("other");
+    // The user's own configuration has the filter on one branch only.
+    let included = sandbox.root().join("included");
+    let filter = format!("[filter \"mark\"]\n\tclean = '{}'\n", program.display());
+    std::fs::write(&included, &filter).unwrap();
+    let include = included.display().to_string();
+    let key = "includeIf.onbranch:other.path";
+    repo.git(&["config", "--global", key, &include]);
+
+    let config = repo.path().join(".git/config");
+    let head = repo.path().join(".git/HEAD");
+    let original = std::fs::read(&config).unwrap();
+    for change in [
+        format!("cat '{include}' >> '{}'", config.display()),
+        format!("echo 'ref: refs/heads/other' > '{}'", head.display()),
+    ] {
+        repo.write("a.txt", format!("edited before: {change}"));
+        let cases = format!("*' --others '*) git \"$@\"; code=$?; {change}; exit $code;;");
+        engine_with_git(&sandbox, &cases)
+            .commit_all(repo.path(), "work")
+            .unwrap();
+        assert_eq!(repo.git(&["branch", "--show-current"]), {
+            if change.contains("HEAD") {
+                "other"
+            } else {
+                "main"
+            }
+        });
+        marker.assert_not_run();
+        assert!(show(&sandbox, &repo, "a.txt").starts_with("edited"));
+        std::fs::write(&config, &original).unwrap();
+    }
+    // Control: plain Git does run it now.
+    repo.write("a.txt", "again");
+    repo.git(&["add", "-A"]);
+    marker.assert_ran_and_reset();
+    sandbox.finish();
+}
+
+/// An index can have an entry that Git itself would never add.
+#[test]
+fn an_entry_for_a_path_that_git_refuses_is_named_with_its_remedy() {
+    let sandbox = sandbox(
+        "engine::live_commits::an_entry_for_a_path_that_git_refuses_is_named_with_its_remedy",
+    );
+    let repo = base(&sandbox);
+    let stored = repo.git(&["rev-parse", "HEAD:a.txt"]);
+    let config = std::fs::read(repo.path().join(".git/config")).unwrap();
+    for (name, refused) in [(".gix/config", ".git/config"), (".gix/gone", ".git/gone")] {
+        let entry = format!("100644,{stored},{name}");
+        // Without the checksum at its end, Git accepts the edited index.
+        repo.git(&[
+            "-c",
+            "index.skipHash=true",
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &entry,
+        ]);
+        let index = repo.path().join(".git/index");
+        let mut bytes = std::fs::read(&index).unwrap();
+        let at = bytes.windows(name.len()).position(|w| w == name.as_bytes());
+        let at = at.unwrap();
+        bytes[at..at + name.len()].copy_from_slice(refused.as_bytes());
+        std::fs::write(&index, bytes).unwrap();
+
+        repo.write("b.txt", refused);
+        let head = repo.head();
+        let error = commit_in(&sandbox, repo.path()).unwrap_err().to_string();
+        assert_eq!(repo.head(), head);
+        let remedy = format!("git rm --cached -f -- '{refused}'");
+        assert!(
+            error.contains(refused) && error.contains(&remedy),
+            "{error}"
+        );
+        repo.git(&["rm", "-q", "--cached", "-f", "--", refused]);
+        commit(&sandbox, &repo);
+        assert_eq!(show(&sandbox, &repo, "b.txt"), refused);
+    }
+    let kept = std::fs::read(repo.path().join(".git/config")).unwrap();
+    assert_eq!(kept, config);
+    sandbox.finish();
+}

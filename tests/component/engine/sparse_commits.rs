@@ -253,3 +253,118 @@ fn the_question_leaves_the_repository_as_it_is() {
     assert!(repo.path().join("out/new").exists());
     sandbox.finish();
 }
+
+/// Git reads a `.gitattributes` file that the sparse checkout leaves out from
+/// the index. Compare with what `git add` stores, in a copy of the index.
+#[test]
+fn attributes_outside_the_sparse_checkout_still_apply() {
+    let sandbox =
+        sandbox("engine::sparse_commits::attributes_outside_the_sparse_checkout_still_apply");
+    let paths = ["in/deep/f", "in/deep/new", "in/deep/more/f", "in/deep/raw"];
+    // For each layout: patterns, `.gitattributes` files that are on disk, and
+    // whether the line endings of `in/deep/f` are converted.
+    let cone = ["--cone", "in/deep"];
+    let layouts: [(&str, &[&str], &str); 3] = [
+        // A cone always has the files of the directories on the way.
+        ("cone", &cone, ".gitattributes in/.gitattributes"),
+        (
+            "no-cone",
+            &["--no-cone", "/in/deep/", "!.gitattributes"],
+            "",
+        ),
+        (
+            "no-cone with one of them",
+            &["--no-cone", "/in/deep/f", "/in/.gitattributes"],
+            "in/.gitattributes",
+        ),
+    ];
+    for (name, set, on_disk) in layouts {
+        for changed_on_disk in [false, true] {
+            if changed_on_disk && on_disk.is_empty() {
+                continue;
+            }
+            let label = format!("{name}, {changed_on_disk}");
+            let repo = &base(&sandbox);
+            repo.write(".gitattributes", "* text=auto\n")
+                .write("in/.gitattributes", "raw -text\n")
+                .write("in/deep/.gitattributes", "*.none text\n")
+                .write("in/deep/f", "f\n")
+                .write("in/deep/more/f", "f\n")
+                .write("in/deep/raw", "f\n")
+                .write("out/f", "f\n");
+            repo.commit("attributes");
+            repo.git(&[&["sparse-checkout", "set"], set].concat());
+            for path in on_disk.split_whitespace() {
+                assert!(repo.path().join(path).is_file(), "{label}: {path}");
+            }
+            let present = repo.path().join(".gitattributes").exists();
+            assert_eq!(present, on_disk.starts_with(".git"), "{label}");
+            if changed_on_disk {
+                // It decides, not the one in the index.
+                repo.write("in/.gitattributes", "f -text\n");
+            }
+            for path in paths {
+                repo.write(path, "one\r\ntwo\r\n");
+            }
+            let copy = sandbox.root().join("index");
+            std::fs::copy(repo.path().join(".git/index"), &copy).unwrap();
+            let with_copy = |args: &[&str]| {
+                sandbox
+                    .command("git")
+                    .args(args)
+                    .env("GIT_INDEX_FILE", &copy)
+                    .current_dir(repo.path())
+                    .run()
+            };
+            with_copy(&["add", "-A"]);
+            let expected = with_copy(&["ls-files", "--stage"]).stdout_text();
+            commit_in(&sandbox, repo.path()).unwrap();
+            assert_eq!(
+                repo.git(&["ls-files", "--stage"]),
+                expected.trim(),
+                "{label}"
+            );
+            let converted = show(&sandbox, repo, "in/deep/f") == "one\ntwo\n";
+            assert_eq!(converted, !changed_on_disk, "{label}");
+            assert_eq!(repo.git(&["ls-files", ".gitattributes"]), ".gitattributes");
+            let done = sandbox.root().join(format!("done {label}"));
+            std::fs::rename(repo.path(), done).unwrap();
+        }
+    }
+    sandbox.finish();
+}
+
+/// In a partial clone, blobs outside the sparse checkout are missing. Git
+/// writes a tree with such an entry all the same.
+#[test]
+fn a_partial_clone_with_a_sparse_checkout_is_committed() {
+    let sandbox =
+        sandbox("engine::sparse_commits::a_partial_clone_with_a_sparse_checkout_is_committed");
+    let origin = base(&sandbox);
+    origin.git(&["config", "uploadpack.allowFilter", "true"]);
+    let clone = sandbox.work().join("clone");
+    let url = format!("file://{}", origin.path().display());
+    let path = clone.display().to_string();
+    let args = [
+        "clone",
+        "-q",
+        "--no-checkout",
+        "--filter=blob:none",
+        &url,
+        &path,
+    ];
+    git(&sandbox, &sandbox.work(), &args);
+    let set = ["sparse-checkout", "set", "--no-cone", "/*", "!/b.txt"];
+    git(&sandbox, &clone, &set);
+    git(&sandbox, &clone, &["checkout", "-q", "main"]);
+    let missing = ["rev-list", "--objects", "--missing=print", "HEAD"];
+    let missing = git(&sandbox, &clone, &missing);
+    assert!(missing.lines().any(|line| line.starts_with('?')));
+
+    std::fs::write(clone.join("a.txt"), "edited").unwrap();
+    std::fs::write(clone.join("new"), "new").unwrap();
+    assert_eq!(commit_in(&sandbox, &clone).unwrap(), Vec::<String>::new());
+    let changed = ["diff-tree", "--no-commit-id", "--name-status", "-r", "HEAD"];
+    assert_eq!(git(&sandbox, &clone, &changed), "M\ta.txt\nA\tnew");
+    sandbox.finish();
+}

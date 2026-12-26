@@ -7,9 +7,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use super::nested::IGNORE_NESTED_EDITS;
+use super::file_list::{nul_separated, split_entry};
+use super::nested::{display, IGNORE_NESTED_EDITS};
 use super::session_worktree::{failed, git_observe_content_ok, git_observe_ok, observe};
-use super::{host_command, GitEngine};
+use super::{host_command, path_from_git_bytes, GitEngine};
 use crate::engine::error::EngineError;
 
 impl GitEngine {
@@ -98,9 +99,10 @@ impl GitEngine {
         ok(&["read-tree", commit])?;
         // A submodule's files are not part of the commit.
         let staged = ok(&["ls-files", "--stage", "-z"])?;
-        for record in records(&staged).filter(|r| r.starts_with("160000 ")) {
-            let path = record.split_once('\t').map_or("", |(_, path)| path);
-            if std::fs::read_dir(dir.join(path)).is_ok_and(|mut d| d.next().is_some()) {
+        for entry in nul_separated(&staged) {
+            let (fields, path) = split_entry(entry)?;
+            if fields.starts_with("160000 ") && !is_vacant(&dir.join(path_from_git_bytes(path))) {
+                let path = display(path);
                 return Ok(Some(format!("it holds files of the submodule {path}")));
             }
         }
@@ -110,11 +112,11 @@ impl GitEngine {
             return Err(failed(&["update-index", "--refresh"], &refreshed));
         }
         let changed = ok(&["diff-files", IGNORE_NESTED_EDITS, "--name-only", "-z"])?;
-        if let Some(path) = records(&changed).next() {
+        if let Some(path) = nul_separated(&changed).next().map(display) {
             return Ok(Some(format!("{path} has uncommitted changes")));
         }
         let untracked = ok(&["ls-files", "--others", "-z"])?;
-        if let Some(path) = records(&untracked).next() {
+        if let Some(path) = nul_separated(&untracked).next().map(display) {
             return Ok(Some(format!("{path} is untracked")));
         }
         Ok(None)
@@ -174,9 +176,12 @@ impl GitEngine {
     }
 }
 
-fn records(output: &[u8]) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
-    output
-        .split(|b| *b == 0)
-        .filter(|r| !r.is_empty())
-        .map(String::from_utf8_lossy)
+/// Whether nothing is at the path of a submodule but an empty directory, or a
+/// file, which Git compares itself. What can't be read is not vacant.
+fn is_vacant(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(error) => matches!(error.kind(), NotFound | NotADirectory),
+    }
 }

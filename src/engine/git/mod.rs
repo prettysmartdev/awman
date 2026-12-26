@@ -40,7 +40,9 @@ pub use checkout_allocation::{
     BranchMode, CheckoutCreateError, CheckoutNameProbe, CreatedCheckout, NameConflict,
     ALLOCATION_RACE_RETRIES,
 };
+use file_list::nul_separated;
 pub use frontend::{GitCommand, GitFrontend};
+use host_command::PrivateIndex;
 use live_commit::{Commit, CommitResult, LogSink};
 use merge::{FastForward, Merge, Merged};
 pub use nested::NestedRepositories;
@@ -80,14 +82,8 @@ fn run_git_logged_observation(
     cwd: &Path,
     sink: &mut dyn GitFrontend,
 ) -> Result<std::process::Output, EngineError> {
-    let command = GitCommand::new(args);
-    let cmd_str = command.display();
-    sink.command_started(&command);
-    let (mut git, _private_index) = host_command::private_index_observation_command(snapshot, cwd)?;
-    let output = git
-        .args(args)
-        .output()
-        .map_err(|e| EngineError::Git(format!("invoke `{cmd_str}`: {e}")))?;
+    sink.command_started(&GitCommand::new(args));
+    let output = PrivateIndex::open(snapshot, cwd)?.output(args)?;
     log_git_output(&output, sink);
     Ok(output)
 }
@@ -532,19 +528,17 @@ impl GitEngine {
             }
             Ok(())
         }
-        let output = host_command::command(&self.env, root)?
-            .args([
-                "-c",
-                "core.fsmonitor=false",
+        let output = host_command::bounded_output(
+            host_command::command(&self.env, root)?.args([
                 "ls-files",
                 "-z",
                 "--cached",
                 "--others",
                 "--exclude-standard",
-            ])
-            .current_dir(root)
-            .output()
-            .map_err(|e| EngineError::Git(e.to_string()))?;
+            ]),
+            host_command::CONTENT_TIMEOUT,
+            "`git ls-files`",
+        )?;
         if !output.status.success() {
             return Err(EngineError::Git(
                 String::from_utf8_lossy(&output.stderr).into(),
@@ -552,11 +546,7 @@ impl GitEngine {
         }
         let mut hash = Sha256::new();
         hash.update(self.head_sha(root)?);
-        let mut paths: Vec<&[u8]> = output
-            .stdout
-            .split(|b| *b == 0)
-            .filter(|p| !p.is_empty())
-            .collect();
+        let mut paths: Vec<&[u8]> = nul_separated(&output.stdout).collect();
         paths.sort_unstable();
         paths.dedup();
         for path in paths {
@@ -571,13 +561,8 @@ impl GitEngine {
     /// `git status --porcelain` lines (one per uncommitted file). A submodule
     /// is listed when it is at another commit, not for edits inside it.
     pub fn uncommitted_files(&self, path: &Path) -> Result<Vec<String>, EngineError> {
-        let (mut command, _private_index) =
-            host_command::private_index_observation_command(&self.env, path)?;
-        let output = command
-            .args(["status", "--porcelain", IGNORE_NESTED_EDITS])
-            .current_dir(path)
-            .output()
-            .map_err(|e| EngineError::Git(format!("invoke `git status --porcelain`: {e}")))?;
+        let args = ["status", "--porcelain", IGNORE_NESTED_EDITS];
+        let output = PrivateIndex::open(&self.env, path)?.output(&args)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(EngineError::Git(format!(
@@ -610,7 +595,7 @@ impl GitEngine {
             "--",
         ];
         args.extend(paths.iter().map(String::as_str));
-        let stdout = run_git_summary(&self.env, &args, root)?;
+        let stdout = query(&PrivateIndex::open(&self.env, root)?, &args)?;
         let mut out = std::collections::HashSet::new();
         let mut records = stdout.split('\0');
         while let Some(record) = records.next() {
@@ -634,30 +619,34 @@ impl GitEngine {
     /// status entry as Added with zero counts, matching the sidebar's former
     /// behavior exactly.
     pub fn diff_summary(&self, root: &Path) -> Result<GitDiffSummary, EngineError> {
-        let porcelain_out = run_git_summary(
-            &self.env,
-            &["status", "--porcelain", IGNORE_NESTED_EDITS],
-            root,
-        )?;
+        // One configuration and index for every query below.
+        let private = PrivateIndex::open(&self.env, root)?;
+        let porcelain_out = query(&private, &["status", "--porcelain", IGNORE_NESTED_EDITS])?;
         let porcelain = parse_porcelain_status(&porcelain_out);
 
         // Empty output means detached HEAD; surface it as None so callers can
         // choose their own presentation fallback.
-        let branch = run_git_summary(&self.env, &["branch", "--show-current"], root)
+        let branch = query(&private, &["branch", "--show-current"])
             .ok()
             .map(|out| out.trim().to_string())
             .filter(|name| !name.is_empty());
 
+        // Without a line above, nothing differs from HEAD either.
+        if porcelain.is_empty() {
+            let mut summary = build_summary(&[], &[], &HashMap::new());
+            summary.branch = branch;
+            return Ok(summary);
+        }
+
         // numstat fails when there are no commits (no HEAD). Fall back to an
         // empty list + "no commits" flag so we still render the file set.
-        let (numstat, has_commits) = match run_git_diff_summary(
-            &self.env,
+        let (numstat, has_commits) = match query(
+            &private,
             &["diff", IGNORE_NESTED_EDITS, "--numstat", "HEAD"],
-            root,
         ) {
             Ok(out) => (parse_numstat(&out), true),
             Err(numstat_error) => {
-                if run_git_summary(&self.env, &["rev-parse", "--verify", "HEAD"], root).is_ok() {
+                if query(&private, &["rev-parse", "--verify", "HEAD"]).is_ok() {
                     return Err(numstat_error);
                 }
                 (Vec::new(), false)
@@ -1254,8 +1243,11 @@ impl GitEngine {
         // exists or (b) exactly one remote has the branch (git auto-creates
         // a tracking branch). Try this first so we don't need a separate
         // remote-branch probe.
+        //
+        // Every `checkout` here has `-q`: without it, Git ends with a list of
+        // the local changes, and starts `git status` in each submodule for it.
         let output = host_command::command(&self.env, path)?
-            .args(["checkout", branch])
+            .args(["checkout", "-q", branch])
             .current_dir(path)
             .output()
             .map_err(|e| EngineError::Git(format!("invoke `git checkout`: {e}")))?;
@@ -1266,7 +1258,7 @@ impl GitEngine {
         // Fall back: branch exists neither locally nor on any remote — create
         // it from the current HEAD.
         let output = host_command::command(&self.env, path)?
-            .args(["checkout", "-b", branch])
+            .args(["checkout", "-q", "-b", branch])
             .current_dir(path)
             .output()
             .map_err(|e| EngineError::Git(format!("invoke `git checkout -b`: {e}")))?;
@@ -2233,11 +2225,11 @@ impl GitEngine {
         branch: &str,
         sink: &mut dyn GitFrontend,
     ) -> Result<&'static str, EngineError> {
-        let output = run_git_logged(&self.env, &["checkout", branch], path, sink)?;
+        let output = run_git_logged(&self.env, &["checkout", "-q", branch], path, sink)?;
         if output.status.success() {
             return Ok("checked-out");
         }
-        let output = run_git_logged(&self.env, &["checkout", "-b", branch], path, sink)?;
+        let output = run_git_logged(&self.env, &["checkout", "-q", "-b", branch], path, sink)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(EngineError::Git(format!(
@@ -2289,7 +2281,12 @@ impl GitEngine {
         sink: &mut dyn GitFrontend,
     ) -> Result<&'static str, EngineError> {
         let target = format!("refs/remotes/origin/{branch}");
-        let output = run_git_logged(&self.env, &["checkout", "-B", branch, &target], repo, sink)?;
+        let output = run_git_logged(
+            &self.env,
+            &["checkout", "-q", "-B", branch, &target],
+            repo,
+            sink,
+        )?;
         if !output.status.success() {
             return Err(EngineError::Git(
                 String::from_utf8_lossy(&output.stderr).trim().into(),
@@ -2385,7 +2382,7 @@ impl GitEngine {
     ) -> Result<(), EngineError> {
         let output = run_git_logged(
             &self.env,
-            &["checkout", "--no-track", "-b", branch, start_point],
+            &["checkout", "-q", "--no-track", "-b", branch, start_point],
             repo,
             sink,
         )?;
@@ -2618,44 +2615,9 @@ pub fn build_summary(
     }
 }
 
-/// Run a git command with explicit args in `root`.
-fn run_git_summary(
-    snapshot: &crate::data::config::env::EnvSnapshot,
-    args: &[&str],
-    root: &Path,
-) -> Result<String, EngineError> {
-    let (mut command, _private_index) =
-        host_command::private_index_observation_command(snapshot, root)?;
-    let output = command
-        .args(args)
-        .current_dir(root)
-        .output()
-        .map_err(|e| EngineError::Git(format!("invoke `git {}`: {e}", args.join(" "))))?;
-    if !output.status.success() {
-        return Err(EngineError::Git(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// `git diff` may refresh index stat data even when optional locks are
-/// disabled. Give this read-only diff a private copy so any Git refresh stays
-/// outside the live repository index.
-fn run_git_diff_summary(
-    snapshot: &crate::data::config::env::EnvSnapshot,
-    args: &[&str],
-    root: &Path,
-) -> Result<String, EngineError> {
-    let (mut command, _private_index) =
-        host_command::private_index_observation_command(snapshot, root)?;
-    let output = command
-        .args(args)
-        .current_dir(root)
-        .output()
-        .map_err(|error| EngineError::Git(format!("invoke `git {}`: {error}", args.join(" "))))?;
+/// The output of one read-only query, which has to succeed.
+fn query(private: &PrivateIndex, args: &[&str]) -> Result<String, EngineError> {
+    let output = private.output(args)?;
     if !output.status.success() {
         return Err(EngineError::Git(format!(
             "git {} failed: {}",

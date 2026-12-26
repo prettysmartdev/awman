@@ -317,3 +317,37 @@ fn unused_worktree_inspection_does_not_refresh_its_index() {
     assert_eq!(snapshot_index(&path), expected);
     sandbox.finish();
 }
+
+/// Reading a FIFO would wait for ever for its other end.
+#[cfg(unix)]
+#[test]
+fn an_index_that_is_no_file_is_an_error_and_never_waited_for() {
+    let sandbox = sandbox(
+        "engine::git_observation::an_index_that_is_no_file_is_an_error_and_never_waited_for",
+    );
+    let repo = repo(&sandbox);
+    let index = index_path(&sandbox, repo.path());
+    std::fs::remove_file(&index).unwrap();
+    sandbox.command("mkfifo").arg(&index).run().assert_success();
+    let (send, results) = std::sync::mpsc::channel();
+    let (git, root) = (engine(&sandbox), repo.path().to_path_buf());
+    std::thread::spawn(move || {
+        let mut sink = awman::data::message::RecordingMessageSink::new();
+        let results = [
+            git.uncommitted_files(&root).err(),
+            git.uncommitted_files_logged(&root, &mut sink).err(),
+            git.uncommitted_paths(&root, &["a".into()]).err(),
+            git.diff_summary(&root).err(),
+            git.command_result(&root, None).err(),
+            git.unpublished_work(&root).err(),
+            git.commit_all_logged(&root, "work", &mut sink).err(),
+        ];
+        let _ = send.send(results.map(|error| error.map(|error| error.to_string())));
+    });
+    let errors = results.recv_timeout(Duration::from_secs(30));
+    for (number, error) in errors.expect("it waits").into_iter().enumerate() {
+        let error = error.unwrap_or_else(|| panic!("{number} succeeded"));
+        assert!(error.contains("not a"), "{number}: {error}");
+    }
+    sandbox.finish();
+}

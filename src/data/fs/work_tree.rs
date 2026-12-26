@@ -3,6 +3,7 @@
 //! Each directory on the way to a file is opened relative to the one before
 //! it, without following links, and kept open. So a directory that is swapped
 //! for a link, before or during the read, never leads out of the work tree.
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io;
 use std::path::{Component, Path};
@@ -23,6 +24,24 @@ pub enum WorkTreeEntry {
     Absent,
 }
 
+/// What a Git index records about a regular file. Times are the lower 32 bits
+/// of the seconds, and the nanoseconds.
+pub struct FileStat {
+    pub size: u64,
+    /// `None` where the platform has no executable bit.
+    pub executable: Option<bool>,
+    pub modified: (u32, u32),
+    /// `None` where Git records none of it.
+    pub inode: Option<InodeStat>,
+}
+
+pub struct InodeStat {
+    pub changed: (u32, u32),
+    pub number: u64,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 pub struct WorkTree(platform::Root);
 
 impl WorkTree {
@@ -31,15 +50,17 @@ impl WorkTree {
     }
 
     pub fn entry(&self, relative: &Path) -> io::Result<WorkTreeEntry> {
-        let names = relative
-            .components()
-            .map(|part| match part {
-                Component::Normal(name) => Ok(name),
-                _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+        let names = names(relative)?;
         let (name, parents) = names.split_last().ok_or(io::ErrorKind::InvalidInput)?;
         platform::entry(&self.0, parents, name)
+    }
+
+    /// The data of a regular file, without opening it where that is possible.
+    /// `None` for everything that [`Self::entry`] calls something else.
+    pub fn stat_file(&self, relative: &Path) -> io::Result<Option<FileStat>> {
+        let names = names(relative)?;
+        let (name, parents) = names.split_last().ok_or(io::ErrorKind::InvalidInput)?;
+        platform::stat_file(&self.0, parents, name)
     }
 
     /// Whether nothing at all is at a path that [`Self::entry`] calls absent:
@@ -58,9 +79,19 @@ impl WorkTree {
     }
 }
 
+fn names(relative: &Path) -> io::Result<Vec<&OsStr>> {
+    relative
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => Ok(name),
+            _ => Err(io::ErrorKind::InvalidInput.into()),
+        })
+        .collect()
+}
+
 #[cfg(unix)]
 mod platform {
-    use super::WorkTreeEntry;
+    use super::{FileStat, InodeStat, WorkTreeEntry};
     use crate::data::fs::safe_tree::platform::{context_root, open_dir_at};
     use nix::errno::Errno;
     use nix::fcntl::{openat, readlinkat, AtFlags, OFlag};
@@ -85,16 +116,49 @@ mod platform {
         name: &OsStr,
     ) -> io::Result<WorkTreeEntry> {
         match open(root, parents, name) {
-            Err(error)
-                if matches!(
-                    error.raw_os_error().map(Errno::from_raw),
-                    Some(Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP)
-                ) =>
-            {
-                Ok(WorkTreeEntry::Absent)
-            }
+            Err(error) if is_absent(&error) => Ok(WorkTreeEntry::Absent),
             result => result,
         }
+    }
+
+    fn is_absent(error: &io::Error) -> bool {
+        matches!(
+            error.raw_os_error().map(Errno::from_raw),
+            Some(Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP)
+        )
+    }
+
+    pub(super) fn stat_file(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+    ) -> io::Result<Option<FileStat>> {
+        let stat = || -> io::Result<_> {
+            let mut dir = None;
+            for parent in parents {
+                dir = Some(open_dir_at(dir.as_ref().unwrap_or(root), parent)?);
+            }
+            let dir = dir.as_ref().unwrap_or(root);
+            Ok(fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)?)
+        };
+        let stat = match stat() {
+            Err(error) if is_absent(&error) => return Ok(None),
+            result => result?,
+        };
+        if SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits()) != SFlag::S_IFREG {
+            return Ok(None);
+        }
+        Ok(Some(FileStat {
+            size: stat.st_size as u64,
+            executable: Some(stat.st_mode & 0o100 != 0),
+            modified: (stat.st_mtime as u32, stat.st_mtime_nsec as u32),
+            inode: Some(InodeStat {
+                changed: (stat.st_ctime as u32, stat.st_ctime_nsec as u32),
+                number: stat.st_ino,
+                uid: stat.st_uid,
+                gid: stat.st_gid,
+            }),
+        }))
     }
 
     /// Each parent has just been a directory.
@@ -156,7 +220,7 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
-    use super::WorkTreeEntry;
+    use super::{FileStat, WorkTreeEntry};
     use crate::data::fs::git_metadata::pinned;
     use std::ffi::OsStr;
     use std::io;
@@ -214,6 +278,28 @@ mod platform {
             Err(error) if is_absent_or_link(&error) => Ok(WorkTreeEntry::Absent),
             Err(error) => Err(error),
         }
+    }
+
+    /// The file has to be opened here, like everything that must be no link.
+    pub(super) fn stat_file(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+    ) -> io::Result<Option<FileStat>> {
+        let WorkTreeEntry::File { file, executable } = entry(root, parents, name)? else {
+            return Ok(None);
+        };
+        let metadata = file.metadata()?;
+        let modified = metadata.modified()?;
+        let modified = modified
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Ok(Some(FileStat {
+            size: metadata.len(),
+            executable,
+            modified: (modified.as_secs() as u32, modified.subsec_nanos()),
+            inode: None,
+        }))
     }
 
     /// Each parent has just been a directory, and there are no special files.
