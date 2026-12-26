@@ -40,7 +40,7 @@ pub use checkout_allocation::{
 };
 pub use frontend::{GitCommand, GitFrontend};
 use live_commit::{Commit, CommitResult, LogSink};
-use merge_config::NO_AUTOSTASH;
+use merge_config::{NO_AUTOSTASH, NO_GPG_SIGN};
 pub use nested::NestedRepositories;
 use nested::IGNORE_NESTED_EDITS;
 pub use protected_layout::plan_layout;
@@ -895,7 +895,7 @@ impl GitEngine {
         worktree_path: &Path,
     ) -> Result<(), EngineError> {
         self.require_merge_without_signature_check(git_root)?;
-        let args = ["merge", NO_AUTOSTASH, "--squash", branch];
+        let args = ["merge", NO_AUTOSTASH, NO_GPG_SIGN, "--squash", branch];
         let output = host_command::command(&self.env, git_root)?
             .args(args)
             .current_dir(git_root)
@@ -1865,7 +1865,15 @@ impl GitEngine {
         self.require_merge_without_signature_check(git_root)?;
         if !squash {
             let message = format!("Merge {branch}");
-            let args = ["merge", NO_AUTOSTASH, "-m", &message, branch];
+            let args = [
+                "merge",
+                NO_AUTOSTASH,
+                NO_GPG_SIGN,
+                "--no-edit",
+                "-m",
+                &message,
+                branch,
+            ];
             let output = run_git_logged(&self.env, &args, git_root, sink)?;
             if !output.status.success() {
                 return Err(merge_failed(
@@ -1878,7 +1886,7 @@ impl GitEngine {
             }
             return Ok(());
         }
-        let args = ["merge", NO_AUTOSTASH, "--squash", branch];
+        let args = ["merge", NO_AUTOSTASH, NO_GPG_SIGN, "--squash", branch];
         let output = run_git_logged(&self.env, &args, git_root, sink)?;
         if !output.status.success() {
             return Err(merge_failed(
@@ -2431,7 +2439,14 @@ impl GitEngine {
         self.require_merge_without_signature_check(repo)?;
         let args = with_overrides(
             identity,
-            &["merge", NO_AUTOSTASH, "--no-ff", "--no-edit", &target],
+            &[
+                "merge",
+                NO_AUTOSTASH,
+                NO_GPG_SIGN,
+                "--no-ff",
+                "--no-edit",
+                &target,
+            ],
         );
         let output = run_git_logged(&self.env, &args, repo, sink)?;
         if output.status.success() {

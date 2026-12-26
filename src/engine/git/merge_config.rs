@@ -10,6 +10,10 @@ use crate::engine::error::EngineError;
 /// The option also overrides `branch.<name>.mergeOptions`.
 pub(super) const NO_AUTOSTASH: &str = "--no-autostash";
 
+/// `branch.<name>.mergeOptions` could ask for a signed merge commit, which
+/// starts the configured signing program. On the command line, this wins.
+pub(super) const NO_GPG_SIGN: &str = "--no-gpg-sign";
+
 impl GitEngine {
     /// Refuse a merge in `repo` when its Git configuration, in any scope, asks
     /// for signature checks: Git would run the configured signature program on

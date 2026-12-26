@@ -1519,9 +1519,10 @@ failed secondary publication is reported for that repository with a warning,
 and does not fail the run or stop the primary's automatic merge or publishing.
 If a branch was pushed and a later step for the same repository fails, the
 summary still says the branch was published, and work added to a checkout after
-its publication (new commits or uncommitted changes) is reported as such. Uncommitted edits
-inside a submodule do not stop a publication; awman warns that it did not check
-there.
+its publication (new commits or uncommitted changes) is reported as such. awman's own
+check before a publication does not look inside a submodule and warns that it
+did not check there. The publication step in the container still uses plain
+`git status`, so uncommitted edits inside a submodule can stop it there.
 
 Secondary publication is never added to automatic publishing: primary push,
 pull-request and CI repair behavior cannot publish a secondary repository on

@@ -607,6 +607,7 @@ impl GitEngine {
                 &[
                     "merge",
                     NO_AUTOSTASH,
+                    super::merge_config::NO_GPG_SIGN,
                     "--ff-only",
                     "--no-edit",
                     target.as_str(),

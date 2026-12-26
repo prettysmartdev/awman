@@ -303,8 +303,26 @@ fn an_unused_worktree_with_a_populated_submodule_is_kept_and_named() {
         RepoBuilder::at(&s, root.join("sub")).file("f", "f").init();
     };
     sub(&web_root);
-    git.commit_all_logged(&web_root, "record sub", &mut Sink::default())
-        .unwrap();
+    // awman's own commit leaves a nested repository out, so Git records it.
+    for args in [
+        &["add", "sub"][..],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@awman.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "record sub",
+        ],
+    ] {
+        s.command("git")
+            .args(args)
+            .current_dir(&web_root)
+            .run()
+            .assert_success();
+    }
     let mut set = ProjectWorktreePlan::new(
         Arc::clone(&git),
         &f.pin,

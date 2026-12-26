@@ -1669,8 +1669,21 @@ async fn a_fast_forwarded_worktree_names_the_submodule_that_was_not_checked() {
     };
     let api = root(&f, 0);
     RepoBuilder::at(&s, api.join("sub")).file("f", "f").init();
-    git.commit_all_logged(&api, "record sub", &mut sink)
-        .unwrap();
+    // awman's own commit leaves a nested repository out, so Git records it.
+    run(&api, &["add", "sub"]);
+    run(
+        &api,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@awman.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "record sub",
+        ],
+    );
     let mine = s.work().join("mine");
     git.create_worktree_logged(&api, &mine, "topic", &mut sink)
         .unwrap();
