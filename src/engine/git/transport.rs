@@ -1,6 +1,6 @@
 //! One host transport path for push sessions and pulled leases.
 use std::collections::BTreeMap;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -381,6 +381,9 @@ impl HostGitTransport {
     }
 }
 
+/// Writes the stdin of a local Git process.
+pub(super) type StdinWriter<'a> = &'a mut (dyn FnMut(&mut dyn Write) -> std::io::Result<()> + Send);
+
 #[derive(Clone)]
 pub struct TransportGuard {
     pub cancel: CancellationToken,
@@ -395,12 +398,20 @@ impl TransportGuard {
     /// Local Git and config probes share cancellation and the attempt budget.
     /// Capture to files so a full pipe cannot prevent process termination.
     pub(super) fn output(&self, command: &mut Command) -> Result<Output> {
+        self.output_with_input(command, None)
+    }
+    /// As [`Self::output`], while `input` writes the process's stdin.
+    pub(super) fn output_with_input(
+        &self,
+        command: &mut Command,
+        input: Option<StdinWriter<'_>>,
+    ) -> Result<Output> {
         self.check()?;
         let io = |e| EngineError::Git(format!("local Git process: {e}"));
         let mut stdout = tempfile::tempfile().map_err(io)?;
         let mut stderr = tempfile::tempfile().map_err(io)?;
         command
-            .stdin(Stdio::null())
+            .stdin(input.as_ref().map_or_else(Stdio::null, |_| Stdio::piped()))
             .stdout(stdout.try_clone().map_err(io)?)
             .stderr(stderr.try_clone().map_err(io)?);
         #[cfg(unix)]
@@ -411,26 +422,48 @@ impl TransportGuard {
         let (mut child, job) = spawn_contained(command).map_err(io)?;
         let mut job = Some(job);
         let end = std::time::Instant::now() + self.remaining_timeout();
-        let status = loop {
-            if self.check().is_err() || std::time::Instant::now() >= end {
-                #[cfg(unix)]
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(child.id() as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-                let _ = child.kill();
-                drop(job.take());
-                let _ = child.wait();
-                #[cfg(target_os = "linux")]
-                wait_for_killed_group(child.id()).map_err(io)?;
-                self.check()?;
-                return Err(EngineError::GitLocalTimeout);
+        let stdin = child.stdin.take();
+        // Killing the process closes the pipe, which ends the writer too.
+        let (status, written) = std::thread::scope(|scope| {
+            let writer = input.zip(stdin).map(|(input, stdin)| {
+                scope.spawn(move || {
+                    let mut stdin = std::io::BufWriter::new(stdin);
+                    input(&mut stdin).and_then(|_| stdin.flush())
+                })
+            });
+            let status = loop {
+                if self.check().is_err() || std::time::Instant::now() >= end {
+                    #[cfg(unix)]
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(child.id() as i32),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                    let _ = child.kill();
+                    drop(job.take());
+                    let _ = child.wait();
+                    #[cfg(target_os = "linux")]
+                    wait_for_killed_group(child.id()).map_err(io)?;
+                    self.check()?;
+                    return Err(EngineError::GitLocalTimeout);
+                }
+                if let Some(status) = child.try_wait().map_err(io)? {
+                    break status;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let written = writer.map_or(Ok(()), |writer| {
+                writer
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("the input writer panicked")))
+            });
+            Ok::<_, EngineError>((status, written))
+        })?;
+        // A process that stopped reading reports why through its own status.
+        if let Err(error) = written {
+            if status.success() || error.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(io(error));
             }
-            if let Some(status) = child.try_wait().map_err(io)? {
-                break status;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        }
         drop(job);
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -563,11 +596,22 @@ impl GitEngine {
         sink: &mut dyn GitFrontend,
         guard: &TransportGuard,
     ) -> Result<BTreeMap<String, String>> {
+        self.ls_remote_matching(url, &["--heads", "--tags"], &[], transport, sink, guard)
+    }
+    pub(super) fn ls_remote_matching(
+        &self,
+        url: &str,
+        options: &[&str],
+        patterns: &[&str],
+        transport: &HostGitTransport,
+        sink: &mut dyn GitFrontend,
+        guard: &TransportGuard,
+    ) -> Result<BTreeMap<String, String>> {
         transport.check_url(url)?;
         let scratch = tempfile::tempdir().map_err(|e| EngineError::Git(e.to_string()))?;
         let output = transport.run(
             transport.command_guarded(self.env(), scratch.path(), "origin", guard)?,
-            &["ls-remote", "--heads", "--tags", "--", url],
+            &[&["ls-remote"], options, &["--", url], patterns].concat(),
             GitTransportOp::LsRemote,
             &SafeRemote::from_url(url),
             sink,
