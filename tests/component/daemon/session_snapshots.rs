@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -563,8 +563,8 @@ async fn storing_uses_the_sessions_credentials_and_tries_again() {
     let http = FakeGitHttp::builder(&world.host.s, &world.host.s.root().join("remotes"))
         .basic_auth("alice", TOKEN)
         .fault(move |request| {
-            let push = request.service() == Some("git-receive-pack");
-            (push && !once.swap(true, Ordering::SeqCst)).then_some(GitHttpFault::DropBeforeResponse)
+            (request.is_push_rpc() && !once.swap(true, Ordering::SeqCst))
+                .then_some(GitHttpFault::ApplyThenDrop)
         })
         .start();
     let auth = git_auth(TOKEN);
@@ -648,5 +648,223 @@ async fn an_owner_that_lost_its_epoch_stores_nothing_more() {
     let changed = [&one.1["changed"], &two.1["changed"]];
     assert!(changed.contains(&&json!(true)) && changed.contains(&&json!(false)));
     drop(session);
+    world.finish().await;
+}
+
+impl World {
+    /// A command's work, pushed by somebody: `change` in a clone of its own.
+    fn push(&self, change: impl FnOnce(&Path)) -> String {
+        let dir = tempfile::tempdir_in(self.host.s.root()).unwrap();
+        let url = self.remote_dir();
+        self.git(dir.path(), &["clone", "-q", url.to_str().unwrap(), "."]);
+        let start = match self.remote(&["branch", "--list", "work/42"]).is_empty() {
+            true => "HEAD",
+            false => "origin/work/42",
+        };
+        self.git(dir.path(), &["checkout", "-q", "-B", "work/42", start]);
+        change(dir.path());
+        self.git(dir.path(), &["add", "-A"]);
+        self.git(dir.path(), &["commit", "-q", "-m", "pushed"]);
+        self.git(dir.path(), &["push", "-q", "origin", "work/42"]);
+        self.git(dir.path(), &["rev-parse", "HEAD"])
+    }
+
+    /// The ref that awman makes for a commit of its own.
+    fn note_own(&self, epoch: u64, number: u64, commit: &str) {
+        let id = SnapshotId::new(SnapshotKey::new("thread-42"), epoch, number, commit).unwrap();
+        self.remote(&["update-ref", &id.ref_name(), commit]);
+    }
+
+    async fn from(&self, id: &str) -> Session<'_> {
+        let snapshots = json!({"key": "thread-42", "from": id});
+        self.ready(json!({"snapshots": snapshots})).await
+    }
+}
+
+impl Session<'_> {
+    fn read(&self, file: &str) -> Option<String> {
+        std::fs::read_to_string(self.clone.join(file)).ok()
+    }
+
+    fn head(&self) -> String {
+        self.world.git(&self.clone, &["rev-parse", "HEAD"])
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_starts_with_the_files_of_a_snapshot() {
+    let mut world =
+        World::start("daemon::session_snapshots::a_session_starts_with_the_files_of_a_snapshot")
+            .await;
+    let session = world.ready(json!({})).await;
+    session.write("committed.txt", "1");
+    world.git(&session.clone, &["add", "committed.txt"]);
+    world.git(&session.clone, &["commit", "-q", "-m", "the agent's"]);
+    session.write("new.txt", "new");
+    std::fs::remove_file(session.clone.join("a")).unwrap();
+    let id = session.take(3, true).await;
+
+    let next = world.from(&id).await;
+    assert_eq!(next.head(), session.head());
+    let branch = world.git(&next.clone, &["branch", "--show-current"]);
+    assert_eq!(branch, "work/42");
+    assert_eq!(
+        (next.read("new.txt"), next.read("a")),
+        (Some("new".into()), None)
+    );
+    // It knows the snapshot, whose epoch counts for it as well.
+    assert_eq!(next.get(&id, 0).await.1["state"], "stored");
+    let refused = next.refused(json!({"lease_epoch": 2})).await;
+    assert_eq!(refused, (409, "lease_lost".into()));
+    assert_eq!(next.take(3, false).await, id);
+    next.write("new.txt", "newer");
+    let second = next.take(3, true).await;
+    assert_eq!(second.parse::<SnapshotId>().unwrap().number(), 2);
+    // Numbers go on from the newest one, not from the one it started with.
+    let again = world.from(&id).await;
+    again.write("new.txt", "other");
+    let third = again.take(3, true).await;
+    assert_eq!(third.parse::<SnapshotId>().unwrap().number(), 3);
+
+    // With another key it is only read.
+    let fork = json!({"snapshots": {"key": "fork", "from": id}, "branch": "fork"});
+    let fork = world.ready(fork).await;
+    assert_eq!(fork.read("new.txt"), Some("new".into()));
+    assert_eq!(fork.get(&id, 0).await.0, 404);
+    let own = fork.take(1, true).await;
+    assert_eq!(own.parse::<SnapshotId>().unwrap().number(), 1);
+
+    // What is gone stops the setup, and nothing else is started instead.
+    let name = id.parse::<SnapshotId>().unwrap().ref_name();
+    world.remote(&["update-ref", "-d", &name]);
+    let body = json!({"snapshots": {"key": "thread-42", "from": id}});
+    let failed = world.session(body).await;
+    assert_eq!(failed["setup_status"], "failed", "{failed}");
+    assert_eq!(failed["setup_error"]["code"], "snapshot_not_found");
+    assert_eq!(failed["setup_error"]["stage"], "snapshot");
+    let workdir = Path::new(failed["workdir"].as_str().unwrap());
+    assert!(!workdir.exists(), "the clone was left behind");
+    drop((session, next, again, fork));
+    world.restart().await;
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_branch_is_merged_unless_awman_pushed_it() {
+    let world =
+        World::start("daemon::session_snapshots::a_moved_branch_is_merged_unless_awman_pushed_it")
+            .await;
+    let write = |file: &'static str, text: &'static str| {
+        move |dir: &Path| std::fs::write(dir.join(file), text).unwrap()
+    };
+    let session = world.ready(json!({})).await;
+    session.write("a", "mine");
+    session.write("new.txt", "new");
+    let id = session.take(1, true).await;
+
+    // Not on the remote yet, but awman noted what it pushed there.
+    let own = world.push(|dir| {
+        std::fs::write(dir.join("a"), "newest").unwrap();
+    });
+    world.note_own(1, 2, &own);
+    world.remote(&["update-ref", "-d", "refs/heads/work/42"]);
+    let next = world.from(&id).await;
+    assert_eq!(
+        (next.head(), next.read("a")),
+        (own.clone(), Some("newest".into()))
+    );
+    // It was deleted since, so it doesn't come back.
+    assert_eq!(next.read("new.txt"), None);
+    assert_eq!(
+        next.take(1, true)
+            .await
+            .parse::<SnapshotId>()
+            .unwrap()
+            .number(),
+        3
+    );
+
+    // The same with the branch, also if somebody else has pushed on top.
+    world.remote(&["update-ref", "refs/heads/work/42", &own]);
+    let theirs = world.push(write("theirs.txt", "theirs"));
+    let next = world.from(&id).await;
+    assert_eq!(
+        (next.head(), next.read("a")),
+        (theirs, Some("newest".into()))
+    );
+    assert_eq!(next.read("new.txt"), None);
+
+    // Only somebody else pushed: both changes are there, theirs committed.
+    for (epoch, number) in [(1, 2), (1, 3)] {
+        for name in world.stored() {
+            let known: SnapshotId = name.parse().unwrap();
+            if (known.epoch(), known.number()) == (epoch, number) {
+                world.remote(&["update-ref", "-d", &known.ref_name()]);
+            }
+        }
+    }
+    world.remote(&["update-ref", "-d", "refs/heads/work/42"]);
+    let theirs = world.push(write("theirs.txt", "theirs"));
+    let next = world.from(&id).await;
+    assert_eq!(next.head(), theirs);
+    let files = ["a", "new.txt", "theirs.txt"].map(|file| next.read(file).unwrap());
+    assert_eq!(files, ["mine", "new", "theirs"]);
+    assert_ne!(next.take(1, true).await, id);
+
+    // A conflict: exactly the snapshot, on the agent's own commit.
+    world.push(write("a", "theirs"));
+    let next = world.from(&id).await;
+    assert_eq!(next.head(), session.head());
+    assert_eq!(
+        (next.read("a"), next.read("theirs.txt")),
+        (Some("mine".into()), None)
+    );
+    assert_eq!(next.take(1, false).await, id);
+    drop((session, next));
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_while_a_snapshot_is_put_back_leaves_no_ready_session() {
+    let mut world = World::start(
+        "daemon::session_snapshots::a_restart_while_a_snapshot_is_put_back_leaves_no_ready_session",
+    )
+    .await;
+    let session = world.ready(json!({})).await;
+    session.write("new.txt", "new");
+    let id = session.take(1, true).await;
+    drop(session);
+    // The clone gets through, and the fetch of the snapshot doesn't.
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let seen = fetches.clone();
+    let http = FakeGitHttp::builder(&world.host.s, &world.host.s.root().join("remotes"))
+        .fault(move |request| {
+            let fetch = request.path.ends_with("/git-upload-pack");
+            // One for the refs and one for the objects of each.
+            (fetch && seen.fetch_add(1, Ordering::SeqCst) >= 2)
+                .then_some(GitHttpFault::StallBeforeResponse)
+        })
+        .start();
+    let body = json!({"session_type": "remote", "branch": "work/42",
+        "repo_url": http.url("origin.git"), "snapshots": {"key": "thread-42", "from": id}});
+    let (status, created) = world.ask("POST", SESSIONS, Some(body)).await;
+    assert_eq!(status, 201, "{created}");
+    let path = format!("{SESSIONS}/{}", created["id"].as_str().unwrap());
+    wait_for_async("the fetch stalls", Duration::from_secs(20), || async {
+        (fetches.load(Ordering::SeqCst) > 2).then_some(())
+    })
+    .await;
+    world.restart().await;
+    let (_, after) = world.ask("GET", &path, None).await;
+    assert_ne!(after["setup_status"], "ready", "{after}");
+    let (status, _) = world
+        .ask(
+            "POST",
+            &format!("{path}/snapshots"),
+            Some(json!({"lease_epoch": 1})),
+        )
+        .await;
+    assert_ne!(status, 200);
+    drop(http);
     world.finish().await;
 }

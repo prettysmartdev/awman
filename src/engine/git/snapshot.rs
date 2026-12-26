@@ -27,6 +27,8 @@ type Result<T> = std::result::Result<T, EngineError>;
 /// and no filter, whatever the repository's own attributes ask for.
 const RAW_CONTENT: &str = "* -text -filter -ident !working-tree-encoding\n";
 
+const SNAPSHOT_MESSAGE: &str = "awman workspace snapshot";
+
 /// A command line has a limit, and so may a server.
 const MAX_REFS_PER_PUSH: usize = 150;
 
@@ -71,6 +73,14 @@ pub trait SnapshotMethod: Send + Sync {
         sink: &mut dyn GitFrontend,
         guard: &TransportGuard,
     ) -> Result<()>;
+
+    /// Every snapshot of `key`, and every commit that awman noted as pushed.
+    fn list(
+        &self,
+        key: &SnapshotKey,
+        sink: &mut dyn GitFrontend,
+        guard: &TransportGuard,
+    ) -> Result<Vec<SnapshotId>>;
 
     /// Remove the snapshots of `key` that [`SnapshotId::may_remove`] allows,
     /// and say which are gone. A `keep` that is not stored is
@@ -159,6 +169,17 @@ impl SnapshotMethod for GitRefs {
         Ok(())
     }
 
+    fn list(
+        &self,
+        key: &SnapshotKey,
+        sink: &mut dyn GitFrontend,
+        guard: &TransportGuard,
+    ) -> Result<Vec<SnapshotId>> {
+        let refs = self.refs_of(key, sink, guard)?;
+        let ids = refs.keys().filter_map(|name| SnapshotId::from_ref(name));
+        Ok(ids.filter(|id| id.key() == key).collect())
+    }
+
     fn remove_older(
         &self,
         key: &SnapshotKey,
@@ -167,18 +188,7 @@ impl SnapshotMethod for GitRefs {
         sink: &mut dyn GitFrontend,
         guard: &TransportGuard,
     ) -> Result<SnapshotRemoval> {
-        let list = |sink: &mut dyn GitFrontend| {
-            let refs = self.engine.ls_remote_matching(
-                &self.url,
-                &["--refs"],
-                &[&key.ref_pattern()],
-                &self.transport,
-                sink,
-                guard,
-            )?;
-            self.answered(refs, GitTransportOp::LsRemote, guard)
-        };
-        let refs = list(sink)?;
+        let refs = self.refs_of(key, sink, guard)?;
         if let Some(keep) = keep {
             if refs.get(&keep.ref_name()).map(String::as_str) != Some(keep.commit()) {
                 return Err(not_found(keep));
@@ -255,7 +265,7 @@ impl SnapshotMethod for GitRefs {
         }
         guard.check()?;
         // A remote may also keep a ref without saying so.
-        let left = list(sink)?;
+        let left = self.refs_of(key, sink, guard)?;
         let (failed, removed): (Vec<_>, Vec<_>) = old
             .into_iter()
             .partition(|id| left.contains_key(&id.ref_name()));
@@ -267,6 +277,24 @@ impl SnapshotMethod for GitRefs {
 }
 
 impl GitRefs {
+    /// All refs that `ls-remote` lists for the key, also ones that only look so.
+    fn refs_of(
+        &self,
+        key: &SnapshotKey,
+        sink: &mut dyn GitFrontend,
+        guard: &TransportGuard,
+    ) -> Result<BTreeMap<String, String>> {
+        let refs = self.engine.ls_remote_matching(
+            &self.url,
+            &["--refs"],
+            &[&key.ref_pattern()],
+            &self.transport,
+            sink,
+            guard,
+        )?;
+        self.answered(refs, GitTransportOp::LsRemote, guard)
+    }
+
     /// What Git ended with, for a clean-up. Not every refusal has a class of its
     /// own: a missing repository over SSH, or a server that isn't Git, is only
     /// a failed Git process. Running out of time is no refusal.
@@ -304,9 +332,8 @@ impl RemotePushGit {
     /// out files: [`EngineError::SnapshotIncomplete`].
     ///
     /// The caller has to keep to this:
-    /// - Record each snapshot taken, stored or not, and pass the last one as
-    ///   `previous`. Without it, the numbers of an epoch in use start again at
-    ///   1, and removing what is older than a kept one could remove a newer.
+    /// - `number` is higher than any that `epoch` has had. Otherwise removing
+    ///   what is older than a kept one could remove a newer.
     /// - After a failed store, store again from this same private directory.
     ///   Taking again gives `None` as long as nothing changes.
     /// - Use a private directory of its own for each snapshot.
@@ -348,7 +375,7 @@ impl RemotePushGit {
                 "-p",
                 &head,
                 "-m",
-                "awman workspace snapshot",
+                SNAPSHOT_MESSAGE,
             ],
             guard,
         )?;
@@ -357,35 +384,85 @@ impl RemotePushGit {
         Ok(Some(WorkspaceSnapshot { id, tree, head }))
     }
 
-    /// Put a fetched snapshot into the clone: its files in the work tree, the
-    /// agent's commit as `HEAD` of the checked-out branch, and the difference
-    /// as changes that are not staged. Only another commit of a submodule is a
-    /// staged change, because nothing else can hold it. Files that Git doesn't know are left.
-    ///
-    /// No agent may be running in the clone: this writes the work tree by path,
-    /// and would follow a directory that is swapped for a link.
+    /// Put a fetched snapshot into the clone, with the agent's commit as `HEAD`.
     pub fn restore_snapshot(
         &mut self,
         id: &SnapshotId,
         guard: &TransportGuard,
     ) -> Result<WorkspaceSnapshot> {
-        self.prepare_snapshot_metadata()?;
+        let snapshot = self.read_snapshot(id, guard)?;
+        self.put_into_clone(&snapshot.tree, &snapshot.head, guard)?;
+        Ok(snapshot)
+    }
+
+    /// What a fetched snapshot holds.
+    pub fn read_snapshot(
+        &self,
+        id: &SnapshotId,
+        guard: &TransportGuard,
+    ) -> Result<WorkspaceSnapshot> {
         let resolve = |suffix: &str| {
             self.resolve_object(&format!("{}{suffix}", id.commit()), guard)?
                 .ok_or_else(|| not_found(id))
         };
-        let (tree, head) = (resolve("^{tree}")?, resolve("^1")?);
+        Ok(WorkspaceSnapshot {
+            id: id.clone(),
+            tree: resolve("^{tree}")?,
+            head: resolve("^1")?,
+        })
+    }
+
+    /// Whether a fetched commit is a snapshot, and not one that was pushed.
+    pub fn is_snapshot_commit(&self, commit: &str, guard: &TransportGuard) -> Result<bool> {
+        let args = ["log", "-1", "--format=%ae%n%B", commit, "--"];
+        let author = format!("{FALLBACK_COMMIT_EMAIL}\n{SNAPSHOT_MESSAGE}");
+        Ok(self.snapshot_text(&args, guard)? == author)
+    }
+
+    /// The commit of a branch that the clone fetched from its origin.
+    pub fn fetched_branch(&self, branch: &str, guard: &TransportGuard) -> Result<Option<String>> {
+        self.resolve_object(&format!("refs/remotes/origin/{branch}^{{commit}}"), guard)
+    }
+
+    /// `false` also if `commit` isn't here.
+    pub fn is_ancestor(&self, commit: &str, of: &str, guard: &TransportGuard) -> Result<bool> {
+        let args = ["merge-base", "--is-ancestor", commit, of];
+        Ok(self.snapshot_output(&args, None, guard)?.status.success())
+    }
+
+    /// The tree with the snapshot's changes to its own `HEAD` applied to `tip`.
+    /// `None` if they are in conflict, or if this Git can't tell (before 2.40).
+    pub fn merge_onto(
+        &self,
+        snapshot: &WorkspaceSnapshot,
+        tip: &str,
+        guard: &TransportGuard,
+    ) -> Result<Option<String>> {
+        self.prepare_snapshot_metadata()?;
+        let base = format!("--merge-base={}", snapshot.head);
+        let commit = snapshot.id.commit();
+        let args = ["merge-tree", "--write-tree", &base, tip, commit];
+        let output = self.snapshot_output(&args, None, guard)?;
+        let tree = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok(output.status.success().then_some(tree))
+    }
+
+    /// Make the clone hold the files of `tree`: `head` becomes `HEAD` of the
+    /// checked-out branch, and the difference stays
+    /// as changes that are not staged. Only another commit of a submodule is a
+    /// staged change, because nothing else can hold it. Files that Git doesn't know are left.
+    ///
+    /// No agent may be running in the clone: this writes the work tree by path,
+    /// and would follow a directory that is swapped for a link.
+    pub fn put_into_clone(&mut self, tree: &str, head: &str, guard: &TransportGuard) -> Result<()> {
+        self.prepare_snapshot_metadata()?;
         // The first index lets Git remove what the snapshot no longer has.
         self.snapshot_git(&["read-tree", "HEAD"], None, guard)?;
-        self.snapshot_git(&["read-tree", "--reset", "-u", id.commit()], None, guard)?;
-        self.snapshot_git(&["reset", "--quiet", "--mixed", &head], None, guard)?;
+        self.snapshot_git(&["read-tree", "--reset", "-u", tree], None, guard)?;
+        self.snapshot_git(&["reset", "--quiet", "--mixed", head], None, guard)?;
         // A file added despite an ignore rule would vanish from Git's view,
         // and from the next snapshot. Keep it known, but not staged.
-        let kept = self.snapshot_git(
-            &["ls-tree", "-r", "-z", "--name-only", id.commit()],
-            None,
-            guard,
-        )?;
+        let kept = self.snapshot_git(&["ls-tree", "-r", "-z", "--name-only", tree], None, guard)?;
         let ignored = self.snapshot_git(
             &[
                 "ls-files",
@@ -427,7 +504,7 @@ impl RemotePushGit {
                 .map(<[u8]>::to_vec)
                 .collect())
         };
-        let (kept, committed) = (of_submodules(id.commit())?, of_submodules(&head)?);
+        let (kept, committed) = (of_submodules(tree)?, of_submodules(head)?);
         let mut moved = kept.difference(&committed).cloned().collect::<Vec<_>>();
         if !moved.is_empty() {
             moved.push(Vec::new());
@@ -435,12 +512,7 @@ impl RemotePushGit {
             let args = ["update-index", "-z", "--index-info"];
             self.snapshot_git(&args, Some(&entries), guard)?;
         }
-        self.save_commit()?;
-        Ok(WorkspaceSnapshot {
-            id: id.clone(),
-            tree,
-            head,
-        })
+        self.save_commit()
     }
 
     /// Make the private index hold the work tree as it is now. The agent may
