@@ -1516,6 +1516,7 @@ the obsolete entries are dropped the next time awman writes the global config.
 | `daemon.features.squad.envPersistence` | enum `keychain\|none` | `"keychain"` | global | no | yes | `AWMAN_DAEMON_FEATURES_SQUAD_ENV_PERSISTENCE` | Where the squad daemon persists pushed task environment. |
 | `daemon.features.worker.enabled` | bool | `false` | global | no | yes | `AWMAN_DAEMON_FEATURES_WORKER_ENABLED` | Run the worker feature. |
 | `daemon.features.worker.maxConcurrentJobs` | int ≥ 1 | `2` | global | no | yes | `AWMAN_DAEMON_FEATURES_WORKER_MAX_CONCURRENT_JOBS` | Worker jobs at once. |
+| `daemon.features.worker.snapshotMethod` | enum `git-refs` | `"git-refs"` | global | no | yes | `AWMAN_DAEMON_FEATURES_WORKER_SNAPSHOT_METHOD` | How new workspace snapshots are stored. |
 | `daemon.features.worker.push.enabled` | bool | `true` | global | no | yes | `AWMAN_DAEMON_FEATURES_WORKER_PUSH_ENABLED` | Accept jobs pushed by API clients. |
 | `daemon.features.worker.push.interaction` | enum `interactive\|headless` | `"headless"` | global | no | yes | `AWMAN_DAEMON_FEATURES_WORKER_PUSH_INTERACTION` | Default interaction of pushed jobs. |
 | `daemon.features.worker.push.allowOverride` | bool | `true` | global | no | yes | `AWMAN_DAEMON_FEATURES_WORKER_PUSH_ALLOW_OVERRIDE` | Let a pushed job choose its own interaction. |

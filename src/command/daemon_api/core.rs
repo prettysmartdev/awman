@@ -53,6 +53,9 @@ pub struct StatusResponse {
     pub uptime_ms: u64,
     pub listeners: crate::command::daemon_runtime::ListenerStatus,
     pub agents: Vec<String>,
+    /// How workspace snapshots are stored. Absent from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshots: Option<super::worker_snapshots::SnapshotStatus>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReloadResponse {

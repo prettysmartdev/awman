@@ -244,13 +244,27 @@ impl HostGitTransport {
     /// Run once. Retry policy belongs to the publisher, never this operation.
     pub fn run(
         &self,
-        mut command: Command,
+        command: Command,
         args: &[&str],
         op: GitTransportOp,
         remote: &SafeRemote,
         sink: &mut dyn GitFrontend,
         guard: &TransportGuard,
     ) -> Result<Output> {
+        self.run_to_end(command, args, op, remote, sink, guard)?
+    }
+
+    /// [`Self::run`], which tells apart who failed: the inner error is what Git
+    /// itself ended with, and the outer one means that it never got that far.
+    pub(super) fn run_to_end(
+        &self,
+        mut command: Command,
+        args: &[&str],
+        op: GitTransportOp,
+        remote: &SafeRemote,
+        sink: &mut dyn GitFrontend,
+        guard: &TransportGuard,
+    ) -> Result<Result<Output>> {
         guard.check()?;
         if guard.remaining_timeout().is_zero() {
             return Err(GitTransportFailure {
@@ -370,14 +384,14 @@ impl HostGitTransport {
                 level: crate::data::message::MessageLevel::Warning,
                 text: error.to_string(),
             });
-            return Err(error);
+            return Ok(Err(error));
         }
         // No raw transport stderr leaves this boundary, even on success.
-        Ok(Output {
+        Ok(Ok(Output {
             status,
             stdout: out,
             stderr: Vec::new(),
-        })
+        }))
     }
 }
 
@@ -596,8 +610,9 @@ impl GitEngine {
         sink: &mut dyn GitFrontend,
         guard: &TransportGuard,
     ) -> Result<BTreeMap<String, String>> {
-        self.ls_remote_matching(url, &["--heads", "--tags"], &[], transport, sink, guard)
+        self.ls_remote_matching(url, &["--heads", "--tags"], &[], transport, sink, guard)?
     }
+    /// With the two errors of [`HostGitTransport::run_to_end`].
     pub(super) fn ls_remote_matching(
         &self,
         url: &str,
@@ -606,10 +621,10 @@ impl GitEngine {
         transport: &HostGitTransport,
         sink: &mut dyn GitFrontend,
         guard: &TransportGuard,
-    ) -> Result<BTreeMap<String, String>> {
+    ) -> Result<Result<BTreeMap<String, String>>> {
         transport.check_url(url)?;
         let scratch = tempfile::tempdir().map_err(|e| EngineError::Git(e.to_string()))?;
-        let output = transport.run(
+        let output = transport.run_to_end(
             transport.command_guarded(self.env(), scratch.path(), "origin", guard)?,
             &[&["ls-remote"], options, &["--", url], patterns].concat(),
             GitTransportOp::LsRemote,
@@ -617,11 +632,13 @@ impl GitEngine {
             sink,
             guard,
         )?;
-        Ok(String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(|l| l.split_once('\t'))
-            .map(|(sha, r)| (r.to_string(), sha.to_string()))
-            .collect())
+        Ok(output.map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(sha, r)| (r.to_string(), sha.to_string()))
+                .collect()
+        }))
     }
     pub fn fetch_missing_merge_refs(
         &self,

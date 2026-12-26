@@ -972,6 +972,14 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
         "Worker jobs at once.",
     ),
     row(
+        "daemon.features.worker.snapshotMethod",
+        ValueKind::Enum(&["git-refs"]),
+        "\"git-refs\"",
+        Global,
+        true,
+        "How new workspace snapshots are stored.",
+    ),
+    row(
         "daemon.features.worker.push.enabled",
         Bool,
         "true",

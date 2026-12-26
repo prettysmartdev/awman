@@ -125,6 +125,7 @@ Sessions and commands accept [labels](#labels). A label key is `<namespace>/<nam
   "pid": 1234,
   "uptime_ms": 12345,
   "agents": ["claude", "codex"],
+  "snapshots": { "method": "git-refs", "readable": ["git-refs"] },
   "listeners": {
     "local": { "transport": "unix_socket", "address": "/home/u/.awman/data/daemon/api.sock" },
     "network": {
@@ -156,6 +157,10 @@ The `image_inputs` capability means the daemon's runtime builds images locally
 and rebuilds stale project and agent images during session setup and before a command launches (see
 [Keeping images fresh](11-runtimes.md#keeping-images-fresh-docker-and-apple-containers)).
 It is absent on imported-image runtimes such as `builtin`.
+
+`snapshots` tells how [workspace snapshots](#workspace-snapshots)
+are stored: `method` is the one that new snapshots use, and `readable` lists
+the methods whose snapshot IDs this awman can use.
 
 The `lease_image_reuse` capability appears while the daemon's pull worker
 reuses content-keyed images across leases; see
@@ -795,6 +800,7 @@ This is the complete route table. Request and response details for the worker pu
 | `PUT` | `/v1/contexts/{key}/files/{*path}` | core | feature | Create or replace one keyed context file |
 | `DELETE` | `/v1/contexts/{key}/files/{*path}` | core | feature | Delete one keyed context file (`204`) |
 | `POST` | `/v1/worker/runs` | worker | feature | Create a session and run a command in one request |
+| `POST` | `/v1/worker/snapshots/release` | worker | owner/local | Remove workspace snapshots that are no longer needed |
 | `GET` | `/v1/worker/servers` | worker | owner/local | List configured work server status |
 | `GET` | `/v1/worker/servers/{name}` | worker | owner/local | Read one configured work server status |
 | `GET` | `/v1/worker/queue` | worker | owner/local | List eligible work server items; `limit` and `cursor` page the response |
@@ -1314,6 +1320,110 @@ Gracefully closes a session. All queued commands are cancelled immediately, but 
   Poll `GET /v1/worker/sessions/{id}` to observe the transition to `closed`.
 
 Closed sessions cannot receive new commands. Closing preserves all command records and output files; see [Session cleanup](#session-cleanup) for when they can be removed later. Returns HTTP 404 if the session does not exist.
+
+---
+
+### Workspace snapshots
+
+A workspace snapshot is the state of a session's files at one moment, stored
+away from the machine and named by an ID such as `git-refs.1.…`. Keep the ID as
+an opaque string. Snapshots belong to a `key`, a name you choose for one line
+of work, and to a `lease_epoch`, a number that only goes up as the work passes
+from one owner to the next.
+
+Snapshots are for the local owner only, through the owner-only socket or named
+pipe. An API key on a network listener gets HTTP 403 `forbidden`.
+
+The global setting `daemon.features.worker.snapshotMethod` says how new
+snapshots are stored. The only method is `git-refs`: each snapshot is a commit
+in the session's own repository, under a hidden ref named
+`refs/awman/snapshots/<SHA-256 of the key>/<epoch>-<number>-<commit>`. A normal
+clone or fetch does not get these refs, and they are neither branches nor tags.
+
+**Hidden is not private.** Anyone who can read the repository can fetch these
+refs, with every file in them, including untracked files that Git does not
+ignore.
+
+This version of the API can remove snapshots, but has no route that takes one.
+
+#### Release snapshots
+
+awman never removes a snapshot because of its age. Release the ones you no
+longer need, from any machine and without a session:
+
+```sh
+awman daemon api --raw POST /v1/worker/snapshots/release --json \
+  --data '{"repo_url": "https://github.com/org/repo.git", "key": "thread-42", "lease_epoch": 12, "keep": "git-refs.1.…"}'
+```
+
+| Field | Meaning |
+|-------|---------|
+| `repo_url` | The repository that holds the snapshots, with the same rules as for a [remote session](#create-a-session). |
+| `key` | The line of work whose snapshots to remove, 1 to 200 characters. |
+| `lease_epoch` | A whole number from 0 to 9007199254740991. Snapshots with a higher epoch are never removed. Send the highest number if no owner comes after this and you do not know the last epoch. awman does not store it, so the key can be used again with any epoch. |
+| `keep` | Remove only snapshots older than this one. `null` removes all of the key's snapshots up to `lease_epoch`. The field is required. |
+| `git_auth` | Optional credentials for this request only, in the [same form as for a session](#create-a-session). They are never stored. Without them, awman uses the Git credentials of the user running the daemon. |
+
+The answer is HTTP 200 with two counts:
+
+```json
+{ "removed": 7, "failed": 0 }
+```
+
+`removed` counts the snapshots that are gone, also if another request removed
+them at the same time. `failed` counts the ones that are still there, for
+example because the remote refused to delete them. The next call tries them
+again, so repeating a request is safe. If the remote refuses the whole request
+and nothing is gone, the answer is `push_failed` instead.
+
+Do not create refs of your own whose names begin with the full name of a
+snapshot's ref, such as `<ref>x`, or branches and tags with that full name. If
+awman sees one, it keeps the snapshot and counts it as failed. One such as
+`<ref>x` that is created during the clean-up can be deleted with the snapshot. awman never makes such names itself, and branches and tags
+are never deleted.
+
+awman deletes at most 150 refs in one push. Some hosts recommend a limit on the
+pushes to one repository, such as 6 a minute on GitHub, so release snapshots as
+you go instead of collecting thousands of them.
+
+The route follows the same switch as creating a session: while worker push is
+disabled, or the worker is draining or recovering, it is refused with the same
+`503` answer. A release takes at most two minutes, and ends early when the
+client disconnects or the daemon stops. Some of the snapshots may then already
+be gone, so repeat the request.
+
+If the request fails before the remote is changed, nothing is removed:
+
+| `code` | HTTP status | Meaning |
+|--------|-------------|---------|
+| `snapshot_invalid` | 400 | `keep` is not a snapshot ID or belongs to another key, or `key` or `lease_epoch` is out of range |
+| `snapshot_method_unavailable` | 409 | This awman does not have the method that made `keep`; `details.method` names it |
+| `snapshot_not_found` | 404 | `keep` is not stored in this repository |
+| `worker_busy` | 409 | Four releases are already running; try again later |
+| `git_auth_failed` | 422 | The Git credentials were refused or unavailable |
+| `push_unreachable` | 502 | The remote could not be reached or did not answer in time. The removal may still have happened if the connection was lost during it, so repeat the request |
+| `push_failed` | 502 | The remote refused the whole request, or there is no such repository. Nothing was removed |
+
+When the space comes back is up to the Git server. Many servers keep data that
+no ref points to for some time, or for good.
+
+To clean up by hand, for example after an owner that is gone for good, list the
+refs and delete the ones you do not need. Push from a new, empty repository, as
+shown:
+
+```sh
+git ls-remote <url> 'refs/awman/snapshots/*'
+git init --bare empty.git
+git --git-dir=empty.git push --prune <url> '*:<ref>*'
+```
+
+If `git ls-remote` shows object IDs of 64 characters instead of 40, the
+repository uses SHA-256. Create the empty one with
+`git init --bare --object-format=sha256 empty.git` then.
+
+Use the full name of the ref, and keep the quotes and both `*`. Do not use
+`git push --delete <ref>`: if the ref is already gone, Git deletes a branch with
+the same name instead.
 
 ---
 
@@ -2634,6 +2744,7 @@ Worker and network settings live in the `daemon` section of global config (`$AWM
 | `daemon.features.worker.push.workDirs.allow` | Exact working directories clients may use. |
 | `daemon.features.worker.push.workDirs.roots` | Directories whose direct-child Git repositories clients may use. |
 | `daemon.features.worker.push.interaction` | `headless` (default) or `interactive`: how API commands run when the request does not say. |
+| `daemon.features.worker.snapshotMethod` | How new [workspace snapshots](#workspace-snapshots) are stored: `git-refs`, the default and only method. |
 | `daemon.features.worker.push.allowOverride` | Whether a request's `interaction` may differ from the setting above (default `true`). |
 
 ```sh

@@ -164,6 +164,10 @@ fn classify_response_trace(stderr: &str, timed_out: bool, trace: Option<&str>) -
     let failed_request = trace
         .rfind("=> send header")
         .map_or(trace.as_str(), |at| &trace[at..]);
+    // Git names some final answers without their status, such as a 404.
+    if last_http_status(failed_request).is_some_and(|status| status >= 400) {
+        return GitFailureClass::RemoteRejected;
+    }
     let response_seen =
         failed_request.contains("<= recv header") || failed_request.contains("<= recv data");
     if response_seen {
@@ -300,6 +304,20 @@ mod tests {
                 GitFailureClass::Auth
             );
         }
+        // Git's own words for a 404. Only the answer to the last request counts.
+        let missing = "fatal: repository 'https://example.invalid/r.git/' not found";
+        let trace = format!(
+            "{started}=> Send header: GET /r.git HTTP/1.1\n<= Recv header: HTTP/1.1 404 Not Found\n"
+        );
+        assert_eq!(
+            classify_response_trace(missing, false, Some(&trace)),
+            GitFailureClass::RemoteRejected
+        );
+        let trace = format!("{trace}=> Send header: GET /r.git HTTP/1.1\n");
+        assert_eq!(
+            classify_response_trace("", true, Some(&trace)),
+            GitFailureClass::Transport
+        );
     }
 }
 
