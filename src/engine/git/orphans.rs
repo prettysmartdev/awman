@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use super::nested::IGNORE_NESTED_EDITS;
-use super::session_worktree::{failed, git_observe_ok, observe};
+use super::session_worktree::{failed, git_observe_content_ok, git_observe_ok, observe};
 use super::{host_command, GitEngine};
 use crate::engine::error::EngineError;
 
@@ -123,7 +123,7 @@ impl GitEngine {
     /// Why the repository checked out at `clone` holds work that exists
     /// nowhere else. `None`: it is clean and every commit is published.
     pub fn unpublished_work(&self, clone: &Path) -> Result<Option<String>, EngineError> {
-        let status = git_observe_ok(
+        let status = git_observe_content_ok(
             self.env(),
             clone,
             &[

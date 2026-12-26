@@ -165,13 +165,15 @@ An empty submodule directory, as in a new worktree, does not count.
 
 ### Host-side Git
 
-Git commands awman runs on the host (creating worktrees, merging back, committing) never execute repository-supplied code: hooks, fsmonitor, external diff/merge drivers and content filters are disabled, and so are commit, tag and push signing and automatic maintenance. Commits awman makes on the host are therefore unsigned; sign them yourself afterwards if your branch policy requires it. Git commands an agent runs inside its container use the repository's normal configuration.
+Git commands awman runs on the host (creating worktrees, merging back, committing) never execute repository-supplied code: hooks (including hooks defined in Git configuration), fsmonitor, external diff/merge drivers and content filters are disabled, and so are commit, tag and push signing and automatic maintenance. Commits awman makes on the host are therefore unsigned; sign them yourself afterwards if your branch policy requires it. Git commands an agent runs inside its container use the repository's normal configuration.
+
+This needs Git 2.31 or newer on the host. awman refuses to run an older Git in a repository and names the version it found; update Git and retry. Worktree sessions need Git 2.36 or newer. awman also refuses a repository whose Git configuration has a conditional include (`includeIf`) that names something other than a regular file, such as a pipe or device, or more than 64 conditional files. The error says what to change.
 
 ### Edge cases
 
 | Situation | Behaviour |
 |-----------|-----------|
-| `git` < 2.5 | Error before launch: "git >= 2.5 is required for --worktree support" |
+| `git` < 2.31 | Error: "awman needs Git 2.31 or newer on the host", with the version found |
 | Detached HEAD | Warning printed; worktree created from current commit; continues |
 | Branch exists, no worktree dir | Worktree created using the existing branch |
 | Merge conflict | Error with manual resolution instructions; worktree kept |

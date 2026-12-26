@@ -78,7 +78,16 @@ fn run_git_logged_observation(
     cwd: &Path,
     sink: &mut dyn GitFrontend,
 ) -> Result<std::process::Output, EngineError> {
-    run_git_logged_env(snapshot, args, cwd, &[("GIT_OPTIONAL_LOCKS", "0")], sink)
+    let command = GitCommand::new(args);
+    let cmd_str = command.display();
+    sink.command_started(&command);
+    let (mut git, _private_index) = host_command::private_index_observation_command(snapshot, cwd)?;
+    let output = git
+        .args(args)
+        .output()
+        .map_err(|e| EngineError::Git(format!("invoke `{cmd_str}`: {e}")))?;
+    log_git_output(&output, sink);
+    Ok(output)
 }
 
 /// [`run_git_logged`] with extra environment variables for the child.
@@ -567,7 +576,9 @@ impl GitEngine {
     /// `git status --porcelain` lines (one per uncommitted file). A submodule
     /// is listed when it is at another commit, not for edits inside it.
     pub fn uncommitted_files(&self, path: &Path) -> Result<Vec<String>, EngineError> {
-        let output = host_command::observation_command(&self.env, path)?
+        let (mut command, _private_index) =
+            host_command::private_index_observation_command(&self.env, path)?;
+        let output = command
             .args(["status", "--porcelain", IGNORE_NESTED_EDITS])
             .current_dir(path)
             .output()
@@ -2654,7 +2665,9 @@ fn run_git_summary(
     args: &[&str],
     root: &Path,
 ) -> Result<String, EngineError> {
-    let output = host_command::observation_command(snapshot, root)?
+    let (mut command, _private_index) =
+        host_command::private_index_observation_command(snapshot, root)?;
+    let output = command
         .args(args)
         .current_dir(root)
         .output()

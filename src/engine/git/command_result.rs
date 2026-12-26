@@ -12,7 +12,9 @@ fn read(
     root: &Path,
     args: &[&str],
 ) -> Result<Vec<u8>, EngineError> {
-    let output = host_command::observation_command(snapshot, root)?
+    let (mut command, _private_index) =
+        host_command::private_index_observation_command(snapshot, root)?;
+    let output = command
         .args(args)
         .output()
         .map_err(|error| EngineError::Git(error.to_string()))?;

@@ -209,6 +209,27 @@ pub(super) fn git_observe_ok<S: AsRef<OsStr>>(
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// [`git_observe_ok`] for a query that compares file content (`status`): the
+/// repository's configuration cannot make it start a program, even when it
+/// changes meanwhile.
+pub(super) fn git_observe_content_ok<S: AsRef<OsStr>>(
+    snapshot: &crate::data::config::env::EnvSnapshot,
+    cwd: &Path,
+    args: &[S],
+) -> Result<String, EngineError> {
+    let (mut command, _private_index) =
+        host_command::private_index_observation_command(snapshot, cwd)?;
+    let output = host_command::bounded_output(
+        command.args(args),
+        crate::engine::cleanup::control::DEFAULT_PROBE_TIMEOUT,
+        "Git observation",
+    )?;
+    if !output.status.success() {
+        return Err(failed(args, &output));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 /// Validate a remote name before it reaches argv: no option-like, empty,
 /// whitespace, control or refspec-significant characters.
 fn validate_remote_name(remote: &str) -> Result<(), EngineError> {
@@ -581,7 +602,7 @@ impl GitEngine {
                 worktree.display()
             )));
         }
-        let status = git_ok(
+        let status = git_observe_content_ok(
             self.env(),
             worktree,
             &[
@@ -806,7 +827,7 @@ impl GitEngine {
         branch: &str,
         created_at: Option<&str>,
     ) -> Result<WorktreeChanges, EngineError> {
-        let status = git_observe_ok(
+        let status = git_observe_content_ok(
             self.env(),
             worktree,
             &[

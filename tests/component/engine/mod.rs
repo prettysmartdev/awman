@@ -18,6 +18,8 @@ mod fake_world;
 mod git;
 mod git_credentials;
 mod git_credentials_windows;
+#[cfg(unix)]
+mod git_host_config;
 mod git_observation;
 mod git_push_retry;
 mod git_transport;

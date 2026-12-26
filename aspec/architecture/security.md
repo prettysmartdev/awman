@@ -1457,6 +1457,42 @@ configuration, credential helpers, SSH agent and SSH configuration. It cannot
 use system-wide Git settings. Repository-scoped transport settings are not
 trusted for host transport.
 
+#### Programs named by repository configuration
+
+An agent can write a repository's configuration, so no host Git command starts a
+program that it names. `src/engine/git/host_command.rs` is the only constructor.
+
+- **Fixed settings** turn off the hooks directory, fsmonitor, signing, automatic
+  maintenance, external diff, submodule recursion and the `ext` protocol. Hook
+  events are turned off by name as well (`hook.<event>.enabled`), because Git
+  2.54 and later also run hooks that a configuration file defines.
+- **Named drivers** (`filter`, `diff`, `merge`, `hook.<name>`) are read by one
+  query first and overridden for the command, from every scope, the user's
+  global configuration included. The query follows every `includeIf` in the
+  repository's configuration whether or not its condition holds, and every
+  `config.worktree`, because `worktree add` and `worktree remove` also read what
+  applies only in a linked worktree. Names are passed as exact bytes. A
+  conditional include that is not a regular file, and more than 64 of them, are
+  refused.
+- **Transport programs** in the repository's scope are also overridden for local
+  commands. A local command in a partial clone can start a fetch when an object
+  is missing. `GIT_NO_LAZY_FETCH` (Git 2.45) prevents it; the overrides cover
+  versions that do not know the variable.
+- **Queries that compare content while an agent may run** go through
+  `private_index_observation_command`. On Unix, Git then reads a private
+  configuration file that awman writes. It holds only an allowlist of settings
+  that describe the repository, none of which names a program, so a change of
+  the repository's configuration during the query has no effect. Objects, refs,
+  HEAD and attributes stay the live ones.
+- **Remaining window.** Every other command reads the live configuration after
+  the query that named its drivers. A process that rewrites the configuration
+  between the two can add a driver the command does not override. This applies
+  to commands that change the repository, to observations not made through that
+  function, and to all commands on Windows.
+- **Minimum version.** The overrides need Git 2.31. An older host Git ignores
+  them, so awman checks in the same query that they took effect and refuses to
+  continue otherwise.
+
 When a session supplies `git_auth`, awman uses that credential consistently for
 clone, fetch, remote-ref lookup and push. It clears inherited Git credential
 helpers, does not consult global credential configuration, and uses a private

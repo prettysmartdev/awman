@@ -3,6 +3,53 @@ use crate::data::config::env::EnvSnapshot;
 use std::path::Path;
 use std::process::Command;
 
+mod config_scan;
+#[cfg(unix)]
+mod config_view;
+
+/// Settings every host command overrides, whatever the repository says.
+const FIXED_SETTINGS: [&str; 11] = [
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "commit.gpgSign=false",
+    "tag.gpgSign=false",
+    "push.gpgSign=false",
+    "maintenance.auto=false",
+    "gc.auto=0",
+    "diff.external=",
+    "protocol.ext.allow=never",
+    "submodule.recurse=false",
+    "core.alternateRefsCommand=",
+];
+
+/// Hook events a Git command awman runs can raise. Since Git 2.54 a
+/// configuration file can define hooks (`hook.<name>.command`), which
+/// `core.hooksPath` does not cover. `hook.<event>.enabled` turns an event off
+/// whatever the hook is called; versions that only know the per-name setting
+/// are covered by [`config_scan`]. Earlier versions ignore both.
+const HOOK_EVENTS: [&str; 20] = [
+    "applypatch-msg",
+    "commit-msg",
+    "post-applypatch",
+    "post-checkout",
+    "post-commit",
+    "post-index-change",
+    "post-merge",
+    "post-receive",
+    "post-rewrite",
+    "post-update",
+    "pre-auto-gc",
+    "pre-commit",
+    "pre-merge-commit",
+    "pre-push",
+    "pre-rebase",
+    "pre-receive",
+    "prepare-commit-msg",
+    "push-to-checkout",
+    "reference-transaction",
+    "update",
+];
+
 pub(super) fn command(
     snapshot: &EnvSnapshot,
     cwd: &Path,
@@ -41,26 +88,54 @@ pub(super) fn observation_command(
 /// removed when the value is dropped.
 pub(super) struct PrivateIndex {
     _dir: tempfile::TempDir,
-    path: std::path::PathBuf,
+    #[cfg(unix)]
+    _view: config_view::ConfigView,
 }
 
-impl PrivateIndex {
-    pub(super) fn path(&self) -> &Path {
-        &self.path
+/// Copy the index at `live` into a private temporary file. A missing index is
+/// copied as a missing index, but only when its directory exists, so a
+/// mis-resolved path can never silently turn into an empty index that reports
+/// every file deleted.
+fn copy_index(
+    live: &Path,
+) -> Result<(tempfile::TempDir, std::path::PathBuf), crate::engine::error::EngineError> {
+    use crate::engine::error::EngineError;
+    let dir = tempfile::tempdir()
+        .map_err(|error| EngineError::Git(format!("create private Git index: {error}")))?;
+    let path = dir.path().join("index");
+    // Git compares the index's time with each file's to notice a change made
+    // in the same clock tick, so the copy keeps the time of the original.
+    let copy = || {
+        let modified = std::fs::metadata(live)?.modified()?;
+        std::fs::copy(live, &path)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_modified(modified)
+    };
+    match copy() {
+        Ok(()) => {}
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && live.parent().is_some_and(Path::is_dir) => {}
+        Err(error) => {
+            return Err(EngineError::Git(format!(
+                "copy index {} for a read-only Git query: {error}",
+                live.display()
+            )));
+        }
     }
+    Ok((dir, path))
 }
 
-/// Copy the index of the checkout at `cwd` (the repository's or the linked
-/// worktree's own) into a private temporary file. A missing index is copied as
-/// a missing index, but only when its directory exists, so a mis-resolved path
-/// can never silently turn into an empty index that reports every file deleted.
-pub(super) fn private_index(
+/// Where the checkout at `cwd` (the repository's or the linked worktree's
+/// own) keeps its index.
+#[cfg(not(unix))]
+fn live_index(
     snapshot: &EnvSnapshot,
     cwd: &Path,
-) -> Result<PrivateIndex, crate::engine::error::EngineError> {
+) -> Result<std::path::PathBuf, crate::engine::error::EngineError> {
     use crate::engine::error::EngineError;
-    // `--path-format=absolute` needs Git 2.31; resolve a relative answer
-    // against `cwd` instead so older supported Git versions work too.
     let output = observation_command(snapshot, cwd)?
         .args(["rev-parse", "--git-path", "index"])
         .output()
@@ -76,41 +151,48 @@ pub(super) fn private_index(
     let reported = String::from_utf8(output.stdout).map_err(|_| {
         EngineError::Git("git reported a non-UTF-8 index path; cannot observe it safely".into())
     })?;
-    let reported = Path::new(reported.trim_end_matches(['\n', '\r']));
-    let live = if reported.is_absolute() {
-        reported.to_path_buf()
-    } else {
-        cwd.join(reported)
-    };
-
-    let dir = tempfile::tempdir()
-        .map_err(|error| EngineError::Git(format!("create private Git index: {error}")))?;
-    let path = dir.path().join("index");
-    match std::fs::copy(&live, &path) {
-        Ok(_) => {}
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                && live.parent().is_some_and(Path::is_dir) => {}
-        Err(error) => {
-            return Err(EngineError::Git(format!(
-                "copy index {} for a read-only Git query: {error}",
-                live.display()
-            )));
-        }
-    }
-    Ok(PrivateIndex { _dir: dir, path })
+    Ok(cwd.join(reported.trim_end_matches(['\n', '\r'])))
 }
 
 /// An [`observation_command`] whose index is a [`PrivateIndex`] copy. Keep the
 /// returned index alive until the command has finished.
+///
+/// On Unix the command also reads its configuration from a private
+/// [`config_view::ConfigView`], so a program that rewrites the repository's
+/// configuration meanwhile cannot make it start anything. Use it for queries
+/// about content (`status`, `diff`, `ls-files`): queries about the layout
+/// (`rev-parse --git-common-dir`, `worktree list`) would name the view.
+#[cfg(unix)]
 pub(super) fn private_index_observation_command(
     snapshot: &EnvSnapshot,
     cwd: &Path,
 ) -> Result<(Command, PrivateIndex), crate::engine::error::EngineError> {
-    let index = private_index(snapshot, cwd)?;
-    let mut command = observation_command(snapshot, cwd)?;
-    command.env("GIT_INDEX_FILE", index.path());
+    let guard = super::transport::TransportGuard::new(tokio_util::sync::CancellationToken::new());
+    let view = config_view::ConfigView::new(snapshot, cwd, &guard)?;
+    let (dir, path) = copy_index(&view.index)?;
+    let mut command = hardened_command(snapshot, cwd, &guard, &view.env())?;
+    view.apply(&mut command);
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_INDEX_FILE", &path);
+    let index = PrivateIndex {
+        _dir: dir,
+        _view: view,
+    };
     Ok((command, index))
+}
+
+/// Windows needs a privilege to create the links a view is made of, so the
+/// command there relies on the overridden settings alone.
+#[cfg(not(unix))]
+pub(super) fn private_index_observation_command(
+    snapshot: &EnvSnapshot,
+    cwd: &Path,
+) -> Result<(Command, PrivateIndex), crate::engine::error::EngineError> {
+    let (dir, path) = copy_index(&live_index(snapshot, cwd)?)?;
+    let mut command = observation_command(snapshot, cwd)?;
+    command.env("GIT_INDEX_FILE", &path);
+    Ok((command, PrivateIndex { _dir: dir }))
 }
 
 pub(super) fn discovery_command(
@@ -143,68 +225,35 @@ fn discovery_command_guarded(
     cwd: &Path,
     guard: &super::transport::TransportGuard,
 ) -> Result<Command, crate::engine::error::EngineError> {
+    hardened_command(snapshot, cwd, guard, &[])
+}
+
+/// Every host command starts here. `view` is the environment that selects a
+/// private configuration, when the command uses one.
+fn hardened_command(
+    snapshot: &EnvSnapshot,
+    cwd: &Path,
+    guard: &super::transport::TransportGuard,
+    view: &[(&str, std::ffi::OsString)],
+) -> Result<Command, crate::engine::error::EngineError> {
     let mut command = crate::engine::host_cli::command(snapshot, "git");
     command
         .current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("LC_ALL", "C")
+        // Git 2.45 and maintained older releases know this variable. For the
+        // others the scan below overrides the programs a fetch would start.
         .env("GIT_NO_LAZY_FETCH", "1")
         // Host git runs behind frontends that cannot answer a credential
         // prompt (a TUI tab, the daemon). Fail instead of blocking on one.
         .env("GIT_TERMINAL_PROMPT", "0");
-    for setting in [
-        "core.hooksPath=/dev/null",
-        "core.fsmonitor=false",
-        "commit.gpgSign=false",
-        "tag.gpgSign=false",
-        "push.gpgSign=false",
-        "maintenance.auto=false",
-        "gc.auto=0",
-        "diff.external=",
-        "protocol.ext.allow=never",
-        "submodule.recurse=false",
-        "core.alternateRefsCommand=",
-    ] {
+    for setting in FIXED_SETTINGS {
         command.args(["-c", setting]);
     }
-    // Attribute names are arbitrary. Disable every configured executable
-    // content driver, including those selected by .git/info/attributes.
-    // `git config` only reads settings; it does not execute their values.
-    let mut probe = crate::engine::host_cli::command(snapshot, "git");
-    probe
-        .args(["config", "--null", "--name-only", "--get-regexp", "^(filter\\..*\\.(clean|smudge|process)|diff\\..*\\.(command|textconv)|merge\\..*\\.driver)$"])
-        .env("GIT_CONFIG_NOSYSTEM", "1").env("LC_ALL", "C").env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null()).current_dir(cwd);
-    let output = guard.output(&mut probe)?;
-    if matches!(output.status.code(), Some(0 | 1)) {
-        for key in output
-            .stdout
-            .split(|byte| *byte == 0)
-            .filter(|key| !key.is_empty())
-        {
-            let key = String::from_utf8_lossy(key);
-            let value = if key.starts_with("merge.") {
-                "false"
-            } else {
-                ""
-            };
-            command.arg("-c").arg(format!("{key}={value}"));
-            if let Some(name) = key
-                .strip_prefix("filter.")
-                .and_then(|s| s.rsplit_once('.').map(|p| p.0))
-            {
-                command
-                    .arg("-c")
-                    .arg(format!("filter.{name}.required=false"));
-            }
-        }
-    } else {
-        return Err(crate::engine::error::EngineError::Git(format!(
-            "cannot read Git content driver configuration ({}); repair the Git configuration and retry: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+    for event in HOOK_EVENTS {
+        command.arg("-c").arg(format!("hook.{event}.enabled=false"));
     }
+    config_scan::scan(snapshot, cwd, guard, view)?.apply(&mut command)?;
     Ok(command)
 }
 

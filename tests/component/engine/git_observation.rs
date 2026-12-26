@@ -164,6 +164,39 @@ fn linked_worktree_observation_does_not_refresh_its_private_index() {
     sandbox.finish();
 }
 
+/// A same-size change with the time of the original is only visible because
+/// the index is not newer than the file. The private copy must not hide it.
+#[test]
+fn a_change_made_in_the_same_clock_tick_as_the_index_is_reported() {
+    let sandbox = sandbox(
+        "engine::git_observation::a_change_made_in_the_same_clock_tick_as_the_index_is_reported",
+    );
+    let repo = repo(&sandbox);
+    // A change time cannot be set, so Git must not compare it here.
+    repo.git(&["config", "core.trustctime", "false"]);
+    let tracked = repo.path().join("tracked.txt");
+    let index = index_path(&sandbox, repo.path());
+    let tick = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let set_time = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(tick)
+            .unwrap();
+    };
+    set_time(&tracked);
+    repo.git(&["update-index", "--refresh"]);
+    set_time(&index);
+    std::fs::write(&tracked, "modified\n").unwrap();
+    set_time(&tracked);
+
+    let summary = engine(&sandbox).diff_summary(repo.path()).unwrap();
+
+    assert_eq!((summary.added, summary.removed), (1, 1));
+    sandbox.finish();
+}
+
 /// Porcelain Git without the protection really does replace the index after
 /// the same stat-only change, so the assertions above are not vacuous on the
 /// Git version under test.
