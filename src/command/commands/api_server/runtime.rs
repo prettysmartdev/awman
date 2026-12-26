@@ -1339,6 +1339,8 @@ mod private_directory_tests {
             left.map(|left| left.exists()),
             [true, true, false, false, true]
         );
+        // The store's file is open in the sandbox, which Windows will not delete.
+        drop(lifecycle);
         s.finish();
     }
 }
