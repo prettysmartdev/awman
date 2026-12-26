@@ -4,16 +4,17 @@
 //! Like push-back, all of it runs in the private Git directory of
 //! [`RemotePushGit`], never with the clone's own configuration or hooks. The
 //! clone may be written by an agent, so nothing here may start a process that
-//! it can choose: the index is made with `ls-files` and `update-index`, which
-//! start none.
+//! it can choose, and no file of a running agent may be opened by its path.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::io::{Read, Write};
 
 use super::remote_push::RemotePushGit;
-use super::transport::{HostGitTransport, TransportGuard};
+use super::transport::{HostGitTransport, StdinWriter, TransportGuard};
 use super::{GitEngine, GitFrontend, FALLBACK_COMMIT_EMAIL, FALLBACK_COMMIT_NAME};
 use crate::data::fs::git_metadata::GitMetadataCopy;
+use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::git_transport::{GitTransportOp, SafeRemote};
 use crate::data::workspace_snapshot::{SnapshotId, SnapshotKey};
 use crate::engine::error::EngineError;
@@ -182,7 +183,12 @@ impl SnapshotMethod for GitRefs {
         let env = self.engine.env();
         let mut init =
             super::host_command::command_guarded(&env.for_lease_git(), scratch.path(), guard)?;
-        init.args(["init", "--quiet", "--bare", "--template=", "."]);
+        init.args(["init", "--quiet", "--bare", "--template="]);
+        // Git pushes only between repositories with the same kind of hash.
+        if old[0].commit().len() == 64 {
+            init.arg("--object-format=sha256");
+        }
+        init.arg(".");
         checked("init", guard.output(&mut init)?)?;
         let mut args = vec!["push".to_string(), "--".into(), self.url.clone()];
         args.extend(old.iter().map(|id| format!(":{}", id.ref_name())));
@@ -208,8 +214,16 @@ impl RemotePushGit {
     ///
     /// `placed` are paths, relative to the root, that awman itself put in the
     /// clone. They stay as they are in `HEAD`, which normally means absent.
+    ///
+    /// The caller has to keep to this:
+    /// - Record each snapshot taken, stored or not, and pass the last one as
+    ///   `previous`. Without it, the numbers of an epoch in use start again at
+    ///   1, and removing what is older than a kept one could remove a newer.
+    /// - After a failed store, store again from this same private directory.
+    ///   Taking again gives `None` as long as nothing changes.
+    /// - Use a private directory of its own for each snapshot.
     pub fn take_snapshot(
-        &self,
+        &mut self,
         key: &SnapshotKey,
         epoch: u64,
         previous: Option<&WorkspaceSnapshot>,
@@ -247,7 +261,9 @@ impl RemotePushGit {
         )?;
         let number = previous
             .filter(|previous| previous.id.epoch() == epoch)
-            .map_or(1, |previous| previous.id.number() + 1);
+            .map_or(0, |previous| previous.id.number())
+            .checked_add(1)
+            .ok_or_else(|| EngineError::Git("no snapshot number is left in this epoch".into()))?;
         let id = SnapshotId::new(key.clone(), epoch, number, &commit)
             .map_err(|error| EngineError::Git(error.to_string()))?;
         Ok(Some(WorkspaceSnapshot { id, tree, head }))
@@ -257,7 +273,7 @@ impl RemotePushGit {
     /// agent's commit as `HEAD` of the checked-out branch, and the difference
     /// as changes that are not staged. Files that Git doesn't know are left.
     pub fn restore_snapshot(
-        &self,
+        &mut self,
         id: &SnapshotId,
         guard: &TransportGuard,
     ) -> Result<WorkspaceSnapshot> {
@@ -289,13 +305,15 @@ impl RemotePushGit {
             None,
             guard,
         )?;
-        let kept: std::collections::HashSet<_> = nul_separated(&kept).collect();
+        let kept: HashSet<_> = nul_separated(&kept).collect();
         let mut known = Vec::new();
         for path in nul_separated(&ignored).filter(|path| kept.contains(path)) {
             known.extend_from_slice(path);
             known.push(0);
         }
         if !known.is_empty() {
+            // `add` starts Git in a submodule that it is given. It never gets
+            // one here: `--others` lists it as `path/`, `ls-tree` as `path`.
             self.snapshot_git(
                 &[
                     "--literal-pathspecs",
@@ -317,45 +335,68 @@ impl RemotePushGit {
         })
     }
 
-    /// Make the private index hold the work tree as it is now. It starts from
-    /// the agent's index, because a file that was added despite an ignore rule
-    /// is tracked only there. Only its entries are taken over, not its flags:
-    /// they could hide changes.
+    /// Make the private index hold the work tree as it is now. The agent may
+    /// be changing it, so Git only lists the paths and awman reads the files:
+    /// Git opens by path, and would follow a directory swapped for a link to
+    /// somewhere else on the host.
     fn index_workspace(&self, placed: &[String], guard: &TransportGuard) -> Result<()> {
-        let index = self.metadata_dir().join("index");
-        GitMetadataCopy::mirror(&self.repo.join(".git/index"), &index).map_err(io)?;
-        let entries = self.snapshot_git(&["ls-files", "--stage", "-z"], None, guard)?;
-        if index.exists() {
-            fs::remove_file(&index).map_err(io)?;
-        }
-        let mut tracked = Vec::new();
-        let mut paths = Vec::new();
-        for entry in nul_separated(&entries) {
-            let path = entry.splitn(2, |byte| *byte == b'\t').nth(1);
-            let path = path.ok_or_else(|| EngineError::Git("unreadable index entry".into()))?;
-            // A directory that became a link: Git sees the link, not the file.
-            let relative = super::path_from_git_bytes(path);
-            let behind_link = relative
-                .ancestors()
-                .skip(1)
-                .any(|parent| parent != Path::new("") && self.repo.join(parent).is_symlink());
-            if !behind_link {
-                tracked.extend_from_slice(entry);
-                tracked.push(0);
-                paths.extend_from_slice(path);
-                paths.push(0);
-            }
+        let paths = self.list_workspace(placed, guard)?;
+        let mut entries = self.store_files(&paths, guard)?;
+        if !placed.is_empty() {
+            let mut args = vec!["--literal-pathspecs", "ls-tree", "-r", "-z", "HEAD", "--"];
+            args.extend(placed.iter().map(String::as_str));
+            entries.extend_from_slice(&self.snapshot_git(&args, None, guard)?);
         }
         self.snapshot_git(
             &["update-index", "-z", "--index-info"],
-            Some(&tracked),
+            Some(&entries),
             guard,
         )?;
+        // Git skips a path that it doesn't allow, such as `git~1`, and still
+        // reports success.
+        let indexed = self.snapshot_git(&["ls-files", "-z"], None, guard)?;
+        let indexed: HashSet<_> = nul_separated(&indexed).collect();
+        for entry in nul_separated(&entries) {
+            let (_, path) = split_entry(entry)?;
+            if !indexed.contains(path) {
+                return Err(EngineError::Git(format!(
+                    "workspace snapshot: Git can't hold the path {}",
+                    String::from_utf8_lossy(path)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every path that belongs in a snapshot, with its `<mode> <object>` if
+    /// the agent's index has it: a file that was added despite an ignore rule
+    /// is known only there. The index flags are left out, as they could hide
+    /// changes.
+    fn list_workspace(
+        &self,
+        placed: &[String],
+        guard: &TransportGuard,
+    ) -> Result<BTreeMap<Vec<u8>, Option<String>>> {
+        let private = self.metadata_dir();
+        let metadata = self.repo.join(".git");
+        // A split index keeps most entries in a file of its own.
+        for file in fs::read_dir(&metadata).map_err(io)? {
+            let name = file.map_err(io)?.file_name();
+            if name.to_string_lossy().starts_with("sharedindex.") {
+                GitMetadataCopy::mirror(&metadata.join(&name), &private.join(&name)).map_err(io)?;
+            }
+        }
+        let index = private.join("index");
+        GitMetadataCopy::mirror(&metadata.join("index"), &index).map_err(io)?;
+        let tracked = self.snapshot_git(&["ls-files", "--stage", "-z"], None, guard)?;
         let untracked = self.snapshot_git(
             &["ls-files", "-z", "--others", "--exclude-standard"],
             None,
             guard,
         )?;
+        if index.exists() {
+            fs::remove_file(&index).map_err(io)?;
+        }
         // Git names a repository inside the work tree as one directory. Its
         // files can't be in the snapshot, and must not be missing silently.
         if let Some(nested) = nul_separated(&untracked).find(|path| path.ends_with(b"/")) {
@@ -363,27 +404,87 @@ impl RemotePushGit {
                 path: String::from_utf8_lossy(nested).into_owned(),
             });
         }
-        // Tracked paths come first, so that a file which became a directory
-        // is gone before the files in that directory are added.
-        paths.extend_from_slice(&untracked);
-        self.snapshot_git(
-            &[
-                "update-index",
-                "--add",
-                "--remove",
-                "--replace",
-                "-z",
-                "--stdin",
-            ],
-            Some(&paths),
-            guard,
-        )?;
-        if !placed.is_empty() {
-            let mut args = vec!["--literal-pathspecs", "reset", "--quiet", "HEAD", "--"];
-            args.extend(placed.iter().map(String::as_str));
-            self.snapshot_git(&args, None, guard)?;
+        let mut paths: BTreeMap<Vec<u8>, Option<String>> = nul_separated(&untracked)
+            .map(|path| (path.to_vec(), None))
+            .collect();
+        for entry in nul_separated(&tracked) {
+            let (known, path) = split_entry(entry)?;
+            paths.insert(path.to_vec(), Some(known));
         }
-        Ok(())
+        paths.retain(|path, _| {
+            !placed.iter().any(|placed| {
+                path.strip_prefix(placed.as_bytes())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+            })
+        });
+        Ok(paths)
+    }
+
+    /// Store what is at each path now, all through one Git process, and return
+    /// the index entries. A path with nothing that Git can track counts as
+    /// deleted, also when it is a FIFO or a device.
+    fn store_files(
+        &self,
+        paths: &BTreeMap<Vec<u8>, Option<String>>,
+        guard: &TransportGuard,
+    ) -> Result<Vec<u8>> {
+        let root = WorkTree::open(&self.repo).map_err(io)?;
+        let mut entries = Vec::new();
+        let mut stored: Vec<(&str, &[u8])> = Vec::new();
+        let mut write = |git: &mut dyn Write| {
+            for (path, known) in paths {
+                let named = |error: std::io::Error| {
+                    let path = String::from_utf8_lossy(path);
+                    std::io::Error::new(error.kind(), format!("{path}: {error}"))
+                };
+                let relative = super::path_from_git_bytes(path);
+                match root.entry(&relative).map_err(named)? {
+                    WorkTreeEntry::File { file, executable } => {
+                        let known = || known.as_ref().is_some_and(|k| k.starts_with("100755"));
+                        let mode = if executable.unwrap_or_else(known) {
+                            "100755"
+                        } else {
+                            "100644"
+                        };
+                        let length = file.metadata().map_err(named)?.len();
+                        write!(git, "blob\nmark :1\ndata {length}\n")?;
+                        if std::io::copy(&mut file.take(length), git)? != length {
+                            return Err(named(std::io::Error::other(
+                                "the file became shorter while it was read",
+                            )));
+                        }
+                        stored.push((mode, path));
+                    }
+                    WorkTreeEntry::Link(target) => {
+                        write!(git, "blob\nmark :1\ndata {}\n", target.len())?;
+                        git.write_all(&target)?;
+                        stored.push(("120000", path));
+                    }
+                    WorkTreeEntry::Directory => {
+                        // The commit of a submodule, as the agent's index has it.
+                        if let Some(known) = known.as_ref().filter(|k| k.starts_with("160000")) {
+                            write_entry(&mut entries, known, path);
+                        }
+                        continue;
+                    }
+                    WorkTreeEntry::Absent => continue,
+                }
+                git.write_all(b"\nget-mark :1\n")?;
+            }
+            git.write_all(b"done\n")
+        };
+        let args = ["fast-import", "--quiet", "--done"];
+        let objects = self.snapshot_git_fed(&args, Some(&mut write), guard)?;
+        let objects = String::from_utf8_lossy(&objects);
+        if objects.lines().count() != stored.len() {
+            return Err(EngineError::Git(
+                "workspace snapshot: git fast-import did not answer for every file".into(),
+            ));
+        }
+        for (object, (mode, path)) in objects.lines().zip(stored) {
+            write_entry(&mut entries, &format!("{mode} {object}"), path);
+        }
+        Ok(entries)
     }
 
     fn prepare_snapshot_metadata(&self) -> Result<()> {
@@ -414,6 +515,20 @@ impl RemotePushGit {
         input: Option<&[u8]>,
         guard: &TransportGuard,
     ) -> Result<Vec<u8>> {
+        match input {
+            Some(bytes) => {
+                self.snapshot_git_fed(args, Some(&mut |git| git.write_all(bytes)), guard)
+            }
+            None => self.snapshot_git_fed(args, None, guard),
+        }
+    }
+
+    fn snapshot_git_fed(
+        &self,
+        args: &[&str],
+        input: Option<StdinWriter<'_>>,
+        guard: &TransportGuard,
+    ) -> Result<Vec<u8>> {
         let mut command = self.command_guarded(false, guard)?;
         command.args(["-c", "core.untrackedCache=false"]).args(args);
         let output = guard.output_with_input(&mut command, input)?;
@@ -438,6 +553,23 @@ fn checked(what: &str, output: std::process::Output) -> Result<Vec<u8>> {
         )));
     }
     Ok(output.stdout)
+}
+
+/// Split an entry of `ls-files --stage` into `<mode> <object>` and the path.
+/// Of any other entry, only the path is of use.
+fn split_entry(entry: &[u8]) -> Result<(String, &[u8])> {
+    let tab = entry.iter().position(|byte| *byte == b'\t');
+    let tab = tab.ok_or_else(|| EngineError::Git("unreadable index entry".into()))?;
+    let fields = String::from_utf8_lossy(&entry[..tab]);
+    let known: Vec<_> = fields.split(' ').take(2).collect();
+    Ok((known.join(" "), &entry[tab + 1..]))
+}
+
+fn write_entry(entries: &mut Vec<u8>, known: &str, path: &[u8]) {
+    entries.extend_from_slice(known.as_bytes());
+    entries.push(b'\t');
+    entries.extend_from_slice(path);
+    entries.push(0);
 }
 
 fn nul_separated(output: &[u8]) -> impl Iterator<Item = &[u8]> {

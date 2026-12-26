@@ -29,7 +29,7 @@ pub(super) fn install_publisher(publisher: Publisher) {
     let _ = PUBLISHER.set(publisher);
 }
 
-fn pinned(path: &Path) -> io::Result<File> {
+pub(in crate::data::fs) fn pinned(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         // No write/delete sharing: the checked object cannot become a junction,

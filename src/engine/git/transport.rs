@@ -381,6 +381,9 @@ impl HostGitTransport {
     }
 }
 
+/// Writes the stdin of a local Git process.
+pub(super) type StdinWriter<'a> = &'a mut (dyn FnMut(&mut dyn Write) -> std::io::Result<()> + Send);
+
 #[derive(Clone)]
 pub struct TransportGuard {
     pub cancel: CancellationToken,
@@ -397,27 +400,18 @@ impl TransportGuard {
     pub(super) fn output(&self, command: &mut Command) -> Result<Output> {
         self.output_with_input(command, None)
     }
+    /// As [`Self::output`], while `input` writes the process's stdin.
     pub(super) fn output_with_input(
         &self,
         command: &mut Command,
-        input: Option<&[u8]>,
+        input: Option<StdinWriter<'_>>,
     ) -> Result<Output> {
         self.check()?;
         let io = |e| EngineError::Git(format!("local Git process: {e}"));
-        let stdin = match input {
-            None => Stdio::null(),
-            Some(bytes) => {
-                let mut file = tempfile::tempfile().map_err(io)?;
-                file.write_all(bytes)
-                    .and_then(|_| file.rewind())
-                    .map_err(io)?;
-                file.into()
-            }
-        };
         let mut stdout = tempfile::tempfile().map_err(io)?;
         let mut stderr = tempfile::tempfile().map_err(io)?;
         command
-            .stdin(stdin)
+            .stdin(input.as_ref().map_or_else(Stdio::null, |_| Stdio::piped()))
             .stdout(stdout.try_clone().map_err(io)?)
             .stderr(stderr.try_clone().map_err(io)?);
         #[cfg(unix)]
@@ -428,26 +422,48 @@ impl TransportGuard {
         let (mut child, job) = spawn_contained(command).map_err(io)?;
         let mut job = Some(job);
         let end = std::time::Instant::now() + self.remaining_timeout();
-        let status = loop {
-            if self.check().is_err() || std::time::Instant::now() >= end {
-                #[cfg(unix)]
-                let _ = nix::sys::signal::killpg(
-                    nix::unistd::Pid::from_raw(child.id() as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
-                let _ = child.kill();
-                drop(job.take());
-                let _ = child.wait();
-                #[cfg(target_os = "linux")]
-                wait_for_killed_group(child.id()).map_err(io)?;
-                self.check()?;
-                return Err(EngineError::GitLocalTimeout);
+        let stdin = child.stdin.take();
+        // Killing the process closes the pipe, which ends the writer too.
+        let (status, written) = std::thread::scope(|scope| {
+            let writer = input.zip(stdin).map(|(input, stdin)| {
+                scope.spawn(move || {
+                    let mut stdin = std::io::BufWriter::new(stdin);
+                    input(&mut stdin).and_then(|_| stdin.flush())
+                })
+            });
+            let status = loop {
+                if self.check().is_err() || std::time::Instant::now() >= end {
+                    #[cfg(unix)]
+                    let _ = nix::sys::signal::killpg(
+                        nix::unistd::Pid::from_raw(child.id() as i32),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                    let _ = child.kill();
+                    drop(job.take());
+                    let _ = child.wait();
+                    #[cfg(target_os = "linux")]
+                    wait_for_killed_group(child.id()).map_err(io)?;
+                    self.check()?;
+                    return Err(EngineError::GitLocalTimeout);
+                }
+                if let Some(status) = child.try_wait().map_err(io)? {
+                    break status;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            let written = writer.map_or(Ok(()), |writer| {
+                writer
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("the input writer panicked")))
+            });
+            Ok::<_, EngineError>((status, written))
+        })?;
+        // A process that stopped reading reports why through its own status.
+        if let Err(error) = written {
+            if status.success() || error.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(io(error));
             }
-            if let Some(status) = child.try_wait().map_err(io)? {
-                break status;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        }
         drop(job);
         let mut out = Vec::new();
         let mut err = Vec::new();

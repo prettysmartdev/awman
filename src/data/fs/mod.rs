@@ -45,6 +45,7 @@ pub mod squad_verdict;
 pub mod task_store;
 pub mod work_item_draft;
 pub mod work_item_files;
+pub mod work_tree;
 pub mod workflow_dirs;
 
 pub use agent_dirs::{AgentDirs, DefinitionScope};

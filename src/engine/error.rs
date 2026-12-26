@@ -157,7 +157,7 @@ pub enum EngineError {
 
     /// Git keeps no files of a repository inside the work tree, so a snapshot
     /// would silently lose them.
-    #[error("cannot take a workspace snapshot: {path} is a Git repository of its own; ignore it, or make it a submodule")]
+    #[error("cannot take a workspace snapshot: {path} is a Git repository of its own; remove it, or have Git ignore it")]
     SnapshotNestedRepository { path: String },
 
     /// A `git merge` (or the squash merge's commit) exited non-zero. Carries

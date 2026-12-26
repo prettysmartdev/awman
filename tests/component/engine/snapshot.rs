@@ -83,7 +83,7 @@ impl<'a> World<'a> {
         self.private_at(self.repo.path(), self.url())
     }
 
-    fn take(&self, git: &RemotePushGit, epoch: u64) -> WorkspaceSnapshot {
+    fn take(&self, git: &mut RemotePushGit, epoch: u64) -> WorkspaceSnapshot {
         git.take_snapshot(&key(), epoch, None, &[], &guard())
             .unwrap()
             .expect("a first snapshot is always new")
@@ -91,7 +91,7 @@ impl<'a> World<'a> {
 
     /// Take a snapshot of the clone as it is and store it.
     fn stored(&self, epoch: u64, previous: Option<&WorkspaceSnapshot>) -> WorkspaceSnapshot {
-        let git = self.private();
+        let mut git = self.private();
         let taken = git
             .take_snapshot(&key(), epoch, previous, &[], &guard())
             .unwrap()
@@ -134,7 +134,7 @@ impl<'a> World<'a> {
     }
 
     fn restore(&self, id: &SnapshotId, clone: &Path) -> Result<WorkspaceSnapshot, EngineError> {
-        let git = self.private_at(clone, self.url());
+        let mut git = self.private_at(clone, self.url());
         self.method()
             .fetch(id, &git, &mut RecordingMessageSink::new(), &guard())?;
         git.restore_snapshot(id, &guard())
@@ -205,8 +205,8 @@ fn taking_a_snapshot_changes_nothing_in_the_clone() {
         .write("new/untracked.txt", "new");
     let before = everything(repo.path());
 
-    let git = world.private();
-    let taken = world.take(&git, 1);
+    let mut git = world.private();
+    let taken = world.take(&mut git, 1);
 
     // HEAD, index, refs, stash and work tree: not one byte differs.
     assert!(before == everything(repo.path()));
@@ -234,7 +234,7 @@ fn a_snapshot_holds_tracked_and_untracked_files_but_not_ignored_or_placed_ones()
     // The agent staged awman's file, and a file despite the ignore rule.
     repo.git(&["add", "-f", "Dockerfile.placed", "forced/ignored"]);
 
-    let git = world.private();
+    let mut git = world.private();
     let placed = ["Dockerfile.placed".to_owned(), "not-there".to_owned()];
     let taken = git
         .take_snapshot(&key(), 1, None, &placed, &guard())
@@ -274,8 +274,8 @@ fn index_flags_directory_swaps_and_conflicts_do_not_hide_what_is_on_disk() {
     std::fs::remove_file(repo.path().join("file")).unwrap();
     repo.write("dir", "now a file").write("file/x", "x");
 
-    let git = world.private();
-    let commit = world.take(&git, 1).id.commit().to_owned();
+    let mut git = world.private();
+    let commit = world.take(&mut git, 1).id.commit().to_owned();
     assert_eq!(
         world.files(&git, &commit),
         [".gitignore", "a.txt", "b.txt", "dir", "file/x"]
@@ -301,7 +301,7 @@ fn an_unchanged_workspace_makes_no_new_snapshot_and_changes_are_numbered() {
             .take_snapshot(key, epoch, Some(previous), &[], &guard())
             .unwrap()
     };
-    let first = world.take(&world.private(), 3);
+    let first = world.take(&mut world.private(), 3);
     assert_eq!((first.id.epoch(), first.id.number()), (3, 1));
     assert_eq!(take(&key(), 3, &first), None);
     // Another line of work can't use this one's ID.
@@ -315,6 +315,12 @@ fn an_unchanged_workspace_makes_no_new_snapshot_and_changes_are_numbered() {
     assert_eq!(second.head, repo.head());
 
     repo.write("new.txt", "newer");
+    let mut last = second.clone();
+    last.id = SnapshotId::new(key(), 3, u64::MAX, second.id.commit()).unwrap();
+    let full = world
+        .private()
+        .take_snapshot(&key(), 3, Some(&last), &[], &guard());
+    assert!(matches!(full, Err(EngineError::Git(_))), "{full:?}");
     let third = take(&key(), 4, &second).unwrap();
     assert_eq!((third.id.epoch(), third.id.number()), (4, 1));
     sandbox.finish();
@@ -346,6 +352,148 @@ fn an_empty_repository_and_a_nested_one_are_typed_errors() {
     }
     world.repo.write(".gitignore", "nested\n");
     assert!(take(world.repo.path()).is_ok());
+    sandbox.finish();
+}
+
+/// Swap a directory for a link to a host directory at the two moments that
+/// matter. Git is a script here that swaps right after the paths are listed,
+/// so before awman reads them, or right after awman has handed over all bytes,
+/// so before Git does anything with them.
+#[cfg(unix)]
+#[test]
+fn a_directory_swapped_for_a_link_never_brings_in_a_host_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox =
+        sandbox("engine::snapshot::a_directory_swapped_for_a_link_never_brings_in_a_host_file");
+    let world = World::new(&sandbox);
+    let host = sandbox.root().join("host");
+    std::fs::create_dir(&host).unwrap();
+    let (clone, saved) = (world.repo.path(), sandbox.root().join("saved"));
+    for name in ["tracked", "untracked"] {
+        std::fs::write(host.join(name), "host secret").unwrap();
+    }
+    world.repo.write("d/tracked", "agent").commit("d");
+    world.repo.write("d/untracked", "agent");
+
+    let bin = sandbox.root().join("shim");
+    std::fs::create_dir(&bin).unwrap();
+    let mut env = sandbox.env().clone();
+    let path = env.get_str("PATH").unwrap().to_owned();
+    env.prepend_path(&bin);
+    let env = env
+        .iter()
+        .map(|(k, v)| (k.to_str().unwrap().into(), v.to_str().unwrap().into()))
+        .collect::<std::collections::BTreeMap<String, String>>();
+    let engine = GitEngine::with_env(
+        awman::data::config::env::EnvSnapshot::from_full_env(env)
+            .with_invocation(sandbox.work(), vec!["awman".into()]),
+    );
+    let swap = format!(
+        "mv '{0}/d' '{1}'; ln -s '{2}' '{0}/d'",
+        clone.display(),
+        saved.display(),
+        host.display()
+    );
+    let input = sandbox.root().join("input");
+    let input = input.display();
+    for (action, expected) in [
+        (
+            format!("*' --others '*) git \"$@\"; code=$?; {swap}; exit $code;;"),
+            vec![".gitignore", "a.txt", "b.txt"],
+        ),
+        (
+            format!("*' fast-import '*) cat > '{input}'; {swap}; exec git \"$@\" < '{input}';;"),
+            vec![".gitignore", "a.txt", "b.txt", "d/tracked", "d/untracked"],
+        ),
+    ] {
+        let script = format!(
+            "#!/bin/sh\nPATH='{path}'\ncase \" $* \" in\n{action}\nesac\nexec git \"$@\"\n"
+        );
+        std::fs::write(bin.join("git"), script).unwrap();
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(bin.join("git"), executable).unwrap();
+        let mut git = engine
+            .isolate_remote_push_guarded(clone, world.url(), world.transport(), guard())
+            .unwrap();
+        let taken = world.take(&mut git, 1);
+        assert!(clone.join("d").is_symlink(), "the swap happened");
+        assert_eq!(world.files(&git, taken.id.commit()), expected);
+        let dir = git.metadata_dir().to_str().unwrap();
+        let objects = ["cat-file", "--batch-all-objects", "--batch"];
+        let objects = world
+            .repo
+            .git(&[&["--git-dir", dir], &objects[..]].concat());
+        assert!(!objects.contains("host secret"));
+        std::fs::remove_file(clone.join("d")).unwrap();
+        std::fs::rename(&saved, clone.join("d")).unwrap();
+    }
+    sandbox.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_counts_as_deleted_and_a_split_index_is_read() {
+    let sandbox = sandbox("engine::snapshot::a_fifo_counts_as_deleted_and_a_split_index_is_read");
+    let world = World::new(&sandbox);
+    world.repo.write("ignored", "forced");
+    world.repo.git(&["add", "-f", "ignored"]);
+    world.repo.git(&["update-index", "--split-index"]);
+    std::fs::remove_file(world.repo.path().join("a.txt")).unwrap();
+    sandbox
+        .command("mkfifo")
+        .args(["a.txt"])
+        .current_dir(world.repo.path())
+        .run()
+        .assert_success();
+    let mut git = world.private();
+    let taken = world.take(&mut git, 1);
+    assert_eq!(
+        world.files(&git, taken.id.commit()),
+        [".gitignore", "b.txt", "ignored"]
+    );
+    sandbox.finish();
+}
+
+#[test]
+fn a_path_that_git_refuses_fails_the_snapshot() {
+    let sandbox = sandbox("engine::snapshot::a_path_that_git_refuses_fails_the_snapshot");
+    let world = World::new(&sandbox);
+    world.repo.write("git~1", "x");
+    let error = world
+        .private()
+        .take_snapshot(&key(), 1, None, &[], &guard())
+        .unwrap_err();
+    assert!(error.to_string().contains("git~1"), "{error}");
+    sandbox.finish();
+}
+
+#[test]
+fn a_sha256_repository_works_from_taking_to_removing() {
+    let sandbox = sandbox("engine::snapshot::a_sha256_repository_works_from_taking_to_removing");
+    // Git keeps the kind of hash when the fixture initializes these again.
+    for (dir, bare) in [("work/repo", false), ("remotes/origin.git", true)] {
+        let mut init = vec!["init", "-q", "--object-format=sha256"];
+        init.extend(bare.then_some("--bare"));
+        sandbox
+            .command("git")
+            .args(init)
+            .arg(sandbox.root().join(dir))
+            .run()
+            .assert_success();
+    }
+    let world = World::new(&sandbox);
+    world.repo.write("new.txt", "new");
+    let taken = world.stored(1, None);
+    assert_eq!(taken.id.commit().len(), 64);
+    let clone = world.other_machine();
+    assert_eq!(world.restore(&taken.id, &clone).unwrap(), taken);
+    assert_eq!(
+        std::fs::read_to_string(clone.join("new.txt")).unwrap(),
+        "new"
+    );
+    let removed = world.remove(1, None).unwrap();
+    assert_eq!(removed, std::slice::from_ref(&taken.id));
+    assert!(!world.is_stored(&taken.id));
     sandbox.finish();
 }
 
@@ -389,8 +537,8 @@ fn a_ref_is_created_once_and_never_moved() {
     let sandbox = sandbox("engine::snapshot::a_ref_is_created_once_and_never_moved");
     let world = World::new(&sandbox);
     world.repo.write("new.txt", "new");
-    let git = world.private();
-    let taken = world.take(&git, 1);
+    let mut git = world.private();
+    let taken = world.take(&mut git, 1);
     assert!(!world.is_stored(&taken.id));
     world.store(&git, &taken.id).unwrap();
     world.store(&git, &taken.id).unwrap();
@@ -425,7 +573,7 @@ fn a_missing_or_mismatching_ref_is_not_found_and_changes_nothing() {
         sandbox("engine::snapshot::a_missing_or_mismatching_ref_is_not_found_and_changes_nothing");
     let world = World::new(&sandbox);
     world.repo.write("new.txt", "new");
-    let taken = world.take(&world.private(), 1);
+    let taken = world.take(&mut world.private(), 1);
     let clone = world.other_machine();
     let before = everything(&clone);
     assert_not_found(world.restore(&taken.id, &clone), &taken.id);
@@ -439,8 +587,8 @@ fn a_missing_or_mismatching_ref_is_not_found_and_changes_nothing() {
     ]);
     assert_not_found(world.restore(&taken.id, &clone), &taken.id);
     // Also where the commit itself is at hand: the ref has to be right.
-    let git = world.private();
-    world.take(&git, 1);
+    let mut git = world.private();
+    world.take(&mut git, 1);
     let (sink, guard) = (&mut RecordingMessageSink::new(), &guard());
     let fetched = world.method().fetch(&taken.id, &git, sink, guard);
     assert_not_found(fetched, &taken.id);
@@ -529,7 +677,7 @@ fn removal_respects_epoch_and_keep() {
     }
     let stored = || -> Vec<bool> { taken.iter().map(|t| world.is_stored(&t.id)).collect() };
     // Another key, and a ref that awman didn't name, are never touched.
-    let git = world.private();
+    let mut git = world.private();
     let other = git
         .take_snapshot(&SnapshotKey::new("other"), 1, None, &[], &guard())
         .unwrap()
@@ -543,7 +691,7 @@ fn removal_respects_epoch_and_keep() {
 
     // `keep` isn't on the remote: nothing goes.
     world.repo.write("new.txt", "never stored");
-    let absent = world.take(&world.private(), 3).id;
+    let absent = world.take(&mut world.private(), 3).id;
     assert_not_found(world.remove(3, Some(&absent)), &absent);
     // Nor for another key's snapshot, though that one is stored.
     assert_not_found(world.remove(3, Some(&other.id)), &other.id);
@@ -584,8 +732,8 @@ fn transport_and_credential_failures_keep_their_types() {
     for (server, auth) in [(&down, false), (&locked, true)] {
         let url = server.url("origin.git");
         let method = world.method_at(&url);
-        let git = world.private_at(world.repo.path(), &url);
-        let id = world.take(&git, 1).id;
+        let mut git = world.private_at(world.repo.path(), &url);
+        let id = world.take(&mut git, 1).id;
         let (sink, guard) = (&mut RecordingMessageSink::new(), &guard());
         for error in [
             method.store(&git, &id, sink, guard).unwrap_err(),
@@ -623,13 +771,13 @@ fn storing_fetching_and_removing_work_over_http() {
     let server = FakeGitHttp::start(&sandbox, world.bare.parent().unwrap());
     let url = server.url("origin.git");
     let method = world.method_at(&url);
-    let git = world.private_at(world.repo.path(), &url);
-    let id = world.take(&git, 1).id;
+    let mut git = world.private_at(world.repo.path(), &url);
+    let id = world.take(&mut git, 1).id;
     let (sink, guard) = (&mut RecordingMessageSink::new(), &guard());
     method.store(&git, &id, sink, guard).unwrap();
     assert!(method.is_stored(&id, sink, guard).unwrap());
     let clone = world.other_machine();
-    let target = world.private_at(&clone, &url);
+    let mut target = world.private_at(&clone, &url);
     method.fetch(&id, &target, sink, guard).unwrap();
     target.restore_snapshot(&id, guard).unwrap();
     assert_eq!(
