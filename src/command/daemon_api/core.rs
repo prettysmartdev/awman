@@ -4,6 +4,7 @@ use crate::command::error::CommandError;
 use crate::data::fs::prerequisite_grants::{GrantRecord, GrantSelector};
 use crate::data::ids::GrantId;
 use crate::data::wire::{List, ListQuery};
+use crate::data::workspace_snapshot::SnapshotMethodName;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -34,6 +35,9 @@ pub struct FeatureRecord {
     /// `worker` only (WI 0143): one entry per `workServers` entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull: Option<super::worker_pull::PullStatus>,
+    /// `worker` only: how workspace snapshots are stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshots: Option<super::worker_snapshots::SnapshotStatus>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListenerRecord {
@@ -72,7 +76,7 @@ pub async fn feature(api: &DaemonApi, f: Feature) -> Result<FeatureRecord, Comma
         .map(|name| with_worker_sides(api, api.runtime.feature_record(name)))
         .ok_or_else(|| CommandError::Other("unknown feature".into()))
 }
-/// Add `push` and `pull` to the `worker` record (WI 0143). The per-feature
+/// Add `push`, `pull` (WI 0143) and `snapshots` to the `worker` record. The per-feature
 /// fields keep 0140's meaning; these split them by arrival path.
 pub fn with_worker_sides(api: &DaemonApi, mut record: FeatureRecord) -> FeatureRecord {
     if record.name != Feature::Worker.name() {
@@ -84,6 +88,10 @@ pub fn with_worker_sides(api: &DaemonApi, mut record: FeatureRecord) -> FeatureR
         _ => Default::default(),
     });
     record.pull = Some(super::worker_pull::pull_status(api));
+    record.snapshots = Some(super::worker_snapshots::SnapshotStatus {
+        method: api.runtime.config().daemon().worker.snapshot_method,
+        readable: SnapshotMethodName::READABLE.to_vec(),
+    });
     record
 }
 pub async fn features_list(api: &DaemonApi) -> Result<Vec<FeatureRecord>, CommandError> {

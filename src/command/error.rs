@@ -548,6 +548,21 @@ pub enum CommandError {
     #[error("{message}")]
     GitAuthFailed { message: String },
 
+    /// A snapshot request that can't be right, whatever is stored.
+    #[error("invalid snapshot request: {reason}")]
+    SnapshotInvalid { reason: String },
+
+    /// A snapshot ID of a method that this awman doesn't have.
+    #[error("snapshot method '{method}' is not available in this awman")]
+    SnapshotMethodUnavailable { method: String },
+
+    #[error("workspace snapshot '{id}' is not stored in this repository")]
+    SnapshotNotFound { id: String },
+
+    /// The remote couldn't be reached or refused a snapshot operation.
+    #[error("{message}")]
+    SnapshotRemoteFailed { code: &'static str, message: String },
+
     /// The session was created with `git_auth`, but the daemon restarted and
     /// no longer holds that in-memory credential.
     #[error(
@@ -915,6 +930,9 @@ impl CommandError {
             | Self::LeaderConfigured { error, .. }
             | Self::SquadImagePreparationFailed { error, .. } => error.details(),
             Self::Relayed(error) => error.details.clone(),
+            Self::SnapshotMethodUnavailable { method } => {
+                Some(serde_json::json!({ "method": method }))
+            }
             Self::Startup { source, .. } => source.details(),
             Self::Engine(EngineError::Caller(inner)) => inner
                 .downcast_ref::<CommandError>()
@@ -991,6 +1009,7 @@ impl CommandError {
         | CommandError::GitAuthUnsupportedUrl { .. }
         | CommandError::GitAuthUnsupportedPlatform
         | CommandError::GitAuthInvalid { .. }
+        | CommandError::SnapshotInvalid { .. }
         | CommandError::AgentAmbiguous { .. }
         | CommandError::AgentReferenceEmpty => 2,
 
@@ -1036,6 +1055,9 @@ impl CommandError {
         CommandError::NotAvailableForFrontend { .. } => 1,
         CommandError::AgentOwnerGone { .. } => 1,
         CommandError::GitAuthFailed { .. }
+        | CommandError::SnapshotMethodUnavailable { .. }
+        | CommandError::SnapshotNotFound { .. }
+        | CommandError::SnapshotRemoteFailed { .. }
         | CommandError::CredentialsLost
         | CommandError::CommandSecretsLost => 1,
         CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::ProfileOwnerRequired => 1,
@@ -1114,6 +1136,8 @@ impl CommandError {
             | "workflow_prerequisites_unresolved"
             | "antigravity_setup_required"
             | "credentials_lost"
+            | "snapshot_method_unavailable"
+            | "snapshot_not_found"
             | "merge_target_dirty"
             | "merge_conflict"
             | "worktree_exists"
@@ -1152,6 +1176,7 @@ impl CommandError {
             | "git_auth_unsupported_url"
             | "git_auth_unsupported_platform"
             | "invalid_git_auth"
+            | "snapshot_invalid"
             | "agent_ambiguous"
             | "agent_reference_empty"
             | "workflow_repo_scope"
@@ -1167,6 +1192,7 @@ impl CommandError {
                 // An unfamiliar remote code remains intact, but never claims a
                 // caller-error HTTP status just because its exit value is 2/4.
                 Self::Relayed(_) => 500,
+                Self::SnapshotRemoteFailed { .. } => 502,
                 _ => match self.exit_code() {
                     2 => 400,
                     4 => 404,
@@ -1256,6 +1282,9 @@ impl CommandError {
 
             CommandError::GitAuthFailed { .. } | CommandError::CredentialsLost => {
                 crate::data::fs::api_db::failure_stages::GIT_AUTH
+            }
+            CommandError::SnapshotRemoteFailed { .. } => {
+                crate::data::fs::api_db::failure_stages::PUSH
             }
             CommandError::SettingsProfileBusy(_)
             | CommandError::NativeSessionNotFound
@@ -1349,6 +1378,9 @@ impl CommandError {
             | CommandError::GitAuthUnsupportedUrl { .. }
             | CommandError::GitAuthUnsupportedPlatform
             | CommandError::GitAuthInvalid { .. }
+            | CommandError::SnapshotInvalid { .. }
+            | CommandError::SnapshotMethodUnavailable { .. }
+            | CommandError::SnapshotNotFound { .. }
             | CommandError::RemoteSessionMissing
             | CommandError::WorkItemNotFound { .. }
             | CommandError::SpecTemplateMissing { .. }
@@ -1594,6 +1626,10 @@ impl CommandError {
             CommandError::GitAuthInvalid { .. } => "invalid_git_auth",
             CommandError::GitAuthFailed { .. } => outcome_codes::GIT_AUTH_FAILED,
             CommandError::CredentialsLost => outcome_codes::CREDENTIALS_LOST,
+            CommandError::SnapshotInvalid { .. } => "snapshot_invalid",
+            CommandError::SnapshotMethodUnavailable { .. } => "snapshot_method_unavailable",
+            CommandError::SnapshotNotFound { .. } => "snapshot_not_found",
+            CommandError::SnapshotRemoteFailed { code, .. } => code,
             CommandError::CommandSecretsLost => "secrets_lost",
 
             CommandError::RemoteSessionMissing => "remote_session_missing",

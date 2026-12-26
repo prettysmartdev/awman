@@ -404,6 +404,7 @@ impl DaemonRuntime {
             detail: status.detail,
             push: None,
             pull: None,
+            snapshots: None,
             restarts: state.restarts,
             last_error: state.last_error,
             since_at: state.since,

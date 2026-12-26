@@ -1,5 +1,5 @@
-//! `git_auth` on `POST /v1/worker/sessions` and `/v1/worker/runs` `session`
-//! (WI 0145). Request-only: values are read straight into `SecretString`
+//! `git_auth` on `POST /v1/worker/sessions`, `/v1/worker/snapshots/release` and
+//! the `session` of `/v1/worker/runs` (WI 0145). Request-only: values are read straight into `SecretString`
 //! before any generic JSON copy (and therefore any idempotency fingerprint)
 //! exists; the generic copy keeps only `{kind, username}`. No `Serialize`.
 use std::fmt;

@@ -14,6 +14,7 @@ pub mod terminals;
 pub mod worker;
 // WI 0143: `/v1/worker/{servers,queue,leases}` over the Layer 2 pull worker.
 pub mod worker_pull;
+pub mod worker_snapshots;
 pub mod workflow_view;
 use crate::command::commands::squad::gateway::TaskGateway;
 use crate::command::daemon_runtime::DaemonRuntime;

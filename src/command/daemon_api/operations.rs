@@ -106,6 +106,7 @@ pub enum Operation {
     WorkerCommandsCredentialsUpdate,
     WorkerCommandsCredentialsGet,
     WorkerRunsCreate,
+    WorkerSnapshotsRelease,
     WorkerServersList,
     WorkerServersGet,
     WorkerQueueList,
@@ -204,7 +205,7 @@ impl Operation {
             Self::WorkerCommandsWorkflow => Feature::Worker,
             Self::WorkerCommandsOutputs => Feature::Worker,
             Self::WorkerCommandsOutput => Feature::Worker,
-            Self::WorkerRunsCreate => Feature::Worker,
+            Self::WorkerRunsCreate | Self::WorkerSnapshotsRelease => Feature::Worker,
             Self::WorkerServersList
             | Self::WorkerServersGet
             | Self::WorkerQueueList
@@ -304,6 +305,7 @@ impl Operation {
             Self::WorkerCommandsOutputs => "worker.commands.outputs",
             Self::WorkerCommandsOutput => "worker.commands.output",
             Self::WorkerRunsCreate => "worker.runs.create",
+            Self::WorkerSnapshotsRelease => "worker.snapshots.release",
             Self::WorkerServersList => "worker.servers.list",
             Self::WorkerServersGet => "worker.servers.get",
             Self::WorkerQueueList => "worker.queue.list",
