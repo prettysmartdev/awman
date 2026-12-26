@@ -1223,6 +1223,8 @@ impl SqliteSessionStore {
                 "INSERT OR IGNORE INTO purged_sessions(id) VALUES (?1)",
                 params![sid],
             )?;
+            let snapshots = "DELETE FROM session_snapshots WHERE session_id = ?1";
+            conn.execute(snapshots, params![sid])?;
             conn.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
             deleted.push((sid.clone(), cmd_count));
         }

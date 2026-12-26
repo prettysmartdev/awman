@@ -18,7 +18,7 @@ use super::{GitEngine, GitFrontend, FALLBACK_COMMIT_EMAIL, FALLBACK_COMMIT_NAME}
 use crate::data::fs::git_metadata::{GitMetadataCopy, MAX_FILE_BYTES};
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::git_transport::{GitTransportOp, SafeRemote};
-use crate::data::workspace_snapshot::{SnapshotGap, SnapshotId, SnapshotKey};
+use crate::data::workspace_snapshot::{SnapshotGap, SnapshotId, SnapshotKey, WorkspaceSnapshot};
 use crate::engine::error::EngineError;
 
 type Result<T> = std::result::Result<T, EngineError>;
@@ -33,15 +33,6 @@ const MAX_REFS_PER_PUSH: usize = 150;
 /// Listing reads no file but ignore rules, so it is quick unless an agent put
 /// a FIFO where Git expects one of those.
 const LISTING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// A snapshot, with what tells whether a workspace has changed since.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkspaceSnapshot {
-    pub id: SnapshotId,
-    pub tree: String,
-    /// The commit that the agent was on.
-    pub head: String,
-}
 
 /// What a clean-up did with the snapshots that it was allowed to remove.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -96,6 +87,7 @@ pub trait SnapshotMethod: Send + Sync {
 
 /// `git-refs`: each snapshot is a commit under a hidden ref of its own, in the
 /// session's repository. A ref is only ever created or deleted, never moved.
+#[derive(Clone)]
 pub struct GitRefs {
     pub engine: GitEngine,
     pub url: String,
@@ -322,6 +314,7 @@ impl RemotePushGit {
         &mut self,
         key: &SnapshotKey,
         epoch: u64,
+        number: u64,
         previous: Option<&WorkspaceSnapshot>,
         placed: &[String],
         guard: &TransportGuard,
@@ -359,11 +352,6 @@ impl RemotePushGit {
             ],
             guard,
         )?;
-        let number = previous
-            .filter(|previous| previous.id.epoch() == epoch)
-            .map_or(0, |previous| previous.id.number())
-            .checked_add(1)
-            .ok_or_else(|| EngineError::Git("no snapshot number is left in this epoch".into()))?;
         let id = SnapshotId::new(key.clone(), epoch, number, &commit)
             .map_err(|error| EngineError::Git(error.to_string()))?;
         Ok(Some(WorkspaceSnapshot { id, tree, head }))

@@ -64,6 +64,18 @@ fn text(
 }
 
 impl GitEngine {
+    /// The files that Git neither tracks nor ignores.
+    pub fn untracked_files(&self, root: &Path) -> Result<Vec<String>, EngineError> {
+        let args = ["ls-files", "--others", "--exclude-standard", "-z"];
+        let listed = read(self.env(), root, &args)?;
+        let names = listed
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty());
+        Ok(names
+            .filter_map(|name| String::from_utf8(name.to_vec()).ok())
+            .collect())
+    }
+
     /// HEAD before dispatch. None also covers a non-git session or an unborn HEAD.
     pub fn command_base_sha(&self, root: &Path) -> Option<String> {
         self.try_command_base_sha(root).ok().flatten()

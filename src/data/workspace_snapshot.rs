@@ -177,6 +177,15 @@ fn is_hex(text: &str, lengths: &[usize]) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// A snapshot, with what tells whether a workspace has changed since.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSnapshot {
+    pub id: SnapshotId,
+    pub tree: String,
+    /// The commit that the agent was on.
+    pub head: String,
+}
+
 /// `snapshots` of a session, as its creator sent it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSnapshots {

@@ -556,7 +556,7 @@ pub enum CommandError {
     #[error("snapshot method '{method}' is not available in this awman")]
     SnapshotMethodUnavailable { method: String },
 
-    #[error("workspace snapshot '{id}' is not stored in this repository")]
+    #[error("workspace snapshot '{id}' was not found")]
     SnapshotNotFound { id: String },
 
     /// Nothing was taken. `path` is one example of what would be missing.

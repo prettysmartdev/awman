@@ -22,7 +22,7 @@ use crate::data::workspace_snapshot::{
 };
 use crate::engine::error::EngineError;
 use crate::engine::git::push_retry::PUSH_FIRST_ATTEMPT_TIMEOUT;
-use crate::engine::git::snapshot::{GitRefs, SnapshotMethod};
+use crate::engine::git::snapshot::{GitRefs, SnapshotMethod, SnapshotRemoval};
 use crate::engine::git::transport::TransportGuard;
 
 /// `snapshots` in `/v1/status`.
@@ -65,13 +65,13 @@ const MAX_KEY_CHARS: usize = 200;
 /// Each running release holds a thread and a Git process.
 const MAX_RUNNING_RELEASES: usize = 4;
 
-/// The running releases of one daemon.
-pub struct SnapshotReleases {
+/// What stops all snapshot work of one daemon, and limits its releases.
+pub struct SnapshotGate {
     stop: RwLock<CancellationToken>,
     slots: Arc<Semaphore>,
 }
 
-impl Default for SnapshotReleases {
+impl Default for SnapshotGate {
     fn default() -> Self {
         Self {
             stop: RwLock::default(),
@@ -80,16 +80,19 @@ impl Default for SnapshotReleases {
     }
 }
 
-impl SnapshotReleases {
-    /// Accept releases again when the worker feature starts.
+impl SnapshotGate {
+    /// Accept work again when the worker feature starts.
     pub fn start(&self) {
         *self.stop.write().expect("snapshot release lock") = CancellationToken::new();
     }
-    /// End every release, and any that a request still begins.
+    /// End all of it, and any that a request still begins.
     pub fn stop(&self) {
         self.stop.read().expect("snapshot release lock").cancel();
     }
-    fn token(&self) -> CancellationToken {
+    pub(super) fn is_stopped(&self) -> bool {
+        self.token().is_cancelled()
+    }
+    pub(super) fn token(&self) -> CancellationToken {
         let stop = self.stop.read().expect("snapshot release lock");
         stop.child_token()
     }
@@ -105,7 +108,7 @@ pub async fn release(
     if !api.push_enabled() {
         return Err(AdmissionError::FeatureDisabled);
     }
-    let cancel = api.snapshot_releases.token();
+    let cancel = api.snapshots.token();
     let _cancel_on_drop = cancel.clone().drop_guard();
     run(api, request, git_auth, cancel.clone())
         .await
@@ -131,14 +134,14 @@ fn parse_key(key: &str) -> Result<SnapshotKey, CommandError> {
     Ok(SnapshotKey::new(key))
 }
 
-fn parse_epoch(epoch: &serde_json::Number) -> Result<u64, CommandError> {
+pub(super) fn parse_epoch(epoch: &serde_json::Number) -> Result<u64, CommandError> {
     epoch
         .as_u64()
         .filter(|epoch| *epoch <= MAX_LEASE_EPOCH)
         .ok_or_else(|| invalid("lease_epoch must be a whole number from 0 to 9007199254740991"))
 }
 
-fn parse_id(field: &str, id: &str) -> Result<SnapshotId, CommandError> {
+pub(super) fn parse_id(field: &str, id: &str) -> Result<SnapshotId, CommandError> {
     match id.parse::<SnapshotId>() {
         Ok(id) if id.epoch() <= MAX_LEASE_EPOCH && id.number() < MAX_LEASE_EPOCH => Ok(id),
         Ok(_) | Err(SnapshotIdError::Invalid) => {
@@ -150,7 +153,11 @@ fn parse_id(field: &str, id: &str) -> Result<SnapshotId, CommandError> {
     }
 }
 
-fn parse_id_of(key: &SnapshotKey, field: &str, id: &str) -> Result<SnapshotId, CommandError> {
+pub(super) fn parse_id_of(
+    key: &SnapshotKey,
+    field: &str,
+    id: &str,
+) -> Result<SnapshotId, CommandError> {
     let id = parse_id(field, id)?;
     if id.key() != key {
         return Err(invalid(format!("{field} is a snapshot of another key")));
@@ -176,8 +183,11 @@ pub fn first_epoch(snapshots: &SessionSnapshots) -> Option<u64> {
 /// The one check that a caller still owns the session's line of work: before
 /// a snapshot is taken, and again before it is pushed. Until sessions have
 /// owner leases, the caller's own number counts, which only goes up.
-#[allow(dead_code)]
-fn check_epoch(store: &SqliteSessionStore, session: &str, epoch: u64) -> Result<(), CommandError> {
+pub(super) fn check_epoch(
+    store: &SqliteSessionStore,
+    session: &str,
+    epoch: u64,
+) -> Result<(), CommandError> {
     match store.raise_snapshot_epoch(session, epoch)? {
         true => Ok(()),
         false => Err(CommandError::SnapshotLeaseLost { epoch }),
@@ -202,8 +212,11 @@ async fn run(
         .keep
         .map(|id| parse_id_of(&key, "keep", &id))
         .transpose()?;
-    // A `keep` that a session here still has as `pending` or `failed` is to be
-    // `409 snapshot_pending`. There is none until sessions take snapshots.
+    if let Some(id) = &keep {
+        if api.store.snapshot_is_unsafe(id)? {
+            return Err(CommandError::SnapshotPending { id: id.to_string() });
+        }
+    }
     let credential = git_auth
         .map(|spec| {
             git_auth_scope(&url).map(|scope| Arc::new(SessionGitCredential { spec, scope }))
@@ -218,35 +231,54 @@ async fn run(
         )?,
         url,
     };
-    let slot = Arc::clone(&api.snapshot_releases.slots)
+    let slot = Arc::clone(&api.snapshots.slots)
         .try_acquire_owned()
         .map_err(|_| CommandError::SnapshotReleaseBusy)?;
     let deadline = std::time::Instant::now() + PUSH_FIRST_ATTEMPT_TIMEOUT;
     let mut guard = TransportGuard::new(cancel);
     guard.attempt_end = Some(deadline);
     // The slot and the credential ticket (in `method`) end with the Git work.
+    let store = api.store.clone();
     let removal = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        method.remove_older(
-            &key,
-            epoch,
-            keep.as_ref(),
-            &mut RecordingMessageSink::new(),
-            &guard,
-        )
+        remove_older(&store, &method, &key, epoch, keep.as_ref(), &guard)
     })
     .await
-    .map_err(|error| CommandError::Other(error.to_string()))?
-    .map_err(|error| remote_failure(error, std::time::Instant::now() >= deadline))?;
+    .map_err(|error| CommandError::Other(error.to_string()))??;
     Ok(SnapshotsReleased {
         removed: removal.removed.len(),
         failed: removal.failed.len(),
     })
 }
 
+/// Remove what [`SnapshotId::may_remove`] allows, and note in the sessions here
+/// what is gone, so that none of them names it again. That is noted first: a
+/// snapshot that is taken meanwhile must not name one that is about to go.
+pub(super) fn remove_older(
+    store: &SqliteSessionStore,
+    method: &GitRefs,
+    key: &SnapshotKey,
+    epoch: u64,
+    keep: Option<&SnapshotId>,
+    guard: &TransportGuard,
+) -> Result<SnapshotRemoval, CommandError> {
+    let may_go = |id: &SnapshotId| id.key() == key && id.may_remove(epoch, keep);
+    store.mark_snapshots_removed(true, may_go)?;
+    let sink = &mut RecordingMessageSink::new();
+    let result = method.remove_older(key, epoch, keep, sink, guard);
+    match &result {
+        Ok(removal) => store.mark_snapshots_removed(false, |id| removal.failed.contains(id))?,
+        Err(EngineError::SnapshotNotFound { .. }) => store.mark_snapshots_removed(false, may_go)?,
+        // Some may be gone.
+        Err(_) => {}
+    }
+    let timed_out = guard.remaining_timeout().is_zero();
+    result.map_err(|error| remote_failure(error, timed_out))
+}
+
 /// `timed_out`: the deadline of the whole call has passed. A remote that began
 /// an answer and then stalled is as unreachable as one that never answered.
-fn remote_failure(error: EngineError, timed_out: bool) -> CommandError {
+pub(super) fn remote_failure(error: EngineError, timed_out: bool) -> CommandError {
     let message = error.to_string();
     match (&error, git_failure_code(&error)) {
         (EngineError::SnapshotNotFound { id }, _) => {

@@ -104,7 +104,10 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
                 .setup_stopping
                 .store(false, std::sync::atomic::Ordering::Release);
         }
-        self.shared.snapshot_releases.start();
+        if let Err(error) = self.shared.store.fail_lost_snapshots() {
+            tracing::error!(%error, "Failed to end the snapshots of an earlier run");
+        }
+        self.shared.snapshots.start();
         self.pull_handle(core)?;
         let pull = self.pull.get().expect("pull initialized").clone();
         let stop = CancellationToken::new();
@@ -257,8 +260,9 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
         Ok(task)
     }
     async fn drain(&self) {
-        // Repeating a release is safe, so stopping never waits for a remote.
-        self.shared.snapshot_releases.stop();
+        // Repeating a release is safe, and a snapshot that isn't stored then
+        // fails, so stopping never waits for a remote.
+        self.shared.snapshots.stop();
         if let Some(stop) = self.stop.lock().unwrap().take() {
             stop.cancel();
         }
@@ -271,7 +275,7 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
         }
     }
     async fn stop_now(&self) {
-        self.shared.snapshot_releases.stop();
+        self.shared.snapshots.stop();
         if let Some(stop) = self.stop.lock().unwrap().take() {
             stop.cancel();
         }

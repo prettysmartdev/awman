@@ -3,10 +3,10 @@
 
 use crate::support;
 use awman::data::message::RecordingMessageSink;
-use awman::data::workspace_snapshot::{SnapshotGap, SnapshotId, SnapshotKey};
+use awman::data::workspace_snapshot::{SnapshotGap, SnapshotId, SnapshotKey, WorkspaceSnapshot};
 use awman::engine::error::EngineError;
 use awman::engine::git::remote_push::RemotePushGit;
-use awman::engine::git::snapshot::{GitRefs, SnapshotMethod, WorkspaceSnapshot};
+use awman::engine::git::snapshot::{GitRefs, SnapshotMethod};
 use awman::engine::git::transport::{CredentialSource, HostGitTransport, TransportGuard};
 use awman::engine::git::GitEngine;
 use awman_test_support::capability::{LocalGit, Loopback};
@@ -117,7 +117,7 @@ impl<'a> World<'a> {
     }
 
     fn take(&self, git: &mut RemotePushGit, epoch: u64) -> WorkspaceSnapshot {
-        git.take_snapshot(&key(), epoch, None, &[], &guard())
+        git.take_snapshot(&key(), epoch, 1, None, &[], &guard())
             .unwrap()
             .expect("a first snapshot is always new")
     }
@@ -126,7 +126,14 @@ impl<'a> World<'a> {
     fn stored(&self, epoch: u64, previous: Option<&WorkspaceSnapshot>) -> WorkspaceSnapshot {
         let mut git = self.private();
         let taken = git
-            .take_snapshot(&key(), epoch, previous, &[], &guard())
+            .take_snapshot(
+                &key(),
+                epoch,
+                next(epoch, previous),
+                previous,
+                &[],
+                &guard(),
+            )
             .unwrap()
             .expect("the workspace changed");
         self.store(&git, &taken.id).unwrap();
@@ -204,6 +211,12 @@ impl<'a> World<'a> {
     }
 }
 
+/// The number after `previous`, which starts again with each epoch.
+fn next(epoch: u64, previous: Option<&WorkspaceSnapshot>) -> u64 {
+    let same = previous.filter(|previous| previous.id.epoch() == epoch);
+    same.map_or(1, |previous| previous.id.number() + 1)
+}
+
 /// Every file of the clone, `.git` included, with its bytes.
 fn everything(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut found = Vec::new();
@@ -225,7 +238,7 @@ fn everything(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 fn assert_incomplete(world: &World<'_>, path: &str, reason: SnapshotGap) {
     let mut git = world.private();
     let before = std::fs::read_dir(world.sandbox.work()).unwrap().count();
-    match git.take_snapshot(&key(), 1, None, &[], &guard()) {
+    match git.take_snapshot(&key(), 1, 1, None, &[], &guard()) {
         Err(EngineError::SnapshotIncomplete {
             path: found,
             reason: why,
@@ -288,7 +301,7 @@ fn a_snapshot_holds_tracked_and_untracked_files_but_not_ignored_or_placed_ones()
     let mut git = world.private();
     let placed = ["Dockerfile.placed".to_owned(), "not-there".to_owned()];
     let taken = git
-        .take_snapshot(&key(), 1, None, &placed, &guard())
+        .take_snapshot(&key(), 1, 1, None, &placed, &guard())
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -339,17 +352,15 @@ fn index_flags_directory_swaps_and_conflicts_do_not_hide_what_is_on_disk() {
 }
 
 #[test]
-fn an_unchanged_workspace_makes_no_new_snapshot_and_changes_are_numbered() {
-    let sandbox = sandbox(
-        "engine::snapshot::an_unchanged_workspace_makes_no_new_snapshot_and_changes_are_numbered",
-    );
+fn an_unchanged_workspace_makes_no_new_snapshot() {
+    let sandbox = sandbox("engine::snapshot::an_unchanged_workspace_makes_no_new_snapshot");
     let world = World::new(&sandbox);
     let repo = &world.repo;
     repo.write("new.txt", "new");
     let take = |key: &SnapshotKey, epoch, previous: &WorkspaceSnapshot| {
         world
             .private()
-            .take_snapshot(key, epoch, Some(previous), &[], &guard())
+            .take_snapshot(key, epoch, 2, Some(previous), &[], &guard())
             .unwrap()
     };
     let first = world.take(&mut world.private(), 3);
@@ -357,7 +368,7 @@ fn an_unchanged_workspace_makes_no_new_snapshot_and_changes_are_numbered() {
     assert_eq!(take(&key(), 3, &first), None);
     // Another line of work can't use this one's ID.
     let fork = take(&SnapshotKey::new("fork"), 3, &first).unwrap();
-    assert_eq!((fork.id.number(), &fork.tree), (1, &first.tree));
+    assert_eq!(fork.tree, first.tree);
 
     // The same files, but the agent committed them.
     repo.commit("agent");
@@ -365,15 +376,6 @@ fn an_unchanged_workspace_makes_no_new_snapshot_and_changes_are_numbered() {
     assert_eq!((second.id.number(), &second.tree), (2, &first.tree));
     assert_eq!(second.head, repo.head());
 
-    repo.write("new.txt", "newer");
-    let mut last = second.clone();
-    last.id = SnapshotId::new(key(), 3, u64::MAX, second.id.commit()).unwrap();
-    let full = world
-        .private()
-        .take_snapshot(&key(), 3, Some(&last), &[], &guard());
-    assert!(matches!(full, Err(EngineError::Git(_))), "{full:?}");
-    let third = take(&key(), 4, &second).unwrap();
-    assert_eq!((third.id.epoch(), third.id.number()), (4, 1));
     sandbox.finish();
 }
 
@@ -387,7 +389,7 @@ fn an_empty_repository_and_a_nested_one_are_typed_errors() {
     let take = |path: &Path| {
         world
             .private_at(path, world.url())
-            .take_snapshot(&key(), 1, None, &[], &guard())
+            .take_snapshot(&key(), 1, 1, None, &[], &guard())
     };
     assert!(matches!(
         take(empty.path()),
@@ -521,7 +523,7 @@ fn a_workspace_that_changes_while_it_is_read_is_read_once_more() {
     let changed = |cases: &str| {
         let result = world
             .private_with_git(cases)
-            .take_snapshot(&key(), 1, None, &[], &guard());
+            .take_snapshot(&key(), 1, 1, None, &[], &guard());
         match result {
             Err(EngineError::SnapshotWorkspaceChanged { path }) => path,
             other => panic!("{other:?}"),
@@ -586,7 +588,7 @@ fn only_the_index_files_in_use_are_copied_and_their_size_is_bounded() {
     let mut git = world.private();
     sparse("index");
     let error = git
-        .take_snapshot(&key(), 1, None, &[], &guard())
+        .take_snapshot(&key(), 1, 1, None, &[], &guard())
         .unwrap_err();
     assert!(error.to_string().contains("too large"), "{error}");
     sandbox.finish();
@@ -621,7 +623,7 @@ fn a_path_that_git_refuses_fails_the_snapshot() {
     world.repo.write("git~1", "x");
     let error = world
         .private()
-        .take_snapshot(&key(), 1, None, &[], &guard())
+        .take_snapshot(&key(), 1, 1, None, &[], &guard())
         .unwrap_err();
     assert!(error.to_string().contains("git~1"), "{error}");
     sandbox.finish();
@@ -816,7 +818,7 @@ fn restoring_gives_the_files_the_agents_commit_and_unstaged_changes() {
     // And the second machine sees nothing new to save.
     let again = world
         .private_at(&clone, world.url())
-        .take_snapshot(&key(), 2, Some(&restored), &[], &guard())
+        .take_snapshot(&key(), 2, 1, Some(&restored), &[], &guard())
         .unwrap();
     assert_eq!(again, None);
 
@@ -839,7 +841,7 @@ fn removal_respects_epoch_and_keep() {
     // Another key, and a ref that awman didn't name, are never touched.
     let mut git = world.private();
     let other = git
-        .take_snapshot(&SnapshotKey::new("other"), 1, None, &[], &guard())
+        .take_snapshot(&SnapshotKey::new("other"), 1, 1, None, &[], &guard())
         .unwrap()
         .unwrap();
     world.store(&git, &other.id).unwrap();
@@ -1208,7 +1210,7 @@ fn a_moved_or_new_submodule_is_there_after_a_restore() {
     );
     let next = world
         .private_at(&clone, world.url())
-        .take_snapshot(&key(), 2, None, &[], &guard())
+        .take_snapshot(&key(), 2, 1, None, &[], &guard())
         .unwrap()
         .unwrap();
     assert_eq!(next.tree, taken.tree);
@@ -1280,7 +1282,7 @@ fn a_directory_swapped_for_a_link_shows_nothing_of_the_host() {
     );
     let mut git = world.private_with_git(&swap);
     let error = git
-        .take_snapshot(&key(), 1, None, &[], &guard())
+        .take_snapshot(&key(), 1, 1, None, &[], &guard())
         .unwrap_err();
     assert!(away.is_dir(), "nothing was swapped");
     let gap = SnapshotGap::SubmoduleChanges;
@@ -1323,7 +1325,7 @@ fn a_submodule_that_costs_too_much_is_refused() {
     let gap = SnapshotGap::SubmoduleChanges;
     match world
         .private()
-        .take_snapshot(&key(), 1, None, &[], &guard())
+        .take_snapshot(&key(), 1, 1, None, &[], &guard())
     {
         Err(EngineError::SnapshotIncomplete { reason, .. }) => assert_eq!(reason, gap),
         other => panic!("{other:?}"),
@@ -1340,7 +1342,7 @@ fn a_fault_of_this_machine_is_no_change_in_a_submodule() {
     let full = "*' --git-dir='*' fast-import '*) echo 'No space left on device' >&2; exit 128;;";
     let error = world
         .private_with_git(full)
-        .take_snapshot(&key(), 1, None, &[], &guard())
+        .take_snapshot(&key(), 1, 1, None, &[], &guard())
         .unwrap_err();
     assert!(matches!(&error, EngineError::Git(_)), "{error:?}");
     sandbox.finish();

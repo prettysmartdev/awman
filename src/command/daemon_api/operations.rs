@@ -107,6 +107,8 @@ pub enum Operation {
     WorkerCommandsCredentialsGet,
     WorkerRunsCreate,
     WorkerSnapshotsRelease,
+    WorkerSessionsSnapshotsTake,
+    WorkerSessionsSnapshotsGet,
     WorkerServersList,
     WorkerServersGet,
     WorkerQueueList,
@@ -205,7 +207,10 @@ impl Operation {
             Self::WorkerCommandsWorkflow => Feature::Worker,
             Self::WorkerCommandsOutputs => Feature::Worker,
             Self::WorkerCommandsOutput => Feature::Worker,
-            Self::WorkerRunsCreate | Self::WorkerSnapshotsRelease => Feature::Worker,
+            Self::WorkerRunsCreate
+            | Self::WorkerSnapshotsRelease
+            | Self::WorkerSessionsSnapshotsTake
+            | Self::WorkerSessionsSnapshotsGet => Feature::Worker,
             Self::WorkerServersList
             | Self::WorkerServersGet
             | Self::WorkerQueueList
@@ -306,6 +311,8 @@ impl Operation {
             Self::WorkerCommandsOutput => "worker.commands.output",
             Self::WorkerRunsCreate => "worker.runs.create",
             Self::WorkerSnapshotsRelease => "worker.snapshots.release",
+            Self::WorkerSessionsSnapshotsTake => "worker.sessions.snapshots.take",
+            Self::WorkerSessionsSnapshotsGet => "worker.sessions.snapshots.get",
             Self::WorkerServersList => "worker.servers.list",
             Self::WorkerServersGet => "worker.servers.get",
             Self::WorkerQueueList => "worker.queue.list",
@@ -346,6 +353,7 @@ impl Operation {
                 | Self::WorkerRunsCreate
                 // Reaches a caller-named remote, so it is gated like a session.
                 | Self::WorkerSnapshotsRelease
+                | Self::WorkerSessionsSnapshotsTake
                 | Self::WorkerQueueClaim
                 | Self::SquadTasksCreate
                 | Self::SquadRunsCreate
@@ -403,6 +411,8 @@ impl Operation {
                 | Self::WorkerCommandsCredentialsUpdate
                 | Self::WorkerCommandsCredentialsGet
                 | Self::WorkerSnapshotsRelease
+                | Self::WorkerSessionsSnapshotsTake
+                | Self::WorkerSessionsSnapshotsGet
         )
     }
     /// The pull routes (WI 0143) remain owner-socket only.
