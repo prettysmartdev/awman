@@ -529,8 +529,12 @@ impl RemotePushGit {
         let commit = snapshot.id.commit();
         let args = ["merge-tree", "--write-tree", &base, tip, commit];
         let output = self.snapshot_output(&args, None, guard)?;
-        let tree = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        Ok(output.status.success().then_some(tree))
+        // 1 is a conflict, and 129 a Git that doesn't know the option.
+        if matches!(output.status.code(), Some(1 | 129)) {
+            return Ok(None);
+        }
+        let tree = checked("merge-tree", output)?;
+        Ok(Some(String::from_utf8_lossy(&tree).trim().to_owned()))
     }
 
     /// Make the clone hold the files of `tree`: `head` becomes `HEAD` of the
