@@ -386,9 +386,12 @@ pub struct WorkflowEngine {
     workflow_context_permission: Option<OverlayPermission>,
     yolo: bool,
     non_interactive: bool,
-    /// No teardown may run: an `abort_on_failure` step failed, or an agent
-    /// that could not be stopped may still be changing the workspace.
+    /// No teardown may run: an `abort_on_failure` step failed. A cancel
+    /// clears it, so a cancelled run still tears down.
     abort_on_failure_triggered: bool,
+    /// An agent could not be stopped and may still be changing the
+    /// workspace: nothing else starts there, cancelled or not.
+    agent_not_stopped: bool,
     last_exit_info: Option<AgentExitInfo>,
     /// Automatic credential refresh/retry is permitted once per workflow step.
     /// Kept independently of an individual container slot so a relaunch cannot
@@ -619,8 +622,13 @@ impl WorkflowEngine {
         self.step_command_options = options.into_iter().collect();
     }
 
+    /// An agent could not be stopped and may still be changing the workspace.
+    pub fn agent_not_stopped(&self) -> bool {
+        self.agent_not_stopped
+    }
+
     pub fn abort_on_failure_triggered(&self) -> bool {
-        self.abort_on_failure_triggered
+        self.abort_on_failure_triggered || self.agent_not_stopped
     }
 
     /// The resolved per-workflow concurrency cap (`None` = unlimited). Resolved
@@ -957,6 +965,7 @@ impl WorkflowEngine {
             yolo: false,
             non_interactive: false,
             abort_on_failure_triggered: false,
+            agent_not_stopped: false,
             last_exit_info: None,
             auth_retries_used: HashSet::new(),
             auto_retried_steps: HashSet::new(),
@@ -1075,8 +1084,7 @@ impl WorkflowEngine {
                 self.msg_warning(format!(
                     "{prefix}stopping {label} failed; it may still be running: {error}"
                 ));
-                // A cancelled run still tears down, in its cancelled mode.
-                self.abort_on_failure_triggered |= !cancelled;
+                self.agent_not_stopped = true;
             }
         }
         results

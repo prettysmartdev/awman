@@ -367,7 +367,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     row(
         "agents.automation.cancelTimeout",
         Duration,
-        "\"10s\"",
+        "\"20s\"",
         Task,
         false,
         "Total time to stop an owned agent after cancellation is accepted (1s to 1h).",

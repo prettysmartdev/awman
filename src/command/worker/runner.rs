@@ -1067,6 +1067,13 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
                 .await
             {
                 tracing::error!(%error, id = %job_id, "failed to stop cancelled command containers");
+                // The work server must not take the workspace as free.
+                active.finish.lock().unwrap().release.get_or_insert((
+                    ReleaseReason::Error,
+                    Some(format!(
+                        "the job's containers could not be stopped: {error}"
+                    )),
+                ));
             }
         };
         tokio::select! {

@@ -67,7 +67,7 @@ pub struct AutomationTimeouts {
 
 impl AutomationTimeouts {
     pub const DEFAULT_STARTUP_SECS: u64 = 120;
-    pub const DEFAULT_CANCEL_SECS: u64 = 10;
+    pub const DEFAULT_CANCEL_SECS: u64 = 20;
     pub const DEFAULT_OUTPUT_DRAIN_SECS: u64 = 5;
     /// Every budget must be within `1s..=1h`.
     pub const MIN: std::time::Duration = std::time::Duration::from_secs(1);
@@ -117,7 +117,7 @@ impl AutomationConfig {
     }
 
     /// The budgets a launch snapshots: merged values over the defaults
-    /// (`120s`, `10s`, `5s`), with drain <= cancel enforced on the result.
+    /// (`120s`, `20s`, `5s`), with drain <= cancel enforced on the result.
     pub fn resolve(&self) -> Result<AutomationTimeouts, DataError> {
         self.validate()?;
         let defaults = AutomationTimeouts::default();
@@ -273,7 +273,7 @@ mod automation_timeout_tests {
     }
 
     #[test]
-    fn defaults_are_120s_10s_5s() {
+    fn defaults_are_120s_20s_5s() {
         let resolved = AutomationConfig::default().resolve().unwrap();
         assert_eq!(resolved, AutomationTimeouts::default());
         assert_eq!(
@@ -282,7 +282,7 @@ mod automation_timeout_tests {
                 resolved.cancel.as_str(),
                 resolved.output_drain.as_str()
             ),
-            ("120s", "10s", "5s")
+            ("120s", "20s", "5s")
         );
     }
 

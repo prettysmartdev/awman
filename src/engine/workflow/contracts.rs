@@ -2774,7 +2774,7 @@ async fn a_failed_stop_from_the_board_starts_nothing_else() {
         let trace = run.trace.clone();
         run.answer(action.clone());
         run.ctrl_w("build");
-        let (result, engine, seen) = run.ended().await;
+        let (result, mut engine, seen) = run.ended().await;
         if action == NextAction::Abort {
             assert_eq!(result.unwrap(), WorkflowOutcome::Aborted);
         } else {
@@ -2782,6 +2782,9 @@ async fn a_failed_stop_from_the_board_starts_nothing_else() {
         }
         assert_eq!(failed_stops(&seen), [&failed_stop("build")], "{action:?}");
         assert!(engine.abort_on_failure_triggered());
+        // A cancel does not bring teardown back beside that agent.
+        engine.cancel_run().await.unwrap();
+        assert!(engine.abort_on_failure_triggered(), "{action:?}");
         assert_eq!(trace.lock().unwrap().launched, ["build"], "{action:?}");
     }
     s.finish();

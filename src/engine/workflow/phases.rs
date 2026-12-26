@@ -408,8 +408,7 @@ impl WorkflowEngine {
                     continue;
                 }
                 outcome.any_failed = true;
-                // Also set by an on_failure agent that could not be stopped.
-                if abort || self.abort_on_failure_triggered {
+                if abort || self.agent_not_stopped {
                     outcome.aborted = true;
                     // A setup abort stops the whole run: the main phase must
                     // not start and teardown must not run. Teardown is already
@@ -712,7 +711,7 @@ impl WorkflowEngine {
             }
             // The agent could not be stopped and may still be changing the
             // workspace: nothing else starts there.
-            if self.abort_on_failure_triggered {
+            if self.agent_not_stopped {
                 self.set_phase_step_failed(kind, idx, "the on_failure agent could not be stopped");
                 break;
             }
