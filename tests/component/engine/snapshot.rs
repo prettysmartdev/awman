@@ -1180,6 +1180,42 @@ fn a_clean_submodule_is_accepted_and_any_change_in_it_is_refused() {
 }
 
 #[test]
+fn a_moved_or_new_submodule_is_there_after_a_restore() {
+    let sandbox = sandbox("engine::snapshot::a_moved_or_new_submodule_is_there_after_a_restore");
+    let world = World::new(&sandbox);
+    let old = world.repo.head();
+    let set = |path: &str, commit: &str| {
+        let entry = format!("160000,{commit},{path}");
+        let git = &world.repo;
+        git.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    };
+    for path in ["same", "moved", "gone"] {
+        set(path, &old);
+        std::fs::create_dir(world.repo.path().join(path)).unwrap();
+    }
+    world.repo.git(&["commit", "-q", "-m", "submodules"]);
+    let new = world.repo.head();
+    set("moved", &new);
+    set("new", &new);
+    std::fs::create_dir(world.repo.path().join("new")).unwrap();
+    std::fs::remove_dir(world.repo.path().join("gone")).unwrap();
+    let taken = world.stored(1, None);
+    let clone = world.other_machine();
+    world.restore(&taken.id, &clone).unwrap();
+    assert_eq!(
+        world.git_at(&clone, &["status", "--porcelain", "--no-renames"]),
+        "D gone\nM  moved\nA  new"
+    );
+    let next = world
+        .private_at(&clone, world.url())
+        .take_snapshot(&key(), 2, None, &[], &guard())
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.tree, taken.tree);
+    sandbox.finish();
+}
+
+#[test]
 fn only_what_a_submodule_ignores_itself_is_no_change_in_it() {
     let sandbox =
         sandbox("engine::snapshot::only_what_a_submodule_ignores_itself_is_no_change_in_it");

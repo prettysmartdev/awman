@@ -432,6 +432,22 @@ impl RemotePushGit {
                 guard,
             )?;
         }
+        // The commit of a submodule is nowhere on the disk, only in the index.
+        let of_submodules = |commit: &str| -> Result<HashSet<Vec<u8>>> {
+            let entries = self.snapshot_git(&["ls-tree", "-r", "-z", commit], None, guard)?;
+            Ok(nul_separated(&entries)
+                .filter(|entry| entry.starts_with(b"160000 "))
+                .map(<[u8]>::to_vec)
+                .collect())
+        };
+        let (kept, committed) = (of_submodules(id.commit())?, of_submodules(&head)?);
+        let mut moved = kept.difference(&committed).cloned().collect::<Vec<_>>();
+        if !moved.is_empty() {
+            moved.push(Vec::new());
+            let entries = moved.join(&0);
+            let args = ["update-index", "-z", "--index-info"];
+            self.snapshot_git(&args, Some(&entries), guard)?;
+        }
         self.save_commit()?;
         Ok(WorkspaceSnapshot {
             id: id.clone(),
