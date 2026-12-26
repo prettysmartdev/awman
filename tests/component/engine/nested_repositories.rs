@@ -23,16 +23,20 @@ fn engine(sandbox: &TestSandbox) -> GitEngine {
 
 /// A repository `top` with a commit that records the repository `nest`, whose
 /// own configuration names a content filter that creates `marker`.
-struct World<'a> {
-    top: Repo<'a>,
-    nest: Repo<'a>,
-    base: String,
+pub(super) struct World<'a> {
+    pub top: Repo<'a>,
+    pub nest: Repo<'a>,
+    pub base: String,
     marker: PathBuf,
 }
 
 impl<'a> World<'a> {
     fn new(sandbox: &'a TestSandbox) -> Self {
-        let top = RepoBuilder::new(sandbox, "top").file("a", "a\n").init();
+        Self::at(sandbox, "top")
+    }
+
+    pub fn at(sandbox: &'a TestSandbox, name: &str) -> Self {
+        let top = RepoBuilder::new(sandbox, name).file("a", "a\n").init();
         let nest = RepoBuilder::at(sandbox, top.path().join("nest"))
             .file("f", "aaaa")
             .init();
@@ -57,7 +61,7 @@ impl<'a> World<'a> {
 
     /// Change the nested file without changing its size, so that Git has to
     /// read it, through the filter, to know that it changed.
-    fn edit_inside(&self) {
+    pub fn edit_inside(&self) {
         self.nest.write("f", "bbbb");
     }
 
@@ -65,8 +69,12 @@ impl<'a> World<'a> {
         self.top.path()
     }
 
-    fn filter_ran(&self) -> bool {
+    pub fn filter_ran(&self) -> bool {
         self.marker.exists()
+    }
+
+    pub fn forget(&self) {
+        let _ = std::fs::remove_file(&self.marker);
     }
 }
 

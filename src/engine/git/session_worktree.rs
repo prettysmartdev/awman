@@ -19,7 +19,7 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Output, Stdio};
 
-use super::merge_config::NO_AUTOSTASH;
+use super::live_commit::LogSink;
 use super::nested::IGNORE_NESTED_EDITS;
 use super::{canonical_or_given, host_command, path_from_git_bytes, GitEngine};
 use crate::data::checkout_paths::WorktreePaths;
@@ -54,7 +54,7 @@ pub enum FetchLocalOutcome {
 pub enum WorktreeUpdate {
     /// HEAD already equals the fetched commit.
     Unchanged,
-    /// Clean and strictly behind: fast-forwarded with `merge --ff-only`.
+    /// Clean and strictly behind: fast-forwarded.
     /// Submodules are not looked into; see [`GitEngine::nested_repositories`].
     FastForwarded,
     /// Uncommitted or untracked changes; nothing was touched.
@@ -622,18 +622,7 @@ impl GitEngine {
         }
         if self.is_ancestor(worktree, &head, &target)? {
             self.require_merge_without_signature_check(worktree)?;
-            git_ok(
-                self.env(),
-                worktree,
-                &[
-                    "merge",
-                    NO_AUTOSTASH,
-                    super::merge_config::NO_GPG_SIGN,
-                    "--ff-only",
-                    "--no-edit",
-                    target.as_str(),
-                ],
-            )?;
+            self.fast_forward(worktree, &target, &mut LogSink)?;
             return Ok(WorktreeUpdate::FastForwarded);
         }
         if self.is_ancestor(worktree, &target, &head)? {

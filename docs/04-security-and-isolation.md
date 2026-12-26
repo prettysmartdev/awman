@@ -150,6 +150,7 @@ When awman checks a checkout on your machine for changes, it does not run Git in
 - **"Not checked" notice.** Where a clean checkout matters (before a worktree is created, merged, fast-forwarded or published, and when a kept checkout is reported), awman warns for each submodule with files on disk and each untracked repository: `<path>: awman did not check inside this submodule/nested repository`. Look there yourself with `git -C <path> status`.
 - **Worktrees are kept.** awman does not remove a worktree that holds one, also when you choose discard or cleanup after a merge. It names the path and the `git worktree remove --force` command to use when you need nothing in it. `awman clean` likewise keeps an ended API session whose clone holds one. (`--on-existing-worktree recreate` still deletes the worktree.)
 - **No automatic stash.** `git stash` always looks inside submodules, so awman does not stash a merge target that holds one: the merge stops, the worktree is kept, and you stash or commit the changes yourself.
+- **Merges.** awman computes a merge from the commits and then updates the files of the merge target, so no Git command runs inside a submodule or nested repository. See [Worktree merge-back](05-workflows.md#worktree-merge-back).
 - **Commits.** When awman commits a checkout, it records the commit that each submodule has checked out, but not uncommitted work inside it, and leaves an untracked repository out. A warning names each of them. awman reads the submodule's commit itself instead of asking Git; if it can't, the submodule keeps the commit that the index has for it, and the warning says why.
 
 awman can read the commit when the submodule's Git directory is where Git puts it: a `.git` directory in the submodule, or a directory below `modules/` in the Git directory of the checkout. It does not read it through symbolic links, from a Git directory elsewhere, from a linked worktree of another repository, or from the `reftable` ref format. Use `git add <path>` to record the commit in these cases.
@@ -170,13 +171,14 @@ An empty submodule directory, as in a new worktree, does not count.
 
 Git commands awman runs on the host (creating worktrees, merging back, committing) never execute repository-supplied code: hooks (including hooks defined in Git configuration), fsmonitor, external diff/merge drivers and content filters are disabled, and so are commit, tag and push signing and automatic maintenance. Commits awman makes on the host are therefore unsigned; sign them yourself afterwards if your branch policy requires it. Git commands an agent runs inside its container use the repository's normal configuration.
 
-This needs Git 2.31 or newer on the host. awman refuses to run an older Git in a repository and names the version it found; update Git and retry. Worktree sessions need Git 2.36 or newer. awman also refuses a repository whose Git configuration has a conditional include (`includeIf`) that names something other than a regular file, such as a pipe or device, or more than 64 conditional files. The error says what to change.
+This needs Git 2.31 or newer on the host. awman refuses to run an older Git in a repository and names the version it found; update Git and retry. Worktree sessions need Git 2.36 or newer, and merges Git 2.38 or newer: merging a worktree back, and `merge_refs` of remote sessions. awman also refuses a repository whose Git configuration has a conditional include (`includeIf`) that names something other than a regular file, such as a pipe or device, or more than 64 conditional files. The error says what to change.
 
 ### Edge cases
 
 | Situation | Behaviour |
 |-----------|-----------|
 | `git` < 2.31 | Error: "awman needs Git 2.31 or newer on the host", with the version found |
+| `git` < 2.38 | Merges only: nothing is merged, the error names the version found, and the worktree is kept |
 | Detached HEAD | Warning printed; worktree created from current commit; continues |
 | Branch exists, no worktree dir | Worktree created using the existing branch |
 | Merge conflict | Error with manual resolution instructions; worktree kept |

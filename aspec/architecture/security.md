@@ -1219,8 +1219,8 @@ filtered by name.
   Host `status` and worktree `diff` use `--ignore-submodules=dirty`, so Git
   starts nothing inside them; callers that need a clean tree report what was
   not checked and keep such a worktree. Host `stash` is refused when one is
-  present, and host merges are refused when the Git configuration asks for a
-  signature check.
+  present. Host merges run without the work tree (see below), and are refused
+  when the Git configuration asks for a signature check.
 - **Unqualified combinations.** The guarantee is claimed only for a
   runtime, host platform and filesystem with passing registered
   real-runtime evidence, including the guest's inability to unmount or
@@ -1268,6 +1268,28 @@ there, but only with an empty private directory as its work tree
 messages and identity, and finds no nested repository that it could enter.
 Changes that `merge.autoStash` set aside go to the stash list, because Git
 would apply them to the empty directory.
+
+Merges (`engine::git::merge`: a worktree's branch, `merge_refs`, and the
+fast-forward of a reused worktree) never run `git merge`, which starts other Git
+commands in the work tree and follows `branch.<name>.mergeOptions`.
+
+- `git merge-tree --write-tree` computes the result from the two commits, in the
+  empty private directory. That directory gets only the `.gitattributes` files
+  of `HEAD`, which select how files are merged. Both names have to resolve to
+  the same commits before and after.
+- `git commit-tree` makes the commit before anything in the checkout changes.
+- `git read-tree -m -u` changes the live index and the files, under Git's own
+  lock, and nothing at all if a local change or an untracked file is in the way.
+  Submodule directories are not touched. `git update-ref` then moves the branch
+  if it is still where it was; otherwise the files are taken back.
+- A conflict is written as `git merge` leaves it (marker files, unmerged
+  entries, `MERGE_HEAD` or `SQUASH_MSG`, `MERGE_MSG`), so that the merge-fix
+  agent and the user can go on with ordinary Git commands. Files in the Git
+  directory are replaced by renaming, never written through a link.
+- The merge target is checked for changes again before a merge is retried after
+  the merge-fix agent ran.
+- No merge path falls back to `git merge`. An older Git than 2.38 is refused for
+  merges only; a fast-forward of a reused worktree does not need it.
 
 ### The `docker()` host-control grant
 

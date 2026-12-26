@@ -193,6 +193,8 @@ fn a_discard_that_leaves_the_directory_is_an_error_and_keeps_the_record() {
 struct Answering {
     action: PostWorkflowWorktreeAction,
     target: DirtyMergeTargetDecision,
+    target_asked: usize,
+    mode: WorktreeMergeMode,
     /// Whether to commit what is uncommitted, and how often that was asked.
     commit: bool,
     commit_asked: usize,
@@ -208,6 +210,8 @@ impl Answering {
         Self {
             action,
             target: DirtyMergeTargetDecision::Stash,
+            target_asked: 0,
+            mode: WorktreeMergeMode::Merge,
             commit: false,
             commit_asked: 0,
             warnings: vec![],
@@ -271,7 +275,7 @@ impl WorktreeLifecycleFrontend for Answering {
         Ok(self.commit.then(|| "work".into()))
     }
     fn ask_merge_mode(&mut self, _: &str) -> Result<WorktreeMergeMode, CommandError> {
-        Ok(WorktreeMergeMode::Merge)
+        Ok(self.mode)
     }
     fn ask_dirty_merge_target(
         &mut self,
@@ -279,6 +283,7 @@ impl WorktreeLifecycleFrontend for Answering {
         _: &[String],
         _: &str,
     ) -> Result<DirtyMergeTargetDecision, CommandError> {
+        self.target_asked += 1;
         Ok(self.target.clone())
     }
     fn ask_launch_merge_fix_agent(&mut self, _: &MergeFailure) -> Result<bool, CommandError> {
@@ -515,4 +520,169 @@ fn a_merged_worktree_with_files_outside_the_sparse_checkout_is_kept() {
     assert_eq!((frontend.cleanup_asked, frontend.kept), (0, 1));
     assert_eq!(checkout.left(), KEPT);
     assert!(worktree.join("out/new").exists());
+}
+
+/// The merge-fix agent can write the merge target. So it is checked again before
+/// a merge that never started is retried, and nothing in it can start a program.
+#[test]
+fn a_retried_merge_checks_its_target_again() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::commands::worktree_lifecycle::tests::a_retried_merge_checks_its_target_again",
+    ));
+    for (number, squash) in [(0, false), (1, true), (2, false)] {
+        let refused = number == 2;
+        let repo = RepoBuilder::new(&s, &format!("app{number}"))
+            .file("a", "a")
+            .init();
+        let sub = RepoBuilder::at(&s, repo.path().join("sub"))
+            .file("f", "aaaa")
+            .init();
+        repo.commit("record sub");
+        let checkout = Checkout::new(&s, repo.path());
+        checkout.commit();
+        repo.write("c", "c").commit("no fast-forward");
+        let marker = s.root().join(format!("marker{number}"));
+        let filter = format!("echo ran >> '{}'; cat", marker.display());
+        sub.git(&["config", "filter.mark.clean", &filter]);
+        std::fs::write(sub.path().join(".git/info/attributes"), "* filter=mark\n").unwrap();
+
+        let allocation = &checkout.allocation;
+        let failure = MergeFailure {
+            branch: allocation.branch.clone(),
+            target_branch: "main".into(),
+            worktree_path: allocation.worktree_path.clone(),
+            git_root: allocation.repo_root.clone(),
+            squash,
+            command: "git merge".into(),
+            exit_code: 1,
+            output: String::new(),
+            unmerged_paths: vec![],
+            staged_paths: vec![],
+            head_before_fix: repo.head(),
+            merge_in_progress: false,
+        };
+        // What the agent did, without changing a size.
+        repo.write("a", "b");
+        sub.write("f", "bbbb");
+
+        let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+        frontend.target = match refused {
+            true => DirtyMergeTargetDecision::Abort,
+            false => DirtyMergeTargetDecision::Commit {
+                message: "fixed".into(),
+            },
+        };
+        let lifecycle =
+            WorktreeLifecycle::from_allocation(checkout.git.clone(), allocation).unwrap();
+        let result = lifecycle.complete_merge_after_fix(
+            &mut frontend,
+            &failure,
+            true,
+            FinalizePolicy::default(),
+        );
+
+        assert!(!marker.exists(), "squash: {squash}");
+        assert_eq!(frontend.target_asked, 1);
+        assert_eq!(std::fs::read(repo.path().join("a")).unwrap(), b"b");
+        assert_eq!(std::fs::read(sub.path().join("f")).unwrap(), b"bbbb");
+        if refused {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, CommandError::MergeTargetDirty { .. }),
+                "{error}"
+            );
+            assert!(!repo.path().join("b").exists());
+            assert_eq!((checkout.left(), frontend.kept), (KEPT, 1));
+        } else {
+            result.unwrap();
+            assert_eq!(repo.git(&["show", "HEAD:b"]), "b");
+            assert_eq!(repo.git(&["log", "--format=%s", "-1", "--", "a"]), "fixed");
+            assert_eq!(checkout.left(), (false, false, false, false));
+        }
+        // Control: plain Git does run the filter here.
+        repo.git(&["status", "--porcelain"]);
+        assert!(marker.exists());
+    }
+}
+
+/// A conflict is in the target's files for the agent, and what it makes of them
+/// is committed.
+#[test]
+fn a_conflict_is_resolved_in_the_target_and_concluded() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::commands::worktree_lifecycle::tests::a_conflict_is_resolved_in_the_target_and_concluded",
+    ));
+    for squash in [false, true] {
+        let repo = RepoBuilder::new(&s, &format!("app{squash}"))
+            .file("a", "a\n")
+            .init();
+        let checkout = Checkout::new(&s, repo.path());
+        std::fs::write(checkout.allocation.worktree_path.join("a"), "theirs\n").unwrap();
+        checkout.commit();
+        repo.write("a", "ours\n").commit("on main");
+        let head = repo.head();
+        let branch = checkout.allocation.branch.clone();
+        let tip = repo.git(&["rev-parse", &branch]);
+
+        let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+        if squash {
+            frontend.mode = WorktreeMergeMode::Squash;
+        }
+        let policy = FinalizePolicy {
+            on_merge_failure: Some(OnMergeFailure::Agent),
+            ..Default::default()
+        };
+        let lifecycle =
+            WorktreeLifecycle::from_allocation(checkout.git.clone(), &checkout.allocation).unwrap();
+        let outcome = lifecycle.finalize(&mut frontend, false, policy).unwrap();
+        let FinalizeOutcome::MergeFixRequested(failure) = outcome else {
+            panic!("expected a request for the merge-fix agent, got {outcome:?}");
+        };
+        assert!(failure.merge_started());
+        assert_eq!(failure.merge_in_progress, !squash);
+        assert_eq!(failure.unmerged_paths, ["a"]);
+        assert_eq!(failure.staged_paths, ["a", "b"]);
+        assert_eq!((failure.exit_code, &failure.head_before_fix), (1, &head));
+        let command = match squash {
+            true => format!("git merge --squash {branch}"),
+            false => format!("git merge --no-edit -m \"Merge {branch}\" {branch}"),
+        };
+        assert_eq!(failure.command, command);
+        assert!(
+            failure
+                .output
+                .contains("CONFLICT (content): Merge conflict in a"),
+            "{}",
+            failure.output
+        );
+        let marked = format!("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> {branch}\n");
+        let file = repo.path().join("a");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), marked);
+        assert_eq!(checkout.left(), KEPT);
+
+        // Not resolved yet.
+        let error = lifecycle
+            .complete_merge_after_fix(&mut frontend, &failure, true, policy)
+            .unwrap_err();
+        assert!(
+            matches!(error, CommandError::MergeConflict { .. }),
+            "{error}"
+        );
+        assert_eq!(repo.head(), head);
+
+        std::fs::write(&file, "both\n").unwrap();
+        lifecycle
+            .complete_merge_after_fix(&mut frontend, &failure, true, policy)
+            .unwrap();
+        assert_eq!(repo.git(&["show", "HEAD:a"]), "both");
+        assert_eq!(repo.git(&["show", "HEAD:b"]), "b");
+        assert_eq!(repo.git(&["status", "--porcelain"]), "");
+        let parents = repo.git(&["log", "-1", "--format=%P"]);
+        let expected = match squash {
+            true => head,
+            false => format!("{head} {tip}"),
+        };
+        assert_eq!(parents, expected);
+        assert_eq!(checkout.left(), (false, false, false, false));
+    }
 }

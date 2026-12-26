@@ -1513,7 +1513,7 @@ impl ExecWorkflowCommand {
                         )
                         .await;
                     frontend
-                        .complete_merge_after_fix(lifecycle, &failure, agent_ran)
+                        .complete_merge_after_fix(lifecycle, &failure, agent_ran, finalize_policy)
                         .await
                 }
                 Err(e) => Err(e),

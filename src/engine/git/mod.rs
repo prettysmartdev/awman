@@ -21,6 +21,7 @@ pub mod frontend;
 mod host_command;
 pub mod lease_transport;
 mod live_commit;
+mod merge;
 mod merge_config;
 mod nested;
 mod nested_head;
@@ -41,7 +42,7 @@ pub use checkout_allocation::{
 };
 pub use frontend::{GitCommand, GitFrontend};
 use live_commit::{Commit, CommitResult, LogSink};
-use merge_config::{NO_AUTOSTASH, NO_GPG_SIGN};
+use merge::{FastForward, Merge, Merged};
 pub use nested::NestedRepositories;
 use nested::IGNORE_NESTED_EDITS;
 pub use protected_layout::plan_layout;
@@ -247,13 +248,6 @@ pub enum MergeRefOutcome {
 pub enum CommitAllOutcome {
     Committed { sha: String },
     NothingToCommit,
-}
-
-/// The identity overrides followed by `rest`: the full argument list after `git`.
-fn with_overrides<'a>(identity: &'a CommitIdentity, rest: &[&'a str]) -> Vec<&'a str> {
-    let mut args: Vec<&str> = identity.overrides.iter().map(String::as_str).collect();
-    args.extend_from_slice(rest);
-    args
 }
 
 /// The commit message a squash merge of `branch` is recorded with.
@@ -898,31 +892,15 @@ impl GitEngine {
             .complete()
     }
 
-    /// Squash-merge `branch` into the current branch and commit `Implement <branch>`.
-    /// Returns `EngineError::MergeFailed` when either command fails.
+    /// [`Self::merge_branch_logged`] as one squash commit, for callers without a
+    /// frontend.
     pub fn merge_branch(
         &self,
         git_root: &Path,
         branch: &str,
         worktree_path: &Path,
     ) -> Result<(), EngineError> {
-        self.require_merge_without_signature_check(git_root)?;
-        let args = ["merge", NO_AUTOSTASH, NO_GPG_SIGN, "--squash", branch];
-        let output = host_command::command(&self.env, git_root)?
-            .args(args)
-            .current_dir(git_root)
-            .output()
-            .map_err(|e| EngineError::Git(format!("invoke `git merge --squash`: {e}")))?;
-        if !output.status.success() {
-            return Err(merge_failed(
-                branch,
-                worktree_path,
-                git_root,
-                &args,
-                &output,
-            ));
-        }
-        self.commit_squash(git_root, branch, worktree_path, &mut LogSink)
+        self.merge_branch_logged(git_root, branch, worktree_path, true, &mut LogSink)
     }
 
     /// As [`Self::commit_all_logged`], with warnings in awman's own log.
@@ -1861,12 +1839,16 @@ impl GitEngine {
             .complete()
     }
 
-    /// Merge `branch` into the current branch. With `squash: true` this stages
-    /// the changes via `git merge --squash` and commits `Implement <branch>`;
-    /// with `squash: false` it runs a plain `git merge`, preserving the
-    /// branch's individual commits (fast-forwarding when possible).
-    /// Returns `EngineError::MergeFailed` (with the failing command, its exit
-    /// code and output) when `git merge` or the squash commit fails.
+    /// Merge `branch` into what `git_root` has checked out: the current branch,
+    /// or a detached `HEAD`. With `squash`, its changes become one commit
+    /// `Implement <branch>`; otherwise the branch's own commits are kept, and
+    /// a merge commit is made if a fast-forward isn't possible.
+    ///
+    /// Git doesn't run in the work tree for this ([`merge`]), so no nested
+    /// repository's configuration and no `branch.<name>.mergeOptions` has a
+    /// say. Returns `EngineError::MergeFailed`, with the equivalent Git command
+    /// and what Git reported, when there is a conflict (left in the checkout as
+    /// `git merge` leaves it) or the merge could not start (nothing changed).
     pub fn merge_branch_logged(
         &self,
         git_root: &Path,
@@ -1875,52 +1857,38 @@ impl GitEngine {
         squash: bool,
         sink: &mut dyn GitFrontend,
     ) -> Result<(), EngineError> {
-        self.require_merge_without_signature_check(git_root)?;
-        if !squash {
+        self.require_host_merge(git_root)?;
+        let command = merge::branch_command(branch, squash);
+        let args: Vec<&str> = command.iter().map(String::as_str).collect();
+        let failed =
+            |code, output| merge_failed_with(branch, worktree_path, git_root, &args, code, output);
+        let Some(merge) = Merge::open(self, git_root, branch, "branch")? else {
+            let output = format!("merge: {branch} - not something we can merge");
+            return Err(failed(1, output));
+        };
+        let merged = if squash {
+            merge.squash(sink)?
+        } else {
             let message = format!("Merge {branch}");
-            let args = [
-                "merge",
-                NO_AUTOSTASH,
-                NO_GPG_SIGN,
-                "--no-edit",
-                "-m",
-                &message,
-                branch,
-            ];
-            let output = run_git_logged(&self.env, &args, git_root, sink)?;
-            if !output.status.success() {
-                return Err(merge_failed(
-                    branch,
-                    worktree_path,
-                    git_root,
-                    &args,
-                    &output,
-                ));
+            merge.commit(FastForward::Allowed, Some(&message), &[], true, sink)?
+        };
+        merge::report(&merge, &merged, &format!("'{branch}'"), sink)?;
+        match merged {
+            Merged::AlreadyUpToDate | Merged::Done { .. } => Ok(()),
+            Merged::NoChanges => {
+                sink.write_message(UserMessage {
+                    level: MessageLevel::Info,
+                    text: "squash merge staged no changes (branch already up to date)".to_string(),
+                });
+                Ok(())
             }
-            return Ok(());
+            Merged::Staged => self.commit_squash(git_root, branch, worktree_path, sink),
+            Merged::Conflict { output, .. } => Err(failed(1, output)),
+            Merged::Refused { exit_code, output } => Err(failed(exit_code, output)),
         }
-        let args = ["merge", NO_AUTOSTASH, NO_GPG_SIGN, "--squash", branch];
-        let output = run_git_logged(&self.env, &args, git_root, sink)?;
-        if !output.status.success() {
-            return Err(merge_failed(
-                branch,
-                worktree_path,
-                git_root,
-                &args,
-                &output,
-            ));
-        }
-        if !self.has_staged_changes_logged(git_root, sink)? {
-            sink.write_message(UserMessage {
-                level: MessageLevel::Info,
-                text: "squash merge staged no changes (branch already up to date)".to_string(),
-            });
-            return Ok(());
-        }
-        self.commit_squash(git_root, branch, worktree_path, sink)
     }
 
-    /// Commit what `git merge --squash` staged.
+    /// Commit what a squash merge staged.
     fn commit_squash(
         &self,
         git_root: &Path,
@@ -2431,9 +2399,10 @@ impl GitEngine {
         Ok(())
     }
 
-    /// `git merge --no-ff --no-edit origin/<merge_ref>` in `repo`, committing as
-    /// `identity`. A missing `origin/<merge_ref>` is an error; a conflict is aborted
-    /// (`git merge --abort`) and reported with the conflicting paths.
+    /// Merge `origin/<merge_ref>` into what `repo` has checked out, always with
+    /// a merge commit, as `identity` and with Git's own message for it. A
+    /// missing `origin/<merge_ref>` is an error, and so is a conflict, which
+    /// names the conflicting paths. Either leaves the clone as it was.
     pub fn merge_ref_logged(
         &self,
         repo: &Path,
@@ -2450,41 +2419,28 @@ impl GitEngine {
             )));
         }
         let target = format!("refs/remotes/origin/{merge_ref}");
-        self.require_merge_without_signature_check(repo)?;
-        let args = with_overrides(
-            identity,
-            &[
-                "merge",
-                NO_AUTOSTASH,
-                NO_GPG_SIGN,
-                "--no-ff",
-                "--no-edit",
-                &target,
-            ],
-        );
-        let output = run_git_logged(&self.env, &args, repo, sink)?;
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if stdout.contains("Already up to date") {
-                return Ok(MergeRefOutcome::AlreadyUpToDate);
-            }
-            return Ok(MergeRefOutcome::Merged {
-                sha: self.head_sha(repo)?,
-            });
-        }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let conflicting_paths = self.unmerged_paths_logged(repo, sink).unwrap_or_default();
-        // Leave the clone at the pre-merge HEAD. A failed abort is logged and ignored.
-        let _ = run_git_logged(&self.env, &["merge", "--abort"], repo, sink);
-        if conflicting_paths.is_empty() {
-            Err(EngineError::Git(format!(
-                "git merge {target} failed: {stderr}"
-            )))
-        } else {
-            Err(EngineError::MergeRefConflict {
+        self.require_host_merge(repo)?;
+        let failed = |output: String| {
+            EngineError::Git(format!("git merge {target} failed: {}", output.trim()))
+        };
+        let merge = Merge::open(self, repo, &target, "remote-tracking branch")?
+            .ok_or_else(|| failed("not something we can merge".into()))?;
+        let overrides = &identity.overrides;
+        let merged = merge.commit(FastForward::Never, None, overrides, false, sink)?;
+        merge::report(&merge, &merged, &format!("'origin/{merge_ref}'"), sink)?;
+        match merged {
+            Merged::Done { commit, .. } => Ok(MergeRefOutcome::Merged { sha: commit }),
+            Merged::Conflict { paths, .. } => Err(EngineError::MergeRefConflict {
                 merge_ref: merge_ref.to_string(),
-                conflicting_paths,
-            })
+                conflicting_paths: paths
+                    .iter()
+                    .map(|path| String::from_utf8_lossy(path).into_owned())
+                    .collect(),
+            }),
+            Merged::Refused { output, .. } => Err(failed(output)),
+            Merged::AlreadyUpToDate | Merged::Staged | Merged::NoChanges => {
+                Ok(MergeRefOutcome::AlreadyUpToDate)
+            }
         }
     }
 

@@ -70,9 +70,9 @@ pub enum PostWorkflowWorktreeAction {
 /// Merge action in the post-workflow dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorktreeMergeMode {
-    /// Plain `git merge` — preserves the branch's individual commits.
+    /// As plain `git merge` — preserves the branch's individual commits.
     Merge,
-    /// `git merge --squash` followed by a single commit.
+    /// As `git merge --squash` followed by a single commit.
     Squash,
     /// Leave the branch (and worktree) alone.
     LeaveBranch,
@@ -153,7 +153,7 @@ pub struct MergeFailure {
     pub target_branch: String,
     pub worktree_path: PathBuf,
     pub git_root: PathBuf,
-    /// `true` for `git merge --squash`, which commits with
+    /// `true` for a squash merge, which commits with
     /// [`squash_commit_message`].
     pub squash: bool,
     /// The exact command that failed, as a user would type it.
@@ -837,7 +837,7 @@ impl WorktreeLifecycle {
 
     /// Ask what to do with the worktree and do it.
     ///
-    /// A failed merge (a conflict or any other non-zero `git merge`) is
+    /// A failed merge (a conflict, or anything that kept it from starting) is
     /// reported with `report_merge_conflict`; then, per
     /// `policy.on_merge_failure` or the frontend, either `Ok(Done)` (the
     /// worktree is kept and the merge left for the user, today's behaviour)
@@ -886,10 +886,7 @@ impl WorktreeLifecycle {
                     WorktreeMergeMode::Merge => false,
                 };
                 // Before the merge target's own changes are committed or stashed.
-                if let Err(error) = self
-                    .git_engine
-                    .require_merge_without_signature_check(&self.git_root)
-                {
+                if let Err(error) = self.git_engine.require_host_merge(&self.git_root) {
                     frontend.report_worktree_kept(&self.worktree_path, &self.branch);
                     return Err(error.into());
                 }
@@ -1076,8 +1073,9 @@ impl WorktreeLifecycle {
     /// - `agent_ran == false` (the agent could not start): fall back to
     ///   keeping the worktree and the merge state, as if no agent had been
     ///   wanted, and return `Ok`.
-    /// - The merge never started (it failed before touching the index):
-    ///   retry the merge command once.
+    /// - The merge never started (it failed before touching the index): check
+    ///   the target for changes again, per `policy` as in [`Self::finalize`],
+    ///   and retry the merge once.
     /// - Otherwise verify: no conflict markers in the originally unmerged
     ///   files, stage them, no unmerged paths left. Then commit
     ///   (`--no-edit` for a plain merge, [`squash_commit_message`] for a
@@ -1093,6 +1091,7 @@ impl WorktreeLifecycle {
         frontend: &mut dyn WorktreeLifecycleFrontend,
         failure: &MergeFailure,
         agent_ran: bool,
+        policy: FinalizePolicy,
     ) -> Result<(), CommandError> {
         if !agent_ran {
             frontend.write_message(UserMessage {
@@ -1108,6 +1107,8 @@ impl WorktreeLifecycle {
         }
 
         if !failure.merge_started() {
+            // The agent may have left changes here.
+            self.prepare_merge_target(frontend, policy)?;
             return match self.git_engine.merge_branch_logged(
                 &self.git_root,
                 &self.branch,

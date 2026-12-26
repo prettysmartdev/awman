@@ -1230,16 +1230,43 @@ awman does not merge when your Git configuration asks for signature checks
 `branch.<name>.mergeOptions`), because Git would run the signature program on
 your machine. It stops with an error before it changes the target; merge the
 kept branch yourself. The same applies when awman fast-forwards a reused
-worktree or merges `merge_refs` into a session's branch. `merge.autoStash` has
-no effect on awman's merges.
+worktree or merges `merge_refs` into a session's branch.
 
-If Git reports that the merge failed, awman keeps the worktree and can ask
+awman needs Git 2.38 or newer on the host to merge. With an older version, it
+names the version it found, changes nothing, and keeps the worktree; everything
+else works with the version named in
+[Host-side Git](04-security-and-isolation.md#host-side-git).
+
+A merge gives the same commit and files as `git merge`: one `Implement <branch>`
+commit in squash mode; otherwise a fast-forward if possible, or else a merge
+commit `Merge <branch>`. These points are different:
+
+- `branch.<name>.mergeOptions`, `merge.autoStash` and `pull.twohead` have no
+  effect. `merge.ff` still has, except in squash mode: `false` always makes a
+  merge commit, and `only` stops a merge that is no fast-forward.
+- If a tag has the same name as the branch, awman merges the branch.
+- A submodule that moved on only one side gets its new commit in the merge. The
+  files in its directory stay as they are, and awman says so; run
+  `git submodule update` to check the new commit out. A submodule that moved on
+  both sides is a conflict, also when one commit contains the other.
+
+Changes that you made in the target after awman checked it are never
+overwritten. If a merge would change a file that you edited or write over an
+untracked file, it stops, names the files, and changes nothing. As with
+`git merge`, a file that an ignore rule covers can be replaced.
+
+After a conflict, the target is as `git merge` leaves it: conflict markers in
+the files, and a merge that you can finish with `git commit` or, unless it was
+a squash, take back with `git merge --abort`.
+
+If the merge failed, awman keeps the worktree and can ask
 whether to launch a merge-fix agent. `--on-merge-failure` or
 `worktree.mergeFix.onFailure` accepts `ask`, `agent`, or `keep`. The agent works
 in the merge target, receives the failed command, output, and unmerged paths,
 and is asked to resolve and stage the conflicts without committing. awman then
 checks for conflict markers and unmerged paths, stages the affected paths, and
-completes the merge (including the required commit for squash mode). If
+completes the merge (including the required commit for squash mode). If the merge had not started, awman checks the target for uncommitted changes
+again, as above, and then tries the merge once more. If
 verification fails or the agent cannot start, the worktree is kept. Git paths
 are handled literally; non-UTF-8 names require manual resolution and preserve
 the worktree. A

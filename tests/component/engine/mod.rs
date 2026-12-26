@@ -30,6 +30,7 @@ mod image_prep;
 mod issue;
 mod leftovers;
 mod live_commits;
+mod merges;
 mod nested_commits;
 mod nested_repositories;
 mod network;

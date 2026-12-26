@@ -8,7 +8,7 @@
 //! merge state, messages, identity and reflog.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -86,7 +86,7 @@ impl UserMessageSink for LogSink {
 impl GitFrontend for LogSink {}
 
 /// A checkout, and a private directory for everything that awman makes.
-struct Checkout<'a> {
+pub(super) struct Checkout<'a> {
     engine: &'a GitEngine,
     root: PathBuf,
     git_dir: PathBuf,
@@ -164,7 +164,7 @@ impl GitEngine {
 }
 
 impl<'a> Checkout<'a> {
-    fn open(engine: &'a GitEngine, root: &Path) -> Result<Self> {
+    pub(super) fn open(engine: &'a GitEngine, root: &Path) -> Result<Self> {
         if !root.join(".git").exists() {
             return Err(EngineError::Git(format!(
                 "{} is not the top directory of a Git checkout",
@@ -239,8 +239,31 @@ impl<'a> Checkout<'a> {
         self.private.join("tree")
     }
 
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(super) fn git_dir(&self) -> &Path {
+        &self.git_dir
+    }
+
+    pub(super) fn guard(&self) -> &TransportGuard {
+        &self.guard
+    }
+
+    /// Write a private file for Git to read, and return its path.
+    pub(super) fn private_file(&self, name: &str, content: &[u8]) -> Result<PathBuf> {
+        let path = plain(&self.private.join(name));
+        fs::write(&path, content).map_err(io)?;
+        Ok(path)
+    }
+
     /// Run Git where it can't see the real work tree.
-    fn run(&self, args: &[&str]) -> Result<Output> {
+    pub(super) fn run(&self, args: &[&str]) -> Result<Output> {
+        self.run_with(args, b"")
+    }
+
+    pub(super) fn run_with(&self, args: &[&str], input: &[u8]) -> Result<Output> {
         let tree = self.empty_tree();
         let mut command = self.command(&tree, &self.guard)?;
         command
@@ -248,11 +271,15 @@ impl<'a> Checkout<'a> {
             .env("GIT_EDITOR", ":")
             .args(["-c", "status.submoduleSummary=false"])
             .args(args);
-        self.guard.output(&mut command)
+        if input.is_empty() {
+            return self.guard.output(&mut command);
+        }
+        let mut write = |git: &mut dyn Write| git.write_all(input);
+        self.guard.output_with_input(&mut command, Some(&mut write))
     }
 
     /// As [`Self::run`], for a command that prints one line, or fails.
-    fn text(&self, args: &[&str]) -> Result<Option<String>> {
+    pub(super) fn text(&self, args: &[&str]) -> Result<Option<String>> {
         let output = self.run(args)?;
         let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
         Ok(output.status.success().then_some(text))
@@ -395,7 +422,7 @@ fn warn_left_out(items: &[LeftOut], sink: &mut dyn GitFrontend) {
     }
 }
 
-fn info(sink: &mut dyn GitFrontend, text: String) {
+pub(super) fn info(sink: &mut dyn GitFrontend, text: String) {
     sink.write_message(UserMessage {
         level: MessageLevel::Info,
         text,
