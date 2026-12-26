@@ -1403,3 +1403,47 @@ fn a_sparse_checkout_is_refused_only_when_it_leaves_files_out() {
     }
     sandbox.finish();
 }
+
+#[test]
+fn a_kept_directory_gives_the_objects_that_were_copied_before() {
+    let sandbox =
+        sandbox("engine::snapshot::a_kept_directory_gives_the_objects_that_were_copied_before");
+    let world = World::new(&sandbox);
+    let isolate = |kept: Option<&RemotePushGit>| {
+        let (url, transport) = (world.url(), world.transport());
+        let engine = world.method().engine;
+        let git = engine.isolate_snapshot(world.repo.path(), url, transport, guard(), kept);
+        git.unwrap()
+    };
+    let mut git = isolate(None);
+    let first = world.take(&mut git, 1);
+    // The agent breaks an object that awman has already.
+    let object = world.repo.git(&["rev-parse", "HEAD:a.txt"]);
+    let (directory, name) = object.trim().split_at(2);
+    let objects = world.repo.path().join(".git/objects");
+    let loose = objects.join(directory).join(name);
+    std::fs::remove_file(&loose).unwrap();
+    std::fs::write(&loose, "broken").unwrap();
+    // And names a directory outside the clone.
+    let alternates = sandbox.root().join("elsewhere");
+    let alternates = format!("{}\n", alternates.display());
+    std::fs::write(objects.join("info/alternates"), alternates).unwrap();
+    // A half-written pack is nobody's object yet.
+    std::fs::create_dir_all(objects.join("pack")).unwrap();
+    std::fs::write(objects.join("pack/tmp_pack_x"), "half").unwrap();
+    world.repo.write("b.txt", "newer");
+    let mut next = isolate(Some(&git));
+    // What it needs doesn't go with the directory that it came from.
+    drop(git);
+    let private = next.metadata_dir().join("objects");
+    assert!(!private.join("info/alternates").exists());
+    assert!(!private.join("pack/tmp_pack_x").exists());
+    let second = next
+        .take_snapshot(&key(), 1, 2, Some(&first), &[], &guard())
+        .unwrap()
+        .unwrap();
+    world.store(&next, &second.id).unwrap();
+    assert!(world.is_stored(&second.id));
+    drop(next);
+    sandbox.finish();
+}

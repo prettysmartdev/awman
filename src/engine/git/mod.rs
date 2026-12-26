@@ -27,6 +27,7 @@ pub mod push_retry;
 pub mod remote_push;
 mod session_worktree;
 pub mod snapshot;
+mod snapshot_record;
 mod snapshot_submodule;
 pub mod teardown;
 pub mod transport;

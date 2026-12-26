@@ -263,7 +263,7 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
     async fn drain(&self) {
         // Repeating a release is safe, and a snapshot that isn't stored then
         // fails, so stopping never waits for a remote.
-        self.shared.snapshots.gate.stop();
+        self.shared.snapshots.stop();
         if let Some(stop) = self.stop.lock().unwrap().take() {
             stop.cancel();
         }
@@ -276,7 +276,7 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
         }
     }
     async fn stop_now(&self) {
-        self.shared.snapshots.gate.stop();
+        self.shared.snapshots.stop();
         if let Some(stop) = self.stop.lock().unwrap().take() {
             stop.cancel();
         }

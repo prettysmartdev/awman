@@ -123,6 +123,7 @@ impl WorkerApi {
             Arc::clone(&self.sessions),
             self.paths.clone(),
         )
+        .with_snapshots(Arc::clone(&self.snapshots))
     }
 }
 

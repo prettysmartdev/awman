@@ -99,6 +99,9 @@ pub struct SessionSnapshotWork {
 struct Lane {
     /// The last background job. The next one waits for it.
     last: Option<JoinHandle<()>>,
+    /// The private Git directory of the last snapshot, which makes the next one
+    /// cheaper.
+    kept: Option<Arc<RemotePushGit>>,
     /// The `stored` whose older ones are gone.
     cleaned: Arc<Mutex<Option<SnapshotId>>>,
 }
@@ -106,20 +109,23 @@ struct Lane {
 impl SessionSnapshotWork {
     fn lane(&self, session: &str) -> Arc<tokio::sync::Mutex<Lane>> {
         let mut lanes = self.lanes.lock().expect("snapshot lanes lock");
-        // What a lane without work knows only saves a request to the remote.
-        lanes.retain(|id, lane| {
-            let idle = || lane.try_lock().is_ok_and(|lane| lane.is_idle());
-            id == session || Arc::strong_count(lane) > 1 || !idle()
-        });
         lanes.entry(session.into()).or_default().clone()
+    }
+
+    /// The session is closed. A job that still runs ends by itself.
+    pub fn forget(&self, session: &str) {
+        let mut lanes = self.lanes.lock().expect("snapshot lanes lock");
+        lanes.remove(session);
+    }
+
+    /// End all work. What is still `pending` fails with the next start.
+    pub fn stop(&self) {
+        self.gate.stop();
+        self.lanes.lock().expect("snapshot lanes lock").clear();
     }
 }
 
 impl Lane {
-    fn is_idle(&self) -> bool {
-        self.last.as_ref().is_none_or(JoinHandle::is_finished)
-    }
-
     /// Run `job` in the background, after all that came before it.
     fn queue(&mut self, job: impl Future<Output = ()> + Send + 'static) {
         let previous = self.last.take();
@@ -326,27 +332,30 @@ impl Taking {
                 .store
                 .next_snapshot_number(&self.to.session, &self.to.key, self.to.epoch)?;
         let placed = self.to.store.placed_files(&self.to.session)?;
-        let taken = {
+        let (git, taken) = {
+            let kept = lane.kept.clone();
             let (clone, method) = (self.clone.clone(), self.to.method.clone());
             let (key, epoch) = (self.to.key.clone(), self.to.epoch);
             let guard = TransportGuard::new(self.to.stop.clone());
             tokio::task::spawn_blocking(move || {
                 let placed = still_placed(&clone, &placed);
-                let mut git = method.engine.isolate_remote_push_guarded(
+                let mut git = method.engine.isolate_snapshot(
                     &clone,
                     &method.url,
                     method.transport.clone(),
                     guard.clone(),
+                    kept.as_deref(),
                 )?;
                 let taken =
                     git.take_snapshot(&key, epoch, number, base.as_ref(), &placed, &guard)?;
-                Ok::<_, EngineError>(taken.map(|taken| (git, taken)))
+                Ok::<_, EngineError>((Arc::new(git), taken))
             })
             .await
             .map_err(|error| CommandError::Other(error.to_string()))??
         };
+        lane.kept = Some(git.clone());
         let (id, taken) = match (taken, last) {
-            (Some((git, new)), _) => {
+            (Some(new), _) => {
                 let kind = SnapshotKind::Taken;
                 self.to
                     .store
@@ -372,12 +381,12 @@ impl Taking {
     /// caller no longer needs.
     async fn finish(
         self,
-        taken: Option<(RemotePushGit, SnapshotId)>,
+        taken: Option<(Arc<RemotePushGit>, SnapshotId)>,
         clean: Option<SnapshotId>,
         cleaned: Arc<Mutex<Option<SnapshotId>>>,
     ) {
         if let Some((git, id)) = taken {
-            let result = self.to.store_retrying(Arc::new(git), &id).await;
+            let result = self.to.store_retrying(git, &id).await;
             if self.to.stop.is_cancelled() {
                 // It stays `pending` until the next start says that it failed.
                 return;

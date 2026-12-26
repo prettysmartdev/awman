@@ -13,6 +13,7 @@ use super::event_bus::EventBus;
 use super::owned_runtime::stop_command_containers;
 
 use super::WorkerConfig;
+use crate::command::daemon_api::session_snapshots::SessionSnapshotWork;
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::data::api_lifecycle_store::CommandLifecycleStore;
@@ -547,6 +548,7 @@ pub struct ApiSessionLifecycle {
     engines: Engines,
     sessions: Arc<SessionManager>,
     paths: ApiPaths,
+    snapshots: Option<Arc<SessionSnapshotWork>>,
 }
 
 impl ApiSessionLifecycle {
@@ -561,7 +563,14 @@ impl ApiSessionLifecycle {
             engines,
             sessions,
             paths,
+            snapshots: None,
         }
+    }
+
+    /// Whose private files of a session end with it.
+    pub fn with_snapshots(mut self, work: Arc<SessionSnapshotWork>) -> Self {
+        self.snapshots = Some(work);
+        self
     }
 
     pub fn queue_position(
@@ -898,6 +907,9 @@ impl ApiSessionLifecycle {
         self.engines
             .ephemeral_secrets
             .remove_session_git_auth(session_id);
+        if let Some(work) = &self.snapshots {
+            work.forget(session_id);
+        }
         if let Some(session) = self.sessions.get_by_key(session_id) {
             let id = session.read().await.id();
             self.sessions.remove_by_key(session_id, id)?;

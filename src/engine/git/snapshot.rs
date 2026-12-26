@@ -11,8 +11,10 @@ use std::fs;
 use std::io::{Read, Write};
 use std::ops::Bound;
 use std::path::Path;
+use std::time::SystemTime;
 
 use super::remote_push::RemotePushGit;
+use super::snapshot_record::{FileRecord, FileStamp};
 use super::transport::{HostGitTransport, StdinWriter, TransportGuard, NO_ATOMIC_PUSH};
 use super::{GitEngine, GitFrontend, FALLBACK_COMMIT_EMAIL, FALLBACK_COMMIT_NAME};
 use crate::data::fs::git_metadata::{GitMetadataCopy, MAX_FILE_BYTES};
@@ -430,16 +432,17 @@ impl RemotePushGit {
         let head = self
             .resolve_object("HEAD", guard)?
             .ok_or(EngineError::SnapshotEmptyRepository)?;
-        // A command may be running, so one badly timed change is no surprise.
-        let index = || self.index_workspace(placed, guard);
-        match index() {
-            Err(EngineError::SnapshotWorkspaceChanged { .. }) => index()?,
-            result => result?,
-        }
-        let tree = self.snapshot_text(&["write-tree"], guard)?;
+        self.index_twice(placed, guard)?;
+        // A file that didn't change since it was read needs no content here if
+        // the tree is the same as before. Only a new commit has to hold it.
+        let mut tree = self.snapshot_text(&["write-tree", "--missing-ok"], guard)?;
         let previous = previous.filter(|previous| previous.id.key() == key);
         if previous.is_some_and(|previous| previous.tree == tree && previous.head == head) {
             return Ok(None);
+        }
+        if self.forget_missing(guard)? {
+            self.index_twice(placed, guard)?;
+            tree = self.snapshot_text(&["write-tree"], guard)?;
         }
         // The parent is never the previous snapshot: that would keep every
         // older one alive on the remote.
@@ -594,13 +597,26 @@ impl RemotePushGit {
         self.save_commit()
     }
 
+    /// A command may be running, so one badly timed change is no surprise.
+    fn index_twice(&mut self, placed: &[String], guard: &TransportGuard) -> Result<()> {
+        match self.index_workspace(placed, guard) {
+            Err(EngineError::SnapshotWorkspaceChanged { .. }) => {
+                self.index_workspace(placed, guard)
+            }
+            result => result,
+        }
+    }
+
     /// Make the private index hold the work tree as it is now. The agent may
     /// be changing it, so Git only lists the paths and awman reads the files:
     /// Git opens by path, and would follow a directory swapped for a link to
     /// somewhere else on the host.
-    fn index_workspace(&self, placed: &[String], guard: &TransportGuard) -> Result<()> {
+    fn index_workspace(&mut self, placed: &[String], guard: &TransportGuard) -> Result<()> {
         let paths = self.list_workspace(placed, guard)?;
-        let (mut entries, submodules) = self.store_files(Path::new(""), &[], &paths, guard)?;
+        let mut files = std::mem::take(&mut self.files);
+        let stored = self.store_files(Path::new(""), &[], &paths, Some(&mut files), guard);
+        self.files = files;
+        let (mut entries, submodules) = stored?;
         self.check_submodules(submodules, guard)?;
         if !placed.is_empty() {
             let mut args = vec!["--literal-pathspecs", "ls-tree", "-r", "-z", "HEAD", "--"];
@@ -747,18 +763,20 @@ impl RemotePushGit {
     ///
     /// The paths are below `tree`, a directory of the clone. `place` may name
     /// another Git directory to store in. A file that can't be read is
-    /// [`EngineError::Io`].
+    /// [`EngineError::Io`]. One that `record` knows isn't read again.
     pub(super) fn store_files(
         &self,
         tree: &Path,
         place: &[&str],
         paths: &BTreeMap<Vec<u8>, Option<Tracked>>,
+        mut record: Option<&mut FileRecord>,
         guard: &TransportGuard,
     ) -> Result<(Vec<u8>, Submodules)> {
         let root = WorkTree::open(&self.repo).map_err(io)?;
         let mut entries = Vec::new();
         let mut submodules = Vec::new();
-        let mut stored: Vec<(&str, &[u8])> = Vec::new();
+        let mut stored: Vec<(&str, &[u8], Option<FileStamp>)> = Vec::new();
+        let now = SystemTime::now();
         let mut failure = None;
         let mut write = |git: &mut dyn Write| {
             for (path, known) in paths {
@@ -784,7 +802,14 @@ impl RemotePushGit {
                         } else {
                             "100644"
                         };
-                        let length = file.metadata()?.len();
+                        let metadata = file.metadata()?;
+                        let stamp = record.as_ref().and_then(|_| FileStamp::of(&metadata));
+                        let read = record.as_deref().zip(stamp.as_ref());
+                        if let Some(entry) = read.and_then(|(record, s)| record.known(path, s)) {
+                            write_entry(&mut entries, entry, path);
+                            continue;
+                        }
+                        let length = metadata.len();
                         write!(git, "blob\nmark :1\ndata {length}\n")?;
                         if std::io::copy(&mut file.take(length), git)? != length {
                             failure = Some(EngineError::SnapshotWorkspaceChanged {
@@ -792,12 +817,12 @@ impl RemotePushGit {
                             });
                             return Err(std::io::Error::other("the file became shorter"));
                         }
-                        stored.push((mode, path));
+                        stored.push((mode, path, stamp));
                     }
                     WorkTreeEntry::Link(target) => {
                         write!(git, "blob\nmark :1\ndata {}\n", target.len())?;
                         git.write_all(&target)?;
-                        stored.push(("120000", path));
+                        stored.push(("120000", path, None));
                     }
                     WorkTreeEntry::Directory { empty } => {
                         // The commit of a submodule, as the agent's index has it.
@@ -838,8 +863,12 @@ impl RemotePushGit {
                 "workspace snapshot: git fast-import did not answer for every file".into(),
             ));
         }
-        for (object, (mode, path)) in objects.lines().zip(stored) {
-            write_entry(&mut entries, &format!("{mode} {object}"), path);
+        for (object, (mode, path, stamp)) in objects.lines().zip(stored) {
+            let entry = format!("{mode} {object}");
+            write_entry(&mut entries, &entry, path);
+            if let Some((record, stamp)) = record.as_deref_mut().zip(stamp) {
+                record.note(path, stamp, now, entry);
+            }
         }
         Ok((entries, submodules))
     }
@@ -854,7 +883,11 @@ impl RemotePushGit {
         Ok(())
     }
 
-    fn resolve_object(&self, name: &str, guard: &TransportGuard) -> Result<Option<String>> {
+    pub(super) fn resolve_object(
+        &self,
+        name: &str,
+        guard: &TransportGuard,
+    ) -> Result<Option<String>> {
         let mut command = self.command_guarded(false, guard)?;
         command.args(["rev-parse", "--verify", "--quiet", name]);
         let output = guard.output(&mut command)?;

@@ -167,7 +167,7 @@ impl RemotePushGit {
         if index != expected {
             return Ok(None);
         }
-        let (found, nested) = match self.store_files(&tree, &place, &tracked, guard) {
+        let (found, nested) = match self.store_files(&tree, &place, &tracked, None, guard) {
             Err(EngineError::Io { .. }) => return Ok(None),
             result => result?,
         };

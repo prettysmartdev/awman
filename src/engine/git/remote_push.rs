@@ -92,6 +92,8 @@ pub struct RemotePushGit {
     /// What the destination `HEAD` and `index` held when the private copy
     /// was taken; publication refuses to replace anything newer.
     baseline: std::sync::Mutex<MetadataBaseline>,
+    /// Only for snapshots.
+    pub(super) files: super::snapshot_record::FileRecord,
 }
 
 impl Drop for RemotePushGit {
@@ -162,6 +164,22 @@ fn copy_regular(source: &Path, dest: &Path) -> Result<()> {
             dest.display()
         ))
     })
+}
+
+/// All but `info`, which can name objects elsewhere on the host.
+fn copy_objects(metadata: &Path, to: &Path) -> Result<()> {
+    let objects = metadata.join("objects");
+    let at = |error| io_at(&objects, error);
+    if !fs::symlink_metadata(&objects).map_err(at)?.is_dir() {
+        return Err(EngineError::Git("unsafe Git objects directory".into()));
+    }
+    for entry in fs::read_dir(&objects).map_err(at)? {
+        let entry = entry.map_err(at)?;
+        if entry.file_name() != "info" {
+            copy_regular(&entry.path(), &to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Mirror one destination file privately and return the snapshot of exactly
@@ -279,13 +297,26 @@ impl GitEngine {
         transport: HostGitTransport,
         guard: TransportGuard,
     ) -> Result<RemotePushGit> {
+        let objects = |to: &Path| copy_objects(&repo.join(".git"), to);
+        self.isolate_with_objects(repo, url, transport, guard, &objects)
+    }
+
+    /// `objects` puts the clone's objects into the directory that it is given.
+    pub(super) fn isolate_with_objects(
+        &self,
+        repo: &Path,
+        url: &str,
+        transport: HostGitTransport,
+        guard: TransportGuard,
+        objects: &dyn Fn(&Path) -> Result<()>,
+    ) -> Result<RemotePushGit> {
         let metadata = repo.join(".git");
         if !fs::symlink_metadata(&metadata).map_err(io)?.is_dir() {
             return Err(EngineError::Git(
                 "remote clone must have a real .git directory".into(),
             ));
         }
-        self.isolate_transport_with_guard(repo, &metadata, url, transport, Some(guard))
+        self.isolate_transport_with_guard(repo, &metadata, url, transport, Some(guard), objects)
     }
 
     fn isolate_transport_with(
@@ -295,7 +326,8 @@ impl GitEngine {
         url: &str,
         transport: HostGitTransport,
     ) -> Result<RemotePushGit> {
-        self.isolate_transport_with_guard(repo, metadata, url, transport, None)
+        let objects = |to: &Path| copy_objects(metadata, to);
+        self.isolate_transport_with_guard(repo, metadata, url, transport, None, &objects)
     }
     fn isolate_transport_with_guard(
         &self,
@@ -304,6 +336,7 @@ impl GitEngine {
         url: &str,
         transport: HostGitTransport,
         local_guard: Option<TransportGuard>,
+        objects: &dyn Fn(&Path) -> Result<()>,
     ) -> Result<RemotePushGit> {
         if let Some(guard) = &local_guard {
             guard.check()?;
@@ -331,6 +364,7 @@ impl GitEngine {
             remote: SafeRemote::from_url(url),
             local_guard,
             baseline: Default::default(),
+            files: Default::default(),
         };
         let dir = git.private.path();
         fs::create_dir_all(dir.join("objects"))
@@ -352,20 +386,7 @@ impl GitEngine {
                 copy_regular(&source, &dir.join(name))?;
             }
         }
-        if !fs::symlink_metadata(metadata.join("objects"))
-            .map_err(|error| io_at(&metadata.join("objects"), error))?
-            .is_dir()
-        {
-            return Err(EngineError::Git("unsafe Git objects directory".into()));
-        }
-        for entry in fs::read_dir(metadata.join("objects"))
-            .map_err(|error| io_at(&metadata.join("objects"), error))?
-        {
-            let entry = entry.map_err(|error| io_at(&metadata.join("objects"), error))?;
-            if entry.file_name() != "info" {
-                copy_regular(&entry.path(), &dir.join("objects").join(entry.file_name()))?;
-            }
-        }
+        objects(&dir.join("objects"))?;
         // Config is authored here, never copied from the writable clone.
         fs::write(
             dir.join("config"),
