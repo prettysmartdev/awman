@@ -10,12 +10,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::ops::Bound;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::remote_push::RemotePushGit;
-use super::transport::{CredentialSource, HostGitTransport, StdinWriter, TransportGuard};
+use super::transport::{HostGitTransport, StdinWriter, TransportGuard};
 use super::{GitEngine, GitFrontend, FALLBACK_COMMIT_EMAIL, FALLBACK_COMMIT_NAME};
-use crate::data::fs::git_metadata::GitMetadataCopy;
+use crate::data::fs::git_metadata::{GitMetadataCopy, MAX_FILE_BYTES};
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::git_transport::{GitTransportOp, SafeRemote};
 use crate::data::workspace_snapshot::{SnapshotGap, SnapshotId, SnapshotKey};
@@ -26,12 +26,6 @@ type Result<T> = std::result::Result<T, EngineError>;
 /// Files are kept byte for byte: no line-ending, encoding or keyword change
 /// and no filter, whatever the repository's own attributes ask for.
 const RAW_CONTENT: &str = "* -text -filter -ident !working-tree-encoding\n";
-
-/// Far above what a real index needs. An agent can make a file of any size.
-const MAX_INDEX_BYTES: u64 = 256 << 20;
-
-/// Submodules in submodules. Each level is read by itself.
-const MAX_SUBMODULE_DEPTH: usize = 8;
 
 /// A command line has a limit, and so may a server.
 const MAX_REFS_PER_PUSH: usize = 150;
@@ -339,7 +333,7 @@ impl RemotePushGit {
             .resolve_object("HEAD", guard)?
             .ok_or(EngineError::SnapshotEmptyRepository)?;
         // A command may be running, so one badly timed change is no surprise.
-        let index = || self.index_workspace(placed, MAX_SUBMODULE_DEPTH, guard);
+        let index = || self.index_workspace(placed, guard);
         match index() {
             Err(EngineError::SnapshotWorkspaceChanged { .. }) => index()?,
             result => result?,
@@ -378,7 +372,8 @@ impl RemotePushGit {
 
     /// Put a fetched snapshot into the clone: its files in the work tree, the
     /// agent's commit as `HEAD` of the checked-out branch, and the difference
-    /// as changes that are not staged. Files that Git doesn't know are left.
+    /// as changes that are not staged. Only another commit of a submodule is a
+    /// staged change, because nothing else can hold it. Files that Git doesn't know are left.
     ///
     /// No agent may be running in the clone: this writes the work tree by path,
     /// and would follow a directory that is swapped for a link.
@@ -449,17 +444,10 @@ impl RemotePushGit {
     /// be changing it, so Git only lists the paths and awman reads the files:
     /// Git opens by path, and would follow a directory swapped for a link to
     /// somewhere else on the host.
-    fn index_workspace(
-        &self,
-        placed: &[String],
-        depth: usize,
-        guard: &TransportGuard,
-    ) -> Result<()> {
+    fn index_workspace(&self, placed: &[String], guard: &TransportGuard) -> Result<()> {
         let paths = self.list_workspace(placed, guard)?;
-        let (mut entries, submodules) = self.store_files(&paths, guard)?;
-        for (path, commit) in submodules {
-            self.check_submodule(&path, &commit, depth, guard)?;
-        }
+        let (mut entries, submodules) = self.store_files(Path::new(""), &[], &paths, guard)?;
+        self.check_submodules(submodules, guard)?;
         if !placed.is_empty() {
             let mut args = vec!["--literal-pathspecs", "ls-tree", "-r", "-z", "HEAD", "--"];
             args.extend(placed.iter().map(String::as_str));
@@ -493,105 +481,6 @@ impl RemotePushGit {
             )));
         }
         Ok(())
-    }
-
-    /// Fail unless the submodule at `path` is at `commit` and has nothing else
-    /// but files that Git ignores. It is looked at as the clone is: in a private
-    /// Git directory, so nothing that is configured in it can run. That compares
-    /// raw bytes, and what can't be read that way counts as changed.
-    fn check_submodule(
-        &self,
-        path: &[u8],
-        commit: &str,
-        depth: usize,
-        guard: &TransportGuard,
-    ) -> Result<()> {
-        let name = String::from_utf8_lossy(path);
-        let changed = || EngineError::SnapshotIncomplete {
-            path: name.clone().into_owned(),
-            reason: SnapshotGap::SubmoduleChanges,
-        };
-        match self.submodule_is_clean(path, commit, depth, guard) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(changed()),
-            Err(EngineError::SnapshotIncomplete { path, reason }) => {
-                Err(EngineError::SnapshotIncomplete {
-                    path: format!("{name}/{path}"),
-                    reason,
-                })
-            }
-            Err(EngineError::SnapshotWorkspaceChanged { path }) => {
-                Err(EngineError::SnapshotWorkspaceChanged {
-                    path: format!("{name}/{path}"),
-                })
-            }
-            Err(EngineError::Git(error)) => {
-                guard.check()?;
-                tracing::debug!(%error, submodule = %name, "could not read a submodule");
-                Err(changed())
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn submodule_is_clean(
-        &self,
-        path: &[u8],
-        commit: &str,
-        depth: usize,
-        guard: &TransportGuard,
-    ) -> Result<bool> {
-        let (clone, tree) = self.clone_and_tree()?;
-        let tree = tree.join(super::path_from_git_bytes(path));
-        let metadata = match WorkTree::open(&clone)
-            .and_then(|root| root.entry(&tree.join(".git")))
-            .map_err(io)?
-        {
-            WorkTreeEntry::Directory { .. } => Some(tree.join(".git")),
-            WorkTreeEntry::File { file, .. } => {
-                let mut pointer = String::new();
-                file.take(4096).read_to_string(&mut pointer).map_err(io)?;
-                pointer
-                    .strip_prefix("gitdir: ")
-                    .and_then(|pointer| submodule_metadata(&tree, pointer.trim_end()))
-            }
-            _ => None,
-        };
-        let Some(metadata) = metadata.filter(|_| depth > 0) else {
-            return Ok(false);
-        };
-        let metadata = clone.join(metadata);
-        let private = tempfile::Builder::new()
-            .prefix("awman-push-")
-            .tempdir_in(self.parent())
-            .map_err(io)?;
-        // Nothing is fetched or pushed here, so the remote's URL is of no use.
-        let mut git = GitEngine::with_env(self.env.clone()).isolate_into(
-            private,
-            &clone.join(&tree),
-            &metadata,
-            ".",
-            HostGitTransport::user(CredentialSource::Ambient).allow_local(),
-            Some(guard.clone()),
-        )?;
-        git.original = Some((metadata.clone(), metadata));
-        if git.resolve_object("HEAD^{commit}", guard)?.as_deref() != Some(commit) {
-            return Ok(false);
-        }
-        git.prepare_snapshot_metadata()?;
-        git.index_workspace(&[], depth - 1, guard)?;
-        let tree = git.snapshot_text(&["write-tree"], guard)?;
-        Ok(git.resolve_object("HEAD^{tree}", guard)? == Some(tree))
-    }
-
-    /// The outermost clone, and this work tree relative to it. An agent can
-    /// swap any directory below the clone, but not the clone itself.
-    fn clone_and_tree(&self) -> Result<(PathBuf, PathBuf)> {
-        let mut parts = self.repo_below_parent().components();
-        let clone = parts
-            .next()
-            .ok_or_else(|| EngineError::Git("clone has no name".into()))?;
-        Ok((self.parent().join(clone), parts.as_path().into()))
     }
 
     /// Every path that belongs in a snapshot, with its `<mode> <object>` if
@@ -648,9 +537,8 @@ impl RemotePushGit {
     /// and Git keeps the shared part of the old one.
     fn copy_index(&self, guard: &TransportGuard) -> Result<()> {
         let metadata = self.source_metadata();
-        let (clone, _) = self.clone_and_tree()?;
-        let source = WorkTree::open(&clone).map_err(io)?;
-        let below = metadata.strip_prefix(&clone).map_err(|_| {
+        let source = WorkTree::open(&self.repo).map_err(io)?;
+        let below = metadata.strip_prefix(&self.repo).map_err(|_| {
             EngineError::Git("workspace snapshot: the Git directory is outside the clone".into())
         })?;
         let copy = |name: &str| -> Result<Vec<u8>> {
@@ -659,7 +547,7 @@ impl RemotePushGit {
             match source.entry(&below.join(name)).map_err(io)? {
                 WorkTreeEntry::File { file, .. } => {
                     let length = file.metadata().map_err(io)?.len();
-                    if length > MAX_INDEX_BYTES {
+                    if length > MAX_FILE_BYTES {
                         return Err(EngineError::Git(format!(
                             "workspace snapshot: the Git index file {name} is too large"
                         )));
@@ -702,30 +590,39 @@ impl RemotePushGit {
     /// the index entries, and the submodules with their commits as the agent's
     /// index has them. A path with nothing that Git can track counts as
     /// deleted, also when it is a FIFO or a device.
-    fn store_files(
+    ///
+    /// The paths are below `tree`, a directory of the clone. `place` may name
+    /// another Git directory to store in. A file that can't be read is
+    /// [`EngineError::Io`].
+    pub(super) fn store_files(
         &self,
+        tree: &Path,
+        place: &[&str],
         paths: &BTreeMap<Vec<u8>, Option<Tracked>>,
         guard: &TransportGuard,
     ) -> Result<(Vec<u8>, Submodules)> {
-        let (clone, tree) = self.clone_and_tree()?;
-        let root = WorkTree::open(&clone).map_err(io)?;
+        let root = WorkTree::open(&self.repo).map_err(io)?;
         let mut entries = Vec::new();
         let mut submodules = Vec::new();
         let mut stored: Vec<(&str, &[u8])> = Vec::new();
         let mut failure = None;
         let mut write = |git: &mut dyn Write| {
             for (path, known) in paths {
-                let named = |error: std::io::Error| {
-                    let path = String::from_utf8_lossy(path);
-                    std::io::Error::new(error.kind(), format!("{path}: {error}"))
-                };
                 let relative = tree.join(super::path_from_git_bytes(path));
+                let unreadable = |error| EngineError::io(&relative, error);
                 let incomplete = |reason| EngineError::SnapshotIncomplete {
                     path: String::from_utf8_lossy(path).into_owned(),
                     reason,
                 };
                 let known = known.as_ref();
-                match root.entry(&relative).map_err(named)? {
+                let entry = match root.entry(&relative) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        failure = Some(unreadable(error));
+                        return Err(std::io::Error::other("unreadable"));
+                    }
+                };
+                match entry {
                     WorkTreeEntry::File { file, executable } => {
                         let known = || known.is_some_and(|k| k.entry.starts_with("100755"));
                         let mode = if executable.unwrap_or_else(known) {
@@ -733,7 +630,7 @@ impl RemotePushGit {
                         } else {
                             "100644"
                         };
-                        let length = file.metadata().map_err(named)?.len();
+                        let length = file.metadata()?.len();
                         write!(git, "blob\nmark :1\ndata {length}\n")?;
                         if std::io::copy(&mut file.take(length), git)? != length {
                             failure = Some(EngineError::SnapshotWorkspaceChanged {
@@ -753,7 +650,7 @@ impl RemotePushGit {
                         if let Some(commit) = known.and_then(|k| k.entry.strip_prefix("160000 ")) {
                             // Git doesn't list files here, even when there is
                             // no submodule that they could belong to.
-                            let git = root.entry(&relative.join(".git")).map_err(named)?;
+                            let git = root.entry(&relative.join(".git"))?;
                             if !empty && matches!(git, WorkTreeEntry::Absent) {
                                 failure = Some(incomplete(SnapshotGap::NestedRepository));
                                 return Err(std::io::Error::other("not a submodule"));
@@ -775,7 +672,7 @@ impl RemotePushGit {
             }
             git.write_all(b"done\n")
         };
-        let args = ["fast-import", "--quiet", "--done"];
+        let args = [place, &["fast-import", "--quiet", "--done"]].concat();
         let objects = self.snapshot_git_fed(&args, Some(&mut write), guard);
         if let Some(failure) = failure {
             return Err(failure);
@@ -835,18 +732,27 @@ impl RemotePushGit {
         input: Option<StdinWriter<'_>>,
         guard: &TransportGuard,
     ) -> Result<Vec<u8>> {
+        let output = self.snapshot_output(args, input, guard)?;
+        // The subcommand comes after any `-c key=value` and `--option`.
+        let mut names = args
+            .iter()
+            .filter(|arg| !arg.starts_with('-') && !arg.contains('='));
+        checked(names.next().unwrap_or(&""), output)
+    }
+
+    pub(super) fn snapshot_output(
+        &self,
+        args: &[&str],
+        input: Option<StdinWriter<'_>>,
+        guard: &TransportGuard,
+    ) -> Result<std::process::Output> {
         let mut command = self.command_guarded(false, guard)?;
         command
             .args(["-c", "core.untrackedCache=false"])
             // Without it, Git applies the ignore file in the host user's HOME.
             .args(["-c", "core.excludesFile=/dev/null"])
             .args(args);
-        let output = guard.output_with_input(&mut command, input)?;
-        // The subcommand comes after any `-c key=value` and `--option`.
-        let mut names = args
-            .iter()
-            .filter(|arg| !arg.starts_with('-') && !arg.contains('='));
-        checked(names.next().unwrap_or(&""), output)
+        guard.output_with_input(&mut command, input)
     }
 
     fn snapshot_text(&self, args: &[&str], guard: &TransportGuard) -> Result<String> {
@@ -856,30 +762,13 @@ impl RemotePushGit {
 }
 
 /// The path and the recorded commit of each submodule with files.
-type Submodules = Vec<(Vec<u8>, String)>;
+pub(super) type Submodules = Vec<(Vec<u8>, String)>;
 
 /// A path as the agent's index has it.
-struct Tracked {
+pub(super) struct Tracked {
     /// `<mode> <object>`
-    entry: String,
-    sparse: bool,
-}
-
-/// Where the `.git` file of the submodule at `tree` points to, both relative to
-/// the clone. `None` for a path that leaves the clone: an agent can write any path
-/// of the host into that file.
-fn submodule_metadata(tree: &Path, pointer: &str) -> Option<PathBuf> {
-    use std::path::Component;
-    let mut at = tree.to_path_buf();
-    for part in Path::new(pointer).components() {
-        match part {
-            Component::Normal(name) => at.push(name),
-            Component::CurDir => {}
-            Component::ParentDir if at.pop() => {}
-            _ => return None,
-        }
-    }
-    Some(at)
+    pub(super) entry: String,
+    pub(super) sparse: bool,
 }
 
 fn checked(what: &str, output: std::process::Output) -> Result<Vec<u8>> {
@@ -894,7 +783,7 @@ fn checked(what: &str, output: std::process::Output) -> Result<Vec<u8>> {
 
 /// Split an entry of `ls-files --stage` into `<mode> <object>` and the path.
 /// Of any other entry, only the path is of use.
-fn split_entry(entry: &[u8]) -> Result<(String, &[u8])> {
+pub(super) fn split_entry(entry: &[u8]) -> Result<(String, &[u8])> {
     let tab = entry.iter().position(|byte| *byte == b'\t');
     let tab = tab.ok_or_else(|| EngineError::Git("unreadable index entry".into()))?;
     let fields = String::from_utf8_lossy(&entry[..tab]);
@@ -902,14 +791,14 @@ fn split_entry(entry: &[u8]) -> Result<(String, &[u8])> {
     Ok((known.join(" "), &entry[tab + 1..]))
 }
 
-fn write_entry(entries: &mut Vec<u8>, known: &str, path: &[u8]) {
+pub(super) fn write_entry(entries: &mut Vec<u8>, known: &str, path: &[u8]) {
     entries.extend_from_slice(known.as_bytes());
     entries.push(b'\t');
     entries.extend_from_slice(path);
     entries.push(0);
 }
 
-fn nul_separated(output: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn nul_separated(output: &[u8]) -> impl Iterator<Item = &[u8]> {
     output
         .split(|byte| *byte == 0)
         .filter(|item| !item.is_empty())
@@ -919,6 +808,6 @@ fn not_found(id: &SnapshotId) -> EngineError {
     EngineError::SnapshotNotFound { id: id.to_string() }
 }
 
-fn io(error: std::io::Error) -> EngineError {
+pub(super) fn io(error: std::io::Error) -> EngineError {
     EngineError::Git(format!("workspace snapshot: {error}"))
 }

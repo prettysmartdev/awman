@@ -1173,8 +1173,140 @@ fn a_clean_submodule_is_accepted_and_any_change_in_it_is_refused() {
     let id = ["-c", "user.name=t", "-c", "user.email=t@awman.invalid"];
     git(&[&id[..], &["commit", "-q", "--allow-empty", "-m", "next"]].concat());
     refused("sub");
+    // awman does not ask whether another machine could get that commit.
     world.repo.git(&["add", "sub"]);
     accepted();
+    sandbox.finish();
+}
+
+#[test]
+fn only_what_a_submodule_ignores_itself_is_no_change_in_it() {
+    let sandbox =
+        sandbox("engine::snapshot::only_what_a_submodule_ignores_itself_is_no_change_in_it");
+    let world = World::new(&sandbox);
+    let library = RepoBuilder::new(&sandbox, "repo/sub")
+        .file(".gitignore", "*.o\n!keep.o\nbuild/\n:odd\n")
+        .file("src/.gitignore", "/local\n")
+        .file("src/deep/f", "f")
+        .init();
+    let entry = format!("160000,{},sub", library.head());
+    world
+        .repo
+        .git(&["update-index", "--add", "--cacheinfo", &entry]);
+    library.write(".git/info/exclude", "private\n");
+    for ignored in [
+        "x.o",
+        "src/deep/x.o",
+        "build/any/file",
+        "src/build/f",
+        ":odd",
+        "src/local",
+        "src/deep/private",
+    ] {
+        // Not all of these are names that Windows allows.
+        if cfg!(unix) || !ignored.starts_with(':') {
+            library.write(ignored, "x");
+        }
+    }
+    std::fs::create_dir_all(library.path().join("empty/dir")).unwrap();
+    world.take(&mut world.private(), 1);
+    for change in ["keep.o", "src/deep/build", "local", "src/deep/local", "a/b"] {
+        library.write(change, "x");
+        assert_incomplete(&world, "sub", SnapshotGap::SubmoduleChanges);
+        std::fs::remove_file(library.path().join(change)).unwrap();
+    }
+    // A repository in it, without any other file.
+    library.write("nested/.git", "gitdir: elsewhere");
+    assert_incomplete(&world, "sub", SnapshotGap::SubmoduleChanges);
+    sandbox.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_swapped_for_a_link_shows_nothing_of_the_host() {
+    let sandbox =
+        sandbox("engine::snapshot::a_directory_swapped_for_a_link_shows_nothing_of_the_host");
+    let world = World::new(&sandbox);
+    let sub = with_submodule(&world);
+    let host = sandbox.root().join("host");
+    RepoBuilder::new(&sandbox, "../host/secret-project")
+        .file("f", "f")
+        .init();
+    std::fs::copy(sub.join("f"), host.join("f")).unwrap();
+    std::fs::copy(sub.join(".git"), host.join(".git")).unwrap();
+    let away = sandbox.root().join("away");
+    // Swapped once Git stored the submodule's files, before the rest is listed.
+    let swap = format!(
+        "*' --git-dir='*' fast-import '*) git \"$@\"; code=$?; mv '{0}' '{1}'; ln -s '{2}' '{0}'; exit $code;;",
+        sub.display(),
+        away.display(),
+        host.display()
+    );
+    let mut git = world.private_with_git(&swap);
+    let error = git
+        .take_snapshot(&key(), 1, None, &[], &guard())
+        .unwrap_err();
+    assert!(away.is_dir(), "nothing was swapped");
+    let gap = SnapshotGap::SubmoduleChanges;
+    assert!(
+        matches!(&error, EngineError::SnapshotIncomplete { path, reason } if path == "sub" && *reason == gap),
+        "{error:?}"
+    );
+    for (path, bytes) in everything(git.metadata_dir()) {
+        let found = [path.to_string_lossy().as_bytes(), &bytes].concat();
+        assert!(!found.windows(6).any(|part| part == b"secret"), "{path:?}");
+    }
+    sandbox.finish();
+}
+
+#[test]
+fn a_submodule_that_costs_too_much_is_refused() {
+    let sandbox = sandbox("engine::snapshot::a_submodule_that_costs_too_much_is_refused");
+    let world = World::new(&sandbox);
+    let sub = with_submodule(&world);
+    let modules = world.repo.path().join(".git/modules/sub");
+    let big = modules.join("objects/pack/pack-big.pack");
+    std::fs::create_dir_all(big.parent().unwrap()).unwrap();
+    let file = std::fs::File::create(&big).unwrap();
+    file.set_len(2 << 30).unwrap();
+    assert_incomplete(&world, "sub", SnapshotGap::SubmoduleChanges);
+    std::fs::remove_file(&big).unwrap();
+    world.take(&mut world.private(), 1);
+    // The metadata of another one would have to be copied again for each.
+    let second = world.repo.path().join("second");
+    std::fs::create_dir(&second).unwrap();
+    for name in [".git", "f", ".gitignore", ".gitmodules"] {
+        std::fs::copy(sub.join(name), second.join(name)).unwrap();
+    }
+    std::fs::create_dir(second.join("inner")).unwrap();
+    let commit = world.git_at(&sub, &["rev-parse", "HEAD"]);
+    let entry = format!("160000,{commit},second");
+    world
+        .repo
+        .git(&["update-index", "--add", "--cacheinfo", &entry]);
+    let gap = SnapshotGap::SubmoduleChanges;
+    match world
+        .private()
+        .take_snapshot(&key(), 1, None, &[], &guard())
+    {
+        Err(EngineError::SnapshotIncomplete { reason, .. }) => assert_eq!(reason, gap),
+        other => panic!("{other:?}"),
+    }
+    sandbox.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fault_of_this_machine_is_no_change_in_a_submodule() {
+    let sandbox = sandbox("engine::snapshot::a_fault_of_this_machine_is_no_change_in_a_submodule");
+    let world = World::new(&sandbox);
+    with_submodule(&world);
+    let full = "*' --git-dir='*' fast-import '*) echo 'No space left on device' >&2; exit 128;;";
+    let error = world
+        .private_with_git(full)
+        .take_snapshot(&key(), 1, None, &[], &guard())
+        .unwrap_err();
+    assert!(matches!(&error, EngineError::Git(_)), "{error:?}");
     sandbox.finish();
 }
 

@@ -80,12 +80,12 @@ impl PrivateGitMount {
 }
 
 pub struct RemotePushGit {
-    pub(super) env: crate::data::config::env::EnvSnapshot,
+    env: crate::data::config::env::EnvSnapshot,
     private: tempfile::TempDir,
     private_identity: Option<crate::data::mount_authority::SourceIdentity>,
     preserve_private: std::sync::atomic::AtomicBool,
     pub(super) repo: PathBuf,
-    pub(super) original: Option<(PathBuf, PathBuf)>,
+    original: Option<(PathBuf, PathBuf)>,
     transport: HostGitTransport,
     remote: SafeRemote,
     local_guard: Option<TransportGuard>,
@@ -319,20 +319,6 @@ impl GitEngine {
             .prefix("awman-push-")
             .tempdir_in(parent)
             .map_err(|error| io_at(parent, error))?;
-        self.isolate_into(private, &repo, metadata, url, transport, local_guard)
-    }
-
-    /// Copy the inert `metadata` of `repo` into `private`. `repo` lies below
-    /// the parent of `private`, and is not resolved again.
-    pub(super) fn isolate_into(
-        &self,
-        private: tempfile::TempDir,
-        repo: &Path,
-        metadata: &Path,
-        url: &str,
-        transport: HostGitTransport,
-        local_guard: Option<TransportGuard>,
-    ) -> Result<RemotePushGit> {
         let git = RemotePushGit {
             env: self.env().clone(),
             private_identity: crate::data::mount_authority::SourceIdentity::of(private.path())
@@ -627,7 +613,7 @@ impl RemotePushGit {
             .env("GIT_DIR", ".")
             .env(
                 "GIT_WORK_TREE",
-                Path::new("..").join(self.repo_below_parent()),
+                Path::new("..").join(self.repo.file_name().expect("clone has a parent")),
             )
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -973,16 +959,6 @@ impl RemotePushGit {
             self.save_commit()?;
         }
         Ok(())
-    }
-
-    /// The directory beside which the private one lies, outside any clone.
-    pub(super) fn parent(&self) -> &Path {
-        self.private.path().parent().expect("made in a directory")
-    }
-
-    /// The work tree relative to [`Self::parent`].
-    pub(super) fn repo_below_parent(&self) -> &Path {
-        self.repo.strip_prefix(self.parent()).unwrap_or(&self.repo)
     }
 
     /// Where the work tree's own `HEAD` and `index` are.
