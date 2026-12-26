@@ -170,6 +170,9 @@ pub trait ExecWorkflowCommandFrontend:
         Ok(())
     }
 
+    /// The recorded cancel cleanup did not run and is still owed.
+    fn keep_cancel_cleanup(&mut self) {}
+
     /// An interactive setup/teardown container has exited. The default
     /// reports it as an ordinary container exit, which closes the TUI's
     /// container window; the CLI also releases the terminal here.

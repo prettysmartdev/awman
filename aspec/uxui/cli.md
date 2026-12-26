@@ -1706,7 +1706,7 @@ overrides instead of loading an installed runtime.
   `agent_not_ready` describe refusals, and an uncertain delivery is never
   retried.
 - **Timeouts** are config keys, not flags: `agents.automation.startupTimeout`
-  (120s), `cancelTimeout` (10s) and `outputDrainTimeout` (5s, at most the cancel
+  (120s), `cancelTimeout` (20s) and `outputDrainTimeout` (5s, at most the cancel
   timeout), each 1s–1h, snapshotted at launch. `agents.stuckTimeout` stays advisory.
 - **Credential updates.** Each agent's credential has one refresh owner; awman
   never starts a second refresher. Live replacement and restart-based rotation are

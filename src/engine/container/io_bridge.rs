@@ -328,8 +328,9 @@ impl StuckDetector {
                     // Grace phase — measure from end of the start-delay window.
                     if grace_start.elapsed() >= grace_timeout {
                         let _ = tx.send(StuckEvent::StartupGraceExpired);
-                        if let Some(cb) = &cancel_on_grace_expired {
-                            cb();
+                        if let Some(cb) = cancel_on_grace_expired.clone() {
+                            // The stop waits through the runtime's grace period.
+                            let _ = tokio::task::spawn_blocking(move || cb()).await;
                         }
                         break;
                     }

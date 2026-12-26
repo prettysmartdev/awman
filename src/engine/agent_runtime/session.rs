@@ -52,14 +52,16 @@ pub async fn run(
         exit = &mut wait => (exit, false),
         _ = cancel => {
             frontend.cancelled();
-            // Keep polling wait while the blocking runtime stop runs.
-            let (exit, stopped) = tokio::join!(
-                &mut wait,
-                stop_cancelled_agent(runtime, handle, cancel_handle, None)
-            );
-            if let Err(error) = stopped {
-                frontend.stop_failed(&error);
-            }
+            // Keep polling wait while the blocking runtime stop runs. A
+            // failed stop is shown at once: the wait may then never end.
+            let stop = async {
+                if let Err(error) =
+                    stop_cancelled_agent(runtime, handle, cancel_handle, None).await
+                {
+                    frontend.stop_failed(&error);
+                }
+            };
+            let (exit, ()) = tokio::join!(&mut wait, stop);
             (exit, true)
         }
     };
@@ -97,15 +99,20 @@ pub async fn stop_cancelled_agent(
     interrupt: Option<super::execution::CancelHandle>,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<(), EngineError> {
-    let stop = tokio::task::spawn_blocking(move || {
-        if let Some(interrupt) = interrupt {
-            // A failed interrupt is followed by the hard stop below.
-            let _ = interrupt.cancel();
+    let stop = tokio::task::spawn_blocking(move || match interrupt {
+        // Docker and Apple: the interrupt is the whole stop-then-remove, so
+        // the container is not stopped a second time once it is gone.
+        Some(interrupt) if interrupt.stops_agent() => interrupt.cancel(),
+        interrupt => {
+            if let Some(interrupt) = interrupt {
+                // A failed interrupt is followed by the hard stop below.
+                let _ = interrupt.cancel();
+            }
+            // A resource that is still present after a failed removal is a
+            // failed cleanup the user must see, not a silent success.
+            runtime.stop(&handle)?;
+            remove_stopped_agent(runtime.as_ref(), &handle.id)
         }
-        // A resource that is still present after a failed removal is a
-        // failed cleanup the user must see, not a silent success.
-        runtime.stop(&handle)?;
-        remove_stopped_agent(runtime.as_ref(), &handle.id)
     });
     let joined = match deadline {
         Some(deadline) => match tokio::time::timeout_at(deadline, stop).await {

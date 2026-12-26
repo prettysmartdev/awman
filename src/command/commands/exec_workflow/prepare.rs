@@ -1133,10 +1133,14 @@ impl ExecWorkflowCommand {
             // If the setup or main phase triggered abort_on_failure,
             // teardown is skipped regardless of teardown_on_failure.
             //
-            // A cancelled run always tears down, in cancelled mode: push, pull
+            // A cancelled run tears down, in cancelled mode: push, pull
             // request and CI-poll steps are skipped, cleanup steps still run
-            // (without `on_failure` remediation).
+            // (without `on_failure` remediation). Not when an agent could not
+            // be stopped: it may still be changing the workspace.
             let mut teardown_outcome = crate::engine::workflow::PhaseOutcome::default();
+            if cancelled && !teardown_steps.is_empty() && engine.agent_not_stopped() {
+                shared.lock().unwrap().keep_cancel_cleanup();
+            }
             if !teardown_steps.is_empty() && !engine.abort_on_failure_triggered() {
                 let should_run = cancelled || teardown_on_failure || workflow_succeeded;
                 if should_run {
@@ -1775,6 +1779,11 @@ async fn run_merge_fix_agent(
     let result = engine.run_remediation_agent(&session, spec).await;
     frontend.set_pty_active(false);
     frontend.replay_queued();
+    // The stop failure itself was shown; the merge is not retried beside an
+    // agent that may still be changing the checkout.
+    if engine.agent_not_stopped() {
+        return false;
+    }
     match result {
         Ok(exit_code) => {
             tracing::info!(exit_code, "merge-fix agent exited");

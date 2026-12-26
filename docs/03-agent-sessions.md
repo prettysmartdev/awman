@@ -47,6 +47,15 @@ cancelled command reports a nonzero result even if the agent exits cleanly in
 response to the stop request. Detaching from an existing agent is a separate
 action and leaves it running.
 
+A stop, from a cancel or from `awman agents kill`, first asks the agent to
+exit and kills it if it has not after the runtime's grace period: 10 seconds
+on Docker, 5 on Apple Containers and 2 on the built-in runtime. awman then
+removes the container. A container that is already gone counts as stopped; a
+warning that an agent "may still be running" means the runtime did not confirm
+the stop. A cancel that arrives while the container is still being created
+repeats the stop until the launch has ended. A stopped container that could
+not be removed is logged as a cleanup warning and does not fail the stop.
+
 ---
 
 ## ACP launch mode
@@ -1727,7 +1736,7 @@ until `agents.automation.startupTimeout`.
   `--agent-session`), never an automatic replay. Profile export and cleanup are confirmed
   separately: an unconfirmed or abandoned cleanup is not upgraded to success on restart.
 - **Timeouts.** `agents.automation.startupTimeout` (default `120s`),
-  `cancelTimeout` (`10s`) and `outputDrainTimeout` (`5s`, at most the cancel
+  `cancelTimeout` (`20s`) and `outputDrainTimeout` (`5s`, at most the cancel
   timeout) are set through [configuration](07-configuration.md#automation-timeouts)
   or `--set`; there are no timeout flags. Ordinary turns have no time limit.
 - **Inactivity is advisory.** `agents.stuckTimeout` only reports a quiet agent as stuck

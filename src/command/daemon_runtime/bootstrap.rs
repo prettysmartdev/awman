@@ -136,7 +136,8 @@ impl DaemonRuntime {
             },
             engines.clone(),
             &core,
-        )?;
+        )
+        .await?;
         let command_cancels = recovered.command_cancels.clone();
         let api = Arc::new(crate::command::daemon_api::worker::WorkerApi {
             live_config: RwLock::new(Some(config.clone())),

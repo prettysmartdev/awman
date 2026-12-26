@@ -115,7 +115,11 @@ impl Command for AgentsKillCommand {
             }
         }
 
-        runtime.stop(&resolved.handle).map_err(|e| match e {
+        // The stop waits through the runtime's grace period: off the executor.
+        let (stopping, handle) = (self.runtime.clone(), resolved.handle.clone());
+        let stopped = tokio::task::spawn_blocking(move || stopping.stop(&handle)).await;
+        let stopped = stopped.map_err(|e| EngineError::Other(format!("the stop task failed: {e}")));
+        stopped.and_then(|stopped| stopped).map_err(|e| match e {
             // Never stop the newer sandbox that reused the name.
             EngineError::BuiltinAgentReplaced { .. } => CommandError::AgentReplaced {
                 reference: self.reference.clone(),

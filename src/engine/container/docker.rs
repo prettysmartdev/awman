@@ -66,6 +66,7 @@ fn list_owned_containers(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
             "docker",
+            crate::engine::host_cli::CLI_TIMEOUT,
         )?;
         handles.extend(parse_agent_listing(&output.stdout, &mut seen));
     }
@@ -114,11 +115,30 @@ fn query_agent_listing(cli: ContainerCli, args: &[&str]) -> Result<Vec<AgentHand
             .stdout(Stdio::piped())
             .stderr(Stdio::null()),
         "docker",
+        crate::engine::host_cli::CLI_TIMEOUT,
     )?;
     Ok(parse_agent_listing(
         &output.stdout,
         &mut std::collections::HashSet::new(),
     ))
+}
+
+/// [`ContainerCli::exists`] for Docker: any state, by full id or by name.
+pub(super) fn container_exists(cli: &ContainerCli, id: &str) -> Result<bool, EngineError> {
+    let output = crate::engine::host_cli::checked_output(
+        listing_command(cli.clone()).args([
+            "ps",
+            "-a",
+            "--no-trunc",
+            "--format",
+            "{{.ID}}\t{{.Names}}",
+        ]),
+        cli.bin,
+        crate::engine::host_cli::CLI_TIMEOUT,
+    )?;
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|row| row.split('\t').any(|field| field == id)))
 }
 
 /// Docker label applied to every awman-spawned container so `list_running`
@@ -172,6 +192,7 @@ impl ContainerBackend for DockerBackend {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
             cli.bin,
+            crate::engine::host_cli::CLI_TIMEOUT,
         )?;
         if !output.status.success() {
             return Err(EngineError::Container(
@@ -190,6 +211,7 @@ impl ContainerBackend for DockerBackend {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
             cli.bin,
+            crate::engine::host_cli::CLI_TIMEOUT,
         )?;
         let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if !output.status.success()
@@ -335,6 +357,7 @@ impl ContainerBackend for DockerBackend {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
             "docker",
+            crate::engine::host_cli::CLI_TIMEOUT,
         )?;
         if !output.status.success() {
             return Err(EngineError::Container(format!(
@@ -413,6 +436,7 @@ impl ContainerBackend for DockerBackend {
             cli.command()
                 .args(["inspect", "--format", &format, &handle.id]),
             cli.bin,
+            crate::engine::host_cli::CLI_TIMEOUT,
         )?;
         if !out.status.success() {
             return Err(EngineError::Container(
@@ -423,7 +447,9 @@ impl ContainerBackend for DockerBackend {
         Ok((!value.is_empty() && value != "<no value>").then_some(value))
     }
     fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
-        host_cli_backend::cli_stop_checked(self.cli(), &handle.id)
+        // A stopped container that was not removed is left to `remove_agent`.
+        let cli = self.cli();
+        host_cli_backend::cli_stop_and_remove(&cli, &handle.id, cli.stop_grace)
     }
 
     fn remove_agent_checked(
@@ -541,8 +567,8 @@ impl ContainerBackend for DockerBackend {
     }
 
     fn stop_and_remove(&self, id: &str) -> Result<(), EngineError> {
-        background::default_stop_and_remove(self.cli(), id);
-        Ok(())
+        let cli = self.cli();
+        host_cli_backend::cli_stop_and_remove(&cli, id, cli.stop_grace)
     }
 
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {
@@ -638,6 +664,7 @@ fn verify_attach_git_protection(
         cli.command()
             .args(["inspect", "--format", "{{json .}}", &handle.id]),
         cli.bin,
+        crate::engine::host_cli::CLI_TIMEOUT,
     )?;
     let value: serde_json::Value =
         serde_json::from_slice(&output.stdout).map_err(|_| EngineError::GitProtectionMismatch {
@@ -753,6 +780,7 @@ fn attach_output_redaction(
     let output = crate::engine::host_cli::checked_output(
         cli.command().args(["inspect", "--format", &label, id]),
         cli.bin,
+        crate::engine::host_cli::CLI_TIMEOUT,
     )?;
     if !output.status.success() {
         return Err(EngineError::Container(
@@ -774,6 +802,7 @@ fn attach_output_redaction(
         cli.command()
             .args(["inspect", "--format", "{{json .Config.Env}}", id]),
         cli.bin,
+        crate::engine::host_cli::CLI_TIMEOUT,
     )?;
     if !output.status.success() {
         return Err(EngineError::Container(

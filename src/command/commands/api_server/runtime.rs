@@ -182,14 +182,14 @@ pub struct WorkerServices {
 }
 
 impl WorkerServices {
-    pub fn from_core(
+    pub async fn from_core(
         config: WorkerConfig,
         engines: Engines,
         core: &crate::engine::daemon::core::Core,
     ) -> Result<Self, CommandError> {
-        Self::bootstrap_inner(config, engines, Some(core))
+        Self::bootstrap_inner(config, engines, Some(core)).await
     }
-    fn bootstrap_inner(
+    async fn bootstrap_inner(
         config: WorkerConfig,
         engines: Engines,
         core: Option<&crate::engine::daemon::core::Core>,
@@ -450,7 +450,7 @@ impl WorkerServices {
             .map(|id| id.as_str())
             .chain(recovered.iter().map(String::as_str))
         {
-            match stop_command_containers(engines.runtime.as_ref(), command_id) {
+            match stop_command_containers(engines.runtime.clone(), command_id).await {
                 Ok(0) => {}
                 Ok(count) => {
                     tracing::info!(

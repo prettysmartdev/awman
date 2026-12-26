@@ -599,3 +599,56 @@ fn cleanup_inventory_retains_stopped_owned_container() {
         assert!(!inventory.stores.is_empty());
     }
 }
+
+/// #191: cancelling or killing a real agent stops and removes its container
+/// and reports no failure, also when it ignores SIGTERM; a container that is
+/// gone is stopped; an engine that cannot be reached is never read as gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelling_or_killing_an_agent_stops_and_removes_its_container() {
+    let mut sandbox =
+        support::sandbox("docker::cancelling_or_killing_an_agent_stops_and_removes_its_container");
+    let engine = Engine::grant(&mut sandbox);
+    let image = engine.base_image();
+    let cleanup = engine::Cleanup::new(&engine);
+    let name = engine.unique_name("awman-boundary-stop");
+    for label in ["ordinary", "ignores-cancel", "ignores-kill"] {
+        cleanup.container(&format!("{name}-{label}"));
+    }
+    let runtime = std::sync::Arc::new(ContainerRuntime::docker_in(engine.snapshot()));
+    support::stop::prove(&support::stop::Proof {
+        runtime: runtime.clone(),
+        image: &image,
+        grace: std::time::Duration::from_secs(10),
+        name: name.clone(),
+    })
+    .await;
+
+    let mut env: std::collections::BTreeMap<String, String> = engine
+        .sandbox
+        .env()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    let socket = engine.sandbox.root().join("no-engine.sock");
+    env.insert("DOCKER_HOST".into(), format!("unix://{}", socket.display()));
+    let unreachable = ContainerRuntime::docker_in(
+        awman::data::config::env::EnvSnapshot::from_full_env(env)
+            .with_invocation(engine.sandbox.work(), vec!["awman".to_string()]),
+    );
+    let handle = awman::data::session::AgentHandle {
+        id: format!("{name}-ordinary"),
+        name: format!("{name}-ordinary"),
+        image_tag: image.clone(),
+        started_at: chrono::Utc::now(),
+    };
+    unreachable
+        .stop(&handle)
+        .expect_err("an unreachable engine cannot confirm a stop");
+    drop(cleanup);
+    sandbox.finish();
+}

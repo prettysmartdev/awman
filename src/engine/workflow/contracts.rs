@@ -11,7 +11,29 @@ use crate::data::{
 use crate::engine::agent_runtime::execution::ExecutionBackend;
 use awman_test_support::{TestCase, TestSandbox};
 use std::collections::HashMap;
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Condvar, Mutex};
+
+/// Holds every interrupt on its thread, as a slow runtime CLI does, until the
+/// test opens it.
+#[derive(Clone)]
+struct StopGate {
+    arrived: tokio::sync::mpsc::UnboundedSender<String>,
+    open: Arc<(Mutex<bool>, Condvar)>,
+}
+impl StopGate {
+    fn pass(&self, name: &str) {
+        let _ = self.arrived.send(name.into());
+        let (open, changed) = &*self.open;
+        let (_open, wait) = changed
+            .wait_timeout_while(open.lock().unwrap(), Duration::from_secs(5), |open| !*open)
+            .unwrap();
+        assert!(!wait.timed_out(), "the test never opened the stop gate");
+    }
+    fn open(&self) {
+        *self.open.0.lock().unwrap() = true;
+        self.open.1.notify_all();
+    }
+}
 
 struct Running {
     error: Option<EngineError>,
@@ -19,6 +41,7 @@ struct Running {
     cancel: mpsc::Sender<i32>,
     cancelled: Arc<Mutex<HashSet<String>>>,
     name: String,
+    stop_gate: Option<StopGate>,
 }
 impl ExecutionBackend for Running {
     fn wait_blocking(self: Box<Self>) -> Result<AgentExitInfo, EngineError> {
@@ -45,7 +68,11 @@ impl ExecutionBackend for Running {
         let cancel = self.cancel.clone();
         let cancelled = self.cancelled.clone();
         let name = self.name.clone();
+        let stop_gate = self.stop_gate.clone();
         CancelHandle::new(move || {
+            if let Some(gate) = &stop_gate {
+                gate.pass(&name);
+            }
             cancelled.lock().unwrap().insert(name.clone());
             let _ = cancel.send(KILLED_EXIT_CODE);
             Ok(())
@@ -64,6 +91,9 @@ struct Trace {
     held: Vec<mpsc::Sender<i32>>,
     reports: HashMap<String, Arc<tokio::sync::broadcast::Sender<StuckEvent>>>,
     cancelled: Arc<Mutex<HashSet<String>>>,
+    stop_gate: Option<StopGate>,
+    /// Steps whose agent cannot be stopped.
+    unstoppable: HashSet<String>,
 }
 struct Runtime {
     trace: Arc<Mutex<Trace>>,
@@ -95,7 +125,7 @@ impl AgentExecutionFactory for Runtime {
         Ok(AgentExecution::new(
             AgentHandle {
                 id: step.name.clone(),
-                name: step.name.clone(),
+                name: format!("awman-{}", step.name),
                 image_tag: "contract/runtime".into(),
                 started_at: chrono::Utc::now(),
             },
@@ -105,6 +135,7 @@ impl AgentExecutionFactory for Runtime {
                 cancel: tx,
                 cancelled: t.cancelled.clone(),
                 name: step.name.clone(),
+                stop_gate: t.stop_gate.clone(),
             }),
             stuck,
             None,
@@ -118,8 +149,13 @@ impl AgentExecutionFactory for Runtime {
         handle: &AgentHandle,
         interrupt: Option<crate::engine::agent_runtime::execution::CancelHandle>,
     ) -> Result<(), EngineError> {
+        if self.trace.lock().unwrap().unstoppable.contains(&handle.id) {
+            return Err(EngineError::Other("the runtime did not answer".into()));
+        }
         if let Some(interrupt) = interrupt {
-            interrupt.cancel()?;
+            tokio::task::spawn_blocking(move || interrupt.cancel())
+                .await
+                .unwrap()?;
         }
         self.trace.lock().unwrap().stopped.push(handle.id.clone());
         Ok(())
@@ -1544,13 +1580,13 @@ repos = ["web"]
 /// (`started:`/`tick:`/`finished:`/`board:` + step), answers
 /// `user_interacting_with` from a switch the test flips, cancels a step's
 /// countdown on its next tick once the test asks (the user's Esc), and
-/// dismisses every board (Esc on the WCB) until the test winds the run down.
+/// answers every board with `action` (Esc until the test changes it).
 struct CountdownFrontend {
     events: tokio::sync::mpsc::UnboundedSender<String>,
     interacting: Arc<std::sync::atomic::AtomicBool>,
     cancel: Arc<Mutex<HashSet<String>>>,
     requests: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<EngineRequest>>>>,
-    closing: Arc<std::sync::atomic::AtomicBool>,
+    action: Arc<Mutex<NextAction>>,
     /// Steps whose countdown the user answers "act now" on its next tick.
     advance: Arc<Mutex<HashSet<String>>>,
 }
@@ -1569,7 +1605,11 @@ impl CountdownFrontend {
 }
 
 impl UserMessageSink for CountdownFrontend {
-    fn write_message(&mut self, _: UserMessage) {}
+    fn write_message(&mut self, message: UserMessage) {
+        let _ = self
+            .events
+            .send(format!("{:?}:{}", message.level, message.text));
+    }
     fn replay_queued(&mut self) {}
 }
 
@@ -1591,10 +1631,7 @@ impl WorkflowFrontend for CountdownFrontend {
             "board:{}",
             actions.focused_step.as_deref().unwrap_or_default()
         ));
-        if self.closing.load(std::sync::atomic::Ordering::SeqCst) {
-            return Ok(NextAction::Abort);
-        }
-        Ok(NextAction::Dismiss)
+        Ok(self.action.lock().unwrap().clone())
     }
     fn confirm_resume(&mut self, _: &ResumeMismatch) -> Result<bool, EngineError> {
         Ok(true)
@@ -1635,6 +1672,9 @@ impl WorkflowFrontend for CountdownFrontend {
     }
     fn report_container_exited(&mut self, exit_code: i32) {
         let _ = self.events.send(format!("exited:{exit_code}"));
+    }
+    fn report_parallel_step_exited(&mut self, step_name: &str, _: i32) {
+        let _ = self.events.send(format!("step-exited:{step_name}"));
     }
     fn report_step_status(&mut self, _: &WorkflowStep, _: WorkflowStepStatus) {}
     fn report_workflow_completed(&mut self, _: &WorkflowOutcome) {}
@@ -1683,26 +1723,46 @@ async fn events_within(
 type SharedRequests = Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<EngineRequest>>>>;
 
 struct CountdownScenario {
-    task: tokio::task::JoinHandle<WorkflowOutcome>,
+    task: tokio::task::JoinHandle<(WorkflowEngine, Result<WorkflowOutcome, EngineError>)>,
     trace: Arc<Mutex<Trace>>,
     events: tokio::sync::mpsc::UnboundedReceiver<String>,
     launches: tokio::sync::mpsc::UnboundedReceiver<String>,
     interacting: Arc<std::sync::atomic::AtomicBool>,
     cancel: Arc<Mutex<HashSet<String>>>,
     requests: SharedRequests,
-    closing: Arc<std::sync::atomic::AtomicBool>,
+    action: Arc<Mutex<NextAction>>,
+    advance: Arc<Mutex<HashSet<String>>>,
 }
 
 impl CountdownScenario {
     /// A yolo run of `build` and `lint`, side by side or one after the other,
     /// with every agent held until the test releases it.
     async fn start(s: &TestSandbox, parallel: bool) -> Self {
-        let trace = Arc::new(Mutex::new(Trace::default()));
+        let mut workflow = definition(parallel);
+        workflow.steps.truncate(2);
+        Self::start_with(s, workflow, Trace::default(), None).await
+    }
+
+    /// [`Self::start`] for any workflow, runtime behaviour and concurrency
+    /// cap; returns once the first group is running.
+    async fn start_with(
+        s: &TestSandbox,
+        workflow: Workflow,
+        trace: Trace,
+        max_concurrent: Option<usize>,
+    ) -> Self {
+        let group = workflow
+            .steps
+            .iter()
+            .filter(|step| step.depends_on.is_empty())
+            .count();
+        let trace = Arc::new(Mutex::new(trace));
         let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
         let interacting = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel = Arc::new(Mutex::new(HashSet::new()));
         let requests: SharedRequests = Arc::new(Mutex::new(None));
-        let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let action = Arc::new(Mutex::new(NextAction::Dismiss));
+        let advance = Arc::new(Mutex::new(HashSet::new()));
         let (started, launches) = tokio::sync::mpsc::unbounded_channel();
         let session = Session::open_at_directory_root(
             s.work(),
@@ -1712,8 +1772,6 @@ impl CountdownScenario {
             },
         )
         .unwrap();
-        let mut workflow = definition(parallel);
-        workflow.steps.truncate(2);
         let mut engine = WorkflowEngine::new(
             &session,
             WorkflowSpec::new(workflow).with_work_item_context(None),
@@ -1723,8 +1781,8 @@ impl CountdownScenario {
                     interacting: interacting.clone(),
                     cancel: cancel.clone(),
                     requests: requests.clone(),
-                    closing: closing.clone(),
-                    advance: Arc::new(Mutex::new(HashSet::new())),
+                    action: action.clone(),
+                    advance: advance.clone(),
                 }),
                 agent_factory: Box::new(Runtime {
                     trace: trace.clone(),
@@ -1735,7 +1793,11 @@ impl CountdownScenario {
         )
         .unwrap();
         engine.set_yolo(true);
-        let task = tokio::spawn(async move { engine.run_to_completion().await.unwrap() });
+        engine.max_concurrent = max_concurrent;
+        let task = tokio::spawn(async move {
+            let result = engine.run_to_completion().await;
+            (engine, result)
+        });
         let mut scenario = Self {
             task,
             trace,
@@ -1744,9 +1806,10 @@ impl CountdownScenario {
             interacting,
             cancel,
             requests,
-            closing,
+            action,
+            advance,
         };
-        for _ in 0..if parallel { 2 } else { 1 } {
+        for _ in 0..group.min(max_concurrent.unwrap_or(group)) {
             scenario.launched().await;
         }
         scenario
@@ -1788,8 +1851,7 @@ impl CountdownScenario {
 
     /// Abort the run from its board and release every agent.
     async fn finish(mut self, s: TestSandbox) {
-        self.closing
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.answer(NextAction::Abort);
         self.ctrl_w("build");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while !self.task.is_finished() {
@@ -1802,8 +1864,41 @@ impl CountdownScenario {
             }
             let _ = tokio::time::timeout(Duration::from_millis(100), self.launches.recv()).await;
         }
-        self.task.await.unwrap();
+        self.task.await.unwrap().1.unwrap();
         s.finish();
+    }
+
+    /// Answer every board from now on with `action`.
+    fn answer(&self, action: NextAction) {
+        *self.action.lock().unwrap() = action;
+    }
+
+    /// Let `step`'s `done` countdown run out at once.
+    async fn auto_advance(&mut self, step: &str) {
+        self.report(step, reported(ProgramState::Working, None));
+        self.report(step, reported(ProgramState::Done, None));
+        next_event(&mut self.events, &format!("started:{step}")).await;
+        self.advance.lock().unwrap().insert(step.into());
+    }
+
+    /// The run's result, the engine and what the user saw since the last
+    /// event the test read, with every agent released.
+    async fn ended(
+        mut self,
+    ) -> (
+        Result<WorkflowOutcome, EngineError>,
+        WorkflowEngine,
+        Vec<String>,
+    ) {
+        let (engine, result) = tokio::time::timeout(Duration::from_secs(10), &mut self.task)
+            .await
+            .expect("the run ended")
+            .unwrap();
+        for held in self.trace.lock().unwrap().held.drain(..) {
+            let _ = held.send(0);
+        }
+        let seen = events_within(&mut self.events, Duration::from_millis(20)).await;
+        (result, engine, seen)
     }
 }
 
@@ -2097,7 +2192,7 @@ async fn on_failure_countdowns_match_steps_and_are_scoped_to_each_attempt() {
                 interacting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 cancel: cancel.clone(),
                 requests: Arc::new(Mutex::new(None)),
-                closing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                action: Arc::new(Mutex::new(NextAction::Dismiss)),
                 advance: advance.clone(),
             }),
             agent_factory: Box::new(Runtime {
@@ -2529,4 +2624,328 @@ async fn subscribed(trace: &Arc<Mutex<Trace>>) {
     })
     .await
     .expect("the engine subscribed to the on_failure agent's reports");
+}
+
+/// `names` side by side, then `publish`, so `names` is not the final review
+/// group.
+fn group_then_publish(names: &[&str]) -> Workflow {
+    let mut workflow = definition(false);
+    let publish = WorkflowStep {
+        depends_on: names.iter().map(|name| name.to_string()).collect(),
+        ..workflow.steps[2].clone()
+    };
+    workflow.steps = names
+        .iter()
+        .map(|name| WorkflowStep {
+            name: name.to_string(),
+            ..workflow.steps[0].clone()
+        })
+        .chain([publish])
+        .collect();
+    workflow
+}
+
+/// The warnings about agents that could not be stopped.
+fn failed_stops(seen: &[String]) -> Vec<&String> {
+    seen.iter()
+        .filter(|e| e.contains("it may still be running"))
+        .collect()
+}
+
+fn failed_stop(step: &str) -> String {
+    format!(
+        "Warning:stopping step '{step}' (awman-{step}) failed; it may still be running: \
+         the runtime did not answer"
+    )
+}
+
+/// Every stop of a group is under way before any of them finishes, and the
+/// single-threaded runtime keeps ticking meanwhile. The agent that cannot be
+/// stopped is the only one reported.
+#[tokio::test]
+async fn a_group_stops_concurrently_without_blocking_the_runtime() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::a_group_stops_concurrently_without_blocking_the_runtime",
+    ));
+    let names = ["a", "b", "c", "d"];
+    for unstoppable in [None, Some("c")] {
+        let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let gate = StopGate {
+            arrived,
+            open: Arc::default(),
+        };
+        let trace = Trace {
+            stop_gate: Some(gate.clone()),
+            unstoppable: unstoppable.into_iter().map(str::to_string).collect(),
+            ..Default::default()
+        };
+        let run = CountdownScenario::start_with(&s, group_then_publish(&names), trace, None).await;
+        let trace = run.trace.clone();
+        run.answer(NextAction::Abort);
+        run.ctrl_w("a");
+
+        let expected: Vec<_> = names
+            .into_iter()
+            .filter(|name| Some(*name) != unstoppable)
+            .collect();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let mut stopping = Vec::new();
+            while stopping.len() < expected.len() {
+                stopping.push(arrivals.recv().await.unwrap());
+            }
+            stopping.sort();
+            assert_eq!(stopping, expected);
+            // A countdown's ticks, on the thread the engine runs on.
+            let mut countdown = tokio::time::interval(Duration::from_millis(10));
+            for _ in 0..5 {
+                countdown.tick().await;
+            }
+        })
+        .await
+        .expect("the group stops at the same time, off the async worker");
+        assert!(trace.lock().unwrap().stopped.is_empty());
+        gate.open();
+
+        let (result, engine, seen) = run.ended().await;
+        assert_eq!(result.unwrap(), WorkflowOutcome::Aborted);
+        let mut stopped = trace.lock().unwrap().stopped.clone();
+        stopped.sort();
+        assert_eq!(stopped, expected);
+        let warnings: Vec<String> = unstoppable.into_iter().map(failed_stop).collect();
+        assert_eq!(failed_stops(&seen), warnings.iter().collect::<Vec<_>>());
+        assert!(engine.abort_on_failure_triggered());
+    }
+    s.finish();
+}
+
+/// An auto-advance whose kill fails is shown, and neither the next step, a
+/// queued peer nor teardown starts beside the agent that may still run.
+#[tokio::test]
+async fn a_failed_stop_during_auto_advance_starts_nothing_else() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::a_failed_stop_during_auto_advance_starts_nothing_else",
+    ));
+    for parallel in [false, true] {
+        let workflow = if parallel {
+            group_then_publish(&["build", "peer", "queued"])
+        } else {
+            definition(false)
+        };
+        let trace = Trace {
+            unstoppable: HashSet::from(["build".to_string()]),
+            ..Default::default()
+        };
+        let mut run = CountdownScenario::start_with(&s, workflow, trace, Some(2)).await;
+        let trace = run.trace.clone();
+        run.auto_advance("build").await;
+        let (result, engine, seen) = run.ended().await;
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(failed_stops(&seen), [&failed_stop("build")]);
+        assert!(engine.abort_on_failure_triggered(), "teardown must not run");
+        assert!(!engine.state().completed_steps.contains("build"));
+        let trace = trace.lock().unwrap();
+        if parallel {
+            assert_eq!(trace.launched, ["build", "peer"]);
+            assert_eq!(trace.stopped, ["peer"], "the live peer is not left behind");
+        } else {
+            assert_eq!(trace.launched, ["build"]);
+        }
+    }
+    s.finish();
+}
+
+/// The mid-step board: an action that starts something else ends the run when
+/// the stop fails; Abort still ends it as aborted.
+#[tokio::test]
+async fn a_failed_stop_from_the_board_starts_nothing_else() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::a_failed_stop_from_the_board_starts_nothing_else",
+    ));
+    for action in [
+        NextAction::LaunchNext,
+        NextAction::RestartCurrentStep,
+        NextAction::Abort,
+    ] {
+        let trace = Trace {
+            unstoppable: HashSet::from(["build".to_string()]),
+            ..Default::default()
+        };
+        let run = CountdownScenario::start_with(&s, definition(false), trace, None).await;
+        let trace = run.trace.clone();
+        run.answer(action.clone());
+        run.ctrl_w("build");
+        let (result, mut engine, seen) = run.ended().await;
+        if action == NextAction::Abort {
+            assert_eq!(result.unwrap(), WorkflowOutcome::Aborted);
+        } else {
+            assert!(result.is_err(), "{action:?}: {result:?}");
+        }
+        assert_eq!(failed_stops(&seen), [&failed_stop("build")], "{action:?}");
+        assert!(engine.abort_on_failure_triggered());
+        // A cancel does not bring teardown back beside that agent.
+        engine.cancel_run().await.unwrap();
+        assert!(engine.abort_on_failure_triggered(), "{action:?}");
+        assert_eq!(trace.lock().unwrap().launched, ["build"], "{action:?}");
+    }
+    s.finish();
+}
+
+/// "Next" on the last live member of a group completes it: the workflow goes
+/// on when that agent stopped, and ends with the error when it did not.
+#[tokio::test]
+async fn completing_a_group_from_the_board_goes_on_only_after_the_stop() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::completing_a_group_from_the_board_goes_on_only_after_the_stop",
+    ));
+    for stops in [true, false] {
+        let trace = Trace {
+            unstoppable: (!stops).then(|| "build".to_string()).into_iter().collect(),
+            ..Default::default()
+        };
+        let workflow = group_then_publish(&["lint", "build"]);
+        let mut run = CountdownScenario::start_with(&s, workflow, trace, None).await;
+        let trace = run.trace.clone();
+        trace.lock().unwrap().held[0].send(0).unwrap();
+        next_event(&mut run.events, "step-exited:lint").await;
+        run.answer(NextAction::LaunchNext);
+        run.ctrl_w("build");
+        if stops {
+            assert_eq!(run.launched().await, "publish");
+            run.answer(NextAction::FinishWorkflow);
+            trace.lock().unwrap().held[2].send(0).unwrap();
+        }
+        let (result, engine, seen) = run.ended().await;
+        if stops {
+            assert_eq!(result.unwrap(), WorkflowOutcome::Completed);
+            assert!(failed_stops(&seen).is_empty());
+            assert_eq!(trace.lock().unwrap().stopped, ["build"]);
+        } else {
+            assert!(result.is_err());
+            assert_eq!(failed_stops(&seen), [&failed_stop("build")]);
+            assert_eq!(trace.lock().unwrap().launched, ["lint", "build"]);
+        }
+        assert_eq!(engine.state().completed_steps.contains("build"), stops);
+    }
+    s.finish();
+}
+
+/// An `on_failure` agent that cannot be stopped may still be editing the
+/// workspace: the failed setup step is not retried, no later one starts, and
+/// neither the main phase nor teardown follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_stop_of_an_on_failure_agent_ends_the_phase() {
+    use crate::data::workflow_definition::SetupStep;
+    use crate::engine::agent_runtime::background::ExecOutput;
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::workflow::contracts::a_failed_stop_of_an_on_failure_agent_ends_the_phase",
+    ));
+
+    struct FailingShell;
+    impl AgentExec for FailingShell {
+        fn exec(
+            &self,
+            _: &str,
+            _: Option<&HashMap<String, String>>,
+        ) -> Result<ExecOutput, EngineError> {
+            Ok(ExecOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+                exit_code: 3,
+            })
+        }
+    }
+
+    let trace = Arc::new(Mutex::new(Trace {
+        unstoppable: HashSet::from(["__on_failure__".to_string()]),
+        ..Default::default()
+    }));
+    let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let advance = Arc::new(Mutex::new(HashSet::new()));
+    let (started, _launches) = tokio::sync::mpsc::unbounded_channel();
+    let session = Session::open_at_directory_root(
+        s.work(),
+        SessionOpenOptions {
+            env: Some(environment(&s)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut engine = WorkflowEngine::new(
+        &session,
+        WorkflowSpec::new(definition(false)).with_work_item_context(None),
+        WorkflowEngineDeps {
+            frontend: Box::new(CountdownFrontend {
+                events: events_tx,
+                interacting: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                cancel: Arc::new(Mutex::new(HashSet::new())),
+                requests: Arc::new(Mutex::new(None)),
+                action: Arc::new(Mutex::new(NextAction::Dismiss)),
+                advance: advance.clone(),
+            }),
+            agent_factory: Box::new(Runtime {
+                trace: trace.clone(),
+                hold: true,
+                started,
+            }),
+        },
+    )
+    .unwrap();
+    engine.set_yolo(true);
+    let setup = ["npm ci", "make"].map(|command| SetupStep::RunShell {
+        command: command.into(),
+        env: None,
+    });
+    engine.declare_phase_steps(&setup, &[]).unwrap();
+    let phase = tokio::spawn(async move {
+        let config = crate::data::workflow_definition::RemediationConfig {
+            prompt: "fix it".into(),
+            agent: Some("claude".into()),
+            model: None,
+            max_attempts: 2,
+        };
+        let mut containers = 0;
+        let outcome = tokio::task::block_in_place(|| {
+            engine.run_phase(PhaseKind::Setup, &setup, &[], &[Some(config), None], |_| {
+                containers += 1;
+                Ok(Box::new(FailingShell) as Box<dyn AgentExec>)
+            })
+        })
+        .unwrap();
+        (engine, outcome, containers)
+    });
+    next_event(&mut events, "launch:__on_failure__").await;
+    subscribed(&trace).await;
+    let sender = trace.lock().unwrap().reports["__on_failure__"].clone();
+    for state in [ProgramState::Working, ProgramState::Done] {
+        sender.send(reported(state, None)).unwrap();
+    }
+    let label = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("frontend alive");
+            if let Some(label) = event.strip_prefix("started:") {
+                return label.to_string();
+            }
+        }
+    })
+    .await
+    .expect("the agent's done countdown started");
+    advance.lock().unwrap().insert(label.clone());
+    let (engine, outcome, containers) = tokio::time::timeout(Duration::from_secs(10), phase)
+        .await
+        .unwrap()
+        .unwrap();
+    for held in trace.lock().unwrap().held.drain(..) {
+        let _ = held.send(0);
+    }
+    assert!(outcome.aborted && outcome.any_failed);
+    assert_eq!(containers, 1, "a setup step ran beside the live agent");
+    assert_eq!(trace.lock().unwrap().launched, ["__on_failure__"]);
+    assert!(engine.abort_on_failure_triggered());
+    let seen = events_within(&mut events, Duration::from_millis(20)).await;
+    let warning = format!(
+        "Warning:stopping '{label}' (awman-__on_failure__) failed; it may still be running: \
+         the runtime did not answer"
+    );
+    assert_eq!(failed_stops(&seen), [&warning]);
+    s.finish();
 }

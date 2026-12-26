@@ -125,7 +125,9 @@ pub(super) trait ContainerBackend: Send + Sync {
     /// reports its own resource records.
     fn inspect(&self, handle: &AgentHandle) -> Result<AgentDetail, EngineError>;
 
-    /// Explicitly stop the resolved agent; propagate failures. Removal is separate.
+    /// Explicitly stop the resolved agent. `Ok` when it is stopped or already
+    /// gone; an error means it may still be running. Docker and Apple also
+    /// remove it; builtin leaves removal to `remove_agent`.
     /// Read an execution label from a runtime-owned resource, never its name alone.
     fn resource_label(
         &self,

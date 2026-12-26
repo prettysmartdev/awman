@@ -371,21 +371,6 @@ pub(super) fn default_exec_in_background_streaming(
     })
 }
 
-pub(super) fn default_stop_and_remove(cli: ContainerCli, container_id: &str) {
-    let _ = cli
-        .command()
-        .args(["stop", container_id])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = cli
-        .command()
-        .args(["rm", container_id])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
 /// Shared Docker/Apple translation with the exact same validator and mount argv as agents.
 pub(super) fn default_start_project_background(
     cli: ContainerCli,
@@ -461,7 +446,7 @@ pub(super) fn default_start_project_background(
     // point. Compare again now that the mounts exist: a changed target ends
     // this container. Nothing in the checkout is removed.
     if let Err(error) = super::exclusion_mounts::verify_sources(&options.workspace_exclusions) {
-        default_stop_and_remove(cli, &id);
+        let _ = super::host_cli_backend::cli_stop_and_remove(&cli, &id, cli.stop_grace);
         return Err(error);
     }
     Ok(id)

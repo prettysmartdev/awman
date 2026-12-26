@@ -154,8 +154,9 @@ pub trait AgentRuntimeEngine: Send + Sync {
         })
     }
 
-    /// Explicitly stop a running agent, reporting runtime failures.
-    /// Call `remove_agent` afterwards to request cleanup of its resources.
+    /// Explicitly stop a running agent. `Ok` when it is stopped or already
+    /// gone; an error means it may still be running. Call `remove_agent`
+    /// afterwards: a runtime may or may not have removed it already.
     /// Read an execution label from a runtime-owned resource, never its name alone.
     fn resource_label(
         &self,

@@ -7,6 +7,7 @@
 //! other halves of the engine can still call them.
 
 use super::factory::succeeded;
+use super::program_status::mid_step_result;
 use super::*;
 
 /// Resolved inputs for one launch. Scheduling and frontend notifications stay
@@ -324,12 +325,13 @@ impl WorkflowEngine {
         let events = frontend::watch_sequential_agent(self.frontend.as_mut(), &execution);
         let container_name = execution.handle().name.clone();
         let handle = execution.handle().clone();
+        let cancel_handle = execution.cancel_handle();
         let output_tail = execution.output_tail();
         let program_status = execution.program_status_tracker();
         self.active_steps = vec![ActiveParallelStep {
             step_name: step.name.clone(),
             execution: Some(execution),
-            cancel_handle: None,
+            cancel_handle,
             container_name,
             handle,
             output_tail,
@@ -432,7 +434,6 @@ impl WorkflowEngine {
     ) -> Result<InterruptibleStepResult, EngineError> {
         let (step_name, events) = self.launch_step().await?;
         let mut stuck_rx = Some(events);
-        let cancel_handle = self.focused_execution().and_then(|e| e.cancel_handle());
 
         let mut exec = self
             .take_focused_execution()
@@ -468,7 +469,10 @@ impl WorkflowEngine {
                 // After `wait_rx` (the loop is biased): a container that
                 // already exited is finalised first.
                 _ = cancel.cancelled() => {
-                    self.kill_current_container(&cancel_handle);
+                    // `cancel_run` ends the run whether or not the stop
+                    // worked; the slot goes, so it is not stopped twice.
+                    let _ = self.kill_current_container().await;
+                    self.active_steps.clear();
                     return Ok(InterruptibleStepResult::WorkflowEnded(self.cancel_run().await?));
                 }
                 Some(event) = Self::recv_stuck(&mut stuck_rx) => {
@@ -479,7 +483,6 @@ impl WorkflowEngine {
                             if let Some(r) = self.handle_step_reported(
                                 &step_name,
                                 status,
-                                &cancel_handle,
                                 &mut wait_rx,
                                 &mut stuck_rx,
                             ).await? {
@@ -489,7 +492,6 @@ impl WorkflowEngine {
                         StuckEvent::Stuck => {
                             let result = self.handle_step_stuck(
                                 &step_name,
-                                &cancel_handle,
                                 &mut wait_rx,
                                 &mut stuck_rx,
                             ).await?;
@@ -519,29 +521,17 @@ impl WorkflowEngine {
                 Some(req) = Self::recv_engine(&mut self.engine_rx) => {
                     match req {
                         EngineRequest::OpenControlBoard { .. } => {
-                            let mid = self.handle_mid_step_control_board(
-                                &step_name,
-                                &cancel_handle,
-                                &mut wait_rx,
-                                true,
-                            )?;
-                            match mid {
-                                MidStepOutcome::Continue => continue,
-                                MidStepOutcome::StepCompleted(o) => {
-                                    return Ok(InterruptibleStepResult::StepCompleted(o));
-                                }
-                                MidStepOutcome::WorkflowEnded(wo) => {
-                                    return Ok(InterruptibleStepResult::WorkflowEnded(wo));
-                                }
-                                MidStepOutcome::LoopContinue => {
-                                    return Ok(InterruptibleStepResult::LoopContinue);
-                                }
+                            let mid = self
+                                .handle_mid_step_control_board(&step_name, &mut wait_rx, true)
+                                .await?;
+                            match mid_step_result(mid) {
+                                None => continue,
+                                Some(r) => return Ok(r),
                             }
                         }
                         EngineRequest::StepStuck { .. } => {
                             let result = self.handle_step_stuck(
                                 &step_name,
-                                &cancel_handle,
                                 &mut wait_rx,
                                 &mut stuck_rx,
                             ).await?;
@@ -582,19 +572,13 @@ impl WorkflowEngine {
     /// Kill the current step's container and immediately tell the frontend
     /// it is gone. Used by every engine-initiated kill (yolo auto-advance,
     /// WCB advance/restart/back/pause/abort/finish). Steps whose container
-    /// exits on its own are reported via `finalize_step` instead.
-    pub(super) fn kill_current_container(
-        &mut self,
-        cancel_handle: &Option<crate::engine::agent_runtime::execution::CancelHandle>,
-    ) {
-        // Mark before cancelling so that if the container's wait future later
-        // reaches finalize_step, the exit is treated as an expected kill and no
-        // failure log is written.
-        self.mark_focused_killed();
-        if let Some(ch) = cancel_handle {
-            let _ = ch.cancel();
-            self.frontend.report_container_exited(KILLED_EXIT_CODE);
-        }
+    /// exits on its own are reported via `finalize_step` instead. An error was
+    /// already shown to the user; a caller after which another step would
+    /// start in the workspace must return it.
+    pub(super) async fn kill_current_container(&mut self) -> Result<(), EngineError> {
+        let stopped = self.stop_active_steps(None).await;
+        self.frontend.report_container_exited(KILLED_EXIT_CODE);
+        stopped.into_iter().collect()
     }
 
     /// Handle a stuck event (from broadcast channel or EngineRequest).
@@ -602,7 +586,6 @@ impl WorkflowEngine {
     pub(super) async fn handle_step_stuck(
         &mut self,
         step_name: &str,
-        cancel_handle: &Option<crate::engine::agent_runtime::execution::CancelHandle>,
         wait_rx: &mut tokio::sync::oneshot::Receiver<(
             AgentExecution,
             Result<AgentExitInfo, EngineError>,
@@ -612,40 +595,28 @@ impl WorkflowEngine {
         self.msg_warning(format!("Step '{}' appears stuck (no output)", step_name,));
         if self.yolo && !self.is_final_review_step(step_name) {
             let yolo_result = self
-                .run_mid_step_yolo_countdown(step_name, cancel_handle, wait_rx, stuck_rx)
+                .run_mid_step_yolo_countdown(step_name, wait_rx, stuck_rx)
                 .await?;
             match yolo_result {
                 MidStepYoloResult::StepCompleted(o) => {
                     Ok(Some(InterruptibleStepResult::StepCompleted(o)))
                 }
                 MidStepYoloResult::ShowControlBoard => {
-                    let mid = self.handle_mid_step_control_board(
-                        step_name,
-                        cancel_handle,
-                        wait_rx,
-                        true,
-                    )?;
-                    Ok(match mid {
-                        MidStepOutcome::Continue => None,
-                        MidStepOutcome::StepCompleted(o) => {
-                            Some(InterruptibleStepResult::StepCompleted(o))
-                        }
-                        MidStepOutcome::WorkflowEnded(wo) => {
-                            Some(InterruptibleStepResult::WorkflowEnded(wo))
-                        }
-                        MidStepOutcome::LoopContinue => Some(InterruptibleStepResult::LoopContinue),
-                    })
+                    let mid = self
+                        .handle_mid_step_control_board(step_name, wait_rx, true)
+                        .await?;
+                    Ok(mid_step_result(mid))
                 }
                 MidStepYoloResult::Cancelled | MidStepYoloResult::Recovered => Ok(None),
                 // The agent started reporting during a silence countdown: its
                 // report decides from here on.
                 MidStepYoloResult::Reported(status) => {
-                    self.handle_step_reported(step_name, status, cancel_handle, wait_rx, stuck_rx)
+                    self.handle_step_reported(step_name, status, wait_rx, stuck_rx)
                         .await
                 }
                 MidStepYoloResult::Advanced => {
                     self.msg_info(format!("Yolo auto-advancing past step '{}'", step_name,));
-                    self.kill_current_container(cancel_handle);
+                    self.kill_current_container().await?;
                     self.state.set_status(step_name, StepState::Succeeded);
                     self.persist()?;
                     let step = self.find_step(step_name)?;
@@ -658,16 +629,10 @@ impl WorkflowEngine {
                 }
             }
         } else {
-            let mid =
-                self.handle_mid_step_control_board(step_name, cancel_handle, wait_rx, false)?;
-            Ok(match mid {
-                MidStepOutcome::Continue => None,
-                MidStepOutcome::StepCompleted(o) => Some(InterruptibleStepResult::StepCompleted(o)),
-                MidStepOutcome::WorkflowEnded(wo) => {
-                    Some(InterruptibleStepResult::WorkflowEnded(wo))
-                }
-                MidStepOutcome::LoopContinue => Some(InterruptibleStepResult::LoopContinue),
-            })
+            let mid = self
+                .handle_mid_step_control_board(step_name, wait_rx, false)
+                .await?;
+            Ok(mid_step_result(mid))
         }
     }
 
@@ -677,7 +642,6 @@ impl WorkflowEngine {
     pub(super) async fn run_mid_step_yolo_countdown(
         &mut self,
         step_name: &str,
-        _cancel_handle: &Option<crate::engine::agent_runtime::execution::CancelHandle>,
         wait_rx: &mut tokio::sync::oneshot::Receiver<(
             AgentExecution,
             Result<AgentExitInfo, EngineError>,

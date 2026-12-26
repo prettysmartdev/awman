@@ -153,6 +153,17 @@ fn apple_listing_rows(stdout: &str) -> Result<Vec<serde_json::Value>, EngineErro
     })
 }
 
+/// [`ContainerCli::exists`] for Apple Containers, whose id is the name.
+pub(super) fn container_exists(cli: &ContainerCli, id: &str) -> Result<bool, EngineError> {
+    let output = crate::engine::host_cli::checked_output(
+        cli.command().args(["list", "--all", "--format", "json"]),
+        cli.bin,
+        crate::engine::host_cli::CLI_TIMEOUT,
+    )?;
+    let rows = apple_listing_rows(&String::from_utf8_lossy(&output.stdout))?;
+    Ok(rows.iter().any(|row| extract_apple_name(row) == id))
+}
+
 /// Check whether the row's name matches awman container patterns.
 fn is_awman_container(name: &str) -> bool {
     name.starts_with("awman-")
@@ -230,6 +241,7 @@ impl AppleBackend {
                 .command()
                 .args(["list", "--all", "--format", "json"]),
             "container",
+            crate::engine::host_cli::CLI_TIMEOUT,
         )?;
         if !output.status.success() {
             return Err(EngineError::Container("container list --all failed".into()));
@@ -247,6 +259,7 @@ impl AppleBackend {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
             "container",
+            crate::engine::host_cli::CLI_TIMEOUT,
         )?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(parse_apple_listing(&stdout).unwrap_or_else(|| {
@@ -292,6 +305,7 @@ impl ContainerBackend for AppleBackend {
         let output = crate::engine::host_cli::checked_output(
             self.cli().command().args(["system", "status"]),
             "container",
+            crate::engine::host_cli::CLI_TIMEOUT,
         )?;
         if !output.status.success() {
             return Err(EngineError::Container(
@@ -395,6 +409,7 @@ impl ContainerBackend for AppleBackend {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null()),
                 "container",
+                crate::engine::host_cli::CLI_TIMEOUT,
             )?;
             if !out.status.success() {
                 return Err(EngineError::Container(format!(
@@ -542,6 +557,7 @@ impl ContainerBackend for AppleBackend {
         let out = crate::engine::host_cli::checked_output(
             cli.command().args(["inspect", &handle.id]),
             cli.bin,
+            crate::engine::host_cli::CLI_TIMEOUT,
         )?;
         if !out.status.success() {
             return Err(EngineError::Container(
@@ -558,7 +574,9 @@ impl ContainerBackend for AppleBackend {
         Ok(labels.get(key).and_then(|v| v.as_str()).map(str::to_owned))
     }
     fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
-        host_cli_backend::cli_stop_checked(self.cli(), &handle.id)
+        // A stopped container that was not removed is left to `remove_agent`.
+        let cli = self.cli();
+        host_cli_backend::cli_stop_and_remove(&cli, &handle.id, cli.stop_grace)
     }
 
     fn remove_agent(&self, id: &str) -> Result<(), EngineError> {
@@ -655,8 +673,8 @@ impl ContainerBackend for AppleBackend {
     }
 
     fn stop_and_remove(&self, id: &str) -> Result<(), EngineError> {
-        background::default_stop_and_remove(self.cli(), id);
-        Ok(())
+        let cli = self.cli();
+        host_cli_backend::cli_stop_and_remove(&cli, id, cli.stop_grace)
     }
 
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {

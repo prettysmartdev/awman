@@ -516,9 +516,10 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
             };
             if let Some(job) = &record.job_id {
                 crate::command::commands::api_server::owned_runtime::stop_command_containers(
-                    self.shared.engines.runtime.as_ref(),
+                    self.shared.engines.runtime.clone(),
                     job,
                 )
+                .await
                 .map_err(|e| WorkerError::Upstream(e.to_string()))?;
                 self.shared.store.complete_command(
                     job,

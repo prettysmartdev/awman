@@ -615,7 +615,6 @@ impl WorkflowEngine {
         &mut self,
         step_name: &str,
         status: Option<EffectiveStatus>,
-        cancel_handle: &Option<CancelHandle>,
         wait_rx: &mut tokio::sync::oneshot::Receiver<(
             AgentExecution,
             Result<AgentExitInfo, EngineError>,
@@ -650,12 +649,9 @@ impl WorkflowEngine {
                 ReportedResponse::ConfirmAdvance | ReportedResponse::ProblemBoard => {
                     let available =
                         self.reported_board_actions(step_name, status.as_ref(), response)?;
-                    let mid = self.handle_mid_step_board_with(
-                        step_name,
-                        cancel_handle,
-                        wait_rx,
-                        available,
-                    )?;
+                    let mid = self
+                        .handle_mid_step_board_with(step_name, wait_rx, available)
+                        .await?;
                     return Ok(mid_step_result(mid));
                 }
                 ReportedResponse::Countdown(kind) => {
@@ -676,7 +672,7 @@ impl WorkflowEngine {
                         }
                         AgentCountdownEnd::Expired => {
                             return self
-                                .agent_countdown_expired(step_name, kind, cancel_handle, wait_rx)
+                                .agent_countdown_expired(step_name, kind, wait_rx)
                                 .await
                                 .map(Some);
                         }
@@ -698,12 +694,9 @@ impl WorkflowEngine {
                             // Ctrl-W ends the countdown as Esc does; closing
                             // the board does not bring it back.
                             self.note_countdown_dismissed(step_name, kind);
-                            let mid = self.handle_mid_step_control_board(
-                                step_name,
-                                cancel_handle,
-                                wait_rx,
-                                true,
-                            )?;
+                            let mid = self
+                                .handle_mid_step_control_board(step_name, wait_rx, true)
+                                .await?;
                             return Ok(mid_step_result(mid));
                         }
                         AgentCountdownEnd::Superseded(next) => status = next,
@@ -722,7 +715,6 @@ impl WorkflowEngine {
         &mut self,
         step_name: &str,
         kind: CountdownKind,
-        cancel_handle: &Option<CancelHandle>,
         wait_rx: &mut tokio::sync::oneshot::Receiver<(
             AgentExecution,
             Result<AgentExitInfo, EngineError>,
@@ -732,7 +724,7 @@ impl WorkflowEngine {
             self.msg_info(format!(
                 "Agent reported done; advancing past step '{step_name}'"
             ));
-            self.kill_current_container(cancel_handle);
+            self.kill_current_container().await?;
             self.state.set_status(step_name, StepState::Succeeded);
             self.persist()?;
             let step = self.find_step(step_name)?;
@@ -748,10 +740,8 @@ impl WorkflowEngine {
         ));
         // Killed by awman: no failure log. The exit is real, so the
         // finaliser reports it rather than `kill_current_container`.
-        self.mark_focused_killed();
-        if let Some(ch) = cancel_handle {
-            let _ = ch.cancel();
-        }
+        let stopped = self.stop_active_steps(None).await;
+        stopped.into_iter().collect::<Result<(), EngineError>>()?;
         let exit = match tokio::time::timeout(KILL_WAIT_LIMIT, &mut *wait_rx).await {
             Ok(Ok((exec_back, result))) => {
                 self.set_focused_execution(exec_back);
