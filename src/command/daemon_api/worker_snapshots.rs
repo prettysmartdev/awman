@@ -14,6 +14,7 @@ use crate::command::session_create::{validate_repo_url, DEFAULT_REPO_URL_SCHEMES
 use crate::command::session_git_transport::{
     credential_socket_dir, git_auth_scope, git_failure_code, transport_for_credential,
 };
+use crate::data::fs::api_db::failure_codes;
 use crate::data::git_transport::GitAuthSpec;
 use crate::data::message::RecordingMessageSink;
 use crate::data::workspace_snapshot::{
@@ -162,8 +163,9 @@ async fn run(
     let slot = Arc::clone(&api.snapshot_releases.slots)
         .try_acquire_owned()
         .map_err(|_| CommandError::SnapshotReleaseBusy)?;
+    let deadline = std::time::Instant::now() + PUSH_FIRST_ATTEMPT_TIMEOUT;
     let mut guard = TransportGuard::new(cancel);
-    guard.attempt_end = Some(std::time::Instant::now() + PUSH_FIRST_ATTEMPT_TIMEOUT);
+    guard.attempt_end = Some(deadline);
     // The slot and the credential ticket (in `method`) end with the Git work.
     let removed = tokio::task::spawn_blocking(move || {
         let _slot = slot;
@@ -177,13 +179,15 @@ async fn run(
     })
     .await
     .map_err(|error| CommandError::Other(error.to_string()))?
-    .map_err(remote_failure)?;
+    .map_err(|error| remote_failure(error, std::time::Instant::now() >= deadline))?;
     Ok(SnapshotsReleased {
         removed: removed.iter().map(ToString::to_string).collect(),
     })
 }
 
-fn remote_failure(error: EngineError) -> CommandError {
+/// `timed_out`: the deadline of the whole call has passed. A remote that began
+/// an answer and then stalled is as unreachable as one that never answered.
+fn remote_failure(error: EngineError, timed_out: bool) -> CommandError {
     let message = error.to_string();
     match (&error, git_failure_code(&error)) {
         (EngineError::SnapshotNotFound { id }, _) => {
@@ -191,6 +195,28 @@ fn remote_failure(error: EngineError) -> CommandError {
         }
         (EngineError::GitAuth { .. }, _) => CommandError::GitAuthFailed { message },
         (_, Some((_, code))) => CommandError::SnapshotRemoteFailed { code, message },
+        _ if timed_out => CommandError::SnapshotRemoteFailed {
+            code: failure_codes::PUSH_UNREACHABLE,
+            message,
+        },
         _ => error.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_that_ran_out_of_time_is_unreachable_not_internal() {
+        let stalled = || EngineError::Git("git ls-remote to r: operation timed out".into());
+        assert!(matches!(
+            remote_failure(stalled(), true),
+            CommandError::SnapshotRemoteFailed { code, .. } if code == failure_codes::PUSH_UNREACHABLE
+        ));
+        assert!(!matches!(
+            remote_failure(stalled(), false),
+            CommandError::SnapshotRemoteFailed { .. }
+        ));
     }
 }
