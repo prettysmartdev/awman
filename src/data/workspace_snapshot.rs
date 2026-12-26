@@ -177,6 +177,32 @@ fn is_hex(text: &str, lengths: &[usize]) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Why a snapshot would leave out files of the workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotGap {
+    /// The index has a file that a sparse checkout keeps off the disk.
+    SparseCheckout,
+    /// A submodule isn't exactly at the commit that the index records.
+    SubmoduleChanges,
+    /// A repository that is no submodule, or a submodule entry over files.
+    NestedRepository,
+}
+
+impl std::fmt::Display for SnapshotGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SparseCheckout => "a sparse checkout keeps them off the disk",
+            Self::SubmoduleChanges => {
+                "the submodule has changes, or awman can't tell that it has none"
+            }
+            Self::NestedRepository => {
+                "Git treats it as a repository of its own; remove it, or have Git ignore it"
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

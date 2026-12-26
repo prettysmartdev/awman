@@ -3,7 +3,7 @@
 
 use crate::support;
 use awman::data::message::RecordingMessageSink;
-use awman::data::workspace_snapshot::{SnapshotId, SnapshotKey};
+use awman::data::workspace_snapshot::{SnapshotGap, SnapshotId, SnapshotKey};
 use awman::engine::error::EngineError;
 use awman::engine::git::remote_push::RemotePushGit;
 use awman::engine::git::snapshot::{GitRefs, SnapshotMethod, WorkspaceSnapshot};
@@ -220,6 +220,22 @@ fn everything(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     found
 }
 
+/// Nothing may be taken, for this path and reason, and nothing else is left.
+#[track_caller]
+fn assert_incomplete(world: &World<'_>, path: &str, reason: SnapshotGap) {
+    let mut git = world.private();
+    let before = std::fs::read_dir(world.sandbox.work()).unwrap().count();
+    match git.take_snapshot(&key(), 1, None, &[], &guard()) {
+        Err(EngineError::SnapshotIncomplete {
+            path: found,
+            reason: why,
+        }) => assert_eq!((found.as_str(), why), (path, reason)),
+        other => panic!("{other:?}"),
+    }
+    let after = std::fs::read_dir(world.sandbox.work()).unwrap().count();
+    assert_eq!(before, after, "a private directory was left behind");
+}
+
 fn assert_not_found<T: std::fmt::Debug>(result: Result<T, EngineError>, expected: &SnapshotId) {
     match result {
         Err(EngineError::SnapshotNotFound { id }) => assert_eq!(id, expected.to_string()),
@@ -382,7 +398,12 @@ fn an_empty_repository_and_a_nested_one_are_typed_errors() {
         .file("f", "f")
         .init();
     match take(world.repo.path()) {
-        Err(EngineError::SnapshotNestedRepository { path }) => assert_eq!(path, "nested/"),
+        Err(EngineError::SnapshotIncomplete { path, reason }) => {
+            assert_eq!(
+                (path.as_str(), reason),
+                ("nested/", SnapshotGap::NestedRepository)
+            )
+        }
         other => panic!("{other:?}"),
     }
     world.repo.write(".gitignore", "nested\n");
@@ -589,10 +610,7 @@ fn files_under_a_submodule_entry_without_a_submodule_are_not_lost_silently() {
         .files(&git, taken.id.commit())
         .contains(&"sub".to_owned()));
     std::fs::write(sub.join("work"), "the agent's").unwrap();
-    match git.take_snapshot(&key(), 1, None, &[], &guard()) {
-        Err(EngineError::SnapshotNestedRepository { path }) => assert_eq!(path, "sub"),
-        other => panic!("{other:?}"),
-    }
+    assert_incomplete(&world, "sub", SnapshotGap::NestedRepository);
     sandbox.finish();
 }
 
@@ -1025,8 +1043,13 @@ fn links_and_submodule_entries_round_trip_without_running_agent_programs() {
     )
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    submodule.git(&["config", "filter.agent.clean", program.to_str().unwrap()]);
+    for name in ["filter.agent.clean", "core.fsmonitor"] {
+        submodule.git(&["config", name, program.to_str().unwrap()]);
+    }
     submodule.write("f", "changed in the submodule");
+    assert_incomplete(&world, "sub", SnapshotGap::SubmoduleChanges);
+    assert!(!canary.exists(), "a program of the submodule ran");
+    submodule.write("f", "f");
     // Links to a file, to nothing, outside the clone, and in a directory's place.
     std::fs::remove_file(repo.path().join("dir/x")).unwrap();
     std::fs::remove_dir(repo.path().join("dir")).unwrap();
@@ -1064,5 +1087,143 @@ fn links_and_submodule_entries_round_trip_without_running_agent_programs() {
         format!("160000 {} 0\tsub", submodule.head())
     );
     assert_eq!(std::fs::read_dir(clone.join("sub")).unwrap().count(), 0);
+    sandbox.finish();
+}
+
+/// A clone with a submodule `sub` made by Git, which has one of its own.
+fn with_submodule(world: &World<'_>) -> PathBuf {
+    let inner = RepoBuilder::new(world.sandbox, "inner")
+        .file("deep", "deep")
+        .init();
+    let inner = inner.bare_remote("inner");
+    let library = RepoBuilder::new(world.sandbox, "library")
+        .file("f", "f")
+        .file(".gitignore", "ignored\n")
+        .init();
+    let add = |repo: &Repo<'_>, url: &Path, name: &str| {
+        let allow = "protocol.file.allow=always";
+        let url = url.to_str().unwrap();
+        repo.git(&["-c", allow, "submodule", "add", "-q", url, name]);
+        repo.git(&["commit", "-q", "-m", "submodule"]);
+    };
+    add(&library, &inner, "inner");
+    let library = library.bare_remote("library");
+    add(&world.repo, &library, "sub");
+    let allow = "protocol.file.allow=always";
+    world.repo.git(&[
+        "-c",
+        allow,
+        "submodule",
+        "update",
+        "-q",
+        "--init",
+        "--recursive",
+    ]);
+    let sub = world.repo.path().join("sub");
+    assert!(sub.join(".git").is_file() && sub.join("inner/deep").is_file());
+    sub
+}
+
+#[test]
+fn a_clean_submodule_is_accepted_and_any_change_in_it_is_refused() {
+    let sandbox =
+        sandbox("engine::snapshot::a_clean_submodule_is_accepted_and_any_change_in_it_is_refused");
+    let world = World::new(&sandbox);
+    let sub = with_submodule(&world);
+    // What Git ignores is no change, also if only the submodule ignores it.
+    std::fs::write(sub.join("ignored"), "x").unwrap();
+    let before = everything(world.repo.path());
+    let taken = world.stored(1, None);
+    assert_eq!(everything(world.repo.path()), before);
+    let clone = world.other_machine();
+    world.restore(&taken.id, &clone).unwrap();
+    let entry = world.repo.git(&["ls-files", "--stage", "sub"]);
+    assert_eq!(world.git_at(&clone, &["ls-files", "--stage", "sub"]), entry);
+
+    let git = |args: &[&str]| world.git_at(&sub, args);
+    let refused = |path: &str| assert_incomplete(&world, path, SnapshotGap::SubmoduleChanges);
+    let accepted = || drop(world.take(&mut world.private(), 1));
+    // Changed, also when an index flag or a staged copy hides it.
+    std::fs::write(sub.join("f"), "changed").unwrap();
+    refused("sub");
+    git(&["update-index", "--assume-unchanged", "f"]);
+    refused("sub");
+    git(&["update-index", "--no-assume-unchanged", "f"]);
+    git(&["add", "f"]);
+    refused("sub");
+    git(&["reset", "-q", "--hard"]);
+    accepted();
+    std::fs::write(sub.join("untracked"), "x").unwrap();
+    refused("sub");
+    std::fs::remove_file(sub.join("untracked")).unwrap();
+    std::fs::remove_file(sub.join("f")).unwrap();
+    refused("sub");
+    git(&["reset", "-q", "--hard"]);
+    std::fs::write(sub.join("inner/deep"), "changed").unwrap();
+    refused("sub/inner");
+    std::fs::write(sub.join("inner/deep"), "deep").unwrap();
+    accepted();
+    // The same files, but another commit than the index records.
+    let id = ["-c", "user.name=t", "-c", "user.email=t@awman.invalid"];
+    git(&[&id[..], &["commit", "-q", "--allow-empty", "-m", "next"]].concat());
+    refused("sub");
+    world.repo.git(&["add", "sub"]);
+    accepted();
+    sandbox.finish();
+}
+
+#[test]
+fn a_submodule_whose_git_directory_is_elsewhere_is_refused() {
+    let sandbox =
+        sandbox("engine::snapshot::a_submodule_whose_git_directory_is_elsewhere_is_refused");
+    let world = World::new(&sandbox);
+    let sub = with_submodule(&world);
+    // The same metadata, but outside the clone: an agent could name any path.
+    let modules = world.repo.path().join(".git/modules/sub");
+    let outside = sandbox.work().join("outside");
+    std::fs::rename(&modules, &outside).unwrap();
+    for pointer in [
+        "gitdir: ../../outside".to_owned(),
+        format!("gitdir: {}", outside.display()),
+    ] {
+        std::fs::write(sub.join(".git"), pointer).unwrap();
+        assert_incomplete(&world, "sub", SnapshotGap::SubmoduleChanges);
+    }
+    #[cfg(unix)]
+    {
+        std::fs::write(sub.join(".git"), "gitdir: ../.git/modules/sub").unwrap();
+        std::os::unix::fs::symlink(&outside, &modules).unwrap();
+        assert_incomplete(&world, "sub", SnapshotGap::SubmoduleChanges);
+    }
+    sandbox.finish();
+}
+
+#[test]
+fn a_sparse_checkout_is_refused_only_when_it_leaves_files_out() {
+    let sandbox =
+        sandbox("engine::snapshot::a_sparse_checkout_is_refused_only_when_it_leaves_files_out");
+    let world = World::new(&sandbox);
+    let repo = &world.repo;
+    repo.write("in/f", "in").write("out/deep/f", "out");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-q", "-m", "directories"]);
+    let sparse = |args: &[&str]| repo.git(&[&["sparse-checkout"], args].concat());
+
+    sparse(&["set", "--cone", "in"]);
+    assert_incomplete(&world, "out/deep/f", SnapshotGap::SparseCheckout);
+    // Here the index has only the directory.
+    sparse(&["set", "--cone", "--sparse-index", "in"]);
+    assert_incomplete(&world, "out/deep/f", SnapshotGap::SparseCheckout);
+    sparse(&["set", "--no-cone", "--no-sparse-index", "/*", "!/a.txt"]);
+    assert_incomplete(&world, "a.txt", SnapshotGap::SparseCheckout);
+
+    sparse(&["set", "--cone", "in", "out"]);
+    repo.write("in/f", "changed");
+    let taken = world.stored(1, None);
+    let clone = world.other_machine();
+    world.restore(&taken.id, &clone).unwrap();
+    for (path, content) in [("in/f", "changed"), ("out/deep/f", "out"), ("a.txt", "a")] {
+        assert_eq!(std::fs::read_to_string(clone.join(path)).unwrap(), content);
+    }
     sandbox.finish();
 }
