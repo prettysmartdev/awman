@@ -112,6 +112,14 @@ pub struct PendingMetadataPublication {
 }
 
 impl PendingMetadataPublication {
+    /// Publish the bytes of `source` instead. The lock is held all the time.
+    pub fn replace(&mut self, source: &Path) -> Result<(), MetadataPublishError> {
+        let bytes = read_source(source)?;
+        self.lock
+            .clear()
+            .and_then(|()| self.lock.write_all_from(&mut bytes.as_slice()))
+            .map_err(|e| MetadataPublishError::io(source, e))
+    }
     /// Rename the lock over the destination (an atomic directory-entry swap).
     pub fn commit(self) -> Result<(), MetadataPublishError> {
         self.lock.commit()
@@ -174,14 +182,7 @@ impl GitMetadataCopy {
         destination: &Path,
         expected: &MetadataSnapshot,
     ) -> Result<PendingMetadataPublication, MetadataPublishError> {
-        let bytes = platform::read(source)
-            .map_err(|e| MetadataPublishError::io(source, e))?
-            .ok_or_else(|| {
-                MetadataPublishError::io(
-                    source,
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing source"),
-                )
-            })?;
+        let bytes = read_source(source)?;
         Self::prepare_from(&mut bytes.as_slice(), destination, Some(expected))
     }
 
@@ -209,6 +210,17 @@ impl GitMetadataCopy {
     }
 }
 
+fn read_source(source: &Path) -> Result<Vec<u8>, MetadataPublishError> {
+    platform::read(source)
+        .map_err(|e| MetadataPublishError::io(source, e))?
+        .ok_or_else(|| {
+            MetadataPublishError::io(
+                source,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "missing source"),
+            )
+        })
+}
+
 fn lock_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
     let mut lock = name.to_os_string();
     lock.push(".lock");
@@ -227,7 +239,7 @@ mod platform {
     use nix::sys::stat::{fchmod, fstat, fstatat, mkdirat, Mode};
     use nix::unistd::{unlinkat, UnlinkatFlags};
     use std::ffi::{OsStr, OsString};
-    use std::io::{Read, Write};
+    use std::io::{Read, Seek, Write};
     use std::os::fd::{AsFd, OwnedFd};
     use std::path::{Component, Path, PathBuf};
 
@@ -427,6 +439,13 @@ mod platform {
             file.sync_all()
         }
 
+        /// Drop what was written so far.
+        pub(super) fn clear(&mut self) -> std::io::Result<()> {
+            let file = self.file.as_mut().expect("open lock");
+            file.set_len(0)?;
+            file.rewind()
+        }
+
         /// The lock name still refers to the file this process created.
         fn still_ours(&self) -> bool {
             let Some(file) = &self.file else {
@@ -578,6 +597,9 @@ mod platform {
             Err(MetadataPublishError::io(destination, unsupported()))
         }
         pub(super) fn current(&self) -> std::io::Result<Option<Vec<u8>>> {
+            Err(unsupported())
+        }
+        pub(super) fn clear(&mut self) -> std::io::Result<()> {
             Err(unsupported())
         }
         pub(super) fn write_all_from(&mut self, _: &mut dyn std::io::Read) -> std::io::Result<()> {

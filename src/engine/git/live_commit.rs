@@ -42,6 +42,8 @@ pub(super) struct Commit<'a> {
     pub args: &'a [&'a str],
     /// Conclude a merge also if the result equals `HEAD`.
     pub empty_merge: bool,
+    /// Commit only on top of this commit.
+    pub parent: Option<&'a str>,
 }
 
 pub(super) enum CommitResult {
@@ -52,6 +54,8 @@ pub(super) enum CommitResult {
     },
     /// `git commit` refused, and its output was reported.
     Failed(Output),
+    /// `HEAD` is not [`Commit::parent`]. Nothing was changed.
+    HeadMoved,
 }
 
 impl CommitResult {
@@ -62,6 +66,7 @@ impl CommitResult {
             Self::Committed | Self::Nothing { warned: true } => return Ok(()),
             Self::Nothing { warned: false } => "nothing to commit".into(),
             Self::Failed(output) => String::from_utf8_lossy(&output.stderr),
+            Self::HeadMoved => "HEAD changed meanwhile".into(),
         };
         Err(EngineError::Git(format!(
             "git commit failed: {}",
@@ -138,8 +143,11 @@ impl GitEngine {
             (updated, pending)
         };
         warn_left_out(&updated.left_out, sink);
-        let [head, merge, stash] =
-            checkout.resolve(["HEAD^{tree}", "MERGE_HEAD", "MERGE_AUTOSTASH"])?;
+        let [parent, head, merge, stash] =
+            checkout.resolve(["HEAD", "HEAD^{tree}", "MERGE_HEAD", "MERGE_AUTOSTASH"])?;
+        if commit.parent.is_some() && commit.parent != parent.as_deref() {
+            return Ok(CommitResult::HeadMoved);
+        }
         let empty_merge = commit.empty_merge && merge.is_some();
         if !checkout.has_changes(head.as_deref())? && !empty_merge {
             if updated.changed {
@@ -197,6 +205,9 @@ impl<'a> Checkout<'a> {
         let private = tempfile::tempdir().map_err(io)?;
         let path = private.path().canonicalize().map_err(io)?;
         fs::create_dir(path.join("tree")).map_err(io)?;
+        // Without the file, Git would take the one of `HEAD` or the index, and
+        // find the repositories of submodules in the live Git directory.
+        fs::File::create(path.join("tree/.gitmodules")).map_err(io)?;
         Ok(Self {
             engine,
             root,
@@ -252,7 +263,8 @@ impl<'a> Checkout<'a> {
         command
     }
 
-    /// The work tree for `git commit`: empty, but for [`Self::copy_resolved_files`].
+    /// The work tree for `git commit`: empty, but for a `.gitmodules` file
+    /// without entries and [`Self::copy_resolved_files`].
     fn empty_tree(&self) -> PathBuf {
         self.private.join("tree")
     }
@@ -289,6 +301,18 @@ impl<'a> Checkout<'a> {
             .env("GIT_EDITOR", ":")
             .args(["-c", "status.submoduleSummary=false"])
             .args(args);
+        self.feed(command, input)
+    }
+
+    /// Run Git on the real files, but with the private index. Only for commands
+    /// that start no other.
+    pub(super) fn run_on_files(&self, args: &[&str], input: &[u8]) -> Result<Output> {
+        let mut command = self.command(&self.root)?;
+        command.args(args);
+        self.feed(command, input)
+    }
+
+    fn feed(&self, mut command: Command, input: &[u8]) -> Result<Output> {
         if input.is_empty() {
             return self.guard.output(&mut command);
         }
@@ -331,6 +355,42 @@ impl<'a> Checkout<'a> {
                 Err(MetadataPublishError::Changed(_)) if again => again = false,
                 Err(error) => return Err(index_error(error)),
             }
+        }
+    }
+
+    /// Lock the live index, and make the private one a copy of it.
+    pub(super) fn lock_index(&self) -> Result<PendingMetadataPublication> {
+        let updated = self.files().copy_live_index(&self.guard)?;
+        let pending = self.lock(&updated).map_err(index_error)?;
+        copy_time(&self.index_dir.join("index"), &self.private.join("index"))?;
+        Ok(pending)
+    }
+
+    /// Replace the locked live index by the private one.
+    pub(super) fn publish_index(&self, mut pending: PendingMetadataPublication) -> Result<()> {
+        let index = self.private.join("index");
+        match pending.replace(&index).and_then(|()| pending.commit()) {
+            // The new index is there.
+            Err(error @ MetadataPublishError::Durability { .. }) => {
+                tracing::warn!("{error}");
+                Ok(())
+            }
+            result => result.map_err(index_error),
+        }
+    }
+
+    /// Keep a copy of the private index for [`Self::restore_index`].
+    pub(super) fn save_index(&self) -> Result<()> {
+        let (index, saved) = (self.private.join("index"), self.private.join("saved"));
+        fs::copy(&index, &saved).map_err(io)?;
+        copy_time(&index, &saved)
+    }
+
+    /// Go back to the saved private index, if there is one.
+    pub(super) fn restore_index(&self) -> Result<()> {
+        match fs::rename(self.private.join("saved"), self.private.join("index")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(io(error)),
+            _ => Ok(()),
         }
     }
 
@@ -484,6 +544,17 @@ pub(super) fn info(sink: &mut dyn GitFrontend, text: String) {
         level: MessageLevel::Info,
         text,
     });
+}
+
+/// Git compares the index's time with each file's to notice a change made in the
+/// same clock tick, so a copy of an index needs the time of the original.
+fn copy_time(from: &Path, to: &Path) -> Result<()> {
+    let copy = || {
+        let modified = fs::metadata(from)?.modified()?;
+        let to = fs::File::options().write(true).open(to)?;
+        to.set_modified(modified)
+    };
+    copy().map_err(io)
 }
 
 fn index_error(error: MetadataPublishError) -> EngineError {

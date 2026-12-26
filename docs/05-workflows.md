@@ -1237,9 +1237,9 @@ names the version it found, changes nothing, and keeps the worktree; everything
 else works with the version named in
 [Host-side Git](04-security-and-isolation.md#host-side-git).
 
-A merge gives the same commit and files as `git merge`: one `Implement <branch>`
-commit in squash mode; otherwise a fast-forward if possible, or else a merge
-commit `Merge <branch>`. These points are different:
+Apart from the points below, a merge gives the same commit and files as
+`git merge`: one `Implement <branch>` commit in squash mode; otherwise a
+fast-forward if possible, or else a merge commit `Merge <branch>`.
 
 - `branch.<name>.mergeOptions`, `merge.autoStash` and `pull.twohead` have no
   effect. `merge.ff` still has, except in squash mode: `false` always makes a
@@ -1247,17 +1247,41 @@ commit `Merge <branch>`. These points are different:
 - If a tag has the same name as the branch, awman merges the branch.
 - A submodule that moved on only one side gets its new commit in the merge. The
   files in its directory stay as they are, and awman says so; run
-  `git submodule update` to check the new commit out. A submodule that moved on
-  both sides is a conflict, also when one commit contains the other.
+  `git submodule update` to check the new commit out. A submodule that moved to
+  different commits on both sides is always a conflict, also when one commit
+  contains the other: awman does not read the submodule's history.
+- Rules for merging files, such as `merge=union`, come from the
+  `.gitattributes` files that the target has committed, and from
+  `.git/info/attributes`. Changes to a `.gitattributes` file that are not
+  committed have no effect on the merge.
+- A merge that would put a file in place of a submodule's directory stops if
+  that directory is not empty. It also stops if a file would replace something
+  in another Git repository inside the target, or a directory that holds one,
+  also if an ignore rule covers it.
 
-Changes that you made in the target after awman checked it are never
-overwritten. If a merge would change a file that you edited or write over an
-untracked file, it stops, names the files, and changes nothing. As with
-`git merge`, a file that an ignore rule covers can be replaced.
+If a merge would change a file that you edited or write over an untracked file,
+it stops, names the files, and changes nothing. If you marked a file with
+`--assume-unchanged` or `--skip-worktree` and edited it, Git's message names
+only that file. As with `git merge`, other files that an ignore rule covers can
+be replaced without a warning.
+
+When a submodule is removed or becomes a directory with files of its own, what
+was in its directory stays there.
 
 After a conflict, the target is as `git merge` leaves it: conflict markers in
 the files, and a merge that you can finish with `git commit` or, unless it was
-a squash, take back with `git merge --abort`.
+a squash, take back with `git merge --abort`. A few conflicts have no file to
+resolve, for example when one side moved the files of a directory to several
+others and the other side added a file to it. Git's message then says what to
+decide, and the merge is finished in the same way. In a sparse checkout, a
+conflict in a file outside its area stops the merge before it changes anything
+if there is already a file in that place.
+
+If a merge can't be completed for another reason, for example because another
+program moved or locked the branch meanwhile, awman takes its changes back and
+says so. Ignored files that the merge had replaced are not restored. If you
+changed one of the merged files in that moment, awman leaves the files as they
+are and tells you.
 
 If the merge failed, awman keeps the worktree and can ask
 whether to launch a merge-fix agent. `--on-merge-failure` or
@@ -1265,7 +1289,13 @@ whether to launch a merge-fix agent. `--on-merge-failure` or
 in the merge target, receives the failed command, output, and unmerged paths,
 and is asked to resolve and stage the conflicts without committing. awman then
 checks for conflict markers and unmerged paths, stages the affected paths, and
-completes the merge (including the required commit for squash mode). If the merge had not started, awman checks the target for uncommitted changes
+completes the merge (including the required commit for squash mode). A path
+without conflict markers, such as a binary file or one that a side deleted, can't
+be checked this way: if it is still as the merge target had it, awman completes
+the merge and warns that the other side's change is not in the result. A
+submodule in a conflict is recorded at the commit that is checked out in it. If
+`HEAD` changed while the merge was in progress, awman does not complete it.
+If the merge had not started, awman checks the target for uncommitted changes
 again, as above, and then tries the merge once more. If
 verification fails or the agent cannot start, the worktree is kept. Git paths
 are handled literally; non-UTF-8 names require manual resolution and preserve
@@ -1284,7 +1314,9 @@ repositories in the checkout:
   nothing else changed. Uncommitted work inside it is not included.
 - If awman can't read that commit, the submodule keeps the one that the
   checkout's index has for it, or in a merge conflict the one of the merge
-  target. Record another one with `git add <path>`. See
+  target. This is also so for a submodule in a conflict that is not checked
+  out; if its directory is missing, it is recorded as removed. Record another
+  commit with `git add <path>`. See
   [Submodules and nested repositories](04-security-and-isolation.md#submodules-and-nested-repositories)
   for the layouts that awman reads.
 - A repository that the checkout does not know as a submodule is left out.

@@ -147,7 +147,14 @@ impl FileList<'_> {
                         left_out.push(LeftOut { path, kind });
                     }
                 }
-                WorkTreeEntry::Absent => removed.extend(known.map(|known| (&path[..], known))),
+                WorkTreeEntry::Absent => {
+                    if has_mode("160000") && known.is_some_and(|known| known.stage != 0) {
+                        let kind = LeftOutKind::UnmergedSubmoduleGone;
+                        let path = path.clone();
+                        left_out.push(LeftOut { path, kind });
+                    }
+                    removed.extend(known.map(|known| (&path[..], known)));
+                }
             }
         }
 

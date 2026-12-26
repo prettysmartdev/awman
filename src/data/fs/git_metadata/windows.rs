@@ -228,6 +228,15 @@ impl Lock {
             .map_err(|e| context("sync metadata", &self.lock_path, e))
     }
 
+    /// Drop what was written so far.
+    pub(super) fn clear(&mut self) -> io::Result<()> {
+        use std::io::Seek;
+        let file = self.file.as_mut().expect("open lock");
+        file.set_len(0)
+            .and_then(|()| file.rewind())
+            .map_err(|e| context("clear metadata", &self.lock_path, e))
+    }
+
     pub(super) fn commit(mut self) -> Result<(), MetadataPublishError> {
         let publish = PUBLISHER.get().ok_or_else(|| {
             MetadataPublishError::io(

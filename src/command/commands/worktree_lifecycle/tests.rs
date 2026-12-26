@@ -560,6 +560,7 @@ fn a_retried_merge_checks_its_target_again() {
             staged_paths: vec![],
             head_before_fix: repo.head(),
             merge_in_progress: false,
+            unmarked: Default::default(),
         };
         // What the agent did, without changing a size.
         repo.write("a", "b");
@@ -684,5 +685,190 @@ fn a_conflict_is_resolved_in_the_target_and_concluded() {
         };
         assert_eq!(parents, expected);
         assert_eq!(checkout.left(), (false, false, false, false));
+    }
+}
+
+/// Finish the run with a merge that fails, and ask for the merge-fix agent.
+fn merge_fix_request(
+    checkout: &Checkout,
+    frontend: &mut Answering,
+    squash: bool,
+) -> (WorktreeLifecycle, Box<MergeFailure>) {
+    if squash {
+        frontend.mode = WorktreeMergeMode::Squash;
+    }
+    let policy = FinalizePolicy {
+        on_merge_failure: Some(OnMergeFailure::Agent),
+        ..Default::default()
+    };
+    let lifecycle =
+        WorktreeLifecycle::from_allocation(checkout.git.clone(), &checkout.allocation).unwrap();
+    match lifecycle.finalize(frontend, false, policy).unwrap() {
+        FinalizeOutcome::MergeFixRequested(failure) => (lifecycle, failure),
+        outcome => panic!("expected a request for the merge-fix agent, got {outcome:?}"),
+    }
+}
+
+/// Run Git in the run's worktree.
+fn in_worktree(s: &TestSandbox, checkout: &Checkout, args: &[&str]) {
+    s.command("git")
+        .args(args)
+        .current_dir(&checkout.allocation.worktree_path)
+        .run()
+        .assert_success();
+}
+
+/// A submodule that both sides moved: the agent checks a commit out in it, and
+/// that one is recorded.
+#[test]
+fn a_submodule_conflict_is_resolved_and_concluded() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::commands::worktree_lifecycle::tests::a_submodule_conflict_is_resolved_and_concluded",
+    ));
+    for squash in [false, true] {
+        let repo = RepoBuilder::new(&s, &format!("app{squash}"))
+            .file("a", "a")
+            .init();
+        let sub = RepoBuilder::at(&s, repo.path().join("sub"))
+            .file("f", "1")
+            .init();
+        repo.commit("record sub");
+        let checkout = Checkout::new(&s, repo.path());
+        let theirs = sub.write("f", "2").commit("second");
+        let entry = format!("160000,{theirs},sub");
+        in_worktree(&s, &checkout, &["update-index", "--cacheinfo", &entry]);
+        in_worktree(&s, &checkout, &["commit", "-q", "-m", "move sub"]);
+        sub.write("f", "3").commit("third");
+        repo.commit("move sub further");
+
+        let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+        let (lifecycle, failure) = merge_fix_request(&checkout, &mut frontend, squash);
+        assert_eq!(failure.unmerged_paths, ["sub"]);
+        sub.checkout(&theirs);
+        lifecycle
+            .complete_merge_after_fix(&mut frontend, &failure, true, FinalizePolicy::default())
+            .unwrap_or_else(|error| panic!("{error}: {:?}", frontend.errors));
+        assert_eq!(repo.git(&["rev-parse", "HEAD:sub"]), theirs);
+        assert_eq!(repo.git(&["status", "--porcelain"]), "");
+        let parents = repo.git(&["log", "-1", "--format=%P"]);
+        assert_eq!(parents.split(' ').count(), if squash { 1 } else { 2 });
+        assert!(!frontend.warned("sub: the other side's change"));
+    }
+}
+
+/// A squash merge leaves no `MERGE_HEAD`. With a conflict that has no unmerged
+/// path either, the merge is still one to complete and not one to try again.
+#[test]
+fn a_conflict_without_an_unmerged_path_is_concluded() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::commands::worktree_lifecycle::tests::a_conflict_without_an_unmerged_path_is_concluded",
+    ));
+    for squash in [false, true] {
+        let mut builder = RepoBuilder::new(&s, &format!("app{squash}"));
+        for name in ["1", "2", "3", "4"] {
+            builder = builder.file(&format!("d/{name}"), format!("{name}\n").repeat(20));
+        }
+        let repo = builder.init();
+        let checkout = Checkout::new(&s, repo.path());
+        let worktree = &checkout.allocation.worktree_path;
+        for (name, to) in [("1", "a"), ("2", "a"), ("3", "c"), ("4", "c")] {
+            std::fs::create_dir_all(worktree.join(to)).unwrap();
+            let from = worktree.join("d").join(name);
+            std::fs::rename(from, worktree.join(to).join(name)).unwrap();
+        }
+        checkout.commit();
+        repo.write("d/new", "new").commit("on main");
+
+        let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+        let (lifecycle, failure) = merge_fix_request(&checkout, &mut frontend, squash);
+        assert!(failure.unmerged_paths.is_empty());
+        assert!(failure.merge_started(), "squash: {squash}");
+        assert!(failure.output.contains("directory rename split"));
+        lifecycle
+            .complete_merge_after_fix(&mut frontend, &failure, true, FinalizePolicy::default())
+            .unwrap_or_else(|error| panic!("{error}: {:?}", frontend.errors));
+        assert!(repo.path().join("a/1").exists());
+        assert_eq!(repo.git(&["status", "--porcelain"]), "");
+        assert_eq!(checkout.left(), (false, false, false, false));
+    }
+}
+
+/// Git writes no conflict markers for a binary file or one that a side deleted,
+/// so nothing shows whether the agent has decided about them.
+#[test]
+fn a_change_that_a_resolution_leaves_out_is_named() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::commands::worktree_lifecycle::tests::a_change_that_a_resolution_leaves_out_is_named",
+    ));
+    let repo = RepoBuilder::new(&s, "app")
+        .file("text", "a\n")
+        .file("left.bin", b"\0a")
+        .file("taken.bin", b"\0a")
+        .file("deleted here", "a\n")
+        .file("deleted there", "a\n")
+        .init();
+    let checkout = Checkout::new(&s, repo.path());
+    let worktree = &checkout.allocation.worktree_path;
+    std::fs::write(worktree.join("text"), "theirs\n").unwrap();
+    std::fs::write(worktree.join("left.bin"), b"\0theirs").unwrap();
+    std::fs::write(worktree.join("taken.bin"), b"\0theirs").unwrap();
+    std::fs::write(worktree.join("deleted here"), "theirs\n").unwrap();
+    std::fs::remove_file(worktree.join("deleted there")).unwrap();
+    checkout.commit();
+    repo.write("text", "ours\n")
+        .write("left.bin", b"\0ours")
+        .write("taken.bin", b"\0ours")
+        .write("deleted there", "ours\n");
+    std::fs::remove_file(repo.path().join("deleted here")).unwrap();
+    repo.commit("on main");
+
+    let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+    let (lifecycle, failure) = merge_fix_request(&checkout, &mut frontend, false);
+    assert_eq!(failure.unmerged_paths.len(), 5);
+    // The markers of `text` were seen and decided about.
+    repo.write("text", "ours\n").write("taken.bin", b"\0theirs");
+    std::fs::remove_file(repo.path().join("deleted here")).unwrap();
+    lifecycle
+        .complete_merge_after_fix(&mut frontend, &failure, true, FinalizePolicy::default())
+        .unwrap();
+    let named: Vec<_> = frontend
+        .warnings
+        .iter()
+        .filter_map(|text| text.split_once(": the other side's change to it is not in the result"))
+        .map(|(path, _)| path)
+        .collect();
+    assert_eq!(named, ["deleted here", "deleted there", "left.bin"]);
+    assert_eq!(checkout.left(), (false, false, false, false));
+}
+
+/// The files of a merge belong to the commit that it started from.
+#[test]
+fn a_merge_is_not_concluded_on_another_commit() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::commands::worktree_lifecycle::tests::a_merge_is_not_concluded_on_another_commit",
+    ));
+    for squash in [false, true] {
+        let repo = RepoBuilder::new(&s, &format!("app{squash}"))
+            .file("a", "a\n")
+            .init();
+        let checkout = Checkout::new(&s, repo.path());
+        std::fs::write(checkout.allocation.worktree_path.join("a"), "theirs\n").unwrap();
+        checkout.commit();
+        repo.write("a", "ours\n").commit("on main");
+        let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+        let (lifecycle, failure) = merge_fix_request(&checkout, &mut frontend, squash);
+
+        repo.write("a", "both\n");
+        let args = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "newer"];
+        let newer = repo.git(&args);
+        repo.git(&["update-ref", "HEAD", &newer]);
+        let error = lifecycle
+            .complete_merge_after_fix(&mut frontend, &failure, true, FinalizePolicy::default())
+            .unwrap_err();
+        assert!(matches!(error, CommandError::MergeConflict { .. }));
+        let said = frontend.errors.last().unwrap();
+        assert!(said.contains("HEAD changed"), "{said}");
+        assert_eq!(repo.head(), newer);
+        assert_eq!(checkout.left(), KEPT);
     }
 }

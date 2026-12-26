@@ -2,6 +2,8 @@
 //! the index, the files and, after a conflict, the state of the merge are those
 //! that `git merge` leaves.
 
+#[cfg(unix)]
+use super::live_commits::engine_with_git;
 use super::live_commits::{engine, git, sink};
 use super::nested_repositories::World;
 use crate::support;
@@ -152,6 +154,26 @@ fn gitlink(repo: &Repo, commit: &str) {
     repo.git(&["commit", "-q", "-m", "submodule"]);
 }
 
+/// `side` moves the files of `d` to two directories, and `main` adds one to
+/// `d`. That is a conflict in which every path has a result.
+fn split_directory(repo: &Repo) {
+    for name in ["1", "2", "3", "4"] {
+        repo.write(&format!("d/{name}"), format!("{name}\n").repeat(20));
+    }
+    repo.commit("a directory");
+    diverged(
+        repo,
+        |r| {
+            for (name, to) in [("1", "a"), ("2", "a"), ("3", "b"), ("4", "b")] {
+                rename(r, &format!("d/{name}"), &format!("{to}/{name}"));
+            }
+        },
+        |r| {
+            r.write("d/new", "new\n");
+        },
+    );
+}
+
 type Build = fn(&Repo);
 /// Each builds `side` and leaves `main` checked out, with local changes if any.
 const CASES: &[(&str, Build)] = &[
@@ -274,6 +296,7 @@ const CASES: &[(&str, Build)] = &[
             },
         )
     }),
+    ("split directory", split_directory),
     ("binary", |r| {
         diverged(
             r,
@@ -1323,6 +1346,19 @@ fn an_older_git_is_refused_for_merges_only() {
     let sandbox = sandbox("engine::merges::an_older_git_is_refused_for_merges_only");
     let repo = start(&sandbox, sandbox.work().join("repo"));
     mergeable(&repo);
+    // Everything else is answered by the real Git.
+    #[cfg(unix)]
+    {
+        let version = r#"*" --version "*) echo 'git version 2.37.7'; exit 0;;"#;
+        let engine = engine_with_git(&sandbox, version);
+        assert!(engine.require_host_merge(repo.path()).is_err());
+        repo.git(&["checkout", "-q", "-b", "behind", "side~1"]);
+        let target = repo.git(&["rev-parse", "side"]);
+        let update = engine.fast_forward_worktree(repo.path(), "behind", &target);
+        assert_eq!(update.unwrap(), WorktreeUpdate::FastForwarded);
+        assert_eq!(repo.head(), target);
+        repo.checkout("main");
+    }
     let fake = sandbox.install_fake(support::fake_cli_exe(), "git");
     fake.on(&["--version"]).stdout("git version 2.37.7\n");
     let engine = engine(&sandbox);
@@ -1344,5 +1380,573 @@ fn an_older_git_is_refused_for_merges_only() {
         // The next step, which the fake can't answer.
         assert!(!error.to_string().contains("2.38 or newer"), "{error}");
     }
+    sandbox.finish();
+}
+
+/// Merge in one of the three ways that awman merges.
+fn merge_as(sandbox: &TestSandbox, dir: &Path, kind: &str) -> Result<Vec<String>, EngineError> {
+    if kind != "remote" {
+        return merge(sandbox, dir, kind == "squash");
+    }
+    git(
+        sandbox,
+        dir,
+        &["update-ref", "refs/remotes/origin/side", "side"],
+    );
+    let mut sink = sink();
+    engine(sandbox).merge_ref_logged(dir, "side", &identity(sandbox, dir), &mut sink)?;
+    Ok(sink.all().into_iter().map(|m| m.text).collect())
+}
+
+/// Git finds the repository of a registered submodule in `.git/modules`, also
+/// if nothing is checked out. awman doesn't look there, either.
+#[test]
+fn a_registered_submodule_that_both_sides_moved_is_a_conflict() {
+    let sandbox =
+        sandbox("engine::merges::a_registered_submodule_that_both_sides_moved_is_a_conflict");
+    let source = RepoBuilder::new(&sandbox, "source").file("x", "1").init();
+    let first = source.head();
+    let second = source.write("x", "2").commit("second");
+    let third = source.write("x", "3").commit("third");
+    let marker = sandbox.root().join("marker");
+    let filter = format!(
+        "echo ran >> '{}'; cat",
+        marker.display().to_string().replace('\\', "/")
+    );
+    for checked_out in [true, false] {
+        for kind in ["merge", "squash", "remote", "git"] {
+            let name = &format!("{kind}, checked out: {checked_out}");
+            let top = start(&sandbox, sandbox.work().join(name));
+            let url = source.path().to_str().unwrap();
+            let allow = "protocol.file.allow=always";
+            top.git(&["-c", allow, "submodule", "--quiet", "add", url, "sub"]);
+            let sub = top.path().join("sub");
+            let modules = top.path().join(".git/modules/sub");
+            let record = |commit: &str| {
+                git(&sandbox, &sub, &["checkout", "-q", commit]);
+                top.commit("submodule");
+            };
+            record(&first);
+            top.create_branch("side").checkout("side");
+            record(&third);
+            top.checkout("main");
+            record(&second);
+            git(&sandbox, &sub, &["config", "filter.mark.clean", &filter]);
+            std::fs::write(modules.join("info/attributes"), "* filter=mark\n").unwrap();
+            if checked_out {
+                std::fs::write(sub.join("x"), "4").unwrap();
+            } else {
+                std::fs::remove_dir_all(&sub).unwrap();
+                std::fs::create_dir(&sub).unwrap();
+            }
+            let _ = std::fs::remove_file(&marker);
+
+            if kind == "git" {
+                // Control: Git takes the later commit, which it finds there.
+                try_git(&sandbox, top.path(), &["merge", "--no-edit", "side"]).assert_success();
+                assert_eq!(top.git(&["rev-parse", "HEAD:sub"]), third, "{name}");
+                continue;
+            }
+            let result = merge_as(&sandbox, top.path(), kind);
+            assert!(!marker.exists(), "{name}");
+            if kind == "remote" {
+                assert!(
+                    matches!(&result, Err(EngineError::MergeRefConflict { conflicting_paths, .. })
+                        if conflicting_paths == &["sub"]),
+                    "{name}: {result:?}"
+                );
+                assert_eq!(top.git(&["rev-parse", "HEAD:sub"]), second, "{name}");
+                continue;
+            }
+            let error = failure(result.expect_err(name));
+            assert!(error.output.contains("CONFLICT (submodule)"), "{name}");
+            let unmerged = top.git(&["ls-files", "-u", "--format=%(stage) %(objectname)"]);
+            assert_eq!(unmerged, format!("1 {first}\n2 {second}\n3 {third}"));
+
+            // Nobody chose a commit. If none is checked out, a warning says
+            // which one was taken.
+            let mut said = sink();
+            engine(&sandbox)
+                .stage_paths_logged(top.path(), &["sub".into()], &mut said)
+                .unwrap();
+            assert!(!marker.exists(), "{name}");
+            let staged = top.git(&["ls-files", "--stage", "sub"]);
+            assert!(
+                staged.starts_with(&format!("160000 {second} 0")),
+                "{name}: {staged}"
+            );
+            let expected = match checked_out {
+                true => "recorded the commit that is checked out there",
+                false => "kept the commit that this side of the merge has for it",
+            };
+            let warned = said
+                .all()
+                .into_iter()
+                .any(|m| m.text.starts_with("submodule sub ") && m.text.contains(expected));
+            assert!(warned, "{name}: {:?}", said.all());
+        }
+    }
+    sandbox.finish();
+}
+
+#[test]
+fn an_unmerged_submodule_without_a_directory_is_named_when_it_is_removed() {
+    let sandbox = sandbox(
+        "engine::merges::an_unmerged_submodule_without_a_directory_is_named_when_it_is_removed",
+    );
+    let repo = start(&sandbox, sandbox.work().join("repo"));
+    gitlink(&repo, &repo.head());
+    repo.create_branch("side").checkout("side");
+    gitlink(&repo, &repo.head());
+    repo.checkout("main");
+    repo.git(&["commit", "-q", "--allow-empty", "-m", "on main"]);
+    gitlink(&repo, &repo.head());
+    failure(merge(&sandbox, repo.path(), false).unwrap_err());
+    let _ = std::fs::remove_dir(repo.path().join("sub"));
+    let mut said = sink();
+    engine(&sandbox)
+        .stage_paths_logged(repo.path(), &["sub".into()], &mut said)
+        .unwrap();
+    assert_eq!(repo.git(&["ls-files", "sub"]), "");
+    let expected = "submodule sub was in a merge conflict and its directory is missing";
+    assert!(said.all().iter().any(|m| m.text.starts_with(expected)));
+    sandbox.finish();
+}
+
+#[test]
+fn a_conflict_without_an_unmerged_path_can_be_concluded() {
+    let sandbox = sandbox("engine::merges::a_conflict_without_an_unmerged_path_can_be_concluded");
+    for kind in ["merge", "squash", "remote"] {
+        let repo = start(&sandbox, sandbox.work().join(kind));
+        split_directory(&repo);
+        let (head, side) = (repo.head(), repo.git(&["rev-parse", "side"]));
+        let before = state(&sandbox, repo.path());
+        let error = merge_as(&sandbox, repo.path(), kind).unwrap_err();
+        let reason = "CONFLICT (directory rename split): Unclear where to rename d to";
+        if kind == "remote" {
+            assert!(matches!(error, EngineError::Git(_)), "{error:?}");
+            assert!(error.to_string().contains(reason), "{error}");
+            let wrong = differences(kind, &before, &state(&sandbox, repo.path()));
+            assert!(wrong.is_empty(), "{wrong:#?}");
+            continue;
+        }
+        let error = failure(error);
+        assert!(error.output.contains(reason), "{}", error.output);
+        assert!(error.started);
+        let mut sink = sink();
+        let engine = engine(&sandbox);
+        let unmerged = engine.unmerged_paths_logged(repo.path(), &mut sink);
+        assert!(unmerged.unwrap().is_empty());
+        let message = (kind == "squash").then_some("squashed");
+        engine
+            .commit_merge_logged(repo.path(), message, &mut sink)
+            .unwrap();
+        let parents = match kind {
+            "squash" => head,
+            _ => format!("{head} {side}"),
+        };
+        assert_eq!(repo.git(&["log", "-1", "--format=%P"]), parents);
+        assert_eq!(repo.git(&["status", "--porcelain"]), "");
+        assert!(repo.path().join("a/1").exists());
+    }
+    sandbox.finish();
+}
+
+/// Both sides changed the same line of `f`.
+fn conflicting(repo: &Repo) {
+    diverged(
+        repo,
+        |r| {
+            r.write("f", lines(30, &[(9, "side")])).write("s", "s\n");
+        },
+        |r| {
+            r.write("f", lines(30, &[(9, "main")]));
+        },
+    );
+}
+
+/// A lock file that another program left, or a name in the Git directory that
+/// can't be written, stops a merge at different moments.
+#[test]
+fn a_merge_that_fails_halfway_leaves_the_checkout_as_it_was() {
+    let sandbox =
+        sandbox("engine::merges::a_merge_that_fails_halfway_leaves_the_checkout_as_it_was");
+    let mut wrong = Vec::new();
+    for (conflict, squash, obstacle) in [
+        (false, false, "ORIG_HEAD.lock"),
+        (false, true, "ORIG_HEAD.lock"),
+        (true, false, "ORIG_HEAD.lock"),
+        (true, true, "ORIG_HEAD.lock"),
+        (false, false, "refs/heads/main.lock"),
+        (false, true, "SQUASH_MSG/"),
+        (true, false, "MERGE_MSG/"),
+        (true, true, "MERGE_MSG/"),
+    ] {
+        let name = &format!("{obstacle}, conflict: {conflict}, squash: {squash}");
+        let repo = start(&sandbox, sandbox.work().join(name.replace(['/', ' '], "-")));
+        match conflict {
+            true => conflicting(&repo),
+            false => mergeable(&repo),
+        }
+        repo.write("dir/a", "local\n");
+        let before = state(&sandbox, repo.path());
+        let blocked = repo.path().join(".git").join(obstacle);
+        match obstacle.ends_with('/') {
+            true => std::fs::create_dir(&blocked).unwrap(),
+            false => std::fs::write(&blocked, "").unwrap(),
+        }
+        match merge(&sandbox, repo.path(), squash) {
+            Err(EngineError::Git(error)) if error.starts_with("nothing was merged") => {
+                // Where files had changed, the claim has to be exact.
+                let taken_back = error.contains("the tracked files are as they were (an ignored");
+                assert_eq!(taken_back, obstacle != "ORIG_HEAD.lock", "{error}");
+            }
+            other => wrong.push(format!("{name}: {other:?}")),
+        }
+        match obstacle.ends_with('/') {
+            true => std::fs::remove_dir(&blocked).unwrap(),
+            false => std::fs::remove_file(&blocked).unwrap(),
+        }
+        let mut after = state(&sandbox, repo.path());
+        if obstacle != "ORIG_HEAD.lock" {
+            after.remove("state ORIG_HEAD");
+        }
+        wrong.extend(differences(name, &before, &after));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    sandbox.finish();
+}
+
+/// `AUTO_MERGE` only helps `git diff`. A merge is complete without it.
+#[test]
+fn a_conflict_is_complete_without_auto_merge() {
+    let sandbox = sandbox("engine::merges::a_conflict_is_complete_without_auto_merge");
+    let repo = start(&sandbox, sandbox.work().join("repo"));
+    conflicting(&repo);
+    std::fs::write(repo.path().join(".git/AUTO_MERGE.lock"), "").unwrap();
+    failure(merge(&sandbox, repo.path(), false).unwrap_err());
+    repo.write("f", "resolved\n").git(&["add", "f"]);
+    repo.git(&["commit", "-q", "--no-edit"]);
+    let parents = repo.git(&["log", "-1", "--format=%P"]);
+    assert_eq!(parents.split(' ').count(), 2);
+    sandbox.finish();
+}
+
+/// While the files get their conflict markers, the live index is locked and
+/// still the old one.
+#[cfg(unix)]
+#[test]
+fn files_with_conflict_markers_are_never_staged_as_resolved() {
+    let sandbox =
+        sandbox("engine::merges::files_with_conflict_markers_are_never_staged_as_resolved");
+    for squash in [false, true] {
+        let repo = start(&sandbox, sandbox.work().join(format!("{squash}")));
+        conflicting(&repo);
+        let staged = repo.git(&["ls-files", "--stage"]);
+        let (dir, seen) = (repo.path().display(), sandbox.root().join("seen"));
+        let engine = engine_with_git(
+            &sandbox,
+            &format!(
+                "*\" read-tree \"*) git \"$@\" || exit; unset GIT_INDEX_FILE; \
+                 {{ ls '{dir}/.git/index.lock'; grep -c '<<<' '{dir}/f'; \
+                 git -C '{dir}' ls-files --stage; }} > '{}' 2>&1; exit 0;;",
+                seen.display()
+            ),
+        );
+        let result =
+            engine.merge_branch_logged(repo.path(), "side", repo.path(), squash, &mut sink());
+        failure(result.unwrap_err());
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap().trim(),
+            format!("{dir}/.git/index.lock\n1\n{staged}")
+        );
+        assert_eq!(repo.git(&["ls-files", "-u"]).lines().count(), 3);
+        assert!(!repo.path().join(".git/index.lock").exists());
+    }
+    sandbox.finish();
+}
+
+/// Another program commits to the branch while awman writes the files.
+#[cfg(unix)]
+#[test]
+fn a_branch_that_moves_during_a_merge_keeps_its_new_commit() {
+    let sandbox =
+        sandbox("engine::merges::a_branch_that_moves_during_a_merge_keeps_its_new_commit");
+    for conflict in [false, true] {
+        for squash in [false, true] {
+            let name = &format!("conflict: {conflict}, squash: {squash}");
+            let repo = start(&sandbox, sandbox.work().join(name));
+            match conflict {
+                true => conflicting(&repo),
+                false => mergeable(&repo),
+            }
+            let args = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "newer"];
+            let newer = repo.git(&args);
+            let mut before = state(&sandbox, repo.path());
+            let engine = engine_with_git(
+                &sandbox,
+                &format!(
+                    "*\" read-tree \"*) git \"$@\" || exit; \
+                     exec git -C '{}' update-ref refs/heads/main {newer};;",
+                    repo.path().display()
+                ),
+            );
+            let result =
+                engine.merge_branch_logged(repo.path(), "side", repo.path(), squash, &mut sink());
+            assert!(
+                matches!(&result, Err(EngineError::Git(text)) if text.contains("nothing was merged")),
+                "{name}: {result:?}"
+            );
+            assert_eq!(repo.head(), newer, "{name}");
+            let mut after = state(&sandbox, repo.path());
+            after.remove("state ORIG_HEAD");
+            for state in [&mut before, &mut after] {
+                state.remove("commit");
+                state.remove("reflog");
+            }
+            let wrong = differences(name, &before, &after);
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+    }
+    sandbox.finish();
+}
+
+/// Make `side` one commit ahead of `main` by changes to the index alone, so
+/// that a nested repository in the work tree has no part in it.
+fn side_from_index(repo: &Repo, removed: &[&str], added: &[&str]) {
+    for path in removed {
+        repo.git(&["update-index", "--force-remove", path]);
+    }
+    let blob = repo.git(&["rev-parse", "HEAD:a"]);
+    for path in added {
+        let entry = format!("100644,{blob},{path}");
+        repo.git(&["update-index", "--add", "--cacheinfo", &entry]);
+    }
+    let tree = repo.git(&["write-tree"]);
+    let commit = repo.git(&["commit-tree", &tree, "-p", "HEAD", "-m", "on side"]);
+    repo.git(&["update-ref", "refs/heads/side", &commit]);
+    repo.git(&["read-tree", "HEAD"]);
+}
+
+/// The files of a submodule or of another repository in the work tree can be
+/// someone's only copy, whatever the merge does with their path.
+#[test]
+fn the_files_of_a_nested_repository_survive_every_merge() {
+    let sandbox = sandbox("engine::merges::the_files_of_a_nested_repository_survive_every_merge");
+    // The name, what `side` removes and adds, and the path in the refusal.
+    type Case = (
+        &'static str,
+        &'static [&'static str],
+        &'static [&'static str],
+        Option<&'static str>,
+    );
+    let cases: &[Case] = &[
+        ("submodule to file", &["nest"], &["nest"], Some("nest")),
+        ("submodule removed", &["nest"], &[], None),
+        ("submodule to directory", &["nest"], &["nest/new"], None),
+        ("over a file", &["nest"], &["nest/f"], Some("nest/f")),
+        ("below a file", &["nest"], &["nest/f/x"], Some("nest/f")),
+        ("ignored", &[], &["ignored"], Some("ignored")),
+        ("ignored above", &[], &["outer"], Some("outer")),
+        ("inside", &[], &["ignored/new"], None),
+        ("inside, a file", &[], &["ignored/f"], Some("ignored/f")),
+        (
+            "inside, a directory",
+            &[],
+            &["ignored/d"],
+            Some("ignored/d"),
+        ),
+        ("untracked", &[], &["other"], Some("other")),
+    ];
+    let mut wrong = Vec::new();
+    for (case, removed, added, refused) in cases {
+        for (recurse, forward) in [("false", false), ("true", false), ("true", true)] {
+            for kind in ["merge", "squash", "remote"] {
+                let name = &format!("{case}, recurse: {recurse}, forward: {forward}, {kind}");
+                let w = World::at(&sandbox, &format!("{name}/top"));
+                w.top
+                    .write(".gitignore", "/ignored/\n/outer/\n")
+                    .commit("ignore");
+                side_from_index(&w.top, removed, added);
+                if !forward {
+                    w.top.write("m", "m\n").git(&["add", "m"]);
+                    w.top.git(&["commit", "-q", "-m", "on main"]);
+                }
+                let mut work = vec!["nest/untracked", "nest/f"];
+                for (path, needed) in [
+                    ("ignored", "ignored"),
+                    ("outer/deep/er", "outer"),
+                    ("other", "other"),
+                ] {
+                    // Only where the case needs it: a stray untracked
+                    // repository is no part of the others.
+                    if added.iter().any(|added| added.starts_with(needed)) {
+                        RepoBuilder::at(&sandbox, w.top.path().join(path))
+                            .file("f", "aaaa")
+                            .file("d/f", "aaaa")
+                            .init();
+                        work.push(match needed {
+                            "ignored" => "ignored/d/f",
+                            "outer" => "outer/deep/er/f",
+                            _ => "other/f",
+                        });
+                    }
+                }
+                w.nest.write("untracked", "work");
+                w.edit_inside();
+                w.top.git(&["config", "submodule.recurse", recurse]);
+                let content = |path: &&str| std::fs::read(w.top.path().join(path)).ok();
+                let before: Vec<_> = work.iter().map(content).collect();
+                let (head, index) = (w.top.head(), w.top.git(&["ls-files", "--stage"]));
+                w.forget();
+
+                let result = merge_as(&sandbox, w.top.path(), kind);
+                if w.filter_ran() {
+                    wrong.push(format!("{name}: the filter ran"));
+                }
+                let after: Vec<_> = work.iter().map(content).collect();
+                if before != after {
+                    wrong.push(format!("{name}: {work:?} were {before:?}, are {after:?}"));
+                }
+                match (refused, result) {
+                    (None, Ok(_)) => {
+                        for path in *added {
+                            assert!(w.top.path().join(path).is_file(), "{name}");
+                        }
+                    }
+                    (Some(path), Err(error)) => {
+                        let error = match error {
+                            EngineError::MergeFailed(detail) => detail.output,
+                            other => other.to_string(),
+                        };
+                        if !error.contains(&format!("error: {path} "))
+                            || !error.contains("Move it out of the way")
+                        {
+                            wrong.push(format!("{name}: {error}"));
+                        }
+                        assert_eq!(w.top.head(), head, "{name}");
+                        assert_eq!(w.top.git(&["ls-files", "--stage"]), index, "{name}");
+                    }
+                    (_, result) => wrong.push(format!("{name}: {result:?}")),
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    sandbox.finish();
+}
+
+/// Git leaves a file alone that is there although the sparse checkout leaves it
+/// out, if it is told to expect that.
+#[test]
+fn a_file_in_place_of_a_conflict_outside_a_sparse_checkout_stops_the_merge() {
+    let sandbox = sandbox(
+        "engine::merges::a_file_in_place_of_a_conflict_outside_a_sparse_checkout_stops_the_merge",
+    );
+    for squash in [false, true] {
+        let repo = start(&sandbox, sandbox.work().join(format!("{squash}")));
+        diverged(
+            &repo,
+            |r| {
+                r.write("dir/a", "side\n").write("f", "side\n");
+            },
+            |r| {
+                r.write("dir/a", "main\n").write("f", "main\n");
+            },
+        );
+        repo.git(&["sparse-checkout", "set", "--no-cone", "/*", "!/dir/"]);
+        repo.git(&["config", "sparse.expectFilesOutsideOfPatterns", "true"]);
+        repo.write("dir/a", "local\n");
+        let before = state(&sandbox, repo.path());
+        let error = failure(merge(&sandbox, repo.path(), squash).unwrap_err());
+        assert!(!error.started);
+        let reason = "error: dir/a is outside the sparse checkout and has a conflict";
+        assert!(error.output.starts_with(reason), "{}", error.output);
+        let wrong = differences("sparse", &before, &state(&sandbox, repo.path()));
+        assert!(wrong.is_empty(), "{wrong:#?}");
+
+        remove(&repo, "dir/a");
+        let error = failure(merge(&sandbox, repo.path(), squash).unwrap_err());
+        assert!(error.started);
+        let file = std::fs::read_to_string(repo.path().join("dir/a")).unwrap();
+        assert!(file.starts_with("<<<<<<< HEAD\nmain\n"), "{file}");
+    }
+    sandbox.finish();
+}
+
+#[test]
+fn a_finished_merge_removes_what_an_earlier_one_left() {
+    let sandbox = sandbox("engine::merges::a_finished_merge_removes_what_an_earlier_one_left");
+    for kind in ["forward", "merge commit", "up to date"] {
+        let mut states = Vec::new();
+        for who in ["git", "awman"] {
+            let repo = start(&sandbox, sandbox.work().join(format!("{kind}/{who}")));
+            match kind {
+                "forward" => {
+                    repo.create_branch("side").checkout("side");
+                    repo.write("s", "s\n").commit("on side");
+                    repo.checkout("main");
+                }
+                "merge commit" => mergeable(&repo),
+                _ => {
+                    repo.create_branch("side");
+                }
+            }
+            let tree = repo.git(&["rev-parse", "HEAD^{tree}"]);
+            for name in ["MERGE_MSG", "MERGE_MODE", "MERGE_RR", "AUTO_MERGE"] {
+                let path = repo.path().join(".git").join(name);
+                std::fs::write(path, format!("{tree}\n")).unwrap();
+            }
+            if who == "git" {
+                let args = ["merge", "--no-edit", "-m", "Merge side", "side"];
+                try_git(&sandbox, repo.path(), &args).assert_success();
+            } else {
+                merge(&sandbox, repo.path(), false).unwrap();
+            }
+            let mut state = state(&sandbox, repo.path());
+            state.remove("state ORIG_HEAD");
+            states.push(state);
+        }
+        assert!(!states[0].contains_key("state MERGE_MSG"));
+        let wrong = differences(kind, &states[0], &states[1]);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+    sandbox.finish();
+}
+
+#[test]
+fn merge_ff_is_read_as_git_reads_it() {
+    let sandbox = sandbox("engine::merges::merge_ff_is_read_as_git_reads_it");
+    let mut wrong = Vec::new();
+    let settings = [
+        "false", "No", "OFF", "0", "00", "", "true", "yes", "2", "only", "Only", "later",
+    ];
+    for (number, setting) in settings.iter().enumerate() {
+        for forward in [false, true] {
+            let name = &format!("{setting:?}, forward: {forward}");
+            let mut results = Vec::new();
+            for who in ["git", "awman"] {
+                let dir = format!("{number}-{forward}-{who}");
+                let repo = start(&sandbox, sandbox.work().join(dir));
+                mergeable(&repo);
+                if forward {
+                    repo.git(&["reset", "-q", "--hard", "side~1"]);
+                }
+                repo.git(&["config", "merge.ff", setting]);
+                let merged = match who {
+                    "git" => try_git(&sandbox, repo.path(), &["merge", "--no-edit", "side"])
+                        .exit
+                        .success(),
+                    _ => merge(&sandbox, repo.path(), false).is_ok(),
+                };
+                let parents = repo.git(&["log", "-1", "--format=%P"]);
+                results.push((merged, parents.split(' ').count()));
+            }
+            if results[0] != results[1] {
+                wrong.push(format!("{name}: {results:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     sandbox.finish();
 }

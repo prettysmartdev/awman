@@ -397,6 +397,7 @@ fn accept(item: &LeftOut) -> Result<()> {
         }
         LeftOutKind::Submodule { .. }
         | LeftOutKind::UnmergedSubmodule { .. }
+        | LeftOutKind::UnmergedSubmoduleGone
         | LeftOutKind::RepositoryInsteadOfFile
         | LeftOutKind::OutsideSparse => Ok(()),
     }

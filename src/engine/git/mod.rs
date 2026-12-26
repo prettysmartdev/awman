@@ -252,7 +252,7 @@ pub fn squash_commit_message(branch: &str) -> String {
 }
 
 /// `EngineError::MergeFailed` for a merge command (`args`, after `git`) that
-/// exited non-zero with `output`.
+/// exited non-zero with `output` after the merge was in the checkout.
 fn merge_failed(
     branch: &str,
     worktree_path: &Path,
@@ -269,7 +269,15 @@ fn merge_failed(
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    merge_failed_with(branch, worktree_path, git_root, args, exit_code, output)
+    merge_failed_with(
+        branch,
+        worktree_path,
+        git_root,
+        args,
+        exit_code,
+        output,
+        true,
+    )
 }
 
 fn merge_failed_with(
@@ -279,6 +287,7 @@ fn merge_failed_with(
     args: &[&str],
     exit_code: i32,
     output: String,
+    started: bool,
 ) -> EngineError {
     EngineError::MergeFailed(Box::new(MergeFailedDetail {
         branch: branch.to_string(),
@@ -298,6 +307,7 @@ fn merge_failed_with(
             .join(" "),
         exit_code,
         output,
+        started,
     }))
 }
 
@@ -1681,6 +1691,7 @@ impl GitEngine {
             overrides: &[],
             args: &["commit", "-m", message],
             empty_merge: true,
+            parent: None,
         };
         self.commit_live(path, commit, sink)?.into_result()
     }
@@ -1841,6 +1852,7 @@ impl GitEngine {
     /// say. Returns `EngineError::MergeFailed`, with the equivalent Git command
     /// and what Git reported, when there is a conflict (left in the checkout as
     /// `git merge` leaves it) or the merge could not start (nothing changed).
+    /// Any other error took back what was changed, or says that it could not.
     pub fn merge_branch_logged(
         &self,
         git_root: &Path,
@@ -1852,11 +1864,20 @@ impl GitEngine {
         self.require_host_merge(git_root)?;
         let command = merge::branch_command(branch, squash);
         let args: Vec<&str> = command.iter().map(String::as_str).collect();
-        let failed =
-            |code, output| merge_failed_with(branch, worktree_path, git_root, &args, code, output);
+        let failed = |code, output, started| {
+            merge_failed_with(
+                branch,
+                worktree_path,
+                git_root,
+                &args,
+                code,
+                output,
+                started,
+            )
+        };
         let Some(merge) = Merge::open(self, git_root, branch, "branch")? else {
             let output = format!("merge: {branch} - not something we can merge");
-            return Err(failed(1, output));
+            return Err(failed(1, output, false));
         };
         let merged = if squash {
             merge.squash(sink)?
@@ -1874,15 +1895,19 @@ impl GitEngine {
                 });
                 Ok(())
             }
-            Merged::Staged => self.commit_squash(git_root, branch, worktree_path, sink),
-            Merged::Conflict { output, .. } => Err(failed(1, output)),
-            Merged::Refused { exit_code, output } => Err(failed(exit_code, output)),
+            Merged::Staged { tree } => {
+                self.commit_squash(&merge, &tree, git_root, branch, worktree_path, sink)
+            }
+            Merged::Conflict { output, .. } => Err(failed(1, output, true)),
+            Merged::Refused { exit_code, output } => Err(failed(exit_code, output, false)),
         }
     }
 
-    /// Commit what a squash merge staged.
+    /// Commit what a squash merge staged: the files of `tree`.
     fn commit_squash(
         &self,
+        merge: &Merge<'_>,
+        tree: &str,
         git_root: &Path,
         branch: &str,
         worktree_path: &Path,
@@ -1895,9 +1920,11 @@ impl GitEngine {
             overrides: &[],
             args: &args,
             empty_merge: true,
+            parent: Some(merge.head()),
         };
-        let failed =
-            |code, output| merge_failed_with(branch, worktree_path, git_root, &args, code, output);
+        let failed = |code, output| {
+            merge_failed_with(branch, worktree_path, git_root, &args, code, output, true)
+        };
         match self.commit_live(git_root, commit, sink) {
             Ok(CommitResult::Committed) => Ok(()),
             Ok(CommitResult::Nothing { .. }) => Err(failed(1, "nothing to commit".into())),
@@ -1908,6 +1935,11 @@ impl GitEngine {
                 &args,
                 &output,
             )),
+            // The files belong to the old commit: a commit of them on the new
+            // one would undo what that has changed.
+            Ok(CommitResult::HeadMoved) => {
+                Err(merge.undo_squash(tree, "HEAD changed meanwhile; retry"))
+            }
             Err(error) => Err(failed(1, error.to_string())),
         }
     }
@@ -2119,6 +2151,7 @@ impl GitEngine {
             overrides: &[],
             args: &args,
             empty_merge: true,
+            parent: None,
         };
         self.commit_live(git_root, commit, sink)?.into_result()
     }
@@ -2427,6 +2460,8 @@ impl GitEngine {
         merge::report(&merge, &merged, &format!("'origin/{merge_ref}'"), sink)?;
         match merged {
             Merged::Done { commit, .. } => Ok(MergeRefOutcome::Merged { sha: commit }),
+            // Without a path, only Git's message says what the conflict is.
+            Merged::Conflict { paths, output } if paths.is_empty() => Err(failed(output)),
             Merged::Conflict { paths, .. } => Err(EngineError::MergeRefConflict {
                 merge_ref: merge_ref.to_string(),
                 conflicting_paths: paths
@@ -2435,7 +2470,7 @@ impl GitEngine {
                     .collect(),
             }),
             Merged::Refused { output, .. } => Err(failed(output)),
-            Merged::AlreadyUpToDate | Merged::Staged | Merged::NoChanges => {
+            Merged::AlreadyUpToDate | Merged::Staged { .. } | Merged::NoChanges => {
                 Ok(MergeRefOutcome::AlreadyUpToDate)
             }
         }
@@ -2456,6 +2491,7 @@ impl GitEngine {
             overrides: &identity.overrides,
             args: &["commit", "-m", message],
             empty_merge: false,
+            parent: None,
         };
         match self.commit_live(repo, commit, sink)? {
             CommitResult::Nothing { .. } => return Ok(CommitAllOutcome::NothingToCommit),

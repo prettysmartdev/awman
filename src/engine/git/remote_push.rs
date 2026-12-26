@@ -1176,6 +1176,11 @@ pub(super) fn left_out_warning(item: &LeftOut) -> String {
              checked out there ({reason}) and kept the commit that this side of the merge has for \
              it, or the other side's if there is none; record another one with `git add {path}`"
         ),
+        LeftOutKind::UnmergedSubmoduleGone => format!(
+            "submodule {path} was in a merge conflict and its directory is missing: awman recorded \
+             it as removed; to keep it, record its commit with `git update-index --add --cacheinfo \
+             160000,<commit>,{path}`"
+        ),
         LeftOutKind::NestedRepository | LeftOutKind::RepositoryInsteadOfFile => format!(
             "{path} is a Git repository of its own; awman did not look inside it, and nothing of \
              it is in this commit; it stays in the workspace"

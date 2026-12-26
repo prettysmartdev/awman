@@ -1284,19 +1284,43 @@ Merges (`engine::git::merge`: a worktree's branch, `merge_refs`, and the
 fast-forward of a reused worktree) never run `git merge`, which starts other Git
 commands in the work tree and follows `branch.<name>.mergeOptions`.
 
-- `git merge-tree --write-tree` computes the result from the two commits, in the
-  empty private directory. That directory gets only the `.gitattributes` files
-  of `HEAD`, which select how files are merged. Both names have to resolve to
-  the same commits before and after.
+- `git merge-tree --write-tree` computes the result from the two commits, in a
+  private directory. That directory gets the `.gitattributes` files of `HEAD`,
+  which select how files are merged, and an empty `.gitmodules` file. Without
+  the latter, Git takes the committed one and opens a submodule's repository
+  below `.git/modules`. Git's exit status decides whether there is a conflict.
+  Both names have to resolve to the same commits before and after.
+- A submodule that both sides moved to different commits is always a conflict.
+  Neither its settings nor its history are read to decide that.
 - `git commit-tree` makes the commit before anything in the checkout changes.
-- `git read-tree -m -u` changes the live index and the files, under Git's own
-  lock, and nothing at all if a local change or an untracked file is in the way.
-  Submodule directories are not touched. `git update-ref` then moves the branch
-  if it is still where it was; otherwise the files are taken back.
-- A conflict is written as `git merge` leaves it (marker files, unmerged
-  entries, `MERGE_HEAD` or `SQUASH_MSG`, `MERGE_MSG`), so that the merge-fix
-  agent and the user can go on with ordinary Git commands. Files in the Git
-  directory are replaced by renaming, never written through a link.
+- awman refuses a merge that would replace the non-empty directory of a
+  submodule by a file, or a file of another repository in the work tree, or a
+  directory that contains one, ignored or not. `git read-tree` would delete
+  them. awman decides this from its own reads of the work tree, which don't
+  follow links.
+- `git read-tree -m -u` then changes the files and the index. It changes nothing
+  if a local change or an untracked file that is not ignored is in the way.
+  Ignored files can be replaced, as with `git merge`. It reads which commit a
+  submodule has checked out, and for that the format settings of its repository,
+  but starts nothing there and changes no file of one that moves to another
+  commit. A submodule's directory with files stays when
+  the submodule is removed; if it becomes a directory of files, those are added
+  to it.
+- `git update-ref` moves the branch if it is still where it was. `ORIG_HEAD` is
+  written before the files change. If a step after that fails, awman takes the
+  files and the index back with `read-tree`, which keeps edits made meanwhile,
+  and the error says whether that was possible. Replaced ignored files are not
+  restored. Another program that commits to the branch during a merge or its
+  resolution stops the merge; its commit is not undone.
+- A conflict is left as `git merge` leaves it (marker files, unmerged entries,
+  `MERGE_HEAD` or `SQUASH_MSG`, `MERGE_MSG`), so that the merge-fix agent and
+  the user can go on with ordinary Git commands. The index is built in a private
+  copy while the live one is locked, and replaces it last, so that files with
+  conflict markers are never staged as resolved. Files in the Git directory are
+  replaced by renaming, never written through a link. A file in place of a
+  conflict outside a sparse checkout stops the merge first.
+- After the merge-fix agent, awman warns about an unmerged path that never had
+  conflict markers and is staged as the merge target had it.
 - The merge target is checked for changes again before a merge is retried after
   the merge-fix agent ran.
 - No merge path falls back to `git merge`. An older Git than 2.38 is refused for

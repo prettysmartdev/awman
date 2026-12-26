@@ -7,6 +7,8 @@
 //! is a worktree or the main checkout.
 
 use crate::data::project::ProjectErrorCode;
+use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -14,6 +16,7 @@ use std::sync::Arc;
 use crate::command::error::CommandError;
 use crate::command::project::worktree_guard::{CreatedWorktree, PrelaunchWorktreeGuard};
 use crate::data::config::worktree::{OnDirtyMergeTarget, OnMergeFailure};
+use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::merge_fix_prompt::has_conflict_markers;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
 use crate::data::project::worktree_guard::{
@@ -168,9 +171,12 @@ pub struct MergeFailure {
     /// Squash completion is only automatic while this HEAD is unchanged.
     pub head_before_fix: String,
     /// The merge touched the index: `MERGE_HEAD` existed right after the
-    /// failure, or the squash merge's changes were staged and only its
-    /// commit failed.
+    /// failure, or the squash merge's changes were staged but not committed:
+    /// its commit failed, or it has a conflict without an unmerged path.
     pub merge_in_progress: bool,
+    /// Unmerged paths without conflict markers (binary, deleted by one side),
+    /// each with the index entry that the merge target has for it.
+    pub unmarked: BTreeMap<String, Option<String>>,
 }
 
 /// Lines of the failed command's output the dialog shows.
@@ -1030,15 +1036,15 @@ impl WorktreeLifecycle {
             command,
             exit_code,
             output,
+            started,
             ..
         } = detail;
         let unmerged_paths = self
             .git_engine
             .unmerged_paths_logged(&self.git_root, frontend)?;
-        // A squash merge whose commit failed has its changes staged: there is
-        // a merge to complete, not one to retry.
-        let squash_commit_failed = squash && command.starts_with("git commit");
-        let merge_in_progress = squash_commit_failed
+        // A squash merge leaves no `MERGE_HEAD`. If its changes are staged,
+        // there is a merge to complete, not one to retry.
+        let merge_in_progress = (squash && started && unmerged_paths.is_empty())
             || self
                 .git_engine
                 .merge_in_progress_logged(&self.git_root, frontend);
@@ -1048,6 +1054,9 @@ impl WorktreeLifecycle {
         let head_before_fix = self
             .git_engine
             .head_commit_logged(&self.git_root, frontend)?;
+        let mut unmarked = self.git_engine.unmerged_ours(&self.git_root)?;
+        // A path that can't be read is reported when the merge is completed.
+        unmarked.retain(|path, _| !matches!(is_marked(&self.git_root, path), Ok(true)));
         Ok(MergeFailure {
             branch: self.branch.clone(),
             target_branch: self
@@ -1064,6 +1073,7 @@ impl WorktreeLifecycle {
             staged_paths,
             head_before_fix,
             merge_in_progress,
+            unmarked,
         })
     }
 
@@ -1077,7 +1087,8 @@ impl WorktreeLifecycle {
     ///   the target for changes again, per `policy` as in [`Self::finalize`],
     ///   and retry the merge once.
     /// - Otherwise verify: no conflict markers in the originally unmerged
-    ///   files, stage them, no unmerged paths left. Then commit
+    ///   files, stage them, no unmerged paths left. A path that never had
+    ///   markers and is unchanged gets a warning. Then commit
     ///   (`--no-edit` for a plain merge, [`squash_commit_message`] for a
     ///   squash) and run the normal cleanup.
     ///
@@ -1127,16 +1138,11 @@ impl WorktreeLifecycle {
             };
         }
 
-        // A missing file can be a deliberate deletion; other read failures
-        // cannot prove the resolution safe.
         let mut still_marked = Vec::new();
         for path in &failure.unmerged_paths {
-            match std::fs::read(self.git_root.join(path)) {
-                Ok(bytes) if has_conflict_markers(&String::from_utf8_lossy(&bytes)) => {
-                    still_marked.push(path)
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            match is_marked(&self.git_root, path) {
+                Ok(true) => still_marked.push(path),
+                Ok(false) => {}
                 Err(e) => {
                     return Err(self
                         .merge_still_unresolved(frontend, &format!("cannot inspect {path}: {e}")))
@@ -1171,12 +1177,24 @@ impl WorktreeLifecycle {
             ));
         }
 
+        for path in self
+            .git_engine
+            .staged_as_ours(&self.git_root, &failure.unmarked)?
+        {
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text: format!(
+                    "{path}: the other side's change to it is not in the result; it had a conflict without conflict markers and is as the merge target had it"
+                ),
+            });
+        }
+
+        let head_moved = self
+            .git_engine
+            .head_commit_logged(&self.git_root, frontend)?
+            != failure.head_before_fix;
         let commit = if failure.squash {
-            if self
-                .git_engine
-                .head_commit_logged(&self.git_root, frontend)?
-                != failure.head_before_fix
-            {
+            if head_moved {
                 return Err(self.merge_still_unresolved(
                     frontend,
                     "HEAD changed during squash repair; completion cannot be verified",
@@ -1212,6 +1230,14 @@ impl WorktreeLifecycle {
             .git_engine
             .merge_in_progress_logged(&self.git_root, frontend)
         {
+            // The files belong to the old commit: a merge commit on the new one
+            // would undo what that has changed.
+            if head_moved {
+                return Err(self.merge_still_unresolved(
+                    frontend,
+                    "HEAD changed while the merge was in progress; completion cannot be verified",
+                ));
+            }
             self.git_engine
                 .commit_merge_logged(&self.git_root, None, frontend)
         } else if self
@@ -1263,6 +1289,18 @@ impl WorktreeLifecycle {
             git_root: self.git_root.clone(),
         }
     }
+}
+
+/// Whether the file at `path` has conflict markers. A missing file can be a
+/// deliberate deletion, and a link or a submodule's directory has no markers.
+fn is_marked(git_root: &Path, path: &str) -> std::io::Result<bool> {
+    let root = WorkTree::open(&git_root.canonicalize()?)?;
+    let WorkTreeEntry::File { mut file, .. } = root.entry(Path::new(path))? else {
+        return Ok(false);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(has_conflict_markers(&String::from_utf8_lossy(&bytes)))
 }
 
 // ─── Named-project worktree isolation (WI 0045 §12.2) ────────────────────────

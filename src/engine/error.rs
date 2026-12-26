@@ -24,6 +24,9 @@ pub struct MergeFailedDetail {
     pub exit_code: i32,
     /// stdout then stderr of that command, trimmed.
     pub output: String,
+    /// Whether the result, with its conflicts, is in the index and the files.
+    /// Otherwise nothing was changed.
+    pub started: bool,
 }
 
 /// The stage of an image preparation that [`EngineError::ImageStageFailed`]

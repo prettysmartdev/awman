@@ -62,6 +62,9 @@ pub(super) enum LeftOutKind {
     /// A submodule in a merge conflict. Without a readable commit, the index
     /// gets the one that this side has for it; without that, the other side's.
     UnmergedSubmodule { unread: Option<&'static str> },
+    /// A submodule in a merge conflict whose directory is gone: the index gets
+    /// no entry for it, as for a deleted file.
+    UnmergedSubmoduleGone,
     /// A repository that the outer one doesn't know, listed as `path/`.
     NestedRepository,
     /// A repository where the outer one expects a file.
