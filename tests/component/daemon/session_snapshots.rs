@@ -1585,19 +1585,16 @@ async fn a_push_that_ends_while_a_session_starts_is_not_missed() {
     let id = session.take(1, true).await;
 
     // The clone gets through, and the next fetch waits for the push.
-    let (pushed, fetches) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicUsize::new(0)),
-    );
-    let (go_on, seen) = (pushed.clone(), fetches.clone());
+    let (pushed, go_on) = std::sync::mpsc::channel::<()>();
+    let go_on = std::sync::Mutex::new(go_on);
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let seen = fetches.clone();
     let http = FakeGitHttp::builder(&world.host.s, &world.host.s.root().join("remotes"))
         .fault(move |request| {
             let fetch = request.path.ends_with("/git-upload-pack");
             if fetch && seen.fetch_add(1, Ordering::SeqCst) == 2 {
-                let end = std::time::Instant::now() + Duration::from_secs(30);
-                while !go_on.load(Ordering::SeqCst) && std::time::Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                // Until the push is over, or the test has failed.
+                let _ = go_on.lock().unwrap().recv_timeout(Duration::from_secs(30));
             }
             None
         })
@@ -1612,7 +1609,7 @@ async fn a_push_that_ends_while_a_session_starts_is_not_missed() {
         session.write("a", "turn 3");
         std::fs::remove_file(session.clone.join("new.txt")).unwrap();
         session.command().await;
-        pushed.store(true, Ordering::SeqCst);
+        pushed.send(()).unwrap();
     };
     let (next, ()) = tokio::join!(next, push);
     assert_eq!(
