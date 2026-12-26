@@ -1405,6 +1405,7 @@ fn a_sparse_checkout_is_refused_only_when_it_leaves_files_out() {
 }
 
 #[test]
+#[cfg(unix)] // It removes an object, which is read-only.
 fn a_kept_directory_gives_the_objects_that_were_copied_before() {
     let sandbox =
         sandbox("engine::snapshot::a_kept_directory_gives_the_objects_that_were_copied_before");

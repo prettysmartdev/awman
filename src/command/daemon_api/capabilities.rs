@@ -88,6 +88,8 @@ pub const CAPABILITIES: &[&str] = &[
     // push-session Git operation through the one-shot socket helper
     // (`credentials_lost` after a restart), over Unix sockets or Windows pipes.
     "session_git_auth",
+    // `snapshots` on session creation, and the snapshot routes below a session.
+    "workspace_snapshots",
     // WI 0145: `secrets` on command submission, injected for `env(NAME)`
     // overlays, redacted from events/results, `secrets_lost` after restart.
     "command_secrets",

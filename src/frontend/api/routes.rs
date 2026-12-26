@@ -1244,21 +1244,21 @@ pub const ROUTES: &[RouteSpec] = &[
         path: "/v1/worker/snapshots/release",
         op: Operation::WorkerSnapshotsRelease,
         local_only: true,
-        capability: None,
+        capability: Some("workspace_snapshots"),
     },
     RouteSpec {
         method: "POST",
         path: "/v1/worker/sessions/{id}/snapshots",
         op: Operation::WorkerSessionsSnapshotsTake,
         local_only: true,
-        capability: None,
+        capability: Some("workspace_snapshots"),
     },
     RouteSpec {
         method: "GET",
         path: "/v1/worker/sessions/{id}/snapshots/{snapshot}",
         op: Operation::WorkerSessionsSnapshotsGet,
         local_only: true,
-        capability: None,
+        capability: Some("workspace_snapshots"),
     },
     // WI 0143 pull routes: the daemon's own API only (local listener).
     RouteSpec {

@@ -85,9 +85,8 @@ async fn status_names_the_snapshot_method_in_use_and_the_readable_ones() {
     let expected = json!({"method": "git-refs", "readable": ["git-refs"]});
     let (_, status) = server.get("/v1/status", Some(&key)).await;
     assert_eq!(status["snapshots"], expected);
-    // Sessions can't take snapshots yet, so clients aren't told that they can.
     let capabilities = status["capabilities"].as_array().unwrap();
-    assert!(!capabilities.contains(&json!("workspace_snapshots")));
+    assert!(capabilities.contains(&json!("workspace_snapshots")));
     server.shutdown().await;
 }
 

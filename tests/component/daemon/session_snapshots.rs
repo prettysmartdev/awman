@@ -6,7 +6,7 @@ use super::session_git_auth::{assert_not_persisted, git_auth, sandbox, start, wi
 use super::support::{Api, Served};
 use awman::command::daemon_api::keys;
 use awman::data::workspace_snapshot::{SnapshotId, SnapshotKey};
-use awman_test_support::fakes::{FakeGitHttp, GitHttpFault};
+use awman_test_support::fakes::{FakeCli, FakeGitHttp, GitHttpFault};
 use awman_test_support::wait_for_async;
 use serde_json::{json, Value};
 use std::io::Write;
@@ -111,7 +111,11 @@ impl World {
             push_sessions: true,
             ..Options::default()
         };
-        let host = Host::start(id, options, |_| {}, |_| {}).await;
+        Self::with_agent(id, options, |_| {}).await
+    }
+
+    async fn with_agent(id: &'static str, options: Options, agent: impl FnOnce(&FakeCli)) -> Self {
+        let host = Host::start(id, options, |_| {}, agent).await;
         let mut world = Self { host, owner: None };
         world.remote(&["config", "http.receivepack", "true"]);
         world.listen().await;
@@ -1060,5 +1064,56 @@ async fn a_remote_that_takes_less_still_gets_the_branch() {
     }
     drop(session);
     drop(http);
+    world.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_during_a_command_changes_nothing_that_the_agent_sees() {
+    let id = "daemon::session_snapshots::a_snapshot_during_a_command_changes_nothing_that_the_agent_sees";
+    let options = Options {
+        pull: false,
+        push_sessions: true,
+        ..Options::default()
+    };
+    let world = World::with_agent(id, options, |docker| {
+        docker.on(&["run"]).hold_until_released();
+    })
+    .await;
+    let session = world.ready(json!({})).await;
+    session.write("staged.txt", "staged");
+    world.git(&session.clone, &["add", "staged.txt"]);
+    session.write("staged.txt", "and changed since");
+    let seen = || {
+        let file = |name: &str| std::fs::read(session.clone.join(".git").join(name)).unwrap();
+        let git = |args: &[&str]| world.git(&session.clone, args);
+        // Last, because `status` may write the index.
+        let metadata = (file("HEAD"), file("index"));
+        let refs = git(&["for-each-ref"]);
+        (
+            metadata,
+            refs,
+            git(&["--no-optional-locks", "status", "--porcelain"]),
+        )
+    };
+    let before = seen();
+    let command = session.command();
+    let taken = async {
+        wait_for_async("the agent runs", Duration::from_secs(20), || async {
+            let calls = world.host.docker.calls();
+            calls.iter().any(|call| call.held).then_some(())
+        })
+        .await;
+        let first = session.take(1, true).await;
+        assert_eq!(seen(), before);
+        session.write("staged.txt", "a later step");
+        assert_ne!(session.take(1, true).await, first);
+        world.host.docker.release();
+        first
+    };
+    let (_, first) = tokio::join!(command, taken);
+    let commit = first.parse::<SnapshotId>().unwrap();
+    let staged = format!("{}:staged.txt", commit.commit());
+    assert_eq!(world.remote(&["show", &staged]), "and changed since");
+    drop(session);
     world.finish().await;
 }
