@@ -67,6 +67,7 @@ pub mod workflow_definition;
 pub mod workflow_prompt_template;
 pub mod workflow_state;
 pub mod workflow_state_store;
+pub mod workspace_snapshot;
 
 pub use api_lifecycle_store::{CommandLifecycleStore, RunRecord};
 pub use error::DataError;

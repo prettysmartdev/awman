@@ -26,6 +26,7 @@ pub mod push_publish;
 pub mod push_retry;
 pub mod remote_push;
 mod session_worktree;
+pub mod snapshot;
 pub mod teardown;
 pub mod transport;
 

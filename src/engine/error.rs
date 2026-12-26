@@ -147,6 +147,23 @@ pub enum EngineError {
         message: String,
     },
 
+    /// The snapshot is gone from where it was kept, or isn't what its ID says.
+    #[error("workspace snapshot {id} was not found")]
+    SnapshotNotFound { id: String },
+
+    /// A snapshot needs a commit to stand on, and this repository has none.
+    #[error("cannot take a workspace snapshot of a repository without commits")]
+    SnapshotEmptyRepository,
+
+    /// Git keeps no files of a repository inside the work tree, nor of what
+    /// its index takes for a submodule, so a snapshot would silently lose them.
+    #[error("cannot take a workspace snapshot: Git treats {path} as a repository of its own and doesn't see its files; remove it, or have Git ignore it")]
+    SnapshotNestedRepository { path: String },
+
+    /// The agent changed a file or directory at the wrong moment, twice.
+    #[error("cannot take a workspace snapshot: the workspace changed while it was read ({path}); try again")]
+    SnapshotWorkspaceChanged { path: String },
+
     /// A `git merge` (or the squash merge's commit) exited non-zero. Carries
     /// the exact command and its output so the merge-fix agent's prompt and
     /// the frontend can show what failed. Conflicts and failures that never
@@ -1100,6 +1117,10 @@ impl EngineError {
             | EngineError::GitAuth { .. }
             | EngineError::GitTransport { .. }
             | EngineError::GitRejected { .. }
+            | EngineError::SnapshotNotFound { .. }
+            | EngineError::SnapshotEmptyRepository
+            | EngineError::SnapshotNestedRepository { .. }
+            | EngineError::SnapshotWorkspaceChanged { .. }
             | EngineError::MergeFailed(..)
             | EngineError::MergeRefConflict { .. }
             | EngineError::AgentTerminalStarting { .. }

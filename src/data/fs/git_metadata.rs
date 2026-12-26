@@ -551,6 +551,8 @@ mod windows;
 
 #[cfg(windows)]
 use windows as platform;
+#[cfg(windows)]
+pub(super) use windows::pinned;
 
 #[cfg(windows)]
 fn copy(source: &Path, destination: &Path) -> std::io::Result<()> {
