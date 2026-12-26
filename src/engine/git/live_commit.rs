@@ -282,6 +282,26 @@ impl<'a> Checkout<'a> {
         &self.guard
     }
 
+    pub(super) fn private(&self) -> &Path {
+        &self.private
+    }
+
+    /// Make a private directory, which must not exist.
+    pub(super) fn private_directory(&self, name: &str) -> Result<PathBuf> {
+        let path = self.private.join(name);
+        fs::create_dir(&path).map_err(io)?;
+        Ok(path)
+    }
+
+    pub(super) fn private_size(&self, name: &str) -> Result<usize> {
+        let metadata = fs::metadata(self.private.join(name)).map_err(io)?;
+        Ok(metadata.len() as usize)
+    }
+
+    pub(super) fn remove_private(&self, name: &str) {
+        let _ = fs::remove_file(self.private.join(name));
+    }
+
     /// Write a private file for Git to read, and return its path.
     pub(super) fn private_file(&self, name: &str, content: &[u8]) -> Result<PathBuf> {
         let path = plain(&self.private.join(name));
@@ -367,17 +387,15 @@ impl<'a> Checkout<'a> {
         Ok(pending)
     }
 
-    /// Replace the locked live index by the private one. If that fails, `pending`
-    /// still has the lock, unless it was lost at the very last step.
-    pub(super) fn publish_index(
-        &self,
-        pending: &mut Option<PendingMetadataPublication>,
-    ) -> Result<()> {
+    /// Write the private index to the lock of the live one.
+    pub(super) fn fill_lock(&self, pending: &mut PendingMetadataPublication) -> Result<()> {
         let index = self.private.join("index");
-        let missing = || EngineError::Git("the Git index is not locked".into());
-        let lock = pending.as_mut().ok_or_else(missing)?;
-        lock.replace(&index).map_err(index_error)?;
-        match pending.take().ok_or_else(missing)?.commit() {
+        pending.replace(&index).map_err(index_error)
+    }
+
+    /// Replace the live index by what [`Self::fill_lock`] has written.
+    pub(super) fn publish_index(&self, pending: PendingMetadataPublication) -> Result<()> {
+        match pending.commit() {
             // The new index is there.
             Err(error @ MetadataPublishError::Durability { .. }) => {
                 tracing::warn!("{error}");
@@ -385,6 +403,12 @@ impl<'a> Checkout<'a> {
             }
             result => result.map_err(index_error),
         }
+    }
+
+    /// Whether the private index is byte for byte a saved one.
+    pub(super) fn is_index(&self, name: &str) -> Result<bool> {
+        let read = |name| fs::read(self.private.join(name)).map_err(io);
+        Ok(read("index")? == read(name)?)
     }
 
     /// Keep a copy of the private index for [`Self::restore_index`].
@@ -406,27 +430,11 @@ impl<'a> Checkout<'a> {
         copy_time(&saved, &index)
     }
 
-    /// Write these files of `tree` as a checkout writes them, but to a private
-    /// directory, and return that. Paths that `tree` doesn't have are missing
-    /// there. The private index has `tree` afterwards.
-    pub(super) fn export(&self, tree: &str, paths: &[&[u8]]) -> Result<PathBuf> {
-        let directory = self.private.join("export");
-        // Only the attributes of `tree` count, not those of the work tree.
-        let empty = self.private.join("export-tree");
-        for directory in [&directory, &empty] {
-            fs::create_dir(directory).map_err(io)?;
-        }
-        let run = |args: &[&str], input: &[u8]| {
-            let mut command = self.command(&empty)?;
-            command.current_dir(plain(&empty)).args(args);
-            self.feed(command, input)
-        };
-        checked("read-tree", run(&["read-tree", tree], b"")?)?;
-        let prefix = format!("--prefix={}/", plain(&directory).display());
-        let args = ["checkout-index", "--ignore-skip-worktree-bits"];
-        let args = [&args[..], &["-z", "--stdin", "-q", &prefix]].concat();
-        run(&args, &nul_joined(paths))?;
-        Ok(directory)
+    /// Run Git with the private index, on the files in another directory.
+    pub(super) fn run_in(&self, tree: &Path, args: &[&str], input: &[u8]) -> Result<Output> {
+        let mut command = self.command(tree)?;
+        command.current_dir(plain(tree)).args(args);
+        self.feed(command, input)
     }
 
     /// Which of these paths of the private index are missing in the work tree or

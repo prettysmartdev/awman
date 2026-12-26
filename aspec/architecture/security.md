@@ -1297,8 +1297,8 @@ commands in the work tree and follows `branch.<name>.mergeOptions`.
   submodule by a file, or a file of another repository in the work tree, or a
   directory that is or contains one, ignored or not. `git read-tree` would
   delete them. A repository is a directory with a `.git`, or a bare one: a
-  directory with `HEAD`, `objects` and `refs`, unless the outer repository
-  tracks all files in it. awman decides this from its own reads of the work
+  directory with `HEAD`, `objects` and `refs` (the last two can be links),
+  unless the outer repository tracks all files in it. awman decides this from its own reads of the work
   tree, which don't follow links. This check and the update of the files are
   separate steps.
 - `git read-tree -m -u` then changes the files and a private copy of the
@@ -1313,15 +1313,32 @@ commands in the work tree and follows `branch.<name>.mergeOptions`.
 - The new index replaces the live one, and `git update-ref` moves the branch
   if it is still where it was. `ORIG_HEAD` is written before the files change.
 - `read-tree` writes one file after the other, so a failure can leave some of
-  them changed. If anything fails before the live index is replaced, awman
-  compares each path with what was there before (`engine::git::merge::undo`).
-  It restores a changed file from the old index only if the file is
-  missing, or is what the merge wrote or the beginning of that. Other files stay as they are, and the
-  error names them. If a later step fails, awman takes the files and the index
-  back with `read-tree`, which changes no file that was edited meanwhile. The
-  error gives the reason, and says whether the files were taken back. Replaced
-  ignored files are not restored. Another program that commits to the branch
-  during a merge or its resolution stops the merge; its commit is not undone.
+  them changed, and a full disk stops every further Git command. So awman
+  prepares the way back before the files change (`engine::git::merge::undo`),
+  and if that fails, nothing changes. `read-tree` first writes the files of the
+  merge to a private directory. The index before and after that shows which
+  paths change, also those that only the patterns of a sparse checkout add or
+  remove. The old files, with ignored ones in the way, are kept in a directory
+  `awman-merge-*` in the Git directory: as hard links, or as copies where links
+  are not possible or the index marks a file as skip-worktree or
+  assume-unchanged. A merge deletes this directory when it ends. If awman itself
+  is killed, it stays.
+- After a failure, awman compares each path with what was there before and with
+  what the merge writes. This needs no Git command, and no disk space where the
+  old files are hard links. A file of the merge is moved aside, compared again
+  and removed, and then the old files are put back. No step follows a link in
+  place of a directory. A file with other content stays, and the error names it.
+  A file with only the beginning of the merge's content is removed if Git's
+  error says that it could not be written, or if Git was killed and there is
+  only one such file; in the latter case, awman can't tell it from a file that
+  someone made shorter in that moment. A path that can't be put back doesn't
+  stop the others, and the error names it as missing.
+- If a step after the replacement of the live index fails, such as moving the
+  branch, awman does the same and puts the old index back. If something was
+  staged meanwhile, `git read-tree` takes only the merge out of the index. If
+  the index can't be changed, the files stay too, and the error says so. Another
+  program that commits to the branch during a merge or its resolution stops the
+  merge; its commit is not undone.
 - A conflict is left as `git merge` leaves it (marker files, unmerged entries,
   `MERGE_HEAD` or `SQUASH_MSG`, `MERGE_MSG`), so that the merge-fix agent and
   the user can go on with ordinary Git commands. The index is built in a

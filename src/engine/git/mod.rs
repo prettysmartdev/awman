@@ -1940,7 +1940,8 @@ impl GitEngine {
             // The files belong to the old commit: a commit of them on the new
             // one would undo what that has changed.
             Ok(CommitResult::HeadMoved) => {
-                Err(merge.undo_squash(squashed, "HEAD changed meanwhile; retry"))
+                let error = EngineError::Git("HEAD changed meanwhile; retry".into());
+                Err(merge.undo_squash(squashed, &error))
             }
             Err(error) => Err(failed(1, error.to_string())),
         }

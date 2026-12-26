@@ -808,9 +808,11 @@ fn a_change_that_a_resolution_leaves_out_is_named() {
             .file("deleted here", "a\n")
             .file("deleted there", "a\n")
             .file("restored", "a\n")
+            .file("old name", "a long line to recognize the file\n")
             .init();
         let checkout = Checkout::new(&s, repo.path());
         let worktree = &checkout.allocation.worktree_path;
+        std::fs::rename(worktree.join("old name"), worktree.join("their name")).unwrap();
         std::fs::write(worktree.join("text"), "theirs\n").unwrap();
         std::fs::write(worktree.join("left.bin"), b"\0theirs").unwrap();
         std::fs::write(worktree.join("taken.bin"), b"\0theirs").unwrap();
@@ -824,14 +826,17 @@ fn a_change_that_a_resolution_leaves_out_is_named() {
             .write("deleted there", "ours\n");
         std::fs::remove_file(repo.path().join("deleted here")).unwrap();
         std::fs::remove_file(repo.path().join("restored")).unwrap();
+        std::fs::rename(repo.path().join("old name"), repo.path().join("our name")).unwrap();
         repo.commit("on main");
 
         let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
         let (lifecycle, failure) = merge_fix_request(&checkout, &mut frontend, squash);
-        assert_eq!(failure.unmerged_paths.len(), 6);
+        assert_eq!(failure.unmerged_paths.len(), 9);
         // The markers of `text` were seen and decided about.
         repo.write("text", "ours\n").write("taken.bin", b"\0theirs");
         std::fs::remove_file(repo.path().join("deleted here")).unwrap();
+        // Only one side has each of the new names.
+        std::fs::remove_file(repo.path().join("their name")).unwrap();
         lifecycle
             .complete_merge_after_fix(&mut frontend, &failure, true, FinalizePolicy::default())
             .unwrap();
@@ -844,7 +849,7 @@ fn a_change_that_a_resolution_leaves_out_is_named() {
         };
         assert_eq!(
             named(": the other side's change to it is not in the result"),
-            ["deleted here", "deleted there", "left.bin"]
+            ["deleted here", "deleted there", "left.bin", "their name"]
         );
         assert_eq!(
             named(": the merge target had deleted it, and it is in the result"),

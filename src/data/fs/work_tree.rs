@@ -65,6 +65,75 @@ impl WorkTree {
         platform::stat_file(&self.0, parents, name)
     }
 
+    /// Keep a regular file at `to`, outside the work tree: with `link` as a hard
+    /// link, which changes a time of the file, or as a copy where that is not
+    /// possible.
+    pub fn keep_file(&self, relative: &Path, to: &Path, link: bool) -> io::Result<()> {
+        let names = names(relative)?;
+        let (name, parents) = names.split_last().ok_or(io::ErrorKind::InvalidInput)?;
+        if link && platform::link_out(&self.0, parents, name, to).is_ok() {
+            return Ok(());
+        }
+        let WorkTreeEntry::File { mut file, .. } = self.entry(relative)? else {
+            return Err(io::ErrorKind::NotFound.into());
+        };
+        let mut copy = File::options().write(true).create_new(true).open(to)?;
+        io::copy(&mut file, &mut copy)?;
+        copy.set_permissions(file.metadata()?.permissions())
+    }
+
+    /// Put the file `from`, which is outside the work tree, at a path with
+    /// nothing there. Its directory has to be there.
+    pub fn put_file(&self, from: &Path, relative: &Path) -> io::Result<()> {
+        let names = names(relative)?;
+        let (name, parents) = names.split_last().ok_or(io::ErrorKind::InvalidInput)?;
+        match platform::link_in(&self.0, parents, name, from) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                platform::copy_in(&self.0, parents, name, from)
+            }
+            result => result,
+        }
+    }
+
+    /// As [`Self::put_file`], for a link to `target`, as Git stores it.
+    pub fn put_link(&self, target: &[u8], relative: &Path) -> io::Result<()> {
+        let names = names(relative)?;
+        let (name, parents) = names.split_last().ok_or(io::ErrorKind::InvalidInput)?;
+        platform::put_link(&self.0, parents, name, target)
+    }
+
+    /// Create a directory and those above it, unless they are there.
+    pub fn create_directories(&self, relative: &Path) -> io::Result<()> {
+        let names = names(relative)?;
+        for end in 1..=names.len() {
+            match platform::create_dir(&self.0, &names[..end - 1], names[end - 1]) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Move a file or a link to `to`, outside the work tree.
+    pub fn move_out(&self, relative: &Path, to: &Path) -> io::Result<()> {
+        let names = names(relative)?;
+        let (name, parents) = names.split_last().ok_or(io::ErrorKind::InvalidInput)?;
+        platform::move_out(&self.0, parents, name, to)
+    }
+
+    pub fn remove_file(&self, relative: &Path) -> io::Result<()> {
+        let names = names(relative)?;
+        let (name, parents) = names.split_last().ok_or(io::ErrorKind::InvalidInput)?;
+        platform::remove(&self.0, parents, name, false)
+    }
+
+    /// Remove an empty directory.
+    pub fn remove_directory(&self, relative: &Path) -> io::Result<()> {
+        let names = names(relative)?;
+        let (name, parents) = names.split_last().ok_or(io::ErrorKind::InvalidInput)?;
+        platform::remove(&self.0, parents, name, true)
+    }
+
     /// Whether nothing at all is at a path that [`Self::entry`] calls absent:
     /// no link on the way to it, and no FIFO or device.
     pub fn is_missing(&self, relative: &Path) -> io::Result<bool> {
@@ -96,13 +165,14 @@ mod platform {
     use super::{FileStat, InodeStat, WorkTreeEntry};
     use crate::data::fs::safe_tree::platform::{context_root, open_dir_at};
     use nix::errno::Errno;
-    use nix::fcntl::{openat, readlinkat, AtFlags, OFlag};
-    use nix::sys::stat::{fstatat, Mode, SFlag};
+    use nix::fcntl::{openat, readlinkat, renameat, AtFlags, OFlag, AT_FDCWD};
+    use nix::sys::stat::{fstatat, mkdirat, Mode, SFlag};
+    use nix::unistd::{linkat, symlinkat, unlinkat, UnlinkatFlags};
     use std::ffi::OsStr;
     use std::fs::File;
     use std::io;
     use std::os::fd::OwnedFd;
-    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
@@ -110,6 +180,87 @@ mod platform {
 
     pub(super) fn root(root: &Path) -> io::Result<Root> {
         context_root(root, false)
+    }
+
+    fn directory(root: &Root, parents: &[&OsStr]) -> io::Result<OwnedFd> {
+        let mut dir = root.try_clone()?;
+        for parent in parents {
+            dir = open_dir_at(&dir, parent)?;
+        }
+        Ok(dir)
+    }
+
+    pub(super) fn link_out(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+        to: &Path,
+    ) -> io::Result<()> {
+        let dir = directory(root, parents)?;
+        Ok(linkat(&dir, name, AT_FDCWD, to, AtFlags::empty())?)
+    }
+
+    pub(super) fn link_in(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+        from: &Path,
+    ) -> io::Result<()> {
+        let dir = directory(root, parents)?;
+        Ok(linkat(AT_FDCWD, from, &dir, name, AtFlags::empty())?)
+    }
+
+    pub(super) fn copy_in(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+        from: &Path,
+    ) -> io::Result<()> {
+        let mut from = File::open(from)?;
+        let permissions = from.metadata()?.permissions();
+        let dir = directory(root, parents)?;
+        let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC;
+        let mut file = File::from(openat(&dir, name, flags, Mode::from_bits_truncate(0o600))?);
+        io::copy(&mut from, &mut file)?;
+        file.set_permissions(permissions)
+    }
+
+    pub(super) fn put_link(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+        target: &[u8],
+    ) -> io::Result<()> {
+        let dir = directory(root, parents)?;
+        Ok(symlinkat(OsStr::from_bytes(target), &dir, name)?)
+    }
+
+    pub(super) fn create_dir(root: &Root, parents: &[&OsStr], name: &OsStr) -> io::Result<()> {
+        let dir = directory(root, parents)?;
+        Ok(mkdirat(&dir, name, Mode::from_bits_truncate(0o777))?)
+    }
+
+    pub(super) fn move_out(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+        to: &Path,
+    ) -> io::Result<()> {
+        let dir = directory(root, parents)?;
+        Ok(renameat(&dir, name, AT_FDCWD, to)?)
+    }
+
+    pub(super) fn remove(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+        directory: bool,
+    ) -> io::Result<()> {
+        let flag = match directory {
+            true => UnlinkatFlags::RemoveDir,
+            false => UnlinkatFlags::NoRemoveDir,
+        };
+        Ok(unlinkat(&self::directory(root, parents)?, name, flag)?)
     }
 
     pub(super) fn entry(
@@ -182,10 +333,7 @@ mod platform {
     }
 
     fn open(root: &Root, parents: &[&OsStr], name: &OsStr) -> io::Result<WorkTreeEntry> {
-        let mut dir = root.try_clone()?;
-        for parent in parents {
-            dir = open_dir_at(&dir, parent)?;
-        }
+        let dir = directory(root, parents)?;
         // Looked at first, because only opening a FIFO or device has effects.
         let kind = fstatat(&dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)?.st_mode;
         match SFlag::from_bits_truncate(kind & SFlag::S_IFMT.bits()) {
@@ -225,10 +373,95 @@ mod platform {
     use super::{FileStat, WorkTreeEntry};
     use crate::data::fs::git_metadata::pinned;
     use std::ffi::OsStr;
+    use std::fs::File;
     use std::io;
     use std::path::{Path, PathBuf};
 
     pub(super) type Root = PathBuf;
+
+    /// The full path, while the directories above it can't be replaced.
+    fn held(root: &Root, parents: &[&OsStr], name: &OsStr) -> io::Result<(PathBuf, Vec<File>)> {
+        let mut handles = Vec::new();
+        let mut path = root.clone();
+        for part in parents.iter().chain([&name]) {
+            if part.to_string_lossy().contains(':') {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            handles.push(pinned(&path)?);
+            path.push(part);
+        }
+        Ok((path, handles))
+    }
+
+    pub(super) fn link_out(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+        to: &Path,
+    ) -> io::Result<()> {
+        let (path, _handles) = held(root, parents, name)?;
+        std::fs::hard_link(path, to)
+    }
+
+    pub(super) fn link_in(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+        from: &Path,
+    ) -> io::Result<()> {
+        let (path, _handles) = held(root, parents, name)?;
+        std::fs::hard_link(from, path)
+    }
+
+    pub(super) fn copy_in(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+        from: &Path,
+    ) -> io::Result<()> {
+        let (path, _handles) = held(root, parents, name)?;
+        let mut file = File::options().write(true).create_new(true).open(path)?;
+        io::copy(&mut File::open(from)?, &mut file)?;
+        Ok(())
+    }
+
+    pub(super) fn put_link(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+        target: &[u8],
+    ) -> io::Result<()> {
+        let (path, _handles) = held(root, parents, name)?;
+        std::os::windows::fs::symlink_file(&*String::from_utf8_lossy(target), path)
+    }
+
+    pub(super) fn create_dir(root: &Root, parents: &[&OsStr], name: &OsStr) -> io::Result<()> {
+        let (path, _handles) = held(root, parents, name)?;
+        std::fs::create_dir(path)
+    }
+
+    pub(super) fn move_out(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+        to: &Path,
+    ) -> io::Result<()> {
+        let (path, _handles) = held(root, parents, name)?;
+        std::fs::rename(path, to)
+    }
+
+    pub(super) fn remove(
+        root: &Root,
+        parents: &[&OsStr],
+        name: &OsStr,
+        directory: bool,
+    ) -> io::Result<()> {
+        let (path, _handles) = held(root, parents, name)?;
+        match directory {
+            true => std::fs::remove_dir(path),
+            false => std::fs::remove_file(path),
+        }
+    }
 
     pub(super) fn root(root: &Path) -> io::Result<Root> {
         Ok(root.into())
@@ -333,4 +566,62 @@ mod platform {
     pub(super) fn is_missing(_: &Root, _: &Path) -> io::Result<bool> {
         Err(io::ErrorKind::Unsupported.into())
     }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A directory can become a link at any time.
+    #[test]
+    fn nothing_is_changed_through_a_link() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let path = |name: &str| sandbox.path().join(name);
+        for name in ["root", "outside", "outside/empty"] {
+            std::fs::create_dir(path(name)).unwrap();
+        }
+        std::fs::write(path("outside/f"), "f").unwrap();
+        std::fs::write(path("new"), "new").unwrap();
+        std::os::unix::fs::symlink(path("outside"), path("root/d")).unwrap();
+        let root = WorkTree::open(&path("root").canonicalize().unwrap()).unwrap();
+        let relative = Path::new;
+        assert!(root.remove_file(relative("d/f")).is_err());
+        assert!(root.move_out(relative("d/f"), &path("moved")).is_err());
+        assert!(root
+            .keep_file(relative("d/f"), &path("kept"), true)
+            .is_err());
+        assert!(root.remove_directory(relative("d/empty")).is_err());
+        assert!(root.put_file(&path("new"), relative("d/new")).is_err());
+        assert!(root.put_link(b"new", relative("d/new")).is_err());
+        assert!(root.create_directories(relative("d/new")).is_err());
+        let mut left: Vec<_> = std::fs::read_dir(path("outside"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["empty", "f"]);
+    }
+
+    /// Without a hard link, a file is copied with its permissions.
+    #[test]
+    fn a_file_is_put_only_where_nothing_is() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let path = |name: &str| sandbox.path().join(name);
+        std::fs::create_dir(path("root")).unwrap();
+        std::fs::write(path("root/there"), "there").unwrap();
+        std::fs::write(path("new"), "new").unwrap();
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(path("new"), executable).unwrap();
+        let root = WorkTree::open(&path("root").canonicalize().unwrap()).unwrap();
+        let there = root.put_file(&path("new"), Path::new("there"));
+        assert_eq!(there.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(path("root/there")).unwrap(), b"there");
+        let copy = OsStr::new("copy");
+        platform::copy_in(&root.0, &[], copy, &path("new")).unwrap();
+        let mode = std::fs::metadata(path("root/copy")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o755);
+        assert!(platform::copy_in(&root.0, &[], copy, &path("new")).is_err());
+    }
+
+    use std::os::unix::fs::PermissionsExt;
 }

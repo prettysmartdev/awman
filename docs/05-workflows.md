@@ -1280,15 +1280,19 @@ decide, and the merge is finished in the same way. In a sparse checkout, a
 conflict in a file outside its area stops the merge before it changes anything
 if there is already a file in that place that differs from the committed one.
 
-If a merge can't be completed for another reason, for example because Git
-can't write a file, because a step takes longer than ten minutes, or because
-another program moved or locked the branch meanwhile, awman takes its changes
-back. The error gives the reason and says whether the files are as they were.
-Ignored files that the merge had replaced are not restored. awman does not
-overwrite a file that you changed in that moment. If the merge stopped while
-the files were being written, the error names each file that is not as it was,
-and the others are taken back. If it stopped later, one such file can keep
-awman from taking back any of them, and the error says so.
+If a merge can't be completed for another reason, for example because the disk is
+full, because a step takes longer than ten minutes, or because another program
+moved or locked the branch meanwhile, awman takes its changes back and the error
+gives the reason. Before it changes a file, awman keeps the old files and writes
+the new ones to a temporary directory. The disk with your temporary files needs
+space for that, and without it nothing is changed.
+
+If the error says that the files are as they were, that includes ignored files
+that the merge had replaced. A file that you changed in that moment stays as it
+is, and the error names it. The error also names files that are missing because
+they could not be put back, for example because there is a new file in place of
+their directory. All other files are taken back. If awman could not take back
+the index, the error says that the result of the merge is still there.
 
 If the merge failed, awman keeps the worktree and can ask whether to launch a
 merge-fix agent. `--on-merge-failure` or `worktree.mergeFix.onFailure` accepts
