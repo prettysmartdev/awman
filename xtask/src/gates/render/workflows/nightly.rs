@@ -242,9 +242,23 @@ const HEAD: &str = r####"  full:
     name: Coverage per layer (diagnostic)
     runs-on: @@RUNS_ON@@
     timeout-minutes: 45
+    services:
+      registry:
+        image: registry:2.8.3
+        ports:
+          - 5000:5000
     steps:
 @@CHECKOUT@@
 @@RUST@@
+      - name: Prepare hosted boundary resources and the exact shipping executable
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openssh-server
+          cargo xtask fixtures fetch --tier boundary
+          bash tools/msb-payloads/fetch.sh x86_64-unknown-linux-gnu
+          cargo build --locked --release -p awman-cli --bin awman --features builtin-runtime
+          echo "AWMAN_TEST_ARTIFACT=$PWD/target/release/awman" >> "$GITHUB_ENV"
+          echo "AWMAN_TEST_ARTIFACT_SHA256=$(shasum -a 256 target/release/awman | cut -d' ' -f1)" >> "$GITHUB_ENV"
       - name: Install tools
         run: |
           rustup component add llvm-tools-preview
@@ -252,6 +266,8 @@ const HEAD: &str = r####"  full:
           cargo xtask ci install-tool cargo-llvm-cov
           echo "$PWD/target/xtask-tools" >> "$GITHUB_PATH"
       - name: Measure
+        env:
+          AWMAN_TEST_HOST_RESOURCES: docker=unix:///var/run/docker.sock,local-registry=127.0.0.1:5000,git-transports,public-network,offline
         run: cargo xtask test coverage
       - name: Report per layer
         run: |
@@ -274,6 +290,7 @@ const HEAD: &str = r####"  full:
             lcov.info
             target/coverage-run.json
             target/coverage-junit.xml
+            target/coverage-records
           if-no-files-found: error
           retention-days: 30
 

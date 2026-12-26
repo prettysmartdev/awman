@@ -58,6 +58,8 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
 /// Missing native/artifact capabilities remain failures in the complete inventory.
 fn coverage(root: &Path) -> Result<ExitCode> {
     let isolation = isolation::Run::new()?;
+    let manifest = crate::manifest::load(root)?;
+    let records = coverage_records_dir(root)?;
     let mut command = Command::new("cargo");
     command.current_dir(root).args([
         "llvm-cov",
@@ -67,6 +69,7 @@ fn coverage(root: &Path) -> Result<ExitCode> {
         "--no-report",
     ]);
     isolation.apply(&mut command);
+    command.env(&manifest.test_env["evidence"], &records);
     let profiles = root.join("target/llvm-cov-target");
     std::fs::create_dir_all(&profiles)?;
     let profile = profiles.canonicalize()?.join("%m-%p.profraw");
@@ -94,6 +97,7 @@ fn coverage(root: &Path) -> Result<ExitCode> {
         "command": ["cargo", "llvm-cov", "nextest", "--workspace", "--locked", "--no-report"],
         "command_exit": status.code(),
         "profile_pattern": profile,
+        "records_dir": records,
         "isolation_error": swept.as_ref().err().map(|error| format!("{error:#}")),
         "junit_error": junit_error,
         "scope": "full workspace; unavailable capabilities remain nonpassing",
@@ -108,6 +112,18 @@ fn coverage(root: &Path) -> Result<ExitCode> {
         "coverage JUnit unavailable: {junit_error:?}"
     );
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
+/// Keep each invocation's failure records outside the private run root, which
+/// isolation removes. Separate directories preserve concurrent/earlier evidence.
+fn coverage_records_dir(root: &Path) -> Result<PathBuf> {
+    let parent = root.join("target/coverage-records");
+    std::fs::create_dir_all(&parent)?;
+    Ok(tempfile::Builder::new()
+        .prefix("invocation-")
+        .tempdir_in(parent)?
+        .keep()
+        .canonicalize()?)
 }
 
 /// Command-line options shared by the subcommands.
@@ -1185,6 +1201,22 @@ fn artifact_input(o: &Options) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_invocations_retain_distinct_failure_records() {
+        let root = tempfile::tempdir().unwrap();
+        let first = coverage_records_dir(root.path()).unwrap();
+        std::fs::create_dir(first.join("records")).unwrap();
+        std::fs::write(first.join("records/failure.json"), b"first failure").unwrap();
+        let second = coverage_records_dir(root.path()).unwrap();
+        assert!(first.is_absolute() && second.is_absolute());
+        assert_ne!(first, second);
+        assert!(std::fs::read_dir(&second).unwrap().next().is_none());
+        assert_eq!(
+            std::fs::read(first.join("records/failure.json")).unwrap(),
+            b"first failure"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

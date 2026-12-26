@@ -50,6 +50,14 @@ capability and either gets it or the run is `blocked`.
 `artifact` need a named host resource or a release executable and run on the
 matching CI platform (see [cicd.md](cicd.md)).
 
+The scheduled coverage job prepares the hosted Linux Docker engine, loopback
+registry and SSH transport, grants public-network and enforced-offline tests,
+and supplies a digest-verified release-profile builtin executable built from
+that run's source. These grants do not provide Apple Containers or a native
+hypervisor. The full workspace remains selected and unavailable native
+capabilities remain nonpassing; a hosted coverage result cannot substitute for
+an approved native host.
+
 ## Capabilities
 
 The capability ids are defined in `ci/gates.toml` (`[capabilities.*]`) and
@@ -668,3 +676,9 @@ checkout assertions remain meaningful; product libraries and tests stay
 instrumented. Missing native hosts, exact artifacts or fixture grants remain
 blocked failures. Hosted coverage cannot substitute for an approved native
 Apple Containers host.
+
+Each coverage invocation retains its failure records and captured supervised
+process output in a distinct directory under `target/coverage-records`, named
+by `records_dir` in `coverage-run.json`. The hosted artifact keeps these alongside
+fresh JUnit even when coverage fails. Records from concurrent or earlier local
+invocations are preserved separately; they do not satisfy the current invocation.
