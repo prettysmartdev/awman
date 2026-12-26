@@ -31,6 +31,13 @@ fn key() -> SnapshotKey {
 }
 
 /// A clone with one pushed commit, and the bare repository it came from.
+/// `metadata_dir()` is canonical, so on Windows it carries the verbatim `\\?\`
+/// prefix, which Git for Windows does not accept as a `--git-dir`.
+fn git_dir(dir: &Path) -> String {
+    let text = dir.to_str().unwrap();
+    text.strip_prefix(r"\\?\").unwrap_or(text).to_owned()
+}
+
 struct World<'a> {
     sandbox: &'a TestSandbox,
     repo: Repo<'a>,
@@ -173,7 +180,7 @@ impl<'a> World<'a> {
 
     /// The paths in the tree of a commit that only the private directory has.
     fn files(&self, git: &RemotePushGit, commit: &str) -> Vec<String> {
-        let dir = git.metadata_dir().to_str().unwrap();
+        let dir = &git_dir(git.metadata_dir());
         self.repo
             .git(&["--git-dir", dir, "ls-tree", "-r", "--name-only", commit])
             .lines()
@@ -306,7 +313,7 @@ fn index_flags_directory_swaps_and_conflicts_do_not_hide_what_is_on_disk() {
         world.files(&git, &commit),
         [".gitignore", "a.txt", "b.txt", "dir", "file/x"]
     );
-    let dir = git.metadata_dir().to_str().unwrap();
+    let dir = &git_dir(git.metadata_dir());
     let show = |path: &str| repo.git(&["--git-dir", dir, "show", &format!("{commit}:{path}")]);
     assert_eq!(show("a.txt"), "hidden change");
     assert!(show("b.txt").contains("<<<<<<<"));
@@ -422,7 +429,7 @@ fn a_directory_swapped_for_a_link_never_brings_in_a_host_file() {
         let taken = world.take(&mut git, 1);
         assert!(clone.join("d").is_symlink(), "the swap happened");
         assert_eq!(world.files(&git, taken.id.commit()), expected);
-        let dir = git.metadata_dir().to_str().unwrap();
+        let dir = &git_dir(git.metadata_dir());
         let objects = ["cat-file", "--batch-all-objects", "--batch"];
         let objects = world
             .repo
