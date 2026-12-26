@@ -51,7 +51,7 @@ fn handle() -> AgentHandle {
         id: NAME.into(),
         name: NAME.into(),
         image_tag: "fixture".into(),
-        started_at: chrono::Utc::now(),
+        started_at: awman_time::Utc::now(),
     }
 }
 

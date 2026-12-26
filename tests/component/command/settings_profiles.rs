@@ -617,7 +617,7 @@ async fn a_resource_that_vanishes_after_its_listing_does_not_fail_the_close() {
             id: "another-agent".into(),
             name: "another-agent".into(),
             image_tag: "test".into(),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         });
         r.vanished = true;
     }

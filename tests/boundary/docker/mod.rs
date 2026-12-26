@@ -644,7 +644,7 @@ async fn cancelling_or_killing_an_agent_stops_and_removes_its_container() {
         id: format!("{name}-ordinary"),
         name: format!("{name}-ordinary"),
         image_tag: image.clone(),
-        started_at: chrono::Utc::now(),
+        started_at: awman_time::Utc::now(),
     };
     unreachable
         .stop(&handle)
