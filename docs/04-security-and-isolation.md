@@ -142,6 +142,17 @@ An aborted run is never deleted automatically. If the merge fails, the worktree 
 
 A `checkout_create_branch` setup step is skipped with a warning in a worktree run, since the run already has its own branch.
 
+### Submodules and nested repositories
+
+When awman checks a checkout on your machine for changes, it does not run Git inside submodules or other Git repositories in it, because Git would then use settings stored in that inner repository. So:
+
+- **Status and changed files.** A submodule is listed when it is at another commit. Uncommitted edits inside it are not listed, in the TUI, in prompts or in command results. An untracked repository is listed as one directory.
+- **"Not checked" notice.** Where a clean checkout matters (before a worktree is created, merged, fast-forwarded or published, and when a kept checkout is reported), awman warns for each submodule with files on disk and each untracked repository: `<path>: awman did not check inside this submodule/nested repository`. Look there yourself with `git -C <path> status`.
+- **Worktrees are kept.** awman does not remove a worktree that holds one, also when you choose discard or cleanup after a merge. It names the path and the `git worktree remove --force` command to use when you need nothing in it. `awman clean` likewise keeps an ended API session whose clone holds one. (`--on-existing-worktree recreate` still deletes the worktree.)
+- **No automatic stash.** `git stash` always looks inside submodules, so awman does not stash a merge target that holds one: the merge stops, the worktree is kept, and you stash or commit the changes yourself.
+
+An empty submodule directory, as in a new worktree, does not count.
+
 ### Session worktrees
 
 `chat` and `exec prompt` can also run in a worktree with `--branch`, `--pr` or `--worktree <name|path>` (see [Agent Sessions](03-agent-sessions.md#--branch---pr-and---worktree)). The agent's changes land in a linked worktree of your repository under `~/.awman/worktrees/`, not in your checkout. Unlike a workflow worktree, awman keeps it afterwards: there is no merge or discard prompt, and you remove it yourself with `git worktree remove`.

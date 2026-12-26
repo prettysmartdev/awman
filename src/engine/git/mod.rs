@@ -21,6 +21,8 @@ pub mod frontend;
 mod host_command;
 pub mod lease_transport;
 mod live_commit;
+mod merge_config;
+mod nested;
 mod orphans;
 mod protected_layout;
 pub mod pull_request;
@@ -38,6 +40,9 @@ pub use checkout_allocation::{
 };
 pub use frontend::{GitCommand, GitFrontend};
 use live_commit::{Commit, CommitResult, LogSink};
+use merge_config::NO_AUTOSTASH;
+pub use nested::NestedRepositories;
+use nested::IGNORE_NESTED_EDITS;
 pub use protected_layout::plan_layout;
 pub use session_worktree::{FetchLocalOutcome, WorktreeChanges, WorktreeEntry, WorktreeUpdate};
 pub use teardown::{DirectoryOutcome, TeardownMode, WorktreeTeardown};
@@ -466,6 +471,7 @@ impl GitEngine {
     }
 
     /// Returns whether the worktree at `path` has zero uncommitted changes.
+    /// Edits inside a submodule do not count; see [`Self::nested_repositories`].
     pub fn is_clean(&self, path: &Path) -> Result<bool, EngineError> {
         Ok(self.uncommitted_files(path)?.is_empty())
     }
@@ -558,10 +564,11 @@ impl GitEngine {
         Ok(hash.finalize().to_vec())
     }
 
-    /// `git status --porcelain` lines (one per uncommitted file).
+    /// `git status --porcelain` lines (one per uncommitted file). A submodule
+    /// is listed when it is at another commit, not for edits inside it.
     pub fn uncommitted_files(&self, path: &Path) -> Result<Vec<String>, EngineError> {
         let output = host_command::observation_command(&self.env, path)?
-            .args(["status", "--porcelain"])
+            .args(["status", "--porcelain", IGNORE_NESTED_EDITS])
             .current_dir(path)
             .output()
             .map_err(|e| EngineError::Git(format!("invoke `git status --porcelain`: {e}")))?;
@@ -593,6 +600,7 @@ impl GitEngine {
             "--porcelain=v1",
             "-z",
             "--untracked-files=all",
+            IGNORE_NESTED_EDITS,
             "--",
         ];
         args.extend(paths.iter().map(String::as_str));
@@ -620,7 +628,11 @@ impl GitEngine {
     /// status entry as Added with zero counts, matching the sidebar's former
     /// behavior exactly.
     pub fn diff_summary(&self, root: &Path) -> Result<GitDiffSummary, EngineError> {
-        let porcelain_out = run_git_summary(&self.env, &["status", "--porcelain"], root)?;
+        let porcelain_out = run_git_summary(
+            &self.env,
+            &["status", "--porcelain", IGNORE_NESTED_EDITS],
+            root,
+        )?;
         let porcelain = parse_porcelain_status(&porcelain_out);
 
         // Empty output means detached HEAD; surface it as None so callers can
@@ -632,17 +644,19 @@ impl GitEngine {
 
         // numstat fails when there are no commits (no HEAD). Fall back to an
         // empty list + "no commits" flag so we still render the file set.
-        let (numstat, has_commits) =
-            match run_git_diff_summary(&self.env, &["diff", "--numstat", "HEAD"], root) {
-                Ok(out) => (parse_numstat(&out), true),
-                Err(numstat_error) => {
-                    if run_git_summary(&self.env, &["rev-parse", "--verify", "HEAD"], root).is_ok()
-                    {
-                        return Err(numstat_error);
-                    }
-                    (Vec::new(), false)
+        let (numstat, has_commits) = match run_git_diff_summary(
+            &self.env,
+            &["diff", IGNORE_NESTED_EDITS, "--numstat", "HEAD"],
+            root,
+        ) {
+            Ok(out) => (parse_numstat(&out), true),
+            Err(numstat_error) => {
+                if run_git_summary(&self.env, &["rev-parse", "--verify", "HEAD"], root).is_ok() {
+                    return Err(numstat_error);
                 }
-            };
+                (Vec::new(), false)
+            }
+        };
 
         // No-commits fallback: treat every file as Added with 0 line counts.
         if !has_commits {
@@ -880,7 +894,8 @@ impl GitEngine {
         branch: &str,
         worktree_path: &Path,
     ) -> Result<(), EngineError> {
-        let args = ["merge", "--squash", branch];
+        self.require_merge_without_signature_check(git_root)?;
+        let args = ["merge", NO_AUTOSTASH, "--squash", branch];
         let output = host_command::command(&self.env, git_root)?
             .args(args)
             .current_dir(git_root)
@@ -1648,7 +1663,12 @@ impl GitEngine {
         path: &Path,
         sink: &mut dyn GitFrontend,
     ) -> Result<Vec<String>, EngineError> {
-        let output = run_git_logged_observation(&self.env, &["status", "--porcelain"], path, sink)?;
+        let output = run_git_logged_observation(
+            &self.env,
+            &["status", "--porcelain", IGNORE_NESTED_EDITS],
+            path,
+            sink,
+        )?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(EngineError::Git(format!(
@@ -1685,13 +1705,23 @@ impl GitEngine {
     /// `git stash push --include-untracked -m <message>` at `git_root`.
     ///
     /// A non-zero exit is `EngineError::Git` with git's stderr; the caller
-    /// treats it as an abort of the merge.
+    /// treats it as an abort of the merge. So is a submodule or another
+    /// repository in the work tree: `git stash` always looks inside those and
+    /// has no option against it.
     pub fn stash_push_logged(
         &self,
         git_root: &Path,
         message: &str,
         sink: &mut dyn GitFrontend,
     ) -> Result<(), EngineError> {
+        let nested = self.nested_repositories(git_root)?;
+        if !nested.is_empty() {
+            return Err(EngineError::Git(format!(
+                "nothing was stashed: `git stash` also looks inside submodules and nested repositories, which awman does not do ({}). Stash or commit the changes in {} yourself, then merge again",
+                nested.summary(),
+                git_root.display()
+            )));
+        }
         let output = run_git_logged(
             &self.env,
             &["stash", "push", "--include-untracked", "-m", message],
@@ -1832,9 +1862,10 @@ impl GitEngine {
         squash: bool,
         sink: &mut dyn GitFrontend,
     ) -> Result<(), EngineError> {
+        self.require_merge_without_signature_check(git_root)?;
         if !squash {
             let message = format!("Merge {branch}");
-            let args = ["merge", "-m", &message, branch];
+            let args = ["merge", NO_AUTOSTASH, "-m", &message, branch];
             let output = run_git_logged(&self.env, &args, git_root, sink)?;
             if !output.status.success() {
                 return Err(merge_failed(
@@ -1847,7 +1878,7 @@ impl GitEngine {
             }
             return Ok(());
         }
-        let args = ["merge", "--squash", branch];
+        let args = ["merge", NO_AUTOSTASH, "--squash", branch];
         let output = run_git_logged(&self.env, &args, git_root, sink)?;
         if !output.status.success() {
             return Err(merge_failed(
@@ -1973,7 +2004,13 @@ impl GitEngine {
         // locks are disabled.
         let output = run_git_logged_observation(
             &self.env,
-            &["diff-files", "--name-only", "--diff-filter=U", "-z"],
+            &[
+                "diff-files",
+                IGNORE_NESTED_EDITS,
+                "--name-only",
+                "--diff-filter=U",
+                "-z",
+            ],
             git_root,
             sink,
         )?;
@@ -2391,7 +2428,11 @@ impl GitEngine {
             )));
         }
         let target = format!("refs/remotes/origin/{merge_ref}");
-        let args = with_overrides(identity, &["merge", "--no-ff", "--no-edit", &target]);
+        self.require_merge_without_signature_check(repo)?;
+        let args = with_overrides(
+            identity,
+            &["merge", NO_AUTOSTASH, "--no-ff", "--no-edit", &target],
+        );
         let output = run_git_logged(&self.env, &args, repo, sink)?;
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);

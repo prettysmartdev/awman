@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
+use super::nested::IGNORE_NESTED_EDITS;
 use super::session_worktree::{failed, git_observe_ok, observe};
 use super::{host_command, GitEngine};
 use crate::engine::error::EngineError;
@@ -108,7 +109,7 @@ impl GitEngine {
         if !matches!(refreshed.status.code(), Some(0 | 1)) {
             return Err(failed(&["update-index", "--refresh"], &refreshed));
         }
-        let changed = ok(&["diff-files", "--name-only", "-z"])?;
+        let changed = ok(&["diff-files", IGNORE_NESTED_EDITS, "--name-only", "-z"])?;
         if let Some(path) = records(&changed).next() {
             return Ok(Some(format!("{path} has uncommitted changes")));
         }
@@ -130,10 +131,14 @@ impl GitEngine {
                 "--porcelain",
                 "--untracked-files=normal",
                 "--ignored",
+                IGNORE_NESTED_EDITS,
             ],
         )?;
         if !status.is_empty() {
             return Ok(Some("it has uncommitted or untracked files".into()));
+        }
+        if let Some(notice) = self.nested_repositories(clone)?.notices().first() {
+            return Ok(Some(notice.clone()));
         }
         let remotes = self.remote_names(clone)?;
         if remotes.is_empty() {

@@ -28,6 +28,7 @@ mod image_prep;
 mod issue;
 mod leftovers;
 mod live_commits;
+mod nested_repositories;
 mod network;
 mod oci;
 mod oci_doubles;

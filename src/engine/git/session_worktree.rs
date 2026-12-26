@@ -19,6 +19,8 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Output, Stdio};
 
+use super::merge_config::NO_AUTOSTASH;
+use super::nested::IGNORE_NESTED_EDITS;
 use super::{canonical_or_given, host_command, path_from_git_bytes, GitEngine};
 use crate::data::checkout_paths::WorktreePaths;
 use crate::engine::error::EngineError;
@@ -53,6 +55,7 @@ pub enum WorktreeUpdate {
     /// HEAD already equals the fetched commit.
     Unchanged,
     /// Clean and strictly behind: fast-forwarded with `merge --ff-only`.
+    /// Submodules are not looked into; see [`GitEngine::nested_repositories`].
     FastForwarded,
     /// Uncommitted or untracked changes; nothing was touched.
     Dirty,
@@ -69,6 +72,8 @@ pub struct WorktreeChanges {
     pub dirty: bool,
     /// HEAD is not at the creation commit, or another branch is checked out.
     pub head_moved: bool,
+    /// It holds submodules or other repositories, which are not looked into.
+    pub nested: bool,
 }
 
 /// Run hardened host git in `cwd` with a null stdin and captured output.
@@ -579,7 +584,12 @@ impl GitEngine {
         let status = git_ok(
             self.env(),
             worktree,
-            &["status", "--porcelain", "--untracked-files=normal"],
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                IGNORE_NESTED_EDITS,
+            ],
         )?;
         if !status.is_empty() {
             return Ok(WorktreeUpdate::Dirty);
@@ -590,10 +600,17 @@ impl GitEngine {
             return Ok(WorktreeUpdate::Unchanged);
         }
         if self.is_ancestor(worktree, &head, &target)? {
+            self.require_merge_without_signature_check(worktree)?;
             git_ok(
                 self.env(),
                 worktree,
-                &["merge", "--ff-only", "--no-edit", target.as_str()],
+                &[
+                    "merge",
+                    NO_AUTOSTASH,
+                    "--ff-only",
+                    "--no-edit",
+                    target.as_str(),
+                ],
             )?;
             return Ok(WorktreeUpdate::FastForwarded);
         }
@@ -791,7 +808,12 @@ impl GitEngine {
         let status = git_observe_ok(
             self.env(),
             worktree,
-            &["status", "--porcelain", "--untracked-files=normal"],
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                IGNORE_NESTED_EDITS,
+            ],
         )?;
         let head = self.resolve_commit(worktree, "HEAD")?;
         let symbolic = run_git(self.env(), worktree, &["symbolic-ref", "--quiet", "HEAD"])?;
@@ -800,6 +822,7 @@ impl GitEngine {
         Ok(WorktreeChanges {
             dirty: !status.is_empty(),
             head_moved: !on_branch || created_at != Some(head.as_str()),
+            nested: !self.nested_repositories(worktree)?.is_empty(),
         })
     }
 

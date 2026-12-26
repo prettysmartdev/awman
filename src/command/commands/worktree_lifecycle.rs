@@ -15,7 +15,10 @@ use crate::command::project::worktree_guard::{CreatedWorktree, PrelaunchWorktree
 use crate::data::config::worktree::{OnDirtyMergeTarget, OnMergeFailure};
 use crate::data::merge_fix_prompt::has_conflict_markers;
 use crate::data::message::{MessageLevel, UserMessage, UserMessageSink};
-use crate::data::project::worktree_guard::{PrelaunchWorktree, WorktreeAdoptions, WorktreeOrigin};
+use crate::data::project::worktree_guard::{
+    PrelaunchWorktree, WorktreeAdoptions, WorktreeCleanupResult, WorktreeOrigin,
+    WorktreeRetainReason,
+};
 use crate::engine::error::{EngineError, MergeFailedDetail};
 use crate::engine::git::{squash_commit_message, GitEngine, GitFrontend, TeardownMode};
 
@@ -735,6 +738,9 @@ impl WorktreeLifecycle {
                 PreWorktreeDecision::Abort => return Err(CommandError::Aborted),
             }
         }
+        self.git_engine
+            .nested_repositories(&self.git_root)?
+            .report(frontend);
         self.source_status_resolved = true;
         Ok(())
     }
@@ -751,6 +757,9 @@ impl WorktreeLifecycle {
         let files = self
             .git_engine
             .uncommitted_files_logged(&self.git_root, frontend)?;
+        self.git_engine
+            .nested_repositories(&self.git_root)?
+            .report(frontend);
         if files.is_empty() {
             return Ok(());
         }
@@ -856,6 +865,9 @@ impl WorktreeLifecycle {
                             .commit_all_logged(&self.worktree_path, &msg, frontend)?;
                     }
                 }
+                self.git_engine
+                    .nested_repositories(&self.worktree_path)?
+                    .report(frontend);
                 let squash = match mode {
                     WorktreeMergeMode::LeaveBranch => {
                         frontend.report_worktree_kept(&self.worktree_path, &self.branch);
@@ -864,6 +876,14 @@ impl WorktreeLifecycle {
                     WorktreeMergeMode::Squash => true,
                     WorktreeMergeMode::Merge => false,
                 };
+                // Before the merge target's own changes are committed or stashed.
+                if let Err(error) = self
+                    .git_engine
+                    .require_merge_without_signature_check(&self.git_root)
+                {
+                    frontend.report_worktree_kept(&self.worktree_path, &self.branch);
+                    return Err(error.into());
+                }
                 self.prepare_merge_target(frontend, policy)?;
                 match self.git_engine.merge_branch_logged(
                     &self.git_root,
@@ -895,6 +915,9 @@ impl WorktreeLifecycle {
                 }
             }
             PostWorkflowWorktreeAction::Discard => {
+                if self.keep_unchecked_worktree(frontend) {
+                    return Ok(FinalizeOutcome::Done);
+                }
                 self.discard_worktree(frontend)?;
                 *self.finalization.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some("discarded branch and worktree".into());
@@ -914,12 +937,42 @@ impl WorktreeLifecycle {
     ) -> Result<(), CommandError> {
         *self.finalization.lock().unwrap_or_else(|e| e.into_inner()) =
             Some("merged into the primary checkout".into());
+        if self.keep_unchecked_worktree(frontend) {
+            return Ok(());
+        }
         if frontend.confirm_worktree_cleanup(&self.branch, &self.worktree_path)? {
             self.discard_worktree(frontend)?;
         } else {
             frontend.report_worktree_kept(&self.worktree_path, &self.branch);
         }
         Ok(())
+    }
+
+    /// Keep a worktree that holds submodules or nested repositories: awman
+    /// does not look inside them, so removing it could lose work that nothing
+    /// reported. Returns whether it was kept; the frontend has been told.
+    fn keep_unchecked_worktree(&self, frontend: &mut dyn WorktreeLifecycleFrontend) -> bool {
+        if !self.worktree_path.exists() {
+            return false;
+        }
+        let unchecked = match self.git_engine.nested_repositories(&self.worktree_path) {
+            Ok(nested) if nested.is_empty() => return false,
+            Ok(nested) => {
+                nested.report(frontend);
+                "it holds submodules or nested repositories that were not checked".to_string()
+            }
+            Err(error) => format!("it could not be checked for nested repositories: {error}"),
+        };
+        frontend.write_message(UserMessage {
+            level: MessageLevel::Warning,
+            text: format!(
+                "worktree kept at {}: {unchecked}. When nothing in it is needed, remove it with `git worktree remove --force {}`",
+                self.worktree_path.display(),
+                self.worktree_path.display()
+            ),
+        });
+        frontend.report_worktree_kept(&self.worktree_path, &self.branch);
+        true
     }
 
     /// Remove the worktree and delete its branch, as the user chose.
@@ -1935,6 +1988,11 @@ impl ProjectWorktreeSet {
                 ),
             });
         }
+        if !entry.lifecycle.source_status_resolved {
+            self.git
+                .nested_repositories(&entry.original_root)?
+                .report(sink);
+        }
         let mut lifecycle = entry.lifecycle.clone();
         let allocation = lifecycle.allocate(sink)?;
         let branch_created = lifecycle.created.as_ref().is_some_and(|c| c.branch_created);
@@ -1962,6 +2020,18 @@ impl ProjectWorktreeSet {
                 });
                 Err(error)
             }
+        }
+    }
+
+    /// Name the repositories inside a kept checkout: its reported state says
+    /// nothing about them.
+    fn report_nested(
+        &self,
+        checkout: &crate::data::project::RepoCheckout,
+        sink: &mut dyn GitFrontend,
+    ) {
+        if let Ok(nested) = self.git.nested_repositories(&checkout.run_checkout) {
+            nested.report(sink);
         }
     }
 
@@ -2032,11 +2102,20 @@ impl ProjectWorktreeSet {
         for checkout in checkouts {
             if report.entries.iter().any(|entry| {
                 entry.path == checkout.run_checkout
-                    && entry.result
-                        == crate::data::project::worktree_guard::WorktreeCleanupResult::Removed
+                    && entry.result == WorktreeCleanupResult::Removed
             }) {
                 outcome.removed.push(checkout.binding);
             } else if checkout.run_checkout.exists() {
+                // Cleanup named them already if they are why it was kept.
+                if !report.entries.iter().any(|entry| {
+                    entry.path == checkout.run_checkout
+                        && entry.result
+                            == WorktreeCleanupResult::Retained {
+                                reason: WorktreeRetainReason::NotChecked,
+                            }
+                }) {
+                    self.report_nested(checkout, sink);
+                }
                 let (dirty, ahead) = self.inspect(checkout, sink);
                 outcome.retained.push(RetainedCheckout {
                     slug: self
@@ -2088,6 +2167,7 @@ impl ProjectWorktreeSet {
                 if !checkout.run_checkout.exists() {
                     return None;
                 }
+                self.report_nested(checkout, sink);
                 let (dirty, ahead) = self.inspect(checkout, sink);
                 Some(RetainedCheckout {
                     slug: entry.slug.clone(),
@@ -2146,6 +2226,7 @@ impl ProjectWorktreeSet {
             if !checkout.run_checkout.exists() {
                 continue;
             }
+            self.report_nested(checkout, sink);
             let (dirty, ahead) = self.inspect(checkout, sink);
             retained.push(RetainedCheckout {
                 slug: self

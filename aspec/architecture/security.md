@@ -1216,6 +1216,11 @@ filtered by name.
 - **Nested repositories and submodules** inside the workspace are the
   agent's writable data; only the selected repository's registry and
   linkage are protected.
+  Host `status` and worktree `diff` use `--ignore-submodules=dirty`, so Git
+  starts nothing inside them; callers that need a clean tree report what was
+  not checked and keep such a worktree. Host `stash` is refused when one is
+  present, and host merges are refused when the Git configuration asks for a
+  signature check.
 - **Unqualified combinations.** The guarantee is claimed only for a
   runtime, host platform and filesystem with passing registered
   real-runtime evidence, including the guest's inability to unmount or

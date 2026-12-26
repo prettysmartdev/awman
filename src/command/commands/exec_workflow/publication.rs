@@ -199,6 +199,10 @@ pub(crate) fn build(
     if !engines.git_engine.is_clean(&repo.host_path)? {
         return Err(denial(PublicationDenial::DirtyCheckout));
     }
+    let nested = engines.git_engine.nested_repositories(&repo.host_path)?;
+    if !nested.is_empty() {
+        nested.report(&mut **factory.frontend.lock().unwrap());
+    }
     let branch = engines
         .git_engine
         .try_current_branch(&repo.host_path)?

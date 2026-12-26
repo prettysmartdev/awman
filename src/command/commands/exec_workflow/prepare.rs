@@ -2406,6 +2406,9 @@ fn report_cancelled_checkouts(
             .map(|checkout| checkout.branch.clone())
             .or_else(|| git.current_branch(&repo.host_path))
             .unwrap_or_else(|| "detached HEAD".into());
+        if let Ok(nested) = git.nested_repositories(&repo.host_path) {
+            nested.report(&mut **frontend.lock().unwrap());
+        }
         let state = match git.is_clean(&repo.host_path) {
             Ok(true) => "no uncommitted changes",
             Ok(false) => "uncommitted changes",

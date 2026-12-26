@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use super::nested::IGNORE_NESTED_EDITS;
 use super::{host_command, GitEngine};
 use crate::data::fs::api_db::{ChangedFile, ChangedFileStatus, GitResult, CHANGED_FILES_CAP};
 use crate::engine::error::EngineError;
@@ -76,7 +77,7 @@ impl GitEngine {
     }
 
     /// Compare the initial commit with the final working tree, including dirty
-    /// and untracked files. NUL-delimited output preserves tabs, newlines and
+    /// and untracked files, but not edits inside a submodule. NUL-delimited output preserves tabs, newlines and
     /// rename paths without interpreting git's quoted presentation format.
     pub fn command_result(
         &self,
@@ -105,7 +106,12 @@ impl GitEngine {
         )?;
         // --no-optional-locks/GIT_OPTIONAL_LOCKS=0 prevents status's optional
         // index refresh. Status also handles unborn branches and staged edits.
-        result.dirty = !read(self.env(), root, &["status", "--porcelain", "-z"])?.is_empty();
+        result.dirty = !read(
+            self.env(),
+            root,
+            &["status", "--porcelain", "-z", IGNORE_NESTED_EDITS],
+        )?
+        .is_empty();
         // An unborn branch still has staged/tracked changes. Compute the
         // empty tree id without modifying the index or object database.
         let empty_tree = if base.is_none() {
@@ -121,6 +127,7 @@ impl GitEngine {
                     "diff",
                     "--no-ext-diff",
                     "--no-textconv",
+                    IGNORE_NESTED_EDITS,
                     "--numstat",
                     "-z",
                     "-M",
@@ -135,6 +142,7 @@ impl GitEngine {
                     "diff",
                     "--no-ext-diff",
                     "--no-textconv",
+                    IGNORE_NESTED_EDITS,
                     "--name-status",
                     "-z",
                     "-M",

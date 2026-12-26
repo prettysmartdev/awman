@@ -188,3 +188,245 @@ fn a_discard_that_leaves_the_directory_is_an_error_and_keeps_the_record() {
     assert!(frontend.discarded.is_empty());
     assert_eq!(checkout.left(), (false, true, false, true));
 }
+
+/// Answers every question of a finished run and records what it was told.
+struct Answering {
+    action: PostWorkflowWorktreeAction,
+    target: DirtyMergeTargetDecision,
+    warnings: Vec<String>,
+    errors: Vec<String>,
+    kept: usize,
+    discarded: usize,
+    cleanup_asked: usize,
+}
+
+impl Answering {
+    fn new(action: PostWorkflowWorktreeAction) -> Self {
+        Self {
+            action,
+            target: DirtyMergeTargetDecision::Stash,
+            warnings: vec![],
+            errors: vec![],
+            kept: 0,
+            discarded: 0,
+            cleanup_asked: 0,
+        }
+    }
+
+    fn warned(&self, start: &str) -> bool {
+        self.warnings.iter().any(|text| text.starts_with(start))
+    }
+}
+
+impl UserMessageSink for Answering {
+    fn write_message(&mut self, message: UserMessage) {
+        match message.level {
+            MessageLevel::Warning => self.warnings.push(message.text),
+            MessageLevel::Error => self.errors.push(message.text),
+            _ => {}
+        }
+    }
+    fn replay_queued(&mut self) {}
+}
+impl GitFrontend for Answering {}
+impl WorktreeLifecycleFrontend for Answering {
+    fn ask_pre_worktree_uncommitted_files(
+        &mut self,
+        _: &Path,
+        _: &[String],
+        _: &str,
+    ) -> Result<PreWorktreeDecision, CommandError> {
+        unreachable!()
+    }
+    fn ask_existing_worktree(
+        &mut self,
+        _: &Path,
+        _: &str,
+    ) -> Result<ExistingWorktreeDecision, CommandError> {
+        unreachable!()
+    }
+    fn report_worktree_created(&mut self, _: &Path, _: &str) {}
+    fn ask_post_workflow_action(
+        &mut self,
+        _: &PostWorkflowWorktreePrompt,
+    ) -> Result<PostWorkflowWorktreeAction, CommandError> {
+        Ok(self.action)
+    }
+    fn ask_worktree_commit_before_merge(
+        &mut self,
+        _: &str,
+        _: &[String],
+        _: &str,
+    ) -> Result<Option<String>, CommandError> {
+        Ok(None)
+    }
+    fn ask_merge_mode(&mut self, _: &str) -> Result<WorktreeMergeMode, CommandError> {
+        Ok(WorktreeMergeMode::Merge)
+    }
+    fn ask_dirty_merge_target(
+        &mut self,
+        _: &str,
+        _: &[String],
+        _: &str,
+    ) -> Result<DirtyMergeTargetDecision, CommandError> {
+        Ok(self.target.clone())
+    }
+    fn ask_launch_merge_fix_agent(&mut self, _: &MergeFailure) -> Result<bool, CommandError> {
+        Ok(false)
+    }
+    fn confirm_worktree_cleanup(&mut self, _: &str, _: &Path) -> Result<bool, CommandError> {
+        self.cleanup_asked += 1;
+        Ok(true)
+    }
+    fn report_merge_conflict(&mut self, _: &str, _: &Path, _: &Path) {}
+    fn report_worktree_discarded(&mut self, _: &str) {
+        self.discarded += 1;
+    }
+    fn report_worktree_kept(&mut self, _: &Path, _: &str) {
+        self.kept += 1;
+    }
+}
+
+impl Checkout {
+    fn finish(&self, frontend: &mut Answering) -> Result<FinalizeOutcome, CommandError> {
+        WorktreeLifecycle::from_allocation(self.git.clone(), &self.allocation)?.finalize(
+            frontend,
+            false,
+            FinalizePolicy::default(),
+        )
+    }
+
+    /// Commit `b` on the worktree's branch.
+    fn commit(&self) {
+        std::fs::write(self.allocation.worktree_path.join("b"), "b").unwrap();
+        self.git
+            .commit_all_logged(
+                &self.allocation.worktree_path,
+                "work",
+                &mut Discarding::default(),
+            )
+            .unwrap();
+    }
+}
+
+const KEPT: (bool, bool, bool, bool) = (true, true, true, true);
+
+/// A repository whose submodule directory is populated in its worktree only.
+fn with_submodule(s: &TestSandbox) -> (awman_test_support::fixtures::Repo<'_>, Checkout) {
+    let repo = RepoBuilder::new(s, "app").file("a", "a").init();
+    let sub = RepoBuilder::at(s, repo.path().join("sub"))
+        .file("f", "f")
+        .init();
+    repo.commit("record sub");
+    std::fs::remove_dir_all(sub.path()).unwrap();
+    std::fs::create_dir(sub.path()).unwrap();
+    let checkout = Checkout::new(s, repo.path());
+    checkout.commit();
+    // As `git submodule update --init` leaves it: the same content, date and
+    // author give the recorded commit, so the worktree is clean.
+    RepoBuilder::at(s, checkout.allocation.worktree_path.join("sub"))
+        .file("f", "f")
+        .init();
+    (repo, checkout)
+}
+
+#[test]
+fn a_worktree_with_a_populated_submodule_is_kept() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::commands::worktree_lifecycle::tests::a_worktree_with_a_populated_submodule_is_kept",
+    ));
+    let (repo, checkout) = with_submodule(&s);
+    for action in [
+        PostWorkflowWorktreeAction::Discard,
+        PostWorkflowWorktreeAction::Merge,
+    ] {
+        let mut frontend = Answering::new(action);
+        assert_eq!(
+            checkout.finish(&mut frontend).unwrap(),
+            FinalizeOutcome::Done
+        );
+        assert_eq!(checkout.left(), KEPT, "{action:?}");
+        assert_eq!((frontend.kept, frontend.discarded), (1, 0), "{action:?}");
+        assert_eq!(frontend.cleanup_asked, 0, "{action:?}");
+        assert!(
+            frontend.warned("sub: awman did not check inside"),
+            "{action:?}: {:?}",
+            frontend.warnings
+        );
+        assert!(frontend.warned("worktree kept at "), "{action:?}");
+    }
+    assert!(repo.path().join("b").exists(), "the merge itself was done");
+}
+
+#[test]
+fn a_merged_worktree_without_nested_repositories_is_removed_without_warnings() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::commands::worktree_lifecycle::tests::a_merged_worktree_without_nested_repositories_is_removed_without_warnings",
+    ));
+    let repo = RepoBuilder::new(&s, "app").file("a", "a").init();
+    let checkout = Checkout::new(&s, repo.path());
+    checkout.commit();
+    repo.write("a", "local");
+
+    let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+    checkout.finish(&mut frontend).unwrap();
+
+    assert_eq!(checkout.left(), (false, false, false, false));
+    assert_eq!((frontend.cleanup_asked, frontend.discarded), (1, 1));
+    assert!(frontend.warnings.is_empty(), "{:?}", frontend.warnings);
+    assert!(repo.path().join("b").exists());
+    assert_ne!(repo.git(&["stash", "list"]), "");
+}
+
+#[test]
+fn a_merge_target_with_a_nested_repository_is_not_stashed() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::commands::worktree_lifecycle::tests::a_merge_target_with_a_nested_repository_is_not_stashed",
+    ));
+    let repo = RepoBuilder::new(&s, "app").file("a", "a").init();
+    let checkout = Checkout::new(&s, repo.path());
+    checkout.commit();
+    RepoBuilder::at(&s, repo.path().join("sub"))
+        .file("f", "f")
+        .init();
+    repo.write("a", "local");
+
+    let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+    let error = checkout.finish(&mut frontend).unwrap_err();
+
+    assert!(
+        matches!(error, CommandError::MergeTargetDirty { .. }),
+        "{error}"
+    );
+    assert!(
+        frontend.errors[0].contains("yourself, then merge again"),
+        "{:?}",
+        frontend.errors
+    );
+    assert!(frontend.warned("sub: awman did not check inside"));
+    assert_eq!((checkout.left(), frontend.kept), (KEPT, 1));
+    assert_eq!(repo.git(&["stash", "list"]), "");
+    assert_eq!(std::fs::read(repo.path().join("a")).unwrap(), b"local");
+    assert!(!repo.path().join("b").exists());
+}
+
+#[test]
+fn a_merge_that_asks_for_a_signature_check_changes_nothing() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::commands::worktree_lifecycle::tests::a_merge_that_asks_for_a_signature_check_changes_nothing",
+    ));
+    let repo = RepoBuilder::new(&s, "app").file("a", "a").init();
+    let checkout = Checkout::new(&s, repo.path());
+    checkout.commit();
+    repo.git(&["config", "merge.verifySignatures", "true"]);
+    repo.write("a", "local");
+
+    let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+    let error = checkout.finish(&mut frontend).unwrap_err().to_string();
+
+    assert!(error.contains("merge.verifySignatures"), "{error}");
+    assert_eq!((checkout.left(), frontend.kept), (KEPT, 1));
+    assert_eq!(repo.git(&["stash", "list"]), "", "not stashed for nothing");
+    assert_eq!(std::fs::read(repo.path().join("a")).unwrap(), b"local");
+    assert!(!repo.path().join("b").exists());
+}

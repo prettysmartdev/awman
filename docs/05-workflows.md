@@ -1218,9 +1218,20 @@ what to do with a dirty target using `--on-dirty-merge-target` or
   host uses its own default (API: `fail`).
 - `commit` commits all target changes before the merge.
 - `stash` stashes tracked and untracked changes, then merges. awman reports the
-  created `stash@{0}`; it does not automatically pop the stash.
+  created `stash@{0}`; it does not automatically pop the stash. A target that
+  holds a checked-out submodule or another Git repository is not stashed: awman
+  keeps the worktree and asks you to stash or commit the changes yourself (see
+  [Submodules and nested repositories](04-security-and-isolation.md#submodules-and-nested-repositories)).
 - `fail` keeps the worktree and aborts the merge-back with a dirty-target
   error.
+
+awman does not merge when your Git configuration asks for signature checks
+(`merge.verifySignatures`, or `--verify-signatures` in
+`branch.<name>.mergeOptions`), because Git would run the signature program on
+your machine. It stops with an error before it changes the target; merge the
+kept branch yourself. The same applies when awman fast-forwards a reused
+worktree or merges `merge_refs` into a session's branch. `merge.autoStash` has
+no effect on awman's merges.
 
 If Git reports that the merge failed, awman keeps the worktree and can ask
 whether to launch a merge-fix agent. `--on-merge-failure` or
@@ -1508,7 +1519,9 @@ failed secondary publication is reported for that repository with a warning,
 and does not fail the run or stop the primary's automatic merge or publishing.
 If a branch was pushed and a later step for the same repository fails, the
 summary still says the branch was published, and work added to a checkout after
-its publication (new commits or uncommitted changes) is reported as such.
+its publication (new commits or uncommitted changes) is reported as such. Uncommitted edits
+inside a submodule do not stop a publication; awman warns that it did not check
+there.
 
 Secondary publication is never added to automatic publishing: primary push,
 pull-request and CI repair behavior cannot publish a secondary repository on
@@ -1535,7 +1548,7 @@ With `--worktree` (or the worktree implied by `--yolo`, `--auto` or `--dynamic`)
 - Before creating worktrees, awman checks every bound repository, including the primary. For each repository with tracked or untracked changes, choose **Commit first**, **Use last commit**, or **Abort**. Each prompt names the repository. Use last commit leaves its changes in the source checkout; abort stops before worktree creation. Existing resumed worktrees keep their own contents.
 - The primary repository's worktree behaves as described under [Worktrees](#worktrees), including the questions and [merge-back](#worktree-merge-back).
 - Every repository is suggested the same branch and worktree folder name, and the project's name is not part of it. Two projects that share a repository, or two runs with the same suggestion, never share a worktree: a name already taken gets the next free numeric suffix in **every** repository, so the names stay in step. You can review and edit the name for each repository in the single [names editor](#branch-and-worktree-names). Automatic cleanup never deletes a branch that already existed before the run, even when its unused worktree is removed.
-- Every bound repository gets its own worktree for the run, even when a step's `repos` list omits that repository. Each worktree starts from that repository's last commit, so uncommitted files in the original checkout are not copied into it. Repository-specific teardown actions operate on the selected repository's worktree; ordinary automatic final merge and publication still apply only to the primary. Awman removes an unused, unchanged secondary worktree, and keeps one that has changes, commits, or a safety reason that prevents removal. A kept checkout is reported for manual review with its repository, path, branch and whether it has uncommitted changes or new commits; the final status also calls out retained secondary checkouts. Use the [explicit secondary publication](#explicitly-publishing-a-secondary-repository) request when the workflow should push or open a pull request for one. A published checkout is also retained and its location is reported.
+- Every bound repository gets its own worktree for the run, even when a step's `repos` list omits that repository. Each worktree starts from that repository's last commit, so uncommitted files in the original checkout are not copied into it. Repository-specific teardown actions operate on the selected repository's worktree; ordinary automatic final merge and publication still apply only to the primary. Awman removes an unused, unchanged secondary worktree, and keeps one that has changes, commits, a checked-out submodule or nested repository, or a safety reason that prevents removal. A kept checkout is reported for manual review with its repository, path, branch and whether it has uncommitted changes or new commits; the final status also calls out retained secondary checkouts. Use the [explicit secondary publication](#explicitly-publishing-a-secondary-repository) request when the workflow should push or open a pull request for one. A published checkout is also retained and its location is reported.
 - Resuming reuses the worktrees, provided each is still on the run's branch; a worktree switched to another branch stops the resume (`project_worktree_branch_mismatch`). A fresh run never takes over a name that is in use: awman suggests a free one instead, and an existing branch is never reused, reset or overwritten. To continue earlier work, resume that run.
 - Only one invocation at a time can use a run's worktrees. A second `exec workflow` for the same run while the first is still running stops before preparing anything (`workflow_run_in_progress`). The claim ends with the process, so a crashed run never blocks a later resume.
 - Recreating (`--on-existing-worktree recreate` or the Recreate answer) discards the run's existing worktrees and branches in **every bound repository**, including their uncommitted changes and branch commits, then starts fresh from each source repository's `HEAD`. awman checks all existing worktrees before deleting any; a locked worktree, one that no longer belongs to its repository, or one that has switched branches blocks the operation (`project_worktree_recreate_blocked`). Missing secondary worktrees are created normally. Explicit `--on-existing-worktree recreate` also handles remaining secondary worktrees when the primary was already removed.

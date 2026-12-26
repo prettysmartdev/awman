@@ -1618,7 +1618,8 @@ fields are omitted when they do not apply:
 Git details apply to commands that execute in a checkout. They are omitted for
 queued cancellations and an existing-worktree preflight refusal. Changed files
 include uncommitted and untracked edits, are capped at 500 entries, and set
-`changed_files_truncated` when entries are omitted. Binary files have null line
+`changed_files_truncated` when entries are omitted. A submodule is included, and
+counts as dirty, when it is at another commit, not for edits inside it. Binary files have null line
 counts. If diff collection fails, `changed_files_error` explains why the list
 is unavailable while known branch, head and dirty facts remain available.
 A step that succeeds on retry is removed from `failed_steps`.
