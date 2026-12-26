@@ -1950,7 +1950,7 @@ async fn handle_release_snapshots(
     };
     match worker_snapshots::release(&state, request, body.git_auth.0).await {
         Ok(released) => Json(released).into_response(),
-        Err(error) => ApiError::from_command_error(&error).into_response(),
+        Err(error) => admission_error(error, ""),
     }
 }
 

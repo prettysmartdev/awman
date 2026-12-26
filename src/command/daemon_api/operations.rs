@@ -344,6 +344,8 @@ impl Operation {
                 | Self::WorkerSessionsCreate
                 | Self::WorkerCommandsCreate
                 | Self::WorkerRunsCreate
+                // Reaches a caller-named remote, so it is gated like a session.
+                | Self::WorkerSnapshotsRelease
                 | Self::WorkerQueueClaim
                 | Self::SquadTasksCreate
                 | Self::SquadRunsCreate

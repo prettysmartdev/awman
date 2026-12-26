@@ -428,6 +428,7 @@ pub fn validate_repo_url(
     git_auth: bool,
 ) -> Result<(), CommandError> {
     use crate::data::git_transport::SafeRemote;
+    use crate::engine::git::transport::{CredentialSource, HostGitTransport};
     if repo_url.trim().is_empty() {
         return Err(CommandError::SessionRepoUrlEmpty);
     }
@@ -448,6 +449,12 @@ pub fn validate_repo_url(
             url: repo_url.into(),
         });
     }
+    // `git@host` without a path is a local directory to Git.
+    HostGitTransport::user(CredentialSource::Ambient)
+        .check_url(repo_url)
+        .map_err(|_| CommandError::SessionRepoUrlInvalidScheme {
+            url: repo_url.into(),
+        })?;
     if git_auth {
         crate::command::session_git_transport::git_auth_scope(repo_url)?;
     }

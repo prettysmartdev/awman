@@ -94,6 +94,7 @@ fn fixture_with_setup(
         workdir_roots: Vec::new(),
         started_at: std::time::Instant::now(),
         setup_stopping: Default::default(),
+        snapshot_releases: Default::default(),
         task_handles: Default::default(),
         engines,
         sessions,

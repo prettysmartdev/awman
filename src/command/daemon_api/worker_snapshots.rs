@@ -1,11 +1,13 @@
 //! Clean-up of workspace snapshots from any machine, without a session:
 //! `POST /v1/worker/snapshots/release`.
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Deserializer, Serialize};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use super::worker::WorkerApi;
+use crate::command::commands::api_server::admission::AdmissionError;
 use crate::command::dispatch::ephemeral_secrets::SessionGitCredential;
 use crate::command::error::CommandError;
 use crate::command::session_create::{validate_repo_url, DEFAULT_REPO_URL_SCHEMES};
@@ -18,6 +20,7 @@ use crate::data::workspace_snapshot::{
     SnapshotId, SnapshotIdError, SnapshotKey, SnapshotMethodName,
 };
 use crate::engine::error::EngineError;
+use crate::engine::git::push_retry::PUSH_FIRST_ATTEMPT_TIMEOUT;
 use crate::engine::git::snapshot::{GitRefs, SnapshotMethod};
 use crate::engine::git::transport::TransportGuard;
 
@@ -51,12 +54,69 @@ pub struct SnapshotsReleased {
     pub removed: Vec<String>,
 }
 
-/// Remove the key's snapshots up to `epoch` that are older than `keep`, or all
-/// of them without one. `git_auth` serves this request only.
+/// Each running release holds a thread and a Git process.
+const MAX_RUNNING_RELEASES: usize = 4;
+
+/// The running releases of one daemon.
+pub struct SnapshotReleases {
+    stop: RwLock<CancellationToken>,
+    slots: Arc<Semaphore>,
+}
+
+impl Default for SnapshotReleases {
+    fn default() -> Self {
+        Self {
+            stop: RwLock::default(),
+            slots: Arc::new(Semaphore::new(MAX_RUNNING_RELEASES)),
+        }
+    }
+}
+
+impl SnapshotReleases {
+    /// Accept releases again when the worker feature starts.
+    pub fn start(&self) {
+        *self.stop.write().expect("snapshot release lock") = CancellationToken::new();
+    }
+    /// End every release, and any that a request still begins.
+    pub fn stop(&self) {
+        self.stop.read().expect("snapshot release lock").cancel();
+    }
+    fn token(&self) -> CancellationToken {
+        let stop = self.stop.read().expect("snapshot release lock");
+        stop.child_token()
+    }
+}
+
+/// [`run`] under the same gate as session creation. A stopping worker ends it,
+/// and so does dropping this future, which is what a client disconnect does.
 pub async fn release(
     api: &WorkerApi,
     request: SnapshotRelease,
     git_auth: Option<Arc<GitAuthSpec>>,
+) -> Result<SnapshotsReleased, AdmissionError> {
+    if !api.push_enabled() {
+        return Err(AdmissionError::FeatureDisabled);
+    }
+    let cancel = api.snapshot_releases.token();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    run(api, request, git_auth, cancel.clone())
+        .await
+        .map_err(|error| {
+            if cancel.is_cancelled() {
+                AdmissionError::FeatureDisabled
+            } else {
+                AdmissionError::CommandAdmission(error)
+            }
+        })
+}
+
+/// Remove the key's snapshots up to `epoch` that are older than `keep`, or all
+/// of them without one. `git_auth` serves this request only.
+async fn run(
+    api: &WorkerApi,
+    request: SnapshotRelease,
+    git_auth: Option<Arc<GitAuthSpec>>,
+    cancel: CancellationToken,
 ) -> Result<SnapshotsReleased, CommandError> {
     let url = request.repo_url;
     validate_repo_url(&url, DEFAULT_REPO_URL_SCHEMES, git_auth.is_some())?;
@@ -99,13 +159,20 @@ pub async fn release(
         )?,
         url,
     };
+    let slot = Arc::clone(&api.snapshot_releases.slots)
+        .try_acquire_owned()
+        .map_err(|_| CommandError::SnapshotReleaseBusy)?;
+    let mut guard = TransportGuard::new(cancel);
+    guard.attempt_end = Some(std::time::Instant::now() + PUSH_FIRST_ATTEMPT_TIMEOUT);
+    // The slot and the credential ticket (in `method`) end with the Git work.
     let removed = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         method.remove_older(
             &key,
             request.epoch,
             keep.as_ref(),
             &mut RecordingMessageSink::new(),
-            &TransportGuard::new(CancellationToken::new()),
+            &guard,
         )
     })
     .await

@@ -3,12 +3,16 @@
 #![cfg(unix)]
 use super::session_git_auth::{assert_not_persisted, git_auth, sandbox, seed, start, TOKEN};
 use super::support::Api;
-use awman::command::daemon_api::keys;
+use awman::command::daemon_api::{keys, Operation};
+use awman::data::daemon_state::StopMode;
 use awman::data::workspace_snapshot::{SnapshotId, SnapshotKey};
 use awman_test_support::fakes::FakeGitHttp;
 use awman_test_support::fixtures::Repo;
-use awman_test_support::TestSandbox;
+use awman_test_support::{wait_for_async, TestSandbox};
 use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
 
 const RELEASE: &str = "/v1/worker/snapshots/release";
 const REMOTE: &str = "remotes/origin.git";
@@ -166,6 +170,11 @@ async fn a_refused_release_says_why_and_removes_nothing() {
             "session_repo_url_invalid_scheme",
         ),
         (
+            json!({"repo_url": "git@host"}),
+            400,
+            "session_repo_url_invalid_scheme",
+        ),
+        (
             json!({"repo_url": format!("https://alice:{wrong}@git.example/r.git")}),
             400,
             "session_ref_invalid",
@@ -218,4 +227,116 @@ async fn a_refused_release_says_why_and_removes_nothing() {
     for secret in [TOKEN, wrong] {
         assert_not_persisted(s.root(), secret);
     }
+}
+
+/// A remote that accepts connections and never answers, and a release of it.
+fn stalled(s: &TestSandbox) -> (TcpListener, Value) {
+    let listener = s.ports().tcp_listener();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/r.git", listener.local_addr().unwrap());
+    let body = json!({"repo_url": url, "key": "thread-42", "epoch": 1, "keep": null});
+    (TcpListener::from_std(listener).unwrap(), body)
+}
+
+/// Git holds the connection until it ends: nothing else closes it.
+async fn git_ended(mut connection: TcpStream) {
+    let mut request = Vec::new();
+    let read = connection.read_to_end(&mut request);
+    // A killed process may reset the connection instead of closing it.
+    let _ = tokio::time::timeout(Duration::from_secs(20), read)
+        .await
+        .expect("Git still runs");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_is_refused_whenever_session_creation_is() {
+    let s = sandbox("daemon::snapshot_release::release_is_refused_whenever_session_creation_is");
+    let (remote, body) = stalled(&s);
+    let server = Api::with_config(
+        &s,
+        json!({"daemon":{"features":{"worker":{"enabled":true,"push":{"enabled":false}}},
+            "network":{"listeners":{"component":{"features":["engine","worker"]}}}}}),
+    )
+    .await;
+    let key = api_key(&s, &server);
+    let session = json!({"session_type": "remote", "repo_url": body["repo_url"]});
+    let created = server
+        .request(
+            "POST",
+            "/v1/worker/sessions",
+            Some(&key),
+            None,
+            Some(session),
+        )
+        .await;
+    let released = server
+        .request("POST", RELEASE, Some(&key), None, Some(body))
+        .await;
+    assert_eq!(
+        (released.0, &released.1["code"]),
+        (503, &json!("feature_disabled"))
+    );
+    assert_eq!(released, created);
+    // Draining and degraded workers refuse the operations in this same set.
+    assert!(Operation::WorkerSnapshotsRelease.creates());
+    let remote = remote.into_std().unwrap();
+    assert_eq!(
+        remote.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "Git reached the remote"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_disconnect_ends_git_and_frees_its_slot() {
+    let s = sandbox("daemon::snapshot_release::a_client_disconnect_ends_git_and_frees_its_slot");
+    let (remote, body) = stalled(&s);
+    let server = start(&s).await;
+    let key = api_key(&s, &server);
+    let post = || server.request("POST", RELEASE, Some(&key), None, Some(body.clone()));
+    let running = futures_util::future::join_all([post(), post(), post(), post()]);
+    let accept = async {
+        let mut connections = Vec::new();
+        for _ in 0..4 {
+            connections.push(remote.accept().await.unwrap().0);
+        }
+        let (code, answer) = post().await;
+        assert_eq!((code, &answer["code"]), (409, &json!("worker_busy")));
+        connections
+    };
+    // The clients disconnect when `select!` drops their requests.
+    let connections = tokio::select! {
+        answers = running => panic!("answered without a remote: {answers:?}"),
+        connections = accept => connections,
+    };
+    for connection in connections {
+        git_ended(connection).await;
+    }
+    drop(remote);
+    wait_for_async("a free slot", Duration::from_secs(20), || async {
+        let (code, answer) = post().await;
+        (answer["code"] != "worker_busy").then(|| assert_eq!(code, 502, "{answer}"))
+    })
+    .await;
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_the_daemon_ends_git() {
+    let s = sandbox("daemon::snapshot_release::stopping_the_daemon_ends_git");
+    let (remote, body) = stalled(&s);
+    let server = start(&s).await;
+    let key = api_key(&s, &server);
+    let ((code, answer), ()) = tokio::join!(
+        server.request("POST", RELEASE, Some(&key), None, Some(body)),
+        async {
+            let connection = remote.accept().await.unwrap().0;
+            // What the first interrupt does; it waits for running jobs only.
+            server.api.runtime.shutdown(StopMode::Drain).await;
+            git_ended(connection).await;
+        }
+    );
+    assert_eq!((code, &answer["code"]), (503, &json!("feature_disabled")));
+    server.shutdown().await;
 }

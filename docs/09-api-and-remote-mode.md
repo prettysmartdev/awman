@@ -1370,6 +1370,12 @@ list is then empty.
 { "removed": ["git-refs.1.…"] }
 ```
 
+The route follows the same switch as creating a session: while worker push is
+disabled, or the worker is draining or recovering, it is refused with the same
+`503` answer. A release takes at most two minutes, and ends early when the
+client disconnects or the daemon stops. Some of the snapshots may then already
+be gone, so repeat the request.
+
 If the request fails before the remote is changed, nothing is removed:
 
 | `code` | HTTP status | Meaning |
@@ -1377,8 +1383,9 @@ If the request fails before the remote is changed, nothing is removed:
 | `snapshot_invalid` | 400 | `keep` is not a snapshot ID or belongs to another key, or `key` is empty |
 | `snapshot_method_unavailable` | 409 | This awman does not have the method that made `keep`; `details.method` names it |
 | `snapshot_not_found` | 409 | `keep` is not stored in this repository |
+| `worker_busy` | 409 | Four releases are already running; try again later |
 | `git_auth_failed` | 422 | The Git credentials were refused or unavailable |
-| `push_unreachable` | 502 | The remote could not be reached. The removal may still have happened if the connection was lost during it, so repeat the request |
+| `push_unreachable` | 502 | The remote could not be reached or did not answer in time. The removal may still have happened if the connection was lost during it, so repeat the request |
 | `push_failed` | 502 | The remote refused the operation. If it refused only some of the refs, the others are gone; repeat the request to finish |
 
 When the space comes back is up to the Git server. Many servers keep data that

@@ -559,6 +559,9 @@ pub enum CommandError {
     #[error("workspace snapshot '{id}' is not stored in this repository")]
     SnapshotNotFound { id: String },
 
+    #[error("too many snapshot releases are running; try again later")]
+    SnapshotReleaseBusy,
+
     /// The remote couldn't be reached or refused a snapshot operation.
     #[error("{message}")]
     SnapshotRemoteFailed { code: &'static str, message: String },
@@ -1057,6 +1060,7 @@ impl CommandError {
         CommandError::GitAuthFailed { .. }
         | CommandError::SnapshotMethodUnavailable { .. }
         | CommandError::SnapshotNotFound { .. }
+        | CommandError::SnapshotReleaseBusy
         | CommandError::SnapshotRemoteFailed { .. }
         | CommandError::CredentialsLost
         | CommandError::CommandSecretsLost => 1,
@@ -1192,6 +1196,7 @@ impl CommandError {
                 // An unfamiliar remote code remains intact, but never claims a
                 // caller-error HTTP status just because its exit value is 2/4.
                 Self::Relayed(_) => 500,
+                Self::SnapshotReleaseBusy => 409,
                 Self::SnapshotRemoteFailed { .. } => 502,
                 _ => match self.exit_code() {
                     2 => 400,
@@ -1381,6 +1386,7 @@ impl CommandError {
             | CommandError::SnapshotInvalid { .. }
             | CommandError::SnapshotMethodUnavailable { .. }
             | CommandError::SnapshotNotFound { .. }
+            | CommandError::SnapshotReleaseBusy
             | CommandError::RemoteSessionMissing
             | CommandError::WorkItemNotFound { .. }
             | CommandError::SpecTemplateMissing { .. }
@@ -1629,6 +1635,7 @@ impl CommandError {
             CommandError::SnapshotInvalid { .. } => "snapshot_invalid",
             CommandError::SnapshotMethodUnavailable { .. } => "snapshot_method_unavailable",
             CommandError::SnapshotNotFound { .. } => "snapshot_not_found",
+            CommandError::SnapshotReleaseBusy => "worker_busy",
             CommandError::SnapshotRemoteFailed { code, .. } => code,
             CommandError::CommandSecretsLost => "secrets_lost",
 

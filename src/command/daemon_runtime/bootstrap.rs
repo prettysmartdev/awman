@@ -151,6 +151,7 @@ impl DaemonRuntime {
             workdir_roots: recovered.workdir_roots.clone(),
             started_at: core.started_at(),
             setup_stopping: std::sync::atomic::AtomicBool::new(false),
+            snapshot_releases: Default::default(),
             task_handles: tokio::sync::Mutex::new(Vec::new()),
             engines: engines.clone(),
             sessions: recovered.sessions.clone(),
