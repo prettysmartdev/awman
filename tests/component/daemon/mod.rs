@@ -16,6 +16,7 @@ mod local_security;
 
 mod contexts;
 
+mod cancel_cleanup;
 pub(crate) mod lease_exec;
 mod workflow_context;
 
