@@ -216,6 +216,39 @@ impl SnapshotMethod for GitRefs {
 }
 
 impl GitRefs {
+    /// The commit that the branch has on the remote now, brought into `target`'s
+    /// private objects. `None` if the remote doesn't have the branch.
+    pub fn fetch_branch(
+        &self,
+        branch: &str,
+        target: &RemotePushGit,
+        guard: &TransportGuard,
+    ) -> Result<Option<String>> {
+        let sink = &mut RecordingMessageSink::new();
+        let name = format!("refs/heads/{branch}");
+        let refs = self.engine.ls_remote_matching(
+            &self.url,
+            &["--refs"],
+            &[&name],
+            &self.transport,
+            sink,
+            guard,
+        )??;
+        if !refs.contains_key(&name) {
+            return Ok(None);
+        }
+        let args = [
+            "fetch",
+            "--progress",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "origin",
+            &name,
+        ];
+        target.run_transport(&args, sink, guard)?;
+        target.resolve_object("FETCH_HEAD", guard)
+    }
+
     /// Remove the refs of `key` that note an earlier push than `noted` does. A
     /// snapshot's commit is never in the history of a pushed one.
     pub fn remove_earlier_pushes(
@@ -508,6 +541,11 @@ impl RemotePushGit {
     /// The commit of a branch that the clone fetched from its origin.
     pub fn fetched_branch(&self, branch: &str, guard: &TransportGuard) -> Result<Option<String>> {
         self.resolve_object(&format!("refs/remotes/origin/{branch}^{{commit}}"), guard)
+    }
+
+    /// `None` if the commit isn't here.
+    pub fn resolve_commit(&self, commit: &str, guard: &TransportGuard) -> Result<Option<String>> {
+        self.resolve_object(&format!("{commit}^{{commit}}"), guard)
     }
 
     /// `false` also if `commit` isn't here.

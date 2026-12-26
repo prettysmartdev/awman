@@ -1525,3 +1525,136 @@ async fn a_refused_snapshot_keeps_the_objects_of_the_one_before() {
     drop(session);
     world.finish().await;
 }
+
+/// A caller that needs no old snapshot starts without one, maybe with the epoch
+/// that it had before. What an earlier session left must not look newer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_is_newer_than_what_an_earlier_session_of_its_key_left() {
+    let world = World::start(
+        "daemon::session_snapshots::a_snapshot_is_newer_than_what_an_earlier_session_of_its_key_left",
+    )
+    .await;
+    let earlier = world.ready(json!({"push": true})).await;
+    earlier.write("a", "turn 1");
+    earlier.take(1, true).await;
+    earlier.write("a", "turn 2");
+    earlier.command().await;
+    earlier.close().await;
+    assert_eq!(world.noted()[0].number(), 2);
+
+    let session = world.ready(json!({"push": true})).await;
+    session.write("new.txt", "turn 3");
+    let id = session.take(1, true).await;
+    assert_eq!(id.parse::<SnapshotId>().unwrap().number(), 3);
+    let next = world.from(&id).await;
+    assert_eq!(
+        (next.read("a"), next.read("new.txt")),
+        (Some("turn 2".into()), Some("turn 3".into()))
+    );
+
+    // A fork has numbers of its own, which go on as well.
+    let fork = json!({"branch": "fork", "snapshots": {"key": "thread-42", "from": id}});
+    let other = world
+        .ready(json!({"branch": "other", "snapshots": {"key": "other"}}))
+        .await;
+    other.write("o", "o");
+    let from = other.take(1, true).await;
+    let mut fork = fork;
+    fork["snapshots"]["from"] = json!(from);
+    let fork = world.ready(fork).await;
+    fork.write("new.txt", "forked");
+    let id = fork.take(1, true).await;
+    assert_eq!(id.parse::<SnapshotId>().unwrap().number(), 4);
+    drop((earlier, session, next, other, fork));
+    world.finish().await;
+}
+
+/// The owner on another machine is gone, and its daemon still pushes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_that_ends_while_a_session_starts_is_not_missed() {
+    let world = World::start(
+        "daemon::session_snapshots::a_push_that_ends_while_a_session_starts_is_not_missed",
+    )
+    .await;
+    let session = world.ready(json!({"push": true})).await;
+    session.take(1, true).await;
+    session.write("a", "turn 1");
+    session.command().await;
+    session.write("a", "turn 2");
+    session.write("new.txt", "turn 2");
+    let id = session.take(1, true).await;
+
+    // The clone gets through, and the next fetch waits for the push.
+    let (pushed, fetches) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (go_on, seen) = (pushed.clone(), fetches.clone());
+    let http = FakeGitHttp::builder(&world.host.s, &world.host.s.root().join("remotes"))
+        .fault(move |request| {
+            let fetch = request.path.ends_with("/git-upload-pack");
+            if fetch && seen.fetch_add(1, Ordering::SeqCst) == 2 {
+                let end = std::time::Instant::now() + Duration::from_secs(30);
+                while !go_on.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            None
+        })
+        .start();
+    let next = world.ready(json!({"push": true, "repo_url": http.url("origin.git"),
+        "snapshots": {"key": "thread-42", "from": id}}));
+    let push = async {
+        wait_for_async("the clone is made", Duration::from_secs(20), || async {
+            (fetches.load(Ordering::SeqCst) > 2).then_some(())
+        })
+        .await;
+        session.write("a", "turn 3");
+        std::fs::remove_file(session.clone.join("new.txt")).unwrap();
+        session.command().await;
+        pushed.store(true, Ordering::SeqCst);
+    };
+    let (next, ()) = tokio::join!(next, push);
+    assert_eq!(
+        (next.head(), next.read("a"), next.read("new.txt")),
+        (world.branch(), Some("turn 3".into()), None)
+    );
+    // Its own push is no conflict.
+    next.write("a", "turn 4");
+    next.command().await;
+    assert_eq!(world.remote(&["show", "work/42:a"]), "turn 4");
+    drop((session, next));
+    drop(http);
+    world.finish().await;
+}
+
+/// A caller gives a snapshot up that isn't there, so nothing else may say so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_remote_that_is_away_does_not_make_a_snapshot_not_found() {
+    let world = World::start(
+        "daemon::session_snapshots::a_remote_that_is_away_does_not_make_a_snapshot_not_found",
+    )
+    .await;
+    let session = world.ready(json!({})).await;
+    session.write("new.txt", "new");
+    let id = session.take(1, true).await;
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let seen = fetches.clone();
+    let http = FakeGitHttp::builder(&world.host.s, &world.host.s.root().join("remotes"))
+        .fault(move |request| {
+            let fetch = request.path.ends_with("/git-upload-pack");
+            (fetch && seen.fetch_add(1, Ordering::SeqCst) >= 2)
+                .then_some(GitHttpFault::DropBeforeResponse)
+        })
+        .start();
+    let failed = world
+        .session(json!({"repo_url": http.url("origin.git"),
+            "snapshots": {"key": "thread-42", "from": id}}))
+        .await;
+    assert_eq!(failed["setup_status"], "failed", "{failed}");
+    assert_eq!(failed["setup_error"]["stage"], "snapshot");
+    assert_eq!(failed["setup_error"].get("code"), None, "{failed}");
+    drop(session);
+    drop(http);
+    world.finish().await;
+}

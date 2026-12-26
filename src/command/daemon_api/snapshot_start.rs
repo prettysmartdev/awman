@@ -38,7 +38,12 @@ enum Start {
 
 impl SnapshotStart {
     pub fn run(self, guard: &TransportGuard) -> Result<(), CommandError> {
-        let from = self.snapshots.from.as_deref().unwrap_or_default();
+        let own = SnapshotKey::new(&self.snapshots.key);
+        let sink = &mut RecordingMessageSink::new();
+        let Some(from) = self.snapshots.from.as_deref() else {
+            let known = self.method.list(&own, sink, guard)?;
+            return self.go_on_from(known);
+        };
         let from: SnapshotId = from
             .parse()
             .map_err(|_| CommandError::SnapshotNotFound { id: from.into() })?;
@@ -48,7 +53,6 @@ impl SnapshotStart {
             self.method.transport.clone(),
             guard.clone(),
         )?;
-        let sink = &mut RecordingMessageSink::new();
         self.method.fetch(&from, &git, sink, guard)?;
         let snapshot = git.read_snapshot(&from, guard)?;
         let known = self.method.list(from.key(), sink, guard)?;
@@ -58,11 +62,23 @@ impl SnapshotStart {
             Start::Files { tree, head } => git.put_into_clone(tree, head, guard)?,
             Start::Snapshot => git.put_into_clone(&snapshot.tree, &snapshot.head, guard)?,
         }
-        if *from.key() != SnapshotKey::new(&self.snapshots.key) {
+        if *from.key() != own {
             // Another line of work, which is only read.
-            return Ok(());
+            let known = self.method.list(&own, sink, guard)?;
+            return self.go_on_from(known);
         }
-        // The session's own numbers go on from the newest of each epoch.
+        self.go_on_from(known)?;
+        if matches!(start, Start::Snapshot) {
+            self.store
+                .insert_snapshot(&self.session, SnapshotKind::From, &snapshot)?;
+        }
+        Ok(())
+    }
+
+    /// The session's own numbers go on from the newest of each epoch, also
+    /// without a snapshot to start from: an earlier session of the key may have
+    /// left a ref, and a new snapshot must never look older than that.
+    fn go_on_from(&self, known: Vec<SnapshotId>) -> Result<(), CommandError> {
         let mut newest: BTreeMap<u64, SnapshotId> = BTreeMap::new();
         for id in known {
             let known = newest.entry(id.epoch()).or_insert_with(|| id.clone());
@@ -75,10 +91,6 @@ impl SnapshotStart {
             let seen = WorkspaceSnapshot { id, tree, head };
             self.store
                 .insert_snapshot(&self.session, SnapshotKind::Seen, &seen)?;
-        }
-        if matches!(start, Start::Snapshot) {
-            self.store
-                .insert_snapshot(&self.session, SnapshotKind::From, &snapshot)?;
         }
         Ok(())
     }
@@ -103,6 +115,21 @@ impl SnapshotStart {
             // The default branch is checked out as it is on the remote.
             None => Some(git.head_guarded(guard)?),
         };
+        // A push may have ended after the clone was made: its ref is in the list,
+        // and its commit isn't here.
+        let mut checked_out = true;
+        let mut tip = tip;
+        if let Some(branch) = &self.branch {
+            let mut missing = false;
+            for id in &newer {
+                missing |= git.resolve_commit(id.commit(), guard)?.is_none();
+            }
+            if missing {
+                let now = self.method.fetch_branch(branch, git, guard)?;
+                checked_out = now == tip;
+                tip = now;
+            }
+        }
         let Some(tip) = tip else {
             for id in newer {
                 let sink = &mut RecordingMessageSink::new();
@@ -118,7 +145,13 @@ impl SnapshotStart {
         for id in newer {
             // The commit of a snapshot is never in a branch.
             if git.is_ancestor(id.commit(), &tip, guard)? {
-                return Ok(Start::Tip);
+                return Ok(match checked_out {
+                    true => Start::Tip,
+                    false => Start::Files {
+                        tree: tip.clone(),
+                        head: tip,
+                    },
+                });
             }
         }
         if git.is_ancestor(&tip, &snapshot.head, guard)? {

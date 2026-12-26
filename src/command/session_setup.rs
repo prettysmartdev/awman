@@ -364,11 +364,10 @@ impl SessionSetup {
         let Some(snapshots) = self.plan.snapshots.clone() else {
             return Ok(());
         };
-        if snapshots.from.is_none() {
-            return Ok(());
+        if snapshots.from.is_some() {
+            let message = "Starting from the workspace snapshot...";
+            self.stage(presenter, "restoring_snapshot", message);
         }
-        let message = "Starting from the workspace snapshot...";
-        self.stage(presenter, "restoring_snapshot", message);
         let cancel = self.cancel.clone();
         let started = match self.session_transport() {
             Err(error) => Err(error),
@@ -395,7 +394,14 @@ impl SessionSetup {
         }
         if let Err(error) = started {
             tracing::error!(session_id = %self.session_id, %error, "Could not start from the snapshot");
-            let code = Some("snapshot_not_found");
+            // Only if it isn't there. A caller may give it up for that, and not
+            // for a remote that it can't reach at the moment.
+            let gone = matches!(
+                error,
+                CommandError::SnapshotNotFound { .. }
+                    | CommandError::Engine(EngineError::SnapshotNotFound { .. })
+            );
+            let code = gone.then_some("snapshot_not_found");
             self.fail_remote_coded(presenter, "snapshot", code, &error.to_string())
                 .await;
             return Err(());
