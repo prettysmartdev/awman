@@ -1227,10 +1227,10 @@ what to do with a dirty target using `--on-dirty-merge-target` or
 
 awman does not merge when your Git configuration asks for signature checks
 (`merge.verifySignatures`, or `--verify-signatures` in
-`branch.<name>.mergeOptions`), because Git would run the signature program on
-your machine. It stops with an error before it changes the target; merge the
-kept branch yourself. The same applies when awman fast-forwards a reused
-worktree or merges `merge_refs` into a session's branch.
+`branch.<name>.mergeOptions`), because awman does not check signatures. It
+stops with an error before it changes the target; merge the kept branch
+yourself. The same applies when awman fast-forwards a reused worktree or
+merges `merge_refs` into a session's branch.
 
 awman needs Git 2.38 or newer on the host to merge. With an older version, it
 names the version it found, changes nothing, and keeps the worktree; everything
@@ -1256,14 +1256,17 @@ fast-forward if possible, or else a merge commit `Merge <branch>`.
   committed have no effect on the merge.
 - A merge that would put a file in place of a submodule's directory stops if
   that directory is not empty. It also stops if a file would replace something
-  in another Git repository inside the target, or a directory that holds one,
-  also if an ignore rule covers it.
+  in another Git repository inside the target, or a directory that is or holds
+  one, also if an ignore rule covers it or if it is a bare repository. A bare
+  repository whose files the target has committed is replaced like other
+  files.
 
-If a merge would change a file that you edited or write over an untracked file,
-it stops, names the files, and changes nothing. If you marked a file with
-`--assume-unchanged` or `--skip-worktree` and edited it, Git's message names
-only that file. As with `git merge`, other files that an ignore rule covers can
-be replaced without a warning.
+awman asks Git first whether the merge can go ahead. If it would change a file
+that you edited or write over an untracked file, it stops, names the files,
+and changes nothing. If you marked a file with `--assume-unchanged` or
+`--skip-worktree` and edited it, Git's message names only that file. As with
+`git merge`, other files that an ignore rule covers can be replaced without a
+warning.
 
 When a submodule is removed or becomes a directory with files of its own, what
 was in its directory stays there.
@@ -1275,35 +1278,41 @@ resolve, for example when one side moved the files of a directory to several
 others and the other side added a file to it. Git's message then says what to
 decide, and the merge is finished in the same way. In a sparse checkout, a
 conflict in a file outside its area stops the merge before it changes anything
-if there is already a file in that place.
+if there is already a file in that place that differs from the committed one.
 
-If a merge can't be completed for another reason, for example because another
-program moved or locked the branch meanwhile, awman takes its changes back and
-says so. Ignored files that the merge had replaced are not restored. If you
-changed one of the merged files in that moment, awman leaves the files as they
-are and tells you.
+If a merge can't be completed for another reason, for example because Git
+can't write a file, because a step takes longer than ten minutes, or because
+another program moved or locked the branch meanwhile, awman takes its changes
+back. The error gives the reason and says whether the files are as they were.
+Ignored files that the merge had replaced are not restored. awman does not
+overwrite a file that you changed in that moment. If the merge stopped while
+the files were being written, the error names each file that is not as it was,
+and the others are taken back. If it stopped later, one such file can keep
+awman from taking back any of them, and the error says so.
 
-If the merge failed, awman keeps the worktree and can ask
-whether to launch a merge-fix agent. `--on-merge-failure` or
-`worktree.mergeFix.onFailure` accepts `ask`, `agent`, or `keep`. The agent works
-in the merge target, receives the failed command, output, and unmerged paths,
-and is asked to resolve and stage the conflicts without committing. awman then
-checks for conflict markers and unmerged paths, stages the affected paths, and
-completes the merge (including the required commit for squash mode). A path
-without conflict markers, such as a binary file or one that a side deleted, can't
-be checked this way: if it is still as the merge target had it, awman completes
-the merge and warns that the other side's change is not in the result. A
-submodule in a conflict is recorded at the commit that is checked out in it. If
-`HEAD` changed while the merge was in progress, awman does not complete it.
-If the merge had not started, awman checks the target for uncommitted changes
-again, as above, and then tries the merge once more. If
-verification fails or the agent cannot start, the worktree is kept. Git paths
-are handled literally; non-UTF-8 names require manual resolution and preserve
-the worktree. A
-successful merge uses the normal cleanup path. For a failed squash, awman
-requires a staged result and retains the non-conflicting staged changes.
-An empty result, discarded index, or agent-authored squash commit cannot
-establish completion safely, so awman keeps the worktree for manual review.
+If the merge failed, awman keeps the worktree and can ask whether to launch a
+merge-fix agent. `--on-merge-failure` or `worktree.mergeFix.onFailure` accepts
+`ask`, `agent`, or `keep`. The agent works in the merge target, receives the
+failed command, output, and unmerged paths, and is asked to resolve and stage
+the conflicts without committing. awman then checks for conflict markers and
+unmerged paths, stages the affected paths, and completes the merge (including
+the required commit for squash mode). A path without conflict markers, such as
+a binary file or one that a side deleted, can't be checked this way: if it is
+still as the merge target had it, awman completes the merge and warns that the
+other side's change is not in the result. After a squash, awman then keeps the
+worktree and its branch, because the squash commit does not refer to that
+change. awman also warns if a file that the merge target had deleted is in the
+result again with the other side's content. A submodule in a conflict is
+recorded at the commit that is checked out in it. If `HEAD` changed while the
+merge was in progress, awman does not complete it. If the merge had not
+started, awman checks the target for uncommitted changes again, as above, and
+then tries the merge once more. If verification fails or the agent cannot
+start, the worktree is kept. Git paths are handled literally; non-UTF-8 names
+require manual resolution and preserve the worktree. A successful merge uses
+the normal cleanup path. For a failed squash, awman requires a staged result
+and retains the non-conflicting staged changes. An empty result, discarded
+index, or agent-authored squash commit cannot establish completion safely, so
+awman keeps the worktree for manual review.
 
 When awman commits your changes, before a worktree is created or during the
 merge-back, it follows your ignore files, line-ending settings and commit

@@ -44,7 +44,8 @@ use file_list::nul_separated;
 pub use frontend::{GitCommand, GitFrontend};
 use host_command::PrivateIndex;
 use live_commit::{Commit, CommitResult, LogSink};
-use merge::{FastForward, Merge, Merged};
+use merge::{FastForward, Merge, Merged, Squashed};
+pub use merge::{StagedAs, UnmergedSides};
 pub use nested::NestedRepositories;
 use nested::IGNORE_NESTED_EDITS;
 pub use protected_layout::plan_layout;
@@ -74,7 +75,8 @@ fn run_git_logged(
 }
 
 /// Run a read-only Git query through the normal frontend path, with optional
-/// index refresh locks disabled. Intentional mutations keep using
+/// index refresh locks disabled. Used before and after a merge, where a large
+/// checkout may take its time. Intentional mutations keep using
 /// [`run_git_logged`] and therefore retain Git's normal locking behavior.
 fn run_git_logged_observation(
     snapshot: &crate::data::config::env::EnvSnapshot,
@@ -83,7 +85,7 @@ fn run_git_logged_observation(
     sink: &mut dyn GitFrontend,
 ) -> Result<std::process::Output, EngineError> {
     sink.command_started(&GitCommand::new(args));
-    let output = PrivateIndex::open(snapshot, cwd)?.output(args)?;
+    let output = PrivateIndex::open(snapshot, cwd)?.output_within(args, live_commit::TIMEOUT)?;
     log_git_output(&output, sink);
     Ok(output)
 }
@@ -1895,19 +1897,19 @@ impl GitEngine {
                 });
                 Ok(())
             }
-            Merged::Staged { tree } => {
-                self.commit_squash(&merge, &tree, git_root, branch, worktree_path, sink)
+            Merged::Staged(squashed) => {
+                self.commit_squash(&merge, &squashed, git_root, branch, worktree_path, sink)
             }
             Merged::Conflict { output, .. } => Err(failed(1, output, true)),
             Merged::Refused { exit_code, output } => Err(failed(exit_code, output, false)),
         }
     }
 
-    /// Commit what a squash merge staged: the files of `tree`.
+    /// Commit what a squash merge staged.
     fn commit_squash(
         &self,
         merge: &Merge<'_>,
-        tree: &str,
+        squashed: &Squashed,
         git_root: &Path,
         branch: &str,
         worktree_path: &Path,
@@ -1938,7 +1940,7 @@ impl GitEngine {
             // The files belong to the old commit: a commit of them on the new
             // one would undo what that has changed.
             Ok(CommitResult::HeadMoved) => {
-                Err(merge.undo_squash(tree, "HEAD changed meanwhile; retry"))
+                Err(merge.undo_squash(squashed, "HEAD changed meanwhile; retry"))
             }
             Err(error) => Err(failed(1, error.to_string())),
         }

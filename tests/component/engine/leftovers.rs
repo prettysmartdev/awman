@@ -309,8 +309,8 @@ fn other_nested_repositories_are_left_out_with_a_warning() {
     for name in ["was-file", "was-ignored"] {
         std::fs::remove_file(repo.path().join(name)).unwrap();
     }
-    let planted = marker.nested(&sandbox, "repo/planted");
-    marker.record(&repo, "planted", &planted);
+    let recorded = marker.nested(&sandbox, "repo/recorded");
+    marker.record(&repo, "recorded", &recorded);
     for name in ["untracked", "dir/deep", "was-file", "was-ignored"] {
         marker.nested(&sandbox, &format!("repo/{name}"));
     }
@@ -326,11 +326,11 @@ fn other_nested_repositories_are_left_out_with_a_warning() {
             "100644 b.txt",
             "160000 empty",
             "160000 files",
-            "160000 planted",
+            "160000 recorded",
         ]
     );
     for expected in [
-        "submodule planted: awman did not look inside it",
+        "submodule recorded: awman did not look inside it",
         "untracked/ is a Git repository of its own",
         "dir/deep/ is a Git repository of its own",
         "was-file is a Git repository of its own",
@@ -557,18 +557,16 @@ fn the_clones_own_configuration_starts_nothing() {
     sandbox.finish();
 }
 
-/// The script changes the clone at each moment that matters: after Git listed
-/// the paths, after awman read the files, and when Git converts its copies.
+/// The directory becomes a link during the commit.
 #[cfg(unix)]
 #[test]
-fn a_directory_swapped_for_a_link_never_brings_in_a_host_file() {
-    let sandbox =
-        sandbox("engine::leftovers::a_directory_swapped_for_a_link_never_brings_in_a_host_file");
+fn a_directory_that_becomes_a_link_is_not_followed() {
+    let sandbox = sandbox("engine::leftovers::a_directory_that_becomes_a_link_is_not_followed");
     let repo = base(&sandbox);
     let host = sandbox.root().join("host");
     std::fs::create_dir(&host).unwrap();
     for name in ["tracked", "untracked", ".gitattributes"] {
-        std::fs::write(host.join(name), "host secret").unwrap();
+        std::fs::write(host.join(name), "outside").unwrap();
     }
     repo.write("d/tracked", "agent").commit("d");
     repo.write("d/tracked", "agent 2")
@@ -606,7 +604,7 @@ fn a_directory_swapped_for_a_link_never_brings_in_a_host_file() {
         found.retain(|entry| entry != "120000 d");
         assert_eq!(found, expected, "{cases}");
         let objects = ["cat-file", "--batch-all-objects", "--batch"];
-        assert!(!repo.git(&objects).contains("host secret"));
+        assert!(!repo.git(&objects).contains("outside"));
         std::fs::remove_file(repo.path().join("d")).unwrap();
         std::fs::rename(&saved, repo.path().join("d")).unwrap();
         repo.git(&["reset", "-q", &base]);

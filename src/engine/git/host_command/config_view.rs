@@ -1,8 +1,7 @@
 //! A repository view for read-only queries whose configuration awman writes.
 //!
-//! Overriding drivers by name needs two processes, one that reads the names
-//! and one that uses them, and an agent may change the file in between. A
-//! query through this view never opens the repository's configuration: Git
+//! All queries of one operation see the same settings, whatever happens to the
+//! repository's file meanwhile. A query through this view never opens the repository's configuration: Git
 //! reads a private file that holds only settings which describe the
 //! repository. Objects, refs, HEAD and the index stay the live ones.
 use super::super::transport::TransportGuard;

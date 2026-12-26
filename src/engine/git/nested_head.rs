@@ -1,7 +1,7 @@
 //! Which commit a nested repository has checked out, without running Git.
 //!
-//! Git would read the nested repository's own configuration, which an agent
-//! can write. So awman reads the few plain files that say it: never through a
+//! Git would read the nested repository's own configuration.
+//! So awman reads the few plain files that say it: never through a
 //! link, with a limit on each size, and only in the work tree or below
 //! `modules/` in the outer repository's Git directory, where Git keeps the
 //! repositories of submodules. Any other layout counts as unreadable.

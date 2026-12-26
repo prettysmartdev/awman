@@ -879,7 +879,7 @@ fn a_merge_runs_nothing_inside_a_nested_repository() {
         assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"local\n", "{kind}");
         assert_eq!(std::fs::read(dir.join("nest/f")).unwrap(), b"bbbb");
 
-        // Control: plain Git does run the filter here.
+        // Control: the filter works with plain Git.
         w.forget();
         w.top.git(&["status", "--porcelain"]);
         assert!(w.filter_ran(), "{kind}");
@@ -1589,6 +1589,11 @@ fn a_merge_that_fails_halfway_leaves_the_checkout_as_it_was() {
             false => mergeable(&repo),
         }
         repo.write("dir/a", "local\n");
+        // From an earlier merge, and replaced before the failure.
+        let earlier = if squash { "SQUASH_MSG" } else { "MERGE_MODE" };
+        if obstacle == "MERGE_MSG/" {
+            std::fs::write(repo.path().join(".git").join(earlier), "earlier\n").unwrap();
+        }
         let before = state(&sandbox, repo.path());
         let blocked = repo.path().join(".git").join(obstacle);
         match obstacle.ends_with('/') {
@@ -1647,7 +1652,7 @@ fn files_with_conflict_markers_are_never_staged_as_resolved() {
         let engine = engine_with_git(
             &sandbox,
             &format!(
-                "*\" read-tree \"*) git \"$@\" || exit; unset GIT_INDEX_FILE; \
+                "*\" read-tree -m -u \"*) git \"$@\" || exit; unset GIT_INDEX_FILE; \
                  {{ ls '{dir}/.git/index.lock'; grep -c '<<<' '{dir}/f'; \
                  git -C '{dir}' ls-files --stage; }} > '{}' 2>&1; exit 0;;",
                 seen.display()
@@ -1682,11 +1687,12 @@ fn a_branch_that_moves_during_a_merge_keeps_its_new_commit() {
             }
             let args = ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "newer"];
             let newer = repo.git(&args);
+            std::fs::write(repo.path().join(".git/SQUASH_MSG"), "earlier\n").unwrap();
             let mut before = state(&sandbox, repo.path());
             let engine = engine_with_git(
                 &sandbox,
                 &format!(
-                    "*\" read-tree \"*) git \"$@\" || exit; \
+                    "*\" read-tree -m -u \"*) git \"$@\" || exit; \
                      exec git -C '{}' update-ref refs/heads/main {newer};;",
                     repo.path().display()
                 ),
@@ -1707,6 +1713,223 @@ fn a_branch_that_moves_during_a_merge_keeps_its_new_commit() {
             let wrong = differences(name, &before, &after);
             assert!(wrong.is_empty(), "{wrong:#?}");
         }
+    }
+    sandbox.finish();
+}
+
+/// Makes a directory read-only, also for root, until it is dropped.
+#[cfg(unix)]
+struct ReadOnly<'a> {
+    sandbox: &'a TestSandbox,
+    directory: PathBuf,
+}
+
+#[cfg(unix)]
+impl<'a> ReadOnly<'a> {
+    /// `None` for root where the file system has no immutable directories.
+    fn new(sandbox: &'a TestSandbox, directory: PathBuf) -> Option<Self> {
+        let this = Self { sandbox, directory };
+        this.set(0o555);
+        let probe = this.directory.join("probe");
+        if std::fs::write(&probe, "").is_ok() {
+            std::fs::remove_file(&probe).unwrap();
+            this.change("+i");
+            if std::fs::write(&probe, "").is_ok() {
+                std::fs::remove_file(&probe).unwrap();
+                return None;
+            }
+        }
+        Some(this)
+    }
+
+    fn set(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = std::fs::Permissions::from_mode(mode);
+        let _ = std::fs::set_permissions(&self.directory, permissions);
+    }
+
+    /// Only Linux has the program, and only root may use it.
+    fn change(&self, attribute: &str) {
+        self.sandbox
+            .command("sh")
+            .args(["-c", "chattr \"$1\" \"$2\" || true", "sh", attribute])
+            .arg(&self.directory)
+            .run();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ReadOnly<'_> {
+    fn drop(&mut self) {
+        self.change("-i");
+        self.set(0o755);
+    }
+}
+
+/// The kinds of merges that change files, on a repository in which `side`
+/// changes `a`, `locked/x` and `z` and adds `new/dir/s`.
+#[cfg(unix)]
+const WRITING: [&str; 5] = [
+    "merge",
+    "squash",
+    "conflict",
+    "squash conflict",
+    "fast-forward",
+];
+
+#[cfg(unix)]
+fn writing(repo: &Repo, kind: &str) {
+    for name in ["a", "locked/x", "z"] {
+        repo.write(name, format!("{name}\n"));
+    }
+    repo.write("gone/g", "gone\n");
+    repo.commit("more files");
+    repo.create_branch("side").checkout("side");
+    let long = "0123456789abcdef\n".repeat(60_000);
+    repo.write("a", "a, side\n")
+        .write("locked/x", "x, side\n")
+        .write("z", format!("side\n{long}"))
+        .write("f", lines(30, &[(9, "side")]))
+        .write("new/dir/s", "s\n");
+    remove(repo, "gone/g");
+    repo.commit("on side");
+    repo.checkout("main");
+    if kind != "fast-forward" {
+        let line = if kind.contains("conflict") { 9 } else { 25 };
+        repo.write("f", lines(30, &[(line, "main")])).commit("main");
+    }
+}
+
+/// `read-tree` writes the files one by one. If it fails at one of them, the
+/// others have the result of the merge.
+#[cfg(unix)]
+#[test]
+fn a_merge_that_cannot_write_a_file_is_taken_back() {
+    let sandbox = sandbox("engine::merges::a_merge_that_cannot_write_a_file_is_taken_back");
+    let mut wrong = Vec::new();
+    for problem in ["read-only", "disk full", "killed"] {
+        for kind in WRITING {
+            let name = &format!("{problem}, {kind}");
+            let repo = start(&sandbox, sandbox.work().join(name.replace(", ", "-")));
+            writing(&repo, kind);
+            repo.write("dir/a", "local\n");
+            let squash = kind.contains("squash");
+            let before = state(&sandbox, repo.path());
+            let locked = repo.path().join("locked");
+            let (engine, _read_only) = match problem {
+                "read-only" => match ReadOnly::new(&sandbox, locked) {
+                    Some(guard) => (engine(&sandbox), Some(guard)),
+                    // The other problems have the same effect.
+                    None => continue,
+                },
+                // Git may not write more than 100 blocks to `z`.
+                "disk full" => {
+                    let case = "*\" read-tree -m -u \"*) trap '' XFSZ; ulimit -f 100;;";
+                    (engine_with_git(&sandbox, case), None)
+                }
+                _ => {
+                    let case = "*\" read-tree -m -u \"*) git \"$@\"; kill -9 $$;;";
+                    (engine_with_git(&sandbox, case), None)
+                }
+            };
+            let result =
+                engine.merge_branch_logged(repo.path(), "side", repo.path(), squash, &mut sink());
+            let reason = match problem {
+                "read-only" => "locked/x",
+                "disk full" => "unable to write file",
+                _ => "git read-tree failed: signal: 9",
+            };
+            match result {
+                Err(EngineError::Git(error))
+                    if error.starts_with("nothing was merged")
+                        && error.contains("the tracked files are as they were (an ignored")
+                        && error.contains(reason) => {}
+                other => wrong.push(format!("{name}: {other:?}")),
+            }
+            wrong.extend(differences(name, &before, &state(&sandbox, repo.path())));
+
+            // Nothing stands in the way of the same merge later.
+            drop(_read_only);
+            match merge(&sandbox, repo.path(), squash) {
+                Ok(_) if !kind.contains("conflict") => {}
+                Err(EngineError::MergeFailed(detail)) if detail.started => {}
+                other => wrong.push(format!("{name}, again: {other:?}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    sandbox.finish();
+}
+
+/// A user saves a file while awman's merge fails.
+#[cfg(unix)]
+#[test]
+fn an_edit_made_during_a_failed_merge_is_kept_and_named() {
+    let sandbox = sandbox("engine::merges::an_edit_made_during_a_failed_merge_is_kept_and_named");
+    for kind in WRITING {
+        let repo = start(&sandbox, sandbox.work().join(kind.replace(' ', "-")));
+        writing(&repo, kind);
+        let squash = kind.contains("squash");
+        let mut before = state(&sandbox, repo.path());
+        let dir = repo.path().display();
+        let engine = engine_with_git(
+            &sandbox,
+            &format!(
+                "*\" read-tree -m -u \"*) git \"$@\"; echo mine > '{dir}/a'; \
+                 echo mine > '{dir}/new/dir/s'; exit 1;;"
+            ),
+        );
+        let error = engine
+            .merge_branch_logged(repo.path(), "side", repo.path(), squash, &mut sink())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("are left as they are: a, new/dir/s:"),
+            "{error}"
+        );
+        let mut after = state(&sandbox, repo.path());
+        for name in ["file a", "file new/dir/s"] {
+            assert_eq!(after.remove(name).unwrap(), "100644 \"mine\\n\"", "{kind}");
+        }
+        before.remove("file a");
+        for name in ["file new", "file new/dir", "status"] {
+            before.remove(name);
+            after.remove(name);
+        }
+        let wrong = differences(kind, &before, &after);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+    sandbox.finish();
+}
+
+/// Nobody can stage files with conflict markers before they are taken back.
+#[cfg(unix)]
+#[test]
+fn the_index_is_locked_until_a_failed_conflict_is_taken_back() {
+    let sandbox =
+        sandbox("engine::merges::the_index_is_locked_until_a_failed_conflict_is_taken_back");
+    for squash in [false, true] {
+        let repo = start(&sandbox, sandbox.work().join(format!("{squash}")));
+        conflicting(&repo);
+        std::fs::create_dir(repo.path().join(".git/MERGE_MSG")).unwrap();
+        let (dir, seen) = (repo.path().display(), sandbox.root().join("seen"));
+        // The last command that writes files restores `f`.
+        let engine = engine_with_git(
+            &sandbox,
+            &format!(
+                "*\" checkout-index \"*|*\" read-tree -m -u \"*) git \"$@\" || exit; \
+                 {{ grep -c '<<<' '{dir}/f'; ls '{dir}/.git/index.lock'; }} > '{}' 2>&1; exit 0;;",
+                seen.display()
+            ),
+        );
+        let result =
+            engine.merge_branch_logged(repo.path(), "side", repo.path(), squash, &mut sink());
+        assert!(matches!(result, Err(EngineError::Git(_))), "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap().trim(),
+            format!("0\n{dir}/.git/index.lock")
+        );
+        assert!(!repo.path().join(".git/index.lock").exists());
     }
     sandbox.finish();
 }
@@ -1871,6 +2094,131 @@ fn a_file_in_place_of_a_conflict_outside_a_sparse_checkout_stops_the_merge() {
         let file = std::fs::read_to_string(repo.path().join("dir/a")).unwrap();
         assert!(file.starts_with("<<<<<<< HEAD\nmain\n"), "{file}");
     }
+    sandbox.finish();
+}
+
+/// `--skip-worktree` marks a file, and a sparse checkout uses the same mark.
+/// Such a file gets its conflict markers like others.
+#[test]
+fn a_conflict_in_a_file_marked_skip_worktree_is_as_with_git() {
+    let sandbox =
+        sandbox("engine::merges::a_conflict_in_a_file_marked_skip_worktree_is_as_with_git");
+    let mut wrong = Vec::new();
+    for sparse in [false, true] {
+        for file in ["unedited", "missing"] {
+            for squash in [false, true] {
+                let name = &format!("sparse-{sparse}-{file}-{squash}");
+                let mut states = Vec::new();
+                for who in ["git", "awman"] {
+                    let repo = start(&sandbox, sandbox.work().join(name).join(who));
+                    diverged(
+                        &repo,
+                        |r| {
+                            r.write("dir/a", "side\n").write("dir/b", "side\n");
+                            r.write("f", "side\n");
+                        },
+                        |r| {
+                            r.write("dir/a", "main\n").write("f", "main\n");
+                            remove(r, "dir/b");
+                        },
+                    );
+                    if sparse {
+                        repo.git(&["sparse-checkout", "set", "--no-cone", "/*", "!/dir/"]);
+                        repo.git(&["config", "sparse.expectFilesOutsideOfPatterns", "true"]);
+                    } else {
+                        repo.git(&["update-index", "--skip-worktree", "dir/a"]);
+                    }
+                    match file {
+                        // The sparse checkout has removed it.
+                        "unedited" if sparse => drop(repo.write("dir/a", "main\n")),
+                        "unedited" => {}
+                        _ => drop(std::fs::remove_file(repo.path().join("dir/a"))),
+                    }
+                    if who == "git" {
+                        match squash {
+                            true => squash_by_git(&sandbox, repo.path()),
+                            false => {
+                                let args = ["merge", "--no-edit", "-m", "Merge side", "side"];
+                                try_git(&sandbox, repo.path(), &args)
+                            }
+                        };
+                    } else {
+                        match merge(&sandbox, repo.path(), squash) {
+                            Err(EngineError::MergeFailed(detail)) if detail.started => {}
+                            other => wrong.push(format!("{name}: {other:?}")),
+                        }
+                    }
+                    states.push(state(&sandbox, repo.path()));
+                }
+                wrong.extend(differences(name, &states[0], &states[1]));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let repo = start(&sandbox, sandbox.work().join("edited"));
+    conflicting(&repo);
+    repo.git(&["update-index", "--skip-worktree", "f"]);
+    repo.write("f", "local\n");
+    let before = state(&sandbox, repo.path());
+    let error = failure(merge(&sandbox, repo.path(), false).unwrap_err());
+    assert!(!error.started && !error.output.contains("sparse"));
+    assert!(
+        error.output.contains("'f' not uptodate"),
+        "{}",
+        error.output
+    );
+    let differences = differences("edited", &before, &state(&sandbox, repo.path()));
+    assert!(differences.is_empty(), "{differences:#?}");
+    sandbox.finish();
+}
+
+/// A bare repository has no `.git`, but can be someone's only copy as well.
+#[test]
+fn a_bare_repository_is_never_replaced() {
+    let sandbox = sandbox("engine::merges::a_bare_repository_is_never_replaced");
+    for (number, (bare, added, reason)) in [
+        ("v", "v", "v is a Git repository of its own, or holds one, and the merge would replace it by a file"),
+        ("v/deep/store.git", "v", "v is a Git repository of its own, or holds one, and the merge would replace it by a file"),
+        ("v", "v/HEAD", "v/HEAD belongs to the Git repository v, and the merge would replace it by a file"),
+        ("v", "v/HEAD/x", "v/HEAD belongs to the Git repository v, and the merge would replace it by a directory with v/HEAD/x"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let repo = start(&sandbox, sandbox.work().join(format!("{number}")));
+        repo.write("a", "a\n").write(".gitignore", "/v/\n");
+        repo.commit("ignore");
+        side_from_index(&repo, &[], &[added]);
+        let bare = repo.path().join(bare);
+        repo.git(&["init", "-q", "--bare", bare.to_str().unwrap()]);
+        let before = state(&sandbox, repo.path());
+        for squash in [false, true] {
+            let error = failure(merge(&sandbox, repo.path(), squash).expect_err(added));
+            assert!(!error.started);
+            assert_eq!(
+                error.output,
+                format!("error: {reason}. Move it out of the way, then merge again.")
+            );
+            let wrong = differences(added, &before, &state(&sandbox, repo.path()));
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        }
+    }
+
+    // One that is tracked is in the history of the outer repository.
+    let repo = start(&sandbox, sandbox.work().join("tracked"));
+    let tracked = [
+        "fixture.git/HEAD",
+        "fixture.git/objects/o",
+        "fixture.git/refs/r",
+    ];
+    for path in tracked {
+        repo.write(path, "tracked\n");
+    }
+    repo.write("a", "a\n").commit("fixture");
+    side_from_index(&repo, &tracked, &["fixture.git"]);
+    merge(&sandbox, repo.path(), false).unwrap();
+    assert!(repo.path().join("fixture.git").is_file());
     sandbox.finish();
 }
 

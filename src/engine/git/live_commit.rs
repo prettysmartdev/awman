@@ -1,12 +1,13 @@
 //! Stage and commit in a live checkout: the user's own, or a session worktree.
 //!
-//! An agent can write the work tree, and Git commands that look at it enter
+//! The work tree can change at any time, and Git commands that look at it enter
 //! each nested repository, with that repository's own configuration. So the
 //! index is built from files that awman reads itself ([`super::file_list`]),
 //! and `git commit` runs with an empty private directory as its work tree. It
 //! finds no nested repository there, and still does everything else as usual:
 //! merge state, messages, identity and reflog.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use std::time::Duration;
 
 use super::file_list::{checked, nul_separated, parents, plain, split_entry, write_copy};
 use super::file_list::{FileList, LeftOut, LeftOutKind, Updated};
-use super::nested::{display, summary};
+use super::nested::{display, summary, IGNORE_NESTED_EDITS};
 use super::remote_push::{left_out_warning, publish_error};
 use super::transport::TransportGuard;
 use super::{host_command, log_git_output, path_from_git_bytes, GitEngine, GitFrontend};
@@ -29,7 +30,7 @@ use crate::engine::error::EngineError;
 type Result<T> = std::result::Result<T, EngineError>;
 
 /// One Git command reads or writes at most this long. Large files take time.
-const TIMEOUT: Duration = Duration::from_secs(600);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(600);
 
 /// What `git commit` is to do.
 #[derive(Clone, Copy)]
@@ -366,10 +367,17 @@ impl<'a> Checkout<'a> {
         Ok(pending)
     }
 
-    /// Replace the locked live index by the private one.
-    pub(super) fn publish_index(&self, mut pending: PendingMetadataPublication) -> Result<()> {
+    /// Replace the locked live index by the private one. If that fails, `pending`
+    /// still has the lock, unless it was lost at the very last step.
+    pub(super) fn publish_index(
+        &self,
+        pending: &mut Option<PendingMetadataPublication>,
+    ) -> Result<()> {
         let index = self.private.join("index");
-        match pending.replace(&index).and_then(|()| pending.commit()) {
+        let missing = || EngineError::Git("the Git index is not locked".into());
+        let lock = pending.as_mut().ok_or_else(missing)?;
+        lock.replace(&index).map_err(index_error)?;
+        match pending.take().ok_or_else(missing)?.commit() {
             // The new index is there.
             Err(error @ MetadataPublishError::Durability { .. }) => {
                 tracing::warn!("{error}");
@@ -380,18 +388,77 @@ impl<'a> Checkout<'a> {
     }
 
     /// Keep a copy of the private index for [`Self::restore_index`].
-    pub(super) fn save_index(&self) -> Result<()> {
-        let (index, saved) = (self.private.join("index"), self.private.join("saved"));
+    pub(super) fn save_index(&self, name: &str) -> Result<()> {
+        let (index, saved) = (self.private.join("index"), self.private.join(name));
         fs::copy(&index, &saved).map_err(io)?;
         copy_time(&index, &saved)
     }
 
-    /// Go back to the saved private index, if there is one.
-    pub(super) fn restore_index(&self) -> Result<()> {
-        match fs::rename(self.private.join("saved"), self.private.join("index")) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(io(error)),
-            _ => Ok(()),
+    /// Go back to a saved private index, also after a Git command that was
+    /// killed while it changed the private one.
+    pub(super) fn restore_index(&self, name: &str) -> Result<()> {
+        match fs::remove_file(self.private.join("index.lock")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(io(error)),
+            _ => {}
         }
+        let (index, saved) = (self.private.join("index"), self.private.join(name));
+        fs::copy(&saved, &index).map_err(io)?;
+        copy_time(&saved, &index)
+    }
+
+    /// Write these files of `tree` as a checkout writes them, but to a private
+    /// directory, and return that. Paths that `tree` doesn't have are missing
+    /// there. The private index has `tree` afterwards.
+    pub(super) fn export(&self, tree: &str, paths: &[&[u8]]) -> Result<PathBuf> {
+        let directory = self.private.join("export");
+        // Only the attributes of `tree` count, not those of the work tree.
+        let empty = self.private.join("export-tree");
+        for directory in [&directory, &empty] {
+            fs::create_dir(directory).map_err(io)?;
+        }
+        let run = |args: &[&str], input: &[u8]| {
+            let mut command = self.command(&empty)?;
+            command.current_dir(plain(&empty)).args(args);
+            self.feed(command, input)
+        };
+        checked("read-tree", run(&["read-tree", tree], b"")?)?;
+        let prefix = format!("--prefix={}/", plain(&directory).display());
+        let args = ["checkout-index", "--ignore-skip-worktree-bits"];
+        let args = [&args[..], &["-z", "--stdin", "-q", &prefix]].concat();
+        run(&args, &nul_joined(paths))?;
+        Ok(directory)
+    }
+
+    /// Which of these paths of the private index are missing in the work tree or
+    /// have other content there, whatever marks the entries have.
+    pub(super) fn unequal(&self, paths: &[&[u8]]) -> Result<BTreeSet<Vec<u8>>> {
+        if paths.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        self.save_index("unmarked")?;
+        let input = nul_joined(paths);
+        let result = (|| {
+            for mark in ["--no-skip-worktree", "--no-assume-unchanged"] {
+                let args = ["update-index", mark, "-z", "--stdin"];
+                checked("update-index", self.run_on_files(&args, &input)?)?;
+            }
+            // Fails if a file differs, and `diff-files` says which.
+            let args = ["update-index", "-q", "--ignore-submodules", "--refresh"];
+            self.run_on_files(&args, b"")?;
+            let args = ["diff-files", IGNORE_NESTED_EDITS, "--name-only", "-z"];
+            checked("diff-files", self.run_on_files(&args, b"")?)
+        })();
+        self.restore_index("unmarked")?;
+        let wanted: BTreeSet<_> = paths.iter().copied().collect();
+        Ok(nul_separated(&result?)
+            .filter(|path| wanted.contains(path))
+            .map(<[u8]>::to_vec)
+            .collect())
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_timeout(&mut self, timeout: Duration) {
+        self.guard.timeout = timeout;
     }
 
     /// Take Git's lock of the live index, which has to be as it was read.
@@ -544,6 +611,16 @@ pub(super) fn info(sink: &mut dyn GitFrontend, text: String) {
         level: MessageLevel::Info,
         text,
     });
+}
+
+/// Paths as Git reads them with `-z --stdin`.
+pub(super) fn nul_joined(paths: &[&[u8]]) -> Vec<u8> {
+    let mut joined = Vec::new();
+    for path in paths {
+        joined.extend_from_slice(path);
+        joined.push(0);
+    }
+    joined
 }
 
 /// Git compares the index's time with each file's to notice a change made in the

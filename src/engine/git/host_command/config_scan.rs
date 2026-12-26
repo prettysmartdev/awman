@@ -196,8 +196,8 @@ pub(super) fn scan(
         // such as `worktree add` also reads what applies in a linked
         // worktree, so follow every condition the repository names.
         //
-        // A view's overrides serve several commands. The agent can check out
-        // another branch between them, so a condition of the user's own
+        // A view's overrides serve several commands. The branch can change
+        // between them, so a condition of the user's own
         // configuration on the branch is followed as well.
         let on_branch = !view.is_empty() && entry.key.starts_with(b"includeif.onbranch:");
         if entry.from_repository || on_branch {
@@ -265,7 +265,7 @@ fn too_old(snapshot: &EnvSnapshot, guard: &TransportGuard) -> EngineError {
         Err(error) => return error,
     };
     EngineError::Git(format!(
-        "awman needs Git {MINIMUM_GIT} or newer on the host, because older versions ignore settings awman passes to keep repository programs from running; found `{found}`. Update Git and retry."
+        "awman needs Git {MINIMUM_GIT} or newer on the host, because older versions ignore settings that awman passes; found `{found}`. Update Git and retry."
     ))
 }
 
@@ -344,7 +344,7 @@ impl<'a> Files<'a> {
             // A pipe or device could answer Git differently on each read.
             Ok(meta) if !meta.is_dir() => {
                 return Err(EngineError::Git(format!(
-                    "the repository's Git configuration includes {}, which is not a regular file; remove the include and retry",
+                    "the Git configuration includes {}, which is not a regular file; remove the include and retry",
                     path.display()
                 )));
             }
@@ -354,7 +354,7 @@ impl<'a> Files<'a> {
         if self.seen.insert(path.clone()) {
             if self.seen.len() > MAX_FILES {
                 return Err(EngineError::Git(format!(
-                    "the repository's Git configuration includes more than {MAX_FILES} conditional files; remove some and retry"
+                    "the Git configuration includes more than {MAX_FILES} conditional files; remove some and retry"
                 )));
             }
             self.queue.push_back(path);
@@ -382,7 +382,7 @@ impl<'a> Files<'a> {
             return match (home, value.strip_prefix("~")) {
                 (Some(home), Ok(rest)) => self.add(home.join(rest)),
                 _ => Err(EngineError::Git(format!(
-                    "the repository's Git configuration includes `{}`, whose home directory awman cannot resolve; use an absolute path and retry",
+                    "the Git configuration includes `{}`, whose home directory awman cannot resolve; use an absolute path and retry",
                     value.display()
                 ))),
             };

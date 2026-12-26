@@ -24,7 +24,9 @@ use crate::data::project::worktree_guard::{
     WorktreeRetainReason,
 };
 use crate::engine::error::{EngineError, MergeFailedDetail};
-use crate::engine::git::{squash_commit_message, GitEngine, GitFrontend, TeardownMode};
+use crate::engine::git::{
+    squash_commit_message, GitEngine, GitFrontend, StagedAs, TeardownMode, UnmergedSides,
+};
 
 mod recreate;
 use recreate::RecreateCheckout;
@@ -175,8 +177,8 @@ pub struct MergeFailure {
     /// its commit failed, or it has a conflict without an unmerged path.
     pub merge_in_progress: bool,
     /// Unmerged paths without conflict markers (binary, deleted by one side),
-    /// each with the index entry that the merge target has for it.
-    pub unmarked: BTreeMap<String, Option<String>>,
+    /// each with the index entries that the two sides have for it.
+    pub unmarked: BTreeMap<String, UnmergedSides>,
 }
 
 /// Lines of the failed command's output the dialog shows.
@@ -350,8 +352,8 @@ pub struct WorktreeLifecycle {
     /// The source checkout's uncommitted files were already reviewed for
     /// this run, so neither preparation nor the secondaries ask again.
     source_status_resolved: bool,
-    /// The commit before the merge left something out, so removing the
-    /// worktree would lose it.
+    /// The commit before the merge, or a squash commit, left something out, so
+    /// removing the worktree and its branch would lose it.
     work_left: Arc<std::sync::atomic::AtomicBool>,
     /// The whole project run's checkout set, verified together before recreation.
     project_recreation: Vec<RecreateCheckout>,
@@ -972,7 +974,7 @@ impl WorktreeLifecycle {
                 if !self.work_left.load(Ordering::Relaxed) {
                     return false;
                 }
-                "it holds changes that are not in the commit".to_string()
+                "it or its branch holds changes that are not in the commit".to_string()
             }
             Ok(nested) => {
                 nested.report(frontend);
@@ -1054,7 +1056,7 @@ impl WorktreeLifecycle {
         let head_before_fix = self
             .git_engine
             .head_commit_logged(&self.git_root, frontend)?;
-        let mut unmarked = self.git_engine.unmerged_ours(&self.git_root)?;
+        let mut unmarked = self.git_engine.unmerged_sides(&self.git_root)?;
         // A path that can't be read is reported when the merge is completed.
         unmarked.retain(|path, _| !matches!(is_marked(&self.git_root, path), Ok(true)));
         Ok(MergeFailure {
@@ -1088,7 +1090,7 @@ impl WorktreeLifecycle {
     ///   and retry the merge once.
     /// - Otherwise verify: no conflict markers in the originally unmerged
     ///   files, stage them, no unmerged paths left. A path that never had
-    ///   markers and is unchanged gets a warning. Then commit
+    ///   markers and is as one side had it gets a warning. Then commit
     ///   (`--no-edit` for a plain merge, [`squash_commit_message`] for a
     ///   squash) and run the normal cleanup.
     ///
@@ -1177,16 +1179,28 @@ impl WorktreeLifecycle {
             ));
         }
 
-        for path in self
+        let as_one_side = self
             .git_engine
-            .staged_as_ours(&self.git_root, &failure.unmarked)?
-        {
-            frontend.write_message(UserMessage {
-                level: MessageLevel::Warning,
-                text: format!(
+            .staged_as_one_side(&self.git_root, &failure.unmarked)?;
+        for (path, staged_as) in &as_one_side {
+            let text = match staged_as {
+                StagedAs::Ours => format!(
                     "{path}: the other side's change to it is not in the result; it had a conflict without conflict markers and is as the merge target had it"
                 ),
+                StagedAs::Restored => format!(
+                    "{path}: the merge target had deleted it, and it is in the result with the other side's content; it had a conflict without conflict markers"
+                ),
+            };
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Warning,
+                text,
             });
+        }
+        // A squash commit doesn't have the branch in its history, so the change
+        // that is not in the result is only there and in the worktree.
+        let left_out = |(_, staged_as): &(_, StagedAs)| *staged_as == StagedAs::Ours;
+        if failure.squash && as_one_side.iter().any(left_out) {
+            self.work_left.store(true, Ordering::Relaxed);
         }
 
         let head_moved = self

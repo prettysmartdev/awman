@@ -8,8 +8,8 @@ use crate::engine::error::EngineError;
 
 impl GitEngine {
     /// Refuse a merge in `repo` when its Git configuration, in any scope, asks
-    /// for signature checks: Git would run the configured signature program on
-    /// the host. The check itself only reads settings.
+    /// for signature checks: awman does not check signatures. This only reads
+    /// settings.
     pub fn require_merge_without_signature_check(&self, repo: &Path) -> Result<(), EngineError> {
         let read = |args: &[&str]| -> Result<Option<String>, EngineError> {
             let output = observe(self.env(), repo, args)?;
@@ -24,7 +24,7 @@ impl GitEngine {
         };
         let refused = |setting: &str| {
             Err(EngineError::Git(format!(
-                "nothing was merged in {}: the Git setting {setting} asks for a signature check, which makes Git run the configured signature program on this machine. Merge it yourself with `git merge`, or change the setting and retry",
+                "nothing was merged in {}: the Git setting {setting} asks for a signature check, and awman does not check signatures. Merge it yourself with `git merge`, or change the setting and retry",
                 repo.display()
             )))
         };

@@ -26,6 +26,7 @@ pub enum WorkTreeEntry {
 
 /// What a Git index records about a regular file. Times are the lower 32 bits
 /// of the seconds, and the nanoseconds.
+#[derive(PartialEq, Eq)]
 pub struct FileStat {
     pub size: u64,
     /// `None` where the platform has no executable bit.
@@ -35,6 +36,7 @@ pub struct FileStat {
     pub inode: Option<InodeStat>,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct InodeStat {
     pub changed: (u32, u32),
     pub number: u64,

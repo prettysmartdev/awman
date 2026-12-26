@@ -232,7 +232,7 @@ fn staging_paths_starts_nothing_in_a_submodule() {
     );
 }
 
-/// The old `git commit` started the program when nothing was staged.
+/// Also when nothing is staged.
 #[cfg(unix)]
 #[test]
 fn a_squash_commit_starts_nothing_in_a_submodule() {
@@ -941,18 +941,16 @@ fn a_commit_that_git_refuses_changes_nothing() {
     sandbox.finish();
 }
 
-/// The script changes the checkout at the moments that matter: after Git
-/// listed the paths, and when Git converts the copies.
+/// The directory becomes a link during the commit.
 #[cfg(unix)]
 #[test]
-fn a_directory_swapped_for_a_link_never_brings_in_a_host_file() {
-    let sandbox =
-        sandbox("engine::live_commits::a_directory_swapped_for_a_link_never_brings_in_a_host_file");
+fn a_directory_that_becomes_a_link_is_not_followed() {
+    let sandbox = sandbox("engine::live_commits::a_directory_that_becomes_a_link_is_not_followed");
     let repo = base(&sandbox);
     let host = sandbox.root().join("host");
     std::fs::create_dir(&host).unwrap();
     for name in ["tracked", "untracked", ".gitattributes"] {
-        std::fs::write(host.join(name), "host secret").unwrap();
+        std::fs::write(host.join(name), "outside").unwrap();
     }
     repo.write("d/tracked", "agent").commit("d");
     repo.write("d/tracked", "agent 2")
@@ -976,7 +974,7 @@ fn a_directory_swapped_for_a_link_never_brings_in_a_host_file() {
         let found = committed(&repo).contains(&"100644 d/untracked".to_owned());
         assert_eq!(found, brought, "{cases}");
         let objects = ["cat-file", "--batch-all-objects", "--batch"];
-        assert!(!repo.git(&objects).contains("host secret"));
+        assert!(!repo.git(&objects).contains("outside"));
         std::fs::remove_file(repo.path().join("d")).unwrap();
         std::fs::rename(&saved, repo.path().join("d")).unwrap();
         repo.git(&["reset", "-q", &start]);
@@ -1057,7 +1055,7 @@ fn a_filter_that_is_configured_during_a_commit_does_not_run() {
         assert!(show(&sandbox, &repo, "a.txt").starts_with("edited"));
         std::fs::write(&config, &original).unwrap();
     }
-    // Control: plain Git does run it now.
+    // Control: the filter works with plain Git.
     repo.write("a.txt", "again");
     repo.git(&["add", "-A"]);
     marker.assert_ran_and_reset();

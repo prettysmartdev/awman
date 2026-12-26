@@ -522,8 +522,7 @@ fn a_merged_worktree_with_files_outside_the_sparse_checkout_is_kept() {
     assert!(worktree.join("out/new").exists());
 }
 
-/// The merge-fix agent can write the merge target. So it is checked again before
-/// a merge that never started is retried, and nothing in it can start a program.
+/// The target is checked again before a retry of a merge that never started.
 #[test]
 fn a_retried_merge_checks_its_target_again() {
     let s = TestSandbox::for_test(TestCase::component(
@@ -600,7 +599,7 @@ fn a_retried_merge_checks_its_target_again() {
             assert_eq!(repo.git(&["log", "--format=%s", "-1", "--", "a"]), "fixed");
             assert_eq!(checkout.left(), (false, false, false, false));
         }
-        // Control: plain Git does run the filter here.
+        // Control: the filter works with plain Git.
         repo.git(&["status", "--porcelain"]);
         assert!(marker.exists());
     }
@@ -794,51 +793,147 @@ fn a_conflict_without_an_unmerged_path_is_concluded() {
 }
 
 /// Git writes no conflict markers for a binary file or one that a side deleted,
-/// so nothing shows whether the agent has decided about them.
+/// so nothing shows whether the agent has decided about them. After a squash,
+/// a change that is not in the result is only in the worktree and its branch.
 #[test]
 fn a_change_that_a_resolution_leaves_out_is_named() {
     let s = TestSandbox::for_test(TestCase::component(
         "command::commands::worktree_lifecycle::tests::a_change_that_a_resolution_leaves_out_is_named",
     ));
-    let repo = RepoBuilder::new(&s, "app")
-        .file("text", "a\n")
-        .file("left.bin", b"\0a")
-        .file("taken.bin", b"\0a")
-        .file("deleted here", "a\n")
-        .file("deleted there", "a\n")
-        .init();
-    let checkout = Checkout::new(&s, repo.path());
-    let worktree = &checkout.allocation.worktree_path;
-    std::fs::write(worktree.join("text"), "theirs\n").unwrap();
-    std::fs::write(worktree.join("left.bin"), b"\0theirs").unwrap();
-    std::fs::write(worktree.join("taken.bin"), b"\0theirs").unwrap();
-    std::fs::write(worktree.join("deleted here"), "theirs\n").unwrap();
-    std::fs::remove_file(worktree.join("deleted there")).unwrap();
-    checkout.commit();
-    repo.write("text", "ours\n")
-        .write("left.bin", b"\0ours")
-        .write("taken.bin", b"\0ours")
-        .write("deleted there", "ours\n");
-    std::fs::remove_file(repo.path().join("deleted here")).unwrap();
-    repo.commit("on main");
+    for squash in [false, true] {
+        let repo = RepoBuilder::new(&s, &format!("app{squash}"))
+            .file("text", "a\n")
+            .file("left.bin", b"\0a")
+            .file("taken.bin", b"\0a")
+            .file("deleted here", "a\n")
+            .file("deleted there", "a\n")
+            .file("restored", "a\n")
+            .init();
+        let checkout = Checkout::new(&s, repo.path());
+        let worktree = &checkout.allocation.worktree_path;
+        std::fs::write(worktree.join("text"), "theirs\n").unwrap();
+        std::fs::write(worktree.join("left.bin"), b"\0theirs").unwrap();
+        std::fs::write(worktree.join("taken.bin"), b"\0theirs").unwrap();
+        std::fs::write(worktree.join("deleted here"), "theirs\n").unwrap();
+        std::fs::write(worktree.join("restored"), "theirs\n").unwrap();
+        std::fs::remove_file(worktree.join("deleted there")).unwrap();
+        checkout.commit();
+        repo.write("text", "ours\n")
+            .write("left.bin", b"\0ours")
+            .write("taken.bin", b"\0ours")
+            .write("deleted there", "ours\n");
+        std::fs::remove_file(repo.path().join("deleted here")).unwrap();
+        std::fs::remove_file(repo.path().join("restored")).unwrap();
+        repo.commit("on main");
 
-    let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
-    let (lifecycle, failure) = merge_fix_request(&checkout, &mut frontend, false);
-    assert_eq!(failure.unmerged_paths.len(), 5);
-    // The markers of `text` were seen and decided about.
-    repo.write("text", "ours\n").write("taken.bin", b"\0theirs");
-    std::fs::remove_file(repo.path().join("deleted here")).unwrap();
-    lifecycle
-        .complete_merge_after_fix(&mut frontend, &failure, true, FinalizePolicy::default())
-        .unwrap();
-    let named: Vec<_> = frontend
-        .warnings
-        .iter()
-        .filter_map(|text| text.split_once(": the other side's change to it is not in the result"))
-        .map(|(path, _)| path)
-        .collect();
-    assert_eq!(named, ["deleted here", "deleted there", "left.bin"]);
-    assert_eq!(checkout.left(), (false, false, false, false));
+        let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+        let (lifecycle, failure) = merge_fix_request(&checkout, &mut frontend, squash);
+        assert_eq!(failure.unmerged_paths.len(), 6);
+        // The markers of `text` were seen and decided about.
+        repo.write("text", "ours\n").write("taken.bin", b"\0theirs");
+        std::fs::remove_file(repo.path().join("deleted here")).unwrap();
+        lifecycle
+            .complete_merge_after_fix(&mut frontend, &failure, true, FinalizePolicy::default())
+            .unwrap();
+        let named = |text: &str| -> Vec<_> {
+            let warnings = frontend.warnings.iter();
+            warnings
+                .filter_map(|warning| warning.split_once(text))
+                .map(|(path, _)| path)
+                .collect()
+        };
+        assert_eq!(
+            named(": the other side's change to it is not in the result"),
+            ["deleted here", "deleted there", "left.bin"]
+        );
+        assert_eq!(
+            named(": the merge target had deleted it, and it is in the result"),
+            ["restored"]
+        );
+        let left = if squash {
+            KEPT
+        } else {
+            (false, false, false, false)
+        };
+        assert_eq!(checkout.left(), left, "squash: {squash}");
+        let kept = named(": it or its branch holds changes that are not in the commit");
+        assert_eq!(kept.len(), usize::from(squash));
+    }
+}
+
+/// An environment in which Git does `then` after it has changed the files.
+fn env_with_git(s: &TestSandbox, then: &str) -> EnvSnapshot {
+    let bin = s.root().join("shim");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mut env = s.env().clone();
+    let path = env.get_str("PATH").unwrap().to_owned();
+    env.prepend_path(&bin);
+    let body = format!(
+        "#!/bin/sh\nPATH='{path}'\ncase \" $* \" in *\" read-tree -m -u \"*) \
+         git \"$@\"; {then};; esac\nexec git \"$@\"\n"
+    );
+    std::fs::write(bin.join("git"), body).unwrap();
+    let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(bin.join("git"), executable).unwrap();
+    EnvSnapshot::from_full_env(
+        env.iter()
+            .map(|(k, v)| (k.to_str().unwrap().into(), v.to_str().unwrap().into()))
+            .collect(),
+    )
+}
+
+/// With the policy to commit what the target holds, the next attempt must find
+/// nothing that the failed one wrote.
+#[test]
+fn a_failed_merge_leaves_nothing_for_the_next_one_to_commit() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "command::commands::worktree_lifecycle::tests::a_failed_merge_leaves_nothing_for_the_next_one_to_commit",
+    ));
+    for squash in [false, true] {
+        let repo = RepoBuilder::new(&s, &format!("app{squash}"))
+            .file("a", "a\n")
+            .file("z", "z\n")
+            .init();
+        let mut checkout = Checkout::new(&s, repo.path());
+        std::fs::write(checkout.allocation.worktree_path.join("a"), "theirs\n").unwrap();
+        std::fs::write(checkout.allocation.worktree_path.join("z"), "theirs\n").unwrap();
+        checkout.commit();
+        repo.write("a", "ours\n").commit("on main");
+        let head = repo.head();
+
+        // Git writes the files, and then reports a failure.
+        let env = env_with_git(&s, "exit 1");
+        let failing = Arc::new(GitEngine::with_env(env));
+        let working = std::mem::replace(&mut checkout.git, failing);
+
+        let policy = FinalizePolicy {
+            on_dirty_merge_target: Some(OnDirtyMergeTarget::Commit),
+            on_merge_failure: Some(OnMergeFailure::Agent),
+        };
+        let mut frontend = Answering::new(PostWorkflowWorktreeAction::Merge);
+        if squash {
+            frontend.mode = WorktreeMergeMode::Squash;
+        }
+        for git in [checkout.git.clone(), working] {
+            let failing = Arc::ptr_eq(&git, &checkout.git);
+            let lifecycle = WorktreeLifecycle::from_allocation(git, &checkout.allocation).unwrap();
+            let result = lifecycle.finalize(&mut frontend, false, policy);
+            assert_eq!(repo.head(), head, "nothing was committed");
+            match result {
+                Err(error) if failing => {
+                    let error = error.to_string();
+                    assert!(error.contains("nothing was merged"), "{error}");
+                    assert_eq!(repo.git(&["status", "--porcelain"]), "");
+                }
+                // The conflict in `a`, on the same commit.
+                Ok(FinalizeOutcome::MergeFixRequested(failure)) if !failing => {
+                    assert_eq!(failure.unmerged_paths, ["a"]);
+                }
+                other => panic!("failing: {failing}: {other:?}"),
+            }
+        }
+        assert_eq!(checkout.left(), KEPT);
+    }
 }
 
 /// The files of a merge belong to the commit that it started from.

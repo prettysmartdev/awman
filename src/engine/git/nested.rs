@@ -1,8 +1,7 @@
 //! Submodules and other Git repositories inside a work tree.
 //!
 //! awman does not start Git inside them: such a child reads the nested
-//! repository's own configuration, which can name programs. `status` and
-//! worktree `diff` therefore run with [`IGNORE_NESTED_EDITS`], and callers that
+//! repository's own configuration. `status` and worktree `diff` therefore run with [`IGNORE_NESTED_EDITS`], and callers that
 //! decide something on a clean tree name what was not checked.
 
 use std::path::{Path, PathBuf};

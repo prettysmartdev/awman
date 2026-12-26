@@ -1,6 +1,6 @@
 //! Build a Git index from a list of files that awman reads itself.
 //!
-//! The work tree may be written by an agent, also at this moment. Git commands
+//! The work tree can change at any time. Git commands
 //! that compare or add work tree files, such as `add`, `status` and `commit`,
 //! start another Git inside each nested repository, and that one obeys the
 //! nested repository's own configuration. So here Git only lists paths and
@@ -33,7 +33,7 @@ type Result<T> = std::result::Result<T, EngineError>;
 /// Makes a Git command, without its subcommand.
 pub(super) type StartGit<'a> = Box<dyn Fn(&TransportGuard) -> Result<Command> + 'a>;
 
-/// Far above what a real index needs. An agent can make a file of any size.
+/// A limit on the size, far above what a real index needs.
 const MAX_INDEX_BYTES: u64 = 256 << 20;
 
 const ATTRIBUTES: &[u8] = b".gitattributes";
@@ -41,8 +41,8 @@ const ATTRIBUTES: &[u8] = b".gitattributes";
 /// Git ignores an attributes file above this size.
 const MAX_ATTRIBUTES_BYTES: u64 = 100 << 20;
 
-/// Listing reads no file but ignore rules, so in an agent's clone it is quick
-/// unless the agent put a FIFO where Git expects one of those.
+/// Listing reads no file but ignore rules, so it is quick
+/// unless an ignore file is a FIFO.
 pub(super) const LISTING_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Something in the work tree that the new index doesn't hold.
@@ -96,7 +96,7 @@ pub(super) struct FileList<'a> {
     /// The index to build. Never the agent's own; replaced if it exists.
     pub index: PathBuf,
     /// Where a temporary directory may be made: not in the work tree, and
-    /// nowhere else that an agent can write.
+    /// nowhere else that a session writes to.
     pub scratch_parent: &'a Path,
     /// Starts a Git command for the repository, with `index` as its index and
     /// `work_tree` as its work tree. It has to switch off every program that
@@ -374,7 +374,7 @@ impl FileList<'_> {
     }
 
     /// Copy the agent's index, and the shared part that a split index names.
-    /// The index comes first: the agent may write a new pair at any moment,
+    /// The index comes first: a new pair can be written at any moment,
     /// and Git keeps the shared part of the old one.
     fn copy_index(&self, guard: &TransportGuard) -> Result<CopiedIndex> {
         let source = WorkTree::open(self.agent_index_dir).map_err(io)?;

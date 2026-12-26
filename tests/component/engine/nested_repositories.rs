@@ -170,7 +170,7 @@ fn queries_neither_run_nor_report_anything_inside_a_nested_repository() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 
-    // Control: plain Git does run the filter here.
+    // Control: the filter works with plain Git.
     w.top.git(&["status", "--porcelain"]);
     assert!(w.filter_ran());
     sandbox.finish();
@@ -199,7 +199,7 @@ fn comparing_an_orphaned_directory_runs_nothing_inside_a_submodule() {
     let reason = reason.expect("the edit in the submodule is work");
     assert!(reason.starts_with("it holds files of the submodule nest"));
 
-    // Control: plain Git does run the filter here.
+    // Control: the filter works with plain Git.
     w.top.git(&["status", "--porcelain"]);
     assert!(w.filter_ran());
     sandbox.finish();
@@ -292,7 +292,7 @@ fn a_checkout_starts_nothing_inside_a_nested_repository() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 
-    // Control: a checkout that isn't quiet does run the filter here.
+    // Control: the filter works with a checkout that isn't quiet.
     let _ = std::fs::remove_file(&w.marker);
     w.top
         .git(&["-c", "submodule.recurse=false", "checkout", "base"]);

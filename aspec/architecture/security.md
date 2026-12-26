@@ -1295,32 +1295,46 @@ commands in the work tree and follows `branch.<name>.mergeOptions`.
 - `git commit-tree` makes the commit before anything in the checkout changes.
 - awman refuses a merge that would replace the non-empty directory of a
   submodule by a file, or a file of another repository in the work tree, or a
-  directory that contains one, ignored or not. `git read-tree` would delete
-  them. awman decides this from its own reads of the work tree, which don't
-  follow links.
-- `git read-tree -m -u` then changes the files and the index. It changes nothing
-  if a local change or an untracked file that is not ignored is in the way.
-  Ignored files can be replaced, as with `git merge`. It reads which commit a
-  submodule has checked out, and for that the format settings of its repository,
-  but starts nothing there and changes no file of one that moves to another
-  commit. A submodule's directory with files stays when
-  the submodule is removed; if it becomes a directory of files, those are added
-  to it.
-- `git update-ref` moves the branch if it is still where it was. `ORIG_HEAD` is
-  written before the files change. If a step after that fails, awman takes the
-  files and the index back with `read-tree`, which keeps edits made meanwhile,
-  and the error says whether that was possible. Replaced ignored files are not
-  restored. Another program that commits to the branch during a merge or its
-  resolution stops the merge; its commit is not undone.
+  directory that is or contains one, ignored or not. `git read-tree` would
+  delete them. A repository is a directory with a `.git`, or a bare one: a
+  directory with `HEAD`, `objects` and `refs`, unless the outer repository
+  tracks all files in it. awman decides this from its own reads of the work
+  tree, which don't follow links. This check and the update of the files are
+  separate steps.
+- `git read-tree -m -u` then changes the files and a private copy of the
+  index, while the live index is locked. A dry run before it finds a local
+  change or an untracked file that is not ignored in the way, and then nothing
+  changes. Ignored files can be replaced, as with `git merge`. It reads which
+  commit a submodule has checked out, and for that the format settings of its
+  repository, but starts nothing there and changes no file of one that moves
+  to another commit. A submodule's directory with files stays when the
+  submodule is removed; if it becomes a directory of files, those are added to
+  it.
+- The new index replaces the live one, and `git update-ref` moves the branch
+  if it is still where it was. `ORIG_HEAD` is written before the files change.
+- `read-tree` writes one file after the other, so a failure can leave some of
+  them changed. If anything fails before the live index is replaced, awman
+  compares each path with what was there before (`engine::git::merge::undo`).
+  It restores a changed file from the old index only if the file is
+  missing, or is what the merge wrote or the beginning of that. Other files stay as they are, and the
+  error names them. If a later step fails, awman takes the files and the index
+  back with `read-tree`, which changes no file that was edited meanwhile. The
+  error gives the reason, and says whether the files were taken back. Replaced
+  ignored files are not restored. Another program that commits to the branch
+  during a merge or its resolution stops the merge; its commit is not undone.
 - A conflict is left as `git merge` leaves it (marker files, unmerged entries,
   `MERGE_HEAD` or `SQUASH_MSG`, `MERGE_MSG`), so that the merge-fix agent and
-  the user can go on with ordinary Git commands. The index is built in a private
-  copy while the live one is locked, and replaces it last, so that files with
-  conflict markers are never staged as resolved. Files in the Git directory are
-  replaced by renaming, never written through a link. A file in place of a
-  conflict outside a sparse checkout stops the merge first.
+  the user can go on with ordinary Git commands. The index is built in a
+  private copy while the live one is locked, and replaces it last, so that
+  files with conflict markers are never staged as resolved. After a failure,
+  the lock stays until the files are taken back. Files in the Git directory
+  are replaced by renaming, never written through a link. In a sparse
+  checkout, a file in place of a conflict outside its area stops the merge
+  first, unless it equals the entry of the index.
 - After the merge-fix agent, awman warns about an unmerged path that never had
-  conflict markers and is staged as the merge target had it.
+  conflict markers and is staged as the merge target had it, or that the merge
+  target had deleted and is staged as the other side had it. After a squash,
+  the first case also keeps the worktree and its branch.
 - The merge target is checked for changes again before a merge is retried after
   the merge-fix agent ran.
 - No merge path falls back to `git merge`. An older Git than 2.38 is refused for
@@ -1533,8 +1547,8 @@ trusted for host transport.
 
 #### Programs named by repository configuration
 
-An agent can write a repository's configuration, so host Git commands are built
-to start no program that it names, apart from the remaining window below.
+Host Git commands are built not to use programs that a repository's
+configuration names, within the scope given below.
 `src/engine/git/host_command.rs` is the only constructor.
 
 - **Fixed settings** turn off the hooks directory, fsmonitor, signing, automatic
@@ -1549,16 +1563,15 @@ to start no program that it names, apart from the remaining window below.
   applies only in a linked worktree. Names are passed as exact bytes. A
   conditional include that is not a regular file, and more than 64 of them, are
   refused.
-- **Transport programs** in the repository's scope are also overridden for local
-  commands. A local command in a partial clone can start a fetch when an object
-  is missing. `GIT_NO_LAZY_FETCH` (Git 2.45) prevents it; the overrides cover
-  versions that do not know the variable.
-- **Queries that compare content while an agent may run** go through
-  `PrivateIndex`. On Unix, Git then reads a private configuration file that
-  awman writes (`ConfigView`). It holds only an allowlist of settings that
-  describe the repository, none of which names a program, so a change of the
-  repository's configuration during the query has no effect. Objects, refs, HEAD
-  and attributes stay the live ones.
+- **Transport programs** in the repository's scope are also overridden for
+  local commands. awman asks Git not to fetch missing objects of a partial
+  clone (`GIT_NO_LAZY_FETCH`, Git 2.45), and overrides the repository's
+  transport programs for all versions.
+- **Queries that compare content** go through `PrivateIndex`. On Unix, Git then
+  reads a private configuration file that awman writes (`ConfigView`). It holds
+  only an allowlist of settings that describe the repository, none of which
+  names a program, so a change of the repository's configuration during the
+  query has no effect. Objects, refs, HEAD and attributes stay the live ones.
 - **One view for each operation.** The queries of one operation (a refresh of
   the TUI's summary, a command result, a commit in a live checkout) share a view
   and the overrides for the user's global drivers. That is safe because nobody
@@ -1568,15 +1581,16 @@ to start no program that it names, apart from the remaining window below.
   is kept for commands that read the live configuration: each has its own query.
 - **Time limits.** Each of these queries ends after at most 60 seconds: Git
   waits without end if an ignore file is a FIFO. awman copies an index only if
-  it is a regular file. In a commit of a live checkout, each command may take
-  ten minutes, because the checkout can be large.
-- **Remaining window.** Every other command reads the live configuration after
-  the query that named its drivers. A process that rewrites the configuration
-  between the two can add a driver the command does not override. This applies
-  to commands that change the repository (`checkout`, `stash`, `reset`,
-  `worktree add`, and `write-tree` and `commit` at the end of a commit), to
-  observations not made through `PrivateIndex`, and to all commands on Windows,
-  where making a view needs a privilege.
+  it is a regular file. In a commit of a live checkout and in a merge, each
+  command may take ten minutes, because the checkout can be large. This
+  includes the `status` that awman runs before it creates or merges a
+  worktree.
+- **Scope.** Commands that change the repository (`checkout`, `stash`, `reset`,
+  `worktree add`, the commands of a merge, and `write-tree` and `commit` at the
+  end of a commit), observations not made through `PrivateIndex`, and all
+  commands on Windows, where making a view needs a privilege, read the live
+  configuration right after the query that lists its drivers. The overrides fit
+  the configuration as it was at that query, so it should not change meanwhile.
 - **Minimum version.** The overrides need Git 2.31. An older host Git ignores
   them, so awman checks in the same query that they took effect and refuses to
   continue otherwise.

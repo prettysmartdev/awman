@@ -134,8 +134,8 @@ impl PrivateIndex {
     /// An [`observation_command`] with this index.
     ///
     /// On Unix the command also reads its configuration from the private
-    /// [`ConfigView`], so a program that rewrites the repository's
-    /// configuration meanwhile cannot make it start anything. Use it for queries
+    /// [`ConfigView`], so later changes of the repository's
+    /// configuration do not affect it. Use it for queries
     /// about content (`status`, `diff`, `ls-files`): queries about the layout
     /// (`rev-parse --git-common-dir`, `worktree list`) would name the view.
     ///
@@ -283,8 +283,8 @@ fn hardened_command(
         .current_dir(cwd)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("LC_ALL", "C")
-        // Git 2.45 and maintained older releases know this variable. For the
-        // others the scan overrides the programs a fetch would start.
+        // Git 2.45 and maintained older releases know this variable. The scan
+        // overrides the repository's transport programs for all versions.
         .env("GIT_NO_LAZY_FETCH", "1")
         // Host git runs behind frontends that cannot answer a credential
         // prompt (a TUI tab, the daemon). Fail instead of blocking on one.

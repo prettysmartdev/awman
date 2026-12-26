@@ -1,6 +1,5 @@
-//! Host Git must not start a program that the repository's configuration
-//! names, however the setting is spelled and wherever it is stored. Each test
-//! configures a harmless script that records that it ran.
+//! Host Git leaves drivers from the repository's configuration switched off.
+//! Each test configures a script that records its calls.
 
 use crate::support;
 use awman::data::config::env::EnvSnapshot;
@@ -12,8 +11,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-/// A change of `tracked.txt` Git can only see by reading the content, which
-/// is when it would start a filter.
+/// A change of `tracked.txt` Git can only see by reading the content.
 const SAME_SIZE: &str = "modified\n";
 
 fn sandbox(id: &'static str) -> TestSandbox {
@@ -314,16 +312,17 @@ fn a_conditional_include_that_is_not_a_file_is_refused() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("/dev/null"), "{error}");
-    assert!(error.contains("not a regular file"), "{error}");
+    assert!(
+        error.contains("the Git configuration includes") && error.contains("not a regular file"),
+        "{error}"
+    );
     sandbox.finish();
 }
 
-/// The wrapper replaces the configuration after awman has read it and
-/// directly before Git runs the query itself.
+/// The configuration changes during a query.
 #[test]
-fn configuration_replaced_before_a_query_starts_no_program() {
-    let sandbox =
-        sandbox("engine::git_host_config::configuration_replaced_before_a_query_starts_no_program");
+fn a_query_keeps_the_settings_it_started_with() {
+    let sandbox = sandbox("engine::git_host_config::a_query_keeps_the_settings_it_started_with");
     let repo = repo(&sandbox);
     let recorder = Recorder::new(&sandbox);
     append(
@@ -338,51 +337,51 @@ fn configuration_replaced_before_a_query_starts_no_program() {
     std::fs::copy(&config, &original).unwrap();
     std::fs::copy(&config, &replacement).unwrap();
     append(&replacement, recorder.driver("late", "late").as_bytes());
-    let swapped = sandbox.work().join("swapped");
+    let replaced = sandbox.work().join("replaced");
     let env = with_git_wrapper(
         &sandbox,
         &format!(
             "case \" $* \" in\n*' diff '*|*' status '*|*' diff-files '*) cp '{}' '{}'; touch '{}';;\n*) cp '{}' '{}';;\nesac",
             replacement.display(),
             config.display(),
-            swapped.display(),
+            replaced.display(),
             original.display(),
             config.display(),
         ),
     );
     let g = GitEngine::with_env(env);
     let mut sink = awman::data::message::RecordingMessageSink::new();
-    let swapped_during = |what: &str| {
+    let replaced_during = |what: &str| {
         assert!(
-            swapped.exists(),
+            replaced.exists(),
             "the replacement was in place during {what}"
         );
-        std::fs::remove_file(&swapped).unwrap();
+        std::fs::remove_file(&replaced).unwrap();
         recorder.assert_idle(what);
     };
 
     let summary = g.diff_summary(repo.path()).unwrap();
     assert_eq!(summary.files.len(), 1);
     assert_eq!((summary.added, summary.removed), (1, 1));
-    swapped_during("the change summary");
+    replaced_during("the change summary");
     assert_eq!(g.uncommitted_files(repo.path()).unwrap().len(), 1);
-    swapped_during("status");
+    replaced_during("status");
     let logged = g.uncommitted_files_logged(repo.path(), &mut sink).unwrap();
     assert_eq!(logged.len(), 1);
-    swapped_during("logged status");
+    replaced_during("logged status");
     g.unmerged_paths_logged(repo.path(), &mut sink).unwrap();
-    swapped_during("the list of unmerged files");
+    replaced_during("the list of unmerged files");
     let result = g.command_result(repo.path(), Some(&head)).unwrap().unwrap();
     assert!(result.dirty);
-    swapped_during("the command result");
+    replaced_during("the command result");
     assert!(g.unpublished_work(repo.path()).unwrap().is_some());
-    swapped_during("the search for unpublished work");
+    replaced_during("the search for unpublished work");
     assert!(
         g.inspect_unused_worktree(repo.path(), "main", Some(&head))
             .unwrap()
             .dirty
     );
-    swapped_during("the inspection of an unused worktree");
+    replaced_during("the inspection of an unused worktree");
     sandbox.finish();
 }
 
@@ -460,13 +459,11 @@ fn hooks_defined_in_configuration_stay_disabled() {
     sandbox.finish();
 }
 
-/// A partial clone may lack an object. The wrapper removes
-/// `GIT_NO_LAZY_FETCH`, as a Git that does not know it would ignore it.
+/// Also with a Git that does not know `GIT_NO_LAZY_FETCH`.
 #[test]
-fn a_partial_clones_transport_programs_stay_disabled_without_no_lazy_fetch() {
-    let sandbox = sandbox(
-        "engine::git_host_config::a_partial_clones_transport_programs_stay_disabled_without_no_lazy_fetch",
-    );
+fn a_partial_clones_transport_programs_stay_disabled() {
+    let sandbox =
+        sandbox("engine::git_host_config::a_partial_clones_transport_programs_stay_disabled");
     let repo = repo(&sandbox);
     let recorder = Recorder::new(&sandbox);
     repo.write("tracked.txt", "changed content\n");

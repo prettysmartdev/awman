@@ -193,7 +193,7 @@ fn every_way_to_commit_records_a_new_commit_and_starts_nothing() {
     sandbox.finish();
 }
 
-/// What a file of the host says in each layout below. It must not be used.
+/// The commit in a Git directory outside the work tree, which awman does not read.
 #[cfg(unix)]
 const HOST_COMMIT: &str = "abababababababababababababababababababab";
 
@@ -204,7 +204,7 @@ fn a_layout_that_awman_does_not_read_keeps_the_entry_of_the_index() {
     let sandbox = sandbox(
         "engine::nested_commits::a_layout_that_awman_does_not_read_keeps_the_entry_of_the_index",
     );
-    // A Git directory outside, which Git itself would follow.
+    // A Git directory outside.
     let host = sandbox.root().join("host");
     std::fs::create_dir_all(host.join("refs/heads")).unwrap();
     std::fs::create_dir(host.join("objects")).unwrap();

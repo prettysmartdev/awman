@@ -4,14 +4,16 @@
 //! nested repository, with that repository's own configuration. So awman takes
 //! the steps itself: `git merge-tree` computes the result from commits alone,
 //! `git commit-tree` records it, `git read-tree -m -u` brings the index and the
-//! files there, and `git update-ref` moves the branch. `read-tree` is also what
-//! keeps local changes: it changes nothing if one is in the way.
+//! files there, and `git update-ref` moves the branch. A dry run of `read-tree`
+//! says first whether a local change is in the way. If a later step fails, awman
+//! takes the files back ([`undo`]).
 //!
 //! A conflict is left as `git merge` leaves it: marker files, unmerged index
 //! entries, and the files in the Git directory that say what is being merged.
-//! So `git status`, `git merge --abort` and `git commit` go on from there. The
-//! index of a conflict is built aside and replaces the live one, which is locked
-//! meanwhile, only when everything else is in place.
+//! So `git status`, `git merge --abort` and `git commit` go on from there.
+//!
+//! The new index is built aside. It replaces the live one, which is locked
+//! meanwhile, only when the files are in place.
 //!
 //! `read-tree` would delete a submodule's directory to put a file there, and an
 //! ignored repository in the way of a file. [`Merge::nested_in_the_way`] refuses
@@ -20,18 +22,22 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::Path;
 use std::process::Output;
 
 use super::file_list::{nul_separated, parents, split_entry};
-use super::live_commit::{info, Checkout};
+use super::live_commit::{info, nul_joined, Checkout};
 use super::nested::{display, IGNORE_NESTED_EDITS};
 use super::session_worktree::observe;
 use super::{host_command, path_from_git_bytes, GitEngine, GitFrontend};
+use crate::data::fs::git_metadata::PendingMetadataPublication;
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::engine::error::EngineError;
+
+mod undo;
+use undo::{look, Before, Seen, SAVED};
 
 type Result<T> = std::result::Result<T, EngineError>;
 
@@ -66,9 +72,7 @@ pub(super) enum Merged {
         fast_forward: bool,
     },
     /// The index and the files have the result, and `HEAD` is where it was.
-    Staged {
-        tree: String,
-    },
+    Staged(Squashed),
     /// The result is the tree that `HEAD` already has.
     NoChanges,
     /// A conflict. If it was to be left in the checkout, it is there now. Some
@@ -83,6 +87,15 @@ pub(super) enum Merged {
         output: String,
     },
 }
+
+/// What a squash merge has put into the index and the files.
+pub(super) struct Squashed {
+    tree: String,
+    state: OldState,
+}
+
+/// Files of the Git directory, and what they had before the merge wrote them.
+type OldState = Vec<(&'static str, Option<Vec<u8>>)>;
 
 /// What `git merge-tree` says about a merge that is no fast-forward.
 struct Computed {
@@ -108,14 +121,6 @@ struct Obstacle<'p> {
     repository: Option<&'p [u8]>,
 }
 
-/// The index that `read-tree` changes along with the files.
-#[derive(Clone, Copy)]
-enum Index {
-    Live,
-    /// The private copy, while the live one is locked.
-    Private,
-}
-
 /// A checkout in which something is merged.
 pub(super) struct Merge<'a> {
     engine: &'a GitEngine,
@@ -126,6 +131,23 @@ pub(super) struct Merge<'a> {
     described: String,
     head: String,
     source: String,
+}
+
+/// The entries `<mode> <object>` that both sides of a conflict have for a path,
+/// if any.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnmergedSides {
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
+}
+
+/// What became of a path in a conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedAs {
+    /// It is as this side had it.
+    Ours,
+    /// This side had deleted it, and it has the other side's content.
+    Restored,
 }
 
 impl GitEngine {
@@ -146,39 +168,49 @@ impl GitEngine {
         self.require_merge_without_signature_check(repo)
     }
 
-    /// The unmerged paths that more than one side has, each with the entry
-    /// `<mode> <object>` that this side has for it, if any.
-    pub fn unmerged_ours(&self, root: &Path) -> Result<BTreeMap<String, Option<String>>> {
-        let mut sides: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    /// The unmerged paths that more than one side has.
+    pub fn unmerged_sides(&self, root: &Path) -> Result<BTreeMap<String, UnmergedSides>> {
+        let mut stages: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (path, entry) in self.index_entries(root, "--unmerged")? {
-            sides.entry(path).or_default().push(entry);
+            stages.entry(path).or_default().push(entry);
         }
-        let ours = |entries: Vec<String>| {
+        let side = |entries: &[String], stage: &str| {
             let mut entries = entries.iter();
-            entries.find_map(|entry| entry.strip_suffix(" 2").map(str::to_owned))
+            entries.find_map(|entry| entry.strip_suffix(stage).map(str::to_owned))
         };
-        Ok(sides
+        Ok(stages
             .into_iter()
             .filter(|(_, entries)| entries.len() > 1)
-            .map(|(path, entries)| (path, ours(entries)))
+            .map(|(path, entries)| {
+                let ours = side(&entries, " 2");
+                let theirs = side(&entries, " 3");
+                (path, UnmergedSides { ours, theirs })
+            })
             .collect())
     }
 
-    /// Which of these paths, from [`Self::unmerged_ours`], are staged just as
-    /// this side had them, without the other side's change.
-    pub fn staged_as_ours(
+    /// Which of these paths, from [`Self::unmerged_sides`], are staged just as
+    /// one side had them, so that a change of the other side is not in the
+    /// result.
+    pub fn staged_as_one_side(
         &self,
         root: &Path,
-        ours: &BTreeMap<String, Option<String>>,
-    ) -> Result<Vec<String>> {
+        sides: &BTreeMap<String, UnmergedSides>,
+    ) -> Result<Vec<(String, StagedAs)>> {
         let staged: BTreeMap<_, _> = self.index_entries(root, "--stage")?.into_iter().collect();
-        Ok(ours
+        Ok(sides
             .iter()
-            .filter(|(path, ours)| {
-                let staged = staged.get(*path).map(|entry| entry.strip_suffix(" 0"));
-                staged == ours.as_deref().map(Some)
+            .filter_map(|(path, sides)| {
+                let staged = staged.get(path).map(|entry| entry.strip_suffix(" 0"));
+                let is = |side: &Option<String>| staged == side.as_deref().map(Some);
+                let staged_as = match sides {
+                    sides if is(&sides.ours) => StagedAs::Ours,
+                    // This side had deleted it.
+                    sides if sides.ours.is_none() && is(&sides.theirs) => StagedAs::Restored,
+                    _ => return None,
+                };
+                Some((path.clone(), staged_as))
             })
-            .map(|(path, _)| path.clone())
             .collect())
     }
 
@@ -360,20 +392,23 @@ impl<'a> Merge<'a> {
             return Ok(Merged::NoChanges);
         }
         let message = self.squash_message()?;
-        if let Some(refused) = self.apply(&tree, exit_code, Index::Live, sink)? {
+        if let Some(refused) = self.change_checkout(&tree, exit_code, sink)? {
             return Ok(refused);
         }
-        match self.write_state("SQUASH_MSG", &message) {
-            Ok(()) => Ok(Merged::Staged { tree }),
-            Err(error) => Err(self.undo_squash(&tree, &cause(&error))),
+        let mut state = OldState::new();
+        let result = self.write_state(&[("SQUASH_MSG", message)], &mut state);
+        let squashed = Squashed { tree, state };
+        match result {
+            Ok(()) => Ok(Merged::Staged(squashed)),
+            Err(error) => Err(self.undo_squash(&squashed, &cause(&error))),
         }
     }
 
     /// Take the files and the index of [`Merged::Staged`] back, because of
     /// `reason`.
-    pub(super) fn undo_squash(&self, tree: &str, reason: &str) -> EngineError {
-        self.remove_state(&["SQUASH_MSG"]);
-        self.take_back(tree, Index::Live, reason)
+    pub(super) fn undo_squash(&self, squashed: &Squashed, reason: &str) -> EngineError {
+        self.restore_state(&squashed.state);
+        self.take_back(&squashed.tree, reason)
     }
 
     /// The commit that is merged into.
@@ -494,7 +529,7 @@ impl<'a> Merge<'a> {
         exit_code: i32,
         sink: &mut dyn GitFrontend,
     ) -> Result<Option<Merged>> {
-        if let Some(refused) = self.apply(commit, exit_code, Index::Live, sink)? {
+        if let Some(refused) = self.change_checkout(commit, exit_code, sink)? {
             return Ok(Some(refused));
         }
         let log = format!("merge {}: {how}", self.name);
@@ -502,58 +537,106 @@ impl<'a> Merge<'a> {
         let moved = self.checkout.run(&args);
         if let Err(error) = moved.and_then(|output| checked("update-ref", output)) {
             // Another program moved the branch, or has it locked.
-            return Err(self.take_back(commit, Index::Live, &cause(&error)));
+            return Err(self.take_back(commit, &cause(&error)));
         }
         self.remove_state(&MERGE_STATE);
         Ok(None)
     }
 
-    /// Change the files and an index from `HEAD` to `tree`, or nothing if
-    /// something is in the way. As with Git, `ORIG_HEAD` says before where
-    /// `HEAD` is, and so nothing changes if that can't be written.
+    /// Change the files and the live index from `HEAD` to `tree`, or nothing if
+    /// something is in the way.
+    fn change_checkout(
+        &self,
+        tree: &str,
+        exit_code: i32,
+        sink: &mut dyn GitFrontend,
+    ) -> Result<Option<Merged>> {
+        let changes = self.changes(&self.head, tree)?;
+        self.refresh()?;
+        let mut locked = match self.checkout.lock_index() {
+            Ok(locked) => Some(locked),
+            Err(error) => return Ok(Some(refused(128, &cause(&error)))),
+        };
+        let before = self.before(&changes, std::iter::empty())?;
+        if let Some(refused) = self.apply(tree, exit_code, &changes, &before, sink)? {
+            return Ok(Some(refused));
+        }
+        self.publish(&mut locked, tree, &before, Ok(()))?;
+        Ok(None)
+    }
+
+    /// Replace the locked index by the private one if `result` is `Ok`. If
+    /// anything failed, take the files back, and keep the lock until then.
+    fn publish(
+        &self,
+        locked: &mut Option<PendingMetadataPublication>,
+        tree: &str,
+        before: &Before,
+        result: Result<()>,
+    ) -> Result<()> {
+        result
+            .and_then(|()| self.checkout.publish_index(locked))
+            .map_err(|error| self.undo(before, tree, &cause(&error)))
+    }
+
+    /// Change the files and the private index from `HEAD` to `tree`, while the
+    /// live index is locked. Nothing changes if something is in the way. As with
+    /// Git, `ORIG_HEAD` says before where `HEAD` is, and so nothing changes if
+    /// that can't be written.
     fn apply(
         &self,
         tree: &str,
         exit_code: i32,
-        index: Index,
+        changes: &[Change],
+        before: &Before,
         sink: &mut dyn GitFrontend,
     ) -> Result<Option<Merged>> {
-        let changes = self.changes(&self.head, tree)?;
-        if let Some(reason) = self.nested_in_the_way(&changes)? {
+        if let Some(reason) = self.nested_in_the_way(changes)? {
             return Ok(Some(refused(exit_code, &reason)));
         }
-        let moved_submodules = self.moved_submodules(&changes)?;
-        let before = commit_of(&self.checkout, "ORIG_HEAD")?;
+        let moved_submodules = self.moved_submodules(changes)?;
+        self.checkout.save_index(SAVED)?;
+        let args = ["read-tree", "-n", "-m", "-u", &self.head, tree];
+        let output = self.checkout.run_on_files(&args, b"")?;
+        if !output.status.success() {
+            let in_the_way = self.in_the_way(changes)?;
+            let reason = in_the_way.unwrap_or_else(|| text(&output.stderr));
+            return Ok(Some(refused(exit_code, &reason)));
+        }
+        let old = commit_of(&self.checkout, "ORIG_HEAD")?;
         self.set_ref("ORIG_HEAD", &self.head)
             .map_err(|error| EngineError::Git(format!("nothing was merged: {}", cause(&error))))?;
-        let result = self.read_tree(&self.head, tree, index);
-        if !matches!(&result, Ok(output) if output.status.success()) {
-            // Only tidiness: a leftover `ORIG_HEAD` does no harm.
-            let _ = match &before {
-                Some(before) => self.set_ref("ORIG_HEAD", before),
-                None => self.delete_ref("ORIG_HEAD"),
-            };
-        }
-        let output = result?;
-        let reason = text(&output.stderr);
-        if !output.status.success() {
-            let reason = self.in_the_way(&changes)?.unwrap_or(reason);
-            return Ok(Some(refused(exit_code, &reason)));
-        }
-        for line in reason.lines().map(str::to_owned).chain(moved_submodules) {
+        // This writes one file after the other, and is not a refusal any more.
+        let output = match self.read_tree(&self.head, tree) {
+            Ok(output) => output,
+            Err(error) => {
+                let error = self.undo(before, tree, &cause(&error));
+                // Only tidiness: a leftover `ORIG_HEAD` does no harm.
+                let _ = match &old {
+                    Some(old) => self.set_ref("ORIG_HEAD", old),
+                    None => self.delete_ref("ORIG_HEAD"),
+                };
+                return Err(error);
+            }
+        };
+        for line in output.lines().map(str::to_owned).chain(moved_submodules) {
             warn(sink, line);
         }
         Ok(None)
     }
 
-    fn read_tree(&self, from: &str, to: &str, index: Index) -> Result<Output> {
+    /// Change the files and the private index, and return what Git says.
+    fn read_tree(&self, from: &str, to: &str) -> Result<String> {
         let args = ["read-tree", "-m", "-u", from, to];
-        match index {
-            Index::Live => {
-                self.refresh()?;
-                self.live(&args)
-            }
-            Index::Private => self.checkout.run_on_files(&args, b""),
+        let output = self.checkout.run_on_files(&args, b"")?;
+        let reason = text(&output.stderr);
+        match output.status.success() {
+            true => Ok(reason),
+            false if reason.is_empty() => Err(EngineError::Git(format!(
+                "git read-tree failed: {}",
+                output.status
+            ))),
+            false => Err(EngineError::Git(reason)),
         }
     }
 
@@ -565,19 +648,23 @@ impl<'a> Merge<'a> {
         Ok(())
     }
 
-    /// Change the files and the index from `tree` back to `HEAD` as it was, and
-    /// say that nothing was merged because of `reason`.
-    fn take_back(&self, tree: &str, index: Index, reason: &str) -> EngineError {
-        let undone = self.read_tree(tree, &self.head, index);
-        let files = match undone {
-            Ok(output) if output.status.success() => {
-                "the tracked files are as they were (an ignored file that the merge replaced is \
-                 not restored)"
-                    .to_owned()
-            }
-            _ => format!(
-                "the files in {} still have the result of the merge or a part of it",
-                self.checkout.root().display()
+    /// Change the files and the live index from `tree`, which both have, back to
+    /// `HEAD` as it was, and say that nothing was merged because of `reason`.
+    fn take_back(&self, tree: &str, reason: &str) -> EngineError {
+        let undone = || -> Result<()> {
+            self.refresh()?;
+            let mut locked = Some(self.checkout.lock_index()?);
+            self.read_tree(tree, &self.head)?;
+            self.checkout.publish_index(&mut locked)
+        };
+        let files = match undone() {
+            Ok(()) => "the tracked files are as they were (an ignored file that the merge \
+                       replaced is not restored)"
+                .to_owned(),
+            Err(error) => format!(
+                "the files in {} still have the result of the merge or a part of it ({})",
+                self.checkout.root().display(),
+                cause(&error)
             ),
         };
         EngineError::Git(format!("nothing was merged, and {files}: {reason}"))
@@ -587,6 +674,11 @@ impl<'a> Merge<'a> {
     /// files or something of another repository, if there is such a file.
     fn nested_in_the_way(&self, changes: &[Change]) -> Result<Option<String>> {
         let root = WorkTree::open(self.checkout.root()).map_err(io)?;
+        let removed: HashSet<&[u8]> = changes
+            .iter()
+            .filter(|c| c.old_mode != NOTHING && c.new_mode == NOTHING)
+            .map(|c| c.path.as_slice())
+            .collect();
         let mut output = String::new();
         for change in changes {
             let was_submodule = change.old_mode == SUBMODULE;
@@ -595,7 +687,9 @@ impl<'a> Merge<'a> {
             {
                 continue;
             }
-            let Some(Obstacle { path, repository }) = self.obstacle(&root, &change.path)? else {
+            let Some(Obstacle { path, repository }) =
+                self.obstacle(&root, &change.path, &removed)?
+            else {
                 continue;
             };
             let shown = display(path);
@@ -609,10 +703,13 @@ impl<'a> Merge<'a> {
                 }
                 None => continue,
             };
+            let replacement = match path == change.path.as_slice() {
+                true => "a file".to_owned(),
+                false => format!("a directory with {}", display(&change.path)),
+            };
             output.push_str(&format!(
-                "error: {shown} {what}, and the merge would replace it by {}. Move it out of the \
-                 way, then merge again.\n",
-                display(&change.path)
+                "error: {shown} {what}, and the merge would replace it by {replacement}. Move it \
+                 out of the way, then merge again.\n"
             ));
         }
         Ok((!output.is_empty()).then_some(output))
@@ -620,11 +717,17 @@ impl<'a> Merge<'a> {
 
     /// What is in the way of a new file at `path`: a file there or in place of a
     /// directory above, or a directory with something in it.
-    fn obstacle<'p>(&self, root: &WorkTree, path: &'p [u8]) -> Result<Option<Obstacle<'p>>> {
+    /// `removed` are the tracked files that the merge deletes.
+    fn obstacle<'p>(
+        &self,
+        root: &WorkTree,
+        path: &'p [u8],
+        removed: &HashSet<&[u8]>,
+    ) -> Result<Option<Obstacle<'p>>> {
         let mut repository = None;
         for parent in parents(path).chain([path]) {
             let relative = path_from_git_bytes(parent);
-            match root.entry(&relative).map_err(io)? {
+            match root.entry(&relative).map_err(io_at(parent))? {
                 WorkTreeEntry::File { .. } | WorkTreeEntry::Link(_) => {
                     return Ok(Some(Obstacle {
                         path: parent,
@@ -632,15 +735,14 @@ impl<'a> Merge<'a> {
                     }))
                 }
                 WorkTreeEntry::Directory { empty: false } if parent == path => {
-                    if repository.is_none() && has_repository(&self.checkout.root().join(relative))?
+                    if repository.is_none() && has_repository(self.checkout.root(), path, removed)?
                     {
                         repository = Some(path);
                     }
                     return Ok(Some(Obstacle { path, repository }));
                 }
                 WorkTreeEntry::Directory { empty: false } => {
-                    let dot_git = root.entry(&relative.join(".git")).map_err(io)?;
-                    if !matches!(dot_git, WorkTreeEntry::Absent) {
+                    if is_repository(root, parent)? {
                         repository = Some(parent);
                     }
                 }
@@ -731,7 +833,9 @@ impl<'a> Merge<'a> {
             .iter()
             .filter(|c| c.old_mode == SUBMODULE && c.new_mode == SUBMODULE)
         {
-            let entry = root.entry(&path_from_git_bytes(path)).map_err(io)?;
+            let entry = root
+                .entry(&path_from_git_bytes(path))
+                .map_err(io_at(path))?;
             if matches!(entry, WorkTreeEntry::Directory { empty: false }) {
                 notices.push(format!(
                     "{}: the merge records another commit for this submodule; its files were not changed. `git submodule update` in {} checks that commit out",
@@ -755,34 +859,19 @@ impl<'a> Merge<'a> {
         self.refresh()?;
         // Until the new index is complete, nobody can commit the files with
         // conflict markers as if they were resolved.
-        let locked = self.checkout.lock_index()?;
-        let outside = self.outside_sparse(computed)?;
-        if let Some(path) = self.first_existing(&outside)? {
-            let reason = format!(
-                "error: {} is outside the sparse checkout and has a conflict, but there is a \
-                 file in its place. Move it out of the way, then merge again.",
-                display(path)
-            );
-            return Ok(refused(2, &reason));
-        }
-        if let Some(refused) = self.apply(&computed.tree, 2, Index::Private, sink)? {
+        let mut locked = Some(self.checkout.lock_index()?);
+        let changes = self.changes(&self.head, &computed.tree)?;
+        let before = self.before(&changes, computed.unmerged.keys())?;
+        if let Some(refused) = self.outside_in_the_way(computed)? {
             return Ok(refused);
         }
-        let mut written = Vec::new();
-        let result = self
-            .write_conflict(computed, &state, &mut written)
-            .and_then(|()| self.checkout.publish_index(locked));
-        if let Err(error) = result {
-            self.remove_state(&state.iter().map(|(name, _)| *name).collect::<Vec<_>>());
-            for path in written {
-                let _ = fs::remove_file(path);
-            }
-            let reason = match self.checkout.restore_index() {
-                Ok(()) => cause(&error),
-                Err(also) => format!("{}; {}", cause(&error), cause(&also)),
-            };
-            return Err(self.take_back(&computed.tree, Index::Private, &reason));
+        if let Some(refused) = self.apply(&computed.tree, 2, &changes, &before, sink)? {
+            return Ok(refused);
         }
+        let mut old = OldState::new();
+        let result = self.write_conflict(computed, &before, &state, &mut old);
+        self.publish(&mut locked, &computed.tree, &before, result)
+            .inspect_err(|_| self.restore_state(&old))?;
 
         // The merge is complete now. What follows is for convenience.
         let _ = self.set_ref("AUTO_MERGE", &computed.tree);
@@ -825,16 +914,16 @@ impl<'a> Merge<'a> {
         Ok(state)
     }
 
-    /// Complete the private index and the files, and write `state`. `written`
-    /// gets the files that `read-tree` can't take back.
+    /// Complete the private index and the files, and write `state`. `old` gets
+    /// what `state` replaces.
     fn write_conflict(
         &self,
         computed: &Computed,
-        state: &[(&str, Vec<u8>)],
-        written: &mut Vec<PathBuf>,
+        before: &Before,
+        state: &[(&'static str, Vec<u8>)],
+        old: &mut OldState,
     ) -> Result<()> {
-        self.checkout.save_index()?;
-        self.write_sparse_files(computed, written)?;
+        self.write_marked_files(computed, before)?;
         let mut entries = Vec::new();
         for (path, stages) in &computed.unmerged {
             let mut add = |value: &str| {
@@ -854,44 +943,69 @@ impl<'a> Merge<'a> {
         if self.head_moved()? {
             return Err(EngineError::Git("HEAD changed meanwhile; retry".into()));
         }
-        for (name, content) in state {
-            self.write_state(name, content)?;
-        }
-        Ok(())
+        self.write_state(state, old)
     }
 
-    /// `read-tree` writes no file outside a sparse checkout, but one with a
-    /// conflict has to be there.
-    fn write_sparse_files(&self, computed: &Computed, written: &mut Vec<PathBuf>) -> Result<()> {
-        let outside = self.outside_sparse(computed)?;
-        if outside.is_empty() {
+    /// Refuse a conflict outside a sparse checkout if there is a file in its
+    /// place that is not the one of the index. Without a sparse checkout,
+    /// `read-tree` finds an edit of a file with the skip-worktree mark.
+    fn outside_in_the_way(&self, computed: &Computed) -> Result<Option<Merged>> {
+        let boolean = ["config", "--type=bool", "--get", "core.sparseCheckout"];
+        if self.checkout.text(&boolean)?.as_deref() != Some("true") {
+            return Ok(None);
+        }
+        let marked = self.skip_worktree(computed)?;
+        let root = WorkTree::open(self.checkout.root()).map_err(io)?;
+        for path in self.checkout.unequal(&slices(&marked))? {
+            let relative = path_from_git_bytes(&path);
+            if !root.is_missing(&relative).map_err(io_at(&path))? {
+                let reason = format!(
+                    "error: {} is outside the sparse checkout and has a conflict, but there is a \
+                     file in its place. Move it out of the way, then merge again.",
+                    display(&path)
+                );
+                return Ok(Some(refused(2, &reason)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `read-tree` may leave out files with the skip-worktree mark, such as those
+    /// outside a sparse checkout, but one with a conflict has to be there.
+    fn write_marked_files(&self, computed: &Computed, before: &Before) -> Result<()> {
+        let marked = self.skip_worktree(computed)?;
+        let unwritten = self.checkout.unequal(&slices(&marked))?;
+        if unwritten.is_empty() {
             return Ok(());
         }
-        if let Some(path) = self.first_existing(&outside)? {
-            return Err(EngineError::Git(format!(
-                "there is a file in the way of {}",
-                display(path)
-            )));
-        }
-        let root = self.checkout.root();
-        written.extend(
-            outside
-                .iter()
-                .map(|path| root.join(path_from_git_bytes(path))),
-        );
-        let mut input = Vec::new();
-        for path in &outside {
-            input.extend_from_slice(path);
-            input.push(0);
+        let root = WorkTree::open(self.checkout.root()).map_err(io)?;
+        for path in &unwritten {
+            let relative = path_from_git_bytes(path);
+            if root.is_missing(&relative).map_err(io_at(path))? {
+                continue;
+            }
+            let now = look(&root, path)?;
+            // Nobody has changed it since it was found equal to the index.
+            let unchanged = before.is(path, &now) && matches!(now, Seen::File(_) | Seen::Link(_));
+            if !unchanged {
+                return Err(EngineError::Git(format!(
+                    "there is a file in the way of {}",
+                    display(path)
+                )));
+            }
+            fs::remove_file(self.checkout.root().join(relative)).map_err(io_at(path))?;
         }
         let args = ["checkout-index", "--ignore-skip-worktree-bits"];
         let args = [&args[..], &["-z", "--stdin"]].concat();
+        let unwritten: Vec<_> = unwritten.iter().map(Vec::as_slice).collect();
+        let input = nul_joined(&unwritten);
         checked("checkout-index", self.checkout.run_on_files(&args, &input)?)?;
         Ok(())
     }
 
-    /// The unmerged paths that the sparse checkout leaves out of the files.
-    fn outside_sparse(&self, computed: &Computed) -> Result<Vec<Vec<u8>>> {
+    /// The unmerged paths whose entry has the skip-worktree mark. A sparse
+    /// checkout sets it, and `git update-index --skip-worktree`.
+    fn skip_worktree(&self, computed: &Computed) -> Result<Vec<Vec<u8>>> {
         let listed = self.checkout.run_on_files(&["ls-files", "-t", "-z"], b"")?;
         let listed = checked("ls-files", listed)?;
         Ok(nul_separated(&listed)
@@ -899,16 +1013,6 @@ impl<'a> Merge<'a> {
             .filter(|path| computed.unmerged.contains_key(*path))
             .map(<[u8]>::to_vec)
             .collect())
-    }
-
-    fn first_existing<'p>(&self, paths: &'p [Vec<u8>]) -> Result<Option<&'p [u8]>> {
-        let root = WorkTree::open(self.checkout.root()).map_err(io)?;
-        for path in paths {
-            if !root.is_missing(&path_from_git_bytes(path)).map_err(io)? {
-                return Ok(Some(path));
-            }
-        }
-        Ok(None)
     }
 
     /// The comment that Git adds to the message of a merge with conflicts.
@@ -971,8 +1075,41 @@ impl<'a> Merge<'a> {
         Ok(message)
     }
 
+    /// Replace files of the Git directory. `old` gets what each one had.
+    fn write_state(&self, state: &[(&'static str, Vec<u8>)], old: &mut OldState) -> Result<()> {
+        let directory = WorkTree::open(self.checkout.git_dir()).map_err(io)?;
+        for (name, content) in state {
+            let entry = directory.entry(Path::new(name));
+            let before = match entry.map_err(io_at(name.as_bytes()))? {
+                WorkTreeEntry::File { mut file, .. } => {
+                    let mut content = Vec::new();
+                    file.read_to_end(&mut content)
+                        .map_err(io_at(name.as_bytes()))?;
+                    Some(content)
+                }
+                _ => None,
+            };
+            self.replace_state(name, content)?;
+            old.push((name, before));
+        }
+        Ok(())
+    }
+
+    /// Go back to what [`Self::write_state`] found. Only tidiness, as Git goes
+    /// on from none of these files alone.
+    fn restore_state(&self, old: &OldState) {
+        for (name, before) in old {
+            match before {
+                Some(content) => {
+                    let _ = self.replace_state(name, content);
+                }
+                None => self.remove_state(&[name]),
+            }
+        }
+    }
+
     /// Replace a file of the Git directory, without following a link there.
-    fn write_state(&self, name: &str, content: &[u8]) -> Result<()> {
+    fn replace_state(&self, name: &str, content: &[u8]) -> Result<()> {
         let mut builder = tempfile::Builder::new();
         #[cfg(unix)]
         {
@@ -986,7 +1123,7 @@ impl<'a> Merge<'a> {
             .map_err(io)?;
         file.write_all(content).map_err(io)?;
         file.persist(self.checkout.git_dir().join(name))
-            .map_err(|error| io(error.error))?;
+            .map_err(|error| io_at(name.as_bytes())(error.error))?;
         Ok(())
     }
 
@@ -1080,7 +1217,7 @@ pub(super) fn report(
             }
             return Ok(());
         }
-        Merged::Staged { .. } | Merged::NoChanges => return Ok(()),
+        Merged::Staged(_) | Merged::NoChanges => return Ok(()),
     };
     info(sink, text);
     Ok(())
@@ -1124,21 +1261,54 @@ fn parse_merge_tree(output: &[u8], conflict: bool) -> Result<Computed> {
     })
 }
 
-/// Whether there is a `.git` in this directory or below. Links aren't followed.
-fn has_repository(directory: &Path) -> Result<bool> {
-    let mut directories = vec![directory.to_owned()];
-    while let Some(directory) = directories.pop() {
-        for entry in fs::read_dir(directory).map_err(io)? {
-            let entry = entry.map_err(io)?;
-            if entry.file_name().eq_ignore_ascii_case(".git") {
+/// Whether the directory `path` is a repository: it has a `.git`, or is a bare
+/// one. Links aren't followed.
+fn is_repository(root: &WorkTree, path: &[u8]) -> Result<bool> {
+    let entry = |name: &str| {
+        let relative = path_from_git_bytes(path).join(name);
+        root.entry(&relative).map_err(io_at(path))
+    };
+    Ok(!matches!(entry(".git")?, WorkTreeEntry::Absent)
+        || !matches!(entry("HEAD")?, WorkTreeEntry::Absent)
+            && matches!(entry("objects")?, WorkTreeEntry::Directory { .. })
+            && matches!(entry("refs")?, WorkTreeEntry::Directory { .. }))
+}
+
+/// Whether the directory `path` or one below is a repository. Links aren't
+/// followed. A bare one whose files are all in `removed` doesn't count: the
+/// outer repository tracks them, so they are in its history.
+fn has_repository(root: &Path, path: &[u8], removed: &HashSet<&[u8]>) -> Result<bool> {
+    let open = WorkTree::open(root).map_err(io)?;
+    let mut directories = vec![(path.to_vec(), false)];
+    while let Some((directory, bare)) = directories.pop() {
+        let bare = bare || is_repository(&open, &directory)?;
+        let entries = fs::read_dir(root.join(path_from_git_bytes(&directory)));
+        for entry in entries.map_err(io_at(&directory))? {
+            let entry = entry.map_err(io_at(&directory))?;
+            let name = entry.file_name();
+            if name.eq_ignore_ascii_case(".git") {
                 return Ok(true);
             }
-            if entry.file_type().map_err(io)?.is_dir() {
-                directories.push(entry.path());
+            let below = [&directory, &b"/"[..], &path_to_git_bytes(&name)].concat();
+            if entry.file_type().map_err(io_at(&below))?.is_dir() {
+                directories.push((below, bare));
+            } else if bare && !removed.contains(below.as_slice()) {
+                return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+fn path_to_git_bytes(name: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStrExt::as_bytes(name).to_vec();
+    #[cfg(not(unix))]
+    return name.to_string_lossy().into_owned().into_bytes();
+}
+
+fn slices(paths: &[Vec<u8>]) -> Vec<&[u8]> {
+    paths.iter().map(Vec::as_slice).collect()
 }
 
 fn refused(exit_code: i32, output: &str) -> Merged {
@@ -1192,4 +1362,9 @@ fn warn(sink: &mut dyn GitFrontend, text: String) {
 
 fn io(error: std::io::Error) -> EngineError {
     EngineError::Git(format!("merge: {error}"))
+}
+
+/// An error that names the path in the checkout.
+fn io_at(path: &[u8]) -> impl Fn(std::io::Error) -> EngineError + '_ {
+    move |error| EngineError::Git(format!("merge: {}: {error}", display(path)))
 }
