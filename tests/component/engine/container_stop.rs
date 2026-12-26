@@ -149,6 +149,45 @@ fn a_stop_reports_gone_only_when_the_runtime_confirmed_it(
     }
 }
 
+/// A container removed between a listing and its inspect is "not found";
+/// one that is still listed, or a runtime that cannot be asked, is an error.
+#[test]
+fn a_container_that_vanished_since_its_listing_is_not_found() {
+    for (bin, _, list, listed) in RUNTIMES {
+        let mut s = crate::support::sandbox(
+            "engine::container_stop::a_container_that_vanished_since_its_listing_is_not_found",
+        );
+        opt_in(&mut s);
+        let fake = s.install_fake(crate::support::fake_cli_exe(), bin);
+        let runtime = runtime(&s, bin);
+        let label = || runtime.resource_label(&handle(), "awman.execution");
+
+        fake.on(&["inspect"]).stderr("no such object\n").exit(1);
+        fake.on(&[list])
+            .stdout(if bin == "docker" { "" } else { "[]" });
+        assert!(
+            matches!(label(), Err(EngineError::AgentNotFound { .. })),
+            "{bin}"
+        );
+
+        if bin == "container" {
+            // Apple Containers 0.12 answers an empty list instead of failing.
+            fake.on(&["inspect"]).stdout("[]");
+            assert!(matches!(label(), Err(EngineError::AgentNotFound { .. })));
+            fake.on(&["inspect"]).stderr("not found\n").exit(1);
+        }
+
+        // Still listed: the inspect failed for another reason.
+        fake.on(&[list]).stdout(listed);
+        assert!(matches!(label(), Err(EngineError::Container(_))), "{bin}");
+
+        // The runtime is down: that is never "gone".
+        fake.on(&[list]).stderr("cannot connect\n").exit(1);
+        assert!(matches!(label(), Err(EngineError::Container(_))), "{bin}");
+        s.finish();
+    }
+}
+
 struct Io(Option<AgentIo>);
 impl awman::data::message::UserMessageSink for Io {
     fn write_message(&mut self, _: awman::data::message::UserMessage) {}

@@ -158,6 +158,7 @@ pub trait AgentRuntimeEngine: Send + Sync {
     /// gone; an error means it may still be running. Call `remove_agent`
     /// afterwards: a runtime may or may not have removed it already.
     /// Read an execution label from a runtime-owned resource, never its name alone.
+    /// `AgentNotFound` when the resource has gone since it was listed.
     fn resource_label(
         &self,
         _handle: &AgentHandle,
