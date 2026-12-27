@@ -854,7 +854,14 @@ async fn a_moved_branch_is_merged_unless_awman_pushed_it() {
     world.remote(&["update-ref", "-d", "refs/heads/work/42"]);
     let theirs = world.push(write("theirs.txt", "theirs"));
     let next = world.from(&id).await;
-    assert_eq!(next.head(), theirs);
+    assert_eq!(
+        next.head(),
+        theirs,
+        "refs of the remote:\n{}\ncommits of the remote:\n{}\nrefs of the clone:\n{}",
+        world.remote(&["for-each-ref"]),
+        world.remote(&["log", "--all", "--format=%H %P %s", "-12"]),
+        world.git(&next.clone, &["for-each-ref"]),
+    );
     let files = ["a", "new.txt", "theirs.txt"].map(|file| next.read(file).unwrap());
     assert_eq!(files, ["mine", "new", "theirs"]);
     assert_ne!(next.take(1, true).await, id);
