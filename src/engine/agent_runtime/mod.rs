@@ -31,6 +31,7 @@ pub mod frontend;
 pub mod output_tail;
 pub mod program_status;
 pub mod session;
+pub mod stop;
 
 pub use background::{AgentExec, ExecOutput};
 pub use capabilities::{Capabilities, ImageAcquisition};
@@ -40,6 +41,7 @@ pub use execution::{
 };
 pub use frontend::{AgentFrontend, AgentIo, AgentProgress, AgentStatus};
 pub use output_tail::{OutputTail, DEFAULT_OUTPUT_TAIL_LINES};
+pub use stop::{StopOutcome, StopRequest};
 
 /// What every agent runtime must support. The trait surface Layer 2
 /// programs against; backend-specific decisions branch on
@@ -154,9 +156,6 @@ pub trait AgentRuntimeEngine: Send + Sync {
         })
     }
 
-    /// Explicitly stop a running agent. `Ok` when it is stopped or already
-    /// gone; an error means it may still be running. Call `remove_agent`
-    /// afterwards: a runtime may or may not have removed it already.
     /// Read an execution label from a runtime-owned resource, never its name alone.
     /// `AgentNotFound` when the resource has gone since it was listed.
     fn resource_label(
@@ -166,7 +165,19 @@ pub trait AgentRuntimeEngine: Send + Sync {
     ) -> Result<Option<String>, EngineError> {
         Err(EngineError::NotImplemented("resource label inspection"))
     }
-    fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError>;
+
+    /// Stop an agent and remove its container, within the request's one
+    /// overall deadline. [`StopOutcome::Gone`] only when the runtime
+    /// confirmed that the container no longer exists (already gone counts);
+    /// [`StopOutcome::NotConfirmed`] means the agent may still be running.
+    /// An error is a stop that could not be tried, such as a missing runtime
+    /// CLI: nothing is known about the agent then either.
+    ///
+    /// When the runtime itself hangs, no code can promise "gone within N
+    /// seconds": the answer is `NotConfirmed` at the deadline, and the hung
+    /// call is killed or abandoned.
+    fn stop(&self, handle: &AgentHandle, request: &StopRequest)
+        -> Result<StopOutcome, EngineError>;
 
     /// Attach to an already-running agent this process did not start.
     ///
@@ -183,6 +194,17 @@ pub trait AgentRuntimeEngine: Send + Sync {
     /// prefix predicate, the builtin runtime's sandbox list name filter. The
     /// name prefix is the one identity channel all backends share.
     fn list_running_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError>;
+
+    /// Agents in EVERY state (created and never started, running, paused,
+    /// restarting, exited, dead) whose name starts with `prefix`. Cleanup
+    /// uses this: the running list misses a container that was created and
+    /// may still start. No default: a runtime that answered with its running
+    /// agents would silently leave one behind.
+    fn list_all_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError>;
+
+    /// Agents in every state that carry the label `key` with exactly `value`.
+    /// `UnsupportedOnRuntime` when the runtime cannot tell.
+    fn list_all_with_label(&self, key: &str, value: &str) -> Result<Vec<AgentHandle>, EngineError>;
 
     /// Stopped agents still present in the runtime (`awman agents ls -a`).
     /// Default: none. `ContainerRuntime` forwards to its backend (Apple's

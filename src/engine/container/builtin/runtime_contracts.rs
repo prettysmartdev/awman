@@ -3,7 +3,7 @@ use super::{backend::BuiltinBackend, driver::*, naming, paths::BuiltinPaths};
 use crate::{
     data::session::AgentHandle,
     engine::{
-        agent_runtime::AgentStats,
+        agent_runtime::{AgentStats, StopOutcome, StopRequest},
         container::{backend::ContainerBackend, runtime::BuiltinRuntimeSettings},
         error::EngineError,
     },
@@ -15,7 +15,12 @@ use std::{
 };
 
 #[derive(Default)]
-struct Driver(Mutex<Option<SandboxSummary>>, std::sync::atomic::AtomicBool);
+struct Driver(
+    Mutex<Option<SandboxSummary>>,
+    std::sync::atomic::AtomicBool,
+    /// The next stop hangs until this is released.
+    Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+);
 impl SandboxDriver for Driver {
     fn hypervisor_available(&self) -> Result<(), EngineError> {
         Ok(())
@@ -57,6 +62,9 @@ impl SandboxDriver for Driver {
         _: Duration,
         remove: bool,
     ) -> Result<(), EngineError> {
+        if let Some(released) = self.2.lock().unwrap().take() {
+            let _ = released.recv();
+        }
         let mut state = self.0.lock().unwrap();
         if let Some(current) = state.as_mut() {
             naming::check_owner(&current.labels, owner)?;
@@ -228,7 +236,7 @@ fn backend(s: &awman_test_support::TestSandbox, driver: Arc<Driver>) -> BuiltinB
 }
 
 #[test]
-fn explicit_stop_preserves_get_and_remove_checks_current_owner() {
+fn explicit_stop_deletes_the_sandbox_and_checks_its_generation_and_owner() {
     let s = awman_test_support::TestSandbox::new();
     let driver = Arc::new(Driver::default());
     let backend = backend(&s, driver.clone());
@@ -268,11 +276,33 @@ fn explicit_stop_preserves_get_and_remove_checks_current_owner() {
         Some(name)
     );
     assert!(backend.remove_agent(&original.id).is_err());
-    backend.stop(&original).unwrap();
-    backend.stop(&original).unwrap();
+    // Awman itself ends a session without deleting it; it stays listed.
+    driver
+        .finish_owned(&original.id, "test-owner/generation", Duration::ZERO, false)
+        .unwrap();
     assert!(driver.get(&original.id).unwrap().stopped);
     assert!(!backend.inspect(&original).unwrap().running);
     assert_eq!(backend.list_stopped().unwrap().len(), 1);
+    assert!(backend.list_running_all().unwrap().is_empty());
+    assert_eq!(
+        backend.list_all_with_name_prefix("awman-").unwrap().len(),
+        1
+    );
+    assert!(backend
+        .list_all_with_name_prefix("other-")
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        backend
+            .list_all_with_label(naming::LABEL_NAME, name)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(backend
+        .list_all_with_label(naming::LABEL_NAME, "awman")
+        .unwrap()
+        .is_empty());
     assert!(driver.remove_stopped(&original.id, "wrong-owner").is_err());
     {
         let mut state = driver.0.lock().unwrap();
@@ -284,7 +314,7 @@ fn explicit_stop_preserves_get_and_remove_checks_current_owner() {
         current.stopped = false;
     }
     assert!(matches!(
-        backend.stop(&original),
+        backend.stop(&original, &StopRequest::graceful()),
         Err(EngineError::BuiltinAgentReplaced { .. })
     ));
     assert!(!driver.get(&original.id).unwrap().stopped);
@@ -292,18 +322,74 @@ fn explicit_stop_preserves_get_and_remove_checks_current_owner() {
         .finish_owned(&original.id, "test-owner/generation", Duration::ZERO, true)
         .is_err());
     let replacement = driver.get(&original.id).unwrap().handle;
-    backend.stop(&replacement).unwrap();
+    driver
+        .finish_owned(
+            &replacement.id,
+            "test-owner/replacement",
+            Duration::ZERO,
+            false,
+        )
+        .unwrap();
     assert!(backend
         .remove_agent_checked(&original, "old-execution")
         .is_err());
     assert!(driver.get(&replacement.id).unwrap().stopped);
-    backend.remove_agent(&replacement.id).unwrap();
-    backend.remove_agent(&replacement.id).unwrap();
-    backend.stop(&replacement).unwrap();
+    // An explicit stop deletes the sandbox, and one that is gone is stopped.
+    for _ in 0..2 {
+        assert_eq!(
+            backend
+                .stop(&replacement, &StopRequest::graceful())
+                .unwrap(),
+            StopOutcome::Gone
+        );
+        backend.remove_agent(&replacement.id).unwrap();
+    }
     assert!(matches!(
         driver.get(&replacement.id),
         Err(EngineError::AgentNotFound { .. })
     ));
+}
+
+#[test]
+fn a_hung_stop_is_not_confirmed_at_the_requests_deadline() {
+    let s = awman_test_support::TestSandbox::new();
+    let driver = Arc::new(Driver::default());
+    let backend = backend(&s, driver.clone());
+    let name = "awman-hung";
+    let labels = naming::labels(
+        name,
+        "test-owner/generation",
+        naming::LaunchLabels {
+            vcpus: 1,
+            memory_mib: 512,
+            network_mode: "none",
+        },
+        &[],
+    )
+    .unwrap();
+    let handle = AgentHandle {
+        id: naming::sandbox_name_for(name),
+        name: name.into(),
+        image_tag: "fixture".into(),
+        started_at: chrono::Utc::now(),
+    };
+    *driver.0.lock().unwrap() = Some(SandboxSummary {
+        handle: handle.clone(),
+        labels,
+        stopped: false,
+    });
+    let (release, released) = std::sync::mpsc::channel();
+    *driver.2.lock().unwrap() = Some(released);
+    let started = std::time::Instant::now();
+    let outcome = backend
+        .stop(&handle, &StopRequest::kill(Duration::from_millis(200)))
+        .unwrap();
+    assert!(
+        matches!(outcome, StopOutcome::NotConfirmed { .. }),
+        "{outcome:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    release.send(()).unwrap();
 }
 
 #[test]

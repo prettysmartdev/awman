@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use super::cancel::{CommandCanceller, TokenRegistry};
 use super::event_bus::EventBus;
-use super::owned_runtime::stop_command_containers;
+use super::owned_runtime::{stop_command_containers, CommandStops};
 
 use super::WorkerConfig;
 use crate::command::daemon_api::session_snapshots::SessionSnapshotWork;
@@ -451,7 +451,13 @@ impl WorkerServices {
             .map(|id| id.as_str())
             .chain(recovered.iter().map(String::as_str))
         {
-            match stop_command_containers(engines.runtime.clone(), command_id).await {
+            let stops = stop_command_containers(
+                engines.runtime.clone(),
+                command_id,
+                crate::engine::agent_runtime::StopRequest::graceful(),
+            )
+            .await;
+            match stops.and_then(CommandStops::into_result) {
                 Ok(0) => {}
                 Ok(count) => {
                     tracing::info!(

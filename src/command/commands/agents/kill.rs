@@ -18,7 +18,7 @@ use crate::command::dispatch::BuildContext;
 use crate::command::error::CommandError;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::engine::agent_runtime::session::remove_stopped_agent;
-use crate::engine::agent_runtime::AgentRuntimeEngine;
+use crate::engine::agent_runtime::{AgentHandle, AgentRuntimeEngine, StopOutcome, StopRequest};
 use crate::engine::error::EngineError;
 
 /// The answer to the kill confirmation.
@@ -76,6 +76,22 @@ impl AgentsKillCommand {
         &self.flags
     }
 
+    /// Stop the agent. One that no longer runs but is still there counts:
+    /// [`Self::remove`] then tries again, and reports what it left.
+    fn stop(runtime: &dyn AgentRuntimeEngine, handle: &AgentHandle) -> Result<(), EngineError> {
+        let outcome = runtime.stop(handle, &StopRequest::graceful())?;
+        let is_stopped = || {
+            let listed = |agents: Vec<AgentHandle>| agents.iter().any(|h| h.id == handle.id);
+            Ok::<_, EngineError>(
+                !listed(runtime.list_running_all()?) && listed(runtime.list_stopped()?),
+            )
+        };
+        match outcome {
+            StopOutcome::NotConfirmed { .. } if is_stopped().unwrap_or(false) => Ok(()),
+            outcome => outcome.into_result(),
+        }
+    }
+
     /// Best-effort removal after a successful stop; see [`remove_stopped_agent`].
     fn remove(&self, frontend: &mut dyn AgentsCommandFrontend, snapshot: &AgentSnapshot) -> bool {
         match remove_stopped_agent(self.runtime.as_ref(), &snapshot.id) {
@@ -117,7 +133,8 @@ impl Command for AgentsKillCommand {
 
         // The stop waits through the runtime's grace period: off the executor.
         let (stopping, handle) = (self.runtime.clone(), resolved.handle.clone());
-        let stopped = tokio::task::spawn_blocking(move || stopping.stop(&handle)).await;
+        let stopped =
+            tokio::task::spawn_blocking(move || Self::stop(stopping.as_ref(), &handle)).await;
         let stopped = stopped.map_err(|e| EngineError::Other(format!("the stop task failed: {e}")));
         stopped.and_then(|stopped| stopped).map_err(|e| match e {
             // Never stop the newer sandbox that reused the name.

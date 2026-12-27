@@ -543,12 +543,17 @@ mod driver {
                 },
                 |container| {
                     runtime
-                        .stop(&awman::data::session::AgentHandle {
-                            id: container.container_id().to_owned(),
-                            image_tag: args.tag.clone(),
-                            name: container.container_id().to_owned(),
-                            started_at: chrono::Utc::now(),
-                        })
+                        .stop(
+                            &awman::data::session::AgentHandle {
+                                id: container.container_id().to_owned(),
+                                image_tag: args.tag.clone(),
+                                name: container.container_id().to_owned(),
+                                started_at: chrono::Utc::now(),
+                            },
+                            &awman::engine::agent_runtime::StopRequest::graceful(),
+                        )
+                        .unwrap()
+                        .into_result()
                         .unwrap();
                 },
             );

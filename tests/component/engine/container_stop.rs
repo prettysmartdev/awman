@@ -6,11 +6,13 @@ use awman::data::session::AgentHandle;
 use awman::engine::agent_runtime::session::{self, SessionFrontend};
 use awman::engine::agent_runtime::{
     AgentExecution, AgentFrontend, AgentIo, AgentProgress, AgentRuntimeEngine, AgentStatus,
+    StopOutcome, StopRequest,
 };
 use awman::engine::container::options::{ContainerName, ImageRef, ResolvedContainerOptions};
 use awman::engine::container::ContainerRuntime;
 use awman::engine::error::EngineError;
 use awman_test_support::fakes::FakeCli;
+use std::time::{Duration, Instant};
 
 const NAME: &str = "awman-stop-fixture";
 
@@ -89,10 +91,23 @@ fn a_stop_reports_gone_only_when_the_runtime_confirmed_it(
         let remove = ["rm", NAME].map(String::from).to_vec();
         let empty = if bin == "docker" { "" } else { "[]" };
 
+        let gone = |request: &StopRequest| {
+            assert_eq!(
+                runtime.stop(&handle(), request).unwrap(),
+                StopOutcome::Gone,
+                "{bin}"
+            );
+        };
+        let not_confirmed = |request: &StopRequest| match runtime.stop(&handle(), request) {
+            Ok(StopOutcome::NotConfirmed { reason }) => reason,
+            other => panic!("{bin}: {other:?}"),
+        };
+        let graceful = StopRequest::graceful();
+
         // Stopped: exactly one stop with the runtime's grace, one remove.
         fake.on(&["stop"]);
         fake.on(&["rm"]);
-        runtime.stop(&handle()).unwrap();
+        gone(&graceful);
         assert_eq!(calls(&fake, 0), [stop.clone(), remove.clone()], "{bin}");
 
         // Already gone: both refused, and the listing does not have it.
@@ -100,39 +115,54 @@ fn a_stop_reports_gone_only_when_the_runtime_confirmed_it(
         fake.on(&["stop"]).stderr("no such container\n").exit(1);
         fake.on(&["rm"]).stderr("no such container\n").exit(1);
         fake.on(&[list]).stdout(empty);
-        runtime.stop(&handle()).unwrap();
+        gone(&graceful);
         assert_eq!(calls(&fake, seen)[..2], [stop.clone(), remove.clone()]);
         assert_eq!(calls(&fake, seen)[2][0], list, "{bin}: looked up");
 
         // Removed on exit by the runtime: the removal fails, but it is gone.
         fake.on(&["stop"]);
-        runtime.stop(&handle()).unwrap();
+        gone(&graceful);
 
         // Refused and still listed: it may still run.
         fake.on(&["stop"]).stderr("permission denied\n").exit(1);
         fake.on(&[list]).stdout(listed);
-        let error = runtime.stop(&handle()).unwrap_err().to_string();
+        let reason = not_confirmed(&graceful);
         assert!(
-            error.contains("stop") && error.contains("permission denied"),
-            "{bin}: {error}"
+            reason.contains("stop") && reason.contains("permission denied"),
+            "{bin}: {reason}"
         );
 
-        // Stopped but not removable: it no longer runs, so the stop worked,
-        // and the leftover is for `remove_agent` to report.
+        // Stopped but not removable: still listed at the deadline, so it is
+        // not confirmed gone.
         fake.on(&["stop"]);
         fake.on(&["rm"]).stderr("in use\n").exit(1);
-        runtime.stop(&handle()).unwrap();
+        let short = StopRequest::with_grace(Duration::from_secs(1), Duration::from_secs(1));
+        let reason = not_confirmed(&short);
+        assert!(reason.contains("in use"), "{bin}: {reason}");
+
+        // Without a grace period: one call that kills and removes.
+        let kill = || StopRequest::kill(Duration::from_secs(1));
+        let seen = fake.calls().len();
+        not_confirmed(&kill());
+        assert_eq!(calls(&fake, seen)[0], ["rm", "-f", NAME], "{bin}");
+        let seen = fake.calls().len();
+        fake.on(&["rm", "-f"]);
+        gone(&kill());
+        assert_eq!(calls(&fake, seen), [["rm", "-f", NAME]], "{bin}");
+        fake.on(&["rm", "-f"]).stderr("no such container\n").exit(1);
+        fake.on(&[list]).stdout(empty);
+        gone(&kill());
 
         // Stopped, and then the removal or the lookup gives no usable
-        // answer: still stopped, the rest is cleanup.
+        // answer: nothing proves that it is gone.
         fake.on(&[list]).stderr("cannot connect\n").exit(1);
-        runtime.stop(&handle()).unwrap();
+        let reason = not_confirmed(&graceful);
+        assert!(reason.contains("cannot connect"), "{bin}: {reason}");
 
         // The runtime is down: every call fails, which is not "gone".
         fake.on(&["stop"]).stderr("cannot connect\n").exit(1);
         fake.on(&["rm"]).stderr("cannot connect\n").exit(1);
-        fake.on(&[list]).stderr("cannot connect\n").exit(1);
-        runtime.stop(&handle()).unwrap_err();
+        not_confirmed(&graceful);
         s.finish();
 
         // The CLI is not installed.
@@ -142,9 +172,94 @@ fn a_stop_reports_gone_only_when_the_runtime_confirmed_it(
             "engine::container_stop::container_is_not_installed"
         });
         assert!(matches!(
-            self::runtime(&s, bin).stop(&handle()),
+            self::runtime(&s, bin).stop(&handle(), &StopRequest::graceful()),
             Err(EngineError::ContainerRuntimeUnavailable { .. })
         ));
+        s.finish();
+    }
+}
+
+/// The runtime CLI never answers the stop: "not confirmed" at the one
+/// deadline of the request, whatever its grace, and no call starts after it.
+#[test]
+fn a_hung_stop_is_not_confirmed_at_the_requests_deadline() {
+    const BUDGET: Duration = Duration::from_secs(1);
+    for (bin, _, _, _) in RUNTIMES {
+        let mut s = crate::support::sandbox(
+            "engine::container_stop::a_hung_stop_is_not_confirmed_at_the_requests_deadline",
+        );
+        opt_in(&mut s);
+        let fake = s.install_fake(crate::support::fake_cli_exe(), bin);
+        let runtime = runtime(&s, bin);
+        fake.on(&["stop"]).hold_until_released();
+        fake.on(&["rm", "-f"]).hold_until_released();
+        for (request, verb) in [
+            (
+                (|| StopRequest::with_grace(Duration::from_secs(10), BUDGET))
+                    as fn() -> StopRequest,
+                "stop",
+            ),
+            (|| StopRequest::kill(BUDGET), "rm"),
+        ] {
+            let seen = fake.calls().len();
+            let started = Instant::now();
+            let outcome = runtime.stop(&handle(), &request()).unwrap();
+            let took = started.elapsed();
+            assert!(
+                matches!(&outcome, StopOutcome::NotConfirmed { reason } if reason.contains("timed out")),
+                "{bin}: {outcome:?}"
+            );
+            // Far below the grace and the CLI's own ten seconds.
+            assert!(
+                took >= BUDGET - Duration::from_millis(100) && took < Duration::from_secs(5),
+                "{bin}: {took:?}"
+            );
+            let calls = calls(&fake, seen);
+            assert_eq!(calls.len(), 1, "{bin}: {calls:?}");
+            assert_eq!(calls[0][0], verb, "{bin}");
+        }
+        s.finish();
+    }
+}
+
+/// The running list misses a container that was created and never started;
+/// the listings in every state have it, by name and by label.
+#[test]
+fn a_created_container_is_listed_only_by_the_listings_in_every_state() {
+    for (bin, _, _, _) in RUNTIMES {
+        let mut s = crate::support::sandbox(
+            "engine::container_stop::a_created_container_is_listed_only_by_the_listings_in_every_state",
+        );
+        opt_in(&mut s);
+        let fake = s.install_fake(crate::support::fake_cli_exe(), bin);
+        if bin == "docker" {
+            // Docker's filters are not anchored, so it returns a neighbour.
+            let rows = "id-1\tawman-cmd-1-0\timage\t2026-01-01 00:00:00 +0000 UTC\n\
+                        id-2\tother-awman-cmd-1-0\timage\t2026-01-01 00:00:00 +0000 UTC\n";
+            let all = ["ps", "-a", "--no-trunc", "--filter"];
+            fake.on(&["ps", "--no-trunc"]);
+            fake.on(&[&all[..], &["name=awman-cmd-1-"]].concat())
+                .stdout(rows);
+            fake.on(&[&all[..], &["label=awman.command=1"]].concat())
+                .stdout(rows.lines().next().unwrap());
+        } else {
+            fake.on(&["list", "--format", "json"]).stdout("[]");
+            fake.on(&["list", "--all", "--format", "json"]).stdout(
+                r#"[{"status":"stopped","configuration":{"id":"awman-cmd-1-0","labels":{"awman.command":"1"}}},
+                    {"status":"stopped","configuration":{"id":"awman-cmd-2-0","labels":{"awman.command":"11"}}}]"#,
+            );
+        }
+        let runtime = runtime(&s, bin);
+        let names = |handles: Result<Vec<AgentHandle>, EngineError>| {
+            let handles = handles.unwrap();
+            handles.into_iter().map(|h| h.name).collect::<Vec<_>>()
+        };
+        let prefix = "awman-cmd-1-";
+        assert!(names(runtime.list_running_with_name_prefix(prefix)).is_empty());
+        let all = runtime.list_all_with_name_prefix(prefix);
+        assert_eq!(names(all), ["awman-cmd-1-0"], "{bin}");
+        let labelled = runtime.list_all_with_label("awman.command", "1");
+        assert_eq!(names(labelled), ["awman-cmd-1-0"], "{bin}");
         s.finish();
     }
 }

@@ -18,7 +18,7 @@ use crate::data::oci_identity::ImageIdentity;
 use crate::data::session::{AgentHandle, Session};
 use crate::engine::agent_runtime::{
     AgentDetail, AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities, ImageAcquisition,
-    ImageImportRequest, ImportedImage,
+    ImageImportRequest, ImportedImage, StopOutcome, StopRequest,
 };
 use crate::engine::container::apple::AppleBackend;
 use crate::engine::container::backend::ContainerBackend;
@@ -401,8 +401,12 @@ impl ContainerRuntime {
         self.backend.stats(handle)
     }
 
-    pub fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
-        self.backend.stop(handle)
+    pub fn stop(
+        &self,
+        handle: &AgentHandle,
+        request: &StopRequest,
+    ) -> Result<StopOutcome, EngineError> {
+        self.backend.stop(handle, request)
     }
 
     /// List stopped (exited/dead) awman containers eligible for cleanup.
@@ -750,8 +754,12 @@ impl AgentRuntimeEngine for ContainerRuntime {
         self.backend.inspect(handle)
     }
 
-    fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
-        ContainerRuntime::stop(self, handle)
+    fn stop(
+        &self,
+        handle: &AgentHandle,
+        request: &StopRequest,
+    ) -> Result<StopOutcome, EngineError> {
+        ContainerRuntime::stop(self, handle, request)
     }
 
     fn attach(&self, handle: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {
@@ -760,6 +768,14 @@ impl AgentRuntimeEngine for ContainerRuntime {
 
     fn list_running_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError> {
         ContainerRuntime::list_running_with_name_prefix(self, prefix)
+    }
+
+    fn list_all_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        self.backend.list_all_with_name_prefix(prefix)
+    }
+
+    fn list_all_with_label(&self, key: &str, value: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        self.backend.list_all_with_label(key, value)
     }
 
     fn reattach_after_owner_exit(&self) -> bool {

@@ -8,7 +8,7 @@ use crate::data::session::{AgentName, Session};
 use crate::data::settings_profile::{NativeSessionId, ProfileState, SettingsProfileName};
 use crate::engine::agent::profile_state::{ProfileRunState, ProfileStateSpec};
 use crate::engine::agent::{AgentDefinition, AgentRunOptions};
-use crate::engine::agent_runtime::AgentRuntimeEngine;
+use crate::engine::agent_runtime::{AgentRuntimeEngine, StopOutcome, StopRequest};
 use crate::engine::error::EngineError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -685,7 +685,10 @@ async fn reconcile_inner(
                 if mode == ReconcileMode::VerifyOnly {
                     return Ok(false);
                 }
-                stop_error = runtime.stop(handle).err();
+                stop_error = runtime
+                    .stop(handle, &StopRequest::graceful())
+                    .and_then(StopOutcome::into_result)
+                    .err();
             }
             // Stopping can race automatic cleanup or name reuse. Re-resolve
             // both generation and execution ownership before deleting anything.
@@ -766,7 +769,9 @@ async fn reconcile_inner(
             if label.as_ref().is_some_and(ours) {
                 saw.store(true, std::sync::atomic::Ordering::SeqCst);
                 if mode == ReconcileMode::StopOwned {
-                    runtime.stop(&configured)?;
+                    runtime
+                        .stop(&configured, &StopRequest::graceful())?
+                        .into_result()?;
                     label = label_of(&configured)?;
                 }
             }

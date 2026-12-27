@@ -446,7 +446,11 @@ pub(super) fn default_start_project_background(
     // point. Compare again now that the mounts exist: a changed target ends
     // this container. Nothing in the checkout is removed.
     if let Err(error) = super::exclusion_mounts::verify_sources(&options.workspace_exclusions) {
-        let _ = super::host_cli_backend::cli_stop_and_remove(&cli, &id, cli.stop_grace);
+        let _ = super::host_cli_backend::cli_stop_and_remove(
+            &cli,
+            &id,
+            &crate::engine::agent_runtime::StopRequest::graceful(),
+        );
         return Err(error);
     }
     Ok(id)

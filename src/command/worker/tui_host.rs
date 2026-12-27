@@ -1720,8 +1720,12 @@ impl ManualRun {
             crate::command::commands::api_server::owned_runtime::stop_command_containers(
                 self.runtime.clone(),
                 job,
+                crate::engine::agent_runtime::StopRequest::graceful(),
             )
             .await
+            .and_then(
+                crate::command::commands::api_server::owned_runtime::CommandStops::into_result,
+            )
             .map_err(|e| e.to_string())?;
         }
         self.active.control.cancelled().cancel();

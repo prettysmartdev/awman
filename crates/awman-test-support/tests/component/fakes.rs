@@ -57,7 +57,7 @@ fn a_fake_docker_without_rules_does_not_conform() {
         cli: docker.exe().to_path_buf(),
     });
     assert!(!report.is_success());
-    assert_eq!(report.failed.len(), 3);
+    assert_eq!(report.failed.len(), 8);
 }
 
 #[test]

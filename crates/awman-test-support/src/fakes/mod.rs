@@ -28,4 +28,31 @@ pub fn docker_cli_baseline(docker: &FakeCli) {
         .on(&["image", "inspect"])
         .stderr("Error response from daemon: No such image: awman-conformance-missing:none\n")
         .exit(1);
+    // Only for the conformance name: a test states its own containers.
+    let missing = "awman-conformance-missing";
+    docker.on(&[
+        "ps",
+        "-a",
+        "--no-trunc",
+        "--filter",
+        &format!("name={missing}"),
+    ]);
+    docker.on(&[
+        "ps",
+        "-a",
+        "--no-trunc",
+        "--filter",
+        &format!("label={missing}=yes"),
+    ]);
+    for stop in [vec!["stop", "-t", "1", missing], vec!["rm", missing]] {
+        docker
+            .on(&stop)
+            .stderr(&format!(
+                "Error response from daemon: No such container: {missing}\n"
+            ))
+            .exit(1);
+    }
+    docker.on(&["rm", "-f", missing]).stderr(&format!(
+        "Error response from daemon: No such container: {missing}\n"
+    ));
 }

@@ -292,10 +292,20 @@ impl AgentRuntimeEngine for Builder {
     fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
         unreachable!()
     }
+    fn list_all_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        unreachable!()
+    }
+    fn list_all_with_label(&self, _: &str, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        unreachable!()
+    }
     fn stats(&self, _: &AgentHandle) -> Result<AgentStats, EngineError> {
         unreachable!()
     }
-    fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+    fn stop(
+        &self,
+        _: &AgentHandle,
+        _: &awman::engine::agent_runtime::StopRequest,
+    ) -> Result<awman::engine::agent_runtime::StopOutcome, EngineError> {
         unreachable!()
     }
     fn attach(&self, _: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {

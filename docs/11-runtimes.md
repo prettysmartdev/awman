@@ -74,6 +74,28 @@ Apple Containers is a macOS-native runtime that runs each agent in a lightweight
 
 ---
 
+## Stopping an agent
+
+A stop has a grace period and one overall time limit:
+
+- **Grace period.** The agent is asked to exit and is killed if it has not
+  after 10 seconds on Docker, 5 on Apple Containers and 2 on the builtin
+  runtime. Where a shorter limit applies, such as
+  `agents.automation.cancelTimeout`, the grace period is cut so that the kill
+  still fits.
+- **Overall time limit.** The stop, the removal of the container and the check
+  that it is gone share one limit: the grace period plus 10 seconds, or the
+  shorter limit that applies.
+
+awman says that an agent is stopped only when the runtime confirmed that its
+container no longer exists. Otherwise it says that the stop was not confirmed,
+and the agent may still be running. When the runtime itself does not answer
+(for example, a hung Docker daemon), awman cannot promise when the agent ends:
+at the time limit it reports "not confirmed". Check that the runtime works
+again, then stop the agent once more.
+
+---
+
 ## Git protection by runtime
 
 Docker, Apple Containers and the builtin microVM keep the selected checkout writable for ordinary Git operations. They request nested read-only mounts for the worktree registry and linkage files. The protection is best effort and depends on the host filesystem and the guest’s mount privileges. See [Git in agent containers](04-security-and-isolation.md#git-in-agent-containers) for restrictions and shared history risks.
@@ -469,7 +491,7 @@ In every mode: inbound connections are refused (awman never publishes a guest po
 - Ctrl-C in the launching session sends the agent an interrupt and gives it 10 seconds to exit before the VM is killed. In `awman attach`, Ctrl-C detaches only that client.
 - **The awman process that launched a session must keep running.** If it exits, the session's VM stops. Detaching and reattaching works while that process is alive: another client, including a newer compatible awman process, can attach to the same live session and see the same output; detaching only ends that one client's connection, and the guest keeps running. Reattaching after the launching process has exited is not supported. Checkpoint restore is not supported.
 - **A client is never left believing it saw the whole session when it didn't.** If a client reading attached output falls too far behind the live stream, awman ends that connection with an explicit failure — never a later clean exit that would make missed output look like it was delivered. Reconnect (or restart the agent) after seeing this. An attach starts at the current output; it does not replay what was written before the connection was accepted.
-- An explicit stop of a builtin session keeps an inspectable stopped instance (repeating the stop, or stopping one that is already gone, is safe); removing it (`awman clean`, or an explicit remove) deletes it and its disk. Awman refuses to act on an instance that was replaced by another with the same name.
+- An explicit stop of a builtin session deletes its microVM and its disk, as on Docker and Apple Containers (repeating the stop, or stopping one that is already gone, is safe). Awman refuses to act on an instance that was replaced by another with the same name.
 - `awman agents status` lists builtin sessions. Workflows and squad find their sessions by name, as they do on Docker.
 - `awman agents detail <id>` includes the builtin VM's configured vCPUs, memory in MiB, and network mode.
 - Live CPU and memory figures (the TUI's container title bar and minimized bars, and `awman agents status`) are measured from the VM itself: CPU is the guest's vCPU time over wall time on the same per-core scale as `docker stats` (100% is one fully busy vCPU, so a 2-vCPU VM tops out at 200%), and memory is what the guest is using. The runtime publishes a new sample once a second, so a one-shot `awman agents status` may take about a second per running session to report CPU.

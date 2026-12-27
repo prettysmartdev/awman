@@ -106,6 +106,16 @@ impl AgentRuntimeEngine for Runtime {
     fn list_running_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
         self.list_running_all()
     }
+    fn list_all_with_name_prefix(&self, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        let mut all = self.list_running_all()?;
+        all.extend(self.list_stopped()?);
+        Ok(all)
+    }
+    fn list_all_with_label(&self, _: &str, _: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        let mut all = self.list_running_all()?;
+        all.extend(self.list_stopped()?);
+        Ok(all)
+    }
     fn resource_label(&self, h: &AgentHandle, _: &str) -> Result<Option<String>, EngineError> {
         let r = self.resources.lock().unwrap();
         if r.vanished || r.handle.is_none() {
@@ -113,7 +123,11 @@ impl AgentRuntimeEngine for Runtime {
         }
         Ok(r.label.clone())
     }
-    fn stop(&self, _: &AgentHandle) -> Result<(), EngineError> {
+    fn stop(
+        &self,
+        _: &AgentHandle,
+        _: &awman::engine::agent_runtime::StopRequest,
+    ) -> Result<awman::engine::agent_runtime::StopOutcome, EngineError> {
         let mut r = self.resources.lock().unwrap();
         r.stops += 1;
         if r.stop_uncertain {
@@ -128,7 +142,7 @@ impl AgentRuntimeEngine for Runtime {
             r.label = Some("replacement-execution".into());
         }
         r.running = false;
-        Ok(())
+        Ok(awman::engine::agent_runtime::StopOutcome::Gone)
     }
     fn remove_agent_checked(
         &self,

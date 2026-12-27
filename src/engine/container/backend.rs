@@ -18,7 +18,9 @@ use crate::engine::agent_runtime::background::ExecOutput;
 use crate::engine::agent_runtime::execution::{
     default_detail, AgentDetail, AgentInstance, AgentStats,
 };
-use crate::engine::agent_runtime::{Capabilities, ImageImportRequest, ImportedImage};
+use crate::engine::agent_runtime::{
+    Capabilities, ImageImportRequest, ImportedImage, StopOutcome, StopRequest,
+};
 use crate::engine::container::options::ResolvedContainerOptions;
 use crate::engine::container::runtime::ContainerImageInfo;
 use crate::engine::error::EngineError;
@@ -114,6 +116,12 @@ pub(super) trait ContainerBackend: Send + Sync {
     /// List running awman agents whose name starts with `prefix`.
     fn list_running_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError>;
 
+    /// Awman agents in every state whose name starts with `prefix`.
+    fn list_all_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError>;
+
+    /// Agents in every state whose label `key` is exactly `value`.
+    fn list_all_with_label(&self, key: &str, value: &str) -> Result<Vec<AgentHandle>, EngineError>;
+
     /// List stopped (exited/dead) awman agents eligible for cleanup. Running
     /// and paused agents are never returned.
     fn list_stopped(&self) -> Result<Vec<AgentHandle>, EngineError>;
@@ -125,16 +133,16 @@ pub(super) trait ContainerBackend: Send + Sync {
     /// reports its own resource records.
     fn inspect(&self, handle: &AgentHandle) -> Result<AgentDetail, EngineError>;
 
-    /// Explicitly stop the resolved agent. `Ok` when it is stopped or already
-    /// gone; an error means it may still be running. Docker and Apple also
-    /// remove it; builtin leaves removal to `remove_agent`.
     /// Read an execution label from a runtime-owned resource, never its name alone.
     fn resource_label(
         &self,
         handle: &AgentHandle,
         key: &str,
     ) -> Result<Option<String>, EngineError>;
-    fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError>;
+
+    /// Stop and remove the resolved agent; see `AgentRuntimeEngine::stop`.
+    fn stop(&self, handle: &AgentHandle, request: &StopRequest)
+        -> Result<StopOutcome, EngineError>;
 
     /// Remove a stopped agent by id or name. Errors when the runtime refuses
     /// (e.g. it transitioned back to running), so `awman clean` can count
@@ -233,7 +241,8 @@ pub(super) trait ContainerBackend: Send + Sync {
         on_line: &mut dyn FnMut(&str),
     ) -> Result<ExecOutput, EngineError>;
 
-    /// Stop and remove a background agent. Best-effort.
+    /// Stop and remove a background agent. An error means that its removal
+    /// was not confirmed.
     fn stop_and_remove(&self, id: &str) -> Result<(), EngineError>;
 }
 

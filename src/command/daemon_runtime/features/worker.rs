@@ -175,8 +175,10 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
                 crate::command::commands::api_server::owned_runtime::stop_command_containers(
                     shared.engines.runtime.clone(),
                     &id,
+                    crate::engine::agent_runtime::StopRequest::graceful(),
                 )
-                .await?;
+                .await?
+                .into_result()?;
             }
             make()
                 .recover_cancelled_cleanup()
@@ -304,8 +306,12 @@ impl<F: ApiCommandFrontendFactory + 'static> DaemonFeature for WorkerFeature<F> 
                 crate::command::commands::api_server::owned_runtime::stop_command_containers(
                     self.shared.engines.runtime.clone(),
                     &id,
+                    crate::engine::agent_runtime::StopRequest::graceful(),
                 )
                 .await
+                .and_then(
+                    crate::command::commands::api_server::owned_runtime::CommandStops::into_result,
+                )
             {
                 tracing::error!(%error,%id,"failed to stop cancelled command containers");
             }

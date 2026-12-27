@@ -518,8 +518,12 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
                 crate::command::commands::api_server::owned_runtime::stop_command_containers(
                     self.shared.engines.runtime.clone(),
                     job,
+                    crate::engine::agent_runtime::StopRequest::graceful(),
                 )
                 .await
+                .and_then(
+                    crate::command::commands::api_server::owned_runtime::CommandStops::into_result,
+                )
                 .map_err(|e| WorkerError::Upstream(e.to_string()))?;
                 self.shared.store.complete_command(
                     job,

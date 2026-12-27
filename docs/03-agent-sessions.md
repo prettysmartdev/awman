@@ -52,9 +52,11 @@ exit and kills it if it has not after the runtime's grace period: 10 seconds
 on Docker, 5 on Apple Containers and 2 on the built-in runtime. awman then
 removes the container. A container that is already gone counts as stopped; a
 warning that an agent "may still be running" means the runtime did not confirm
-the stop. A cancel that arrives while the container is still being created
-repeats the stop until the launch has ended. A stopped container that could
-not be removed is logged as a cleanup warning and does not fail the stop.
+the stop. See [Stopping an agent](11-runtimes.md#stopping-an-agent) for the
+time limit. A cancel that arrives while the container is still being created
+repeats the stop until the launch has ended or the time limit is reached. A
+container that stopped but could not be removed is reported too, because awman
+cannot confirm that it is gone.
 
 ---
 

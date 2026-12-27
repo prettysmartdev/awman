@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 
 use crate::data::message::UserMessageSink;
 use crate::engine::agent_runtime::background::ExecOutput;
-use crate::engine::agent_runtime::{Capabilities, ImageImportRequest, ImportedImage};
+use crate::engine::agent_runtime::{
+    Capabilities, ImageImportRequest, ImportedImage, StopOutcome, StopRequest,
+};
 use crate::engine::container::runtime::CONTAINER_CAPABILITIES;
 use crate::engine::container::{background, host_cli_backend};
 
@@ -123,8 +125,28 @@ fn query_agent_listing(cli: ContainerCli, args: &[&str]) -> Result<Vec<AgentHand
     ))
 }
 
+/// The containers `filter` matches, in every state.
+fn list_all_filtered(cli: ContainerCli, filter: &str) -> Result<Vec<AgentHandle>, EngineError> {
+    query_agent_listing(
+        cli,
+        &[
+            "ps",
+            "-a",
+            "--no-trunc",
+            "--filter",
+            filter,
+            "--format",
+            AGENT_LIST_FORMAT,
+        ],
+    )
+}
+
 /// [`ContainerCli::exists`] for Docker: any state, by full id or by name.
-pub(super) fn container_exists(cli: &ContainerCli, id: &str) -> Result<bool, EngineError> {
+pub(super) fn container_exists(
+    cli: &ContainerCli,
+    id: &str,
+    timeout: std::time::Duration,
+) -> Result<bool, EngineError> {
     let output = crate::engine::host_cli::checked_output(
         listing_command(cli.clone()).args([
             "ps",
@@ -134,7 +156,7 @@ pub(super) fn container_exists(cli: &ContainerCli, id: &str) -> Result<bool, Eng
             "{{.ID}}\t{{.Names}}",
         ]),
         cli.bin,
-        crate::engine::host_cli::CLI_TIMEOUT,
+        timeout,
     )?;
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -397,6 +419,17 @@ impl ContainerBackend for DockerBackend {
         )
     }
 
+    fn list_all_with_name_prefix(&self, prefix: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        let mut handles = list_all_filtered(self.cli(), &format!("name={prefix}"))?;
+        // Docker's name filter matches anywhere in the name.
+        handles.retain(|handle| handle.name.starts_with(prefix));
+        Ok(handles)
+    }
+
+    fn list_all_with_label(&self, key: &str, value: &str) -> Result<Vec<AgentHandle>, EngineError> {
+        list_all_filtered(self.cli(), &format!("label={key}={value}"))
+    }
+
     fn kind(&self) -> crate::data::config::runtime::RuntimeKind {
         crate::data::config::runtime::RuntimeKind::Docker
     }
@@ -435,10 +468,12 @@ impl ContainerBackend for DockerBackend {
         let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
         Ok((!value.is_empty() && value != "<no value>").then_some(value))
     }
-    fn stop(&self, handle: &AgentHandle) -> Result<(), EngineError> {
-        // A stopped container that was not removed is left to `remove_agent`.
-        let cli = self.cli();
-        host_cli_backend::cli_stop_and_remove(&cli, &handle.id, cli.stop_grace)
+    fn stop(
+        &self,
+        handle: &AgentHandle,
+        request: &StopRequest,
+    ) -> Result<StopOutcome, EngineError> {
+        host_cli_backend::cli_stop_and_remove(&self.cli(), &handle.id, request)
     }
 
     fn remove_agent_checked(
@@ -556,8 +591,8 @@ impl ContainerBackend for DockerBackend {
     }
 
     fn stop_and_remove(&self, id: &str) -> Result<(), EngineError> {
-        let cli = self.cli();
-        host_cli_backend::cli_stop_and_remove(&cli, id, cli.stop_grace)
+        host_cli_backend::cli_stop_and_remove(&self.cli(), id, &StopRequest::graceful())?
+            .into_result()
     }
 
     fn image_home_dir(&self, tag: &str) -> Result<Option<String>, EngineError> {

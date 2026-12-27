@@ -65,7 +65,10 @@ pub struct DockerCliUnderTest<'a> {
 
 /// Docker CLI contract awman relies on: version and server version queries
 /// succeed with a version string; inspecting a missing image fails with a
-/// non-zero exit and "No such image".
+/// non-zero exit and "No such image"; listing containers in every state by a
+/// name or label nothing has succeeds and is empty; stopping or removing a
+/// missing container fails with "No such container", and a forced removal of
+/// one either succeeds or fails the same way.
 pub fn docker_cli(cli: &DockerCliUnderTest) -> ConformanceReport {
     let mut report = ConformanceReport::new(format!("docker CLI {}", cli.cli.display()));
     let run = |args: &[&str]| {
@@ -111,6 +114,58 @@ pub fn docker_cli(cli: &DockerCliUnderTest) -> ConformanceReport {
             Err(format!("{} stderr={:?}", out.exit, out.stderr_text()))
         },
     );
+    let missing = "awman-conformance-missing";
+    for (name, filter) in [
+        ("list_all_by_name", format!("name={missing}")),
+        ("list_all_by_label", format!("label={missing}=yes")),
+    ] {
+        let format = "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.CreatedAt}}";
+        let out = run(&[
+            "ps",
+            "-a",
+            "--no-trunc",
+            "--filter",
+            &filter,
+            "--format",
+            format,
+        ]);
+        report.check(
+            name,
+            if out.exit.success() && out.stdout_text().trim().is_empty() {
+                Ok(())
+            } else {
+                Err(format!("{} stdout={:?}", out.exit, out.stdout_text()))
+            },
+        );
+    }
+    for (name, args, may_succeed) in [
+        (
+            "missing_container_stop",
+            vec!["stop", "-t", "1", missing],
+            false,
+        ),
+        ("missing_container_rm", vec!["rm", missing], false),
+        (
+            "missing_container_rm_force",
+            vec!["rm", "-f", missing],
+            true,
+        ),
+    ] {
+        let out = run(&args);
+        let refused = !out.exit.success()
+            && out
+                .stderr_text()
+                .to_lowercase()
+                .contains("no such container");
+        report.check(
+            name,
+            if refused || (may_succeed && out.exit.success()) {
+                Ok(())
+            } else {
+                Err(format!("{} stderr={:?}", out.exit, out.stderr_text()))
+            },
+        );
+    }
     report
 }
 
