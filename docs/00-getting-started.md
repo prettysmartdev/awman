@@ -21,6 +21,8 @@ brew upgrade awman
 
 You can also [download a release](https://github.com/prettysmartdev/awman/releases), run `mise use -g github:prettysmartdev/awman`, or build from source with `make install`. Intel Macs are unsupported; the Linux x86_64 release needs glibc 2.35 or newer. See [Runtimes](11-runtimes.md) for platform details.
 
+To start from a published image instead of building one, skip the next two sections and go to [Start from a ready image](#start-from-a-ready-image).
+
 ## Set up the repository
 
 ```sh
@@ -51,20 +53,56 @@ You don't have to build an image before you try an agent. Starting with v0.16.0,
 | `ghcr.io/prettysmartdev/awman-opencode-v2` | OpenCode 2.x on the default base |
 | `ghcr.io/prettysmartdev/awman-base` | The default base alone: Git, compilers, Python, Node.js and common tools |
 
-The [other built-in agents](11-runtimes.md#agents-without-a-default-image) have no published image; awman builds those locally. A default image is a starting point you choose in your project's setup. awman does not pick one for you when a project has no image.
+The [other built-in agents](11-runtimes.md#agents-without-a-default-image) have no published image; awman builds those locally. A default image is a starting point you choose in your project's setup. This version does not use a default image automatically.
 
-Each awman release has its own tag, `vX.Y.Z`, which never changes. The `nightly` tag moves to the newest build that passed its tests. There is no `latest` tag. **Pin the image by digest**, so that everyone on the project runs exactly the same one. Read the digest of a release image with either tool:
+Each awman release has its own tag, `vX.Y.Z`, which never changes. The `nightly` tag moves to the newest build that passed its tests. There is no `latest` tag.
+
+### Read the digest
+
+Pin the image by digest, so that everyone on the project runs exactly the same one. Use the newest release tag; the commands here use `v0.16.0` as the example. Reading a digest needs Docker Buildx (included in Docker Desktop) or `skopeo`:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/prettysmartdev/awman-codex:v0.16.0   # the "Digest:" line
-skopeo inspect docker://ghcr.io/prettysmartdev/awman-codex:v0.16.0 --format '{{.Digest}}'
+docker buildx imagetools inspect ghcr.io/prettysmartdev/awman-codex:v0.16.0   # the first "Digest:" line
+skopeo --override-os linux inspect --format '{{.Digest}}' docker://ghcr.io/prettysmartdev/awman-codex:v0.16.0
 ```
 
-Then follow the part for your runtime. The images hold no credentials: you sign in to your agent with your own account, as with an image you built.
+Without either tool, look it up on the image's package page on GitHub, listed under [awman's packages](https://github.com/orgs/prettysmartdev/packages). In the examples below, replace `<digest>` with the 64 characters after `sha256:`.
+
+Then follow the part for your runtime, from the repository root. The images hold no credentials: you sign in to your agent with your own account, as with an image you built.
+
+### On Docker or Apple Containers
+
+These runtimes always build two images for a project, one from `Dockerfile.dev` and one from `.awman/Dockerfile.<agent>`. To use the default images, make each file a single line, so that the builds only pull. Read the digests of both images, from the same release.
+
+1. Create the `.awman/` folder if it doesn't exist.
+2. Create `Dockerfile.dev`, or replace its whole content, with this line:
+
+   ```dockerfile
+   FROM ghcr.io/prettysmartdev/awman-base@sha256:<digest>
+   ```
+
+3. Create `.awman/Dockerfile.codex`, or replace its whole content, with this line. awman leaves the file as you wrote it:
+
+   ```dockerfile
+   FROM ghcr.io/prettysmartdev/awman-codex@sha256:<digest>
+   ```
+
+4. Remove any other `.awman/Dockerfile.<agent>` that you don't use. `awman ready --build` builds those agents too.
+5. Make Codex the repository's default agent, which is otherwise `claude`, and prepare the images:
+
+   ```sh
+   awman config set agents.default codex
+   awman ready --build
+   awman chat
+   ```
+
+With a one-line agent file, tools that you add to `Dockerfile.dev` don't reach that agent, because its image no longer builds on yours. When you need more tools, [move to your own image](11-runtimes.md#moving-to-your-own-image). Until then, don't run the agent audit (`awman ready --refresh`, or the audit that `awman init` offers): it may rewrite `Dockerfile.dev`.
 
 ### On the builtin runtime
 
-The [builtin microVM](11-runtimes.md#builtin-microvm-experimental) pulls the image directly, without a build or Docker. In your repository's `.awman/config.json`, add an entry for the agent image. Its tag is `awman-<repository folder>-<agent>:latest`; with a repository in `myproject` and Codex:
+The [builtin microVM](11-runtimes.md#builtin-microvm-experimental) pulls the image directly, without a build or Docker. It runs only on Apple Silicon Macs and on Linux x86_64 with KVM; elsewhere, use Docker.
+
+Create `.awman/config.json` in your repository, or merge these keys into the one you have:
 
 ```json
 {
@@ -79,36 +117,23 @@ The [builtin microVM](11-runtimes.md#builtin-microvm-experimental) pulls the ima
 }
 ```
 
+Replace `myproject` with the name of your repository's folder in lowercase, with a `-` for any character other than letters, digits, `.`, `_` and `-`. If the name doesn't match, the error from `awman ready` shows the exact key to use.
+
 ```sh
-awman config set runtime.kind builtin   # once; a global setting
+awman config set runtime.kind builtin   # applies to all your repositories
 awman ready
+awman chat
 ```
 
-`awman ready` pulls and checks the image. If the repository has no `Dockerfile.dev`, `ready` offers to create one; accept it. The builtin runtime doesn't build it unless you [turn on its builder](11-runtimes.md#building-from-a-local-image-source). Without the config entry, an interactive `awman ready` asks for an image source: choose **registry**, and enter `ghcr.io` and the same reference.
+If the repository has no `Dockerfile.dev`, `ready` offers to create one; accept it. The builtin runtime doesn't build it unless you [turn on its builder](11-runtimes.md#building-from-a-local-image-source).
 
-### On Docker or Apple Containers
+You can also let awman write the entry: run `awman ready --agent codex` in a terminal without it, choose **registry**, enter `ghcr.io` and `prettysmartdev/awman-codex@sha256:<digest>`, and save to the repository config. To return to Docker, run `awman config set runtime.kind docker`.
 
-These runtimes always build two images for a project, one from `Dockerfile.dev` and one from `.awman/Dockerfile.<agent>`. To use the default images, make each file a single line, so that the builds only pull. For Codex:
+### Check the result
 
-`Dockerfile.dev`:
+`awman ready` succeeded if its summary shows no failed row and it exits without an error. In a repository where you never ran `awman init`, it can warn that the `aspec/` folder or `.awman/config.json` is missing; you can ignore both warnings. It may also ask you to sign in to your agent.
 
-```dockerfile
-FROM ghcr.io/prettysmartdev/awman-base@sha256:<digest of awman-base>
-```
-
-`.awman/Dockerfile.codex`:
-
-```dockerfile
-FROM ghcr.io/prettysmartdev/awman-codex@sha256:<digest of awman-codex>
-```
-
-Then prepare the images:
-
-```sh
-awman ready --agent codex --build
-```
-
-Use the images of the same release in both files. With a one-line agent file, tools that you add to `Dockerfile.dev` don't reach that agent, because its image no longer builds on yours. When you need more tools, [move to your own image](11-runtimes.md#moving-to-your-own-image).
+If the pull fails, check that the release tag exists, that the digest is complete, and that it belongs to the image you named. Images that are already installed stay usable.
 
 ## Start an agent
 

@@ -145,7 +145,7 @@ awman ready --build --no-cache   # rebuild from scratch
 
 ## Default agent images
 
-With each release from v0.16.0, awman publishes ready images on `ghcr.io`, so that you can start an agent without writing or building a recipe first. [Getting started](00-getting-started.md#start-from-a-ready-image) shows the shortest way to use one. A project with its own `Dockerfile.dev` and `.awman/Dockerfile.<agent>` works as before, and awman never switches a project to a default image by itself: you choose it in the project's setup.
+With each release from v0.16.0, awman publishes ready images on `ghcr.io`, so that you can start an agent without writing or building a recipe first. [Getting started](00-getting-started.md#start-from-a-ready-image) shows the shortest way to use one. A project with its own `Dockerfile.dev` and `.awman/Dockerfile.<agent>` works as before. This version does not use a default image automatically: you choose it in the project's setup.
 
 | Image | Contains |
 |---|---|
@@ -164,7 +164,7 @@ Every reference covers `linux/amd64` and `linux/arm64`; the runtime picks the pl
 | `nightly` | yes | The newest nightly build that passed its tests |
 | `nightly-YYYYMMDD` | no | The build of that day, removed after 30 days |
 
-There is no `latest` tag. A night in which nothing changed publishes nothing, so not every day has a dated tag. If an image fails its tests one night, its `nightly` stays on the last good build. The nightly Codex image has the newest Codex version; OpenCode follows the version pinned in awman's templates.
+There is no `latest` tag. If nothing changed, an image is published again only once its nightly is 7 days old, so not every day has a dated tag. If an image fails its tests one night, its `nightly` stays on the last good build. The nightly Codex image has the newest Codex version; OpenCode follows the version pinned in awman's templates.
 
 Labels say what is inside an image:
 
@@ -182,16 +182,16 @@ docker buildx imagetools inspect ghcr.io/prettysmartdev/awman-codex:v0.16.0 --fo
 
 ### Pinning by digest
 
-Prefer a digest to a tag. A digest names one exact image, so a teammate, a CI run and a rebuild next month all get the same one, and nobody can change it afterwards. Read it once and put it in your project's setup:
+Prefer a digest to a tag. A digest names one exact image, so a teammate, a CI run and a rebuild next month all get the same one, and nobody can change it afterwards. Read it once from the newest release tag (`v0.16.0` is the example here) and put it in your project's setup:
 
 ```sh
-docker buildx imagetools inspect ghcr.io/prettysmartdev/awman-codex:v0.16.0   # the "Digest:" line
-skopeo inspect docker://ghcr.io/prettysmartdev/awman-codex:v0.16.0 --format '{{.Digest}}'
+docker buildx imagetools inspect ghcr.io/prettysmartdev/awman-codex:v0.16.0   # the first "Digest:" line
+skopeo --override-os linux inspect --format '{{.Digest}}' docker://ghcr.io/prettysmartdev/awman-codex:v0.16.0
 ```
 
 Use the digest of the image as a whole, not one of the per-platform digests listed below it; it works on both platforms. To upgrade, read the digest of the newer release and replace the old one, then run `awman ready --build`. You can [verify where an image came from](04-security-and-isolation.md#verifying-a-default-image) before you pin it.
 
-If you want the newest agent version and accept that the image changes under you, use the `nightly` tag. awman keeps the copy it already has until you ask for a new one: on `builtin`, run `awman ready --build`; on Docker, run `docker pull` for the reference and then `awman ready --build`. Don't pin a `nightly-YYYYMMDD` image for long, by tag or by digest: it is removed after 30 days.
+If you want the newest agent version and accept that the image changes under you, use the `nightly` tag. awman keeps the copy it already has until you ask for a new one: on `builtin`, run `awman ready --build`; on Docker, run `docker pull` for both references (`awman-base:nightly` and the agent image) and then `awman ready --build`. This refresh is not covered on Apple Containers; pin a digest there. Don't pin a `nightly-YYYYMMDD` image for long, by tag or by digest: it is removed after 30 days.
 
 ### Using a default image
 
@@ -246,13 +246,17 @@ RUN apt-get update \
 
 Install Node.js tools for the image with `npm install -g --prefix=/usr/local <package>`; without the prefix they land in the agent's home folder. Commands in this file run as root during the build, while the agent still runs as `awman`.
 
-Use awman's normal agent recipe on top of it. If you had replaced `.awman/Dockerfile.<agent>` with a single `FROM` line, delete that file, and awman writes the normal one again. Then build both images:
+Use awman's normal agent recipe on top of it. If you had replaced `.awman/Dockerfile.<agent>` with a single `FROM` line, delete that file, and awman writes the normal one again.
+
+On the builtin runtime, first remove the image's entry from `runtime.builtin.images` and [choose a source for the image you build](#getting-an-agent-image). The command below builds it only if that is a local source and `runtime.builtin.builder.enabled` is on; otherwise build it yourself as described there.
+
+Then prepare the images:
 
 ```sh
-awman ready --build
+awman ready --agent <agent> --build
 ```
 
-On the builtin runtime, also remove the image's entry from `runtime.builtin.images` and [choose a source for the image you build](#getting-an-agent-image).
+`--build` also builds every other agent that has a `.awman/Dockerfile.<agent>`.
 
 ### Agents without a default image
 

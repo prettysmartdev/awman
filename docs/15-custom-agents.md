@@ -349,7 +349,7 @@ There is no published image for a custom agent: awman always builds it, on top o
 FROM ghcr.io/prettysmartdev/awman-base@sha256:<digest>
 ```
 
-See [Pinning by digest](11-runtimes.md#pinning-by-digest) for how to read the digest. The definition of your agent stays the same, with two things to know:
+See [Pinning by digest](11-runtimes.md#pinning-by-digest) for how to read the digest. Two things differ in the definition of your agent:
 
 - **Leave out `needs_node`.** The base already has Node.js 24.
 - **Keep `--prefix=/usr/local` in `npm install -g` steps.** On this base, a global npm install without it goes to `/home/awman/.local`, the agent's home folder.
@@ -506,8 +506,10 @@ env = ["GEMINI_API_KEY"]
 
 [image]
 needs_node = true
-install = ["npm install -g @google/gemini-cli"]
+install = ["npm install -g --prefix=/usr/local @google/gemini-cli"]
 ```
+
+If your project image is awman's [default base](#building-on-the-default-base), leave out `needs_node`.
 
 Defining this agent is the whole migration: no built-in `gemini` is restored behind it. Until a `gemini` definition (or a switch to `antigravity`) exists, a `gemini` selection in `agents.default`, a workflow's `agent` field or a step is refused before any step starts, and the error names both options. Add `plan_kind = "plan"` to `[modes]` if you want `--plan` reported as a plan-mode launch.
 
