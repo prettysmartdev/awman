@@ -138,10 +138,11 @@ pub mod field {
     pub const PUBLICATION: &str = "publication_ms";
     /// The disposable Linux SBX export exercise inside admission (v3).
     pub const ADMISSION_SBX_EXPORT: &str = "admission_sbx_export_ms";
-    /// Default agent images: `images_run_ms`, `images_tag_ms` and
-    /// `images_verify_ms`. Additive; absent when a release had no images.
-    pub const IMAGES: [(&str, &str); 3] = [
+    /// Default agent images: `images_run_ms`, `images_tag_check_ms`,
+    /// `images_tag_ms` and `images_verify_ms`. Additive; absent when a release had no images.
+    pub const IMAGES: [(&str, &str); 4] = [
         ("images.run", "images_run_ms"),
+        ("images.tag-check", "images_tag_check_ms"),
         ("images.tag", "images_tag_ms"),
         ("images.verify", "images_verify_ms"),
     ];

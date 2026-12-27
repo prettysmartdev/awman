@@ -282,6 +282,7 @@ fn one_command_publishes_and_verifies_exactly_the_validated_bytes() {
     }
     assert_eq!(w.calls("dispatch images.yml images release "), 1);
     assert_eq!(w.calls("dispatch images-tag.yml "), 1);
+    assert_eq!(w.calls("dry-run images-tag.yml "), 1);
     // A second invocation re-probes and changes nothing.
     w.release(&[]).passed();
     assert_eq!(w.calls("dispatch images"), 2);
@@ -624,7 +625,9 @@ fn a_rehearsal_never_lands_tags_or_publishes_and_removes_its_draft() {
     assert_eq!(w.calls("confirm"), 0);
     // The images are built, but no package is written, tagged or read.
     assert_eq!(w.calls("dispatch images.yml images rehearse "), 1);
+    // Its tagging job runs dry, on a seal that lists unpushed images.
     assert_eq!(w.calls("dispatch images-tag.yml "), 0);
+    assert_eq!(w.calls("dry-run images-tag.yml "), 1);
     assert_no_package_written(&w);
 }
 
@@ -943,8 +946,10 @@ scenario_tests! {
     rehearse_controller_repair_reuses_evidence => "controller-repair-reuses-evidence",
     rehearse_image_build_failed => "image-build-failed",
     rehearse_image_push_transport => "image-push-transport",
+    rehearse_image_builder_lost => "image-builder-lost",
     rehearse_image_package_private => "image-package-private",
     rehearse_image_record_missing => "image-record-missing",
+    rehearse_image_tag_check_failed => "image-tag-check-failed",
     rehearse_image_tag_partial => "image-tag-partial",
     rehearse_image_tag_killed => "image-tag-killed",
     rehearse_image_tag_response_lost => "image-tag-response-lost",

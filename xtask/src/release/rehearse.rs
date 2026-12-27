@@ -133,6 +133,11 @@ fn tagged_once(w: &Path, s: &Store, tag_runs: usize) -> Vec<String> {
     );
     expect(
         &mut e,
+        count(s, "dry-run images-tag.yml ") == 1,
+        "the tagging job was not exercised exactly once",
+    );
+    expect(
+        &mut e,
         count(s, "tag ") == 1,
         "the Git tag was touched again",
     );
@@ -170,7 +175,10 @@ fn image_scenarios() -> Vec<Scenario> {
             setup: |s| {
                 s.script.images.fail.insert(1, "product".into());
             },
-            calls: vec![call(Some("build-failed")), call(Some("build-failed"))],
+            calls: vec![
+                call(Some("image-build-failed")),
+                call(Some("image-build-failed")),
+            ],
             check: |_, s| {
                 let mut e = unsealed(s);
                 expect(
@@ -198,6 +206,23 @@ fn image_scenarios() -> Vec<Scenario> {
             },
         },
         Scenario {
+            name: "image-builder-lost",
+            // The accept, publish and verdict jobs fail after it.
+            setup: |s| {
+                s.script.images.fail.insert(1, "infra".into());
+            },
+            calls: vec![call(None)],
+            check: |w, s| {
+                let mut e = tagged_once(w, s, 1);
+                expect(
+                    &mut e,
+                    count(s, "rerun ") == 1,
+                    "a lost image builder was not rerun exactly once",
+                );
+                e
+            },
+        },
+        Scenario {
             name: "image-package-private",
             setup: |s| {
                 for p in s.packages.values_mut() {
@@ -220,6 +245,25 @@ fn image_scenarios() -> Vec<Scenario> {
             setup: |s| s.script.images.missing = Some("record".into()),
             calls: vec![call(Some("image-evidence-invalid"))],
             check: |_, s| unsealed(s),
+        },
+        Scenario {
+            name: "image-tag-check-failed",
+            // The tagging job cannot run: found while the release can still
+            // be abandoned.
+            setup: |s| {
+                s.script.images_tag_check.fail.insert(1, "product".into());
+            },
+            calls: vec![call(Some("image-tag-check-failed"))],
+            check: |_, s| {
+                let mut e = Vec::new();
+                expect(
+                    &mut e,
+                    s.tags.is_empty() && tagged_images(s) == 0 && !published(s),
+                    "something irreversible happened",
+                );
+                expect(&mut e, count(s, "confirm") == 0, "a confirmation was asked");
+                e
+            },
         },
         Scenario {
             name: "image-tag-partial",
@@ -273,7 +317,7 @@ fn image_scenarios() -> Vec<Scenario> {
                             .join(format!("state/{VERSION}/evidence/receipt.json"))
                             .exists());
                     },
-                    ..call(Some("image-tag-failed"))
+                    ..call(Some("verify-unavailable"))
                 },
                 Call {
                     before: |w| {
@@ -285,7 +329,7 @@ fn image_scenarios() -> Vec<Scenario> {
                     ..call(None)
                 },
             ],
-            check: |w, s| tagged_once(w, s, 2),
+            check: |w, s| tagged_once(w, s, 1),
         },
     ]
 }
@@ -1979,8 +2023,11 @@ pub fn want(name: &str) -> Option<timing::Want> {
         // A controller-only repair resumes on the same exact-commit evidence.
         "controller-repair-reuses-evidence" => w("verified", "complete", Stopped),
         // ── Default agent images ──
-        "image-push-transport" | "image-tag-response-lost" => Want::complete(4),
+        "image-push-transport" | "image-builder-lost" | "image-tag-response-lost" => {
+            Want::complete(4)
+        }
         "image-build-failed" => w("failed", "complete", Stopped),
+        "image-tag-check-failed" => w("blocked", "complete", NONE),
         "image-package-private" => w("blocked", "incomplete", NONE),
         "image-record-missing" => w("failed", "complete", NONE),
         "image-tag-partial" | "image-verify-private" => w("verified", "complete", Stopped),

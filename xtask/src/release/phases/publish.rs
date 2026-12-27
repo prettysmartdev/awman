@@ -63,6 +63,11 @@ fn draft(ctx: &Ctx) -> Step<ReleaseInfo> {
     Ok(release)
 }
 
+/// Whether the release is already published, as GitHub says now.
+pub(super) fn is_public(ctx: &Ctx) -> Step<bool> {
+    Ok(!draft(ctx)?.draft)
+}
+
 /// The release holds exactly the sealed assets: the same unique names, IDs
 /// and sizes, every one completely uploaded, and no API digest that differs
 /// from the seal. Anything extra, missing, renamed, duplicated or incomplete

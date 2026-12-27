@@ -15,8 +15,17 @@ pub fn run(ctx: &mut Ctx, phase: &str, span: Option<&str>) -> Step {
         "dispatch" => hosted::dispatch(ctx),
         "collect" => hosted::collect(ctx),
         "native" => hosted::native_phase(ctx),
-        "seal" => seal::seal(ctx, span),
-        "confirm" => seal::confirm(ctx, span),
+        // A rehearsal has no confirmation, so it exercises the tag job here.
+        "seal" => seal::seal(ctx, span).and_then(|()| {
+            if ctx.j.rehearsal {
+                images::check_tagging(ctx, phase, span)
+            } else {
+                Ok(())
+            }
+        }),
+        "confirm" => {
+            images::check_tagging(ctx, phase, span).and_then(|()| seal::confirm(ctx, span))
+        }
         "land" => publish::land(ctx, span),
         "tag" => publish::tag(ctx, span).and_then(|()| images::tag(ctx, span)),
         "publish" => publish::publish(ctx, span),

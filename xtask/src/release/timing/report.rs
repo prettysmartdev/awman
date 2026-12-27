@@ -559,7 +559,7 @@ pub(super) fn render_text(a: &Analysis) -> String {
         // Additive: overlaps the lines above and is never required.
         let images = super::timing::stats::field::IMAGES
             .iter()
-            .zip(["build", "tag", "anonymous verification"])
+            .zip(["build", "tagging dry run", "tag", "anonymous verification"])
             .filter_map(|((_, key), title)| {
                 let d = s.durations.get(*key)?;
                 Some(format!("{title} {}", duration(Some(d))))

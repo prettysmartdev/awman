@@ -904,6 +904,8 @@ pub(super) enum Slot {
     Build(String),
     /// Builds and pushes (by digest) every default agent image.
     Images,
+    /// Dry run of the tagging workflow, before the confirmation.
+    ImageTagCheck,
     /// Writes the version tag of every sealed image; only the tag phase
     /// uses it.
     ImageTag,
@@ -915,6 +917,7 @@ impl Slot {
             Slot::Ci => "ci",
             Slot::Build(a) => a,
             Slot::Images => IMAGES,
+            Slot::ImageTagCheck => "images-tag-check",
             Slot::ImageTag => "images-tag",
         }
     }
@@ -925,6 +928,7 @@ pub(super) fn slot<'c>(ctx: &'c mut Ctx, s: &Slot) -> &'c mut Dispatch {
         Slot::Ci => &mut ctx.j.ci.dispatch,
         Slot::Build(a) => &mut ctx.j.builds.entry(a.clone()).or_default().dispatch,
         Slot::Images => &mut ctx.j.images_run.get_or_insert_default().dispatch,
+        Slot::ImageTagCheck => &mut ctx.j.images_tag_check.get_or_insert_default().dispatch,
         Slot::ImageTag => &mut ctx.j.images_tag.get_or_insert_default().dispatch,
     }
 }
@@ -934,7 +938,7 @@ pub(super) fn workflow(ctx: &Ctx, s: &Slot) -> String {
         Slot::Ci => ctx.plan.ci.workflow.clone(),
         Slot::Build(_) => ctx.plan.release_workflow.clone(),
         Slot::Images => images::WORKFLOW.into(),
-        Slot::ImageTag => images::TAG_WORKFLOW.into(),
+        Slot::ImageTagCheck | Slot::ImageTag => images::TAG_WORKFLOW.into(),
     }
 }
 
@@ -943,6 +947,13 @@ pub(super) fn key(ctx: &Ctx, s: &Slot) -> String {
         Slot::Ci => ctx.j.key("ci"),
         Slot::Build(a) => format!("build-{}-{a}", ctx.j.short()),
         Slot::Images => ctx.j.key(IMAGES),
+        // Bound to the seal: an abandoned attempt at the same commit has the
+        // same operation key but another draft, so another seal.
+        Slot::ImageTagCheck => {
+            let seal = ctx.j.release.seal_sha256.as_deref().unwrap_or_default();
+            ctx.j
+                .key(&format!("images-tag-check-{}", &seal[..12.min(seal.len())]))
+        }
         Slot::ImageTag => ctx.j.key("images-tag"),
     }
 }
@@ -960,7 +971,7 @@ pub(super) fn inputs(ctx: &Ctx, s: &Slot) -> BTreeMap<String, String> {
             ("commit".to_string(), ctx.j.commit.clone()),
             ("key".to_string(), key(ctx, s)),
         ]),
-        Slot::Images | Slot::ImageTag => {
+        Slot::Images | Slot::ImageTagCheck | Slot::ImageTag => {
             let mut i = BTreeMap::from([
                 ("version".to_string(), ctx.j.version.clone()),
                 ("commit".to_string(), ctx.j.commit.clone()),
@@ -968,6 +979,17 @@ pub(super) fn inputs(ctx: &Ctx, s: &Slot) -> BTreeMap<String, String> {
             ]);
             if matches!(s, Slot::Images) {
                 i.insert("mode".into(), images::mode(&ctx.j).into());
+            }
+            if matches!(s, Slot::ImageTagCheck) {
+                // There is no Git tag yet to name the seal, and a rehearsal
+                // keeps its claim on a branch of its own.
+                let claim = crate::release::forge::CLAIM_PREFIX.trim_start_matches("heads/");
+                i.insert("dry_run".into(), "true".into());
+                i.insert(
+                    "seal_sha256".into(),
+                    ctx.j.release.seal_sha256.clone().unwrap_or_default(),
+                );
+                i.insert("state_branch".into(), format!("{claim}{}", ctx.claim_key()));
             }
             i
         }
@@ -1369,13 +1391,19 @@ const TRANSPORT_ACTIONS: &[&str] = &[
     "actions/upload-artifact",
     "actions/download-artifact",
     "actions/attest-build-provenance",
+    "actions/attest-sbom",
     "actions/cache",
     "dtolnay/rust-toolchain",
 ];
 
-/// The one `run` step with a transport role: `images.yml` pushes finished,
-/// already tested images to the registry in it, and does nothing else there.
-const PUSH_STEP: &str = "Push by digest";
+/// The `run` steps of `images.yml` with a transport role: they set up the
+/// builder, log in to the registry, or push finished, already tested images,
+/// and do nothing else.
+pub(in crate::release) const IMAGE_TRANSPORT_STEPS: &[&str] = &[
+    "Pinned builder",
+    "Registry login with this job's token",
+    "Push by digest",
+];
 
 /// Display names of the transport steps of `workflow` as defined at R. An
 /// unnamed step is shown by Actions as `Run <uses>`.
@@ -1391,8 +1419,11 @@ fn transport_steps(ctx: &Ctx, workflow: &str) -> Vec<String> {
     let jobs = doc["jobs"].as_mapping().cloned().unwrap_or_default();
     for (_, job) in jobs {
         for step in job["steps"].as_sequence().cloned().unwrap_or_default() {
-            if workflow == images::WORKFLOW && step["name"] == PUSH_STEP {
-                names.push(PUSH_STEP.into());
+            if let Some(name) = step["name"]
+                .as_str()
+                .filter(|n| workflow == images::WORKFLOW && IMAGE_TRANSPORT_STEPS.contains(n))
+            {
+                names.push(name.into());
                 continue;
             }
             let Some(uses) = step["uses"].as_str() else {
@@ -1410,6 +1441,73 @@ fn transport_steps(ctx: &Ctx, workflow: &str) -> Vec<String> {
         }
     }
     names
+}
+
+/// Which jobs of a workflow at R only failed because a job they need did.
+/// `images.yml` runs its later jobs even then, to say which images are good,
+/// and their own failed steps would hide the cause. Without a readable
+/// workflow, or for a job it does not name, nothing is a consequence.
+struct JobGraph {
+    /// Job ID, the literal start of its display name, and what it needs.
+    jobs: Vec<(String, String, Vec<String>)>,
+}
+
+impl JobGraph {
+    fn at(ctx: &Ctx, workflow: &str) -> JobGraph {
+        let file = format!(".github/workflows/{workflow}");
+        let bytes = ctx.w.source.file_at(&ctx.j.commit, &file).ok().flatten();
+        JobGraph::parse(&bytes.unwrap_or_default())
+    }
+
+    fn parse(bytes: &[u8]) -> JobGraph {
+        let doc: serde_yaml::Value = serde_yaml::from_slice(bytes).unwrap_or_default();
+        let jobs = doc["jobs"].as_mapping().cloned().unwrap_or_default();
+        let jobs = jobs.iter().filter_map(|(id, job)| {
+            let id = id.as_str()?;
+            let name = job["name"].as_str().unwrap_or(id);
+            let needs = match &job["needs"] {
+                serde_yaml::Value::String(one) => vec![one.clone()],
+                many => many
+                    .as_sequence()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|n| n.as_str().map(str::to_string))
+                    .collect(),
+            };
+            let literal = name.split("${{").next().unwrap_or_default();
+            Some((id.to_string(), literal.to_string(), needs))
+        });
+        JobGraph {
+            jobs: jobs.collect(),
+        }
+    }
+
+    /// The job ID of a display name: the longest literal start wins.
+    fn id(&self, name: &str) -> Option<&str> {
+        self.jobs
+            .iter()
+            .filter(|(_, literal, _)| !literal.is_empty() && name.starts_with(literal))
+            .max_by_key(|(_, literal, _)| literal.len())
+            .map(|(id, _, _)| id.as_str())
+    }
+
+    /// Whether the job called `name` needs, at any distance, a job in `failed`.
+    fn follows(&self, name: &str, failed: &BTreeSet<String>) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut pending: Vec<&str> = self.id(name).into_iter().collect();
+        while let Some(id) = pending.pop() {
+            let needs = self.jobs.iter().filter(|(j, _, _)| j == id);
+            for need in needs.flat_map(|(_, _, needs)| needs) {
+                if failed.contains(need) {
+                    return true;
+                }
+                if seen.insert(need.as_str()) {
+                    pending.push(need);
+                }
+            }
+        }
+        false
+    }
 }
 
 /// The runner's own setup/teardown steps, and transport steps (also their
@@ -1459,9 +1557,16 @@ pub(super) fn failed_run(ctx: &mut Ctx, item: &str, run: &RunInfo, product_code:
             )
         })
         .collect();
-    // The verdict job of images.yml only repeats that another job failed.
-    let failed: Vec<_> = if item == IMAGES && failed.iter().any(|j| j.name != "verdict") {
-        failed.into_iter().filter(|j| j.name != "verdict").collect()
+    let failed: Vec<_> = if item == IMAGES {
+        let graph = JobGraph::at(ctx, &run.workflow);
+        let ids: BTreeSet<String> = failed
+            .iter()
+            .filter_map(|j| graph.id(&j.name).map(str::to_string))
+            .collect();
+        failed
+            .into_iter()
+            .filter(|j| !graph.follows(&j.name, &ids))
+            .collect()
     } else {
         failed
     };

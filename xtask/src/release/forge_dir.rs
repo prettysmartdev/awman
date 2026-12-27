@@ -130,6 +130,12 @@ pub struct Script {
     /// `partial` writes one missing tag before the job fails.
     #[serde(default)]
     pub images_tag: RunScript,
+    /// The dry runs of `images-tag.yml`, numbered on their own.
+    #[serde(default)]
+    pub images_tag_check: RunScript,
+    /// A workflow whose dispatch GitHub refuses for its inputs.
+    #[serde(default)]
+    pub reject_dispatch: Option<String>,
     #[serde(default)]
     pub merge_conflict: bool,
     /// A publication-policy change that lands on main concurrently with the
@@ -159,28 +165,125 @@ pub struct Run {
     pub timing_history: BTreeMap<u32, Vec<JobTiming>>,
 }
 
+/// Fault operation and script name of the dry run of `images-tag.yml`.
+const IMAGES_TAG_DRY_RUN: &str = "images-tag.yml:dry-run";
+
 fn is_images(workflow: &str) -> bool {
     matches!(workflow, "images.yml" | "images-tag.yml")
 }
 
-/// The jobs of `images.yml` with the step that failed in each, if any. The
-/// verdict job fails whenever another one does, as in the real workflow.
-fn image_jobs(fail: Option<&str>) -> Vec<(&'static str, Option<&'static str>)> {
-    let (agent, publish) = match fail {
-        Some("product") => (Some("Build the image"), None),
-        Some("test") => (Some("Test the image"), None),
-        Some("transport") => (None, Some("Push by digest")),
-        Some("publish") => (None, Some("Assemble the index")),
-        _ => (None, None),
-    };
-    let verdict = (agent.is_some() || publish.is_some()).then_some("Verdict");
-    vec![
-        ("plan", None),
-        ("base (amd64)", None),
-        ("agent (awman-codex, amd64)", agent),
-        ("publish (awman-codex)", publish),
-        ("verdict", verdict),
-    ]
+const IMAGES_YML: &str = include_str!("../../../.github/workflows/images.yml");
+
+/// Where each scripted failure of `images.yml` starts: job ID, conclusion and
+/// failed step, by the names the committed workflow uses.
+const IMAGE_FAILURES: &[(&str, &str, &str, Option<&str>)] = &[
+    ("infra", "agent", "failure", None),
+    ("cancelled", "agent", "cancelled", None),
+    ("timed_out", "agent", "timed_out", None),
+    (
+        "product",
+        "agent",
+        "failure",
+        Some("Build, test in the image and export"),
+    ),
+    (
+        "accept",
+        "accept",
+        "failure",
+        Some("Run awman's image checks on each archive"),
+    ),
+    ("transport", "publish", "failure", Some("Push by digest")),
+    (
+        "sbom-attestation",
+        "publish",
+        "failure",
+        Some("Attest the amd64 SBOM"),
+    ),
+    (
+        "publish",
+        "publish",
+        "failure",
+        Some("Check the accepted archives, join the platforms and write the record"),
+    ),
+];
+
+struct ImageJob {
+    name: String,
+    conclusion: &'static str,
+    failed_step: Option<String>,
+}
+
+/// The jobs of a release run of `images.yml`, read from the committed
+/// workflow, one per matrix. After a failure, a job that needs the failed one
+/// is skipped unless its condition runs it anyway, and then its first script
+/// fails for want of what the failed job should have left.
+fn image_jobs(fail: Option<&str>) -> Vec<ImageJob> {
+    let doc: serde_yaml::Value = serde_yaml::from_str(IMAGES_YML).expect("images.yml");
+    let jobs = doc["jobs"].as_mapping().expect("images.yml has jobs");
+    let root = fail.map(|kind| {
+        IMAGE_FAILURES
+            .iter()
+            .find(|f| f.0 == kind)
+            .unwrap_or_else(|| panic!("images.yml has no modelled failure `{kind}`"))
+    });
+    let named = |step: &serde_yaml::Value| step["name"].as_str().map(str::to_string);
+    let mut broken: Vec<&str> = Vec::new();
+    let mut out = Vec::new();
+    for (id, job) in jobs {
+        let id = id.as_str().expect("job ID");
+        let condition = job["if"].as_str().unwrap_or_default();
+        if condition.contains("== 'nightly'") || condition.contains("== 'schedule'") {
+            continue;
+        }
+        let steps = job["steps"].as_sequence().cloned().unwrap_or_default();
+        let needs = match &job["needs"] {
+            serde_yaml::Value::String(one) => vec![one.as_str()],
+            many => (many.as_sequence().into_iter().flatten())
+                .filter_map(|n| n.as_str())
+                .collect(),
+        };
+        let (conclusion, failed_step) = match root.filter(|r| r.1 == id) {
+            Some((_, _, conclusion, step)) => {
+                let step = step.map(str::to_string);
+                assert!(
+                    step.is_none() || steps.iter().any(|s| named(s) == step),
+                    "job `{id}` of images.yml has no step {step:?}"
+                );
+                (*conclusion, step)
+            }
+            None if !needs.iter().any(|n| broken.contains(n)) => ("success", None),
+            None if condition.contains("always()") || condition.contains("!cancelled()") => {
+                let script = steps.iter().find(|s| !s["run"].is_null()).and_then(named);
+                ("failure", script)
+            }
+            None => ("skipped", None),
+        };
+        if conclusion != "success" {
+            broken.push(id);
+        }
+        out.push(ImageJob {
+            name: (job["name"].as_str().unwrap_or(id))
+                .replace("${{ matrix.image }}", "awman-codex")
+                .replace("${{ matrix.platform.arch }}", "amd64"),
+            conclusion,
+            failed_step,
+        });
+    }
+    if let Some(root) = root {
+        assert!(!broken.is_empty(), "images.yml has no job `{}`", root.1);
+    }
+    out
+}
+
+/// Whether a run is the dry run of `images-tag.yml`.
+fn is_dry_run(inputs: &BTreeMap<String, String>) -> bool {
+    inputs.get("dry_run").map(String::as_str) == Some("true")
+}
+
+/// The commit a branch or a Git tag name resolves to, as a dispatch does.
+fn resolve_ref(s: &Store, git_ref: &str) -> Option<String> {
+    (s.refs.get(&format!("heads/{git_ref}")).cloned())
+        .or_else(|| s.tags.get(git_ref).map(|t| t.commit.clone()))
 }
 
 /// The run script for a dispatch, by workflow and asset.
@@ -189,6 +292,7 @@ fn run_script(s: &Script, workflow: &str, asset: &str) -> RunScript {
         "ci.yml" => s.ci.clone(),
         "images.yml" => s.images.clone(),
         "images-tag.yml" => s.images_tag.clone(),
+        IMAGES_TAG_DRY_RUN => s.images_tag_check.clone(),
         _ => s.builds.get(asset).cloned().unwrap_or_default(),
     }
 }
@@ -595,26 +699,49 @@ fn is_ancestor(s: &Store, a: &str, b: &str) -> bool {
 /// The `images.yml` jobs of a run as the Jobs API lists them.
 fn image_job_infos(r: &Run) -> Vec<JobInfo> {
     let done = r.info.status == "completed";
-    let lost = done && r.fail.as_deref() == Some("infra");
     image_jobs(r.fail.as_deref().filter(|_| done))
         .into_iter()
         .enumerate()
-        .map(|(i, (name, failed_step))| {
-            let failed = failed_step.is_some() || (lost && name.starts_with("agent"));
-            JobInfo {
-                id: modelled_job_id(r.info.id, r.info.attempt, i),
-                name: name.into(),
-                status: r.info.status.clone(),
-                conclusion: done.then(|| if failed { "failure" } else { "success" }.into()),
-                attempt: r.info.attempt,
-                created_at: Some(r.attempt_started),
-                started_at: None,
-                runner_id: None,
-                failed_steps: failed_step.iter().map(|s| s.to_string()).collect(),
-                active_step: None,
-            }
+        .map(|(i, job)| JobInfo {
+            id: modelled_job_id(r.info.id, r.info.attempt, i),
+            name: job.name,
+            status: r.info.status.clone(),
+            conclusion: done.then(|| job.conclusion.into()),
+            attempt: r.info.attempt,
+            created_at: Some(r.attempt_started),
+            // Only a job that ran can exceed its time limit.
+            started_at: (job.conclusion == "timed_out").then_some(r.attempt_started),
+            runner_id: (job.conclusion == "timed_out").then_some(1),
+            failed_steps: job.failed_step.into_iter().collect(),
+            active_step: None,
         })
         .collect()
+}
+
+/// What a dry run of `images-tag.yml` checks before the Git tag exists: the
+/// named state branch holds the named seal, it is for this release, and every
+/// pushed image is served and attested.
+fn dry_run_passes(s: &Store, run: &Run) -> bool {
+    let input = |k: &str| run.inputs.get(k).map(String::as_str).unwrap_or_default();
+    let claim = input("state_branch").strip_prefix("awman-release-state/");
+    let Some(seal) = claim
+        .and_then(|c| s.claims.get(c))
+        .and_then(|(_, files)| files.get("seal.json"))
+    else {
+        return false;
+    };
+    let digest_matches = sha256(seal.as_bytes()) == input("seal_sha256");
+    let seal: super::evidence::Seal = serde_json::from_str(seal).expect("sealed bytes");
+    digest_matches
+        && run.info.head_sha == input("commit")
+        && seal.version == input("version")
+        && seal.commit == input("commit")
+        && seal.images.iter().filter(|i| i.pushed).all(|i| {
+            let served = s.packages.get(&i.repository);
+            served.is_some_and(|p| p.digests.contains(&i.index))
+                && s.attestations
+                    .contains_key(&format!("{}@{}", i.repository, i.index))
+        })
 }
 
 pub struct DirForge {
@@ -644,11 +771,13 @@ impl DirForge {
             run.info.conclusion = None;
         } else {
             run.info.status = "completed".into();
+            let refused = is_dry_run(&r.inputs) && !dry_run_passes(s, &r);
             run.info.conclusion = Some(
-                if r.fail.is_some() {
-                    "failure"
-                } else {
-                    "success"
+                match r.fail.as_deref() {
+                    Some(kind @ ("cancelled" | "timed_out")) => kind,
+                    Some(_) => "failure",
+                    None if refused => "failure",
+                    None => "success",
                 }
                 .into(),
             );
@@ -738,6 +867,9 @@ impl DirForge {
     /// `images-tag.yml`: read the seal from the claim branch, hold it
     /// against the Git tag, and write the missing version tags.
     fn materialize_image_tags(&self, s: &mut Store, run: &Run) {
+        if is_dry_run(&run.inputs) {
+            return;
+        }
         let version = run.inputs.get("version").cloned().unwrap_or_default();
         let Some(seal) = s
             .claims
@@ -1112,14 +1244,12 @@ impl Forge for DirForge {
         })
     }
 
-    fn workflow_revision(&self, workflow: &str, _git_ref: &str) -> Step<Option<String>> {
+    fn workflow_revision(&self, workflow: &str, git_ref: &str) -> Step<Option<String>> {
         around(&self.dir, "workflow_revision", || {
-            Ok(self
-                .dir
-                .load()
-                .workflows
-                .contains_key(workflow)
-                .then(|| sha256(workflow.as_bytes())))
+            let s = self.dir.load();
+            let known =
+                resolve_ref(&s, git_ref).is_some() || s.source.commits.contains_key(git_ref);
+            Ok((known && s.workflows.contains_key(workflow)).then(|| sha256(workflow.as_bytes())))
         })
     }
 
@@ -1136,18 +1266,31 @@ impl Forge for DirForge {
     }
 
     fn dispatch(&self, workflow: &str, git_ref: &str, inputs: &BTreeMap<String, String>) -> Step {
-        around(&self.dir, &format!("dispatch:{workflow}"), || {
+        let dry_run = is_dry_run(inputs);
+        let modelled = if dry_run {
+            IMAGES_TAG_DRY_RUN
+        } else {
+            workflow
+        };
+        around(&self.dir, &format!("dispatch:{modelled}"), || {
             self.dir.with(|s| {
-                let head = s
-                    .refs
-                    .get(&format!("heads/{git_ref}"))
-                    .cloned()
-                    .unwrap_or_default();
+                if s.script.reject_dispatch.as_deref() == Some(modelled) {
+                    return Err(Stop::new(
+                        "workflow-rejected",
+                        format!("{workflow}: Unexpected inputs provided (HTTP 422)"),
+                    ));
+                }
+                let Some(head) = resolve_ref(s, git_ref) else {
+                    return Err(Stop::new(
+                        "workflow-missing",
+                        format!("no ref {git_ref} for {workflow}"),
+                    ));
+                };
                 s.next_id += 1;
                 let id = s.next_id;
                 let input = |k: &str| inputs.get(k).cloned().unwrap_or_default();
                 let (asset, version, k) = (input("asset"), input("version"), input("key"));
-                let script = run_script(&s.script, workflow, &asset);
+                let script = run_script(&s.script, modelled, &asset);
                 let title = match workflow {
                     "ci.yml" => format!("CI {} {k}", input("gate")),
                     "images.yml" => format!("images {} {version} {k}", input("mode")),
@@ -1157,12 +1300,14 @@ impl Forge for DirForge {
                 // Each tagging dispatch is a new run; everything else has
                 // one run with numbered attempts.
                 let nth = if workflow == "images-tag.yml" {
-                    let earlier = |r: &&Run| r.info.workflow == workflow;
+                    let earlier =
+                        |r: &&Run| r.info.workflow == workflow && is_dry_run(&r.inputs) == dry_run;
                     s.runs.iter().filter(earlier).count() as u32 + 1
                 } else {
                     1
                 };
-                s.calls.push(format!("dispatch {workflow} {title}"));
+                let verb = if dry_run { "dry-run" } else { "dispatch" };
+                s.calls.push(format!("{verb} {workflow} {title}"));
                 let now = s.clock;
                 s.runs.push(Run {
                     info: RunInfo {
@@ -1226,19 +1371,19 @@ impl Forge for DirForge {
     fn progress_snapshot(&self, id: u64) -> Option<(RunInfo, Vec<JobInfo>)> {
         let store = self.dir.load();
         let run = store.runs.iter().find(|r| r.info.id == id)?;
-        let jobs = if run.info.workflow == "ci.yml" {
-            vec!["test (linux-x64-default)", "gate"]
+        let jobs: Vec<String> = if run.info.workflow == "ci.yml" {
+            vec!["test (linux-x64-default)".into(), "gate".into()]
         } else if run.info.workflow == "images.yml" {
-            image_jobs(None).iter().map(|(name, _)| *name).collect()
+            image_jobs(None).into_iter().map(|j| j.name).collect()
         } else {
-            vec!["produce", "validate"]
+            vec!["produce".into(), "validate".into()]
         };
         let jobs = jobs
             .into_iter()
             .enumerate()
             .map(|(i, name)| JobInfo {
                 id: modelled_job_id(id, run.info.attempt, i),
-                name: name.into(),
+                name,
                 status: run.info.status.clone(),
                 conclusion: run.info.conclusion.clone(),
                 attempt: run.info.attempt,
@@ -2208,7 +2353,7 @@ pub fn seed(path: &Path, version: &str, plan: Value) -> Store {
         // The committed file, so that its push step keeps its role.
         (
             ".github/workflows/images.yml".to_string(),
-            include_str!("../../../.github/workflows/images.yml").to_string(),
+            IMAGES_YML.to_string(),
         ),
     ]);
     let mut s = Store {
@@ -2266,6 +2411,11 @@ pub fn seed(path: &Path, version: &str, plan: Value) -> Store {
                 ..Default::default()
             },
             images_tag: RunScript {
+                queue_s: 5,
+                run_s: 40,
+                ..Default::default()
+            },
+            images_tag_check: RunScript {
                 queue_s: 5,
                 run_s: 40,
                 ..Default::default()

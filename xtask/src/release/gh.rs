@@ -357,7 +357,17 @@ impl GhForge {
             .map_err(|e| spawn_error("gh attestation", e))?;
         if !out.status.success() {
             let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if status_of(&text).is_some() || text.contains("connect") {
+            // An attestation that could not be looked up is no verdict: the
+            // registry did not serve the image (any status, or a refused
+            // login), or the trust root could not be fetched.
+            let unreachable = [
+                "connect",
+                "failed to fetch remote image",
+                "unexpected status code",
+                "token was denied access",
+                "no valid Sigstore verifiers could be initialized",
+            ];
+            if status_of(&text).is_some() || unreachable.iter().any(|t| text.contains(t)) {
                 return Err(classify(
                     "attestation",
                     ApiError {

@@ -83,6 +83,13 @@ pub fn advisories(w: &World, ci_workflow: &str) -> Vec<String> {
     out
 }
 
+/// The images of the pinned plan, so that one without a record is shown too.
+fn planned_images(store: &Store) -> Vec<String> {
+    super::util::read_json::<super::plan::Plan>(&store.path("plan.json"))
+        .map(|p| p.images.into_iter().map(|i| i.name).collect())
+        .unwrap_or_default()
+}
+
 /// `Ok(())` when the receipt is bound to the recorded seal; otherwise why not.
 pub fn receipt_state(store: &Store, j: &Journal) -> Result<(), String> {
     let seal: Seal = super::util::read_json(&store.path("evidence/seal.json"))
@@ -93,7 +100,12 @@ pub fn receipt_state(store: &Store, j: &Journal) -> Result<(), String> {
     check_receipt(&store.path("evidence/receipt.json"), j, &seal).map(|_| ())
 }
 
-pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> String {
+pub fn render(
+    j: &Journal,
+    images: &[String],
+    w: Option<&World>,
+    receipt: Result<(), String>,
+) -> String {
     let mut s = format!(
         "release {}{}  commit {}  generation {}\n",
         j.version,
@@ -170,7 +182,18 @@ pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> St
         Err(_) => {}
     }
     let verified = receipt_ok && j.publishes_images();
-    for (name, r) in &j.images {
+    let run = |d: Option<&super::journal::Dispatch>| {
+        d.and_then(|d| d.run_id)
+            .map(|id| format!("run {id}"))
+            .unwrap_or_else(|| "not dispatched".into())
+    };
+    let recorded = j.images.keys().filter(|n| !images.contains(n));
+    for name in images.iter().chain(recorded) {
+        let Some(r) = j.images.get(name) else {
+            let build = run(j.images_run.as_ref().map(|r| &r.dispatch));
+            s.push_str(&format!("  image {name}: pending ({build})\n"));
+            continue;
+        };
         let state = if !r.pushed {
             "built (rehearsal: not pushed)"
         } else if verified {
@@ -185,11 +208,12 @@ pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> St
             r.repository, r.index
         ));
     }
-    if let (Some(run), true) = (&j.images_run, j.images.is_empty()) {
-        let id = run.dispatch.run_id.map(|id| id.to_string());
+    if let Some(check) = &j.images_tag_check {
+        let passed = check.passed_seal.is_some() && check.passed_seal == j.release.seal_sha256;
         s.push_str(&format!(
-            "  images: pending (run {})\n",
-            id.as_deref().unwrap_or("not dispatched")
+            "  image tagging dry run: {} ({})\n",
+            if passed { "passed" } else { "not passed" },
+            run(Some(&check.dispatch))
         ));
     }
     for id in [
@@ -300,7 +324,10 @@ pub fn show(
     }
     match store.load() {
         Ok(Some(j)) => {
-            print!("{}", render(&j, w, receipt_state(&store, &j)));
+            print!(
+                "{}",
+                render(&j, &planned_images(&store), w, receipt_state(&store, &j))
+            );
             print!("{}", readiness(&store));
             println!(
                 "{}",

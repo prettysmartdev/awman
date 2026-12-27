@@ -675,6 +675,7 @@ pub const CATALOGUE: &[(&str, Shape)] = &[
     ("asset.inputs-released", Shape::Instant),
     // default agent images: reported on their own line, never required
     ("images.run", Shape::Interval),
+    ("images.tag-check", Shape::Interval),
     ("images.tag", Shape::Interval),
     ("images.verify", Shape::Interval),
     // real hosts

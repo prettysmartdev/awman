@@ -379,6 +379,7 @@ fn rebuild(
         preflight: None,
         images_run: None,
         images: BTreeMap::new(),
+        images_tag_check: None,
         images_tag: None,
         images_tagged: BTreeSet::new(),
     };
@@ -1419,6 +1420,7 @@ fn start_new(
         preflight: Some(preflight),
         images_run: None,
         images: BTreeMap::new(),
+        images_tag_check: None,
         images_tag: None,
         images_tagged: BTreeSet::new(),
     };

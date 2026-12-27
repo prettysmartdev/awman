@@ -112,6 +112,7 @@ added together.
 | `longest_hosted_chain_ms` | The longest per-asset interval from build dispatch to that asset's inputs being released to host checks |
 | `native_tail_ms` | Last asset released to last real-host check finished |
 | `images_run_ms` | The `images.yml` run, from creation to end as GitHub reports it (SOURCE-OBSERVED). It runs beside the asset builds and CI, so it overlaps them. |
+| `images_tag_check_ms` | Dispatching and awaiting the dry run of `images-tag.yml` before the confirmation |
 | `images_tag_ms` | Dispatching and awaiting `images-tag.yml` and reading the tags back |
 | `images_verify_ms` | Anonymous verification of the version tags and attestations |
 
@@ -127,7 +128,7 @@ and, separately, a breakdown verdict with reason codes.
 - **COMPLETE**: the pinned inventory (four assets, four native kits, the four
   native checks, six sealed files) and every boundary required on the path
   taken are present and closed, retained work links back to its original
-  timings, and a loss-free ledger checkpoint follows the finish. The three image
+  timings, and a loss-free ledger checkpoint follows the finish. The four image
   fields are additive: a missing one never makes a sample INCOMPLETE, and samples
   without images have none.
 - **INCOMPLETE**: something required is missing, for example a missing event or
@@ -357,6 +358,19 @@ values in this table are **ESTIMATED**.
 | Anonymous download and verification | 2 min |
 | **ESTIMATED total** | **55.5 min** |
 
+The default agent images are not in this allocation. The `images.yml` run
+overlaps the hosted chain, but two runs of `images-tag.yml` extend the critical
+path: the dry run between the seal and the confirmation, and the tagging run
+between the Git tag and publication. Each starts a runner and builds its tool.
+
+| Critical-path addition | Value |
+|---|---:|
+| Dry run of `images-tag.yml` (`images_tag_check_ms`) | UNMEASURED; ESTIMATED 2 min |
+| Tagging run and read-back (`images_tag_ms`) | UNMEASURED; ESTIMATED 2 min |
+
+With both, the path is ESTIMATED at 59.5 minutes, which leaves half a minute
+under the 60-minute objective. The targets are unchanged.
+
 The one historical observation does not support the 20-minute hosted allocation:
 the v0.14.0 macOS chain took 44m08s (SOURCE-OBSERVED) with only one native kit.
 Treat the allocation as unvalidated.
@@ -575,7 +589,8 @@ attempt ledger are reported as separate, unattached samples. If the sample used
 A rehearsal skips confirm, land, tag, publish and verify. Label every figure from
 it **prepublication**; it never has a decision-to-verification duration. Its
 elapsed time from the decision to the end of the rehearsal is the report's
-critical-path total. Its image run builds and tests but does not push.
+critical-path total. Its image run builds and tests but does not push, and
+its dry run of `images-tag.yml` checks no digest.
 
 ### 4b. Disposable-repository sample (`REHEARSAL_REPO`)
 
@@ -665,7 +680,7 @@ them. Confirm after each sample that no owned object remains on either host.
 | Upload of the largest asset, against the 900 s deadline | UNMEASURED | UNMEASURED | 0 |
 | Added time after the hosted chain | UNMEASURED | UNMEASURED | 0 |
 | Added hosted time for the two extra kits | UNMEASURED | UNMEASURED | 0 |
-| Default agent images: `images.yml` run, tagging, anonymous verification | UNMEASURED | UNMEASURED | 0 |
+| Default agent images: `images.yml` run, tagging dry run, tagging, anonymous verification | UNMEASURED | UNMEASURED | 0 |
 
 ## Optimization backlog
 

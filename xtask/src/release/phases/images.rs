@@ -182,10 +182,13 @@ pub(super) fn step(ctx: &mut Ctx) -> Step<bool> {
     }
     record_run_timing(ctx, &run);
     if !run.succeeded() {
-        hosted::failed_run(ctx, hosted::IMAGES, &run, "build-failed")?;
+        hosted::failed_run(ctx, hosted::IMAGES, &run, "image-build-failed")?;
         return Ok(false);
     }
     let artifacts = ctx.w.forge.artifacts(id)?;
+    // Before the first record is saved: the sealed evidence names this
+    // attempt even when the driver is killed after the last record.
+    ctx.j.images_run.get_or_insert_default().run_attempt = run.attempt;
     for image in ctx.plan.images.clone() {
         if ctx.j.images.contains_key(&image.name) {
             continue;
@@ -195,8 +198,6 @@ pub(super) fn step(ctx: &mut Ctx) -> Step<bool> {
         ctx.j.images.insert(image.name, record);
         ctx.save()?;
     }
-    ctx.j.images_run.get_or_insert_default().run_attempt = run.attempt;
-    ctx.save()?;
     Ok(true)
 }
 
@@ -242,20 +243,36 @@ fn verify_record(
         .map_err(as_image_evidence)?;
     if ctx.j.publishes_images() {
         // The record is attested; the bytes it names must be there too.
-        let found = read_public(ctx, &image.repository, &r.index)?;
-        if found.as_deref() != Some(r.index.as_str()) {
-            stop!(
+        // A push can take a moment to become readable. Nothing readable is
+        // also what a private package looks like, so it is no verdict on the
+        // evidence.
+        let mut found = read_public(ctx, &image.repository, &r.index)?;
+        for _ in 1..READS {
+            if found.is_some() {
+                break;
+            }
+            ctx.w.interrupted()?;
+            hosted::controller_wait(ctx, READ_WAIT_SECONDS, "image-visibility");
+            found = read_public(ctx, &image.repository, &r.index)?;
+        }
+        match found {
+            Some(d) if d == r.index => {}
+            Some(other) => stop!(
                 "image-evidence-invalid",
-                "{}: the registry does not serve the pushed digest {}@{}",
+                "{}: the registry serves {other} for the pushed digest {}@{}",
                 image.name,
                 image.repository,
                 r.index
-            );
+            ),
+            None => stop!(
+                "image-package-unavailable",
+                "{}: nobody without a login can read the pushed digest {}@{}",
+                image.name,
+                image.repository,
+                r.index
+            ),
         }
-        ctx.w
-            .forge
-            .verify_image_attestation(&image.repository, &r.index, WORKFLOW, &ctx.j.commit)
-            .map_err(as_image_evidence)?;
+        verify_provenance(ctx, &image.repository, &r.index)?;
     }
     Ok(ImageRecord {
         repository: r.repository,
@@ -328,9 +345,25 @@ pub(super) fn summary(j: &Journal, seal: &Seal) -> String {
 
 /// One anonymous read. A transport failure is retried; missing is an answer.
 fn read_public(ctx: &Ctx, repository: &str, reference: &str) -> Step<Option<String>> {
+    retried(ctx, || ctx.w.forge.image_digest(repository, reference))
+}
+
+/// The build provenance of an index, with the operator's `gh` login. An
+/// unreachable registry or attestation service is retried and stays
+/// `network`: it says nothing about the image.
+fn verify_provenance(ctx: &Ctx, repository: &str, index: &str) -> Step {
+    retried(ctx, || {
+        ctx.w
+            .forge
+            .verify_image_attestation(repository, index, WORKFLOW, &ctx.j.commit)
+    })
+    .map_err(as_image_evidence)
+}
+
+fn retried<T>(ctx: &Ctx, read: impl Fn() -> Step<T>) -> Step<T> {
     let mut tries = 1;
     loop {
-        match ctx.w.forge.image_digest(repository, reference) {
+        match read() {
             Err(e) if e.code == "network" && tries < READS => {
                 ctx.w.interrupted()?;
                 hosted::controller_wait(ctx, READ_WAIT_SECONDS, "registry-read");
@@ -398,10 +431,22 @@ fn tag_sealed(ctx: &mut Ctx, seal: &Seal) -> Step<&'static str> {
     let before = untagged(ctx, seal)?;
     note_tagged(ctx, seal, &before)?;
     if !before.is_empty() {
+        // After publication nothing is written any more, so the evidence age
+        // and the policy have nothing left to decide.
+        if super::publish::is_public(ctx)? {
+            stop!(
+                "verify-unavailable",
+                "the release is public, but these image tags are missing or private: {}",
+                references(ctx, &before)
+            );
+        }
         // The Git tag may exist from an earlier invocation, in which case
         // nothing has checked the claim, the draft and the policy yet.
         super::publish::guard(ctx, "tag images")?;
-        let run = tag_run(ctx)?;
+        // At the Git tag: the release branch may be deleted once R has landed.
+        let git_tag = ctx.j.tag_name();
+        let run = tag_run(ctx, &Slot::ImageTag, &git_tag)
+            .map_err(|e| refused_dispatch(e, "image-tag-failed"))?;
         // A tag can take a moment to become readable.
         let mut after = untagged(ctx, seal)?;
         for _ in 1..READS {
@@ -418,16 +463,72 @@ fn tag_sealed(ctx: &mut Ctx, seal: &Seal) -> Step<&'static str> {
                 "images-tag run {} ended `{}` and these tags are missing or private: {}",
                 run.id,
                 run.conclusion.as_deref().unwrap_or("unknown"),
-                after
-                    .iter()
-                    .map(|i| format!("{}:{}", i.repository, ctx.j.version))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                references(ctx, &after)
             );
         }
         disposition = "performed";
     }
     Ok(disposition)
+}
+
+fn references(ctx: &Ctx, images: &[&SealedImage]) -> String {
+    images
+        .iter()
+        .map(|i| format!("{}:{}", i.repository, ctx.j.version))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Before anything irreversible: `images-tag.yml` at R runs everything but
+/// the tagging, on this seal. It is the only way to find out that the job
+/// cannot tag while the attempt can still be abandoned. A rehearsal and a
+/// disposable repository run it too, on a seal that lists unpushed images.
+pub(super) fn check_tagging(ctx: &mut Ctx, phase: &str, parent: Option<&str>) -> Step {
+    let seal = load_seal(ctx)?;
+    let digest = seal.digest();
+    if seal.images.is_empty()
+        || ctx.j.release.confirmed_seal.as_deref() == Some(digest.as_str())
+        || (ctx.j.images_tag_check.as_ref())
+            .is_some_and(|c| c.passed_seal.as_deref() == Some(digest.as_str()))
+    {
+        return Ok(());
+    }
+    let span = timed(
+        ctx,
+        parent,
+        EventInput::interval(phase, "images.tag-check", Binding::default()),
+    );
+    let result = dry_run(ctx, digest);
+    timed_end(ctx, span.as_deref(), &result, Data::new());
+    result
+}
+
+/// A sealed attempt cannot be superseded, so the usual way out of a workflow
+/// that GitHub will not start does not apply to the tagging runs.
+fn refused_dispatch(e: Stop, code: &'static str) -> Stop {
+    if matches!(e.code.as_str(), "workflow-rejected" | "workflow-missing") {
+        Stop::new(code, e.message)
+    } else {
+        e
+    }
+}
+
+fn dry_run(ctx: &mut Ctx, seal_sha256: String) -> Step {
+    ctx.event("checking the image tagging job; it writes no tag");
+    let branch = hosted::branch(ctx);
+    let run = tag_run(ctx, &Slot::ImageTagCheck, &branch)
+        .map_err(|e| refused_dispatch(e, "image-tag-check-failed"))?;
+    if !run.succeeded() {
+        stop!(
+            "image-tag-check-failed",
+            "dry run {} of {TAG_WORKFLOW} ended `{}`",
+            run.id,
+            run.conclusion.as_deref().unwrap_or("unknown")
+        );
+    }
+    let check = ctx.j.images_tag_check.get_or_insert_default();
+    check.passed_seal = Some(seal_sha256);
+    ctx.save()
 }
 
 /// Progress for `release-status`; never a reason to skip a read.
@@ -443,17 +544,19 @@ fn note_tagged(ctx: &mut Ctx, seal: &Seal, missing: &[&SealedImage]) -> Step {
 
 /// Dispatch `images-tag.yml` and wait for that run to end. The job writes
 /// only missing tags with sealed digests, so sending it again is harmless; a
-/// run of this attempt that is still going is awaited instead.
-fn tag_run(ctx: &mut Ctx) -> Step<RunInfo> {
-    let s = Slot::ImageTag;
-    let known = hosted::matching(ctx, &s)?;
-    let mut run = known.iter().rev().find(|r| !r.completed()).cloned();
+/// run of this attempt that is still going is awaited instead, and a dry run
+/// that passed for this seal is not repeated.
+fn tag_run(ctx: &mut Ctx, s: &Slot, git_ref: &str) -> Step<RunInfo> {
+    let known = hosted::matching(ctx, s)?;
+    let passed = |r: &&RunInfo| matches!(s, Slot::ImageTagCheck) && r.succeeded();
+    let mut run = (known.iter().rev())
+        .find(|r| !r.completed() || passed(r))
+        .cloned();
     if run.is_none() {
-        let git_ref = hosted::branch(ctx);
         if ctx
             .w
             .forge
-            .workflow_revision(TAG_WORKFLOW, &git_ref)?
+            .workflow_revision(TAG_WORKFLOW, git_ref)?
             .is_none()
         {
             stop!(
@@ -461,8 +564,8 @@ fn tag_run(ctx: &mut Ctx) -> Step<RunInfo> {
                 "{TAG_WORKFLOW} does not exist at {git_ref}"
             );
         }
-        let (key, now) = (hosted::key(ctx, &s), ctx.w.clock.now());
-        *hosted::slot(ctx, &s) = crate::release::journal::Dispatch {
+        let (key, now) = (hosted::key(ctx, s), ctx.w.clock.now());
+        *hosted::slot(ctx, s) = crate::release::journal::Dispatch {
             key,
             pending_since: Some(now),
             ..Default::default()
@@ -471,9 +574,9 @@ fn tag_run(ctx: &mut Ctx) -> Step<RunInfo> {
         match ctx
             .w
             .forge
-            .dispatch(TAG_WORKFLOW, &git_ref, &hosted::inputs(ctx, &s))
+            .dispatch(TAG_WORKFLOW, git_ref, &hosted::inputs(ctx, s))
         {
-            Ok(()) => hosted::slot(ctx, &s).acked = true,
+            Ok(()) => hosted::slot(ctx, s).acked = true,
             // Uncertain delivery: visibility decides.
             Err(e) if e.code == "network" => ctx.store.log(
                 "tag",
@@ -483,7 +586,7 @@ fn tag_run(ctx: &mut Ctx) -> Step<RunInfo> {
         }
         let sent = ctx.w.clock.now();
         while run.is_none() {
-            run = hosted::matching(ctx, &s)?
+            run = hosted::matching(ctx, s)?
                 .into_iter()
                 .find(|r| !known.iter().any(|k| k.id == r.id));
             if run.is_some() {
@@ -501,7 +604,7 @@ fn tag_run(ctx: &mut Ctx) -> Step<RunInfo> {
         }
     }
     let mut run = run.expect("a run was found");
-    let d = hosted::slot(ctx, &s);
+    let d = hosted::slot(ctx, s);
     d.run_id = Some(run.id);
     d.acked = true;
     ctx.save()?;
@@ -545,13 +648,14 @@ pub(super) fn verify(ctx: &mut Ctx, parent: Option<&str>, seal: &Seal) -> Step {
 
 fn verify_one(ctx: &Ctx, i: &SealedImage) -> Step {
     let reference = format!("{}:{}", i.repository, ctx.j.version);
-    let found = read_public(ctx, &i.repository, &ctx.j.version).map_err(|e| {
+    let unavailable = |e: Stop| {
         if e.code == "network" {
-            Stop::new("verify-unavailable", e.message)
+            Stop::new("verify-unavailable", format!("{reference}: {}", e.message))
         } else {
             e
         }
-    })?;
+    };
+    let found = read_public(ctx, &i.repository, &ctx.j.version).map_err(unavailable)?;
     match found {
         Some(d) if d == i.index => {}
         Some(other) => stop!(
@@ -564,10 +668,14 @@ fn verify_one(ctx: &Ctx, i: &SealedImage) -> Step {
             "{reference} is missing or private for an anonymous reader"
         ),
     }
-    ctx.w
-        .forge
-        .verify_image_attestation(&i.repository, &i.index, WORKFLOW, &ctx.j.commit)
-        .map_err(as_image_evidence)
+    verify_provenance(ctx, &i.repository, &i.index).map_err(|e| {
+        if e.code == "image-evidence-invalid" {
+            // Already public: there is no attempt left to correct.
+            Stop::new("verify-mismatch", format!("{reference}: {}", e.message))
+        } else {
+            unavailable(e)
+        }
+    })
 }
 
 /// The additive `images` timing line: when the run was created and ended, as

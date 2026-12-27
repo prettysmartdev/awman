@@ -149,6 +149,15 @@ pub struct ImagesRun {
     pub auto_retried: bool,
 }
 
+/// The dry run of `images-tag.yml` that has to pass before the confirmation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ImagesTagCheck {
+    pub dispatch: Dispatch,
+    /// The seal digest a successful dry run read back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed_seal: Option<String>,
+}
+
 /// One default agent image whose attested record was verified. Digests keep
 /// their `sha256:` prefix, as registries and `docker pull` write them.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -287,6 +296,8 @@ pub struct Journal {
     pub images_run: Option<ImagesRun>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub images: BTreeMap<String, ImageRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images_tag_check: Option<ImagesTagCheck>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images_tag: Option<ImagesRun>,
     /// Images whose version tag was read back with the sealed digest.
