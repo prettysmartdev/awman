@@ -2873,6 +2873,92 @@ fn aw_refuses_one_session_and_purges_the_rest_of_a_stopped_run() {
     assert_eq!(fs::read(outside.join("kept")).unwrap(), b"host file");
 }
 
+/// Every `env()` value of a manifest joins the redaction set. Ordinary ones
+/// such as `1` or `default` occur in every record and conversation, and must
+/// neither refuse a session nor rewrite its history. A credential still does.
+#[cfg(unix)]
+#[test]
+fn aw_history_survives_ordinary_env_values() {
+    use awman::engine::auth::{credential::SecretString, redaction::RedactionSet};
+    use std::fs;
+    let s = TestSandbox::new();
+    let spec = first_party("aw").unwrap().profile_state.unwrap();
+    let run = s.tmp().join("run");
+    let id = |n: u32| format!("0193f3c2-0000-7000-8000-{n:012x}");
+    let record = include_str!("../../fixtures/aw/sessions/state/sessions/0193f3c2-0000-7000-8000-00000000000a/session.json");
+    let dir = |n: u32| run.join(".local/state/aw/sessions").join(id(n));
+    let credential = "test-secret-0123456789abcdef";
+    let conversation =
+        "{\"version\":1}\n{\"role\":\"user\",\"n\":1,\"ok\":true,\"text\":\"default mid-value9 \
+                        test-secret-0123456789abcdef\"}\n";
+    for n in 1..=2 {
+        create_private_dir(&dir(n)).unwrap();
+        fs::write(
+            dir(n).join("session.json"),
+            record.replace("0193f3c2-0000-7000-8000-00000000000a", &id(n)),
+        )
+        .unwrap();
+        fs::write(dir(n).join("conversation.jsonl"), conversation).unwrap();
+    }
+    // Session 2's record holds the credential itself.
+    let leaked = fs::read_to_string(dir(2).join("session.json"))
+        .unwrap()
+        .replace(
+            "\"name\":\"workspace\"",
+            &format!("\"name\":\"{credential}\""),
+        );
+    assert!(leaked.contains(credential));
+    fs::write(dir(2).join("session.json"), leaked).unwrap();
+
+    let secrets = RedactionSet::new();
+    // `1`, `true`, `default` and `workspace` all occur in the sound record.
+    for value in [
+        "1",
+        "true",
+        "default",
+        "workspace",
+        "mid-value9",
+        credential,
+    ] {
+        secrets.add(SecretString::new(value));
+    }
+    let hooks = Default::default();
+    let stage = s.tmp().join("stage");
+    create_private_dir(&stage.join("tree")).unwrap();
+    let snapshot = spec
+        .export_qualified(&run, &stage, Some(&secrets), &hooks)
+        .unwrap();
+    assert_eq!(snapshot.sessions, [NativeSessionId::parse(&id(1)).unwrap()]);
+    assert_eq!(
+        snapshot.refused.keys().cloned().collect::<Vec<_>>(),
+        [id(2)]
+    );
+    assert!(!format!("{:?}", snapshot.refused).contains(credential));
+    let kept = stage.join("tree/.local/state/aw/sessions").join(id(1));
+    let json = |path: std::path::PathBuf| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    assert_eq!(
+        json(kept.join("session.json")),
+        json(dir(1).join("session.json"))
+    );
+    // Short values stay; longer ones are masked.
+    assert_eq!(
+        fs::read_to_string(kept.join("conversation.jsonl")).unwrap(),
+        "{\"version\":1}\n{\"role\":\"user\",\"n\":1,\"ok\":true,\"text\":\"default *** ***\"}\n"
+    );
+    assert!(!stage
+        .join("tree/.local/state/aw/sessions")
+        .join(id(2))
+        .exists());
+
+    // The purge of a stopped run judges the same way.
+    let refused = spec.purge_excluded(&run, Some(&secrets), &hooks).unwrap();
+    assert_eq!(refused.keys().cloned().collect::<Vec<_>>(), [id(2)]);
+    assert!(dir(1).join("session.json").exists());
+    assert!(!dir(2).exists());
+}
+
 /// A stopped aw run that cannot be reduced to history is discarded at once,
 /// and the previous generation stays current.
 #[cfg(unix)]
