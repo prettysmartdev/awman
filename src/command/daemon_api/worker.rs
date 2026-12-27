@@ -26,7 +26,7 @@ pub struct WorkerApi {
     pub workdir_roots: Vec<PathBuf>,
     pub started_at: Instant,
     pub setup_stopping: std::sync::atomic::AtomicBool,
-    pub snapshot_releases: super::worker_snapshots::SnapshotReleases,
+    pub snapshots: Arc<super::session_snapshots::SessionSnapshotWork>,
     pub task_handles: tokio::sync::Mutex<Vec<crate::command::session_lifecycle::SessionSetupTask>>,
     pub engines: crate::command::dispatch::Engines,
     pub sessions: Arc<SessionManager>,
@@ -123,6 +123,7 @@ impl WorkerApi {
             Arc::clone(&self.sessions),
             self.paths.clone(),
         )
+        .with_snapshots(Arc::clone(&self.snapshots))
     }
 }
 

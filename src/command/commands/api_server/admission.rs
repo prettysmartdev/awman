@@ -204,11 +204,7 @@ impl ApiAdmission {
                 || CommandCatalogue::get()
                     .lookup(&path)
                     .is_some_and(|s| s.api_availability.is_local_owner_only());
-        if selected
-            && (!self.request_context.profile_owner
-                || self.request_context.listener
-                    != crate::data::daemon_state::CommandListener::Local)
-        {
+        if selected && !self.is_local_owner() {
             return Err(AdmissionError::CommandAdmission(
                 CommandError::ProfileOwnerRequired,
             ));
@@ -238,6 +234,11 @@ impl ApiAdmission {
             }
         }
         Ok(())
+    }
+    /// The request came from the daemon's own user over the local listener.
+    fn is_local_owner(&self) -> bool {
+        self.request_context.profile_owner
+            && self.request_context.listener == crate::data::daemon_state::CommandListener::Local
     }
     fn frontend_kind(&self) -> FrontendKind {
         FrontendKind::Daemon {
@@ -400,6 +401,10 @@ impl ApiAdmission {
         Labels::new(submission.labels.clone().into_inner()).map_err(|e| {
             AdmissionError::SessionCreation(CommandError::InvalidRequest(e.to_string()))
         })?;
+        if submission.request.snapshots.is_some() && !self.is_local_owner() {
+            let error = CommandError::SnapshotsOwnerOnly;
+            return Err(AdmissionError::SessionCreation(error));
+        }
         let command = command.map(|c| self.resolve_interaction(c)).transpose()?;
         let session_id = crate::data::ids::WorkerSessionId::new().to_string();
         let created_at = crate::data::wire::format_timestamp(chrono::Utc::now());
@@ -497,6 +502,9 @@ impl ApiAdmission {
                     if let Some(key) = &plan.context_key {
                         body["context_key"] = serde_json::json!(key.as_str());
                     }
+                    if let Some(snapshots) = &plan.snapshots {
+                        body["snapshots"] = serde_json::json!(snapshots);
+                    }
                     // The kind only: the response never echoes a credential.
                     if let Some(credential) = &git_credential {
                         body["git_auth"] =
@@ -577,6 +585,15 @@ impl ApiAdmission {
                 drop(owner);
                 self.compensate_session(&session_id, journal).await;
                 return Err(storage("Failed to create session", e));
+            }
+        }
+
+        if let Some(snapshots) = &plan.snapshots {
+            let epoch = crate::command::daemon_api::worker_snapshots::first_epoch(snapshots);
+            if let Err(error) = self.store.enable_snapshots(&session_id, snapshots, epoch) {
+                drop(owner);
+                self.compensate_session(&session_id, journal).await;
+                return Err(storage("Failed to record the session's snapshots", error));
             }
         }
 

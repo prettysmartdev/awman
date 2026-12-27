@@ -32,7 +32,7 @@ pub(super) fn sandbox(id: &'static str) -> TestSandbox {
 
 /// The daemon embedded in this test binary runs the built `awman` as its
 /// Git credential helper (production uses its own executable).
-fn with_helper(server: Api) -> Api {
+pub(super) fn with_helper(server: Api) -> Api {
     server.api.engines.ephemeral_secrets.use_helper_program(
         awman::engine::git::lease_transport::HelperProgram::awman(
             support::awman_exe().to_path_buf(),

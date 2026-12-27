@@ -78,6 +78,25 @@ Link a server and manage its configuration with the commands described in
 That guide also documents the `workServers.*` settings, labels, claim modes,
 and WSP v1 for server authors.
 
+### Workspace snapshots
+
+The owner of this computer can save the files of a remote push session as a
+[workspace snapshot](09-api-and-remote-mode.md#workspace-snapshots), also while
+a command runs, and start another session from it on any machine.
+`daemon.features.worker.snapshotMethod` says how new snapshots are stored. The
+only value, `git-refs`, keeps them under hidden refs in the session's own
+repository.
+
+A session that has taken a snapshot keeps a private copy of its Git data in a
+directory named `awman-push-…` beside its clone, which makes the next snapshot
+cheaper. It is deleted when the session closes or the daemon stops, and what a
+killed daemon leaves is deleted when the worker starts again. If a container of
+the session may still use it then, because a command is still marked as running
+or being cleaned up, it goes with a later start or when the session closes.
+[`awman clean`](13-cleaning-up.md) removes the whole directory of an ended
+session, but never a snapshot in a repository:
+[release](09-api-and-remote-mode.md#release-snapshots) those you no longer need.
+
 ### Worker status
 
 Run `awman daemon status` to see push jobs and linked work servers. For machine-readable status, use `GET /v1/status`; see [API conventions](09-api-and-remote-mode.md#api-conventions).
