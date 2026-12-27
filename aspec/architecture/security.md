@@ -1611,6 +1611,24 @@ that moment, and is then pushed where others can read it. So these rules hold:
 Snapshots are for the local owner only. Anyone who can read the repository can
 read the ones stored there.
 
+### Session leases
+
+A lease says which external owner may use a session. It protects one owner's
+workspace from the work of another, not one user from another.
+
+- **Leases are for the local owner only.** The lease routes are owner-only. The
+  fields on shared routes (`lease`, `lease_epoch`, `?epoch=`) are refused in
+  Layer 2 with `403 forbidden` for any other caller, also when the epoch is right.
+- **A network key can only read a leased session.** It can't send, cancel or
+  close anything in it, and gets `lease_required`, never a hint at the epoch
+  that would work. Reading shows the lease: neither `owner` nor `epoch` is a
+  secret, and neither grants anything by itself. As before, a key can type into
+  a terminal only where the command's sender set `allow_remote_input`.
+- **The end of a lease is recorded before its containers are stopped**, in one
+  transaction that also blocks the session until the runtime has confirmed them
+  gone. An expired lease counts as held until a higher epoch takes it over, so
+  an unowned request can't slip in between.
+
 ### Host Git configuration and session credentials
 
 Every host-side Git network operation disables the system Git configuration. A

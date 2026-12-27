@@ -167,6 +167,11 @@ from [workspace snapshots](#workspace-snapshots). `snapshots` tells how they
 are stored: `method` is the one that new snapshots use, and `readable` lists
 the methods whose snapshot IDs this awman can use.
 
+The `session_leases` capability means that a session can have an
+[owner lease](#session-leases). Check it before you use one: an older awman
+ignores `lease` and `lease_epoch` and starts the session or command without any
+protection.
+
 <a id="host-access"></a>
 **A service on the daemon's machine.** For the local owner, the answer can also have:
 
@@ -828,6 +833,8 @@ This is the complete route table. Request and response details for the worker pu
 | `PUT` | `/v1/contexts/{key}/files/{*path}` | core | feature | Create or replace one keyed context file |
 | `DELETE` | `/v1/contexts/{key}/files/{*path}` | core | feature | Delete one keyed context file (`204`) |
 | `POST` | `/v1/worker/runs` | worker | feature | Create a session and run a command in one request |
+| `PUT` | `/v1/worker/sessions/{id}/lease` | worker | owner/local | Get, renew or take over the session's lease |
+| `DELETE` | `/v1/worker/sessions/{id}/lease` | worker | owner/local | Release the lease (`?epoch=`); its work stops |
 | `POST` | `/v1/worker/sessions/{id}/snapshots` | worker | owner/local | Take a snapshot of the session's workspace |
 | `GET` | `/v1/worker/sessions/{id}/snapshots/{snapshot}` | worker | owner/local | State of a snapshot; `wait_ms` waits for the final one |
 | `POST` | `/v1/worker/snapshots/release` | worker | owner/local | Remove workspace snapshots that are no longer needed |
@@ -1097,6 +1104,7 @@ Setup (cloning, for a remote session, then the same checks and image preparation
 | `branch` | The session branch. If it exists on `origin`, the session continues it; otherwise it is created. |
 | `base_ref` | Branch, tag or commit the new session branch is created from. Defaults to `origin`'s default branch. If `branch` already exists on `origin`, setup fails (omit `base_ref` to continue it). |
 | `merge_refs` | Branch names on `origin`, merged into the session branch in order before the session becomes `ready`. |
+| `lease` | Creates the session with an [owner lease](#session-leases). For the local owner only, and for both session types. |
 | `snapshots` | Lets the local owner take [workspace snapshots](#workspace-snapshots) of the session, or start it from one. Does not require `branch`. |
 | `push` | When `true`, the session branch is committed and pushed to `origin` after each successful `exec` workflow or prompt command. Default `false`. |
 
@@ -1379,6 +1387,98 @@ Closed sessions cannot receive new commands. Closing preserves all command recor
 
 ---
 
+### Session leases
+
+An external runner that uses awman can die, or lose its connection to whatever
+gives it work, while its agents go on. With a lease, a session belongs to one
+owner for a short time that the owner keeps extending. If it stops doing so,
+awman kills the session's work, and only the next owner can use the session.
+Two owners never have containers in one session at the same time.
+
+```sh
+awman daemon api --raw PUT /v1/worker/sessions/<session-id>/lease --json \
+  --data '{"owner": "runner-7", "epoch": 12, "ttl_ms": 30000}'
+```
+
+| Field | Meaning |
+|-------|---------|
+| `owner` | 1 to 200 characters. A name of your choice for whoever holds the lease. |
+| `epoch` | A whole number from 0 to 9007199254740991. Every new owner needs a higher one than the last. |
+| `ttl_ms` | 2000 to 600000. How long the lease lasts from this request on. |
+
+What the request does depends on the lease that the session has:
+
+| The session has | Request | Answer |
+|-----------------|---------|--------|
+| No lease yet | An epoch that is not lower than any it has seen (from [snapshots](#workspace-snapshots)) | The lease is yours |
+| A released lease | A higher epoch | The lease is yours |
+| A lease | The same `owner` and `epoch` | Renewed |
+| A lease, expired or not | A higher epoch | Taken over: the work of the last owner is stopped |
+| Any | A lower epoch, the same one with another `owner`, or one whose lease has ended | HTTP 409 `lease_lost`; nothing changes |
+
+```json
+{ "owner": "runner-7", "epoch": 12, "expires_at": "2026-03-01T12:00:30.000Z", "stopping": [] }
+```
+
+`stopping` names the commands that this request ended. Renew about every third
+of `ttl_ms`. To create a session with a lease, send the same object as `lease`
+in `POST /v1/worker/sessions`, or as `session.lease` in `POST /v1/worker/runs`.
+Its time then covers the setup too. The session's record shows the last `lease`,
+with `state` `expired` or `released` once it is not held any more.
+
+**Using the session.** Whatever changes a leased session has to name the current
+epoch:
+
+| Request | Where |
+|---------|-------|
+| `POST /v1/worker/commands` | `lease_epoch` in the body |
+| `POST /v1/worker/runs` | `command.lease_epoch`, the same number as `session.lease.epoch`; otherwise HTTP 400 |
+| `DELETE /v1/worker/sessions/{id}` | `?epoch=` |
+| `DELETE /v1/worker/sessions/{id}/lease` | `?epoch=` |
+| [Snapshots](#workspace-snapshots) | `lease_epoch` in the body, as always |
+
+Without it, the answer is HTTP 409 `lease_required`. With another epoch, or on a
+session that has no lease, it is `lease_lost`. Neither answer is kept for an
+`Idempotency-Key`, so you can correct the request and send it with the same key.
+
+**When a lease ends** because it expired, was taken over or was released, awman
+does the same each time:
+
+- Queued commands are cancelled, and running ones are killed, without the usual
+  time to finish. A setup that still runs is stopped, except when a session
+  that had no owner gets its first lease.
+- They end as `cancelled`, with `failure.code` `lease_expired`, `lease_lost`
+  (taken over) or `lease_released`.
+- Nothing more of them is pushed, no snapshot that is still `pending` is stored,
+  and a workflow's teardown does not run. A push that has already begun may
+  still arrive.
+- A command that had recorded its result before that keeps it.
+- The session stays, with its files. The next owner's commands wait until the
+  runtime has confirmed that the last containers are gone. If it can't, new
+  commands get [`session_cleanup_pending`](#after-a-daemon-restart), and awman
+  keeps trying.
+
+The first lease of a session also ends the commands that were sent without one,
+as `lease_lost`. A session that is closing can't be taken over (HTTP 409
+`session_closing`), but its owner can still renew the lease while it drains.
+
+**How fast.** The containers of an expired lease are gone within two seconds
+of `expires_at` if the runtime answers. If Docker itself hangs, nobody can
+promise when a container is gone. The session is then held back until Docker
+says so.
+
+**Across a restart.** Leases continue with the time that they had left. If one
+ran out while awman was not running, it ends when awman starts, before any
+command does. With Docker and Apple Containers, containers go on while awman is
+down, so they can outlive the lease by the time until awman runs again. A
+builtin VM ends together with the daemon.
+
+**Who can do this.** Only the local owner, through the owner-only socket or named
+pipe. An API key on a network listener gets HTTP 403 `forbidden` for the lease
+routes and for `lease`, `lease_epoch` and `?epoch=`. It can read a leased session
+and its commands, but not send, cancel or close anything in it. The local owner
+can cancel a single command without the epoch.
+
 ### Workspace snapshots
 
 A workspace snapshot is the state of a session's files at one moment, stored
@@ -1443,7 +1543,7 @@ awman daemon api --raw POST /v1/worker/sessions/<session-id>/snapshots --json \
 
 | Field | Meaning |
 |-------|---------|
-| `lease_epoch` | Required, a whole number from 0 to 9007199254740991. The caller's epoch for the key. A session refuses one that is lower than any it has seen. |
+| `lease_epoch` | Required, a whole number from 0 to 9007199254740991. The caller's epoch for the key. A session refuses one that is lower than any it has seen, and one with a [lease](#session-leases) refuses all but the lease's. |
 | `wait` | `true` (the default) answers when the state is final. `false` answers as soon as the files are saved on this machine. |
 | `stored` | Optional. The newest snapshot of this key that you have safely noted. awman removes the older ones in the background. |
 | `git_auth` | Optional credentials for this request only, in the [same form as for a session](#create-a-session). Needed after a daemon restart if the session was created with `git_auth`. |
@@ -1478,7 +1578,7 @@ It answers with the same object, without `changed`. `failure.code` is one of:
 | `push_failed` | The remote refused the snapshot |
 | `push_unreachable` | The remote was not reached, also after the retries |
 | `git_auth_failed` | The Git credentials were refused |
-| `lease_lost` | A higher `lease_epoch` came before it was stored |
+| `lease_lost` | A higher `lease_epoch` came, or the session's lease ended, before it was stored |
 | `session_closed` | The session was closed before it was stored |
 | `daemon_restarted` | The daemon stopped before it was stored |
 
@@ -1526,7 +1626,7 @@ key and removes it together with the snapshots; `removed` counts it too.
 | `snapshot_invalid` | 400 | An ID that awman cannot read, a `stored` of another key or with the highest number an ID can have, or a `key` or `lease_epoch` out of range |
 | `snapshot_not_found` | 404 | The session does not know the ID, or awman has removed the snapshot |
 | `snapshots_not_enabled` | 409 | The session was created without `snapshots` |
-| `lease_lost` | 409 | `lease_epoch` is lower than one that the session has seen, or than the one in a `from` with the same key |
+| `lease_lost` | 409 | `lease_epoch` is lower than one that the session has seen, or than the one in a `from` with the same key, or is not that of the session's live [lease](#session-leases) |
 | `snapshot_incomplete` | 409 | The snapshot would leave out files, see above. Nothing is taken |
 | `snapshot_empty_repository` | 409 | The repository has no commit yet |
 | `snapshot_workspace_changed` | 409 | Files changed while awman read them, twice in a row. Try again |
@@ -1841,6 +1941,8 @@ Error responses:
 | Session is closing (graceful shutdown) | 409 | `session_closing` |
 | Session setup still running or failed | 409 | `session_not_ready` |
 | Containers of an earlier command could not be stopped | 409 | `session_cleanup_pending` |
+| The session has an [owner lease](#session-leases), and `lease_epoch` is missing | 409 | `lease_required` |
+| `lease_epoch` is not that of the session's live lease | 409 | `lease_lost` |
 | Unknown subcommand | 400 | `unknown_subcommand` |
 | Unknown flag | 400 | `unknown_flag` |
 | No session named in the body or the `x-awman-session` header, or the two disagree | 400 | `invalid_request` |
@@ -2491,6 +2593,8 @@ Match on `code`, not on the `error` text. Existing messages are preserved for co
 | `session_closing` | 409 | The session is closing and rejects new commands |
 | `session_not_ready` | 409 | The session's setup has not finished or has failed |
 | `session_cleanup_pending` | 409 | Containers of an earlier command in the session could not be stopped; awman keeps trying. Try again later, or use another session |
+| `lease_required` | 409 | The session belongs to an owner with a [lease](#session-leases), and the request does not name its epoch |
+| `lease_lost` | 409 | The request's epoch does not own the session now: its lease has expired, was released or taken over, or the session has none |
 | `command_not_found` | 404 | No command with that ID exists |
 | `no_workflow` | 404 | The command did not run a workflow |
 | `workflow_not_started` | 404 | The workflow command has not produced a snapshot yet; retry |

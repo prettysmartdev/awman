@@ -1532,6 +1532,35 @@ code can still launch one. What waits for that runs then: the teardown of a canc
 workflow, the release of settings profiles and the close of a draining session. No
 trouble with the runtime is an error of the start; unreadable data is.
 
+### Leases and their fence
+
+A lease on a work server's job and an external owner's lease on a session are
+the same thing in two directions, so both use `engine::lease`:
+
+- `LeaseClaim::against` is the one rule for who gets a lease: renew, take over
+  or lost.
+- `LeaseFence` is the run's side: an expiry by the monotonic and the wall clock,
+  a one-way latch, and a token that fires when it closes. A late renewal never
+  opens it again.
+
+`command::session_leases::SessionLeases` (Layer 2) owns owner leases. Its table
+says who may do what; routes only translate. It keeps these orders:
+
+1. *A renewal is written before the fence is extended.* A failed write leaves
+   the lease to end on time.
+2. *Expiry, takeover and release share one path.* One transaction changes the
+   lease row, cancels queued commands, marks the running ones with the reason
+   and adds a cleanup row for each. Only then containers are killed, so a stop of
+   awman at any point leaves the session blocked and not open.
+3. *A result and the end of a lease are ordered by the database.* A worker seals
+   a completion (`seal_completion`) before it writes its sidecar. A lease that
+   ends later leaves a sealed completion alone and still cleans up its
+   containers; one that ended earlier turns the result into `cancelled`.
+4. *A worker asks again when it claims a command*, and `CommandOwnedRuntime`
+   refuses to build a container once the fence is closed. A launch that had
+   passed that check is found by the cleanup, which lists containers in every
+   state until the command's own code has ended.
+
 ### Native automation ownership
 
 The shared `ExecutionController` (Layer 2, `command::automation`) is the only owner
