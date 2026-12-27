@@ -50,6 +50,7 @@ pub fn prepare(s: &TestSandbox) -> Vec<awman_test_support::fakes::FakeCli> {
         }
     }
     [
+        "aw",
         "claude",
         "codex",
         "opencode",

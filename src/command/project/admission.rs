@@ -357,6 +357,11 @@ fn supported_delivery(
     }
     for agent in names {
         let definition = engines.agent_engine.resolve_definition(seed, agent)?;
+        if agent.as_str() == "aw" {
+            use crate::command::commands::aw_manifest_trust;
+            let mut run = aw_manifest_trust::base(engines, seed, agent)?;
+            aw_manifest_trust::unattended(&engines.agent_engine, seed, agent, &mut run)?;
+        }
         crate::command::worker::project::refuse_unfrozen_skills(seed, pin, &definition)?;
         if definition
             .session_storage_dirs
@@ -366,6 +371,7 @@ fn supported_delivery(
                 definition.settings_mount,
                 crate::engine::agent::definition::SettingsMount::None
                     | crate::engine::agent::definition::SettingsMount::Direct(_)
+                    | crate::engine::agent::definition::SettingsMount::Aw
             )
         {
             return Err(refusal(AdmissionRefusal::Unsupported));

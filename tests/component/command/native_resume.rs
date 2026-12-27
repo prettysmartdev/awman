@@ -22,6 +22,11 @@ fn per_agent_exact_resume_argv_parity_and_parent_option_order() {
     ));
     let engine = AgentEngine::new(overlay, runtime);
     for agent in FIRST_PARTY_AGENTS {
+        if *agent == "aw" {
+            // Exact UUIDs require a live settings profile. Exercise both
+            // transports through that lease below.
+            continue;
+        }
         for headless in [false, true] {
             let run = AgentRunOptions {
                 native_session: Some(NativeSessionId::parse("exact-conversation").unwrap()),
@@ -119,6 +124,7 @@ fn plan_reapplied_on_resume_and_conflicting_provider_selector_refused() {
         .is_err());
 
     for (agent, selector) in [
+        ("aw", "--resume=other"),
         ("claude", "-r"),
         ("claude", "-c"),
         ("opencode", "-s"),
@@ -322,4 +328,177 @@ async fn profile_plan_patches_both_private_opencode_settings_files() {
         assert_eq!(value["permission"]["bash"], "deny");
     }
     p.leave(runtime, TurnStateAtExit::Unknown).await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn aw_fresh_container_resumes_owned_uuid_using_recorded_settings() {
+    use awman::{
+        command::commands::launch_policy::settings_profile::{enter, ProfileRequest},
+        data::fs::{agent_profiles::TurnStateAtExit, private_files::create_private_dir},
+        engine::agent::first_party::first_party,
+    };
+    use std::fs;
+    const ID: &str = "0193f3c2-0000-7000-8000-00000000000a";
+    let s = TestSandbox::new();
+    let session = super::settings_profiles::session(&s);
+    let runtime = super::settings_profiles::Runtime::new();
+    *runtime.home.lock().unwrap() = "/home/awman".into();
+    let engine = AgentEngine::new(
+        Arc::new(OverlayEngine::with_auth_resolver(
+            AuthPathResolver::at_home(s.home()),
+        )),
+        runtime.clone(),
+    );
+    let agent = AgentName::new("aw").unwrap();
+    let def = first_party("aw").unwrap();
+    let config = s.home().join(".aw/manifests");
+    create_private_dir(&config).unwrap();
+    let manifest = config.join("team.toml");
+    fs::write(&manifest, "[aw]\nmanifest=1\n").unwrap();
+    let mut launch = AgentRunOptions {
+        agent_flags: Some(vec![
+            "-m".into(),
+            "/home/awman/.aw/manifests/team.toml".into(),
+        ]),
+        ..Default::default()
+    };
+    let mut first = enter(
+        &session,
+        &agent,
+        &ProfileRequest::parse(Some("review"), None).unwrap(),
+        &launch,
+        &def,
+        runtime.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    launch.profile_state = Some(first.run_state());
+    super::aw_manifest::approve(&engine, &session, &mut launch);
+    first
+        .bind_aw_manifest(launch.aw_manifest.as_ref().unwrap())
+        .unwrap();
+    let options = engine
+        .resolve_agent_options(&session, &agent, &launch, &Default::default())
+        .unwrap();
+    let state = options
+        .overlays
+        .iter()
+        .find(|o| o.container_path.ends_with(".local/state/aw"))
+        .unwrap()
+        .host_path
+        .clone();
+    let fake_session = state.join("sessions").join(ID);
+    create_private_dir(&fake_session).unwrap();
+    let mut value:serde_json::Value=serde_json::from_str(include_str!("../../fixtures/aw/sessions/state/sessions/0193f3c2-0000-7000-8000-00000000000a/session.json")).unwrap();
+    value["manifest"] = serde_json::json!({"name":"team","path":"/home/awman/.aw/manifests/team.toml","chosen":true});
+    fs::write(fake_session.join("session.json"), value.to_string()).unwrap();
+    fs::write(fake_session.join("conversation.jsonl"),include_bytes!("../../fixtures/aw/sessions/state/sessions/0193f3c2-0000-7000-8000-00000000000a/conversation.jsonl")).unwrap();
+    create_private_dir(&fake_session.join("hooks/gate")).unwrap();
+    fs::write(fake_session.join("hooks/gate/always-by-origin"), "[]").unwrap();
+    drop(options);
+    let published = first
+        .leave(runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    assert_eq!(
+        published.native_sessions.len(),
+        1,
+        "{:?}",
+        published.cleanup
+    );
+    assert!(!state.exists());
+    fs::write(&manifest, "[aw]\nmanifest=1\n# fresh host setup").unwrap();
+    fs::write(s.work().join("aw.toml"), "invalid decoy").unwrap();
+    for bad in ["last", &ID[..8], "0193f3c2-0000-7000-8000-000000000099"] {
+        assert!(enter(
+            &session,
+            &agent,
+            &ProfileRequest::parse(Some("review"), Some(bad)).unwrap(),
+            &Default::default(),
+            &def,
+            runtime.clone()
+        )
+        .await
+        .is_err());
+    }
+    for headless in [false, true] {
+        let mut run = AgentRunOptions {
+            native_session: Some(NativeSessionId::parse(ID).unwrap()),
+            non_interactive: headless,
+            initial_prompt: headless.then(|| "follow up".into()),
+            ..Default::default()
+        };
+        let p = enter(
+            &session,
+            &agent,
+            &ProfileRequest::parse(Some("review"), Some(ID)).unwrap(),
+            &run,
+            &def,
+            runtime.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        run.profile_state = Some(p.run_state());
+        let mut conflict = run.clone();
+        conflict.agent_flags = Some(vec!["--manifest=/workspace/aw.toml".into()]);
+        assert!(engine.inspect_aw(&session, &agent, &conflict).is_err());
+        let mut moved = run.clone();
+        moved.agent_flags = Some(vec!["--state-dir=/workspace/escape".into()]);
+        assert!(engine.inspect_aw(&session, &agent, &moved).is_err());
+        moved.agent_flags = None;
+        moved.env_passthrough = Some(vec!["AW_STATE_DIR".into()]);
+        assert!(engine.inspect_aw(&session, &agent, &moved).is_err());
+        fs::remove_file(&manifest).unwrap();
+        let missing = engine.inspect_aw(&session, &agent, &run).err().unwrap();
+        assert!(matches!(
+            missing,
+            awman::engine::error::EngineError::NativeResumeUnsupported { .. }
+        ));
+        fs::write(
+            &manifest,
+            r#"[aw]
+manifest=1
+paths={state="/workspace/history"}"#,
+        )
+        .unwrap();
+        assert!(engine.inspect_aw(&session, &agent, &run).is_err());
+        fs::write(&manifest, "[aw]\nmanifest=1\n# fresh host setup").unwrap();
+        super::aw_manifest::approve(&engine, &session, &mut run);
+        let opts = engine
+            .resolve_agent_options(&session, &agent, &run, &Default::default())
+            .unwrap();
+        let mount = |suffix: &str| {
+            opts.overlays
+                .iter()
+                .find(|m| m.container_path.ends_with(suffix))
+                .unwrap()
+                .host_path
+                .clone()
+        };
+        assert!(fs::read_to_string(mount(".aw").join("manifests/team.toml"))
+            .unwrap()
+            .contains("fresh host setup"));
+        let resumed = mount(".local/state/aw").join("sessions").join(ID);
+        assert_ne!(resumed, fake_session);
+        assert!(resumed.join("conversation.jsonl").is_file());
+        assert!(!resumed.join("hooks").exists());
+        assert!(fs::read_to_string(resumed.join("session.json"))
+            .unwrap()
+            .contains("\"chosen\":false"));
+        assert!(!opts.env_literal.iter().any(|v| v.key == "AW_MANIFEST"));
+        let argv = opts.agent_argv().unwrap();
+        assert_eq!(&argv[..3], ["aw", "--resume", ID]);
+        if headless {
+            assert_eq!(&argv[3..], ["-p", "follow up"])
+        } else {
+            assert_eq!(argv.len(), 3)
+        }
+        drop(opts);
+        p.leave(runtime.clone(), TurnStateAtExit::Complete)
+            .await
+            .unwrap();
+    }
 }

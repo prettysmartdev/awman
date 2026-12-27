@@ -278,8 +278,14 @@ pub(crate) async fn admit(
             .clone()
             .with_workspace_exclusion_session(invoker.clone()),
     );
-    if intent.flags.automation.is_some() {
+    if let Some(mode) = intent.flags.automation {
         crate::command::automation::launch::require_adapter(intent.command, &definition)?;
+        crate::command::automation::launch::require_route(
+            intent.command,
+            &definition,
+            mode,
+            intent.flags.non_interactive,
+        )?;
     }
     let transport = match intent.flags.automation {
         Some(_) if launch == LaunchModeDecision::Acp => {
@@ -404,7 +410,14 @@ pub(crate) async fn admit(
     // A custom agent's host settings are validated here, before anything
     // exists, under the policy the build will use; a budget failure gets the
     // same recovery as the build's, and its decision carries into the build.
-    if intent.flags.profile.name.is_none() {
+    if intent.flags.profile.name.is_none()
+        || admitted
+            .definition
+            .definition()
+            .profile_state
+            .as_ref()
+            .is_some_and(|s| s.fresh_settings())
+    {
         preflight_host_settings(
             engines,
             invoker,

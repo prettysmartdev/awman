@@ -582,14 +582,17 @@ async fn retired_gemini_selection_journey(s: &TestSandbox) {
     press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
     let note = "'gemini' is no longer a built-in agent";
     // The command runs on the runtime's worker threads; the tick adopts
-    // its messages into the tab.
+    // its messages into the tab. The error is logged just before the command
+    // ends, and the command's view lasts until its result is adopted, so wait
+    // for both.
     awman_test_support::wait_for(
-        "the TUI to show the retired-gemini migration note",
+        "the refused command to end with the retired-gemini migration note",
         std::time::Duration::from_secs(15),
         || {
             app.tick_all_tabs();
+            let ended = app.active_tab().command_result_rx.is_none();
             let text = app.active_tab().output_lines.join("\n");
-            (text.contains(note) || draw(&mut app, 200, 60).contains(note)).then_some(())
+            (ended && (text.contains(note) || draw(&mut app, 200, 60).contains(note))).then_some(())
         },
     );
     assert!(

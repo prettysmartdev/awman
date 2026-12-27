@@ -1,10 +1,13 @@
 //! Definition-selected sanitized settings and history staging. Guest state is
 //! untrusted input; only allowlisted settings and provider history are retained.
+mod aw;
 use super::session_seed::{copy_profile_tree, Selection};
 use crate::data::fs::path_guard::TrustedBase;
 use crate::data::fs::private_files::{create_private_dir, write_private_json_atomic};
 use crate::data::settings_profile::NativeSessionId;
 use crate::engine::error::EngineError;
+pub use aw::resume_manifest;
+pub(crate) use aw::resume_selection;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +61,7 @@ pub enum HistoryIdentity {
     Copilot,
     Cline,
     Antigravity,
+    Aw,
 }
 #[derive(Debug, Clone)]
 pub struct ProfileRunState {
@@ -68,8 +72,12 @@ pub struct ProfileRunState {
 pub struct ExportedSnapshot {
     pub sessions: Vec<NativeSessionId>,
     pub history_unavailable: Option<String>,
+    pub refused: std::collections::BTreeMap<String, String>,
 }
 impl ProfileStateSpec {
+    pub fn fresh_settings(&self) -> bool {
+        self.identity == HistoryIdentity::Aw
+    }
     /// Whether the profile carries Claude's global config.
     fn claude_config(&self) -> bool {
         self.settings
@@ -95,7 +103,18 @@ impl ProfileStateSpec {
     /// Remove excluded provider state from a stopped run tree before it can
     /// remain behind in a closing profile. The tree is never traversed through
     /// symlinks by remove_tree.
-    pub fn purge_excluded(&self, run: &Path) -> Result<(), crate::data::error::DataError> {
+    ///
+    /// For aw, whose hook state decides whether a session may be kept, this
+    /// also removes the sessions that may not and returns why.
+    pub fn purge_excluded(
+        &self,
+        run: &Path,
+        redaction: Option<&crate::engine::auth::redaction::RedactionSet>,
+        hooks: &std::collections::BTreeMap<String, String>,
+    ) -> Result<std::collections::BTreeMap<String, String>, EngineError> {
+        if self.identity == HistoryIdentity::Aw {
+            return aw::purge(run, redaction, hooks);
+        }
         for path in &self.exclude {
             crate::data::fs::agent_profiles::remove_tree(&run.join(path))?;
         }
@@ -104,7 +123,7 @@ impl ProfileStateSpec {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(crate::data::error::DataError::io(&dir, error)),
+                Err(error) => return Err(crate::data::error::DataError::io(&dir, error).into()),
             };
             for entry in entries {
                 let entry =
@@ -114,7 +133,7 @@ impl ProfileStateSpec {
                 }
             }
         }
-        Ok(())
+        Ok(Default::default())
     }
 }
 impl ProfileStateSpec {
@@ -198,6 +217,10 @@ impl ProfileStateSpec {
         }
     }
     pub fn import(&self, source: &TrustedBase, dest: &Path) -> Result<(), EngineError> {
+        if self.identity == HistoryIdentity::Aw {
+            aw::import(source, dest)?;
+            return self.ensure_roots(dest);
+        }
         copy_profile_tree(source, dest, &|p| self.selected(p), &|p, b| {
             self.transform(p, b)
         })?;
@@ -245,10 +268,29 @@ impl ProfileStateSpec {
         staging: &Path,
         redaction: Option<&crate::engine::auth::redaction::RedactionSet>,
     ) -> Result<ExportedSnapshot, EngineError> {
+        self.export_qualified(run, staging, redaction, &Default::default())
+    }
+
+    pub fn export_qualified(
+        &self,
+        run: &Path,
+        staging: &Path,
+        redaction: Option<&crate::engine::auth::redaction::RedactionSet>,
+        hooks: &std::collections::BTreeMap<String, String>,
+    ) -> Result<ExportedSnapshot, EngineError> {
         if redaction.is_some_and(|r| r.is_retired()) {
             return Err(EngineError::Config("output_incomplete".into()));
         }
         let tree = staging.join("tree");
+        if self.identity == HistoryIdentity::Aw {
+            let refused = aw::export(run, &tree, redaction, hooks)?;
+            let mut snapshot = self.snapshot(&tree, staging)?;
+            if redaction.is_some_and(|r| r.is_retired()) {
+                return Err(EngineError::Config("output_incomplete".into()));
+            }
+            snapshot.refused = refused;
+            return Ok(snapshot);
+        }
         super::session_seed::copy_run_tree(run, &tree, &|p| self.selected(p), &|p, b| {
             let bytes = self.transform(p, b)?;
             match redaction {
@@ -285,6 +327,11 @@ impl ProfileStateSpec {
         list_files(tree, tree, &mut files)?;
         files.sort();
         let bytes = files.iter().map(|(_, n)| *n).sum::<u64>();
+        if self.identity == HistoryIdentity::Aw && bytes > 2 * 1024 * 1024 * 1024 {
+            return Err(EngineError::Config(
+                "aw profile exceeds snapshot byte budget".into(),
+            ));
+        }
         let sha = crate::data::fs::hash::sha256_hex(
             serde_json::to_string(&files).unwrap_or_default().as_bytes(),
         );
@@ -294,6 +341,7 @@ impl ProfileStateSpec {
             || Ok(()),
         )?;
         Ok(ExportedSnapshot {
+            refused: Default::default(),
             sessions,
             history_unavailable: self
                 .database_history
@@ -301,6 +349,9 @@ impl ProfileStateSpec {
         })
     }
     pub fn list_sessions(&self, tree: &Path) -> Result<Vec<NativeSessionId>, EngineError> {
+        if self.identity == HistoryIdentity::Aw {
+            return aw::discover(tree);
+        }
         let mut files = Vec::new();
         list_files(tree, tree, &mut files)?;
         let mut ids = Vec::new();
@@ -388,7 +439,7 @@ impl ProfileStateSpec {
                     .unwrap_or(&value);
                 let provider_session_path = match self.identity {
                     HistoryIdentity::Claude => canonical_uuid(stem),
-                    HistoryIdentity::Codex => false,
+                    HistoryIdentity::Aw | HistoryIdentity::Codex => false,
                     HistoryIdentity::OpenCode => stem.starts_with("ses_"),
                     HistoryIdentity::Cursor => false,
                     HistoryIdentity::Copilot
@@ -423,7 +474,7 @@ impl ProfileStateSpec {
 fn collect_ids(kind: HistoryIdentity, value: &serde_json::Value, out: &mut Vec<NativeSessionId>) {
     let keys: &[&str] = match kind {
         HistoryIdentity::Claude => &["sessionId"],
-        HistoryIdentity::Codex => &[],
+        HistoryIdentity::Aw | HistoryIdentity::Codex => &[],
         HistoryIdentity::OpenCode => &["sessionID"],
         HistoryIdentity::Cursor => &["session_id"],
         HistoryIdentity::Copilot => &["sessionId", "session_id"],

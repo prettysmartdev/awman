@@ -811,6 +811,7 @@ Most awman-compatible agents support system prompt injection natively, so the co
 | **cursor** | Auto-reads `AGENTS.md` in the mounted context directory |
 | **copilot** | Env var `COPILOT_CUSTOM_INSTRUCTIONS_DIRS` |
 | **antigravity (agy)** | CLI flag `--add-dir` + auto-reads `AGENTS.md` |
+| **aw** | CLI flag `--append-system=TEXT`; a manifest hook must grant `{add-dir}` to read the files ([details](03-agent-sessions.md#aw-agent-wasm)) |
 
 **No native injection** (directory mounted, prompt not auto-delivered — reference it manually): [custom agents](15-custom-agents.md) whose definition uses `delivery = "none"`.
 

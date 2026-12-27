@@ -696,6 +696,25 @@ impl LocalTaskEvaluator {
                 crate::data::config::LaunchMode::Stdio,
             )?;
         }
+        if pool_agents.iter().any(|name| name == "aw") {
+            let agent = AgentName::new("aw")?;
+            let engine = crate::command::commands::workspace_access::agent_engine_for(
+                access,
+                &self.engines.agent_engine,
+            );
+            let mut run = crate::engine::agent::AgentRunOptions {
+                workspace_plan: workspace_plan.clone(),
+                command_secrets: self.engines.command_secrets(),
+                ..Default::default()
+            };
+            crate::command::commands::launch_policy::apply_collected_overlays(
+                admission.collected_overlays()?.clone(),
+                &mut run,
+            );
+            crate::command::commands::aw_manifest_trust::unattended(
+                &engine, &session, &agent, &mut run,
+            )?;
+        }
         // A queued project job launches exactly the image it was admitted with.
         if let Some(admitted) = &admitted {
             admitted.image_tag(&agent)?;

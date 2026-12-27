@@ -248,9 +248,11 @@ where
         .map_err(E::from)?;
     let check = Arc::new(check);
     let definition = request.definition.definition();
-    // A settings profile carries its own copy contract; host settings are
-    // never resolved or seeded for it.
-    let profiled = request.run_opts.profile_state.is_some();
+    let profiled = request.run_opts.profile_state.is_some()
+        && !definition
+            .profile_state
+            .as_ref()
+            .is_some_and(|s| s.fresh_settings());
     let mut recovered = request.run_opts.host_copy.is_some();
     let mut policy = if profiled {
         None

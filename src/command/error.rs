@@ -1117,7 +1117,8 @@ impl CommandError {
             return code.http_status();
         }
         match self.code() {
-            "agent_untrusted"
+            "aw_manifest_untrusted"
+            | "agent_untrusted"
             | "forbidden"
             | "forbidden_workdir"
             | "prerequisite_widening_refused" => 403,
@@ -1133,7 +1134,12 @@ impl CommandError {
             | "work_item_not_found"
             | "spec_template_missing"
             | "workflow_file_not_found" => 404,
-            "workflow_acp_unsupported"
+            "aw_setup_missing"
+            | "aw_manifest_not_found"
+            | "aw_manifest_changed"
+            | "aw_manifest_uninspectable"
+            | "aw_manifest_unpinned_component"
+            | "workflow_acp_unsupported"
             | "settings_profile_busy"
             | "process_scoped_setting"
             | "native_capability_unavailable"
@@ -1333,7 +1339,9 @@ impl CommandError {
                 if e.is_native_capability_unavailable()
                     || matches!(
                         e,
-                        EngineError::AgentModeConflict { .. }
+                        EngineError::AwManifest(_)
+                            | EngineError::SystemPromptArgumentTooLong { .. }
+                            | EngineError::AgentModeConflict { .. }
                             | EngineError::AgentModeUnsupported { .. }
                             | EngineError::AgentProjectsDisabled { .. }
                             | EngineError::SkillDeliveryUnsupported { .. }
@@ -1554,11 +1562,11 @@ impl CommandError {
             CommandError::Engine(EngineError::AgentModeConflict { .. }) => {
                 crate::data::agent_failure::AGENT_MODE_CONFLICT
             }
-            CommandError::Engine(e) if e.is_native_capability_unavailable() => {
-                crate::data::agent_failure::NATIVE_CAPABILITY_UNAVAILABLE
-            }
             CommandError::Engine(EngineError::AgentModeUnsupported { .. }) => {
                 crate::data::agent_failure::AGENT_MODE_UNSUPPORTED
+            }
+            CommandError::Engine(e) if e.is_native_capability_unavailable() => {
+                crate::data::agent_failure::NATIVE_CAPABILITY_UNAVAILABLE
             }
             CommandError::Data(e) | CommandError::Engine(EngineError::Data(e)) => {
                 e.refusal_code().unwrap_or(outcome_codes::INTERNAL)

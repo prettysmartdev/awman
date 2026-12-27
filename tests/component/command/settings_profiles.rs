@@ -34,6 +34,8 @@ struct Resources {
 pub(super) struct Runtime {
     caps: Capabilities,
     resources: Mutex<Resources>,
+    /// The guest HOME the image reports.
+    pub(super) home: Mutex<String>,
 }
 impl Runtime {
     pub(super) fn new() -> Arc<Self> {
@@ -43,6 +45,7 @@ impl Runtime {
                 per_launch_vm_settings: false,
             },
             resources: Default::default(),
+            home: Mutex::new("/root".into()),
         })
     }
 }
@@ -178,7 +181,7 @@ impl AgentRuntimeEngine for Runtime {
         panic!("no image inspection in this journey")
     }
     fn image_home_dir(&self, _: &str) -> Result<Option<String>, EngineError> {
-        Ok(Some("/root".into()))
+        Ok(Some(self.home.lock().unwrap().clone()))
     }
     fn build_image(
         &self,
@@ -2193,4 +2196,258 @@ fn write_host_in(root: &std::path::Path, rel: &str, text: &str) {
     let path = root.join(rel);
     create_private_dir(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn aw_discovery_validation_and_hook_qualification_are_independent() {
+    use awman::data::fs::path_guard::TrustedBase;
+    use awman::engine::agent::profile_state::resume_manifest;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let s = TestSandbox::new();
+    let spec = first_party("aw").unwrap().profile_state.unwrap();
+    let run = s.tmp().join("run");
+    let state = run.join(".local/state/aw");
+    let id = "0193f3c2-0000-7000-8000-00000000000a";
+    let root = state.join("sessions").join(id);
+    let hooks = root.join("hooks/approvals");
+    create_private_dir(&hooks).unwrap();
+    let record = root.join("session.json");
+    let metadata=include_bytes!("../../fixtures/aw/sessions/state/sessions/0193f3c2-0000-7000-8000-00000000000a/session.json");
+    let native = NativeSessionId::parse(id).unwrap();
+    fs::write(&record, metadata).unwrap();
+    fs::write(hooks.join("always-by-origin"), "not even JSON").unwrap();
+    fs::write(root.join("conversation.jsonl"),include_bytes!("../../fixtures/aw/sessions/state/sessions/0193f3c2-0000-7000-8000-00000000000a/conversation.jsonl")).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("conversation.jsonl"))
+        .unwrap()
+        .set_len(8 * 1024 * 1024)
+        .unwrap();
+    symlink(
+        &root,
+        state.join("sessions/0193f3c2-0000-7000-8000-000000000099"),
+    )
+    .unwrap();
+    assert_eq!(
+        spec.list_sessions(&run).unwrap(),
+        std::slice::from_ref(&native)
+    );
+    fs::remove_file(state.join("sessions/0193f3c2-0000-7000-8000-000000000099")).unwrap();
+    assert_eq!(
+        resume_manifest(&run, &native).unwrap(),
+        std::path::Path::new("/workspace/aw.toml")
+    );
+    let stage = s.tmp().join("stage");
+    create_private_dir(&stage.join("tree")).unwrap();
+    let snapshot = spec
+        .export_qualified(
+            &run,
+            &stage,
+            None,
+            &[("approvals".into(), "gate-ask".into())].into(),
+        )
+        .unwrap();
+    assert_eq!(snapshot.sessions, std::slice::from_ref(&native));
+    let tree = stage.join("tree");
+    let retained = tree.join(".local/state/aw/sessions").join(id);
+    assert!(!retained.join("hooks").exists());
+    create_private_dir(&retained.join("hooks/approvals")).unwrap();
+    fs::write(retained.join("hooks/approvals/always-by-origin"), "[]").unwrap();
+    let dest = s.tmp().join("dest");
+    create_private_dir(&dest).unwrap();
+    assert!(spec.import(&TrustedBase::resolve(&tree), &dest).is_err());
+    let integrity = s.tmp().join("invalid");
+    create_private_dir(&integrity.join("tree")).unwrap();
+    let blob = root.join("blobs").join("f".repeat(64));
+    create_private_dir(blob.parent().unwrap()).unwrap();
+    fs::write(&blob, b"private-token").unwrap();
+    let secrets = awman::engine::auth::redaction::RedactionSet::new();
+    secrets.add(awman::engine::auth::credential::SecretString::new(
+        "private-token",
+    ));
+    let hooks = [("approvals".into(), "gate-ask".into())].into();
+    let redacted = spec
+        .export_qualified(&run, &integrity, Some(&secrets), &hooks)
+        .unwrap();
+    assert_eq!(redacted.sessions, std::slice::from_ref(&native));
+    let retained_blob = integrity
+        .join("tree")
+        .join(blob.strip_prefix(&run).unwrap());
+    assert_eq!(fs::read(retained_blob).unwrap(), b"***");
+    let other = s.tmp().join("other");
+    create_private_dir(&other.join("tree")).unwrap();
+    let unsupported = spec.export(&run, &other).unwrap();
+    assert!(unsupported.sessions.is_empty());
+    assert!(unsupported.refused[id].contains("approvals"));
+    fs::write(&record, vec![b' '; 16385]).unwrap();
+    assert_eq!(
+        spec.list_sessions(&run).unwrap(),
+        std::slice::from_ref(&native)
+    );
+    assert!(resume_manifest(&run, &native).is_err());
+    fs::remove_file(&record).unwrap();
+    symlink(&stage, &record).unwrap();
+    assert!(spec.list_sessions(&run).unwrap().is_empty());
+    assert!(resume_manifest(&run, &native).is_err());
+}
+
+/// Each session of a stopped aw run is judged alone, and nothing but history
+/// is left in the run tree before its profile can persist.
+#[cfg(unix)]
+#[test]
+fn aw_refuses_one_session_and_purges_the_rest_of_a_stopped_run() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    let s = TestSandbox::new();
+    let spec = first_party("aw").unwrap().profile_state.unwrap();
+    let run = s.tmp().join("run");
+    let state = run.join(".local/state/aw");
+    let id = |n: u32| format!("0193f3c2-0000-7000-8000-{n:012x}");
+    let record = include_str!("../../fixtures/aw/sessions/state/sessions/0193f3c2-0000-7000-8000-00000000000a/session.json");
+    let dir = |n: u32| state.join("sessions").join(id(n));
+    for n in 1..=9 {
+        create_private_dir(&dir(n).join("hooks/gate")).unwrap();
+        fs::write(
+            dir(n).join("session.json"),
+            record.replace("0193f3c2-0000-7000-8000-00000000000a", &id(n)),
+        )
+        .unwrap();
+        fs::write(dir(n).join("conversation.jsonl"), "{\"version\":1}\n{}\n").unwrap();
+        fs::write(dir(n).join("hooks/gate/always-by-origin"), "[]").unwrap();
+        fs::write(dir(n).join("lock"), "").unwrap();
+    }
+    let outside = s.tmp().join("outside");
+    create_private_dir(&outside).unwrap();
+    fs::write(outside.join("kept"), "host file").unwrap();
+    // 1 and 9 are sound. Each other session has one defect.
+    fs::write(dir(2).join("session.json"), "{}").unwrap();
+    fs::write(dir(3).join("session.json"), vec![b' '; 16385]).unwrap();
+    fs::write(dir(4).join("conversation.jsonl"), "not a header\n").unwrap();
+    fs::write(dir(5).join("hooks/loose"), "").unwrap();
+    create_private_dir(&dir(6).join("hooks/gate/nested")).unwrap();
+    create_private_dir(&dir(7).join("blobs")).unwrap();
+    symlink(
+        outside.join("kept"),
+        dir(7).join("blobs").join("a".repeat(64)),
+    )
+    .unwrap();
+    fs::write(dir(8).join("hooks/gate/deny-list"), "SECRET-VALUE").unwrap();
+    symlink(&outside, state.join("sessions").join(id(10))).unwrap();
+    symlink(&outside, dir(9).join("extra")).unwrap();
+    symlink(&outside, state.join("logs")).unwrap();
+    create_private_dir(&state.join("trust")).unwrap();
+    fs::write(state.join("trust/record.json"), "{}").unwrap();
+
+    let hooks = [("gate".into(), "gate-ask".into())].into();
+    let sound = [1, 9].map(|n| NativeSessionId::parse(&id(n)).unwrap());
+    let check = |stage: &str| {
+        let stage = s.tmp().join(stage);
+        create_private_dir(&stage.join("tree")).unwrap();
+        let snapshot = spec.export_qualified(&run, &stage, None, &hooks).unwrap();
+        assert_eq!(snapshot.sessions, sound);
+        for n in [1, 9] {
+            let kept = stage.join("tree/.local/state/aw/sessions").join(id(n));
+            let mut names: Vec<_> = fs::read_dir(kept)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["conversation.jsonl", "session.json"]);
+        }
+        snapshot.refused
+    };
+    let refused = check("before");
+    assert_eq!(
+        refused.keys().cloned().collect::<Vec<_>>(),
+        (2..=8).map(id).collect::<Vec<_>>()
+    );
+    for n in [5, 6, 8] {
+        assert!(refused[&id(n)].starts_with("aw_hook_state_unqualified"));
+    }
+    assert!(refused[&id(8)].contains("gate/deny-list"));
+    assert!(!format!("{refused:?}").contains("SECRET-VALUE"));
+
+    assert_eq!(spec.purge_excluded(&run, None, &hooks).unwrap(), refused);
+    assert_eq!(fs::read(outside.join("kept")).unwrap(), b"host file");
+    let names = |dir: &std::path::Path| {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&state), ["sessions"]);
+    assert_eq!(names(&state.join("sessions")), [id(1), id(9)]);
+    assert_eq!(names(&dir(9)), ["conversation.jsonl", "session.json"]);
+    // A later pass, for example after a crash, reaches the same result.
+    assert!(spec.purge_excluded(&run, None, &hooks).unwrap().is_empty());
+    assert!(check("after").is_empty());
+
+    // The guest cannot aim the purge at a host directory.
+    fs::remove_dir_all(state.join("sessions")).unwrap();
+    symlink(&outside, state.join("sessions")).unwrap();
+    let _ = spec.purge_excluded(&run, None, &hooks);
+    assert_eq!(fs::read(outside.join("kept")).unwrap(), b"host file");
+}
+
+/// A stopped aw run that cannot be reduced to history is discarded at once,
+/// and the previous generation stays current.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_aw_run_that_cannot_be_reduced_is_not_left_in_a_closing_profile() {
+    use std::fs;
+    let s = TestSandbox::new();
+    let session = session(&s);
+    let runtime = Runtime::new();
+    let def = first_party("aw").unwrap();
+    let agent = AgentName::new("aw").unwrap();
+    let p = enter(
+        &session,
+        &agent,
+        &request("review", None),
+        &AgentRunOptions::default(),
+        &def,
+        runtime.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let outside = s.tmp().join("outside");
+    create_private_dir(&outside).unwrap();
+    fs::write(outside.join("kept"), "host file").unwrap();
+    let run = p.run_state().run_dir;
+    let state = run.join(".local/state/aw");
+    create_private_dir(&state.join("trust")).unwrap();
+    fs::write(state.join("trust/record.json"), "{}").unwrap();
+    std::os::unix::fs::symlink(&outside, state.join("sessions")).unwrap();
+    let m = p
+        .leave(runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    assert_eq!(m.state, ProfileState::Closing);
+    assert!(!run.exists());
+    assert_eq!(fs::read(outside.join("kept")).unwrap(), b"host file");
+    let generation = m.current_generation;
+    let layout = ProfileLayout::new(
+        &DataPaths::from_env(session.env()).unwrap(),
+        &ProfileRepoBinding::from_session(&session).unwrap(),
+        &agent,
+        &SettingsProfileName::parse("review").unwrap(),
+    );
+    let lease = layout.try_lock(Duration::ZERO).unwrap().unwrap();
+    let m = reconcile(
+        &lease,
+        m,
+        ReconcileMode::VerifyOnly,
+        runtime,
+        def.profile_state.as_ref().unwrap(),
+        TurnStateAtExit::Unknown,
+    )
+    .await
+    .unwrap();
+    assert_eq!(m.state, ProfileState::Inactive);
+    assert_eq!(m.current_generation, generation);
 }

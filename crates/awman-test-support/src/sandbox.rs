@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// (CLAUDE.md security constraint, hygiene rule H10). A fake installed under
 /// one of these names inside the sandbox is allowed; nothing else is.
 pub const AGENT_NAMES: &[&str] = &[
+    "aw",
     "claude",
     "codex",
     "gemini",

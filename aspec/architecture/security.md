@@ -64,6 +64,183 @@ Resolved env grants and secret overrides are registered before runtime output is
 published. Streaming redaction precedes terminal replay, status parsing, logs and
 failure tails, and protects secrets spanning byte chunks.
 
+## aw manifests
+
+An aw manifest selects WebAssembly components, native programs, MCP servers and
+grants, and its hooks receive the keys a launch delivers. A manifest that the
+workspace controls is therefore an executable repository input and needs awman
+approval before any launch, on every route. This holds when `-m` or
+`AW_MANIFEST` names it explicitly: upstream's exemption for an explicit `-m` is
+not an awman authorization. `--yes` and `--yolo` grant no trust.
+
+**What approval covers.** The exact bytes of the manifest; its **matching sibling
+lock** (`aw.toml` → `aw.lock`, `other.toml` → `other.lock`) or the fact that it is
+absent; every local component a hook names by `path`; every local plugin as a
+directory tree (each file's path, bytes and executable bit, each link's target;
+`.git` at the plugin root excluded); the file a process-granted hook's string
+`config.file` names, resolved the way aw resolves it (relative to the hook's
+**first** fs grant, or through the grant whose `guest` path holds an absolute
+name), or its absence; and the repository- or project-configured agent flags and
+environment that select or redirect the manifest or its state. Absence is
+recorded, so creating a previously missing lock or dependency invalidates
+approval.
+
+**How inputs are read.** One snapshot per admission, with the bounded,
+descriptor-relative, no-follow readers and trust classes used for other
+repository inputs. Symbolic links, hard links, special files, entries that change
+while being read, inputs over their size or count limits, and sources outside the
+launch's authorized mounts are refused (`aw_manifest_uninspectable`) with the
+path and the remedy. Upstream following a symlinked explicit manifest does not
+relax awman's host-read rules. A selection that awman cannot inspect (for
+example a manifest that exists only in the image) is refused, not assumed
+approved.
+
+**Approval, review and the bytes that run are the same bytes.** The snapshot held
+in memory is what is hashed, what the shared review flow shows (escaped manifest
+and dependency paths, digests, executable entries, secret reference names — never
+a resolved secret value), what the approval records, and what delivery uses. No
+path is reopened for an approval purpose; a hash followed by a fresh path read is
+not accepted as proof.
+
+**Delivery binds through the loader.** The guest sees the live, writable
+workspace, and the manifest and lock must stay ordinary writable files, so awman
+does not deliver a private copy as the load source and does not mount the inputs
+read-only. Instead:
+
+- awman writes aw's own approval record for the manifest (manifest text, lock
+  text or none, plugin tree digests, referenced-file digests) from the reviewed
+  snapshot into a private per-launch directory, mounted read-only at aw's
+  trust-store location in the guest;
+- awman starts aw with awman-owned `AW_MANIFEST=<absolute guest path>` and
+  **never** `-m`/`--manifest`. aw treats that route as a manifest the user did not
+  choose and compares what it loads with the record before anything is fetched,
+  compiled, written or run;
+- user-supplied `-m`, `--manifest` and `AW_MANIFEST` are consumed by selection
+  and not forwarded, and `AW_HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and
+  `AW_DEV_COMPONENTS` in a launch environment are refused, so nothing can move
+  the record or the code aw loads. aw runs compiled components from its cache
+  without checking them against a pin, so `--cache-dir`, `AW_CACHE_DIR` and any
+  directory overlay at, below or above the guest's `.cache/aw` are refused too;
+- the admitted selection is a sealed value that launch requires; a later flag,
+  environment or overlay change cannot select another manifest. A second
+  snapshot immediately before runtime creation must match (`aw_manifest_changed`
+  otherwise). That check is an early error, not the binding.
+
+The resulting guarantee: aw starts hooks only when what it loaded is
+byte-identical to the reviewed snapshot, or differs only by a change that aw's
+own classifier treats as not widening what the agent can do — the same class of
+change, under the same classifier, that a running agent may make after launch. A
+widening difference makes aw ask in a terminal chat (automation sees a blocked
+question and never advances) or exit with AW0152 elsewhere, before any hook
+starts. Any byte difference invalidates the awman approval for the next launch,
+workflow step or retry.
+
+Rules that close what the record cannot bind:
+
+- A workspace-local `path` component that neither the sibling lock nor the hook's
+  `sha256` pins is refused (`aw_manifest_unpinned_component`); aw would otherwise
+  pin whatever it found on first load. A registry component may be unpinned: it
+  is not a repository input.
+- There is no fallback. If the record cannot be delivered, the launch fails; it
+  is never started with `-m`.
+- No aw runs on the host to compute or check anything, no approval record is
+  baked into an image, and the host's own aw trust store is never copied.
+
+**Trust key and store.** The key binds the approved workspace identity (the
+canonical root of the invoking checkout of that repository; in a named project
+the repository binding's root) and the manifest's repository-relative path. It is
+a distinct key kind kept in its own private store file, so an existing
+custom-agent approval is never read as a manifest approval, nor the reverse, and
+no existing record is migrated. The store uses the same private-file rules as
+other approval records; corrupt, unknown, unsafe or changed records grant no
+trust, and a store written by a newer awman is preserved, never overwritten.
+No overlay may mount an approval store, by name, through a link or by a parent
+directory; this holds for every agent, since one that could write a store would
+approve its own setup.
+
+**Where inputs are read and when.** Inputs are read from the **actual execution
+worktree**; ordinary awman configuration still comes from the invoking checkout.
+Approval is re-checked at every launch, every workflow step and every retry,
+including changes between review, image preparation and execution.
+
+**Routes.** An interactive caller sees the shared review; declining or dismissing
+cancels the launch, with no fallback to the host default manifest. Unattended,
+`--json`, API, worker and squad routes fail closed (`aw_manifest_untrusted`, exit
+class 2, HTTP 403) and name `awman ready --agent aw` in a terminal as the remedy.
+`ready --prepare-only` performs no manifest check.
+
+**Host-owned manifests.** A manifest from the user's aw home is delivered as a
+private copy and needs no repository approval for itself, but any
+workspace-controlled executable input it references does. There is no blanket
+exemption based on where the top-level manifest lives. Every admitted manifest,
+host-owned or not, is started through the same verified route.
+
+**After launch.** awman does not merge manifests, remove gates or widen grants.
+aw keeps its own reload and widening-approval behaviour. Edits the agent makes to
+a repository manifest or lock are ordinary workspace edits and need fresh awman
+approval at the next launch.
+
+**Secret references.** Names of `{ env = "NAME" }` references are compared with
+the environment actually delivered to the launch, for a warning only. A value is
+never read or logged because a manifest names it, and a manifest never causes a
+variable to be delivered.
+
+## aw settings profiles
+
+aw's native session state is broader than what a retained awman profile may hold:
+`session.json` selects the manifest a resume runs and is written by the guest,
+and `hooks/<hook>/<key>` holds component state, including the default gate's
+"always" answers (`always-by-origin`) and the skills hook's approved tool tokens.
+
+- **Retained set.** Per session: `session.json` **re-serialised by awman** from
+  validated fields (its `manifest.chosen` written `false`; it is never an
+  approval), `conversation.jsonl` and `blobs/`. Nothing else: no manifests,
+  plugins, forks, locks, trust records, logs, plugin data or compiled cache, and
+  no hook state. The whole `sessions/` tree is never allowlisted.
+- **Hook state is dropped only when that is known to be safe, and refused
+  otherwise.** A hook-state directory is qualified when its hook is identified,
+  from the manifest admitted for that run (host-validated bytes, never guest
+  state), as a reviewed first-party component and all its keys belong to that
+  component's reviewed key set. Qualified state is dropped, so the gate's
+  "always" answers do not survive, also when the gate hook was renamed. A session
+  with any unqualified hook state — a custom component, a hook added or renamed
+  during the run, an unknown key — is not retained and is never advertised as
+  resumable; the refusal names the hook and key, not the values. Nothing
+  restrictive is silently dropped and nothing permissive is kept. A plugin's
+  `<name>:skills` hook qualifies only when aw itself supplies it: a plugin can
+  ship its own component under that name.
+- **Each session is judged alone.** An invalid record, conversation header, link
+  or hook state refuses that session with a reason and never the others. Only a
+  tree that cannot be read or bounded as a whole rejects the export, and the run
+  tree is then discarded.
+- **One sanitizer, three places.** Export of a stopped run; the purge of excluded
+  state from a stopped run before a closing profile can persist; and entering a
+  run from a retained generation, where anything outside the retained set is
+  refused rather than repaired. Current secret redaction and safe-copy limits
+  apply. Leases, generations, confirmed runtime cleanup and keeping the previous
+  good generation after a failed export are unchanged.
+- **Bounded metadata.** Session IDs are discovered from canonical lowercase UUID
+  directory names that contain a regular `session.json`, without opening it or
+  any transcript or blob. The record is validated separately with a small
+  bounded, no-follow read: unknown schema versions, mismatched IDs, duplicate
+  keys, relative, non-normalised or control-character paths, paths outside the
+  guest workspace and aw configuration roots, unsafe links and oversized records
+  are rejected. A large conversation or blob never fails discovery.
+- **Resume.** Only an exact ID owned by the selected profile; never `last`, a
+  prefix or an ID from another tree. The recorded manifest is mapped through the
+  current launch (workspace paths to the execution worktree, aw configuration
+  paths to this launch's fresh private host copy) and then admitted and approved
+  exactly as for a new session. A host path from `session.json` is never followed.
+  An explicit manifest must be that same manifest. A missing recorded manifest —
+  including a fork that lived in a discarded private copy — is refused with
+  recovery guidance; the original manifest or the new-session default is never
+  substituted. A profile launch refuses selectors that would move owned state
+  (`--state-dir`, `AW_STATE_DIR`, a manifest's `[aw.paths]`).
+- **Fresh configuration.** Manifests and plugins stay outside the profile and
+  are delivered from the host on every run through the ordinary host-settings
+  selection, so budgets, exclusions, ownership checks, cleanup and queued-job
+  admission apply to them. No host sessions are imported.
+
 ## Guidance:
 
 ### Daemon caller identity and network requests
@@ -125,13 +302,46 @@ The daemon sends no CORS headers.
     - Custom-definition `[ping]` commands keep their own trust rule (approval of the exact definition hash and resolved path, above). First-party lookup never inherits a custom approval, and the resolver does not widen or bypass custom trust.
     - The fixed greeting, absence of task/repository content, empty private cwd, bounded timeouts, kill-on-drop cleanup, the four triggers and the `--prepare-only` exclusion are unchanged. Tests use owned fake executables and private environment snapshots; no test runs a real host provider agent.
 
+    **aw (environment policy).** `aw` is pinged with `["aw", "-p"]` through this
+    same type and only by trigger (a). It is an API-key agent: it registers no
+    credential refresh, so triggers (b), (c) and (d) never reach it. No trigger is
+    added, and no helper process, host `aw check`, `aw trust`, `aw init` or
+    launch-time fallback exists. An empty working directory does not isolate aw:
+    `AW_MANIFEST`, `AW_HOME`, the XDG base-directory variables and
+    `AW_DEV_COMPONENTS` can select repository configuration or code from any
+    directory. The pinger therefore applies a definition-selected environment
+    policy before spawning:
+    - removed from the child environment: `AW_MANIFEST`, `AW_HOME`,
+      `AW_STATE_DIR`, `AW_DATA_DIR`, `AW_CACHE_DIR`, `AW_LOG_FILE`, `AW_FORK`,
+      `AW_DEV_COMPONENTS`, `AW_PROGRAM_STATUS`, and `XDG_CONFIG_HOME`,
+      `XDG_STATE_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`. Session flags and
+      overlays are never carried into the ping. What remains is the validated
+      installed executable, `HOME`, `PATH` as the resolver left it, locale and
+      terminal variables, and the host authentication variables the user's setup
+      reads;
+    - preflight, without running anything: the setup the ping will use is the
+      host-owned default manifest of the active aw home (`~/.aw` when it exists,
+      otherwise `~/.config/aw`), read with the bounded no-follow readers; the
+      home, the manifest, its lock, its local components and plugins and its
+      process-config files must all resolve outside the excluded roots
+      (`ping_excluded_roots`), and a manifest that relocates state or data into
+      an excluded root is rejected;
+    - if any of this cannot be established (no default manifest, an unsafe or
+      unreadable input, a dependency inside a checkout), the host check is
+      reported unavailable and **nothing is spawned**. A more permissive
+      invocation is never substituted.
+    The check is one short model request with the configured model (aw has no
+    cheaper model to pin). A failure is reported as `aw: error (run aw on this
+    machine to see why)`, not as an authentication failure. `--prepare-only` runs
+    none of it. Tests use an owned fake executable and hostile selector values.
+
     Do not conflate `HostAgentPinger` with `engine::daemon::DaemonSupervisor`,
     which is the only type permitted to spawn the *daemon* binary
     (`awman api start` / `awman squad start`'s detached child) — a distinct
     exception for a distinct purpose.
 - **Credential delivery** — For Claude on container-class runtimes, credentials are delivered as an awman-authored, refresh-token-free credential file inside the staged settings overlay (mode `0600`, atomically replaced via `rename`); the host's own credential files and refresh tokens are never mounted into a container.
 - **Native plan mode is not a filesystem boundary** — `--plan` only selects the agent's own starting mode; the guarantee that files cannot change is `--read-only-workspace`, an independent runtime mount restriction. Neither option reads the other. awman refuses (`agent_mode_conflict`) contradictory provider mode selectors, drops `OPENCODE_PERMISSION` from a plan launch, and refuses an OpenCode config it cannot inspect (symlinked, relocated, oversized, or a mount replacing an inspected file) rather than assume plan mode will hold. A route that cannot carry the mode is refused before image setup, never launched with write access instead.
-- **Settings profiles** — Profile stores live under the private data home (directories `0700`, files `0600`, symlinked ancestors inside the store refused, never inside the mounted workspace). Imports and retained snapshots go through the descriptor-relative, no-follow, bounded copier; credentials, credential-bearing endpoints, executable hooks, plugins and permissive approval rules never enter a retained snapshot, and restrictive rules that cannot be kept cause refusal. Only the execution's private run tree is mounted. One OS-held lease per profile name serializes writers; liveness is decided from saved runtime resource identity, never from a free lock alone, and uncertainty leaves the profile `closing`. Profile selection and `agents profile *` are local-owner operations (UID/SID plus data-home binding), re-checked when a queued command starts; network, forwarded and relay callers cannot select a profile, even through workflow steps. Listings never expose native IDs, transcripts or host paths.
+- **Settings profiles** — Profile stores live under the private data home (directories `0700`, files `0600`, symlinked ancestors inside the store refused, never inside the mounted workspace). Imports and retained snapshots go through the descriptor-relative, no-follow, bounded copier; credentials, credential-bearing endpoints, executable hooks, plugins and permissive approval rules never enter a retained snapshot, and restrictive rules that cannot be kept cause refusal. For `aw` the retained set, the hook-state rule and the metadata validation are in "aw settings profiles". Only the execution's private run tree is mounted. One OS-held lease per profile name serializes writers; liveness is decided from saved runtime resource identity, never from a free lock alone, and uncertainty leaves the profile `closing`. Profile selection and `agents profile *` are local-owner operations (UID/SID plus data-home binding), re-checked when a queued command starts; network, forwarded and relay callers cannot select a profile, even through workflow steps. Listings never expose native IDs, transcripts or host paths.
 - **Automation ownership** — Automation executions, guarded turns and credential operations are authorized by the owner-local origin (default deny for unknown, network, work-server and relay origins) and by actual possession of the terminal's `InputGrant`; neither a client-supplied argument nor a listener name grants authority. Each owned terminal accepts exactly one writer path for guarded bytes, authorization is re-evaluated at write ingress under the admission lock, and cancellation or revocation drops queued writes. The native lifecycle channel is a private `0700` directory mounted at `/awman/automation` with a per-execution 256-bit nonce; foreign nonces and non-regular or symlinked record files are protocol failures, not trusted input. Prompts, native records and results are redacted before persistence, events or transport, and task text is never logged.
 - **Shared Squad tabs and workflow control (WI 0180)** — The daemon-held Squad tab set is reachable only through the engine frontend protocol on the owner-only local listener; it is never offered to a network listener, a relay or an API key beyond what those callers may already do. Viewing, workflow control and terminal input are three separate authorities (see "Authority" in `aspec/architecture/design.md`). Workflow control (dialog answers, Workflow Control Board choices, countdown dismissal, cancel, submit, tab open and close) is decided at admission from the authenticated principal, the requested access and the view scope, by one Layer 2 rule, and re-checked on every mutating frame; a client-supplied role, argument or a held terminal grant never confers it, and it never confers a terminal grant. Terminal input and resize require actual possession of that terminal's `InputGrant` through the existing grant protocol, with one holder at a time; no second ownership mechanism exists. A read-only viewer is never granted workflow control or a terminal grant. Requests without authority, for a replaced launch, or carrying a stale dialog identity are refused with a typed error and change nothing; a mutating request is applied at most once and is never retransmitted automatically after a reconnect. No frontend can end the Squad tab set or cancel a run by connecting, disconnecting or quitting. New wire fields (the Squad projection entry, the run↔tab identity, the close-grace state, verdict reasons) carry no secret: no environment values, credentials, tokens or prompts. Attachment resolves targets only through Layer 2 owners and the terminal hub and never discovers or enters runtime containers itself; an unreachable owner is an error. Output redaction, host escape filtering, replay ordering and bounded buffers apply to every viewer exactly as to the producing tab. Squad runs keep every existing isolation rule: agents run only in containers or microVMs, with the mount scope captured at task creation and never widened by a pre-set answer; pre-set answers never approve an untrusted agent definition, a repository-defined token command, a credential use or a `docker()` grant that an interactive person would have had to approve.
 - **Credential material in transit** — Replacement credentials travel only as request-only secret carriers (`SecretString`/`CommandSecrets`) with a strict duplicate-rejecting decoder, bounded bodies, static error text, constant-time equality and zeroing; they are never stored, hashed for deduplication or echoed. Metadata persisted for idempotency is non-secret and canonical. Helper payloads are written atomically through held directory descriptors with no-follow opens and hard-link/symlink rejection; a rename never counts as the agent consuming a credential. Each agent credential has one refresh owner and awman never runs a second refresher. Credential live-update and restart capabilities are withheld until real native consumption is evidenced.

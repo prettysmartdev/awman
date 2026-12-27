@@ -103,6 +103,7 @@ impl<'ast> Visit<'ast> for Scan {
             if let Some(Expr::Lit(l)) = e.args.first() {
                 if let syn::Lit::Str(s) = &l.lit {
                     if [
+                        "aw",
                         "claude",
                         "codex",
                         "gemini",

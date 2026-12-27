@@ -92,6 +92,8 @@ pub struct ProfileCleanup {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileOwner {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub aw_hooks: std::collections::BTreeMap<String, String>,
     /// Lost comparison material after a crash forbids publishing new history.
     #[serde(default)]
     pub redaction_required: bool,
@@ -116,6 +118,8 @@ pub struct ProfileOwner {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileManifest {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub refused_sessions: std::collections::BTreeMap<String, String>,
     pub schema: u32,
     pub repository: ProfileRepository,
     pub provider: String,
@@ -150,6 +154,7 @@ impl ProfileManifest {
             cleanup: None,
             last_publication: None,
             native_sessions: vec![],
+            refused_sessions: Default::default(),
             history_unavailable: None,
         }
     }
@@ -288,6 +293,15 @@ impl ProfileLease {
         {
             return Err(DataError::Other(
                 "profile directory belongs to a different repository or agent".into(),
+            ));
+        }
+        if m.refused_sessions.len() > 128
+            || m.refused_sessions.iter().any(|(id, reason)| {
+                id.len() > 36 || reason.len() > 1024 || reason.chars().any(char::is_control)
+            })
+        {
+            return Err(DataError::Other(
+                "invalid bounded profile refusal record".into(),
             ));
         }
         if m.native_sessions.len() > MAX_NATIVE_SESSIONS

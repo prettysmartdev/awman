@@ -752,6 +752,122 @@ fn cursor_api_key_never_reaches_argv_or_literal_env() {
     assert_eq!(r.secret_env().len(), 1);
 }
 
+#[test]
+fn aw_native_chat_and_one_shot_preserve_the_task() {
+    assert_eq!(argv("aw", Shape::default()), ["aw"]);
+    for headless in [false, true] {
+        for task in ["-s", "/help", "/word with text", "/unknown", "中\n'quoted'"] {
+            let mut request = run(Shape {
+                headless,
+                ..Default::default()
+            });
+            request.initial_prompt = Some(task.into());
+            let flag = if headless { "-p" } else { "--message" };
+            assert_eq!(launch("aw", &request).unwrap().0, ["aw", flag, task]);
+        }
+        let shape = Shape {
+            headless,
+            seed: true,
+            yolo: true,
+            model: Some("vendor/model"),
+            ..Default::default()
+        };
+        let flag = if headless { "-p" } else { "--message" };
+        assert_eq!(
+            argv("aw", shape),
+            [
+                "aw",
+                "--approval",
+                "allow-all",
+                "--model",
+                "vendor/model",
+                flag,
+                SEED
+            ]
+        );
+        let request = AgentRunOptions {
+            native_session: Some(
+                crate::data::settings_profile::NativeSessionId::parse("exact").unwrap(),
+            ),
+            ..run(shape)
+        };
+        let (tokens, options) = launch("aw", &request).unwrap();
+        assert!(
+            first_party("aw")
+                .unwrap()
+                .resume_selector(&request)
+                .unwrap()
+                .no_auto_continue
+        );
+        assert_eq!(&tokens[1..3], ["--resume", "exact"]);
+        assert_eq!(&tokens[tokens.len() - 2..], [flag, SEED]);
+        assert_eq!(
+            AgentArgv::from_options_strict(&options)
+                .unwrap()
+                .append_to(vec!["aw".into()]),
+            tokens
+        );
+    }
+}
+
+#[test]
+fn aw_refuses_inexpressible_modes_tools_and_owned_flags() {
+    let def = first_party("aw").unwrap();
+    assert!(matches!(
+        refusal(
+            "aw",
+            Shape {
+                auto: true,
+                ..Default::default()
+            }
+        ),
+        EngineError::AgentModeUnsupported { mode: "auto", .. }
+    ));
+    let plan = refusal(
+        "aw",
+        Shape {
+            plan: true,
+            ..Default::default()
+        },
+    );
+    assert!(plan.to_string().contains("--read-only-workspace"));
+    for (allow, deny) in [(s(&["Read"]), vec![]), (vec![], s(&["Write"]))] {
+        assert!(matches!(
+            def.validate_tool_restrictions(&allow, &deny),
+            Err(EngineError::ToolRestrictionFlagMissing { .. })
+        ));
+    }
+    let request = AgentRunOptions::default();
+    for flag in [
+        "-s",
+        "--stdio",
+        "-p",
+        "-ptask",
+        "--message=task",
+        "--resume",
+        "--resume=id",
+        "--approval=allow-all",
+        "--",
+    ] {
+        assert!(
+            matches!(
+                def.reconcile_agent_flags_for_plan(&request, s(&[flag]), "agents.flags"),
+                Err(EngineError::AgentModeConflict { .. })
+            ),
+            "{flag}"
+        );
+    }
+    let flags = s(&[
+        "--manifest=/workspace/aw.toml",
+        "--append-system=keep --stdio literal",
+    ]);
+    assert_eq!(
+        def.reconcile_agent_flags_for_plan(&request, flags.clone(), "agents.flags")
+            .unwrap(),
+        flags
+    );
+}
+
 // ── cross-agent invariants ─────────────────────────────────────────────────
 
 #[test]
@@ -779,6 +895,7 @@ fn ready_probe_and_launch_use_the_same_executable() {
         "copilot",
         "cline",
         "antigravity",
+        "aw",
     ] {
         assert!(first_party(agent).unwrap().cli_version.is_none(), "{agent}");
     }
@@ -860,7 +977,7 @@ fn gemini_is_not_a_built_in_definition_and_antigravity_is_unchanged() {
 }
 
 #[test]
-fn every_first_party_agent_without_a_pin_keeps_lenient_modes() {
+fn legacy_lenient_agents_keep_lenient_modes() {
     // Strict refusal is opt-in per definition; existing agents keep their
     // silent-no-op behaviour for flagless modes.
     for agent in [
@@ -877,7 +994,7 @@ fn every_first_party_agent_without_a_pin_keeps_lenient_modes() {
 
 #[test]
 fn automation_defaults_do_not_authorize_strict_agent_yolo() {
-    for agent in ["cursor", "opencode-v2"] {
+    for agent in ["cursor", "opencode-v2", "aw"] {
         let def = first_party(agent).unwrap();
         let run = AgentRunOptions {
             yolo: Some(YoloMode::Enabled),

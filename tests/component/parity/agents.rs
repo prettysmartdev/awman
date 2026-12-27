@@ -58,10 +58,17 @@ fn world(s: &TestSandbox) -> World {
         .stdout("sha256:fixture\n");
     docker.on(&["run"]).stdout("agent finished\n");
     docker.on(&["build"]).exit(0);
-    let host_agents = ["opencode", "cursor-agent", "gemini", "claude", "codex"]
-        .into_iter()
-        .map(|name| s.install_fake(support::fake_cli_exe(), name))
-        .collect();
+    let host_agents = [
+        "aw",
+        "opencode",
+        "cursor-agent",
+        "gemini",
+        "claude",
+        "codex",
+    ]
+    .into_iter()
+    .map(|name| s.install_fake(support::fake_cli_exe(), name))
+    .collect();
     World {
         docker,
         host_agents,
@@ -586,7 +593,7 @@ pub async fn retired_gemini_is_refused_before_build_or_launch(
         !text.contains("first-party agent"),
         "gemini still reserved: {text}"
     );
-    for reserved in ["opencode-v2", "cursor"] {
+    for reserved in ["opencode-v2", "cursor", "aw"] {
         let (exit, text) = run(&s, &env, &repo, &["new", "agent", reserved, "--headless"]);
         assert_ne!(exit, Exit::Code(0));
         assert!(text.contains("first-party agent"), "{reserved}: {text}");

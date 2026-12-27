@@ -171,18 +171,22 @@ pub fn convert(
             .and_then(|settings| settings.repo_skill_discovery.clone()),
         credential_source: CredentialSource::None,
         ping_argv: file.ping.as_ref().map(|p| p.command.clone()),
+        ping_environment: super::definition::PingEnvironment::Snapshot,
         static_env: file
             .run
             .env
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
+        home_env: Vec::new(),
+        add_awman_dir: false,
         auth_env: file
             .auth
             .as_ref()
             .map(|a| a.env.clone())
             .unwrap_or_default(),
         deprecation_note: None,
+        reserved_flags: &[],
         strict_modes: false,
         mode_refusals: Vec::new(),
         headless_only_flags: Vec::new(),

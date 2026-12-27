@@ -1514,6 +1514,11 @@ impl OwnedExecution {
         &self.cell.execution_id
     }
 
+    /// The adapter the execution's definition selected.
+    pub fn adapter(&self) -> &'static dyn AgentAutomationAdapter {
+        self.state().adapter
+    }
+
     pub fn controller(&self) -> &Arc<ExecutionController> {
         &self.controller
     }

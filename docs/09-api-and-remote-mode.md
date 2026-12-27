@@ -1716,7 +1716,7 @@ fields are omitted when they do not apply:
 | `git` | Checkout summary: branch and base/head SHAs when known, dirty flag, and changed-file details |
 | `worktree_path` | Retained worktree path, when applicable |
 | `pull_request` | `{ "url": "…" }` for a PR opened by a successful `create_pull_request` teardown step |
-| `final_message` | The final agent message for `exec prompt` when the selected agent provides structured output. A `chat` command result omits it; verified answers stay available in the turn records |
+| `final_message` | The final agent message for `exec prompt` when the selected agent provides structured output ([aw](03-agent-sessions.md#aw-agent-wasm) returns text only). A `chat` command result omits it; verified answers stay available in the turn records |
 | `outputs` | `{ "files", "bytes" }` summary of files under `/awman/output` |
 | `data` | JSON data for commands with a JSON result. `agents profile list`, `close` and `delete` return the same JSON here as `--json` prints; a profile `close` that fails makes the command `failed` |
 | `error` | Legacy error text; ordinary failures use `failure.message`, while setup and cancellation retain their legacy markers |
@@ -1952,7 +1952,7 @@ The stream waits for delayed final log writes. If the log cannot be recovered,
 it sends completion from the terminal row without event IDs, preserving the
 persisted cursor space for a later reconnect.
 
-Structured-output agents can also produce `step_activity` events. Their
+Structured-output agents can also produce `step_activity` events ([aw](03-agent-sessions.md#aw-agent-wasm) does not; read its stdout and stderr lines). Their
 payload is `{ "type": "StepActivity", "data": { "kind": "message" |
 "tool_use" | "tool_result" | "thinking", "summary": "…" } }` — `kind` and
 `summary` sit inside `data`, like every other event payload. The summary is a bounded
@@ -2846,6 +2846,8 @@ task delivery. `flags_applied.automation` is `"auto"`, `"require_full"` or `null
 `flags_applied.agent_session`, `settings_profile` and the resolved native start mode and
 workspace access are reported alongside. An unknown or conflicting value is
 `400 invalid_request`.
+
+[aw](03-agent-sessions.md#aw-agent-wasm) offers best-effort terminal automation only: use `interaction: "interactive"`. `require_full` and headless automation are refused for it. API runs default to `--yolo`, which does not authorize aw, so include `--yolo` in `args` for aw commands. A manifest in the session's repository must already have been approved on the server with `awman ready --agent aw`.
 
 **Discovering support.** `GET /v1/status` lists the capabilities `settings_profiles`,
 `native_session_resume`, `agent_capabilities`, `agent_automation`, `terminal_turns`,

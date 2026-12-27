@@ -34,6 +34,7 @@ pub fn declarations(definition: &AgentDefinition) -> CredentialUpdateCapabilitie
     use CredentialKind::*;
     use RefreshOwner::{Awman, Caller, Provider};
     let routes = match definition.automation_adapter {
+        Some(A::Aw) => vec![route(ApiKey, Env, None, Caller)],
         Some(A::Claude) => vec![
             route(ApiKey, Env, Some("anthropic"), Caller),
             route(OauthAccessToken, Env, Some("anthropic"), Caller),

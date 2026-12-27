@@ -216,6 +216,7 @@ impl PartialEq for MountGuard {
 /// variant and a single branch in `ResolvedContainerOptions::ingest`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContainerOption {
+    AwVerification(Arc<crate::engine::agent::aw::Verification>),
     AgentIdentity {
         agent: String,
         model: Option<String>,
@@ -377,6 +378,8 @@ pub enum ContainerOption {
         flag: String,
         text: String,
     },
+    /// A complete, single-element system instruction.
+    SystemPromptValue(String),
     /// Extra workspace dir for the agent (e.g. `--add-dir <container_path>`).
     AgentAddDir {
         flag: String,
@@ -582,6 +585,7 @@ pub(crate) const OUTPUT_SECRET_ENV_LABEL: &str = "awman.output-secret-env";
 /// backend consumes. Conflicting options are detected here.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedContainerOptions {
+    pub aw_verification: Option<Arc<crate::engine::agent::aw::Verification>>,
     pub project_workspace: Option<crate::data::project::ProjectLaunchView>,
     /// From `ContainerOption::WorkspaceExclusions`; the sole runtime input
     /// for workspace exclusions. Empty (the default) changes nothing.
@@ -672,6 +676,7 @@ pub struct ResolvedContainerOptions {
     pub remove_on_exit: bool,
     pub system_prompt_file: Option<(PathBuf, PathBuf, String)>,
     pub system_prompt_env_file: Option<(String, PathBuf, PathBuf)>,
+    pub system_prompt_value: Option<String>,
     pub system_prompt_inline: Option<(String, String)>,
     /// Keeps temporary mounts (prompt files and private directories) on disk.
     /// Each backend moves these into its execution at spawn.
@@ -1247,6 +1252,10 @@ impl ResolvedContainerOptions {
                     && !git_pair
                     && !exclusion_pair
                     && !self
+                        .aw_verification
+                        .as_ref()
+                        .is_some_and(|guard| guard.allows(a, b))
+                    && !self
                         .settings_skill_mounts
                         .iter()
                         .any(|pair| pair.allows(a, b))
@@ -1449,6 +1458,7 @@ impl ResolvedContainerOptions {
             ContainerOption::GitAliasBoundary { checkout, roots } => {
                 self.git_alias_boundaries.push((checkout, roots))
             }
+            ContainerOption::AwVerification(check) => self.aw_verification = Some(check),
             ContainerOption::MountSourceGuard(guard) => {
                 if self.mount_guard.replace(guard).is_some() {
                     return Err(ResolveError::Conflict(
@@ -1572,6 +1582,7 @@ impl ResolvedContainerOptions {
                 self.prompt_files.push(guard);
                 self.system_prompt_env_file = Some((env_var, host_path, container_path));
             }
+            ContainerOption::SystemPromptValue(value) => self.system_prompt_value = Some(value),
             ContainerOption::SystemPromptInline { flag, text } => {
                 self.system_prompt_inline = Some((flag, text));
             }

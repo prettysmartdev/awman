@@ -288,6 +288,30 @@ impl PtyChild {
         self.output.text()
     }
 
+    /// Wait until `needle` appears at or after byte `from` of the output;
+    /// return the offset just past it, so a dialogue is matched in order.
+    pub fn wait_after(&self, from: usize, needle: &str, limit: Duration) -> Result<usize, String> {
+        let find = |data: &[u8]| {
+            data.get(from..)?
+                .windows(needle.len())
+                .position(|w| w == needle.as_bytes())
+                .map(|at| from + at + needle.len())
+        };
+        let end = std::cell::Cell::new(None);
+        let waited = self.output.wait_until(limit, |data| {
+            end.set(find(data));
+            end.get().is_some()
+        });
+        end.get().ok_or_else(|| {
+            format!(
+                "`{}`: terminal output {} before {needle:?} followed byte {from}\n--- output ---\n{}",
+                self.core.label,
+                waited.err().unwrap_or("ended"),
+                self.output.text()
+            )
+        })
+    }
+
     /// Resize the terminal.
     pub fn resize(&self, rows: u16, cols: u16) {
         self.master

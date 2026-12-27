@@ -42,7 +42,7 @@ capability and either gets it or the run is `blocked`.
 | `unit` | pure contract modules and doctests | pure functions and data; files in a private temp directory only | never: no sockets, no processes |
 | `component` | `tests/component/` (package `awman-cli`, target `component`) | commands, engine, daemon, squad, worker and frontends against fakes; runs both the builtin and the daemon backend | never |
 | `boundary` | `tests/boundary/` (target `boundary`) | the real Docker Engine, registry, Git transports, and Apple Containers, to prove the fakes tell the truth | only those named in `AWMAN_TEST_HOST_RESOURCES` |
-| `guest` | `tests/guest/` (target `guest`, feature `guest-drivers`) | real builtin microVM guests: boot, exec, import, network, upgrade, builder, strategy | hypervisor, verified payload, pinned fixtures |
+| `guest` | `tests/guest/` (target `guest`, feature `guest-drivers`) | real builtin microVM guests: boot, exec, import, network, upgrade, builder, strategy, aw | hypervisor, verified payload, pinned fixtures |
 | `artifact` | `tests/artifact/` (target `artifact`) | the exact signed release executables, run as a user would, with no access to library code | the executable under test |
 | `soak` | `tests/boundary/soak/`, guest soak | hosted latency, fuzz and registry runs nightly; long guest runs only in the operator-run native diagnostic | as the suite declares |
 
@@ -242,6 +242,16 @@ runtime exceeds the tier deadline. Preserve the assertions and deadline.
 - `sandbox.fixture(id)` returns a file from the content-addressed fixture store,
   verified against `[fixtures.<id>]` `sha256` in `ci/gates.toml`. A fixture whose
   pin is still `pending` produces `BLOCKED[fixture:<id>]`.
+- **aw journeys.** `boundary-aw-docker`, `boundary-aw-apple` and `guest-aw` run
+  the same steps (`tests/boundary/support/aw_journey.rs`) through the real
+  `awman`: one-shot, interactive, reviewed workspace setup, and resume in a new
+  container. The image is the shipped `templates/Dockerfile.aw` plus one layer
+  that starts a scripted model (`tests/fixtures/aw/journey/`) on loopback beside
+  the unmodified aw, so no key, provider or network is used at run time. The
+  template's reviewed digests are the only source of aw's identity; while any is
+  missing the suites report `BLOCKED[aw-release-pins]`. The microVM suite takes
+  its image from the host's container store, so it needs Docker (Linux) or Apple
+  Containers (macOS) as well as a hypervisor.
 
 ### Evidence and goldens
 
@@ -326,8 +336,8 @@ A test's id is `<package>::<target> <module path>::<test name>`, for example
 | `tests/component/command/` | `command::`, `command::builtin::`, `command::daemon::`, `command::differential::` | `component-command*` |
 | `tests/component/frontend/`, `daemon/`, `squad/`, `worker/`, `security/`, `tools/` | the directory name | `component-<name>` |
 | `tests/component/parity/` | `parity::builtin::`, `parity::daemon::`, `parity::differential::` | `component-parity-*` |
-| `tests/boundary/docker/`, `registry/`, `git/`, `apple/`, `conformance/`, `templates/`, `soak/` | the directory name | `boundary-*`, `soak-*` |
-| `tests/guest/boot/`, `exec/`, `import/`, `network/`, `upgrade/`, `builder/`, `strategy/`, `soak/` | the directory name | `guest-*` |
+| `tests/boundary/docker/`, `registry/`, `git/`, `apple/`, `conformance/`, `templates/`, `aw/`, `soak/` | the directory name | `boundary-*`, `soak-*` |
+| `tests/guest/boot/`, `exec/`, `import/`, `network/`, `upgrade/`, `builder/`, `strategy/`, `aw/`, `soak/` | the directory name | `guest-*` |
 | `tests/artifact/entrypoints/`, `deps_scan/`, `signed_boot/`, `apple_smoke/`, `docker_smoke/`, `upgrade_policy/`, `smoke/`, `switches/`, `measure/` | the directory name | `artifact-*` |
 | inline `#[cfg(test)]` in a crate | the crate's module path | `unit-<crate>` |
 

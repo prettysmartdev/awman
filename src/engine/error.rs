@@ -50,6 +50,8 @@ pub enum ImageRetryClass {
 
 #[derive(Debug, Error)]
 pub enum EngineError {
+    #[error(transparent)]
+    AwManifest(#[from] crate::engine::agent::aw::Refusal),
     #[error("this session belongs to a project but the launch carries no project workspace plan")]
     ProjectPlanMissing,
     /// A checkout whose Git layout has no supported protected view (WI 0148).
@@ -251,15 +253,21 @@ pub enum EngineError {
     },
 
     /// A provider selector, environment value or setting contradicts the
-    /// requested native plan mode (WI 0070). Never resolved by
-    /// last-argument-wins.
-    #[error("agent '{agent}': {selector} (from {origin}) contradicts --plan: {reason}")]
+    /// requested launch mode. Never resolved by last-argument-wins.
+    #[error(
+        "agent '{agent}': {selector} (from {origin}) conflicts with the requested launch: {reason}"
+    )]
     AgentModeConflict {
         agent: String,
         selector: String,
         origin: &'static str,
         reason: String,
     },
+
+    #[error(
+        "encoded system prompt takes {bytes} bytes including the terminating NUL, maximum {limit}"
+    )]
+    SystemPromptArgumentTooLong { bytes: usize, limit: usize },
 
     /// A permission mode (or mode combination) this agent cannot honour;
     /// refused before anything is prepared.
@@ -788,7 +796,7 @@ pub enum EngineError {
     ImageBuilder(BuilderFailure),
 
     // ── agent definitions (WI 0130) ──────────────────────────────────────
-    /// unknown agent 'foo'; first-party: claude, codex, …; custom: pi (repo);
+    /// unknown agent 'foo'; first-party: claude, codex, …, aw; custom: pi (repo);
     /// define one with: awman new agent foo — followed by one line per note.
     #[error("{}", render_unknown_agent(name, first_party, custom, notes))]
     UnknownAgent {
@@ -1023,7 +1031,9 @@ impl EngineError {
             Self::ImageStageFailed { .. } => "image_preparation_failed",
             Self::ImageBuildTimedOut => "image_build_timed_out",
             Self::UnknownAgent { .. } => "unknown_agent",
+            Self::AwManifest(reason) => reason.code(),
             Self::AgentDefinitionUntrusted { .. } => "agent_untrusted",
+            Self::SystemPromptArgumentTooLong { .. } => "system_prompt_argument_too_long",
             Self::AgentModeConflict { .. } => "agent_mode_conflict",
             Self::AgentModeUnsupported { .. } => "agent_mode_unsupported",
             Self::AgentProjectsDisabled { .. } => "agent_projects_disabled",
@@ -1052,7 +1062,9 @@ impl EngineError {
                 Self::HostSettingsBudget(_)
                     | Self::AntigravitySetupRequired { .. }
                     | Self::UnknownAgent { .. }
+                    | Self::AwManifest(_)
                     | Self::AgentDefinitionUntrusted { .. }
+                    | Self::SystemPromptArgumentTooLong { .. }
                     | Self::AgentModeConflict { .. }
                     | Self::AgentModeUnsupported { .. }
                     | Self::AgentProjectsDisabled { .. }
@@ -1084,10 +1096,12 @@ impl EngineError {
             EngineError::HostSettingsBudget(_) | EngineError::AntigravitySetupRequired { .. } => 2,
             EngineError::AgentNotFound { .. } | EngineError::UnknownAgent { .. } => 4,
             EngineError::Container(_) | EngineError::ContainerRuntimeUnavailable { .. } => 3,
-            EngineError::UnknownRuntime { .. }
+            EngineError::AwManifest(crate::engine::agent::aw::Refusal::Declined) => 1,
+            EngineError::AwManifest(_) | EngineError::UnknownRuntime { .. }
             | EngineError::AgentDefinitionUntrusted { .. }
             // A contradictory or unsupported mode selection is invalid usage
             // (WI 0070), refused before anything is prepared.
+            | EngineError::SystemPromptArgumentTooLong { .. }
             | EngineError::AgentModeConflict { .. }
             | EngineError::AgentModeUnsupported { .. }
             // A definition that opted out of named projects: choose another

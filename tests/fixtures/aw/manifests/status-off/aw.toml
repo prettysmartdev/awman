@@ -1,0 +1,11 @@
+[aw]
+manifest = 1
+
+[aw.terminal]
+program_status = "off"
+
+[[hook]]
+name = "anthropic"
+source = "aw:model-anthropic@0.3"
+config = { api_key = { env = "ANTHROPIC_API_KEY" }, base_url = "https://api.anthropic.com", model = "claude-haiku-5-5" }
+permissions = { http = ["api.anthropic.com:443"] }

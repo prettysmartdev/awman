@@ -11,6 +11,7 @@
 mod support;
 
 mod apple;
+mod aw;
 mod conformance;
 mod docker;
 mod git;

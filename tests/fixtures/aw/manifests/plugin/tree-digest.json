@@ -1,0 +1,6 @@
+{
+  "note": "Computed for this fixture by hand from the algorithm in upstream crates/aw-data/src/plugin.rs (tree_digest); not captured from an aw binary. Git must keep bin/validator executable (mode 100755).",
+  "plugin": "plugins/devtools",
+  "with_bin_validator_executable": "7da3b363344742317f7aebda820de31515ba50d094bde07619b98383554a1bb7",
+  "with_bin_validator_not_executable": "7e55807979a6c6d954635191b5935b449bba5e568d5f0dd57aa192a7b8dade6b"
+}

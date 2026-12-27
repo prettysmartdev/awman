@@ -32,17 +32,8 @@ pub(super) fn render_tab_bar(app: &App, area: Rect, frame: &mut Frame) {
         return;
     }
 
-    // Dashboard actions run as commands, but the tab always represents the grid.
-    let inner_label = |i: usize, tab: &tabs::Tab, width: u16| {
-        if app.is_dashboard(tab) {
-            crate::frontend::render_helpers::truncate_display(
-                "dashboard",
-                width.saturating_sub(4) as usize,
-            )
-        } else {
-            tab.tab_subcommand_label(width, i == app.active_tab)
-        }
-    };
+    let inner_label =
+        |i: usize, tab: &tabs::Tab, width: u16| app.tab_cell_label(tab, width, i == app.active_tab);
 
     // First pass: compute the maximum natural content width across all tabs.
     // We pass `u16::MAX` as the cell width to `tab_subcommand_label` so it

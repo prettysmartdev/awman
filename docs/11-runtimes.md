@@ -718,10 +718,10 @@ The native-agent features — `--plan`, `--read-only-workspace`, `--settings-pro
 
 | Feature | Docker, Apple Containers, builtin |
 |---|---|
-| `--plan` | All eight agents |
+| `--plan` | Every built-in agent except `aw` |
 | `--read-only-workspace` | Enforced by the workspace mount where the runtime can; otherwise refused at preflight |
 | `--settings-profile`, `--agent-session` | Supported; only the private per-execution profile copy is mounted |
-| `--automation` | Supported; a private channel directory is mounted at `/awman/automation` for native lifecycle records |
+| `--automation` | Supported; a private channel directory is mounted at `/awman/automation` for native lifecycle records. `aw` reports [terminal status only](03-agent-sessions.md#status-and-workflows) |
 
 Things that depend on the runtime and are reported honestly rather than assumed:
 

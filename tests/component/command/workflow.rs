@@ -197,6 +197,8 @@ fn concurrent_workflow_events_have_one_order_and_done_fences_late_output() {
     s.finish();
 }
 
+mod aw_status;
+
 #[cfg(test)]
 mod work_item_execution {
     use crate::support;

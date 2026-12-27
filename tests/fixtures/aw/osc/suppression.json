@@ -1,0 +1,13 @@
+{
+  "note": "Precedence from upstream docs/03-manifests.md [aw.terminal] and docs/07-command-reference.md.",
+  "cases": [
+    { "env": {}, "manifest": {}, "reports": true },
+    { "env": { "AW_PROGRAM_STATUS": "off" }, "manifest": {}, "reports": false },
+    { "env": { "AW_PROGRAM_STATUS": "0" }, "manifest": {}, "reports": false },
+    { "env": {}, "manifest": { "program_status": "off" }, "reports": false },
+    { "env": { "AW_PROGRAM_STATUS": "on" }, "manifest": { "program_status": "off" }, "reports": true },
+    { "env": { "AW_PROGRAM_STATUS": "on" }, "manifest": { "osc": "off" }, "reports": false },
+    { "env": {}, "manifest": { "osc": "off", "program_status": "on" }, "reports": false }
+  ],
+  "never": ["-p", "-s", "stderr is not a terminal", "TERM=dumb"]
+}

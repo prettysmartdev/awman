@@ -56,6 +56,7 @@ const BUILTIN: &[&str] = &[
     "opencode-v2",
     "cursor",
     "antigravity",
+    "aw",
     "copilot",
     "cline",
 ];
@@ -325,6 +326,11 @@ async fn exec_prompt_delivers_every_library_skill_to_every_builtin_agent() {
         "command::skill_overlays::exec_prompt_delivers_every_library_skill_to_every_builtin_agent",
     );
     let f = fixture(&s, "skills-prompt");
+    super::aw_manifest::seed(
+        &f.engines.agent_engine,
+        &f.session,
+        &mut AgentRunOptions::default(),
+    );
     for agent in BUILTIN {
         let native = first_party(agent)
             .and_then(|def| def.skills_mount)
@@ -333,6 +339,16 @@ async fn exec_prompt_delivers_every_library_skill_to_every_builtin_agent() {
         let launches = f.take_launches();
         assert_eq!(launches.len(), 1, "{agent}: {result:?}");
         assert_library_delivered(&launches[0], &native, agent);
+        if *agent == "aw" {
+            assert_eq!(native, ".agents/skills");
+            // Delivered skills are reachable by an `aw:skills` hook the user
+            // configured; they are not an additional directory.
+            assert!(
+                launches[0].agent_add_dirs.is_empty(),
+                "{:?}",
+                launches[0].agent_add_dirs
+            );
+        }
     }
     s.finish();
 }

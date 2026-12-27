@@ -1242,3 +1242,56 @@ async fn provision_keeps_build_and_acquisition_cancellation_classification() {
         sandbox.finish();
     }
 }
+
+/// A leased checkout is remote input: aw setup it lacks, or brings without the
+/// worker owner's review, ends the lease before any image is built.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_for_aw_without_reviewed_setup_builds_no_image() {
+    let sandbox = TestSandbox::for_test(TestCase::component(
+        "command::worker::image_contracts::a_lease_for_aw_without_reviewed_setup_builds_no_image",
+    ));
+    let runtime = Arc::new(Runtime::default());
+    let db = db(&sandbox);
+    let mut record = lease(&db, "aw-item");
+    // By name, and as one step of a supplied workflow.
+    let named = {
+        let mut item = record.item.clone();
+        item.exec.agent = Some("aw".into());
+        item
+    };
+    let step = {
+        let mut item = record.item.clone();
+        item.kind = awman_wsp::WorkKind::Workflow;
+        item.exec.workflow_toml = Some(
+            "agent = 'claude'\n[[steps]]\nname = 'a'\nprompt = 'x'\n[[steps]]\nname = 'b'\nprompt = 'y'\nagent = 'aw'\n".into(),
+        );
+        item
+    };
+    for (manifest, reason) in [
+        (None, "aw init"),
+        (Some("[aw]\nmanifest = 1\n"), "awman ready --agent aw"),
+    ] {
+        let name = format!("clone-{}", manifest.is_some());
+        let mut session = session(&sandbox, &name, Some("FROM debian:stable\n"));
+        if let Some(text) = manifest {
+            std::fs::write(session.git_root().join("aw.toml"), text).unwrap();
+        }
+        for item in [&named, &step] {
+            record.item = item.clone();
+            let error = super::provision::agents_for_lease(
+                &engines(&session, runtime.clone()),
+                &mut session,
+                &record.item,
+                &sandbox.work(),
+                db.clone(),
+                &record,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(reason), "{name}: {error}");
+        }
+    }
+    assert!(runtime.built.lock().unwrap().is_empty());
+}

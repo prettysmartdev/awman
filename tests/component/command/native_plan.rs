@@ -86,6 +86,14 @@ impl Launch {
 struct Runtime {
     caps: Capabilities,
     launches: Mutex<Vec<Launch>>,
+    change_at_image_check: Mutex<Option<PathBuf>>,
+}
+impl Runtime {
+    fn image_checked(&self) {
+        if let Some(path) = self.change_at_image_check.lock().unwrap().take() {
+            std::fs::write(path, "# replacement after review").unwrap();
+        }
+    }
 }
 
 fn capabilities() -> Capabilities {
@@ -130,6 +138,7 @@ impl AgentRuntimeEngine for Runtime {
         self.import_image_cancellable(request, sink, cancel)
     }
     fn image_exists(&self, _: &str) -> Result<bool, EngineError> {
+        self.image_checked();
         Ok(true)
     }
     /// This runtime cannot read image metadata: a repository launch keeps
@@ -139,6 +148,7 @@ impl AgentRuntimeEngine for Runtime {
         &self,
         _: &str,
     ) -> Result<Option<awman::engine::container::runtime::ImageMetadata>, EngineError> {
+        self.image_checked();
         Err(EngineError::UnsupportedOnRuntime {
             runtime: "docker",
             operation: "image inspection",
@@ -242,7 +252,10 @@ impl Fixture {
 }
 
 fn fixture(s: &TestSandbox, name: &str, global: Value, workflow: &str) -> Fixture {
-    let repo = RepoBuilder::new(s, name)
+    fixture_repo(s, RepoBuilder::new(s, name), global, workflow)
+}
+fn fixture_repo(s: &TestSandbox, repo: RepoBuilder<'_>, global: Value, workflow: &str) -> Fixture {
+    let repo = repo
         .file("README.md", "fixture\n")
         .file("workflow.toml", workflow)
         .init();
@@ -262,6 +275,7 @@ fn fixture(s: &TestSandbox, name: &str, global: Value, workflow: &str) -> Fixtur
     let runtime = Arc::new(Runtime {
         caps: capabilities(),
         launches: Default::default(),
+        change_at_image_check: Default::default(),
     });
     let auth = AuthPathResolver::at_home(s.home());
     let overlay = Arc::new(OverlayEngine::with_auth_resolver(auth.clone()));
@@ -523,10 +537,49 @@ async fn plan_launch_options_leave_workspace_writes_to_the_mount_flag() {
     s.finish();
 }
 
+#[test]
+fn aw_refuses_configured_yolo_restrictions_before_launch() {
+    use awman::data::AgentName;
+    use awman::engine::{agent::AgentRunOptions, container::options::YoloMode};
+
+    let s = sandbox("command::native_plan::aw_refuses_configured_yolo_restrictions_before_launch");
+    let f = fixture(
+        &s,
+        "aw-restrictions",
+        json!({
+            "agents": {"yolo": {"disallowedTools": ["Write"]}}
+        }),
+        ONE_STEP,
+    );
+    let run = AgentRunOptions {
+        yolo: Some(YoloMode::Enabled),
+        yolo_authorized: true,
+        ..Default::default()
+    };
+    let result =
+        f.engines
+            .agent_engine
+            .build_options(&f.session, &AgentName::new("aw").unwrap(), &run);
+    assert!(
+        matches!(
+            result,
+            Err(EngineError::YoloDisallowedToolsUnsupported { .. })
+        ),
+        "{result:?}"
+    );
+    assert!(f.launches().is_empty());
+    s.finish();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn chat_plan_maps_each_agent_without_touching_mounts() {
     let s = sandbox("command::native_plan::chat_plan_maps_each_agent_without_touching_mounts");
     let f = fixture(&s, "chat-mapping", json!({}), ONE_STEP);
+    let (result, _) = chat(&f, chat_flags("aw", true), WorkspaceAccess::ReadWrite).await;
+    let err = result.unwrap_err();
+    assert_eq!(err.code(), "agent_mode_unsupported");
+    assert!(err.to_string().contains("--read-only-workspace"), "{err}");
+    assert!(f.launches().is_empty());
     for (agent, tokens) in [
         ("claude", &["--permission-mode", "plan"][..]),
         ("codex", &["--sandbox", "read-only"][..]),
@@ -862,5 +915,86 @@ async fn an_overlay_replacing_checked_opencode_config_is_refused() {
         "{:?}",
         launch.mounts
     );
+    s.finish();
+}
+
+#[test]
+fn aw_manifest_refusal_across_api_chat_prompt_and_workflow() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(aw_refusal_scenario());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn aw_refusal_scenario() {
+    let s =
+        sandbox("command::native_plan::aw_manifest_refusal_across_api_chat_prompt_and_workflow");
+    for expected in ["aw_setup_missing", "aw_manifest_untrusted"] {
+        // --yolo implies a real worktree. Give each refusal its own
+        // committed checkout and no state from an earlier workflow.
+        let repo = RepoBuilder::new(&s, expected);
+        let repo = if expected == "aw_manifest_untrusted" {
+            repo.file("aw.toml", "[aw]\nmanifest=1")
+        } else {
+            repo
+        };
+        let f = fixture_repo(&s, repo, json!({}), ONE_STEP);
+        *f.runtime.change_at_image_check.lock().unwrap() =
+            Some(f.session.git_root().join("aw.toml"));
+        let (chat_result, _) = chat(&f, chat_flags("aw", false), WorkspaceAccess::ReadWrite).await;
+        let (prompt, _) = dispatch(
+            &f,
+            &["exec", "prompt"],
+            &["--agent", "aw", "--yolo", "review"],
+        )
+        .await;
+        // Workflow's initial read-only prerequisites report probes image
+        // availability. Only the later prepare_images can build an image
+        // (a panic on this runtime). Don't edit its checkout during the probe.
+        assert!(f
+            .runtime
+            .change_at_image_check
+            .lock()
+            .unwrap()
+            .take()
+            .is_some());
+        let (workflow, _) = dispatch(
+            &f,
+            &["exec", "workflow"],
+            &["workflow.toml", "--agent", "aw", "--headless", "--yolo"],
+        )
+        .await;
+        for result in [chat_result, prompt, workflow] {
+            let err = result.unwrap_err();
+            assert_eq!(err.code(), expected, "{err}");
+            assert_eq!(err.stage(), "preflight");
+            assert_eq!(err.exit_code(), 2);
+            assert_eq!(
+                err.http_status(),
+                if expected == "aw_manifest_untrusted" {
+                    403
+                } else {
+                    409
+                }
+            );
+        }
+        assert!(f.launches().is_empty());
+    }
+    let f = fixture(&s, "aw-reviewed", json!({}), ONE_STEP);
+    *f.runtime.change_at_image_check.lock().unwrap() = Some(f.session.git_root().join("aw.toml"));
+    super::aw_manifest::seed(&f.engines.agent_engine, &f.session, &mut Default::default());
+    let (result, _) = chat(&f, chat_flags("aw", false), WorkspaceAccess::ReadWrite).await;
+    let err = result.unwrap_err();
+    assert_eq!(err.code(), "aw_manifest_changed", "{err}");
+    assert!(f.runtime.change_at_image_check.lock().unwrap().is_none());
+    assert!(f.launches().is_empty());
     s.finish();
 }
