@@ -1,0 +1,114 @@
+# awman's default base image, published as ghcr.io/prettysmartdev/awman-base.
+#
+# The default agent images are the unchanged templates/Dockerfile.<agent>
+# built on top of this file. It brings what most projects need on a first run
+# and makes the rest installable in the agent's home folder, because the agent
+# runs as `awman` without root and without sudo.
+#
+# Your own image can start from it:
+#   FROM ghcr.io/prettysmartdev/awman-base@sha256:<digest>
+#   USER root
+#   RUN apt-get update && apt-get install -y --no-install-recommends <packages> \
+#       && rm -rf /var/lib/apt/lists/*
+#
+# The base is pinned by digest. `cargo xtask images check` fails when this
+# line and ci/agent-images.toml disagree.
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+# ── System packages ───────────────────────────────────────────────────────────
+# Keep this list and docs/11-runtimes.md ("What the default base holds") in
+# step: the image test compares the two. Copyright files under
+# /usr/share/doc stay in place; they are the packages' licence notices.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        curl \
+        diffutils \
+        fd-find \
+        file \
+        gh \
+        git \
+        git-lfs \
+        jq \
+        less \
+        make \
+        openssh-client \
+        patch \
+        pkg-config \
+        procps \
+        python3 \
+        python3-pip \
+        python3-venv \
+        ripgrep \
+        sqlite3 \
+        tree \
+        unzip \
+        wget \
+        xz-utils \
+        yq \
+        zip \
+        zstd \
+    && ln -s /usr/bin/fdfind /usr/local/bin/fd \
+    && ln -s /usr/bin/python3 /usr/local/bin/python \
+    && rm -rf /var/lib/apt/lists/*
+
+# ── Node.js LTS ───────────────────────────────────────────────────────────────
+# The official archive, checked against the published SHA-256 for this
+# architecture. A new version needs both checksums updated.
+RUN NODE_VERSION=24.24.0; \
+    case "$(uname -m)" in \
+      x86_64|amd64)  NODE_ARCH=x64;   NODE_SHA=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 ;; \
+      aarch64|arm64) NODE_ARCH=arm64; NODE_SHA=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31 ;; \
+      *) echo "awman: no Node.js archive for architecture '$(uname -m)'" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-max-time 300 -o /tmp/node.tar.xz \
+      "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"; \
+    echo "${NODE_SHA}  /tmp/node.tar.xz" | sha256sum -c -; \
+    tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner \
+      --exclude='*/CHANGELOG.md' --exclude='*/README.md'; \
+    rm -f /tmp/node.tar.xz; \
+    node --version; npm --version
+
+# ── uv ────────────────────────────────────────────────────────────────────────
+# Installs Python tools and Python versions into the home folder without root.
+RUN UV_VERSION=0.14.0; \
+    case "$(uname -m)" in \
+      x86_64|amd64)  UV_ARCH=x86_64;  UV_SHA=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9 ;; \
+      aarch64|arm64) UV_ARCH=aarch64; UV_SHA=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef ;; \
+      *) echo "awman: no uv archive for architecture '$(uname -m)'" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 5 --retry-delay 2 --retry-max-time 300 -o /tmp/uv.tar.gz \
+      "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${UV_ARCH}-unknown-linux-gnu.tar.gz"; \
+    echo "${UV_SHA}  /tmp/uv.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/uv.tar.gz -C /usr/local/bin --strip-components=1 --no-same-owner; \
+    rm -f /tmp/uv.tar.gz; \
+    uv --version
+
+# ── awman user + workspace ────────────────────────────────────────────────────
+# The agent templates create this user when a base lacks it; creating it here
+# gives every image on this base the same user. No password, no sudo.
+RUN useradd -m -s /bin/bash -d /home/awman awman \
+    && mkdir -p /workspace /home/awman/.local/bin \
+    && chown -R awman:awman /workspace /home/awman
+
+# ── Installing without root ───────────────────────────────────────────────────
+# `npm install -g`, `pip install`, `uv tool install` and rustup all write below
+# /home/awman, and their bin folders are on PATH:
+#   - NPM_CONFIG_PREFIX sends global npm packages to ~/.local.
+#   - PIP_BREAK_SYSTEM_PACKAGES lets pip install for the user on Debian; as a
+#     non-root user pip then installs into ~/.local by itself.
+ENV NPM_CONFIG_PREFIX=/home/awman/.local \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    PATH=/home/awman/.local/bin:/home/awman/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+ENTRYPOINT []
+CMD ["/bin/bash"]
+WORKDIR /workspace
