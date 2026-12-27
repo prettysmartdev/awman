@@ -1,6 +1,8 @@
 //! Launch admission and the launch/finish glue for `chat --automation` and
 //! `exec prompt --automation` (WI 0070 B1/B7).
 
+mod identity;
+
 use std::sync::Arc;
 
 use super::admission::AdmissionConfig;
@@ -885,49 +887,14 @@ impl HeadlessRun {
     ) -> FinishedExecution {
         use super::results::headless_result;
         use crate::data::automation::{CompletionSource, TurnStatus};
-        use crate::data::automation_records::{CommandAutomationResult, DeliveryPhase};
+        use crate::data::automation_records::CommandAutomationResult;
         use crate::data::execution_event::EventPayload;
         let store = self.host.store.clone();
         let execution_id = self.snapshot.execution_id.clone();
-        let observed_write = (|| -> Result<(), crate::data::error::DataError> {
-            if let Some(id) = &observed.identity {
-                let mut next = self.snapshot.clone();
-                next.revision += 1;
-                next.native_session_id = Some(id.clone());
-                next.state = AutomationState::Working;
-                next.status_support = StatusSupport::Full;
-                next.status_source = StatusSource::Native;
-                next.status_reason = None;
-                store.transition_execution(self.snapshot.revision, &next, None)?;
-                self.snapshot = next;
-                store.mark_delivery(
-                    &self.turn.turn_id,
-                    DeliveryPhase::Acknowledged,
-                    &execution_id,
-                )?;
-                store.observe_turn(
-                    &self.turn.turn_id,
-                    &execution_id,
-                    Some(id),
-                    None,
-                    Some(chrono::Utc::now()),
-                )?;
-                self.emit(EventPayload::AgentIdentity {
-                    execution_id: execution_id.clone(),
-                    native_session_id: id.clone(),
-                });
-                self.emit(EventPayload::AgentTurnStarted {
-                    request_id: self.turn.request_id,
-                    execution_id: execution_id.clone(),
-                    turn_id: self.turn.turn_id.clone(),
-                    native_session_id: Some(id.clone()),
-                    native_turn_id: None,
-                    status_support: StatusSupport::Full,
-                    status_source: StatusSource::Native,
-                });
-            }
-            Ok(())
-        })();
+        let observed_write = match &observed.identity {
+            Some(id) => self.observe_identity(id),
+            None => Ok(()),
+        };
         let exit_code = exit.as_ref().ok().copied();
         self.exit.set(ProviderExit::of(exit_code));
         let (mut result, mut failure) = headless_result(observed, exit, StatusSupport::Full);

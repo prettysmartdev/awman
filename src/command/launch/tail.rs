@@ -18,7 +18,7 @@ use crate::data::fs::agent_profiles::TurnStateAtExit;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::project::lease::ProjectUseLease;
 use crate::data::session::AgentName;
-use crate::data::settings_profile::SettingsProfileName;
+use crate::data::settings_profile::{NativeSessionId, SettingsProfileName};
 use crate::engine::agent_output::native_observation::NativeStream;
 
 use super::{SessionLaunch, SessionLaunchFrontend, SessionLaunchOutcome};
@@ -105,6 +105,15 @@ impl LaunchTail {
             definition.output_format,
             self.native_stream.clone(),
         )
+    }
+
+    /// Keep the native session identity in the profile's record from when it
+    /// is seen, so a crash after it cannot lose which conversation ran.
+    pub fn observe_identity(&mut self, id: &NativeSessionId) -> Result<(), CommandError> {
+        match self.profile.as_mut() {
+            Some(profile) => profile.observe_native_session(id.clone()),
+            None => Ok(()),
+        }
     }
 
     /// Marks the prelaunch worktrees as owned by a started container.

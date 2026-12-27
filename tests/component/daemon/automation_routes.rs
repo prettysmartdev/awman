@@ -411,3 +411,113 @@ async fn restart_publishes_committed_automation_once_and_never_requeues_input() 
         restarted.shutdown().await;
     }
 }
+
+/// A daemon that dies after the agent named its conversation reports that
+/// conversation; before that there is none to report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_run_ends_with_the_conversation_that_was_seen() {
+    use awman::command::automation::{controller::AutomationHost, launch::HeadlessRun};
+    use awman::command::commands::api_server::event_bus::EventBus;
+    use awman::data::automation::{AutomationState, StatusSource, StatusSupport};
+    use awman::data::automation_records::{AutomationSnapshot, ExecutionProfileBinding};
+    use awman::data::automation_store::AutomationStore;
+    use awman::data::execution_event::EventPayload;
+    use awman::data::fs::api_command_log::OrderedCommandLog;
+    use awman::data::fs::api_db::CommandResult;
+    use awman::data::ids::ExecutionId;
+    use awman::data::settings_profile::{NativeSessionId, SettingsProfileName};
+    let sandbox = support::sandbox(
+        "daemon::automation_routes::a_lost_run_ends_with_the_conversation_that_was_seen",
+    );
+    let server = Api::with_config(&sandbox, worker_config()).await;
+    let api = server.api.worker.as_ref().unwrap();
+    let (db, paths) = (api.store.clone(), api.paths.clone());
+    server.shutdown().await;
+    let store = AutomationStore::open(db.clone()).unwrap();
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../fixtures/terminal-frames.json")).unwrap();
+    let id = NativeSessionId::parse("session-1").unwrap();
+    let mut lost = vec![];
+    for seen in [true, false] {
+        let (session, command) = (WorkerSessionId::new(), CommandId::new());
+        let now = chrono::Utc::now().to_rfc3339();
+        let work = sandbox.work();
+        db.insert_session(session.as_str(), work.to_str().unwrap(), &now)
+            .unwrap();
+        db.insert_running_lease_command(
+            command.as_str(),
+            session.as_str(),
+            "exec prompt",
+            "[]",
+            false,
+        )
+        .unwrap();
+        let mut snapshot: AutomationSnapshot =
+            serde_json::from_value(fixture["automation_examples"]["snapshot"].clone()).unwrap();
+        snapshot.execution_id = ExecutionId::new();
+        snapshot.state = AutomationState::Starting;
+        snapshot.revision = 0;
+        snapshot.active_turn_id = None;
+        snapshot.native_session_id = None;
+        snapshot.status_support = StatusSupport::None;
+        snapshot.status_source = StatusSource::None;
+        let binding = ExecutionProfileBinding {
+            repository_key: "123456789abcdef0".into(),
+            root_sha256: "123456789abcdef0".repeat(4),
+            provider: snapshot.provider.clone(),
+            name: SettingsProfileName::parse(if seen { "seen" } else { "unseen" }).unwrap(),
+        };
+        let bus = EventBus::new(16);
+        bus.set_log_writer(Ok(Box::new(
+            OrderedCommandLog::open(&paths, session.as_str(), command.as_str()).unwrap(),
+        )));
+        let mut run = HeadlessRun::reserve(
+            AutomationHost {
+                store: store.clone(),
+                command_id: command.clone(),
+                attempt: 1,
+                owner_key: "uid:test:lost".into(),
+                events: Some(bus.sender().lifecycle_publisher()),
+                finished: None,
+            },
+            snapshot,
+            binding,
+            "fixture".into(),
+            None,
+            &Default::default(),
+            "deliver once",
+        )
+        .unwrap();
+        run.launching().unwrap();
+        run.running().unwrap();
+        if seen {
+            run.observe_identity(&id).unwrap();
+            // Seen again, it is neither stored nor announced again.
+            run.observe_identity(&id).unwrap();
+        }
+        let stored = store.current_execution(&command).unwrap().unwrap();
+        assert_eq!(
+            stored.snapshot.unwrap().native_session_id.as_ref() == Some(&id),
+            seen
+        );
+        drop(run);
+        db.close_session_force(session.as_str(), &now).unwrap();
+        lost.push((session, command, seen));
+    }
+    drop(store);
+    let restarted = Api::restart_with_config(&sandbox, worker_config()).await;
+    for (session, command, seen) in lost {
+        let row = db.get_command(command.as_str()).unwrap().unwrap();
+        assert_eq!(row.attempt, 1);
+        let result: CommandResult = serde_json::from_str(row.result.as_ref().unwrap()).unwrap();
+        assert_eq!(result.failure.unwrap().code, "execution_lost");
+        let native = result.automation.unwrap().native_session_id;
+        assert_eq!(native, seen.then(|| id.clone()));
+        let events = paths.read_command_events(session.as_str(), command.as_str());
+        let announced = events
+            .iter()
+            .filter(|e| matches!(e.payload, EventPayload::AgentIdentity { .. }));
+        assert_eq!(announced.count(), usize::from(seen));
+    }
+    restarted.shutdown().await;
+}

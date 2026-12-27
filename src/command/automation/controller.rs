@@ -185,6 +185,8 @@ struct Cell {
     /// stream) that must reach their output boundary before the result
     /// is frozen.
     drains: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The native session identity, from when it is durably stored.
+    identity: tokio::sync::watch::Sender<Option<NativeSessionId>>,
 }
 
 /// The process-wide execution registry and admission engine.
@@ -305,6 +307,7 @@ impl ExecutionController {
             stop: CancellationToken::new(),
             timers: CancellationToken::new(),
             drains: Mutex::new(Vec::new()),
+            identity: Default::default(),
         });
         self.cells
             .lock()
@@ -1326,6 +1329,9 @@ fn apply_effects(cell: &Arc<Cell>, state: &mut CellState, effects: Vec<Effect>) 
     for effect in effects {
         match effect {
             Effect::Identity(id) => {
+                if !state.persist_failed {
+                    cell.identity.send_replace(Some(id.clone()));
+                }
                 emit(
                     state,
                     EventPayload::AgentIdentity {
@@ -1528,6 +1534,25 @@ impl OwnedExecution {
 
     fn state(&self) -> std::sync::MutexGuard<'_, CellState> {
         self.cell.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Resolves with the native session identity once it is stored. Pending
+    /// forever when the provider never reports one.
+    pub(crate) fn identified(
+        &self,
+    ) -> impl std::future::Future<Output = NativeSessionId> + Send + 'static {
+        let mut identity = self.cell.identity.subscribe();
+        async move {
+            let id = identity
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|id| id.clone());
+            match id {
+                Some(id) => id,
+                None => std::future::pending().await,
+            }
+        }
     }
 
     /// Fires when the controller wants the execution stopped (startup or
