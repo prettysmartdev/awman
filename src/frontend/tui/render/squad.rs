@@ -452,10 +452,10 @@ pub(super) fn task_build_lines(task: &Task, width: u16) -> Option<Vec<Line<'stat
 }
 
 /// Elapsed time is for the run, including any earlier images in its pool.
-pub(super) fn build_heading(start: Option<chrono::DateTime<chrono::Utc>>) -> Line<'static> {
+pub(super) fn build_heading(start: Option<awman_time::DateTime<awman_time::Utc>>) -> Line<'static> {
     let mut heading = "Building images".to_string();
     if let Some(start) = start {
-        let secs = (chrono::Utc::now() - start).num_seconds().max(0);
+        let secs = (awman_time::Utc::now() - start).num_seconds().max(0);
         heading.push_str(&format!(" · run {}:{:02}", secs / 60, secs % 60));
     }
     Line::styled(
@@ -467,7 +467,7 @@ pub(super) fn build_heading(start: Option<chrono::DateTime<chrono::Utc>>) -> Lin
 }
 
 pub(super) fn build_lines(
-    start: Option<chrono::DateTime<chrono::Utc>>,
+    start: Option<awman_time::DateTime<awman_time::Utc>>,
     image: Option<&str>,
     width: u16,
 ) -> Vec<Line<'static>> {

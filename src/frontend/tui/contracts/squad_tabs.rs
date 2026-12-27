@@ -252,6 +252,16 @@ async fn squad_shows_the_dashboard_first_and_task_tabs_in_the_background() {
     f.select_squad();
     assert!(f.app.is_dashboard(f.app.active_tab()));
     assert_eq!(f.labels(), ["squad"]);
+    // Commands in the grid keep the owner-supplied body label; the shared
+    // renderer and task tabs need no knowledge of the dashboard's identity.
+    f.app.active_tab_mut().execution_phase = tabs::ExecutionPhase::Running {
+        command: "squad edit".into(),
+    };
+    assert_eq!(
+        f.app.active_tab().tab_subcommand_label(u16::MAX, true),
+        "dashboard"
+    );
+    assert_eq!(f.app.active_tab().tab_subcommand_label(9, false), "dash…");
 
     let first = f.run_tab("nightly");
     f.welcome(&[&first]);
@@ -262,6 +272,7 @@ async fn squad_shows_the_dashboard_first_and_task_tabs_in_the_background() {
     );
     // The restored tab carries the run's live state and its history.
     let restored = &f.app.tabs[f.shared_index("nightly")];
+    assert!(restored.subcommand_label_override.is_none());
     assert!(matches!(
         restored.execution_phase,
         tabs::ExecutionPhase::Running { .. }

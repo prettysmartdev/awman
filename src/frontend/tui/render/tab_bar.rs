@@ -32,18 +32,6 @@ pub(super) fn render_tab_bar(app: &App, area: Rect, frame: &mut Frame) {
         return;
     }
 
-    // Dashboard actions run as commands, but the tab always represents the grid.
-    let inner_label = |i: usize, tab: &tabs::Tab, width: u16| {
-        if app.is_dashboard(tab) {
-            crate::frontend::render_helpers::truncate_display(
-                "dashboard",
-                width.saturating_sub(4) as usize,
-            )
-        } else {
-            tab.tab_subcommand_label(width, i == app.active_tab)
-        }
-    };
-
     // First pass: compute the maximum natural content width across all tabs.
     // We pass `u16::MAX` as the cell width to `tab_subcommand_label` so it
     // doesn't truncate while measuring.
@@ -59,7 +47,7 @@ pub(super) fn render_tab_bar(app: &App, area: Rect, frame: &mut Frame) {
             // we always size for the wider variant so the active toggle
             // doesn't reflow the bar.
             let title_inner = (project.chars().count() as u16).saturating_add(4);
-            let subcmd = inner_label(i, tab, u16::MAX);
+            let subcmd = tab.tab_subcommand_label(u16::MAX, i == app.active_tab);
             // Body interior: `" {subcmd} "` = subcmd + 2 chars
             let content_inner = (subcmd.chars().count() as u16).saturating_add(2);
             title_inner.max(content_inner)
@@ -83,7 +71,7 @@ pub(super) fn render_tab_bar(app: &App, area: Rect, frame: &mut Frame) {
         let tab_area = Rect::new(x, area.y, tab_width, 3);
         let color = tab_color(tab);
         let project = tab.project_name(tab_width);
-        let subcmd = inner_label(i, tab, tab_width);
+        let subcmd = tab.tab_subcommand_label(tab_width, i == app.active_tab);
 
         let (border_style, title_style, content_style) = if is_active {
             (

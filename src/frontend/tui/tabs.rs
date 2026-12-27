@@ -373,6 +373,9 @@ pub struct Tab {
     /// Replaces the directory name in the tab bar (picked items show
     /// "title · server").
     pub label_override: Option<String>,
+    /// Stable body label supplied by the tab's owner, including while a
+    /// command runs in the tab. Ordinary workflow tabs leave it unset.
+    pub subcommand_label_override: Option<String>,
     /// The attach viewer this tab hosts (WI 0180 §9), set when `attach` is
     /// submitted and cleared when it ends or is detached. Neutral: any
     /// workflow or terminal target.
@@ -648,6 +651,7 @@ impl Tab {
             watch_git: true,
             lease: None,
             label_override: None,
+            subcommand_label_override: None,
             viewer: None,
             owner_view_request: None,
             output_lines: Vec::new(),

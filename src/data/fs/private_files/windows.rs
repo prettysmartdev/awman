@@ -44,6 +44,10 @@ pub struct WindowsNative {
     /// Create a file exclusively, never through a link, with the same
     /// descriptor, open for read, write and DELETE.
     pub create_file: fn(&Path) -> io::Result<File>,
+    /// Read a plain leaf relative to a pinned directory, with reparse,
+    /// hard-link, owner and DACL validation on the opened object. A file
+    /// atomically unlinked after opening remains a valid read snapshot.
+    pub open_read: fn(&File, &OsStr) -> io::Result<File>,
     /// Inspect an open handle: `Ok(None)` when private, `Ok(Some(reason))`
     /// for the first problem (owner, DACL, reparse point, hard links).
     pub verify: fn(&File) -> io::Result<Option<String>>,
@@ -72,6 +76,7 @@ fn native() -> Result<WindowsNative, DataError> {
     return Ok(*NATIVE.get_or_init(|| WindowsNative {
         create_dir: awman_host_shims::private_create_dir,
         create_file: awman_host_shims::private_create_file,
+        open_read: awman_host_shims::open_private_read,
         verify: awman_host_shims::private_verify,
         final_path: awman_host_shims::private_final_path,
         file_identity: awman_host_shims::private_open_file_identity,
@@ -349,25 +354,34 @@ pub(super) fn open_private(
         Err(e) if !create && is_absent(&e) => return Ok(None),
         Err(e) => return Err(e),
     };
-    // A record replaced by a concurrent atomic write leaves this handle on the
-    // unlinked old file (no links, no resolvable parent); open the new entry
-    // again. A persistent problem is still refused after the last attempt.
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        let Some(file) = open_or_create(&native, path, &abs, create, write)? else {
-            return Ok(None);
+    if !create && !write {
+        let parent = pins
+            .handles
+            .last()
+            .ok_or_else(|| refused(path, "has no pinned parent"))?;
+        let leaf = abs
+            .file_name()
+            .ok_or_else(|| refused(path, "has no file name"))?;
+        return match (native.open_read)(parent, leaf) {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(refused(
+                path,
+                &format!("cannot be opened safely (links are refused): {e}"),
+            )),
         };
-        let meta = file.metadata().map_err(|e| io_err(path, e))?;
-        if !meta.is_file() {
-            return Err(refused(path, "is not a regular file"));
-        }
-        match check_leaf(&pins, path, &file) {
-            Ok(()) => return Ok(Some(file)),
-            Err(_) if attempts < 3 => continue,
-            Err(e) => return Err(e),
-        }
     }
+    // Writable handles and lock files must still have one live entry under
+    // the pins. Never retry a security refusal into a different outcome.
+    let Some(file) = open_or_create(&native, path, &abs, create, write)? else {
+        return Ok(None);
+    };
+    let meta = file.metadata().map_err(|e| io_err(path, e))?;
+    if !meta.is_file() {
+        return Err(refused(path, "is not a regular file"));
+    }
+    check_leaf(&pins, path, &file)?;
+    Ok(Some(file))
 }
 
 fn open_or_create(

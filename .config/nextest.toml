@@ -379,6 +379,11 @@ slow-timeout = { period = "1s", terminate-after = 1 }
 filter = "package(=awman-time) & kind(lib) & (test(/^tests::/) | test(/^snapshot_compatibility::/))"
 slow-timeout = { period = "1s", terminate-after = 1 }
 
+# unit-windows-private-files
+[[profile.default.overrides]]
+filter = "package(=awman-host-shims) & kind(lib) & (test(/^private_fs::tests::/))"
+slow-timeout = { period = "1s", terminate-after = 1 }
+
 # unit-wsp
 [[profile.default.overrides]]
 filter = "package(=awman-wsp) & kind(lib)"

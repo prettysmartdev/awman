@@ -53,6 +53,12 @@ impl Tab {
     /// For background tabs with an active yolo countdown, shows the countdown
     /// label instead.
     pub fn tab_subcommand_label(&self, tab_width: u16, is_active: bool) -> String {
+        if let Some(label) = &self.subcommand_label_override {
+            return crate::frontend::render_helpers::truncate_display(
+                label,
+                tab_width.saturating_sub(4) as usize,
+            );
+        }
         if !is_active {
             if let Some(label) = self.background_yolo_label(tab_width) {
                 return label;

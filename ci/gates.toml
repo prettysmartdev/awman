@@ -323,6 +323,16 @@ paths = []
 always = true
 filter = "test(/^worker::tests::/)"
 
+[suites.unit-windows-private-files]
+tier = "unit"
+kind = "nextest"
+package = "awman-host-shims"
+target = "lib"
+contracts = ["windows-anchored-private-read"]
+requires = []
+paths = ["src/data/fs/private_files/**", "crates/awman-host-shims/src/private_fs.rs", "crates/awman-host-shims/src/metadata.rs"]
+filter = "test(/^private_fs::tests::/)"
+
 # Includes GhForge fake-gh deadlines/cancellation/classification, seal reconciliation,
 # native cleanup, retained-state/timing migration and test::kit contracts.
 # No host login is used.
@@ -1027,6 +1037,10 @@ builds = ["linux-x64-builtin", "linux-arm64-builtin"]
 [[gates.pr.cells]]
 suites = ["unit-host-shims"]
 builds = ["linux-x64-default", "macos-arm64-default"]
+
+[[gates.pr.cells]]
+suites = ["unit-windows-private-files"]
+builds = ["windows-x64-default"]
 
 [[gates.pr.cells]]
 suites = ["lint-fmt", "lint-clippy", "lint-architecture", "lint-hygiene", "lint-shell", "lint-workflows", "lint-deny", "lint-notice", "doctests"]

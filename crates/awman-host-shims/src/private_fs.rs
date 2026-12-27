@@ -8,7 +8,8 @@
 //!
 //! Trust model for an existing object, checked on the handle, not the path:
 //! - it is not a reparse point (no symbolic link, junction or mount point);
-//! - a non-directory has exactly one link;
+//! - a non-directory has exactly one link; a read opened relative to a pinned
+//!   parent may outlive that sole entry after an atomic replacement;
 //! - its owner is this token's user or its default owner (an elevated
 //!   administrator's default owner is BUILTIN\Administrators);
 //! - its DACL exists and every allow entry names this user, the default owner,
@@ -21,7 +22,7 @@
 //! https://learn.microsoft.com/windows/win32/api/aclapi/nf-aclapi-getsecurityinfo
 #![allow(unsafe_code)]
 
-use std::ffi::c_void;
+use std::ffi::{c_void, OsStr};
 use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
@@ -29,8 +30,13 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::sync::OnceLock;
 
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    NtOpenFile, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, LocalFree, RtlNtStatusToDosError, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
@@ -50,6 +56,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 /// ACCESS_DENIED, ACCESS_DENIED_OBJECT, ACCESS_DENIED_CALLBACK and
@@ -138,6 +145,76 @@ pub fn create_file(path: &Path) -> io::Result<File> {
     Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
 }
 
+/// Open a single leaf relative to a pinned, non-reparse directory handle.
+/// No absolute lookup or later final-path query participates in this open.
+/// Delete sharing permits atomic publishers to unlink this exact object;
+/// its bytes and security descriptor remain accessible through the handle.
+/// https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntopenfile
+pub fn open_private_read(parent: &File, leaf: &OsStr) -> io::Result<File> {
+    verify_private_read(open_read_file(parent, leaf)?)
+}
+
+fn open_read_file(parent: &File, leaf: &OsStr) -> io::Result<File> {
+    let mut name: Vec<u16> = leaf.encode_wide().collect();
+    if name.is_empty()
+        || name
+            .iter()
+            .any(|c| [0, b'/' as u16, b'\\' as u16, b':' as u16].contains(c))
+        || leaf == OsStr::new(".")
+        || leaf == OsStr::new("..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a plain leaf name",
+        ));
+    }
+    let length = u16::try_from(name.len() * 2)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "leaf name is too long"))?;
+    let name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: name.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.as_raw_handle() as HANDLE,
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        ..Default::default()
+    };
+    let mut handle = std::ptr::null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: the counted UTF-16 leaf and attributes live through this
+    // synchronous call, parent is a live pinned directory, and both out
+    // pointers are valid. OPEN_REPARSE_POINT never follows the leaf. A safe
+    // std open cannot take a directory handle, which is the required anchor.
+    let status = unsafe {
+        NtOpenFile(
+            &mut handle,
+            GENERIC_READ,
+            &attributes,
+            &mut status_block,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        )
+    };
+    if status < 0 {
+        // SAFETY: status is the NTSTATUS returned by NtOpenFile.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    // SAFETY: NtOpenFile succeeded and transferred this handle exclusively.
+    Ok(File::from(unsafe { OwnedHandle::from_raw_handle(handle) }))
+}
+
+fn verify_private_read(file: File) -> io::Result<File> {
+    match verify_inner(&file, true)? {
+        None => Ok(file),
+        Some(reason) => Err(io::Error::new(io::ErrorKind::PermissionDenied, reason)),
+    }
+}
+
 /// Return the volume, file index and hard-link count of this open handle.
 /// This also works for agent-editable files whose ACL is not private.
 pub fn open_file_identity(file: &File) -> io::Result<(u64, u64, u32)> {
@@ -159,6 +236,10 @@ pub fn open_file_identity(file: &File) -> io::Result<(u64, u64, u32)> {
 /// `Ok(Some(reason))` names the first problem; `Err` means the facts could not
 /// be read, which callers must also treat as a refusal.
 pub fn verify(file: &File) -> io::Result<Option<String>> {
+    verify_inner(file, false)
+}
+
+fn verify_inner(file: &File, anchored_read: bool) -> io::Result<Option<String>> {
     let handle = file.as_raw_handle() as HANDLE;
     // SAFETY: zeroed is a valid BY_HANDLE_FILE_INFORMATION; handle is live.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
@@ -170,7 +251,12 @@ pub fn verify(file: &File) -> io::Result<Option<String>> {
             "is a link, junction or other reparse point (these are refused)".into(),
         ));
     }
-    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 && info.nNumberOfLinks != 1 {
+    // An anchored read may already have been unlinked by an atomic publisher.
+    // Only that read path permits zero links; extra links are always refused.
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+        && info.nNumberOfLinks != 1
+        && !(anchored_read && info.nNumberOfLinks == 0)
+    {
         return Ok(Some("has other hard links".into()));
     }
 
@@ -429,5 +515,78 @@ pub fn final_path(file: &File) -> io::Result<std::path::PathBuf> {
         }
         // Too small: `len` is the size needed including the terminator.
         buffer.resize(len + 1, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::OpenOptions;
+    use std::io::{Read, Write};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn anchored_reader_survives_replacement_before_security_check() {
+        let sandbox = awman_test_support::TestSandbox::new();
+        let store = sandbox.root().join("store");
+        create_dir(&store).unwrap();
+        let parent = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&store)
+            .unwrap();
+        let mut original = create_file(&store.join("record")).unwrap();
+        original.write_all(b"old complete record").unwrap();
+        drop(original);
+        // Deliberately publish between opening and verification: no scheduling
+        // assumption, busy loop or retry can conceal the original race.
+        let reader = open_read_file(&parent, OsStr::new("record")).unwrap();
+        let mut replacement = create_file(&store.join("next")).unwrap();
+        replacement.write_all(b"new complete record").unwrap();
+        crate::publish_private_file(&replacement, OsStr::new("record")).unwrap();
+        let mut reader = verify_private_read(reader).unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"old complete record");
+        assert_eq!(
+            std::fs::read(store.join("record")).unwrap(),
+            b"new complete record"
+        );
+        drop((reader, replacement, parent));
+        sandbox.finish();
+    }
+
+    #[test]
+    fn anchored_reader_refuses_extra_links_and_non_leaf_names() {
+        let sandbox = awman_test_support::TestSandbox::new();
+        let store = sandbox.root().join("store");
+        create_dir(&store).unwrap();
+        let parent = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&store)
+            .unwrap();
+        drop(create_file(&store.join("record")).unwrap());
+        std::fs::hard_link(store.join("record"), store.join("other")).unwrap();
+        assert!(open_private_read(&parent, OsStr::new("record")).is_err());
+        for leaf in [
+            "",
+            ".",
+            "..",
+            "../record",
+            "other\\record",
+            "record:stream",
+            "record\0",
+        ] {
+            assert_eq!(
+                open_private_read(&parent, OsStr::new(leaf))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        drop(parent);
+        sandbox.finish();
     }
 }

@@ -516,11 +516,15 @@ impl App {
             }
         };
         self.squad.dashboard_session = Some(session.id());
-        self.tabs.push(Tab::new_pinned(
+        let mut tab = Tab::new_pinned(
             session,
             DASHBOARD_LABEL.to_string(),
             DASHBOARD_CLOSE_REFUSAL.to_string(),
-        ));
+        );
+        // Dashboard actions use the ordinary command path, but the tab's
+        // label continues to describe the grid rather than that command.
+        tab.subcommand_label_override = Some("dashboard".into());
+        self.tabs.push(tab);
         Some(self.tabs.len() - 1)
     }
 
