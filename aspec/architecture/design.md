@@ -1513,6 +1513,25 @@ Layer 1's hub provides deferred finalization and execution-bound producer handle
 it neither writes records nor decides readiness. An absent automation controller
 refuses guarded requests without writing task bytes.
 
+### Restart recovery and container cleanups
+
+`command::recovery::RestartRecovery` (Layer 2) is the only place that decides what
+becomes of a command that was running when awman stopped, for pushed and pulled
+commands alike. It runs at every start of the daemon and of its worker feature, and
+touches only the database and the data folder. Before it changes any status it writes a
+`command_cleanups` row (Layer 0) for each such command: "its containers are not
+confirmed gone". `claim_next_command` starts nothing in a session with such a row, so
+no crash point lets a command run beside the containers of an earlier one. A stop that
+is not confirmed while the daemon runs writes the same row.
+
+`command::recovery::ContainerCleanups` runs as long as the daemon and works through the
+rows: it lists the command's containers in every state, stops them, first with a grace
+period after a restart and then with a kill, and retries with a growing delay. Only a
+successful listing that shows none removes the row, and never while the command's own
+code can still launch one. What waits for that runs then: the teardown of a cancelled
+workflow, the release of settings profiles and the close of a draining session. No
+trouble with the runtime is an error of the start; unreadable data is.
+
 ### Native automation ownership
 
 The shared `ExecutionController` (Layer 2, `command::automation`) is the only owner

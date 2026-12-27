@@ -185,6 +185,21 @@ Container output stays in each command's own logs. To see more detail, start
 the daemon with `RUST_LOG=debug`, which adds lines such as container names and
 pending dialogs.
 
+### Work that a stop interrupted
+
+A daemon that starts ends or queues again the commands that were running when
+the last one stopped, and stops the containers they left;
+[After a daemon restart](09-api-and-remote-mode.md#after-a-daemon-restart) has
+the rules. Sessions, queued commands and results survive a restart.
+
+A container that does not stop, or a runtime that hangs or is not there, does
+not keep the daemon from starting. The daemon waits at most two seconds for
+these containers and then goes on trying in the background, with a kill. Until
+the runtime confirms that they are gone, only the sessions they belong to are
+held back; `cleanups_pending` in `GET /v1/status` says how many commands that
+concerns. While the runtime itself hangs, awman can't say when a container will
+be gone.
+
 ## Local listener and API management
 
 The daemon creates an owner-only Unix socket on Unix systems or a named pipe on

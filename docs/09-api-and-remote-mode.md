@@ -125,6 +125,7 @@ Sessions and commands accept [labels](#labels). A label key is `<namespace>/<nam
   "pid": 1234,
   "uptime_ms": 12345,
   "agents": ["claude", "codex"],
+  "cleanups_pending": 0,
   "snapshots": { "method": "git-refs", "readable": ["git-refs"] },
   "listeners": {
     "local": { "transport": "unix_socket", "address": "/home/u/.awman/data/daemon/api.sock" },
@@ -140,6 +141,9 @@ Sessions and commands accept [labels](#labels). A label key is `<namespace>/<nam
 ```
 
 `capabilities` (a list of strings) is what the older `features` list used to be; `features` is now an object keyed by feature name holding each feature's state. See [Server health](#server-health).
+
+`cleanups_pending` counts the commands that ended or were queued again while
+their containers are [not confirmed gone](#after-a-daemon-restart) yet.
 
 The `api_init` capability means `init` is available through the worker command
 route and its structured result includes the files it created, updated, kept
@@ -1764,6 +1768,13 @@ for registered secret values and common encoded forms. Redaction is not
 content scanning for files: `/awman/output` files and raw terminal bytes are
 not redacted and must not be used to store or display secrets.
 
+The optional field `on_restart` (`"rerun"` or `"end"`) says what happens to the
+command if awman stops while it runs; see
+[After a daemon restart](#after-a-daemon-restart). It is also accepted as
+`command.on_restart` by `POST /v1/worker/runs`, and the command's detail
+response repeats it. Any other value returns HTTP 400, and so does `"rerun"` for
+an [automation run](#automation-turns-and-terminals) or together with `lease_epoch`.
+
 The command begins executing as soon as a worker claims it from the queue. **At most one command per session runs at any given time** — commands within a session are processed sequentially in FIFO order. If a command is already running, subsequent commands are queued and wait their turn (they do not block the API request).
 
 **`flags_applied`** reports the API's flag defaults for the submitted command. It lists only flags the command accepts, so it is `{}` for commands that take none, such as `agents list`. For `chat` and `exec prompt` it also reports `automation`, always present: `"auto"`, `"require_full"`, or `null` when automation was not requested. Replaying an idempotent request returns the same body:
@@ -1782,11 +1793,40 @@ Error responses:
 | Session not found or closed | 404 | `session_not_found` |
 | Session is closing (graceful shutdown) | 409 | `session_closing` |
 | Session setup still running or failed | 409 | `session_not_ready` |
+| Containers of an earlier command could not be stopped | 409 | `session_cleanup_pending` |
 | Unknown subcommand | 400 | `unknown_subcommand` |
 | Unknown flag | 400 | `unknown_flag` |
 | No session named in the body or the `x-awman-session` header, or the two disagree | 400 | `invalid_request` |
 
 See [Error responses](#error-responses) for the full list of codes.
+
+#### After a daemon restart
+
+A command that was running when awman stopped, for whatever reason, is ended or
+queued again when the daemon starts:
+
+| Command | Result |
+|---------|--------|
+| It had already recorded its end | That result is kept |
+| Its cancellation was requested | `cancelled` |
+| A run with `--automation` | `error`, `failure.code: "execution_lost"` |
+| It ran under a lease, for example one of a work server | `cancelled`, `failure.code: "daemon_restarted"` |
+| `exec prompt` or `chat` | `error`, `failure.code: "execution_lost"` |
+| Any other, such as `exec workflow` | Queued again with the next `attempt`; a workflow continues from its saved steps |
+
+`on_restart` changes the last two rows: `"rerun"` queues the command again,
+`"end"` ends it with `execution_lost`. A prompt that runs again starts from the
+beginning, on top of what its agent had already changed.
+
+awman also stops the containers that such a command left. Until the runtime has
+confirmed that they are gone, nothing else starts in the session, and the
+command's detail response has `"cleanup_status": "pending"`. The same applies
+to a command that was cancelled and whose containers could not be stopped. If
+stopping them fails, new commands for the session are refused with HTTP 409
+`session_cleanup_pending`, a workflow's teardown waits, and awman keeps trying
+in the background. Other sessions are not affected, and no restart is needed
+once the containers are gone. `cleanups_pending` in `GET /v1/status` counts
+these commands.
 
 #### Get command status
 
@@ -2042,7 +2082,7 @@ curl -sk https://localhost:9876/v1/worker/commands/<command-id>/events \
 - An unknown command ID returns HTTP 404. A queued command with no log yet stays connected while it waits for a worker.
 - The `Content-Type` response header is `text/event-stream`.
 - While a command waits for a worker, the server sends an id-less `status_message` event saying it is waiting, then an SSE comment (`: waiting for command progress`) every 15 seconds. A quiet live stream also gets an id-less `: keepalive` comment every 15 seconds. Comments do not advance the resume cursor. There is no server-side worker-wait deadline and no `event: timeout`; HTTP client timeouts are separate from command completion. With cURL, use `-N` to display frames as they arrive and `--max-time 0` to disable cURL's overall timeout for long-running commands.
-- `attempt` is the 1-based execution number for the command. After a restart, a command whose completion was recorded before the interruption is finalized without being dispatched again. A command interrupted before completion is re-queued; its next execution has a higher `attempt` number and sequence numbering starts again at 0. Its first persisted event is a `status_message` with phase `queue` and message `re-queued after restart (attempt N)`. If the server cannot read required recovery data, startup fails with the storage error rather than risking a duplicate side effect; fix or remove the damaged recovery file named by the error before restarting. `events.log` appends every attempt, preserving earlier events.
+- `attempt` is the 1-based execution number for the command. After a restart, a command whose completion was recorded before the interruption is finalized without being dispatched again. A command interrupted before completion is ended or queued again ([After a daemon restart](#after-a-daemon-restart)); if it is queued again, its next execution has a higher `attempt` number and sequence numbering starts again at 0. Its first persisted event is a `status_message` with phase `queue` and message `re-queued after restart (attempt N)`. If the server cannot read required recovery data, startup fails with the storage error rather than risking a duplicate side effect; fix or remove the damaged recovery file named by the error before restarting. `events.log` appends every attempt, preserving earlier events.
 
 **Resume a stream:** pass the last persisted event ID as `Last-Event-ID` or as the `after` query parameter. The server replays persisted events strictly after that cursor; for a terminal command it also sends the terminal `done` frame so the client can observe completion. This terminal `done` is sent even when the supplied cursor equals or exceeds its ID, so clients should accept a repeated completion notification. If both resume inputs are provided, `?after=` takes precedence. Since earlier attempts remain in `events.log`, a cursor from an earlier attempt is valid and replay continues after it into later attempts. If the cursor's attempt is not present in the log, is 0, or is newer than the command's current attempt, replay restarts at the beginning of the current attempt with a comment such as `: resuming from the start of attempt 2`. A malformed effective cursor returns HTTP 400. A valid query cursor overrides even a malformed `Last-Event-ID` header.
 
@@ -2231,7 +2271,7 @@ A cancelled command has `status: "cancelled"` and `exit_code: 130`, unless its a
 - Teardown **skips the publishing steps**: `push_branch`, `create_pull_request` and `poll_ci`. For a session created with `push: true`, the automatic push of the session branch is skipped too.
 - A cancel that arrives during teardown or push-back still ends the command `cancelled`. Publishing steps that have not started are skipped; a push already in progress cannot be undone. A command that finished before the cancellation request keeps its result.
 
-After a daemon restart, a recorded cancellation stays cancelled. The daemon stops surviving command-owned agents and finishes interrupted cleanup before starting queue workers or deleting a one-shot run's clone. Completed cleanup entries are retained; a cleanup entry interrupted by the crash may run again, so cleanup commands should be idempotent. Setup, main steps and remediation are not relaunched during this recovery.
+After a daemon restart, a recorded cancellation stays cancelled. The daemon stops surviving agents of the command. Once the runtime confirms that they are gone, it finishes the interrupted teardown, and only then does it start another command in that session or delete a one-shot run's clone. Completed cleanup entries are retained; a cleanup entry interrupted by the crash may run again, so cleanup commands should be idempotent. Setup, main steps and remediation are not relaunched during this recovery.
 
 `exec prompt` (including ACP agents), `exec workflow` and dynamic workflows are all cancellable. Closing a session with `DELETE /v1/worker/sessions/:id` still lets a running command finish; use the cancel endpoint first if you want it stopped.
 
@@ -2403,6 +2443,7 @@ Match on `code`, not on the `error` text. Existing messages are preserved for co
 | `session_not_found` | 404 | The session does not exist, or is closed |
 | `session_closing` | 409 | The session is closing and rejects new commands |
 | `session_not_ready` | 409 | The session's setup has not finished or has failed |
+| `session_cleanup_pending` | 409 | Containers of an earlier command in the session could not be stopped; awman keeps trying. Try again later, or use another session |
 | `command_not_found` | 404 | No command with that ID exists |
 | `no_workflow` | 404 | The command did not run a workflow |
 | `workflow_not_started` | 404 | The workflow command has not produced a snapshot yet; retry |
