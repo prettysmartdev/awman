@@ -22,6 +22,13 @@ fn sandbox(id: &'static str) -> TestSandbox {
     sandbox
 }
 
+/// Let more than a second pass, so that what is written next has another time.
+///
+/// hygiene-allow(H3): Git compares the times of files in whole seconds, and nobody can set the time of the last change of a file; no event says that a second is over.
+fn next_second() {
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+}
+
 /// Run Git with the same environment as the engine; it may fail.
 fn try_git(sandbox: &TestSandbox, dir: &Path, args: &[&str]) -> Output {
     sandbox
@@ -2262,7 +2269,7 @@ fn a_filtered_file_is_merged_also_after_a_failure() {
                 .unwrap();
             file.set_modified(hour_ago).unwrap();
             repo.git(&["update-index", "-q", "--refresh"]);
-            std::thread::sleep(std::time::Duration::from_millis(1100));
+            next_second();
             let squash = kind == "squash";
             if let Some(fails) = fails {
                 let before = state(&sandbox, repo.path());
@@ -2287,7 +2294,7 @@ fn a_filtered_file_is_merged_also_after_a_failure() {
                 after.remove("state ORIG_HEAD");
                 let wrong = differences(&name, &before, &after);
                 assert!(wrong.is_empty(), "{wrong:#?}");
-                std::thread::sleep(std::time::Duration::from_millis(1100));
+                next_second();
             }
             merge(&sandbox, repo.path(), squash).unwrap_or_else(|error| panic!("{name}: {error}"));
             let merged = std::fs::read_to_string(repo.path().join("w.up")).unwrap();
@@ -2300,7 +2307,7 @@ fn a_filtered_file_is_merged_also_after_a_failure() {
     mergeable(&repo);
     let file = repo.path().join("f");
     let time = std::fs::metadata(&file).unwrap().modified().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    next_second();
     repo.git(&["update-index", "-q", "--refresh"]);
     let edited = std::fs::read_to_string(&file).unwrap().to_uppercase();
     std::fs::write(&file, &edited).unwrap();
@@ -2325,7 +2332,7 @@ fn a_marked_file_does_not_stop_the_next_merge() {
                 let repo = start(&sandbox, sandbox.work().join(&name));
                 writing(&repo, kind);
                 repo.git(&["update-index", mark, "a", "f"]);
-                std::thread::sleep(std::time::Duration::from_millis(1100));
+                next_second();
                 let before = state(&sandbox, repo.path());
                 let engine = engine_with_git(&sandbox, &fail_at("read-tree -m -u", ""));
                 let result = engine.merge_branch_logged(
@@ -2340,7 +2347,7 @@ fn a_marked_file_does_not_stop_the_next_merge() {
                 after.remove("state ORIG_HEAD");
                 let wrong = differences(&name, &before, &after);
                 assert!(wrong.is_empty(), "{wrong:#?}");
-                std::thread::sleep(std::time::Duration::from_millis(1100));
+                next_second();
                 let conflict = kind == "conflict";
                 if next == "git" {
                     let args = ["merge", "--no-edit", "side"];
@@ -2379,7 +2386,7 @@ fn converted_files_are_taken_back() {
         .write("deep/.gitattributes", "* eol=crlf\n");
     // A part of the index is in another file.
     repo.git(&["update-index", "--split-index"]);
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    next_second();
     let before = state(&sandbox, repo.path());
     let look = format!(
         "cp '{0}/deep/er/new' '{0}/../seen'; ",
@@ -2696,7 +2703,7 @@ fn a_conflict_in_a_file_marked_skip_worktree_is_as_with_git() {
                         // Another mark that keeps Git from looking at a file.
                         repo.git(&["update-index", "--assume-unchanged", "g"]);
                         // Git compares the times of files in seconds.
-                        std::thread::sleep(std::time::Duration::from_millis(1100));
+                        next_second();
                     }
                     match file {
                         // The sparse checkout has removed it.
