@@ -73,10 +73,11 @@ licence = "Proprietary; preinstalling is allowed under Anthropic's Commercial Te
 source = "https://code.claude.com/docs/en/legal-and-compliance.md"
 reviewed = "2026-12-27"
 publish = true
-# Not published until the maintainer has agreed to those terms in the name of
-# whoever publishes the images, and set this to true.
+# Published because the maintainer has agreed to those terms in the name of
+# whoever publishes the images. Claude Code goes in unmodified; its name is
+# used only to say what the image holds, and each user signs in themselves.
 agreement = "Anthropic Commercial Terms of Service"
-agreed = false
+agreed = true
 version = ["claude", "--version"]
 max_compressed_mib = 560
 

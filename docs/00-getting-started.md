@@ -51,6 +51,7 @@ You don't have to build an image before you try an agent. Starting with v0.16.0,
 | `ghcr.io/prettysmartdev/awman-codex` | Codex on the default base |
 | `ghcr.io/prettysmartdev/awman-opencode` | OpenCode 1.x on the default base |
 | `ghcr.io/prettysmartdev/awman-opencode-v2` | OpenCode 2.x on the default base |
+| `ghcr.io/prettysmartdev/awman-claude` | Claude Code on the default base |
 | `ghcr.io/prettysmartdev/awman-base` | The default base alone: Git, compilers, Python, Node.js and common tools |
 
 The [other built-in agents](11-runtimes.md#agents-without-a-default-image) have no published image; awman builds those locally. A default image is a starting point you choose in your project's setup. This version does not use a default image automatically.

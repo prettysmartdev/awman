@@ -153,6 +153,7 @@ With each release from v0.16.0, awman publishes ready images on `ghcr.io`, so th
 | `ghcr.io/prettysmartdev/awman-codex` | Codex on that base |
 | `ghcr.io/prettysmartdev/awman-opencode` | OpenCode 1.x on that base |
 | `ghcr.io/prettysmartdev/awman-opencode-v2` | OpenCode 2.x on that base |
+| `ghcr.io/prettysmartdev/awman-claude` | Claude Code on that base |
 
 Every reference covers `linux/amd64` and `linux/arm64`; the runtime picks the platform of its host. The packages are public, so no registry login is needed. An agent image is installed by the same `Dockerfile.<agent>` template that awman builds locally, and is a download of a few hundred megabytes.
 
@@ -264,7 +265,6 @@ An agent is published only when its licence terms clearly let awman redistribute
 
 | Agent | Why there is no default image |
 |---|---|
-| `claude` | Its terms allow preinstalling under a commercial agreement, which the awman maintainers have not entered into yet |
 | `copilot` | Its licence allows redistribution only as part of a larger application or service, and an image made for this one agent does not clearly qualify |
 | `cline` | Its npm package installs dependencies whose licence forbids passing them on |
 | `cursor`, `antigravity` | Their terms grant no right to redistribute the CLI |
