@@ -22,7 +22,6 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::data::config::{ConfigFile, EnvSnapshot, FileKind};
-use crate::data::fs::task_store::RunPhase;
 use crate::data::fs::SquadRunPaths;
 use crate::data::fs::{RunDetail, RunId, RunStatus, SquadPaths, Task, TaskStore};
 use crate::engine::agent_runtime::AgentRuntimeEngine;
@@ -72,12 +71,12 @@ impl RunProgress for StoreRunProgress {
         // `PreparationFinished`, which also arrives on failure and
         // cancellation. A bookkeeping failure never fails the run.
         let recorded = match event {
-            ImagePreparationEvent::BuildStarted { .. } => self
+            ImagePreparationEvent::BuildStarted { image } => self
                 .store
-                .set_run_phase(run_id, Some(RunPhase::Building))
+                .set_building_image(run_id, Some(&image))
                 .map(drop),
             ImagePreparationEvent::PreparationFinished => {
-                self.store.set_run_phase(run_id, None).map(drop)
+                self.store.set_building_image(run_id, None).map(drop)
             }
             ImagePreparationEvent::Stale { image, reason } => self.store.set_run_image_warning(
                 run_id,

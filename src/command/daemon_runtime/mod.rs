@@ -11,6 +11,7 @@ use crate::data::{
     config::EffectiveConfig,
     daemon_state::*,
     fs::{daemon_paths::DaemonPaths, prerequisite_grants::PrerequisiteGrantStore},
+    workspace_snapshot::SnapshotMethodName,
 };
 use crate::engine::{
     auth::api_keys::ApiKeyStore,
@@ -439,6 +440,12 @@ impl DaemonRuntime {
             uptime_ms: self.core.started_at().elapsed().as_millis() as u64,
             agents: crate::engine::agent::AgentRegistry::list(self.core.env(), None).names(),
             listeners: self.listeners(),
+            snapshots: Some(
+                crate::command::daemon_api::worker_snapshots::SnapshotStatus {
+                    method: self.config().daemon().worker.snapshot_method,
+                    readable: SnapshotMethodName::READABLE.to_vec(),
+                },
+            ),
         }
     }
 }

@@ -589,6 +589,7 @@ async fn run(
                 backoff_until: None,
                 last_run_status: None,
                 last_run_phase: None,
+                building_image: None,
                 unmet_env: vec![],
                 prerequisites: None,
             })

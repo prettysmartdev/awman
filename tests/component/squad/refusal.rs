@@ -170,6 +170,7 @@ async fn runtime_refusal_precedes_task_allocation_and_every_runtime_call() {
         trigger_requested_at: None,
         last_run_status: None,
         last_run_phase: None,
+        building_image: None,
         unmet_env: vec![],
         prerequisites: None,
     };

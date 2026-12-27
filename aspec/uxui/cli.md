@@ -869,6 +869,12 @@ the one retired-settings mechanism (`src/data/config/retired.rs`):
 A stored `headless` therefore stops applying and the warning says why. The
 worker push and pull interaction settings are unchanged.
 
+`daemon.features.worker.snapshotMethod` says how new workspace snapshots are
+stored: `git-refs`, the default and only value. It is global only, so a
+repository can't choose where its files go. `GET /v1/status` names the method
+in use and the ones this awman can read under `snapshots`.
+Snapshots are for the owner-only local listener; a network key gets `403`.
+
 ### Workspace exclusions
 
 Use `workspace.excludedDirs` and `workspace.excludedFiles` in global,
@@ -1781,6 +1787,12 @@ details show `building` only while an image is being built, then `running`; a
 reused image does not produce a building phase. Run history marks a retained
 stale image with a warning indicator and its detail explains the failure.
 
+During a build, the dashboard card, task detail, run history and run detail
+show the elapsed time since the run started and the latest image tag reported
+by the daemon. The card and detail views explain that the task tab opens
+when the leader starts. Clear the build information when preparation or the
+run ends.
+
 ### Squad in the TUI
 
 Squad is a **pseudo-project** in the project strip, not a tab opened from the
@@ -1805,9 +1817,10 @@ singleton squad tab exists.
   existing start confirmation; declining leaves the previous project selected.
   There is no daemon-less Squad. Bare `awman squad` starts the daemon without
   asking and opens the TUI with Squad selected.
-- **The dashboard** is always Squad's first tab: the task grid, task detail,
-  run history, and task creation and editing in the task editor (see "Squad
-  task editor"). It cannot be closed. Every close route (the close-tab key, a close
+- **The dashboard** is always Squad's first tab. Its outer label is `squad`
+  and its inner label stays `dashboard` through every action. It holds the task
+  grid, task detail, run history, and task editor (see "Squad task editor").
+  It cannot be closed. Every close route (the close-tab key, a close
   confirmation, `ui.request`, the tab API) refuses with the same Layer 2
   reason, "The Squad dashboard cannot be closed.", and changes nothing. The
   dashboard has no attach action, in the grid or the task detail, and no hint
@@ -1815,6 +1828,10 @@ singleton squad tab exists.
   The edit action supplies the selected task's immutable ID to the existing
   edit command. `squad edit` accepts a task name or full task ID. A removed
   task ID fails before the editor opens, even if its name has been reused.
+- **Dashboard selection.** Shade the selected card's body and use a thick
+  left edge on its solid rounded outline. Keep the `➡` before the task name.
+  Other cards have dashed outlines and the default background. Moving the
+  selection preserves each card's status colour, dimensions and body text layout.
 - **Ctrl-T while Squad is selected** starts a new Squad task through the same
   catalogue action as the dashboard's `n` key
   (`FrontendAction::NewSquadTask`); it never opens a directory-bound tab. It
@@ -1874,6 +1891,10 @@ keeps its sequential `--interview` and its scripted flags.
   are task details (name, description, interval), workspace (workspace and
   mount scope), leader and agent pool, overlays, prerequisite policy, and
   review and save.
+- **New task overview.** Show missing required inputs beside Task details as
+  the draft changes, before review. Mark sections the user can leave alone as
+  optional and flag pending workspace confirmations. Review still validates
+  the draft before offering Save.
 - **One draft.** The editor keeps one complete draft across sections,
   previews, refusals and terminal resizes. Nothing is saved until Save in the
   review. Leaving with unsaved changes asks whether to discard them or keep

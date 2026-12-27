@@ -597,6 +597,7 @@ mod tests {
         WorkerSettings {
             enabled: true,
             max_concurrent_jobs: 1,
+            snapshot_method: Default::default(),
             push_enabled: false,
             push_interaction: Interaction::Headless,
             push_allow_override: false,

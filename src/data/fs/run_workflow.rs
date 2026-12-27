@@ -323,6 +323,7 @@ mod tests {
             unmet_env: Vec::new(),
             phase: None::<RunPhase>,
             image_warning: None,
+            building_image: None,
         }
     }
 
