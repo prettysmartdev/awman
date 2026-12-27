@@ -195,6 +195,10 @@ impl DaemonRuntime {
             paths: worker.paths.clone(),
             cancels: worker.command_cancels.clone(),
             teardown: worker_feature.clone(),
+            profiles:
+                crate::command::commands::launch_policy::profile_recovery::ProfileRecovery::new(
+                    &engines,
+                ),
         })?;
         let cleanup_task = cleanups.spawn(core.shutdown());
         cleanups.wait_at_start().await;

@@ -14,7 +14,7 @@ use crate::command::{
         api_server::{
             cancel::TokenRegistry, owned_runtime::CommandContainers, ApiSessionLifecycle,
         },
-        launch_policy::settings_profile,
+        launch_policy::profile_recovery::ProfileRecovery,
     },
     error::CommandError,
 };
@@ -153,6 +153,8 @@ pub struct CleanupParts {
     pub paths: ApiPaths,
     pub cancels: Arc<TokenRegistry>,
     pub teardown: Arc<dyn CancelledTeardown>,
+    /// Publishes or refuses the history of a lost run, and frees its profile.
+    pub profiles: ProfileRecovery,
 }
 
 pub struct ContainerCleanups {
@@ -342,7 +344,15 @@ impl ContainerCleanups {
         }
         if let Some(session) = self.parts.sessions.get_by_key(&row.session_id) {
             let session = session.read().await.clone();
-            settings_profile::reconcile_repository(&session, self.parts.runtime.clone()).await?;
+            for execution in &executions {
+                let outcome = self
+                    .parts
+                    .profiles
+                    .recover_lost_run(&session, execution)
+                    .await?;
+                tracing::info!(command_id = %row.command_id, %execution, ?outcome, "Recovered the settings profile of a lost run");
+            }
+            self.parts.profiles.reconcile_repository(&session).await?;
         }
         Ok(())
     }
