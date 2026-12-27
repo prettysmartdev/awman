@@ -75,6 +75,12 @@ implemented as probes in `crates/awman-test-support/src/capability.rs`.
 | `offline` | enforced offline network | `offline` |
 | `public-network` | public registry access | `public-network` |
 | `registry-credentials` | private registry credentials | `registry-credentials=<file>` |
+| `agent-images` | built default agent images, one OCI layout tar each | `agent-images=<absolute dir>` |
+
+`agent-images` is provided by no platform, so no gate can place
+`boundary-agent-images` and a `--tier boundary` run leaves it out. The job that
+built the images names the suite with `--suite`; without the directory it is
+`BLOCKED`, never a pass.
 
 `previous-release` is required by published-predecessor upgrade suites, rather
 than every guest test. The first Linux builtin release runs separate cached
@@ -326,7 +332,7 @@ A test's id is `<package>::<target> <module path>::<test name>`, for example
 | `tests/component/command/` | `command::`, `command::builtin::`, `command::daemon::`, `command::differential::` | `component-command*` |
 | `tests/component/frontend/`, `daemon/`, `squad/`, `worker/`, `security/`, `tools/` | the directory name | `component-<name>` |
 | `tests/component/parity/` | `parity::builtin::`, `parity::daemon::`, `parity::differential::` | `component-parity-*` |
-| `tests/boundary/docker/`, `registry/`, `git/`, `apple/`, `conformance/`, `templates/`, `soak/` | the directory name | `boundary-*`, `soak-*` |
+| `tests/boundary/docker/`, `registry/`, `git/`, `apple/`, `conformance/`, `templates/`, `agent_images/`, `soak/` | the directory name | `boundary-*`, `soak-*` |
 | `tests/guest/boot/`, `exec/`, `import/`, `network/`, `upgrade/`, `builder/`, `strategy/`, `soak/` | the directory name | `guest-*` |
 | `tests/artifact/entrypoints/`, `deps_scan/`, `signed_boot/`, `apple_smoke/`, `docker_smoke/`, `upgrade_policy/`, `smoke/`, `switches/`, `measure/` | the directory name | `artifact-*` |
 | inline `#[cfg(test)]` in a crate | the crate's module path | `unit-<crate>` |

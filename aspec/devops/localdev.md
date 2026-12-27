@@ -90,7 +90,8 @@ and reproduce tests. Locally:
 - `AWMAN_TEST_HOST_RESOURCES` is a comma-separated list of `docker=<DOCKER_HOST>`,
   `local-registry=<ip:port>`, `git-transports`, `docker-base-image=<reference>`,
   `apple-containers`, `hypervisor`, `builtin-payload=<dir>`,
-  `offline`, `public-network`, `registry-credentials=<file>` and
+  `offline`, `public-network`, `registry-credentials=<file>`,
+  `agent-images=<absolute dir>` (only `--suite boundary-agent-images`) and
   `private-registry-reference=<repository>:<tag>`. Example:
   `make test-boundary AWMAN_TEST_HOST_RESOURCES=docker=unix:///var/run/docker.sock,git-transports`.
   A test whose capability is not named reports `BLOCKED`; it never passes and

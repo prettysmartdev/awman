@@ -92,6 +92,10 @@ description = "public registry access"
 [capabilities.registry-credentials]
 description = "private registry credentials"
 
+# No platform provides this: only a run that names the directory has it.
+[capabilities.agent-images]
+description = "built default agent image archives"
+
 [tiers.unit]
 budget_seconds = 1
 guarantees = ["tempdir"]
@@ -105,7 +109,7 @@ guarantees = ["tempdir", "loopback", "subprocess", "awman-binary", "fake-cli", "
 [tiers.boundary]
 budget_seconds = 120
 guarantees = ["tempdir", "loopback", "subprocess", "awman-binary", "fake-cli", "local-git"]
-allowed_capabilities = ["docker", "local-registry", "git-transports", "apple-containers", "public-network", "guest-fixtures", "offline"]
+allowed_capabilities = ["docker", "local-registry", "git-transports", "apple-containers", "public-network", "guest-fixtures", "offline", "agent-images"]
 
 [tiers.guest]
 budget_seconds = 300
@@ -642,6 +646,21 @@ paths = ["src/engine/**", "tests/boundary/**"]
 filter = "test(/^templates::/)"
 group = "docker"
 budget_seconds = 900
+
+# awman's archive-source checks on default images another job has built (OCI
+# layout tars); no engine, guest or network. In no gate: `agent-images` is
+# provided by no platform, so the image workflow names this suite explicitly.
+[suites.boundary-agent-images]
+tier = "boundary"
+kind = "nextest"
+package = "awman-cli"
+target = "test:boundary"
+contracts = ["boundary-agent-images"]
+requires = ["agent-images"]
+paths = ["templates/**", "ci/agent-images.toml", "src/engine/oci/**", "src/data/oci_cache/**", "src/data/oci_identity.rs", "tests/boundary/agent_images/**"]
+filter = "test(/^agent_images::/)"
+# One test checks every archive: about 70 s for each 290 MiB, unoptimised.
+budget_seconds = 1800
 
 [suites.guest-boot]
 tier = "guest"
