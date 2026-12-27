@@ -139,6 +139,9 @@ impl ContainerCli {
             None => std::borrow::Cow::Owned(crate::engine::host_cli::process_env()),
         }
     }
+    pub(super) fn program(&self) -> std::path::PathBuf {
+        crate::engine::host_cli::program(&self.snapshot(), self.bin)
+    }
     pub(super) fn command(&self) -> Command {
         crate::engine::host_cli::command(&self.snapshot(), self.bin)
     }

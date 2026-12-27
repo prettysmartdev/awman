@@ -228,6 +228,9 @@ impl ContainerBackend for DockerBackend {
     }
     /// The daemon ID (`docker info`): stable for one daemon, different for
     /// another context, `DOCKER_HOST` or a rootless socket.
+    fn launch_cli(&self) -> Option<std::path::PathBuf> {
+        Some(self.cli().program())
+    }
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
         let cli = self.cli();
         let output = crate::engine::host_cli::checked_output(

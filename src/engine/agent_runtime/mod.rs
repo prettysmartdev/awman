@@ -67,6 +67,11 @@ pub trait AgentRuntimeEngine: Send + Sync {
             "project runtime endpoint identity",
         ))
     }
+    /// The program whose process creates a container and can outlive awman
+    /// ([`launch_client::LaunchClient`]). `None` when this runtime has none.
+    fn launch_cli(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     /// The one address of this machine on which a process can listen so that
     /// this runtime's agents reach it as `host.awman.internal`: the bridge
     /// gateway on Docker, loopback on builtin. `Ok(None)` when there is none,

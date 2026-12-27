@@ -320,6 +320,9 @@ impl ContainerBackend for AppleBackend {
     }
     /// The container store's app root: crash recovery accepts runtime
     /// absence only from the same store that recorded the launch.
+    fn launch_cli(&self) -> Option<std::path::PathBuf> {
+        Some(self.cli().program())
+    }
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
         let output = crate::engine::host_cli::checked_output(
             self.cli().command().args(["system", "status"]),

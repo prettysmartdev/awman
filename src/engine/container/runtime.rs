@@ -680,6 +680,9 @@ impl AgentRuntimeEngine for ContainerRuntime {
     fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError> {
         self.backend.host_access_address()
     }
+    fn launch_cli(&self) -> Option<std::path::PathBuf> {
+        self.backend.launch_cli()
+    }
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
         self.backend.project_runtime_endpoint()
     }
