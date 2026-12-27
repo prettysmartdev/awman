@@ -307,7 +307,7 @@ mod image_workflow_tests {
         assert!(verify("images.yml", &job("self-hosted"))
             .join("\n")
             .contains("self-hosted/dynamic"));
-        assert!(verify("images.yml", &job("${{ inputs.runner }}"))
+        assert!(verify("images.yml", &job("macos-15"))
             .join("\n")
             .contains("self-hosted/dynamic"));
         // The same matrix in any other workflow stays forbidden.

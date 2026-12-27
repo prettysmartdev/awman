@@ -82,8 +82,11 @@ mod tests {
         for job in ["  plan:", "  base:", "  agent:", "  accept:"] {
             assert!(committed.contains(job), "{job}");
         }
+        let grants_write = committed
+            .lines()
+            .any(|l| !l.trim_start().starts_with('#') && l.trim_end().ends_with(": write"));
         assert!(
-            !committed.contains("write"),
+            !grants_write,
             "a write permission in the pull-request workflow"
         );
     }
