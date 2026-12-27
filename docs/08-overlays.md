@@ -1053,7 +1053,8 @@ private [profile](03-agent-sessions.md#settings-profiles) copy instead of your h
 directories. Supported settings are sanitized on import and again before retention;
 executable hooks, plugins, credentials and permissive approval rules are excluded.
 Unsupported restrictive rules cause a refusal so that a deny or ask policy is never
-silently lost. Only the execution copy is mounted; profile manifests and saved snapshots
+silently lost. What Claude Code caches and counts for itself in `~/.claude.json`, such
+as fetched feature flags, is left out and is not treated as a rule. Only the execution copy is mounted; profile manifests and saved snapshots
 stay outside the container.
 
 - **Overlays cannot replace profile settings or history.** A `dir()` overlay whose
