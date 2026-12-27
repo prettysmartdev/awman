@@ -66,9 +66,9 @@ fn with_nest<'a>(sandbox: &'a TestSandbox, name: &str) -> (Repo<'a>, Repo<'a>) {
     (top, nest)
 }
 
-#[test]
-fn the_recorded_commit_is_the_one_that_git_sees() {
-    let sandbox = sandbox("engine::nested_commits::the_recorded_commit_is_the_one_that_git_sees");
+/// For each kind of `HEAD`, with the submodule's Git directory inside it or, if
+/// `absorbed`, in that of the outer repository.
+fn assert_layouts_agree_with_git(sandbox: &TestSandbox, absorbed: bool) {
     let layouts: [(&str, &[&[&str]]); 4] = [
         ("branch", &[]),
         ("slashes", &[&["checkout", "-q", "-b", "a/deep/branch"]]),
@@ -82,24 +82,36 @@ fn the_recorded_commit_is_the_one_that_git_sees() {
         ),
     ];
     for (layout, commands) in layouts {
-        for absorbed in [false, true] {
-            let name = format!("{layout}-{absorbed}");
-            let (top, nest) = with_nest(&sandbox, &name);
-            for args in commands {
-                nest.git(args);
-            }
-            if absorbed {
-                top.write(
-                    ".gitmodules",
-                    "[submodule \"a/name\"]\n\tpath = nest\n\turl = ./x\n",
-                );
-                top.git(&["submodule", "absorbgitdirs"]);
-                assert!(nest.path().join(".git").is_file());
-                assert!(top.path().join(".git/modules/a/name/HEAD").is_file());
-            }
-            assert_agrees_with_git(&sandbox, &name, top.path());
+        let (top, nest) = with_nest(sandbox, layout);
+        for args in commands {
+            nest.git(args);
         }
+        if absorbed {
+            top.write(
+                ".gitmodules",
+                "[submodule \"a/name\"]\n\tpath = nest\n\turl = ./x\n",
+            );
+            top.git(&["submodule", "absorbgitdirs"]);
+            assert!(nest.path().join(".git").is_file());
+            assert!(top.path().join(".git/modules/a/name/HEAD").is_file());
+        }
+        assert_agrees_with_git(sandbox, layout, top.path());
     }
+}
+
+#[test]
+fn the_recorded_commit_is_the_one_that_git_sees() {
+    let sandbox = sandbox("engine::nested_commits::the_recorded_commit_is_the_one_that_git_sees");
+    assert_layouts_agree_with_git(&sandbox, false);
+    sandbox.finish();
+}
+
+#[test]
+fn the_recorded_commit_of_an_absorbed_submodule_is_the_one_that_git_sees() {
+    let sandbox = sandbox(
+        "engine::nested_commits::the_recorded_commit_of_an_absorbed_submodule_is_the_one_that_git_sees",
+    );
+    assert_layouts_agree_with_git(&sandbox, true);
     sandbox.finish();
 }
 
@@ -197,13 +209,21 @@ fn every_way_to_commit_records_a_new_commit_and_starts_nothing() {
 #[cfg(unix)]
 const HOST_COMMIT: &str = "abababababababababababababababababababab";
 
+/// What of a submodule has a layout that awman doesn't read.
 #[cfg(unix)]
-#[test]
-fn a_layout_that_awman_does_not_read_keeps_the_entry_of_the_index() {
+#[derive(Clone, Copy)]
+enum Unread {
+    /// Where its Git directory is.
+    GitDirectory,
+    /// Something in there that is a link or of another format.
+    Contents,
+    /// What `HEAD` or the branch says.
+    Head,
+}
+
+#[cfg(unix)]
+fn assert_entry_is_kept(sandbox: &TestSandbox, unread: Unread) {
     use std::os::unix::fs::symlink;
-    let sandbox = sandbox(
-        "engine::nested_commits::a_layout_that_awman_does_not_read_keeps_the_entry_of_the_index",
-    );
     // A Git directory outside.
     let host = sandbox.root().join("host");
     std::fs::create_dir_all(host.join("refs/heads")).unwrap();
@@ -330,30 +350,65 @@ fn a_layout_that_awman_does_not_read_keeps_the_entry_of_the_index() {
             file.set_len((64 << 20) + 1).unwrap();
         }),
     ];
+    let (git_dirs, others) = cases.split_at(9);
+    let (links, heads) = others.split_at(8);
+    let cases = match unread {
+        Unread::GitDirectory => git_dirs,
+        Unread::Contents => links,
+        Unread::Head => heads,
+    };
+    let (base, nest) = with_nest(sandbox, "base");
+    nest.git(&["commit", "-q", "--allow-empty", "-m", "newer"]);
+    let before = staged(sandbox, base.path(), "nest");
     for (name, reason, change) in cases {
-        let (top, nest) = with_nest(&sandbox, name);
-        nest.git(&["commit", "-q", "--allow-empty", "-m", "newer"]);
-        let before = staged(&sandbox, top.path(), "nest");
-        change(nest.path());
+        let top = base.copy_to(sandbox.work().join(name));
+        change(&top.path().join("nest"));
 
         let leftovers = {
             let mut sink = sink();
-            private(&sandbox, top.path())
+            private(sandbox, top.path())
                 .commit_leftovers("work", &mut sink)
                 // Push-back refuses any link in the clone's Git directory.
                 .map(|()| warnings(&sink))
         };
-        let live = commit_in(&sandbox, top.path()).unwrap();
+        let live = commit_in(sandbox, top.path()).unwrap();
         for warnings in [Some(live), leftovers.ok()].into_iter().flatten() {
             assert_eq!(warnings.len(), 1, "{name}: {warnings:?}");
             let expected = "submodule nest: awman could not read which commit is checked out";
             assert!(warnings[0].starts_with(expected), "{name}: {warnings:?}");
             assert!(warnings[0].contains(reason), "{name}: {warnings:?}");
         }
-        assert_eq!(staged(&sandbox, top.path(), "nest"), before, "{name}");
+        assert_eq!(staged(sandbox, top.path(), "nest"), before, "{name}");
         let tree = top.git(&["ls-tree", "HEAD", "nest"]);
         assert!(!tree.contains(HOST_COMMIT), "{name}: {tree}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_git_directory_at_another_place_keeps_the_entry_of_the_index() {
+    let sandbox = sandbox(
+        "engine::nested_commits::a_git_directory_at_another_place_keeps_the_entry_of_the_index",
+    );
+    assert_entry_is_kept(&sandbox, Unread::GitDirectory);
+    sandbox.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_git_directory_that_awman_does_not_read_keeps_the_entry_of_the_index() {
+    let sandbox = sandbox("engine::nested_commits::a_git_directory_that_awman_does_not_read_keeps_the_entry_of_the_index");
+    assert_entry_is_kept(&sandbox, Unread::Contents);
+    sandbox.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_head_that_awman_does_not_read_keeps_the_entry_of_the_index() {
+    let sandbox = sandbox(
+        "engine::nested_commits::a_head_that_awman_does_not_read_keeps_the_entry_of_the_index",
+    );
+    assert_entry_is_kept(&sandbox, Unread::Head);
     sandbox.finish();
 }
 
@@ -368,8 +423,14 @@ fn the_same_files_below_modules_are_read() {
     std::fs::rename(nest.path().join(".git"), &module).unwrap();
     let commit = "cd".repeat(20);
     std::fs::write(module.join("HEAD"), format!("{commit}\n")).unwrap();
+    // Git for Windows writes neither `\\?\` nor backslashes.
     let absolute = module.canonicalize().unwrap();
-    for target in ["../.git/modules/x", absolute.to_str().unwrap()] {
+    let absolute = absolute.to_str().unwrap();
+    let absolute = match cfg!(windows) {
+        true => absolute.trim_start_matches(r"\\?\").replace('\\', "/"),
+        false => absolute.to_owned(),
+    };
+    for target in ["../.git/modules/x", &absolute] {
         std::fs::write(nest.path().join(".git"), format!("gitdir: {target}\n")).unwrap();
         let mut sink = sink();
         engine(&sandbox)

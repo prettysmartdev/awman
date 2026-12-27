@@ -2484,6 +2484,8 @@ mod cancelled_checkout_tests {
 
     #[test]
     fn a_cancelled_checkout_names_the_submodule_that_was_not_checked() {
+        #[cfg(windows)]
+        crate::engine::git::transport::install_windows_spawn(awman_host_shims::spawn_git);
         let s = TestSandbox::for_test(TestCase::component(
             "command::commands::exec_workflow::prepare::cancelled_checkout_tests::a_cancelled_checkout_names_the_submodule_that_was_not_checked",
         ));

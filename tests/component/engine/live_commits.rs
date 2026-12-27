@@ -623,7 +623,12 @@ fn ordinary_changes_of_every_kind_are_committed() {
     repo.write("dir", "now a file").write("file/x", "x");
     symlink("nowhere", at("old-link")).unwrap();
     symlink("new", at("dir-link")).unwrap();
-    let odd: [&[u8]; 4] = [b"-dash", b"sp ace", b"new\nline", b"b\xffd"];
+    let mut odd: Vec<&[u8]> = vec![b"-dash", b"sp ace", b"new\nline"];
+    // macOS has only names that are UTF-8.
+    let any_bytes = !cfg!(target_os = "macos");
+    if any_bytes {
+        odd.push(b"b\xffd");
+    }
     for name in odd {
         std::fs::write(repo.path().join(std::ffi::OsStr::from_bytes(name)), name).unwrap();
     }
@@ -634,7 +639,6 @@ fn ordinary_changes_of_every_kind_are_committed() {
         "100644 .gitignore",
         "100644 a.txt",
         "100644 b.txt",
-        "100644 b\u{fffd}d",
         "100644 dir",
         "120000 dir-link",
         "100644 empty",
@@ -651,6 +655,9 @@ fn ordinary_changes_of_every_kind_are_committed() {
         "100644 to-plain",
         "100755 to-script",
     ];
+    if any_bytes {
+        expected.push("100644 b\u{fffd}d");
+    }
     expected.sort_by_key(|entry| entry[7..].to_owned());
     let mut found = committed(&repo);
     found.sort_by_key(|entry| entry[7..].to_owned());
@@ -782,6 +789,8 @@ fn unchanged_files_keep_their_index_data() {
         .open(repo.path().join(".git/index"))
         .unwrap();
     index.set_modified(written.modified().unwrap()).unwrap();
+    // Windows doesn't let awman read a file that is open for writing.
+    drop(index);
     repo.write("a.txt", "x");
     let paths = ["a.txt".to_owned()];
     engine(&sandbox)
@@ -856,7 +865,7 @@ fn staging_takes_exactly_the_given_paths() {
         .write("dir/new", "new")
         .write("dir/ignored", "no")
         .write("dirty", "edited")
-        .write("*", "a name, not a pattern")
+        .write("[d]irty", "a name, not a pattern")
         .write("a.txt", "edited");
     for name in ["dir/y", "b.txt"] {
         std::fs::remove_file(repo.path().join(name)).unwrap();
@@ -867,10 +876,10 @@ fn staging_takes_exactly_the_given_paths() {
         let paths: Vec<String> = paths.iter().map(|path| path.to_string()).collect();
         engine.stage_paths_logged(repo.path(), &paths, &mut sink())
     };
-    stage(&["dir", "*", "b.txt"]).unwrap();
+    stage(&["dir", "[d]irty", "b.txt"]).unwrap();
     assert_eq!(
         repo.git(&["diff", "--cached", "--name-status"]),
-        "A\t*\nD\tb.txt\nA\tdir/new\nM\tdir/x\nD\tdir/y"
+        "A\t[d]irty\nD\tb.txt\nA\tdir/new\nM\tdir/x\nD\tdir/y"
     );
     let before = std::fs::read(repo.path().join(".git/index")).unwrap();
     let error = stage(&["a.txt", "missing"]).unwrap_err();

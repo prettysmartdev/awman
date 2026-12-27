@@ -383,7 +383,12 @@ fn ordinary_leftovers_of_every_kind_are_committed() {
     std::fs::remove_file(at("old-link")).unwrap();
     symlink("nowhere", at("old-link")).unwrap();
     symlink("new", at("dir-link")).unwrap();
-    let odd: [&[u8]; 4] = [b"-dash", b"sp ace", b"new\nline", b"b\xffd"];
+    let mut odd: Vec<&[u8]> = vec![b"-dash", b"sp ace", b"new\nline"];
+    // macOS has only names that are UTF-8.
+    let any_bytes = !cfg!(target_os = "macos");
+    if any_bytes {
+        odd.push(b"b\xffd");
+    }
     for name in odd {
         std::fs::write(repo.path().join(std::ffi::OsStr::from_bytes(name)), name).unwrap();
     }
@@ -399,7 +404,6 @@ fn ordinary_leftovers_of_every_kind_are_committed() {
         "100644 .gitignore",
         "100644 a.txt",
         "100644 b.txt",
-        "100644 b\u{fffd}d",
         "100644 dir",
         "120000 dir-link",
         "100644 file/x",
@@ -412,6 +416,9 @@ fn ordinary_leftovers_of_every_kind_are_committed() {
         "100644 to-plain",
         "100755 to-script",
     ];
+    if any_bytes {
+        expected.push("100644 b\u{fffd}d");
+    }
     expected.sort_by_key(|entry| entry[7..].to_owned());
     let mut found = committed(&repo);
     found.sort_by_key(|entry| entry[7..].to_owned());

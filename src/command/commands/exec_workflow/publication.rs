@@ -417,6 +417,8 @@ mod tests {
     #[test]
     fn a_publication_names_the_submodule_that_was_not_checked() {
         use awman_test_support::{fixtures::RepoBuilder, TestCase, TestSandbox};
+        #[cfg(windows)]
+        crate::engine::git::transport::install_windows_spawn(awman_host_shims::spawn_git);
         let s = TestSandbox::for_test(TestCase::component(
             "command::commands::exec_workflow::publication::tests::a_publication_names_the_submodule_that_was_not_checked",
         ));

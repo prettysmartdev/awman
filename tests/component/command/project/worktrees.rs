@@ -298,9 +298,16 @@ fn an_unused_worktree_with_a_populated_submodule_is_kept_and_named() {
     );
     let f = fixture(&s, false, false);
     let git = Arc::new(GitEngine::with_env(f.env.clone()));
-    let web_root = f.pin.bindings[1].host_root.clone();
+    // Git for Windows doesn't work in a directory with a `\\?\` path.
+    let plain = |path: &Path| {
+        let path = path.to_str().unwrap();
+        PathBuf::from(path.strip_prefix(r"\\?\").unwrap_or(path))
+    };
+    let web_root = plain(&f.pin.bindings[1].host_root);
     let sub = |root: &Path| {
-        RepoBuilder::at(&s, root.join("sub")).file("f", "f").init();
+        RepoBuilder::at(&s, plain(root).join("sub"))
+            .file("f", "f")
+            .init();
     };
     sub(&web_root);
     // awman's own commit leaves a nested repository out, so Git records it.

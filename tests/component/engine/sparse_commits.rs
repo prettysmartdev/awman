@@ -38,6 +38,11 @@ fn only_changes_inside_are_committed_and_the_others_are_named() {
     let sandbox = sandbox(
         "engine::sparse_commits::only_changes_inside_are_committed_and_the_others_are_named",
     );
+    // Windows has no names with a line break.
+    let (odd, odd_named) = match cfg!(windows) {
+        true => ("other/a break", "other/a break"),
+        false => ("other/line\nbreak", "other/line\\nbreak"),
+    };
     for cone in [true, false] {
         let repo = &sparse(&sandbox, cone);
         repo.write("in/deep/f", "edited")
@@ -50,7 +55,7 @@ fn only_changes_inside_are_committed_and_the_others_are_named() {
             .write("out/g", "g")
             .write("out/new", "new")
             .write("in/skip/new", "new")
-            .write("other/line\nbreak", "new");
+            .write(odd, "new");
         // What Git would add, tried in a copy of the index.
         let copy = sandbox.root().join(format!("index-{cone}"));
         std::fs::copy(repo.path().join(".git/index"), &copy).unwrap();
@@ -79,7 +84,7 @@ fn only_changes_inside_are_committed_and_the_others_are_named() {
         wanted.retain(|path| *path != "out/f" || status.contains(path));
         // `other/` is a new directory: without a cone, `/*` covers it.
         if cone {
-            wanted.insert(1, "other/line\\nbreak");
+            wanted.insert(1, odd_named);
         }
         let mut sorted = named.clone();
         sorted.sort();
