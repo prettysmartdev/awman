@@ -1713,7 +1713,9 @@ fn claude_codes_own_caches_and_counts_are_not_restrictive_rules() {
         json!({"cachedGrowthBookFeatures": {flag: ["one.example"]}}),
         json!({"cachedGrowthBookFeatures": {flag: {"servers": []}}}),
         json!({"cachedGrowthBookFeatures": {flag: false}}),
+        json!({"cachedFeatureFlags": {flag: ["one.example"]}}),
         json!({"cachedStatsigGates": {"exclude": true}}),
+        json!({"cachedExperimentData": {"mode": "ask", "other": "deny"}}),
         json!({"skillUsage": {"ask": {"usageCount": 3, "lastUsedAt": 1}}}),
     ];
     let spec = first_party("claude").unwrap().profile_state.unwrap();
