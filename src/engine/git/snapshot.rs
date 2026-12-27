@@ -550,8 +550,16 @@ impl RemotePushGit {
 
     /// `false` also if `commit` isn't here.
     pub fn is_ancestor(&self, commit: &str, of: &str, guard: &TransportGuard) -> Result<bool> {
+        if self.resolve_commit(commit, guard)?.is_none() {
+            return Ok(false);
+        }
         let args = ["merge-base", "--is-ancestor", commit, of];
-        Ok(self.snapshot_output(&args, None, guard)?.status.success())
+        let output = self.snapshot_output(&args, None, guard)?;
+        // Anything but 0 and 1 is a Git that could not tell.
+        if output.status.code() == Some(1) {
+            return Ok(false);
+        }
+        checked("merge-base", output).map(|_| true)
     }
 
     /// The tree with the snapshot's changes to its own `HEAD` applied to `tip`.
