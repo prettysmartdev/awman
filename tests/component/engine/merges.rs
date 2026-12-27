@@ -670,8 +670,10 @@ fn a_merge_gives_what_git_merge_gives() {
             let Err(error) = result else { continue };
             let detail = failure(error);
             let said = [by_git.stdout_text(), by_git.stderr_text()].concat();
+            // Newer versions of Git add advice for `git merge`, as `hint:` lines.
             let sorted = |text: &str| {
-                let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
+                let lines = text.lines().filter(|line| !line.starts_with("hint:"));
+                let mut lines: Vec<_> = lines.map(str::to_owned).collect();
                 lines.sort();
                 lines
             };
