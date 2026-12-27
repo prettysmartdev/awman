@@ -413,6 +413,9 @@ pub struct TransportGuard {
     pub inactivity: bool,
     pub start_deadline: Option<(std::time::Instant, Arc<std::sync::atomic::AtomicBool>)>,
 }
+/// Space for the error output of a process, taken before it starts.
+const STDERR_RESERVE: usize = 64 << 10;
+
 impl TransportGuard {
     /// Local Git and config probes share cancellation and the attempt budget.
     /// Capture to files so a full pipe cannot prevent process termination.
@@ -429,6 +432,11 @@ impl TransportGuard {
         let io = |e| EngineError::Git(format!("local Git process: {e}"));
         let mut stdout = tempfile::tempfile().map_err(io)?;
         let mut stderr = tempfile::tempfile().map_err(io)?;
+        // Git's reason has to be readable also when it is a full disk.
+        stderr
+            .write_all(&[0; STDERR_RESERVE])
+            .and_then(|()| stderr.rewind())
+            .map_err(io)?;
         command
             .stdin(input.as_ref().map_or_else(Stdio::null, |_| Stdio::piped()))
             .stdout(stdout.try_clone().map_err(io)?)
@@ -440,7 +448,8 @@ impl TransportGuard {
         }
         let (mut child, job) = spawn_contained(command).map_err(io)?;
         let mut job = Some(job);
-        let end = std::time::Instant::now() + self.remaining_timeout();
+        let start = std::time::Instant::now();
+        let end = start + self.remaining_timeout();
         let stdin = child.stdin.take();
         // Killing the process closes the pipe, which ends the writer too.
         let (status, written) = std::thread::scope(|scope| {
@@ -468,7 +477,7 @@ impl TransportGuard {
                 if let Some(status) = child.try_wait().map_err(io)? {
                     break status;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                host_command::pause(start);
             };
             let written = writer.map_or(Ok(()), |writer| {
                 writer
@@ -490,9 +499,11 @@ impl TransportGuard {
             .rewind()
             .and_then(|_| stdout.read_to_end(&mut out))
             .map_err(io)?;
+        // The process shares the position in the file.
+        let length = stderr.stream_position().map_err(io)?;
         stderr
             .rewind()
-            .and_then(|_| stderr.read_to_end(&mut err))
+            .and_then(|_| (&mut stderr).take(length).read_to_end(&mut err))
             .map_err(io)?;
         Ok(Output {
             status,

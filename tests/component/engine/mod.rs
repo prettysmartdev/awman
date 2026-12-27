@@ -18,6 +18,8 @@ mod fake_world;
 mod git;
 mod git_credentials;
 mod git_credentials_windows;
+#[cfg(unix)]
+mod git_host_config;
 mod git_observation;
 mod git_push_retry;
 mod git_transport;
@@ -26,6 +28,11 @@ mod host_cli;
 mod host_settings;
 mod image_prep;
 mod issue;
+mod leftovers;
+mod live_commits;
+mod merges;
+mod nested_commits;
+mod nested_repositories;
 mod network;
 mod oci;
 mod oci_doubles;
@@ -37,6 +44,7 @@ mod regressions;
 mod remote;
 mod remote_push_index;
 mod snapshot;
+mod sparse_commits;
 mod terminal;
 mod workflow;
 

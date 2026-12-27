@@ -24,6 +24,9 @@ pub struct MergeFailedDetail {
     pub exit_code: i32,
     /// stdout then stderr of that command, trimmed.
     pub output: String,
+    /// Whether the result, with its conflicts, is in the index and the files.
+    /// Otherwise nothing was changed.
+    pub started: bool,
 }
 
 /// The stage of an image preparation that [`EngineError::ImageStageFailed`]
@@ -168,15 +171,19 @@ pub enum EngineError {
     #[error("cannot take a workspace snapshot: the workspace changed while it was read ({path}); try again")]
     SnapshotWorkspaceChanged { path: String },
 
-    /// A `git merge` (or the squash merge's commit) exited non-zero. Carries
-    /// the exact command and its output so the merge-fix agent's prompt and
+    /// As above, while awman read the files for something else than a snapshot.
+    #[error("the workspace changed while its files were read ({path}); try again")]
+    WorkspaceChanged { path: String },
+
+    /// A merge (or the squash merge's commit) failed. Carries the equivalent
+    /// Git command and what Git reported so the merge-fix agent's prompt and
     /// the frontend can show what failed. Conflicts and failures that never
     /// touched the index both land here. Boxed to keep `EngineError` small.
     #[error("{0}")]
     MergeFailed(Box<MergeFailedDetail>),
 
-    /// A setup merge of `origin/<merge_ref>` hit conflicts; the merge was aborted and the
-    /// clone is back at the pre-merge HEAD.
+    /// A setup merge of `origin/<merge_ref>` hit conflicts; the clone is as it was
+    /// before.
     #[error("merge of origin/{merge_ref} conflicts in: {}", conflicting_paths.join(", "))]
     MergeRefConflict {
         merge_ref: String,
@@ -1125,6 +1132,7 @@ impl EngineError {
             | EngineError::SnapshotEmptyRepository
             | EngineError::SnapshotIncomplete { .. }
             | EngineError::SnapshotWorkspaceChanged { .. }
+            | EngineError::WorkspaceChanged { .. }
             | EngineError::MergeFailed(..)
             | EngineError::MergeRefConflict { .. }
             | EngineError::AgentTerminalStarting { .. }

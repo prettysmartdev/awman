@@ -2,41 +2,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::{host_command, GitEngine};
+use super::file_list::nul_separated;
+use super::host_command::{self, PrivateIndex};
+use super::nested::IGNORE_NESTED_EDITS;
+use super::GitEngine;
 use crate::data::fs::api_db::{ChangedFile, ChangedFileStatus, GitResult, CHANGED_FILES_CAP};
 use crate::engine::error::EngineError;
 
-fn read(
-    snapshot: &crate::data::config::env::EnvSnapshot,
-    root: &Path,
-    args: &[&str],
-) -> Result<Vec<u8>, EngineError> {
-    let output = host_command::observation_command(snapshot, root)?
-        .args(args)
-        .output()
-        .map_err(|error| EngineError::Git(error.to_string()))?;
-    if !output.status.success() {
-        return Err(EngineError::Git(
-            String::from_utf8_lossy(&output.stderr).trim().into(),
-        ));
-    }
-    Ok(output.stdout)
-}
-
-/// [`read`] for a porcelain `git diff` against the working tree. Such a diff
-/// refreshes and rewrites the index even with optional locks disabled, so it
-/// runs on a private copy and never replaces the checkout's live index.
-fn read_worktree_diff(
-    snapshot: &crate::data::config::env::EnvSnapshot,
-    root: &Path,
-    args: &[&str],
-) -> Result<Vec<u8>, EngineError> {
-    let (mut command, _private_index) =
-        host_command::private_index_observation_command(snapshot, root)?;
-    let output = command
-        .args(args)
-        .output()
-        .map_err(|error| EngineError::Git(error.to_string()))?;
+fn read(private: &PrivateIndex, args: &[&str]) -> Result<Vec<u8>, EngineError> {
+    let output = private.output(args)?;
     if !output.status.success() {
         return Err(EngineError::Git(
             String::from_utf8_lossy(&output.stderr).trim().into(),
@@ -52,10 +26,11 @@ fn text(
 ) -> Result<Option<String>, EngineError> {
     // A missing ref/non-repository is optional; a failed hardening probe or
     // executable launch is not. Keep that distinction before inspecting status.
-    let output = host_command::observation_command(snapshot, root)?
-        .args(args)
-        .output()
-        .map_err(|error| EngineError::Git(error.to_string()))?;
+    let output = host_command::bounded_output(
+        host_command::observation_command(snapshot, root)?.args(args),
+        host_command::CONTENT_TIMEOUT,
+        &format!("`git {}`", args.join(" ")),
+    )?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -70,11 +45,8 @@ impl GitEngine {
         let no_global = ["-c", "core.excludesFile=/dev/null"];
         let list = ["ls-files", "--others", "--exclude-standard", "-z"];
         let args = [&no_global[..], &list].concat();
-        let listed = read(self.env(), root, &args)?;
-        let names = listed
-            .split(|byte| *byte == 0)
-            .filter(|name| !name.is_empty());
-        Ok(names
+        let listed = read(&PrivateIndex::open(self.env(), root)?, &args)?;
+        Ok(nul_separated(&listed)
             .filter_map(|name| String::from_utf8(name.to_vec()).ok())
             .collect())
     }
@@ -91,7 +63,7 @@ impl GitEngine {
     }
 
     /// Compare the initial commit with the final working tree, including dirty
-    /// and untracked files. NUL-delimited output preserves tabs, newlines and
+    /// and untracked files, but not edits inside a submodule. NUL-delimited output preserves tabs, newlines and
     /// rename paths without interpreting git's quoted presentation format.
     pub fn command_result(
         &self,
@@ -113,14 +85,20 @@ impl GitEngine {
             head_sha: self.try_command_base_sha(root)?,
             ..GitResult::default()
         };
+        // The diffs refresh and rewrite the index even with optional locks
+        // disabled, so every query runs on one private copy of it.
+        let private = PrivateIndex::open(self.env(), root)?;
         let untracked = read(
-            self.env(),
-            root,
+            &private,
             &["ls-files", "--others", "--exclude-standard", "-z"],
         )?;
         // --no-optional-locks/GIT_OPTIONAL_LOCKS=0 prevents status's optional
         // index refresh. Status also handles unborn branches and staged edits.
-        result.dirty = !read(self.env(), root, &["status", "--porcelain", "-z"])?.is_empty();
+        result.dirty = !read(
+            &private,
+            &["status", "--porcelain", "-z", IGNORE_NESTED_EDITS],
+        )?
+        .is_empty();
         // An unborn branch still has staged/tracked changes. Compute the
         // empty tree id without modifying the index or object database.
         let empty_tree = if base.is_none() {
@@ -129,13 +107,13 @@ impl GitEngine {
             None
         };
         if let Some(base) = base.or(empty_tree.as_deref()) {
-            let stats = read_worktree_diff(
-                self.env(),
-                root,
+            let stats = read(
+                &private,
                 &[
                     "diff",
                     "--no-ext-diff",
                     "--no-textconv",
+                    IGNORE_NESTED_EDITS,
                     "--numstat",
                     "-z",
                     "-M",
@@ -143,13 +121,13 @@ impl GitEngine {
                     "--",
                 ],
             );
-            let names = read_worktree_diff(
-                self.env(),
-                root,
+            let names = read(
+                &private,
                 &[
                     "diff",
                     "--no-ext-diff",
                     "--no-textconv",
+                    IGNORE_NESTED_EDITS,
                     "--name-status",
                     "-z",
                     "-M",
@@ -224,7 +202,7 @@ impl GitEngine {
                 }
             }
         }
-        for path in untracked.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        for path in nul_separated(&untracked) {
             if result.changed_files.len() > CHANGED_FILES_CAP {
                 break;
             }

@@ -55,7 +55,7 @@ Totals count shared storage once and report reclaimable and logical sizes separa
 | Orphaned worktree directories | Git no longer registers them and deleting them loses nothing | they contain uncommitted or unpushed work, or still have a `.git` entry |
 | Completed workflow state (this repository) | every step, setup and teardown action finished | the run failed, was cancelled or interrupted and can be resumed |
 | Workflow context directories | the run is finished, or its saved state is gone | the run is active or resumable, or awman cannot tell where its state is |
-| Ended API session data | the database confirms closure or purge and no work is pending | a daemon may be running, a command workflow can resume, or a clone lacks Git history or holds unpublished work |
+| Ended API session data | the database confirms closure or purge and no work is pending | a daemon may be running, a command workflow can resume, or a clone lacks Git history, holds unpublished work or contains a checked-out submodule |
 | Old database migration backups | the migration has finished | migration is incomplete or its lock is busy |
 | Saved squad environment | only with `--squad-env` | |
 

@@ -106,6 +106,30 @@ impl<'a> Repo<'a> {
         output.stdout_text().trim().to_string()
     }
 
+    /// A copy of the whole directory at another path inside the sandbox, which
+    /// must not exist. It takes one Git process, however many built this one.
+    pub fn copy_to(&self, path: PathBuf) -> Repo<'a> {
+        assert!(
+            path.starts_with(self.sandbox.root()),
+            "repositories are created inside the sandbox"
+        );
+        copy_directory(&self.path, &path).expect("copy repository");
+        let copy = Repo {
+            sandbox: self.sandbox,
+            path,
+            commits: self.commits.clone(),
+        };
+        // The index has the times of the original files. This fails if a file
+        // differs from the index, as it may.
+        self.sandbox
+            .command("git")
+            .args(["update-index", "-q", "--ignore-submodules", "--refresh"])
+            .current_dir(&copy.path)
+            .label("git update-index")
+            .run();
+        copy
+    }
+
     /// Write a file (creating parent directories).
     pub fn write(&self, relative: &str, contents: impl AsRef<[u8]>) -> &Self {
         let path = self.path.join(relative);
@@ -170,4 +194,24 @@ impl<'a> Repo<'a> {
         self.git(&["push", "-q", remote, branch]);
         self
     }
+}
+
+fn copy_directory(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (entry, target) = (entry.path(), to.join(entry.file_name()));
+        let kind = std::fs::symlink_metadata(&entry)?.file_type();
+        if kind.is_dir() {
+            copy_directory(&entry, &target)?;
+        } else if kind.is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(std::fs::read_link(&entry)?, &target)?;
+            #[cfg(not(unix))]
+            return Err(std::io::Error::other("a link cannot be copied here"));
+        } else {
+            std::fs::copy(&entry, &target)?;
+        }
+    }
+    Ok(())
 }

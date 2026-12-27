@@ -164,6 +164,39 @@ fn linked_worktree_observation_does_not_refresh_its_private_index() {
     sandbox.finish();
 }
 
+/// A same-size change with the time of the original is only visible because
+/// the index is not newer than the file. The private copy must not hide it.
+#[test]
+fn a_change_made_in_the_same_clock_tick_as_the_index_is_reported() {
+    let sandbox = sandbox(
+        "engine::git_observation::a_change_made_in_the_same_clock_tick_as_the_index_is_reported",
+    );
+    let repo = repo(&sandbox);
+    // A change time cannot be set, so Git must not compare it here.
+    repo.git(&["config", "core.trustctime", "false"]);
+    let tracked = repo.path().join("tracked.txt");
+    let index = index_path(&sandbox, repo.path());
+    let tick = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let set_time = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(tick)
+            .unwrap();
+    };
+    set_time(&tracked);
+    repo.git(&["update-index", "--refresh"]);
+    set_time(&index);
+    std::fs::write(&tracked, "modified\n").unwrap();
+    set_time(&tracked);
+
+    let summary = engine(&sandbox).diff_summary(repo.path()).unwrap();
+
+    assert_eq!((summary.added, summary.removed), (1, 1));
+    sandbox.finish();
+}
+
 /// Porcelain Git without the protection really does replace the index after
 /// the same stat-only change, so the assertions above are not vacuous on the
 /// Git version under test.
@@ -282,5 +315,39 @@ fn unused_worktree_inspection_does_not_refresh_its_index() {
 
     assert!(!changes.dirty && !changes.head_moved);
     assert_eq!(snapshot_index(&path), expected);
+    sandbox.finish();
+}
+
+/// Reading a FIFO would wait for ever for its other end.
+#[cfg(unix)]
+#[test]
+fn an_index_that_is_no_file_is_an_error_and_never_waited_for() {
+    let sandbox = sandbox(
+        "engine::git_observation::an_index_that_is_no_file_is_an_error_and_never_waited_for",
+    );
+    let repo = repo(&sandbox);
+    let index = index_path(&sandbox, repo.path());
+    std::fs::remove_file(&index).unwrap();
+    sandbox.command("mkfifo").arg(&index).run().assert_success();
+    let (send, results) = std::sync::mpsc::channel();
+    let (git, root) = (engine(&sandbox), repo.path().to_path_buf());
+    std::thread::spawn(move || {
+        let mut sink = awman::data::message::RecordingMessageSink::new();
+        let results = [
+            git.uncommitted_files(&root).err(),
+            git.uncommitted_files_logged(&root, &mut sink).err(),
+            git.uncommitted_paths(&root, &["a".into()]).err(),
+            git.diff_summary(&root).err(),
+            git.command_result(&root, None).err(),
+            git.unpublished_work(&root).err(),
+            git.commit_all_logged(&root, "work", &mut sink).err(),
+        ];
+        let _ = send.send(results.map(|error| error.map(|error| error.to_string())));
+    });
+    let errors = results.recv_timeout(Duration::from_secs(30));
+    for (number, error) in errors.expect("it waits").into_iter().enumerate() {
+        let error = error.unwrap_or_else(|| panic!("{number} succeeded"));
+        assert!(error.contains("not a"), "{number}: {error}");
+    }
     sandbox.finish();
 }

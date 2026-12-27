@@ -9,8 +9,9 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+use super::file_list::nul_separated;
 use super::remote_push::{RemotePushGit, PRIVATE_PREFIX};
-use super::snapshot::{io, nul_separated, split_entry, write_entry, Reading, Submodules, Tracked};
+use super::snapshot::{io, split_entry, write_entry, Reading, Submodules, Tracked};
 use super::snapshot_record::copy_file;
 use super::transport::TransportGuard;
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};

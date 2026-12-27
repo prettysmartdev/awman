@@ -145,7 +145,8 @@ pub(super) fn remove(path: &Path) -> io::Result<()> {
 /// while it is held; the native publisher renames this handle over the
 /// destination (replacing the directory entry, never writing the old file).
 pub(super) struct Lock {
-    _parents: Vec<File>,
+    /// `.git` or the like and every directory above it, see [`pinned`].
+    parents: Vec<File>,
     destination: PathBuf,
     lock_path: PathBuf,
     file: Option<File>,
@@ -206,12 +207,22 @@ impl Lock {
             Err(e) => return Err(MetadataPublishError::io(&lock_path, e)),
         };
         Ok(Self {
-            _parents: parents,
+            parents,
             destination,
             lock_path,
             file: Some(file),
             committed: false,
         })
+    }
+
+    /// Close the directories. While they are open, Windows refuses a rename by
+    /// path into them, as it opens the target's directory for writing.
+    ///
+    /// The open lock file still keeps them in place: Windows doesn't rename a
+    /// directory with an open file below it, nor turn one that is not empty
+    /// into a junction. The publication renames the file by its handle.
+    pub(super) fn release_directories(&mut self) {
+        self.parents.clear();
     }
 
     pub(super) fn current(&self) -> io::Result<Option<Vec<u8>>> {
@@ -223,6 +234,22 @@ impl Lock {
         io::copy(input, file).map_err(|e| context("copy metadata bytes", &self.lock_path, e))?;
         file.sync_all()
             .map_err(|e| context("sync metadata", &self.lock_path, e))
+    }
+
+    /// Replace what was written so far.
+    pub(super) fn rewrite(
+        &mut self,
+        bytes: &[u8],
+        modified: std::time::SystemTime,
+    ) -> io::Result<()> {
+        use std::io::{Seek, Write};
+        let file = self.file.as_mut().expect("open lock");
+        file.rewind()
+            .and_then(|()| file.write_all(bytes))
+            .and_then(|()| file.set_len(bytes.len() as u64))
+            .and_then(|()| file.set_modified(modified))
+            .and_then(|()| file.sync_all())
+            .map_err(|e| context("replace metadata bytes", &self.lock_path, e))
     }
 
     pub(super) fn commit(mut self) -> Result<(), MetadataPublishError> {
@@ -243,6 +270,10 @@ impl Lock {
 
 impl Drop for Lock {
     fn drop(&mut self) {
+        // The name is removed by path, so hold the directories again, if they
+        // were released, before the file is closed.
+        let _parents =
+            (!self.committed && self.parents.is_empty()).then(|| parents(&self.destination, false));
         // Close the non-delete-sharing handle before removing its name.
         self.file.take();
         if !self.committed {

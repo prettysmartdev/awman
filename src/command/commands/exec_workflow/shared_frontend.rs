@@ -140,11 +140,12 @@ impl SharedWorkflowFrontend {
         lifecycle: &WorktreeLifecycle,
         failure: &MergeFailure,
         agent_ran: bool,
+        policy: FinalizePolicy,
     ) -> Result<(), CommandError> {
         let lifecycle = lifecycle.clone();
         let failure = failure.clone();
         self.blocking("merge completion", move |frontend| {
-            lifecycle.complete_merge_after_fix(frontend, &failure, agent_ran)
+            lifecycle.complete_merge_after_fix(frontend, &failure, agent_ran, policy)
         })
         .await
     }

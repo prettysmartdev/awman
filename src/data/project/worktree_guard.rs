@@ -71,6 +71,9 @@ pub enum WorktreeRetainReason {
     Resumed,
     Dirty,
     Committed,
+    /// It holds submodules or other repositories that awman does not look
+    /// into, so unsaved work in them cannot be ruled out.
+    NotChecked,
     Used,
     /// The run or container took ownership; postlaunch finalization applies.
     OwnershipTransferred,
