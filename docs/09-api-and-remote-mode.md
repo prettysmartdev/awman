@@ -1443,6 +1443,10 @@ What a snapshot holds:
 - Of a submodule, only its commit. If that commit was never pushed to the
   submodule's own repository, the snapshot is taken all the same, but another
   machine cannot fetch the submodule.
+- Each snapshot is pushed with all the uncommitted work of that moment, not
+  only what changed since the snapshot before. After a new 50 MB file, a
+  snapshot of one small further change sends those 50 MB again. Commit and
+  push large files to keep snapshots small.
 - If it would leave out anything else, it is refused with
   `snapshot_incomplete`, and `details` has the `path` and the `reason`:
   `sparse_checkout`, `submodule_changes` or `nested_repository`. A submodule
