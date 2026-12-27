@@ -1,0 +1,99 @@
+# Default agent images: write the release tag (ci/agent-images.toml).
+#
+# Dispatched by `make release` inside its `tag` phase, after the confirmation
+# and after the annotated Git tag exists. It writes `vX.Y.Z` on each image
+# package for the digest that the release sealed, and nothing else:
+#
+#   - The digests come from seal.json on the release's state branch, and that
+#     file must hash to the seal digest in the annotated Git tag. No digest
+#     is taken from an input.
+#   - A tag that already names the sealed digest is left alone. A tag that
+#     names another digest is refused: a release tag never moves.
+#   - Running it again is harmless, so the release command may repeat it. The
+#     command's own anonymous read of each tag is the proof, not this run.
+#
+# One job, with `packages: write` from its own token. No stored secret.
+name: Images tag
+run-name: images-tag ${{ inputs.version }} ${{ inputs.key }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version being released (vX.Y.Z)
+        type: string
+        required: true
+      commit:
+        description: Full release commit SHA; must be the dispatched ref's head
+        type: string
+        required: true
+      key:
+        description: Idempotency key of the release attempt (set by the command)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# One writer per version: the registry has no compare-and-swap for tags.
+concurrency:
+  group: images-tag-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RELEASE_VERSION: ${{ inputs.version }}
+  COMMIT: ${{ inputs.commit }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tag:
+    name: Tag ${{ inputs.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: The dispatched ref must be the release commit
+        run: |
+          [ "$GITHUB_SHA" = "$COMMIT" ] || { echo "dispatched at $GITHUB_SHA, not $COMMIT" >&2; exit 1; }
+          [[ "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "bad version or commit" >&2; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)
+        with:
+          toolchain: "1.94.0"
+      - name: The sealed digests, checked against the Git tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The checkout keeps no credentials; fetch the two refs with this job's read token.
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --force origin \
+            "refs/tags/$RELEASE_VERSION:refs/tags/$RELEASE_VERSION" \
+            "refs/heads/awman-release-state/$RELEASE_VERSION:refs/awman/release-state"
+          [ "$(git cat-file -t "refs/tags/$RELEASE_VERSION")" = tag ] || { echo "$RELEASE_VERSION is not an annotated tag" >&2; exit 1; }
+          [ "$(git rev-parse "refs/tags/$RELEASE_VERSION^{commit}")" = "$COMMIT" ] || { echo "the tag does not point at $COMMIT" >&2; exit 1; }
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ]
+          expected=$(git cat-file tag "refs/tags/$RELEASE_VERSION" | sed -n 's/^awman-release-seal: sha256:\([0-9a-f]\{64\}\)$/\1/p')
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || { echo "the tag names no seal" >&2; exit 1; }
+          seal="$RUNNER_TEMP/seal.json"
+          git cat-file blob refs/awman/release-state:seal.json > "$seal"
+          printf '%s  %s\n' "$expected" "$seal" | sha256sum --check --strict -
+          jq -e --arg v "$RELEASE_VERSION" --arg c "$COMMIT" \
+            '.version == $v and .commit == $c and (.images | length > 0) and all(.images[]; .pushed == true)' "$seal" >/dev/null \
+            || { echo "the seal is not for this release, or lists no pushed images" >&2; exit 1; }
+      - name: Write the release tag on each image, once
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          cargo run --locked --quiet -p xtask -- images tag-release --version "$RELEASE_VERSION" --seal "$RUNNER_TEMP/seal.json" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1200,6 +1200,21 @@ jobs = ["nightly"]
 commands = []
 timeout_minutes = 60
 
+[workflows.".github/workflows/images.yml"]
+jobs = ["plan", "base", "agent", "accept", "publish", "cleanup", "verdict"]
+commands = ["images plan", "images check", "images build", "test install-runner", "test run", "images assemble", "images nightly-decide", "images push", "images tag-nightly", "images cleanup"]
+timeout_minutes = 45
+
+[workflows.".github/workflows/images-tag.yml"]
+jobs = ["tag"]
+commands = ["images tag-release"]
+timeout_minutes = 20
+
+[workflows.".github/workflows/images-check.yml"]
+jobs = ["plan", "base", "agent", "accept"]
+commands = ["images plan", "images check", "images build", "test install-runner", "test run"]
+timeout_minutes = 45
+
 [workflows.".github/workflows/fixtures.yml"]
 jobs = ["build", "publish"]
 commands = ["fixtures build", "fixtures verify-build", "fixtures publish-plan"]

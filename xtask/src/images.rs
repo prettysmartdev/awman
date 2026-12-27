@@ -1,6 +1,7 @@
 //! `cargo xtask images`: awman's default agent images (issue #204).
 //!
-//!   check                                  the list, the templates and the base pin agree
+//!   check                                  the list, the templates, the base pin and the check workflow agree
+//!   render-check                           write images-check.yml from images.yml
 //!   plan                                   JSON for the image workflows
 //!   build --image N --out DIR [--base DIR] [--version V] [--commit C] [--created T]
 //!                                          build, test and export one image for this architecture
@@ -15,6 +16,7 @@
 //!
 //! Building never pushes. See `ci/agent-images.toml` for what is published.
 pub mod build;
+pub mod check_workflow;
 pub mod cleanup;
 pub mod list;
 pub mod oci;
@@ -45,7 +47,24 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
     let root = crate::gates::root();
     let list = list::load(&root)?;
     match cmd.as_str() {
+        "render-check" => {
+            let source = std::fs::read_to_string(root.join(check_workflow::SOURCE))?;
+            std::fs::write(
+                root.join(check_workflow::TARGET),
+                check_workflow::render(&source)?,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
         "check" => {
+            let source = std::fs::read_to_string(root.join(check_workflow::SOURCE))?;
+            let committed =
+                std::fs::read_to_string(root.join(check_workflow::TARGET)).unwrap_or_default();
+            anyhow::ensure!(
+                check_workflow::render(&source)? == committed,
+                "{} is not the build half of {}: run `cargo xtask images render-check`",
+                check_workflow::TARGET,
+                check_workflow::SOURCE
+            );
             for a in &list.agents {
                 match a.held_back() {
                     None => println!("published  awman-{}  ({})", a.name, a.licence),
@@ -197,6 +216,10 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
                 let name = entry["name"].as_str().context("image name")?;
                 let repository = entry["repository"].as_str().context("image repository")?;
                 let index = entry["index"].as_str().context("image index")?;
+                anyhow::ensure!(
+                    entry["pushed"].as_bool() == Some(true),
+                    "{name}: the seal does not say this image was pushed"
+                );
                 // Only this repository's own packages are ever tagged.
                 anyhow::ensure!(
                     known
