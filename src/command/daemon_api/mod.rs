@@ -13,6 +13,8 @@ pub mod squad;
 pub mod terminals;
 pub mod worker;
 // WI 0143: `/v1/worker/{servers,queue,leases}` over the Layer 2 pull worker.
+pub mod session_snapshots;
+pub mod snapshot_start;
 pub mod worker_pull;
 pub mod worker_snapshots;
 pub mod workflow_view;

@@ -109,7 +109,6 @@ pub(super) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn read_pinned(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    use std::io::Read;
     let mut file = match pinned(path) {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -118,9 +117,7 @@ fn read_pinned(path: &Path) -> io::Result<Option<Vec<u8>>> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("Git metadata is not a regular file"));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(Some(bytes))
+    super::read_bounded(&mut file).map(Some)
 }
 
 pub(super) fn remove(path: &Path) -> io::Result<()> {

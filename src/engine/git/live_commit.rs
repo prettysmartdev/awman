@@ -243,7 +243,6 @@ impl<'a> Checkout<'a> {
             command: Box::new(|guard| self.plumbing(&self.root, guard)),
             // The user's own files: a large checkout may take its time.
             listing_timeout: TIMEOUT,
-            accept: |_| Ok(()),
         }
     }
 

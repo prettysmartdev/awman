@@ -78,7 +78,7 @@ impl FileList<'_> {
         let stale = stale_entries(&tracked, &states, copied.modified);
         let sparse_attributes = sparse_attributes(&tracked, &states);
         let mut left_out = Vec::new();
-        let mut paths = self.list(tracked, &[], Content::Converted, &mut left_out, guard)?;
+        let mut paths = self.list(tracked, &mut left_out, guard)?;
         if let Some(only) = only {
             select(only, &mut paths, &mut left_out)?;
         }

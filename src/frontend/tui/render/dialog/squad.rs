@@ -4,7 +4,7 @@
 //! dialog variant, so the 1,700-line `match` in `render_dialog` is one call
 //! per arm.
 
-use super::super::squad::run_status_label;
+use super::super::squad::{build_heading, build_lines, run_status_label, task_build_lines};
 use super::super::*;
 use crate::command::commands::squad::commands::SquadConfirmDecision;
 use crate::data::prompt::Prompt;
@@ -141,7 +141,8 @@ pub(crate) fn render_squad_detail(
         TaskStatus::Active => "active",
         TaskStatus::Paused => "paused",
     };
-    let mut fields: Vec<Line> = vec![squad_field_line("Status", status)];
+    let mut fields = task_build_lines(c, content_width).unwrap_or_default();
+    fields.push(squad_field_line("Status", status));
     // The most recent run, live: `building`, then `running`, then its final
     // outcome. Absent for a task that has never run.
     if let Some(run_status) = c.last_run_status {
@@ -356,7 +357,23 @@ pub(crate) fn render_squad_history(
             body,
         );
     } else {
-        render_squad_run_history(&state.runs, state.selected, body, frame);
+        // Use the separator above the key hints for live progress. Keep the
+        // history columns (including the leader's reason) in place.
+        let mut table = body;
+        if let Some(run) = state.runs.iter().find(|run| is_building(run)) {
+            if body.height >= 3 {
+                table.height -= 1;
+                let mut line = build_heading(Some(run.started_at));
+                if let Some(image) = &run.building_image {
+                    line.push_span(format!(
+                        " · {}",
+                        crate::frontend::render_helpers::terminal_safe_line(image)
+                    ));
+                }
+                frame.render_widget(line, Rect::new(body.x, table.bottom(), body.width, 1));
+            }
+        }
+        render_squad_run_history(&state.runs, state.selected, table, frame);
     }
 
     let back = if state.from_detail {
@@ -382,6 +399,11 @@ pub(crate) fn render_squad_history(
     }
 }
 
+fn is_building(run: &crate::data::fs::task_store::Run) -> bool {
+    use crate::data::fs::task_store::{RunPhase, RunStatus};
+    run.status == RunStatus::Running && run.phase == Some(RunPhase::Building)
+}
+
 /// Render one run's detail over the history table (Enter on a row): its
 /// timestamps and status, then the full reason and error, word-wrapped and
 /// scrollable — the text the table can only show truncated.
@@ -397,6 +419,13 @@ fn render_squad_run_detail(state: &dialogs::SquadRunDetailState, area: Rect, fra
         .filter(|(label, _)| matches!(*label, "Started" | "Status" | "Finished"))
         .map(|(label, value)| squad_field_line(label, &value))
         .collect();
+    if is_building(run) {
+        lines.extend(build_lines(
+            Some(run.started_at),
+            run.building_image.as_deref(),
+            text_w as u16,
+        ));
+    }
     if !run.unmet_env.is_empty() {
         lines.push(squad_field_line("Unmet env", &run.unmet_env.join(", ")));
     }
@@ -430,7 +459,9 @@ fn render_squad_run_detail(state: &dialogs::SquadRunDetailState, area: Rect, fra
     }
 
     let dag_start = lines.len();
-    append_run_workflow_lines(&mut lines, &state.workflow);
+    if !is_building(run) {
+        append_run_workflow_lines(&mut lines, &state.workflow);
+    }
 
     // `+ 2`: a blank separator row and the key-hint row under the text.
     let max_height = area.height.saturating_sub(4).clamp(8, 40);

@@ -431,6 +431,11 @@ detail view to edit one. You can also enter `squad add --interview` or
 `squad edit <task> --interview` in an ordinary directory tab's command box.
 The command-line `--interview` still asks its questions in sequence.
 
+For a new task, **Task details** lists any missing required fields. Enter a
+name and description. The interval defaults to six hours. You can leave
+sections marked **[optional]** as they are. If **[confirm]** appears beside
+**Workspace**, open it to confirm the folder.
+
 Choose sections in any order and revisit them to change task details,
 workspace, leader and agent pool, overlays, or workflow prerequisites. For a
 new task, choose the default durable workspace or an existing custom folder or
@@ -681,7 +686,7 @@ brings that project's tabs back unchanged.
 
 ### Opening it
 
-- **Select the Squad entry.** The strip shows it as `S` when compact and `Squad`
+- **Select the Squad entry.** The strip shows it as `S` when compact and `squad`
   when expanded. Press **Ctrl-P** to expand the strip, move with the arrow keys
   and press **Enter**, or click the entry with the mouse. Repeated **Ctrl-P** cycles
   through your projects and skips Squad; select it deliberately with the arrows.
@@ -709,22 +714,24 @@ already has Squad enabled, no question is asked. Bare
 the command line.
 
 Starting `awman` while the daemon's Squad feature is already running connects to it quietly
-in the background — nothing is asked and no daemon is started. Any task that is
-already running appears as a tab in Squad straight away, with its current state and
-terminal history.
+in the background — nothing is asked and no daemon is started. Squad restores
+open task tabs with their current state and terminal history. Tasks still
+building images show their progress on the dashboard.
 
 ### The dashboard and task tabs
 
 Squad's tabs are:
 
-1. **The dashboard**, always first and labelled `squad`. It is permanent: it
-   cannot be closed. **Ctrl-C** on it shows `The Squad dashboard cannot be closed.` and
+1. **The dashboard** is always first. Its tab says `squad` on the border and
+   `dashboard` inside, even while you create or edit a task. It cannot be
+   closed. **Ctrl-C** on it shows `The Squad dashboard cannot be closed.` and
    opens the usual quit dialog (**Ctrl-C** again quits awman, **Esc** stays).
 2. **One tab per task run in progress**, labelled with the task's name, in the
    order the runs started.
 
-A task's tab opens by itself when its run starts, **in the background**: focus
-never moves to it, so a run starting never interrupts what you're doing. Open it
+A task's tab opens **in the background** when the leader starts. On a first
+run or after an image changes, check the dashboard for build progress while
+you wait for the tab. Focus stays where it was. Open the tab
 when you want to watch. It is an ordinary workflow tab — the same container
 windows, workflow overview, status log, yolo countdown, Workflow Control Board
 (**Ctrl-W**), dialogs, **Ctrl-M**/**Ctrl-O**/**Ctrl-S** slot cycling, scrolling and
@@ -878,11 +885,12 @@ the highlighted row. A task that has never run says so instead of showing an
 empty table. Like the detail modal, the history keeps refreshing from the daemon
 while it is open.
 
-While images are being built, the task card's outcome, task detail's last-run
-line, run-history row, and run-detail status show `building`. Once preparation
-finishes, the same run shows `running` until it ends. Reusing ready images does
-not show a building phase. A run that continues with a stale image has a `⚠`
-marker in the history; open its detail to read the image warning.
+During a build, look for **Building images** on the card, in task details,
+and in run history and its detail view. The image name changes as each build
+starts. The timer counts minutes and seconds since the run began, across all
+images. Once preparation finishes, the same run shows `running` until it ends.
+Reusing ready images skips the building phase. A run that continues with a
+stale image has a `⚠` marker in the history. Open its detail to read the warning.
 
 **Enter** opens the highlighted run's detail on top of the table: its start
 and finish times, outcome, any unmet `env()` names, and the full reason and
@@ -914,11 +922,9 @@ above are shortcuts over the same path, not a separate one.
 
 ### Card colours
 
-Each card's outline colour is the task's state, and the selected card is the
-one drawn with a **solid** outline and a `➡` before its name — every other
-card is drawn dashed. Colour and selection are independent: a selected card
-keeps its state colour, and a paused card is dashed or solid for the same
-reason any other card is.
+The **selected card** has a shaded background, a solid outline with a thick
+left edge and a `➡` before its name. All other cards have dashed outlines.
+The outline colour always shows the task's state, even when you select it.
 
 | Colour | Meaning |
 |--------|---------|

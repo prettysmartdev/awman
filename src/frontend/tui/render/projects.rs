@@ -206,7 +206,7 @@ pub(super) fn render_strip(app: &App, area: Rect, frame: &mut Frame) {
                 Rect::new(area.right() - 1, rect.y + u16::from(stride == 3), 1, 1),
             );
         }
-        let label = if selecting { "Squad" } else { "S" };
+        let label = if selecting { "squad" } else { "S" };
         let paragraph = Paragraph::new(label).centered().style(style);
         if stride == 3 && rect.width >= 3 {
             frame.render_widget(

@@ -1242,9 +1242,10 @@ that Git can't parse can make such a command fail.
 Commits of leftover files and workspace snapshots never run host Git in a
 nested repository. Git only lists paths and stores objects, from a copy of the
 index in a private Git directory. awman reads each file itself, through held
-directory descriptors and without following links (`engine::git::file_list`).
-For line endings and other in-tree conversion, Git reads private copies that
-awman wrote. Commands that compare or add work tree files (`add`, `status`,
+directory descriptors and without following links (`engine::git::file_list`
+for commits, `engine::git::snapshot` for snapshots). For line endings and other
+in-tree conversion in a commit, Git reads private copies that awman wrote; a
+snapshot keeps files byte for byte. Commands that compare or add work tree files (`add`, `status`,
 work tree `diff`, `commit`) must not be used there: they start Git inside a
 nested repository, with that repository's own configuration. What is left out
 is reported.
@@ -1258,8 +1259,10 @@ checkout's own Git directory. The path in a `.git` file is only compared as
 text; the directory is then opened from awman's own path. For every other
 layout (a Git directory elsewhere, links, `commondir`, reftable, malformed or
 oversized files) the entry of the index stays, and a warning gives the reason.
-The commit's object is not looked up, as in Git. Workspace snapshots always
-keep the entry of the index.
+The commit's object is not looked up, as in Git. A workspace snapshot keeps
+the entry of the index, and is refused if the submodule is not exactly at that
+commit or has changes. To tell, awman copies the submodule's Git data into a
+private directory of its own, without its configuration.
 
 Commits in a live checkout (the user's own, or a session worktree) and staging
 after a merge-fix agent follow the same rules (`engine::git::live_commit`).
@@ -1580,6 +1583,33 @@ When a remote API session is created with `push: true`, awman pushes the session
 - **No force:** awman never force-pushes. A rejected push fails the command with a `push` stage error and leaves local commits in the clone.
 - **Untrusted metadata:** agents can write the clone's `.git`, so absence of hooks immediately after clone provides no protection. Push-back imports only inert objects and refs into a private Git directory outside the mount, rejects symlinks/special files in imported metadata, disables hooks and fsmonitor explicitly, and never imports the clone's config, index, alternates, attributes, or signing/transport helpers. Work-tree staging/committing uses no system/global config, preventing configured filters from executing on agent files. Only identity values and the inert object format are preserved; transport uses a newly authored `origin` pinned to the session's persisted `repo_url`, with trusted host credentials. No agent-authored configuration is evaluated as host commands. Commit objects and the resulting index/ref are copied back without executing Git in the writable clone.
 - **Scope:** only `refs/heads/<session branch>` on `origin` is pushed, and only when the session was explicitly created with `push: true`. Explicit workflow `push_branch` steps execute in the container, accept branch names rather than force options/refspecs, and delimit positional arguments with `--`.
+
+### Workspace snapshots
+
+A snapshot is taken on the host, from a clone that an agent may be changing at
+that moment, and is then pushed where others can read it. So these rules hold:
+
+- **No program from the clone runs.** Git works in a private directory outside
+  the mount, with none of the clone's configuration, hooks, filters or
+  attributes. The same holds for every submodule.
+- **No file from outside the clone gets into a snapshot.** Git only lists paths.
+  awman opens each one itself, relative to the clone and without following a
+  link in any component, so a directory that is swapped for a link leads
+  nowhere. Git's alternates are never copied.
+- **No name from outside the clone gets into an error.** Git lists by path and
+  can follow such a link. awman confirms with the same reader that a path is the
+  clone's before it names it, and never passes on what Git prints while listing.
+- **Copying is bounded.** A private directory holds at most 10 GiB of the
+  clone's Git objects, also counting those linked from the one before it. All submodules together may cost 100 repositories, 1 GiB and
+  200,000 entries. A file is copied up to the size it had when it was opened,
+  and cancelling stops a copy.
+- **An unchanged file is skipped only where its times are reliable**: on ext4,
+  XFS and Btrfs under Linux. Everywhere else every file is read again.
+- **Clean-up removes only what the caller no longer needs**: never a snapshot of
+  a later owner, the one just taken, or one still on its way.
+
+Snapshots are for the local owner only. Anyone who can read the repository can
+read the ones stored there.
 
 ### Host Git configuration and session credentials
 

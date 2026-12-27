@@ -45,6 +45,9 @@ fn spawn_contained(
     }
 }
 
+/// In the error of a push that needs `--atomic` from a remote without it.
+pub(super) const NO_ATOMIC_PUSH: &str = "the remote has no atomic pushes";
+
 /// Reaping Git's leader does not wait for its killed helpers to exit. Keep
 /// cancellation inside the transport boundary until the whole group is quiet.
 #[cfg(target_os = "linux")]
@@ -376,6 +379,8 @@ impl HostGitTransport {
                 "remote branch not found"
             } else if text.contains("repository not found") {
                 "repository not found"
+            } else if text.contains("does not support --atomic") {
+                NO_ATOMIC_PUSH
             } else {
                 ""
             };

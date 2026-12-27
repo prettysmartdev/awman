@@ -230,6 +230,18 @@ fn read_source(source: &Path) -> Result<Vec<u8>, MetadataPublishError> {
         })
 }
 
+/// Far above what a real index needs. An agent can make a file of any size.
+pub const MAX_FILE_BYTES: u64 = 256 << 20;
+
+fn read_bounded(file: &mut std::fs::File) -> std::io::Result<Vec<u8>> {
+    if file.metadata()?.len() > MAX_FILE_BYTES {
+        return Err(std::io::Error::other("Git metadata file is too large"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn lock_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
     let mut lock = name.to_os_string();
     lock.push(".lock");
@@ -313,9 +325,7 @@ mod platform {
         if !file.metadata()?.is_file() {
             return Err(std::io::Error::other("Git metadata is not a regular file"));
         }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        Ok(Some(bytes))
+        super::read_bounded(&mut file).map(Some)
     }
 
     pub(super) fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {

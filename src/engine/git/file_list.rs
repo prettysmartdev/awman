@@ -7,10 +7,13 @@
 //! handles objects. awman reads the files, without following links, and host
 //! Git never runs in a nested repository.
 //!
-//! Workspace snapshots and commits of leftover files build a new index with
-//! [`FileList::build_index`]. Commits in a user's own checkout or a session
+//! Commits of leftover files build a new index with [`FileList::build_index`].
+//! Commits in a user's own checkout or a session
 //! worktree change a copy of the index with [`FileList::update_index`]. No
 //! private Git directory is needed: [`FileList`] says where everything is.
+//!
+//! Workspace snapshots have a reader of their own, in the `snapshot` module: it
+//! keeps files byte for byte, and fails where a commit leaves something out.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -21,7 +24,7 @@ use std::time::Duration;
 
 use super::nested_head::nested_head;
 use super::transport::{StdinWriter, TransportGuard};
-use crate::data::fs::git_metadata::MetadataSnapshot;
+use crate::data::fs::git_metadata::{MetadataSnapshot, MAX_FILE_BYTES};
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::engine::error::EngineError;
 
@@ -32,9 +35,6 @@ type Result<T> = std::result::Result<T, EngineError>;
 
 /// Makes a Git command, without its subcommand.
 pub(super) type StartGit<'a> = Box<dyn Fn(&TransportGuard) -> Result<Command> + 'a>;
-
-/// A limit on the size, far above what a real index needs.
-const MAX_INDEX_BYTES: u64 = 256 << 20;
 
 const ATTRIBUTES: &[u8] = b".gitattributes";
 
@@ -54,10 +54,9 @@ pub(super) struct LeftOut {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LeftOutKind {
-    /// A checked-out submodule. A commit gets what is checked out in it, a
-    /// snapshot what the agent's index has. Nobody looked for other work
-    /// inside. `unread` says why its commit is not known: then the index's
-    /// stays.
+    /// A checked-out submodule. A commit gets what is checked out in it.
+    /// Nobody looked for other work inside. `unread` says why its commit is
+    /// not known: then the index's stays.
     Submodule { unread: Option<&'static str> },
     /// A submodule in a merge conflict. Without a readable commit, the index
     /// gets the one that this side has for it; without that, the other side's.
@@ -73,17 +72,6 @@ pub(super) enum LeftOutKind {
     FilesWithoutSubmodule,
     /// A change outside the area of a sparse checkout.
     OutsideSparse,
-}
-
-/// How a file's bytes become a blob.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Content {
-    /// Byte for byte.
-    Raw,
-    /// As `git add` does it: line endings, encoding and keywords follow the
-    /// `.gitattributes` files. A file whose bytes equal its blob in the
-    /// agent's index is unchanged, whatever the attributes say.
-    Converted,
 }
 
 /// One work tree, and where its new index is built.
@@ -105,8 +93,6 @@ pub(super) struct FileList<'a> {
     /// Listing the work tree may take this long, but never longer than the
     /// guard allows.
     pub listing_timeout: Duration,
-    /// An error here stops the build; otherwise the item is in its result.
-    pub accept: fn(&LeftOut) -> Result<()>,
 }
 
 /// What the agent's index has for a path.
@@ -181,18 +167,13 @@ impl FileList<'_> {
     /// Make [`Self::index`] hold the work tree as it is now: every tracked and
     /// untracked file that Git doesn't ignore. Return what could not go in.
     ///
-    /// `placed` are paths, relative to the root, that stay as `HEAD` has them.
-    pub fn build_index(
-        &self,
-        placed: &[String],
-        content: Content,
-        guard: &TransportGuard,
-    ) -> Result<Vec<LeftOut>> {
+    /// Bytes become a blob as `git add` does it: line endings, encoding and
+    /// keywords follow the `.gitattributes` files. A file whose bytes equal its
+    /// blob in the agent's index is unchanged, whatever the attributes say.
+    pub fn build_index(&self, guard: &TransportGuard) -> Result<Vec<LeftOut>> {
         // A command may be running, so one badly timed change is no surprise.
-        match self.build_index_once(placed, content, guard) {
-            Err(EngineError::WorkspaceChanged { .. }) => {
-                self.build_index_once(placed, content, guard)
-            }
+        match self.build_index_once(guard) {
+            Err(EngineError::WorkspaceChanged { .. }) => self.build_index_once(guard),
             result => result,
         }
     }
@@ -228,45 +209,32 @@ impl FileList<'_> {
         Ok(Some(commit))
     }
 
-    fn build_index_once(
-        &self,
-        placed: &[String],
-        content: Content,
-        guard: &TransportGuard,
-    ) -> Result<Vec<LeftOut>> {
+    fn build_index_once(&self, guard: &TransportGuard) -> Result<Vec<LeftOut>> {
         let mut left_out = Vec::new();
         self.copy_index(guard)?;
         let tracked = self.tracked(guard)?;
-        let paths = self.list(tracked, placed, content, &mut left_out, guard)?;
+        let paths = self.list(tracked, &mut left_out, guard)?;
         self.remove_index()?;
-        let entries = self.store_files(&paths, content, &mut left_out, guard)?;
+        let entries = self.store_files(&paths, &mut left_out, guard)?;
         let mut input = Vec::new();
         for entry in &entries {
             write_entry(&mut input, &entry.value, entry.path);
         }
-        if !placed.is_empty() {
-            let mut args = vec!["--literal-pathspecs", "ls-tree", "-r", "-z", "HEAD", "--"];
-            args.extend(placed.iter().map(String::as_str));
-            input.extend_from_slice(&self.git(&args, None, guard)?);
-        }
         self.write_index(&input, guard)?;
-        if content == Content::Converted {
-            let changed: Vec<_> = entries
-                .iter()
-                .filter(|entry| {
-                    let unchanged = |known: &Known| known.stage == 0 && known.value == entry.value;
-                    entry.value.starts_with("100")
-                        && !paths[entry.path].as_ref().is_some_and(unchanged)
-                })
-                .collect();
-            if !changed.is_empty() {
-                let converted = self.convert(&changed, &paths, &HashMap::new(), guard)?;
-                self.git(
-                    &["update-index", "-z", "--index-info"],
-                    Some(&converted),
-                    guard,
-                )?;
-            }
+        let changed: Vec<_> = entries
+            .iter()
+            .filter(|entry| {
+                let unchanged = |known: &Known| known.stage == 0 && known.value == entry.value;
+                entry.value.starts_with("100") && !paths[entry.path].as_ref().is_some_and(unchanged)
+            })
+            .collect();
+        if !changed.is_empty() {
+            let converted = self.convert(&changed, &paths, &HashMap::new(), guard)?;
+            self.git(
+                &["update-index", "-z", "--index-info"],
+                Some(&converted),
+                guard,
+            )?;
         }
         Ok(left_out)
     }
@@ -323,8 +291,6 @@ impl FileList<'_> {
     fn list(
         &self,
         tracked: Tracked,
-        placed: &[String],
-        content: Content,
         left_out: &mut Vec<LeftOut>,
         guard: &TransportGuard,
     ) -> Result<BTreeMap<Vec<u8>, Option<Known>>> {
@@ -338,12 +304,10 @@ impl FileList<'_> {
             // Git names a repository inside the work tree as one directory.
             // Its files can't be in the index, and must not be missing silently.
             if path.ends_with(b"/") {
-                let item = LeftOut {
+                left_out.push(LeftOut {
                     path: path.to_vec(),
                     kind: LeftOutKind::NestedRepository,
-                };
-                (self.accept)(&item)?;
-                left_out.push(item);
+                });
             } else {
                 paths.insert(path.to_vec(), None);
             }
@@ -351,18 +315,11 @@ impl FileList<'_> {
         for (path, known) in tracked {
             // In a conflict, a commit goes on from this side, not from theirs.
             let ours = |known: &Option<Known>| known.as_ref().is_some_and(|k| k.stage == 2);
-            let is_theirs = known.stage == 3 && content == Content::Converted;
-            if is_theirs && paths.get(&path).is_some_and(ours) {
+            if known.stage == 3 && paths.get(&path).is_some_and(ours) {
                 continue;
             }
             paths.insert(path, Some(known));
         }
-        paths.retain(|path, _| {
-            !placed.iter().any(|placed| {
-                path.strip_prefix(placed.as_bytes())
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
-            })
-        });
         Ok(paths)
     }
 
@@ -387,7 +344,7 @@ impl FileList<'_> {
                     let metadata = file.metadata().map_err(io)?;
                     modified = modified.or(metadata.modified().ok());
                     let length = metadata.len();
-                    if length > MAX_INDEX_BYTES {
+                    if length > MAX_FILE_BYTES {
                         return Err(EngineError::Git(format!(
                             "workspace files: the Git index file {name} is too large"
                         )));
@@ -433,12 +390,10 @@ impl FileList<'_> {
     fn store_files<'p>(
         &self,
         paths: &'p BTreeMap<Vec<u8>, Option<Known>>,
-        content: Content,
         left_out: &mut Vec<LeftOut>,
         guard: &TransportGuard,
     ) -> Result<Vec<Entry<'p>>> {
         let root = WorkTree::open(self.work_tree).map_err(io)?;
-        let accept = self.accept;
         let places = (self.work_tree, self.agent_index_dir);
         let mut entries: Vec<Entry> = Vec::new();
         let mut stored: Vec<(&str, &[u8])> = Vec::new();
@@ -476,22 +431,12 @@ impl FileList<'_> {
                         let mut kind = left_out_kind(&root, &relative, known.as_ref(), empty)
                             .map_err(named)?;
                         if let Some(known) = known.as_ref().filter(|_| has_mode("160000")) {
-                            let value = match content {
-                                Content::Raw => known.value.clone(),
-                                Content::Converted => {
-                                    submodule_entry(places, &root, &relative, known, &mut kind)
-                                }
-                            };
+                            let value = submodule_entry(places, &root, &relative, known, &mut kind);
                             entries.push(Entry { value, path });
                         }
                         if let Some(kind) = kind {
                             let path = path.clone();
-                            let item = LeftOut { path, kind };
-                            if let Err(error) = accept(&item) {
-                                failure = Some(error);
-                                return Err(std::io::Error::other("not accepted"));
-                            }
-                            left_out.push(item);
+                            left_out.push(LeftOut { path, kind });
                         }
                         continue;
                     }

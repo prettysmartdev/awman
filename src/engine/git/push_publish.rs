@@ -40,6 +40,7 @@ use crate::data::execution_event::EventPayload;
 use crate::data::fs::api_db::{failure_codes, failure_stages};
 use crate::data::git_transport::{GitTransportOp, SafeRemote};
 use crate::data::message::{RecordingMessageSink, UserMessage};
+use crate::data::workspace_snapshot::SnapshotId;
 use crate::engine::error::EngineError;
 
 /// One scheduled retry. Carries no Git output and no reason text.
@@ -203,6 +204,7 @@ pub struct PushPublisher {
     branch: String,
     policy: PushRetryPolicy,
     publish: bool,
+    noted: Option<SnapshotId>,
 }
 
 /// Run `f` on a blocking thread and forward its messages to `observer`.
@@ -239,7 +241,15 @@ impl PushPublisher {
             branch: branch.into(),
             policy,
             publish: true,
+            noted: None,
         }
+    }
+
+    /// Create the ref that notes this push together with the branch. A push
+    /// that finds the branch there already creates nothing.
+    pub fn noted(mut self, id: SnapshotId) -> Self {
+        self.noted = Some(id);
+        self
     }
 
     /// Only run the (retried) head check: never push. A remote branch that
@@ -378,6 +388,7 @@ impl PushPublisher {
             let operation_guard = guard.clone();
             let branch = self.branch.clone();
             let publish = self.publish;
+            let noted = self.noted.clone();
             let result: Attempt = blocking(&self.git, observer, move |git, sink| {
                 let head = git
                     .head_guarded(&operation_guard)
@@ -393,8 +404,13 @@ impl PushPublisher {
                         remote_sha: published,
                     });
                 }
-                git.push_head(&branch, sink, &operation_guard)
-                    .map_err(|e| (GitTransportOp::Push, e))?;
+                let pushed = match &noted {
+                    None => git.push_head(&branch, sink, &operation_guard).map(|()| true),
+                    Some(id) => git.push_head_noted(&branch, id, sink, &operation_guard),
+                };
+                if !pushed.map_err(|e| (GitTransportOp::Push, e))? {
+                    tracing::warn!(%branch, "The remote refused the ref that notes awman's push; only the branch was pushed");
+                }
                 Ok(PushOutcome::Pushed {
                     sha: head,
                     attempts: attempt,

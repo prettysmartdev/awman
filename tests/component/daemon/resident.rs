@@ -283,6 +283,7 @@ async fn concurrent_dashboard_edits_require_the_revision_the_user_read() {
         trigger_requested_at: None,
         last_run_status: None,
         last_run_phase: None,
+        building_image: None,
         unmet_env: vec![],
         prerequisites: None,
     };

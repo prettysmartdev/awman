@@ -158,7 +158,8 @@ and rebuilds stale project and agent images during session setup and before a co
 [Keeping images fresh](11-runtimes.md#keeping-images-fresh-docker-and-apple-containers)).
 It is absent on imported-image runtimes such as `builtin`.
 
-`snapshots` tells how [workspace snapshots](#workspace-snapshots)
+The `workspace_snapshots` capability means that a session can take and start
+from [workspace snapshots](#workspace-snapshots). `snapshots` tells how they
 are stored: `method` is the one that new snapshots use, and `readable` lists
 the methods whose snapshot IDs this awman can use.
 
@@ -800,6 +801,8 @@ This is the complete route table. Request and response details for the worker pu
 | `PUT` | `/v1/contexts/{key}/files/{*path}` | core | feature | Create or replace one keyed context file |
 | `DELETE` | `/v1/contexts/{key}/files/{*path}` | core | feature | Delete one keyed context file (`204`) |
 | `POST` | `/v1/worker/runs` | worker | feature | Create a session and run a command in one request |
+| `POST` | `/v1/worker/sessions/{id}/snapshots` | worker | owner/local | Take a snapshot of the session's workspace |
+| `GET` | `/v1/worker/sessions/{id}/snapshots/{snapshot}` | worker | owner/local | State of a snapshot; `wait_ms` waits for the final one |
 | `POST` | `/v1/worker/snapshots/release` | worker | owner/local | Remove workspace snapshots that are no longer needed |
 | `GET` | `/v1/worker/servers` | worker | owner/local | List configured work server status |
 | `GET` | `/v1/worker/servers/{name}` | worker | owner/local | Read one configured work server status |
@@ -1060,6 +1063,7 @@ Setup (cloning, for a remote session, then the same checks and image preparation
 | `branch` | The session branch. If it exists on `origin`, the session continues it; otherwise it is created. |
 | `base_ref` | Branch, tag or commit the new session branch is created from. Defaults to `origin`'s default branch. If `branch` already exists on `origin`, setup fails (omit `base_ref` to continue it). |
 | `merge_refs` | Branch names on `origin`, merged into the session branch in order before the session becomes `ready`. |
+| `snapshots` | Lets the local owner take [workspace snapshots](#workspace-snapshots) of the session, or start it from one. Does not require `branch`. |
 | `push` | When `true`, the session branch is committed and pushed to `origin` after each successful `exec` workflow or prompt command. Default `false`. |
 
 **Repo context key** — a session body of either type can carry an optional `context_key`, such as `"context_key": "team-notes"`. The session's repo context then lives in the [keyed directory](#context-api) for that key instead of the one inferred from the repository's `origin`, so sessions on different clones or remotes can share notes. The key must match `^[a-z0-9][a-z0-9._-]{0,127}$`; an invalid key returns HTTP 400 `invalid_argument_value` and creates no session. The key is echoed in the session's create and detail responses and survives a daemon restart. A `context_key` selects the directory only: the agent sees it when the command's overlays include `context(repo)` (see [Keyed repo context](08-overlays.md#keyed-repo-context)).
@@ -1346,7 +1350,141 @@ clone or fetch does not get these refs, and they are neither branches nor tags.
 refs, with every file in them, including untracked files that Git does not
 ignore.
 
-This version of the API can remove snapshots, but has no route that takes one.
+#### Create a session with snapshots
+
+Snapshots need a [remote session](#create-a-session) that was created with
+`snapshots`:
+
+```sh
+awman daemon api --raw POST /v1/worker/sessions --json \
+  --data '{"session_type": "remote", "repo_url": "https://github.com/org/repo.git", "branch": "work/42", "push": true, "snapshots": {"key": "thread-42", "from": "git-refs.1.…"}}'
+```
+
+| Field | Meaning |
+|-------|---------|
+| `key` | Required, 1 to 200 characters. The line of work that the snapshots belong to. Use one key for one line of work in a repository, also when it moves to another machine. |
+| `from` | Optional. Start from this snapshot instead of the branch alone. Not together with `base_ref` or `merge_refs`. |
+
+A session that starts from a snapshot has the same files as the one that took
+it, before any agent runs. `HEAD` is the commit that the agent was on, and what
+was not committed is there as uncommitted changes. What was staged is a change
+too, but no longer staged. If `from` cannot be used, setup fails with
+`snapshot_not_found` in `setup_error` and never starts from something else.
+`from` can belong to another key. That snapshot is then only read, and the new
+session has a line of work of its own.
+
+If the session's branch has moved on since the snapshot, it matters who pushed:
+
+- **awman pushed later work of the same key.** The session starts from that work
+  and merges nothing, because the push already has what was changed or deleted
+  since the snapshot. This also holds if the later command had nothing to push,
+  or if the branch is not on the remote.
+- **Only somebody else pushed.** The session starts on the newest commit of the
+  branch, with the snapshot's changes on top, not committed. If they are in
+  conflict, or the daemon's Git is older than 2.38, the session starts with
+  exactly the snapshot, and the daemon's log says why.
+
+#### Take a snapshot
+
+```sh
+awman daemon api --raw POST /v1/worker/sessions/<session-id>/snapshots --json \
+  --data '{"lease_epoch": 12, "stored": "git-refs.1.…"}'
+```
+
+| Field | Meaning |
+|-------|---------|
+| `lease_epoch` | Required, a whole number from 0 to 9007199254740991. The caller's epoch for the key. A session refuses one that is lower than any it has seen. |
+| `wait` | `true` (the default) answers when the state is final. `false` answers as soon as the files are saved on this machine. |
+| `stored` | Optional. The newest snapshot of this key that you have safely noted. awman removes the older ones in the background. |
+| `git_auth` | Optional credentials for this request only, in the [same form as for a session](#create-a-session). Needed after a daemon restart if the session was created with `git_auth`. |
+
+The answer is HTTP 200 with a final state, or 202 while it is `pending`:
+
+```json
+{ "id": "git-refs.1.…", "state": "stored", "changed": true, "failure": null }
+```
+
+| `state` | Meaning |
+|---------|---------|
+| `pending` | The files are saved on this machine only. **Do not rely on the ID yet:** it is lost if the machine or the daemon stops. |
+| `stored` | The snapshot is in the repository, and its ID works on any machine. |
+| `failed` | Final. The ID is of no use, and `failure` has a `code` and a `message`. |
+
+`changed` is `false` if neither the files nor the agent's commit changed since
+the last snapshot. The answer then has that one's ID and its state now. After
+awman has pushed the work of a command, the next snapshot is always a new one.
+
+Ask for the state of one that was `pending`, for at most `wait_ms` milliseconds
+(0 to 30000, default 0):
+
+```sh
+awman daemon api --raw GET '/v1/worker/sessions/<session-id>/snapshots/<id>?wait_ms=10000'
+```
+
+It answers with the same object, without `changed`. `failure.code` is one of:
+
+| `failure.code` | Meaning |
+|----------------|---------|
+| `push_failed` | The remote refused the snapshot |
+| `push_unreachable` | The remote was not reached, also after the retries |
+| `git_auth_failed` | The Git credentials were refused |
+| `lease_lost` | A higher `lease_epoch` came before it was stored |
+| `session_closed` | The session was closed before it was stored |
+| `daemon_restarted` | The daemon stopped before it was stored |
+
+After a failure, take another snapshot. It gets an ID of its own, also if
+nothing changed.
+
+What a snapshot holds:
+
+- Every tracked and untracked file that Git does not ignore. Ignored files are
+  left out, and so are files that awman itself placed in the clone.
+- You can take one while a command runs. It changes nothing that the agent can
+  see: not `HEAD`, not the index, not the branch. A process that is writing at
+  that moment can be caught halfway through a file.
+- Of a submodule, only its commit. If that commit was never pushed to the
+  submodule's own repository, the snapshot is taken all the same, but another
+  machine cannot fetch the submodule.
+- Each snapshot is pushed with all the uncommitted work of that moment, not
+  only what changed since the snapshot before. After a new 50 MB file, a
+  snapshot of one small further change sends those 50 MB again. Commit and
+  push large files to keep snapshots small.
+- If it would leave out anything else, it is refused with
+  `snapshot_incomplete`, and `details` has the `path` and the `reason`:
+  `sparse_checkout`, `submodule_changes` or `nested_repository`. A submodule
+  that is too large to check counts as `submodule_changes`.
+
+Each session takes one snapshot at a time and stores them in order. Storing one
+is a push to the repository. If `stored` names a newer snapshot than before, the
+clean-up is a second push, when there is anything to remove. So a caller that
+sends `stored` each time makes two pushes for each snapshot. GitHub recommends
+at most 6 pushes a minute for one repository, which is about three such
+snapshots a minute for all sessions together, and it refuses files over 100 MB.
+Closing a session removes no stored snapshot.
+
+A snapshot fails if the clone has more than 10 GiB of Git objects.
+
+With `push: true`, awman also creates such a ref for the commit that it pushes
+after a command, so that it knows its own work later. The ref goes in the same
+push as the branch, and removing the one before it is a push of its own. If
+there is nothing to push but the ref, awman tries that once. A failure is only
+logged, and the command succeeds all the same. awman keeps the last one of the
+key and removes it together with the snapshots; `removed` counts it too.
+
+| `code` | HTTP status | Meaning |
+|--------|-------------|---------|
+| `snapshot_invalid` | 400 | An ID that awman cannot read, a `stored` of another key or with the highest number an ID can have, or a `key` or `lease_epoch` out of range |
+| `snapshot_not_found` | 404 | The session does not know the ID, or awman has removed the snapshot |
+| `snapshots_not_enabled` | 409 | The session was created without `snapshots` |
+| `lease_lost` | 409 | `lease_epoch` is lower than one that the session has seen, or than the one in a `from` with the same key |
+| `snapshot_incomplete` | 409 | The snapshot would leave out files, see above. Nothing is taken |
+| `snapshot_empty_repository` | 409 | The repository has no commit yet |
+| `snapshot_workspace_changed` | 409 | Files changed while awman read them, twice in a row. Try again |
+| `snapshot_pending` | 409 | `stored` names a snapshot that is `pending` or `failed`. Nothing is taken or removed |
+| `snapshot_method_unavailable` | 409 | This awman does not have the method that made the ID |
+| `credentials_lost` | 409 | The session's Git credentials were lost in a restart. Send `git_auth` |
+| `feature_disabled` | 503 | Worker push is disabled, or the worker is draining |
+| `feature_degraded` | 503 | The worker is recovering from a crash. Try again later |
 
 #### Release snapshots
 
@@ -1381,16 +1519,16 @@ and nothing is gone, the answer is `push_failed` instead.
 Do not create refs of your own whose names begin with the full name of a
 snapshot's ref, such as `<ref>x`, or branches and tags with that full name. If
 awman sees one, it keeps the snapshot and counts it as failed. One such as
-`<ref>x` that is created during the clean-up can be deleted with the snapshot. awman never makes such names itself, and branches and tags
-are never deleted.
+`<ref>x` that is created during the clean-up can be deleted with the snapshot.
+awman never makes such names itself, and branches and tags are never deleted.
 
 awman deletes at most 150 refs in one push. Some hosts recommend a limit on the
 pushes to one repository, such as 6 a minute on GitHub, so release snapshots as
 you go instead of collecting thousands of them.
 
 The route follows the same switch as creating a session: while worker push is
-disabled, or the worker is draining or recovering, it is refused with the same
-`503` answer. A release takes at most two minutes, and ends early when the
+disabled or the worker is draining, it is refused with `503 feature_disabled`,
+and while the worker is recovering with `503 feature_degraded`. A release takes at most two minutes, and ends early when the
 client disconnects or the daemon stops. Some of the snapshots may then already
 be gone, so repeat the request.
 
@@ -1401,6 +1539,7 @@ If the request fails before the remote is changed, nothing is removed:
 | `snapshot_invalid` | 400 | `keep` is not a snapshot ID or belongs to another key, or `key` or `lease_epoch` is out of range |
 | `snapshot_method_unavailable` | 409 | This awman does not have the method that made `keep`; `details.method` names it |
 | `snapshot_not_found` | 404 | `keep` is not stored in this repository |
+| `snapshot_pending` | 409 | `keep` is `pending` or `failed` in a session of this daemon |
 | `worker_busy` | 409 | Four releases are already running; try again later |
 | `git_auth_failed` | 422 | The Git credentials were refused or unavailable |
 | `push_unreachable` | 502 | The remote could not be reached or did not answer in time. The removal may still have happened if the connection was lost during it, so repeat the request |

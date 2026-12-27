@@ -39,6 +39,18 @@ fn text(
 }
 
 impl GitEngine {
+    /// The files that Git neither tracks nor ignores. As in a snapshot, the
+    /// ignore file of the host's user doesn't count.
+    pub fn untracked_files(&self, root: &Path) -> Result<Vec<String>, EngineError> {
+        let no_global = ["-c", "core.excludesFile=/dev/null"];
+        let list = ["ls-files", "--others", "--exclude-standard", "-z"];
+        let args = [&no_global[..], &list].concat();
+        let listed = read(&PrivateIndex::open(self.env(), root)?, &args)?;
+        Ok(nul_separated(&listed)
+            .filter_map(|name| String::from_utf8(name.to_vec()).ok())
+            .collect())
+    }
+
     /// HEAD before dispatch. None also covers a non-git session or an unborn HEAD.
     pub fn command_base_sha(&self, root: &Path) -> Option<String> {
         self.try_command_base_sha(root).ok().flatten()

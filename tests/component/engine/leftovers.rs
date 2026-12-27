@@ -534,6 +534,7 @@ fn a_snapshot_in_the_same_directory_does_not_switch_conversion_off() {
     git.take_snapshot(
         &SnapshotKey::new("key"),
         1,
+        1,
         None,
         &[],
         &TransportGuard::new(Default::default()),
