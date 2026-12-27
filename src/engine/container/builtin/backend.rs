@@ -518,6 +518,11 @@ impl ContainerBackend for BuiltinBackend {
             .any(|sandbox| sandbox.labels.get("awman.project") == Some(&project)))
     }
 
+    /// The host-side network stack connects a guest's flow to the host alias
+    /// to the host's own loopback.
+    fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError> {
+        Ok(Some(std::net::Ipv4Addr::LOCALHOST.into()))
+    }
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
         use std::os::unix::fs::MetadataExt;
         let root = self

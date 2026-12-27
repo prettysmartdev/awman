@@ -43,6 +43,8 @@ pub(super) trait ContainerBackend: Send + Sync {
         project_id: crate::data::project::ProjectId,
     ) -> Result<bool, EngineError>;
     fn project_runtime_endpoint(&self) -> Result<String, EngineError>;
+    /// See `AgentRuntimeEngine::host_access_address`.
+    fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError>;
     fn inspect_image(
         &self,
         tag: &str,

@@ -7,6 +7,7 @@
 //! run names none) and removes what it created, even when it fails.
 
 pub mod engine;
+mod host_access;
 mod project;
 mod protected_git;
 mod recovery;
@@ -227,6 +228,7 @@ fn an_overlay_is_mounted_read_only_at_the_requested_path() {
     let workdir = engine.sandbox.work();
     let container = runtime
         .launch_background(&BackgroundLaunchRequest {
+            host_access: false,
             private_git: None,
             labels: &[("awman.test.owner".into(), cleanup.owner_token().into())],
             secret_env: &[],
@@ -293,6 +295,7 @@ fn secret_values_with_equals_and_newline_arrive_byte_for_byte() {
     let workdir = engine.sandbox.work();
     let container = runtime
         .launch_background(&BackgroundLaunchRequest {
+            host_access: false,
             private_git: None,
             labels: &[("awman.test.owner".into(), cleanup.owner_token().into())],
             secret_env: &secrets,
@@ -434,6 +437,7 @@ fn teardown_git_uses_the_private_credential_cache_only_for_the_session_host() {
     cleanup.container(&name);
     let container = runtime
         .launch_background(&BackgroundLaunchRequest {
+            host_access: false,
             private_git: None,
             labels: &[("awman.test.owner".into(), cleanup.owner_token().into())],
             secret_env: &[],
@@ -531,6 +535,7 @@ fn failed_background_creation_is_cleaned_without_a_returned_id() {
         let env = HashMap::new();
         let result = ContainerRuntime::docker_in(engine.snapshot()).launch_background(
             &BackgroundLaunchRequest {
+                host_access: false,
                 private_git: None,
                 labels: &labels,
                 secret_env: &[],

@@ -313,6 +313,11 @@ impl ContainerBackend for AppleBackend {
         let rows = self.list_all_rows()?;
         Ok(apple_listing_has_project(&rows, &project_id.to_string()))
     }
+    /// Apple's CLI has no option that adds a host entry to one container, so
+    /// `host.awman.internal` does not resolve there.
+    fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError> {
+        Ok(None)
+    }
     /// The container store's app root: crash recovery accepts runtime
     /// absence only from the same store that recorded the launch.
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
@@ -373,6 +378,8 @@ impl ContainerBackend for AppleBackend {
         self.capabilities()
             .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         options.tmpfs_bare_paths = true;
+        // `container run` has no option for a host entry.
+        options.host_access = false;
         if options.host_env.is_none() {
             options.host_env = self.env.clone();
         }
@@ -686,6 +693,8 @@ impl ContainerBackend for AppleBackend {
         self.capabilities()
             .require_workspace_exclusions(&options.workspace_exclusions, self.name())?;
         options.tmpfs_bare_paths = true;
+        // `container run` has no option for a host entry.
+        options.host_access = false;
         if options.host_env.is_none() {
             options.host_env = self.env.clone();
         }

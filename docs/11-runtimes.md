@@ -459,11 +459,11 @@ Every session VM gets its own network stack running in the host-side worker proc
       "network": {
         "mode": "allowlist",
         "allow": ["api.anthropic.com", "*.github.com"],
-        "hostPorts": [8765],
         "nameservers": ["1.1.1.1", "[2606:4700::1111]:53"],
         "trustHostCas": false
       }
-  } }
+  } },
+  "network": { "hostPorts": [8765] }
 }
 ```
 
@@ -477,7 +477,7 @@ In every mode: inbound connections are refused (awman never publishes a guest po
 
 **DNS and HTTPS.** The host-side stack intercepts DNS. For HTTPS authorized by a hostname rule, the visible TLS ClientHello server name (SNI) must be allowed and that exact name must have a DNS binding to the destination IP. An allowed sibling name or a shared IP alone does not authorize the connection. Missing or unlisted visible SNI is refused. The connection remains encrypted end to end: awman cannot inspect encrypted HTTP `Host`/`:authority`, domain fronting behind an allowed server, or the hidden inner name of Encrypted ClientHello (ECH). An allowed ECH outer name proves only that outer name. Use services you trust within this boundary; it is not a guarantee about every logical destination carried inside an allowed encrypted connection. A DNS answer does not authorize UDP/QUIC. Upstream resolvers default to the host's own resolver configuration, or set `nameservers` (global only; IP or `IP:PORT`, never a host name, so resolving a resolver never depends on one).
 
-**Host-local services**, such as an MCP server listening on your host's own loopback address, are reached through `hostPorts`, not through the guest's own `127.0.0.1` — inside the VM, `127.0.0.1` / `::1` / `localhost` is always the guest's own loopback, never the host's. List the TCP port in `hostPorts`; the guest then dials `host.builtin.internal:<port>` and the host-side stack connects that to the host's own loopback on the same port. Every other host port stays refused (including port `53`, which is reserved for guest DNS).
+**Host-local services**, such as an MCP server listening on your host's own loopback address, are reached through [`network.hostPorts`](#services-on-the-host), not through the guest's own `127.0.0.1` — inside the VM, `127.0.0.1` / `::1` / `localhost` is always the guest's own loopback, never the host's. List the TCP port in `hostPorts`; the guest then dials `host.awman.internal:<port>` (`host.builtin.internal` is an older name for the same) and the host-side stack connects that to the host's own loopback on the same port. Every other host port stays refused (including port `53`, which is reserved for guest DNS).
 
 **Layering.** The global `runtime.builtin.network` block is a ceiling a repo config cannot raise, since repo config is part of the checkout and may be untrusted: a repo may pick a stricter `mode`, a subset of the global `allow` list, and a subset of the global `hostPorts`, but never something wider — asking for more is a config error, not a silent downgrade. `nameservers` and `trustHostCas` are read from the global config only. The repo's block narrows the policy for every builtin launch in that repo, in the TUI, the API and squad.
 
@@ -543,7 +543,7 @@ For a newer catalog, use the newer awman. Otherwise quit any awman still using t
 | Resource limit enforcement | Container-level limits | Whole vCPUs and a requested RAM allocation per VM. Guest-visible memory depends on the platform boot layout and excludes kernel reservations. Guest allocation exhaustion uses the guest's OOM killer; budget host memory for VM overhead and concurrent sessions too. |
 | `--overlay 'docker()'` | Mounts the host Docker socket (Docker only) | **Rejected.** No socket is ever mounted and there is no host daemon bridge |
 | Reattach after the launching awman exits | Docker: yes. Apple: no | No |
-| Host `localhost` / MCP services | Per the container network | Inside the VM, `127.0.0.1` is the VM itself; a host loopback service is reachable only if its port is listed in `runtime.builtin.network.hostPorts` (see [Network](#network)) |
+| Host `localhost` / MCP services | Per the container network | Inside the VM, `127.0.0.1` is the VM itself; a host loopback service is reachable only if its port is listed in [`network.hostPorts`](#services-on-the-host) |
 | Egress control | None built in (Docker); per-container network (Apple) | `runtime.builtin.network.mode`: `public` (default), `allowlist`, or `none`. HTTPS checks visible SNI plus its exact DNS/IP binding; encrypted HTTP authority and ECH inner names are not inspected. Hostname rules deny UDP/QUIC |
 | Named image `USER` (like `awman` in the templates) | Handled by the container engine | Resolved to a numeric id from the imported image's `/etc/passwd` and `/etc/group`; an unresolvable user is refused. Agents never run as root |
 | Image `HOME` | From the image's `HOME`; a root (or unset) user uses `/root`. A non-root `USER` without `ENV HOME` is refused | From the image's `HOME`, or else the image user's home directory in `/etc/passwd` (as Docker does); an image with neither is refused |
@@ -634,6 +634,40 @@ For a `docker-local` source, the diagnosis depends on the endpoint and the failu
 These messages apply to configured sources. A stopped or inaccessible source does not cause `ready` to ask for another source or silently switch to a different store. Fix the endpoint/service and rerun `ready`.
 
 ---
+
+<a id="services-on-the-host"></a>
+## Services on the host
+
+An agent reaches a service on your machine, such as an MCP server, under one name:
+`host.awman.internal:<port>`. List the ports in
+[`network.hostPorts`](07-configuration.md#host-ports) first; without the list no
+container gets the name.
+
+| Runtime | Name | Where the service must listen | Is the list enforced? |
+|---|---|---|---|
+| Docker | Yes, in every agent, setup and teardown container | The gateway of Docker's default bridge, usually `172.17.0.1` | No |
+| Apple Containers | No | – | No |
+| Builtin | Yes, also as `host.builtin.internal` | `127.0.0.1` | Yes |
+
+- **Docker.** awman adds the name with `--add-host host.awman.internal:host-gateway`.
+  Docker writes the container's `/etc/hosts` itself, so an `/etc/hosts` from your image is
+  not used, with or without this setting. A service that listens on `127.0.0.1` can't be
+  reached from a container; one that listens on the bridge address can be reached by every
+  container on that bridge, so it must authenticate its callers. awman applies no egress
+  policy on Docker: agents can reach every port of your machine that listens there, listed
+  or not. If your Docker daemon sets its own `host-gateway-ip`, the name leads to that
+  address instead of the bridge.
+- **Docker Desktop, rootless and remote Docker.** The name exists in containers, but the
+  bridge is not on your machine, so awman can't tell where a service must listen.
+- **Apple Containers.** Its `container run` has no option that gives a container such a
+  name, so awman doesn't set it. Its own `container system dns create` can create a name for the whole
+  machine; awman doesn't run it, because it needs administrator rights and changes every
+  container.
+- **Builtin.** The host-side network stack connects a listed port to your machine's
+  loopback and refuses all others.
+
+`GET /v1/status` gives the daemon's local owner the name and the address; see
+[the API reference](09-api-and-remote-mode.md#host-access).
 
 ## Migrating from Docker Sandboxes
 

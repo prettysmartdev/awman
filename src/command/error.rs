@@ -528,6 +528,15 @@ pub enum CommandError {
         reason: String,
     },
 
+    /// An `agents` list that names nothing, a malformed name or one name twice.
+    #[error("agents is not valid: {reason}")]
+    SessionAgentsInvalid { reason: String },
+
+    /// An `agents` entry without a definition. Its own code, because
+    /// `unknown_agent` answers 404 and this is part of the request.
+    #[error("{message}")]
+    SessionAgentUnknown { message: String },
+
     // ── Session Git credentials and command secrets (WI 0145) ─────────────
     /// `git_auth` on a session whose repository the session helper cannot
     /// serve: not a remote session, or not `https://` (or `http://` to a
@@ -1049,6 +1058,8 @@ impl CommandError {
         | CommandError::SessionFieldRemoteOnly { .. }
         | CommandError::SessionFieldRequiresBranch { .. }
         | CommandError::SessionRefInvalid { .. }
+        | CommandError::SessionAgentsInvalid { .. }
+        | CommandError::SessionAgentUnknown { .. }
         | CommandError::GitAuthUnsupportedUrl { .. }
         | CommandError::GitAuthUnsupportedPlatform
         | CommandError::GitAuthInvalid { .. }
@@ -1231,6 +1242,8 @@ impl CommandError {
             | "session_field_remote_only"
             | "session_field_requires_branch"
             | "session_ref_invalid"
+            | "session_agents_invalid"
+            | "session_agent_unknown"
             | "git_auth_unsupported_url"
             | "git_auth_unsupported_platform"
             | "invalid_git_auth"
@@ -1434,6 +1447,8 @@ impl CommandError {
             | CommandError::SessionFieldRemoteOnly { .. }
             | CommandError::SessionFieldRequiresBranch { .. }
             | CommandError::SessionRefInvalid { .. }
+            | CommandError::SessionAgentsInvalid { .. }
+            | CommandError::SessionAgentUnknown { .. }
             | CommandError::GitAuthUnsupportedUrl { .. }
             | CommandError::GitAuthUnsupportedPlatform
             | CommandError::GitAuthInvalid { .. }
@@ -1689,6 +1704,8 @@ impl CommandError {
             CommandError::SessionFieldRemoteOnly { .. } => "session_field_remote_only",
             CommandError::SessionFieldRequiresBranch { .. } => "session_field_requires_branch",
             CommandError::SessionRefInvalid { .. } => "session_ref_invalid",
+            CommandError::SessionAgentsInvalid { .. } => "session_agents_invalid",
+            CommandError::SessionAgentUnknown { .. } => "session_agent_unknown",
             CommandError::GitAuthUnsupportedUrl { .. } => "git_auth_unsupported_url",
             CommandError::GitAuthUnsupportedPlatform => "git_auth_unsupported_platform",
             CommandError::GitAuthInvalid { .. } => "invalid_git_auth",

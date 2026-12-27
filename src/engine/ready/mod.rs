@@ -32,6 +32,10 @@ pub use host_agent::{
 #[derive(Debug, Clone)]
 pub struct ReadyEngineOptions {
     pub agent: AgentName,
+    /// Session setup with a list of agents: exactly these, `agent` among
+    /// them, are prepared and checked, and each is required. Empty: `agent`,
+    /// with a look at the repository's other agents.
+    pub only_agents: Vec<AgentName>,
     /// `--refresh`: refresh the templates and run the Dockerfile audit.
     /// `None` never audits (session setup, plain `ready`).
     pub refresh: Option<RefreshAudit>,

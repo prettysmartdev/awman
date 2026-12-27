@@ -223,6 +223,9 @@ impl ContainerBackend for DockerBackend {
         }
         Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
     }
+    fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError> {
+        super::docker_host_access::bridge_address(&self.cli())
+    }
     /// The daemon ID (`docker info`): stable for one daemon, different for
     /// another context, `DOCKER_HOST` or a rootless socket.
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
@@ -1318,6 +1321,16 @@ pub(super) fn build_run_argv(
     for (key, value) in &exclusions.labels {
         args.push("--label".into());
         args.push(format!("{key}={value}"));
+    }
+
+    // The host by name. Docker writes the entry into the /etc/hosts it mounts
+    // over the image's own, so an image cannot replace it.
+    if options.host_access {
+        args.push("--add-host".into());
+        args.push(format!(
+            "{}:host-gateway",
+            crate::data::config::host_access::HOST_NAME
+        ));
     }
 
     // Working dir.

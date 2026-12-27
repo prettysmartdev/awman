@@ -154,6 +154,7 @@ fn engine_with(
         agent_engine,
         ReadyEngineOptions {
             agent: AgentName::new(selected).unwrap(),
+            only_agents: Vec::new(),
             refresh: None,
             image_policy: ready_policy(false),
             preparation,
@@ -462,6 +463,7 @@ async fn ready_build_failure_is_still_a_failed_stage_not_an_image_stale_warning(
         Arc::new(AgentEngine::new(overlay, runtime.clone())),
         ReadyEngineOptions {
             agent: AgentName::new("claude").unwrap(),
+            only_agents: Vec::new(),
             refresh: None,
             image_policy: crate::engine::image_prep::BuildPolicy::Ready {
                 build: true,
@@ -946,6 +948,7 @@ fn importing_engine(
         agent_engine,
         ReadyEngineOptions {
             agent: AgentName::new("claude").unwrap(),
+            only_agents: Vec::new(),
             refresh: None,
             image_policy: ready_policy(build),
             preparation: PreparationPolicy::Full,
@@ -1122,6 +1125,7 @@ fn building_engine(
         Arc::new(AgentEngine::new(overlay, runtime)),
         ReadyEngineOptions {
             agent: AgentName::new("claude").unwrap(),
+            only_agents: Vec::new(),
             refresh,
             image_policy: policy,
             preparation: crate::data::preparation::PreparationPolicy::Full,

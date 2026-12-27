@@ -58,6 +58,9 @@ impl ContainerBackend for DeferredBackend {
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
         self.get()?.project_runtime_endpoint()
     }
+    fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError> {
+        self.get()?.host_access_address()
+    }
     fn inspect_image(
         &self,
         tag: &str,

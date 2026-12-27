@@ -527,6 +527,7 @@ impl ContainerRuntime {
             overlays: project.overlays,
             env: project.env,
             literal_env: request.literal_env,
+            host_access: request.host_access,
             builtin_launch: project.builtin_launch,
             command: "sleep infinity",
             step_env: None,
@@ -600,6 +601,7 @@ impl ContainerRuntime {
             overlays: request.overlays,
             env: request.env,
             literal_env: request.literal_env,
+            host_access: request.host_access,
             builtin_launch: request.builtin_launch,
             command: "sleep infinity",
             step_env: None,
@@ -674,6 +676,9 @@ impl AgentRuntimeEngine for ContainerRuntime {
         project_id: crate::data::project::ProjectId,
     ) -> Result<bool, EngineError> {
         self.backend.project_resources_present(project_id)
+    }
+    fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError> {
+        self.backend.host_access_address()
     }
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
         self.backend.project_runtime_endpoint()

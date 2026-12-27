@@ -36,6 +36,20 @@ pub use model::{config, dns, policy, secrets, tls};
 #[cfg(feature = "engine")]
 pub(crate) const HOST_ALIAS: &str = "host.builtin.internal";
 
+/// Every name that means the sandbox host: [`HOST_ALIAS`] and the name awman
+/// uses on all of its runtimes. DNS answers both; only [`HOST_ALIAS`] is also
+/// written to the guest's `/etc/hosts`.
+#[cfg(feature = "engine")]
+pub(crate) const HOST_ALIASES: [&str; 2] = [HOST_ALIAS, "host.awman.internal"];
+
+/// Case-insensitive match against [`HOST_ALIASES`].
+#[cfg(feature = "engine")]
+pub(crate) fn is_host_alias(name: &str) -> bool {
+    HOST_ALIASES
+        .iter()
+        .any(|alias| name.eq_ignore_ascii_case(alias))
+}
+
 //--------------------------------------------------------------------------------------------------
 // Re-Exports
 //--------------------------------------------------------------------------------------------------

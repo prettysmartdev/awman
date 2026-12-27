@@ -129,6 +129,7 @@ pub(crate) struct PhaseContainerWorkspace {
     pub literal_env: HashMap<String, String>,
     pub overlays: Vec<OverlaySpec>,
     pub builtin_launch: Option<crate::data::config::builtin_launch::BuiltinLaunchSettings>,
+    pub host_access: bool,
 }
 
 /// The setup and teardown factories share this launch boundary. Resolve the
@@ -158,6 +159,7 @@ impl PhaseContainerFactory<'_> {
         overlays: &[OverlaySpec],
     ) -> Result<Box<dyn AgentExec>, EngineError> {
         let launch = self.agent_engine.builtin_launch_settings(self.session)?;
+        let host_access = self.agent_engine.host_access_requested(self.session)?;
         let mut view = self
             .project
             .as_ref()
@@ -249,6 +251,7 @@ impl PhaseContainerFactory<'_> {
                             literal_env: env.literal_env.clone(),
                             overlays: overlays.to_vec(),
                             builtin_launch: launch,
+                            host_access,
                         },
                     )
                     .with_project(view.clone())
@@ -279,6 +282,7 @@ impl PhaseContainerFactory<'_> {
                     literal_env: &env.literal_env,
                     overlays,
                     builtin_launch: launch.as_ref(),
+                    host_access,
                 };
                 let background = match &view {
                     None => self
@@ -473,6 +477,7 @@ impl InteractivePhaseContainer {
         let spec = PhaseStepContainerSpec {
             private_git: self.workspace.private_git.as_ref(),
             builtin_launch: self.workspace.builtin_launch.as_ref(),
+            host_access: self.workspace.host_access,
             image: &self.image,
             workdir: &self.workspace.workdir,
             overlays: &self.workspace.overlays,

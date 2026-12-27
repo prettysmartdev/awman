@@ -2586,6 +2586,7 @@ mod command_secrets_tests {
             "/workflow/value".to_string(),
         )]);
         let spec = PhaseStepContainerSpec {
+            host_access: false,
             private_git: None,
             builtin_launch: None,
             image: "fixture",

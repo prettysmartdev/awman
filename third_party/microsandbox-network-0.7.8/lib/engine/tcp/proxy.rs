@@ -108,7 +108,7 @@ impl ConnectTarget {
             return SocketAddr::new(ip, self.port);
         }
 
-        if self.host.eq_ignore_ascii_case(crate::HOST_ALIAS) {
+        if crate::is_host_alias(&self.host) {
             match fallback.ip() {
                 IpAddr::V4(_) => {
                     if let Some(ip) = shared.gateway_ipv4() {

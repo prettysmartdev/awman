@@ -93,6 +93,9 @@ struct CreateSessionRequest {
     project: Option<crate::data::project::ProjectLaunchRef>,
     #[serde(default)]
     snapshots: Option<crate::data::workspace_snapshot::SessionSnapshots>,
+    /// The agents whose images setup prepares (absent = the default agent).
+    #[serde(default)]
+    agents: Option<Vec<String>>,
     #[serde(default)]
     labels: Labels,
     /// WI 0145: decoded before the generic body by `git_auth::SessionBody`.
@@ -131,6 +134,9 @@ pub struct SessionResponse {
     /// As the session's creator sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshots: Option<crate::data::workspace_snapshot::SessionSnapshots>,
+    /// As the session's creator sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agents: Option<Vec<String>>,
     #[serde(default)]
     #[serde(deserialize_with = "crate::command::daemon_api::worker::stored_labels")]
     labels: Labels,
@@ -193,6 +199,7 @@ impl From<SessionRecord> for SessionResponse {
             merge_refs: s.merge_refs,
             push: s.push,
             snapshots: s.snapshots,
+            agents: s.agents,
             git_auth: s
                 .git_auth_kind
                 .map(|kind| serde_json::json!({ "kind": kind })),
@@ -2069,6 +2076,7 @@ async fn create_submission(
             git_auth: body.git_auth.0,
             project: body.project,
             snapshots: body.snapshots,
+            agents: body.agents,
         },
         labels: body.labels,
     };
@@ -2696,9 +2704,38 @@ struct ResourceQuery {
     status: Option<String>,
     page: crate::data::wire::ListQuery,
 }
+/// Who sent the request, as the listener gate and authentication recorded it.
+/// Anything they did not record is not the local owner.
+struct Caller(crate::data::terminal::ViewerIdentity);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Caller {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &S,
+    ) -> Result<Self, Self::Rejection> {
+        use crate::data::daemon_state::{CommandListener, RequestOrigin};
+        let recorded = &parts.extensions;
+        Ok(Self(crate::data::terminal::ViewerIdentity {
+            principal: recorded
+                .get::<Principal>()
+                .cloned()
+                .unwrap_or(Principal::ApiKey { id: String::new() }),
+            listener: recorded
+                .get::<CommandListener>()
+                .copied()
+                .unwrap_or(CommandListener::Network),
+            origin: recorded.get::<RequestOrigin>().copied().unwrap_or_default(),
+            ..crate::data::terminal::ViewerIdentity::local()
+        }))
+    }
+}
+
 async fn resource_handler(
     State(api): State<Arc<DaemonApi>>,
     axum::Extension(op): axum::Extension<Operation>,
+    Caller(viewer): Caller,
     params: Option<AxumPath<HashMap<String, String>>>,
     Query(pairs): Query<Vec<(String, String)>>,
     body: axum::body::Bytes,
@@ -2769,7 +2806,7 @@ async fn resource_handler(
         };
     }
     match op {
-        Operation::CoreStatus => command!(core::status(&api).await),
+        Operation::CoreStatus => command!(core::status(&api, &viewer).await),
         Operation::CoreShutdown => {
             Json(serde_json::json!({"pid": core::request_shutdown(&api)})).into_response()
         }

@@ -66,6 +66,14 @@ pub trait AgentRuntimeEngine: Send + Sync {
             "project runtime endpoint identity",
         ))
     }
+    /// The one address of this machine on which a process can listen so that
+    /// this runtime's agents reach it as `host.awman.internal`: the bridge
+    /// gateway on Docker, loopback on builtin. `Ok(None)` when there is none,
+    /// for example a Docker daemon in a virtual machine or on another host.
+    /// Bounded well below a second; asks the runtime anew each time.
+    fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError> {
+        Ok(None)
+    }
     /// The daemon's shared terminal registry, carried through runtime wrappers.
     fn terminal_hub(&self) -> Option<Arc<crate::engine::terminal_hub::TerminalHub>> {
         None

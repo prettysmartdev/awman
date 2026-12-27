@@ -28,6 +28,8 @@ pub struct SessionRecord {
     pub project_id: Option<String>,
     /// `snapshots` as the session's creator sent it.
     pub snapshots: Option<crate::data::workspace_snapshot::SessionSnapshots>,
+    /// `agents` as the session's creator sent it. `None` when it was left out.
+    pub agents: Option<Vec<String>>,
     pub context_key: Option<String>,
     pub id: String,
     pub workdir: String,
@@ -751,6 +753,9 @@ impl SqliteSessionStore {
         // WI 0145: kind marker of an in-memory session credential (no value).
         Self::add_column_if_missing(conn, "sessions", "git_auth_kind", "TEXT")?;
         Self::add_column_if_missing(conn, "sessions", "context_key", "TEXT")?;
+        // JSON array of the agents whose images setup prepares; NULL means
+        // the default agent.
+        Self::add_column_if_missing(conn, "sessions", "agents", "TEXT")?;
         // WI 0078: the session's versioned mount authority JSON; NULL on rows
         // written before it existed, which restore refuses to infer.
         Self::add_column_if_missing(conn, "sessions", "mount_authority", "TEXT")?;
@@ -939,6 +944,21 @@ impl SqliteSessionStore {
         Ok(affected > 0)
     }
 
+    /// Record the agents whose images the session's setup prepares.
+    pub fn set_session_agents(
+        &self,
+        id: &str,
+        agents: &[crate::data::session::AgentName],
+    ) -> Result<(), DataError> {
+        let json = serde_json::to_string(agents)
+            .map_err(|e| DataError::Other(format!("encode agents: {e}")))?;
+        self.lock().execute(
+            "UPDATE sessions SET agents = ?1 WHERE id = ?2",
+            params![json, id],
+        )?;
+        Ok(())
+    }
+
     /// Update the setup_status for a session. Returns true if the row was
     /// updated (i.e. the session exists).
     pub fn update_setup_status(
@@ -959,7 +979,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots, agents \
              FROM sessions WHERE id = ?1",
         )?;
         let mut rows = stmt.query_map(params![id], session_record_from_row)?;
@@ -997,7 +1017,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots, agents \
              FROM sessions ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], session_record_from_row)?;
@@ -1019,7 +1039,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots, agents \
              FROM sessions WHERE status = ?1 ORDER BY created_at",
         )?;
         let rows = stmt.query_map(params![status.as_str()], session_record_from_row)?;
@@ -1110,7 +1130,7 @@ impl SqliteSessionStore {
         labels: &[LabelSelector],
     ) -> Result<Vec<SessionRecord>, DataError> {
         let mut sql = String::from(
-            "SELECT id,workdir,created_at,status,closed_at,setup_status,session_type,cloned_path,repo_url,branch,base_ref,merge_refs,push,git_auth_kind,context_key,project_id,snapshots FROM sessions s WHERE 1=1",
+            "SELECT id,workdir,created_at,status,closed_at,setup_status,session_type,cloned_path,repo_url,branch,base_ref,merge_refs,push,git_auth_kind,context_key,project_id,snapshots,agents FROM sessions s WHERE 1=1",
         );
         let mut args: Vec<Value> = Vec::new();
         if let Some(status) = status {
@@ -1167,7 +1187,7 @@ impl SqliteSessionStore {
         let mut stmt = conn.prepare(
             "SELECT id, workdir, created_at, status, closed_at, \
                     setup_status, session_type, cloned_path, \
-                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots \
+                    repo_url, branch, base_ref, merge_refs, push, git_auth_kind, context_key, project_id, snapshots, agents \
              FROM sessions \
              WHERE setup_status IN ('initializing', 'cloning_repository', \
                                     'setting_up_branch', 'merging_refs', 'running_ready') \
@@ -2106,6 +2126,9 @@ fn session_record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionR
         project_id: row.get(15)?,
         snapshots: row
             .get::<_, Option<String>>(16)?
+            .and_then(|json| serde_json::from_str(&json).ok()),
+        agents: row
+            .get::<_, Option<String>>(17)?
             .and_then(|json| serde_json::from_str(&json).ok()),
         id: row.get(0)?,
         workdir: row.get(1)?,

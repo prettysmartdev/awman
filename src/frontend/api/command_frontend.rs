@@ -2222,6 +2222,7 @@ mod phase_capture_tests {
                 literal_env: Default::default(),
                 overlays: vec![],
                 builtin_launch: None,
+                host_access: false,
             },
         );
         let (output, path) = tokio::task::spawn_blocking(move || {

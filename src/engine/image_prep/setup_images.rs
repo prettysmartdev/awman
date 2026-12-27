@@ -33,10 +33,12 @@ use crate::engine::error::{EngineError, ImageStage};
 use super::{AgentImagePreparer, AgentImageRequest, BuildPolicy};
 
 /// Which agent images a pass prepares after the base.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SetupImageScope {
     /// The selected agent's image only.
     Selected,
+    /// The selected agent, then exactly these others.
+    Named(Vec<AgentName>),
     /// The selected agent, then every other trusted agent Dockerfile of the
     /// setup root.
     All,
@@ -233,8 +235,14 @@ fn pass_agents(
     frontend: &mut dyn AgentImageFrontend,
 ) -> (Vec<String>, Vec<(String, AgentImageOutcome)>) {
     let mut agents = vec![images.selected.to_string()];
-    if images.scope == SetupImageScope::Selected {
-        return (agents, Vec::new());
+    match &images.scope {
+        SetupImageScope::Selected => return (agents, Vec::new()),
+        SetupImageScope::Named(others) => {
+            let others = others.iter().map(|agent| agent.as_str().to_string());
+            agents.extend(others.filter(|agent| agent != images.selected));
+            return (agents, Vec::new());
+        }
+        SetupImageScope::All => {}
     }
     let (trusted, skipped) = AgentRegistry::buildable_agent_dockerfiles(
         images.session,

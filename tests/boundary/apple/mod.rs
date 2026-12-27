@@ -59,6 +59,9 @@ fn the_service_is_reachable_and_unknown_images_are_absent() {
         runtime.display_name()
     );
     assert!(!runtime.image_exists("awman-boundary/unknown:none"));
+    // `container run` can't map a name to the host, so none is promised.
+    let address = awman::engine::agent_runtime::AgentRuntimeEngine::host_access_address(&runtime);
+    assert_eq!(address.unwrap(), None);
     runtime
         .list_running_all()
         .unwrap_or_else(|e| panic!("listing awman containers failed: {e}"));

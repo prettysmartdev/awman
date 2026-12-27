@@ -230,6 +230,9 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
     ) -> Result<bool, EngineError> {
         self.inner.project_resources_present(project_id)
     }
+    fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError> {
+        self.inner.host_access_address()
+    }
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
         self.inner.project_runtime_endpoint()
     }

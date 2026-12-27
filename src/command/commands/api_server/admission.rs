@@ -453,6 +453,9 @@ impl ApiAdmission {
             crate::command::daemon_api::worker_snapshots::check_from(methods, snapshots)
                 .map_err(AdmissionError::SessionCreation)?;
         }
+        // An agent that can't be prepared is refused before anything is cloned.
+        plan.validate_agents(self.engines.git_engine.env())
+            .map_err(AdmissionError::SessionCreation)?;
         // Refuse known repository conflicts before allocating durable state.
         // Remote repository config is unavailable until setup clones it.
         if let Some(authority) = &plan.mount_authority {
@@ -529,6 +532,9 @@ impl ApiAdmission {
                     }
                     if let Some(snapshots) = &plan.snapshots {
                         body["snapshots"] = serde_json::json!(snapshots);
+                    }
+                    if !plan.agents.is_empty() {
+                        body["agents"] = serde_json::json!(plan.agents);
                     }
                     // The kind only: the response never echoes a credential.
                     if let Some(credential) = &git_credential {
@@ -619,6 +625,14 @@ impl ApiAdmission {
                 drop(owner);
                 self.compensate_session(&session_id, journal).await;
                 return Err(storage("Failed to record the session's snapshots", error));
+            }
+        }
+
+        if !plan.agents.is_empty() {
+            if let Err(error) = self.store.set_session_agents(&session_id, &plan.agents) {
+                drop(owner);
+                self.compensate_session(&session_id, journal).await;
+                return Err(storage("Failed to record the session's agents", error));
             }
         }
 

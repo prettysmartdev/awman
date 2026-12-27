@@ -167,6 +167,29 @@ from [workspace snapshots](#workspace-snapshots). `snapshots` tells how they
 are stored: `method` is the one that new snapshots use, and `readable` lists
 the methods whose snapshot IDs this awman can use.
 
+<a id="host-access"></a>
+**A service on the daemon's machine.** For the local owner, the answer can also have:
+
+```json
+"host_access": { "name": "host.awman.internal", "address": "172.17.0.1" }
+```
+
+An agent reaches a service on this machine at `name`. The service must listen on
+`address`: the gateway of Docker's default bridge, or `127.0.0.1` on the builtin
+runtime. The field and the `host_access` capability always come together. Both are
+left out when:
+
+- the global [`network.hostPorts`](07-configuration.md#host-ports) is empty;
+- the runtime is Apple Containers;
+- Docker doesn't answer within a second, or does not run directly on this
+  machine (Docker Desktop, a rootless or a remote daemon);
+- the request comes with an API key instead of over the owner's local socket.
+
+A restarted runtime can have another address. The answer is never more than a few
+seconds old, so ask again before you start a service for a new command. A process on
+this machine and every container on that bridge can connect to the address, so the
+service must authenticate its callers.
+
 The `lease_image_reuse` capability appears while the daemon's pull worker
 reuses content-keyed images across leases; see
 [Lease images](17-workers-and-work-servers.md#lease-images-and-the-image-budget).
@@ -247,7 +270,7 @@ A local session binds to a directory that's already on the server's allowlist (c
 SESSION=$(curl -sk -X POST "$SERVER/v1/worker/sessions" \
   -H "Authorization: Bearer $KEY" \
   -H 'Content-Type: application/json' \
-  -d "{\"session_type\":\"local\",\"workdir\":\"$HOME/my-project\"}" | jq -r .session_id)
+  -d "{\"session_type\":\"local\",\"workdir\":\"$HOME/my-project\"}" | jq -r .id)
 
 # 2. Wait for session setup (it runs `ready`) to finish
 until [ "$(curl -sk "$SERVER/v1/worker/sessions/$SESSION" \
@@ -316,7 +339,7 @@ SESSION=$(curl -sk -X POST "$SERVER/v1/worker/sessions" \
     "session_type": "remote",
     "repo_url": "https://github.com/org/my-project",
     "branch": "main"
-  }' | jq -r .session_id)
+  }' | jq -r .id)
 
 # 2. Wait for the clone and setup to finish ("failed" means setup failed)
 until [ "$(curl -sk "$SERVER/v1/worker/sessions/$SESSION" \
@@ -1041,10 +1064,17 @@ curl -sk -X POST https://localhost:9876/v1/worker/sessions \
   -d '{"session_type":"remote","repo_url":"https://github.com/org/repo","branch":"main"}'
 ```
 
-`session_type` defaults to `local`. The API body uses `session_type` as its discriminator (`local` or `remote`); the `awman remote session start` CLI exposes the same choice as `--type`. Both types return HTTP 202 immediately with the new session ID:
+`session_type` defaults to `local`. The API body uses `session_type` as its discriminator (`local` or `remote`); the `awman remote session start` CLI exposes the same choice as `--type`. Both types return HTTP 201 immediately with the new session's record, whose `id` names it in every later request (shortened here):
 
 ```json
-{ "session_id": "ses_a1b2c3d4e5f67890abcdef1234567890" }
+{
+  "id": "ses_a1b2c3d4e5f67890abcdef1234567890",
+  "status": "active",
+  "setup_status": "initializing",
+  "session_type": "local",
+  "workdir": "/home/user/my-project",
+  "created_at": "2026-11-06T10:00:00.000Z"
+}
 ```
 
 Setup (cloning, for a remote session, then the same checks and image preparation as `awman ready`) continues in the background. Commands can be submitted once `GET /v1/worker/sessions/:id` reports `ready`; until then `POST /v1/worker/commands` returns HTTP 409 `session_not_ready`. [`POST /v1/worker/runs`](#one-shot-runs) queues a command without waiting.
@@ -1069,6 +1099,22 @@ Setup (cloning, for a remote session, then the same checks and image preparation
 | `merge_refs` | Branch names on `origin`, merged into the session branch in order before the session becomes `ready`. |
 | `snapshots` | Lets the local owner take [workspace snapshots](#workspace-snapshots) of the session, or start it from one. Does not require `branch`. |
 | `push` | When `true`, the session branch is committed and pushed to `origin` after each successful `exec` workflow or prompt command. Default `false`. |
+
+<a id="session-agents"></a>
+**Agents** — setup prepares the image of the default agent (`agents.default`). If the session's commands use other agents, name them in `agents`, so that their images are ready before the first command:
+
+```json
+{ "session_type": "local", "workdir": "/home/user/my-project", "agents": ["codex", "opencode"] }
+```
+
+Setup then prepares exactly these agents, and does not look at the default agent's image. If the image of any of them can't be prepared, setup fails. The field works for both session types and in the `session` part of [`POST /v1/worker/runs`](#one-shot-runs), and the session's record shows it as it was sent. It doesn't choose the agent of a command: use `--agent` for that.
+
+| Request | Answer |
+|---------|--------|
+| An empty list, a malformed name, or a name listed twice | HTTP 400 `session_agents_invalid` |
+| An agent that has no definition | HTTP 400 `session_agent_unknown`; nothing is cloned |
+| A custom agent whose definition is not approved, in a local session | HTTP 403 `agent_untrusted` |
+| A remote session with a name that this server doesn't know | Accepted, because the repository can define the agent. If the clone has no such definition, or it is not approved, setup fails with `setup_error.stage` `resolve_agent` |
 
 **Repo context key** — a session body of either type can carry an optional `context_key`, such as `"context_key": "team-notes"`. The session's repo context then lives in the [keyed directory](#context-api) for that key instead of the one inferred from the repository's `origin`, so sessions on different clones or remotes can share notes. The key must match `^[a-z0-9][a-z0-9._-]{0,127}$`; an invalid key returns HTTP 400 `invalid_argument_value` and creates no session. The key is echoed in the session's create and detail responses and survives a daemon restart. A `context_key` selects the directory only: the agent sees it when the command's overlays include `context(repo)` (see [Keyed repo context](08-overlays.md#keyed-repo-context)).
 
@@ -1173,7 +1219,7 @@ SESSION=$(curl -sk -X POST https://localhost:9876/v1/worker/sessions \
   -H 'Authorization: Bearer <api-key>' \
   -H 'Content-Type: application/json' \
   -d '{"session_type":"remote","repo_url":"https://github.com/org/my-project","branch":"main"}' \
-  | jq -r .session_id)
+  | jq -r .id)
 
 until [ "$(curl -sk https://localhost:9876/v1/worker/sessions/$SESSION \
   -H 'Authorization: Bearer <api-key>' | jq -r .setup_status)" = ready ]; do sleep 5; done
@@ -1735,13 +1781,14 @@ Returns immediately with a command ID — the command is **enqueued** and execut
 ```
 
 The optional `secrets` field supplies values for command overlays that request
-`env(NAME)`:
+`env(NAME)`. The request needs both: the overlay in `args` asks for the
+variable, and `secrets` gives its value.
 
 ```json
 {
   "session_id": "<session-id>",
   "subcommand": "exec prompt",
-  "args": ["hello"],
+  "args": ["--overlay", "env(DEPLOY_TOKEN)", "hello"],
   "secrets": { "DEPLOY_TOKEN": "<value>" }
 }
 ```
@@ -2456,6 +2503,8 @@ Match on `code`, not on the `error` text. Existing messages are preserved for co
 | `merge_conflict` | 409 | Merging the workflow branch conflicted |
 | `merge_target_dirty` | 409 | The merge target has uncommitted changes |
 | `workflow_prerequisites_unresolved` | 409 | Workflow credential prerequisites could not be resolved |
+| `session_agents_invalid` | 400 | A session's [`agents`](#session-agents) list is empty, or has a malformed or repeated name |
+| `session_agent_unknown` | 400 | A session's [`agents`](#session-agents) list names an agent that is not defined |
 | `unknown_agent` | 404 | The requested agent is not defined |
 | `agent_untrusted` | 403 | The agent definition has not been trusted |
 | `agent_mode_unsupported` | 400 | The agent cannot honour the requested permission mode (stage `preflight`, exit code 2) |
@@ -2818,7 +2867,7 @@ AUTH="Authorization: Bearer $KEY"
 # 1. Create a session and wait until its setup is ready
 SESSION=$(curl -sk -X POST "$SERVER/v1/worker/sessions" -H "$AUTH" \
   -H 'Content-Type: application/json' \
-  -d '{"workdir":"/home/user/my-project"}' | jq -r .session_id)
+  -d '{"workdir":"/home/user/my-project"}' | jq -r .id)
 until [ "$(curl -sk "$SERVER/v1/worker/sessions/$SESSION" -H "$AUTH" | jq -r .setup_status)" = ready ]; do
   sleep 2
 done

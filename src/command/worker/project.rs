@@ -138,6 +138,8 @@ impl AdmittedProjectJob {
             // Guest-only paths or settings: no host source.
             tmpfs: _,
             tmpfs_bare_paths: _,
+            // A name for the host, not a mount.
+            host_access: _,
             working_dir: _,
             agent_add_dirs: _,
             read_only_workspace: _,

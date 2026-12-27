@@ -68,7 +68,8 @@ pub struct DockerCliUnderTest<'a> {
 /// non-zero exit and "No such image"; listing containers in every state by a
 /// name or label nothing has succeeds and is empty; stopping or removing a
 /// missing container fails with "No such container", and a forced removal of
-/// one either succeeds or fails the same way.
+/// one either succeeds or fails the same way. The daemon also names its
+/// machine and its security options, and the default bridge its gateway.
 pub fn docker_cli(cli: &DockerCliUnderTest) -> ConformanceReport {
     let mut report = ConformanceReport::new(format!("docker CLI {}", cli.cli.display()));
     let run = |args: &[&str]| {
@@ -166,6 +167,29 @@ pub fn docker_cli(cli: &DockerCliUnderTest) -> ConformanceReport {
             },
         );
     }
+    let out = run(&["info", "--format", "{{.Name}}\t{{json .SecurityOptions}}"]);
+    let text = out.stdout_text();
+    report.check(
+        "daemon_identity",
+        match text.trim().split_once('\t') {
+            Some((name, options)) if !name.is_empty() && options.starts_with('[') => Ok(()),
+            _ => Err(format!("{} stdout={text:?}", out.exit)),
+        },
+    );
+    let format = "{{range .IPAM.Config}}{{println .Gateway}}{{end}}";
+    let out = run(&["network", "inspect", "bridge", "--format", format]);
+    let text = out.stdout_text();
+    let gateway = text
+        .lines()
+        .any(|line| line.trim().parse::<std::net::IpAddr>().is_ok());
+    report.check(
+        "default_bridge_gateway",
+        if out.exit.success() && gateway {
+            Ok(())
+        } else {
+            Err(format!("{} stdout={text:?}", out.exit))
+        },
+    );
     report
 }
 

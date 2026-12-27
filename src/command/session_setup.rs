@@ -908,7 +908,25 @@ impl SessionSetup {
         // else mis-targets the per-agent Dockerfile lookup and re-downloads the
         // template every session.
         let session_guard = session.read().await;
-        let agent = match LaunchPolicy::for_session(&session_guard).resolve_agent(&None) {
+        //
+        // A session created with `agents` prepares those instead. A cloned
+        // repository can define some of them, so they are resolved here.
+        let resolved = match self.plan.agents.first() {
+            None => LaunchPolicy::for_session(&session_guard)
+                .resolve_agent(&None)
+                .map_err(|e| e.to_string()),
+            Some(first) => self
+                .plan
+                .agents
+                .iter()
+                .try_for_each(|agent| {
+                    crate::engine::agent::AgentRegistry::resolve_for_session(&session_guard, agent)
+                        .map(drop)
+                })
+                .map(|()| first.clone())
+                .map_err(|e| e.to_string()),
+        };
+        let agent = match resolved {
             Ok(a) => a,
             Err(e) => {
                 drop(session_guard);
@@ -934,6 +952,7 @@ impl SessionSetup {
         };
         let ready_options = ReadyEngineOptions {
             agent,
+            only_agents: self.plan.agents.clone(),
             refresh: None,
             // API setup builds missing or stale source images without
             // forcing a rebuild.
@@ -1236,6 +1255,7 @@ mod persistence_contracts {
                 mount_authority: None,
                 project: None,
                 snapshots: None,
+                agents: vec![],
             },
             engines.clone(),
             sessions.clone(),

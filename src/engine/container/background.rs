@@ -55,6 +55,9 @@ pub struct BackgroundLaunchRequest<'a> {
     /// them, and it refuses to start without them; every other backend
     /// ignores them.
     pub builtin_launch: Option<&'a BuiltinLaunchSettings>,
+    /// Make `host.awman.internal` resolve (from
+    /// `AgentEngine::host_access_requested`).
+    pub host_access: bool,
 }
 
 impl std::fmt::Debug for BackgroundLaunchRequest<'_> {

@@ -2687,7 +2687,7 @@ fn host_pattern_allowed(
 }
 
 fn host_alias_matches(pattern: &HostPattern, sni: &str, identity: &SecretHostIdentity<'_>) -> bool {
-    if !sni.eq_ignore_ascii_case(crate::HOST_ALIAS) || !pattern.matches(crate::HOST_ALIAS) {
+    if !crate::is_host_alias(sni) || !pattern.matches(sni) {
         return false;
     }
 
@@ -5989,25 +5989,27 @@ mod tests {
         let shared = SharedState::new(16);
         shared.set_gateway_ips(Some(gateway), None);
 
-        let config = make_config(vec![make_secret("$KEY", "real-secret", crate::HOST_ALIAS)]);
-        let mut handler = SecretsHandler::new_tls_intercepted(
-            &config,
-            crate::HOST_ALIAS,
-            IpAddr::V4(gateway),
-            &shared,
-        );
+        for alias in crate::HOST_ALIASES {
+            let config = make_config(vec![make_secret("$KEY", "real-secret", alias)]);
+            let mut handler = SecretsHandler::new_tls_intercepted(
+                &config,
+                alias,
+                IpAddr::V4(gateway),
+                &shared,
+            );
 
-        let input = format!(
-            "GET / HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer $KEY\r\n\r\n",
-            crate::HOST_ALIAS
-        );
-        let output = handler.substitute(input.as_bytes()).unwrap();
+            let input = format!(
+                "GET / HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer $KEY\r\n\r\n",
+                alias
+            );
+            let output = handler.substitute(input.as_bytes()).unwrap();
 
-        assert!(
-            String::from_utf8(output.into_owned())
-                .unwrap()
-                .contains("real-secret")
-        );
+            assert!(
+                String::from_utf8(output.into_owned())
+                    .unwrap()
+                    .contains("real-secret")
+            );
+        }
     }
 
     #[test]

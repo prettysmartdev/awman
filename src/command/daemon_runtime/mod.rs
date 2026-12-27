@@ -460,6 +460,8 @@ impl DaemonRuntime {
                     readable: methods.readable(),
                 },
             ),
+            // Depends on the caller: `daemon_api::core::status` adds it.
+            host_access: None,
         }
     }
 }

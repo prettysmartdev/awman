@@ -24,6 +24,14 @@ pub fn docker_cli_baseline(docker: &FakeCli) {
     docker
         .on(&["info", "--format", "{{.ServerVersion}}"])
         .stdout("27.5.1\n");
+    // Not this machine's name: a test that wants the bridge to be reachable
+    // says so.
+    docker
+        .on(&["info", "--format", "{{.Name}}\t{{json .SecurityOptions}}"])
+        .stdout("fake-docker\t[]\n");
+    docker
+        .on(&["network", "inspect", "bridge"])
+        .stdout("172.17.0.1\n\n");
     docker
         .on(&["image", "inspect"])
         .stderr("Error response from daemon: No such image: awman-conformance-missing:none\n")
