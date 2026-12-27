@@ -122,6 +122,14 @@ pub struct Script {
     pub mac_unavailable: Option<String>,
     #[serde(default = "yes")]
     pub confirm: bool,
+    /// The `images.yml` run. `missing` damages one image's evidence:
+    /// `record`, `attestation`, `commit` or `digest`.
+    #[serde(default)]
+    pub images: RunScript,
+    /// `images-tag.yml`; `fail` is keyed by the number of the dispatch, and
+    /// `partial` writes one missing tag before the job fails.
+    #[serde(default)]
+    pub images_tag: RunScript,
     #[serde(default)]
     pub merge_conflict: bool,
     /// A publication-policy change that lands on main concurrently with the
@@ -151,6 +159,40 @@ pub struct Run {
     pub timing_history: BTreeMap<u32, Vec<JobTiming>>,
 }
 
+fn is_images(workflow: &str) -> bool {
+    matches!(workflow, "images.yml" | "images-tag.yml")
+}
+
+/// The jobs of `images.yml` with the step that failed in each, if any. The
+/// verdict job fails whenever another one does, as in the real workflow.
+fn image_jobs(fail: Option<&str>) -> Vec<(&'static str, Option<&'static str>)> {
+    let (agent, publish) = match fail {
+        Some("product") => (Some("Build the image"), None),
+        Some("test") => (Some("Test the image"), None),
+        Some("transport") => (None, Some("Push by digest")),
+        Some("publish") => (None, Some("Assemble the index")),
+        _ => (None, None),
+    };
+    let verdict = (agent.is_some() || publish.is_some()).then_some("Verdict");
+    vec![
+        ("plan", None),
+        ("base (amd64)", None),
+        ("agent (awman-codex, amd64)", agent),
+        ("publish (awman-codex)", publish),
+        ("verdict", verdict),
+    ]
+}
+
+/// The run script for a dispatch, by workflow and asset.
+fn run_script(s: &Script, workflow: &str, asset: &str) -> RunScript {
+    match workflow {
+        "ci.yml" => s.ci.clone(),
+        "images.yml" => s.images.clone(),
+        "images-tag.yml" => s.images_tag.clone(),
+        _ => s.builds.get(asset).cloned().unwrap_or_default(),
+    }
+}
+
 fn modelled_job_id(run_id: u64, attempt: u32, index: usize) -> u64 {
     run_id * 10 + u64::from(attempt.saturating_sub(1)) * 1_000_000_000 + index as u64
 }
@@ -177,6 +219,9 @@ fn modelled_jobs(run: &Run) -> Vec<JobTiming> {
             steps: vec![],
             annotations: vec!["Hosted runner capacity: runner never acquired".into()],
         }];
+    }
+    if is_images(&run.info.workflow) {
+        return vec![]; // The release never imports image job timings.
     }
     let ci = run.info.workflow == "ci.yml";
     let asset = run.inputs.get("asset").map(String::as_str).unwrap_or("");
@@ -404,6 +449,17 @@ pub struct Artifact {
     pub expired: bool,
 }
 
+/// One container package in the modelled registry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Package {
+    pub public: bool,
+    /// Pushed index digests, tagged or not.
+    #[serde(default)]
+    pub digests: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Store {
     pub repo: String,
@@ -427,6 +483,9 @@ pub struct Store {
     pub rules: Vec<String>,
     /// Public URLs outside releases (fixtures, previous release).
     pub public: BTreeMap<String, String>,
+    /// Full repository name -> package.
+    #[serde(default)]
+    pub packages: BTreeMap<String, Package>,
     pub script: Script,
     pub faults: Vec<Fault>,
     pub counters: BTreeMap<String, u32>,
@@ -533,6 +592,31 @@ fn is_ancestor(s: &Store, a: &str, b: &str) -> bool {
     false
 }
 
+/// The `images.yml` jobs of a run as the Jobs API lists them.
+fn image_job_infos(r: &Run) -> Vec<JobInfo> {
+    let done = r.info.status == "completed";
+    let lost = done && r.fail.as_deref() == Some("infra");
+    image_jobs(r.fail.as_deref().filter(|_| done))
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, failed_step))| {
+            let failed = failed_step.is_some() || (lost && name.starts_with("agent"));
+            JobInfo {
+                id: modelled_job_id(r.info.id, r.info.attempt, i),
+                name: name.into(),
+                status: r.info.status.clone(),
+                conclusion: done.then(|| if failed { "failure" } else { "success" }.into()),
+                attempt: r.info.attempt,
+                created_at: Some(r.attempt_started),
+                started_at: None,
+                runner_id: None,
+                failed_steps: failed_step.iter().map(|s| s.to_string()).collect(),
+                active_step: None,
+            }
+        })
+        .collect()
+}
+
 pub struct DirForge {
     pub dir: Dir,
 }
@@ -569,7 +653,7 @@ impl DirForge {
                 .into(),
             );
             run.info.updated = done;
-            if r.fail.is_none() && !r.materialized {
+            if (r.fail.is_none() || r.fail.as_deref() == Some("partial")) && !r.materialized {
                 self.materialize(s, &mut run);
                 run.materialized = true;
             }
@@ -577,7 +661,119 @@ impl DirForge {
         s.runs[i] = run;
     }
 
+    /// `images.yml`: push by digest (release mode only) and write one
+    /// attested record per image.
+    fn materialize_images(&self, s: &mut Store, run: &mut Run) {
+        let commit = run.info.head_sha.clone();
+        let input = |k: &str| run.inputs.get(k).cloned().unwrap_or_default();
+        let pushed = input("mode") == "release";
+        let digest = |what: String| format!("sha256:{}", sha256(what.as_bytes()));
+        let attested = |subject: &str| Attestation {
+            subject_sha256: subject.into(),
+            signer_workflow: format!("{}/.github/workflows/images.yml", s.repo),
+            source_digest: commit.clone(),
+            hosted: true,
+        };
+        let damage = s.script.images.missing.clone().unwrap_or_default();
+        let mut attestations = Vec::new();
+        let mut records = Vec::new();
+        let mut pushes = Vec::new();
+        let plan = plan_for(s, &commit);
+        for i in plan["images"].as_array().cloned().unwrap_or_default() {
+            let name = i["name"].as_str().unwrap_or_default().to_string();
+            let repository = i["repository"].as_str().unwrap_or_default().to_string();
+            let damaged = |kind: &str| name == "awman-codex" && damage == kind;
+            let seed = format!("{name} {}", input("key"));
+            let index = digest(format!("index {seed}"));
+            let platforms: BTreeMap<String, String> = i["platforms"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|p| (p.to_string(), digest(format!("{p} {seed}"))))
+                .collect();
+            if pushed && !damaged("digest") {
+                pushes.push((repository.clone(), index.clone()));
+                attestations.push((format!("{repository}@{index}"), attested(&index)));
+            }
+            let record = json!({"schema": 1, "mode": input("mode"), "name": name,
+                "repository": repository, "version": input("version"),
+                "commit": if damaged("commit") { "3".repeat(40) } else { commit.clone() },
+                "agent": i["agent"],
+                "agent_version": i["agent"].as_str().map(|_| "1.2.3"),
+                "index": index, "platforms": platforms,
+                "created": s.clock.to_rfc3339(), "pushed": pushed});
+            let blob = self.dir.put_blob(record.to_string().as_bytes());
+            if !damaged("attestation") {
+                attestations.push((blob.clone(), attested(&blob)));
+            }
+            if !damaged("record") {
+                records.push((name.clone(), blob));
+            }
+        }
+        for (repository, index) in pushes {
+            s.calls.push(format!("push-image {repository}@{index}"));
+            s.packages
+                .entry(repository)
+                .or_default()
+                .digests
+                .insert(index);
+        }
+        s.attestations.extend(attestations);
+        for (name, blob) in records {
+            s.next_id += 1;
+            s.artifacts.insert(
+                s.next_id,
+                Artifact {
+                    name: format!("image-record-{name}"),
+                    run_id: run.info.id,
+                    files: BTreeMap::from([("image.json".into(), blob)]),
+                    expired: false,
+                },
+            );
+            run.artifacts.push(s.next_id);
+        }
+    }
+
+    /// `images-tag.yml`: read the seal from the claim branch, hold it
+    /// against the Git tag, and write the missing version tags.
+    fn materialize_image_tags(&self, s: &mut Store, run: &Run) {
+        let version = run.inputs.get("version").cloned().unwrap_or_default();
+        let Some(seal) = s
+            .claims
+            .get(&version)
+            .and_then(|(_, files)| files.get("seal.json").cloned())
+        else {
+            return;
+        };
+        let expected = s
+            .tags
+            .get(&version)
+            .and_then(|t| super::evidence::tag_seal(&t.message));
+        if expected.as_deref() != Some(sha256(seal.as_bytes()).as_str()) {
+            return;
+        }
+        let seal: super::evidence::Seal = serde_json::from_str(&seal).expect("sealed bytes");
+        for i in seal.images {
+            let package = s.packages.entry(i.repository.clone()).or_default();
+            if package.tags.contains_key(&version) || !package.digests.contains(&i.index) {
+                continue;
+            }
+            package.tags.insert(version.clone(), i.index.clone());
+            s.calls
+                .push(format!("tag-image {}:{version}", i.repository));
+            if run.fail.as_deref() == Some("partial") {
+                return;
+            }
+        }
+    }
+
     fn materialize(&self, s: &mut Store, run: &mut Run) {
+        match run.info.workflow.as_str() {
+            "images.yml" => return self.materialize_images(s, run),
+            "images-tag.yml" => return self.materialize_image_tags(s, run),
+            _ => {}
+        }
         let commit = run.info.head_sha.clone();
         let tree = s
             .source
@@ -949,25 +1145,22 @@ impl Forge for DirForge {
                     .unwrap_or_default();
                 s.next_id += 1;
                 let id = s.next_id;
-                let (script, title) = if workflow == "ci.yml" {
-                    (
-                        s.script.ci.clone(),
-                        format!(
-                            "CI {} {}",
-                            inputs.get("gate").cloned().unwrap_or_default(),
-                            inputs.get("key").cloned().unwrap_or_default()
-                        ),
-                    )
+                let input = |k: &str| inputs.get(k).cloned().unwrap_or_default();
+                let (asset, version, k) = (input("asset"), input("version"), input("key"));
+                let script = run_script(&s.script, workflow, &asset);
+                let title = match workflow {
+                    "ci.yml" => format!("CI {} {k}", input("gate")),
+                    "images.yml" => format!("images {} {version} {k}", input("mode")),
+                    "images-tag.yml" => format!("images-tag {version} {k}"),
+                    _ => format!("release {version} {asset} {k}"),
+                };
+                // Each tagging dispatch is a new run; everything else has
+                // one run with numbered attempts.
+                let nth = if workflow == "images-tag.yml" {
+                    let earlier = |r: &&Run| r.info.workflow == workflow;
+                    s.runs.iter().filter(earlier).count() as u32 + 1
                 } else {
-                    let asset = inputs.get("asset").cloned().unwrap_or_default();
-                    (
-                        s.script.builds.get(&asset).cloned().unwrap_or_default(),
-                        format!(
-                            "release {} {asset} {}",
-                            inputs.get("version").cloned().unwrap_or_default(),
-                            inputs.get("key").cloned().unwrap_or_default()
-                        ),
-                    )
+                    1
                 };
                 s.calls.push(format!("dispatch {workflow} {title}"));
                 let now = s.clock;
@@ -988,7 +1181,7 @@ impl Forge for DirForge {
                     attempt_started: now,
                     queue_s: script.queue_s,
                     run_s: script.run_s,
-                    fail: script.fail.get(&1).cloned(),
+                    fail: script.fail.get(&nth).cloned(),
                     materialized: false,
                     artifacts: vec![],
                     timing_history: BTreeMap::new(),
@@ -1035,6 +1228,8 @@ impl Forge for DirForge {
         let run = store.runs.iter().find(|r| r.info.id == id)?;
         let jobs = if run.info.workflow == "ci.yml" {
             vec!["test (linux-x64-default)", "gate"]
+        } else if run.info.workflow == "images.yml" {
+            image_jobs(None).iter().map(|(name, _)| *name).collect()
         } else {
             vec!["produce", "validate"]
         };
@@ -1075,6 +1270,9 @@ impl Forge for DirForge {
                     .find(|r| r.info.id == run_id)
                     .cloned()
                     .unwrap_or_default();
+                if r.info.workflow == "images.yml" {
+                    return Ok(image_job_infos(&r));
+                }
                 let names: &[&str] = if r.info.workflow == "ci.yml" {
                     &["test (linux-x64-default)", "gate"]
                 } else {
@@ -1157,15 +1355,8 @@ impl Forge for DirForge {
                     r.timing_history.insert(r.info.attempt, modelled_jobs(r));
                     r.info.attempt += 1;
                     r.attempt_started = now;
-                    let sc = if r.info.workflow == "ci.yml" {
-                        script.ci.clone()
-                    } else {
-                        script
-                            .builds
-                            .get(r.inputs.get("asset").map(String::as_str).unwrap_or(""))
-                            .cloned()
-                            .unwrap_or_default()
-                    };
+                    let asset = r.inputs.get("asset").map(String::as_str).unwrap_or("");
+                    let sc = run_script(&script, &r.info.workflow, asset);
                     r.fail = sc.fail.get(&r.info.attempt).cloned();
                     r.queue_s = sc.queue_s;
                     r.run_s = sc.run_s;
@@ -1247,6 +1438,65 @@ impl Forge for DirForge {
                 _ => Err(Stop::new(
                     "attestation-invalid",
                     format!("{}: no matching hosted attestation", file.display()),
+                )),
+            }
+        })
+    }
+
+    fn image_package(&self, repository: &str) -> Step<bool> {
+        around(&self.dir, "image_package", || {
+            let s = self.dir.load();
+            Ok(s.packages
+                .get(repository)
+                .is_some_and(|p| p.public && !p.tags.is_empty()))
+        })
+    }
+
+    fn image_digest(&self, repository: &str, reference: &str) -> Step<Option<String>> {
+        around(&self.dir, "image_digest", || {
+            // A finished tagging run has written its tags whether or not
+            // anyone asked for its state.
+            let s = self.dir.with(|s| {
+                let runs = s.runs.iter();
+                let tagging: Vec<u64> = runs
+                    .filter(|r| r.info.workflow == "images-tag.yml" && !r.info.completed())
+                    .map(|r| r.info.id)
+                    .collect();
+                for id in tagging {
+                    self.refresh(s, id);
+                }
+                s.clone()
+            });
+            let Some(p) = s.packages.get(repository).filter(|p| p.public) else {
+                return Ok(None);
+            };
+            Ok(if reference.starts_with("sha256:") {
+                p.digests.get(reference).cloned()
+            } else {
+                p.tags.get(reference).cloned()
+            })
+        })
+    }
+
+    fn verify_image_attestation(
+        &self,
+        repository: &str,
+        index: &str,
+        signer_workflow: &str,
+        source_digest: &str,
+    ) -> Step {
+        around(&self.dir, "verify_image_attestation", || {
+            let subject = format!("{repository}@{index}");
+            match self.dir.load().attestations.get(&subject) {
+                Some(a)
+                    if a.source_digest == source_digest
+                        && a.signer_workflow.ends_with(&format!("/{signer_workflow}")) =>
+                {
+                    Ok(())
+                }
+                _ => Err(Stop::new(
+                    "attestation-invalid",
+                    format!("{subject}: no matching hosted attestation"),
                 )),
             }
         })
@@ -1955,6 +2205,11 @@ pub fn seed(path: &Path, version: &str, plan: Value) -> Store {
             format!("docs/releases/{version}.md"),
             format!("# awman {version}\n\n- Changes.\n"),
         ),
+        // The committed file, so that its push step keeps its role.
+        (
+            ".github/workflows/images.yml".to_string(),
+            include_str!("../../../.github/workflows/images.yml").to_string(),
+        ),
     ]);
     let mut s = Store {
         repo: "example/awman".into(),
@@ -1995,12 +2250,24 @@ pub fn seed(path: &Path, version: &str, plan: Value) -> Store {
         workflows: BTreeMap::from([
             ("ci.yml".to_string(), true),
             ("release.yml".to_string(), true),
+            ("images.yml".to_string(), true),
+            ("images-tag.yml".to_string(), true),
         ]),
         script: Script {
             confirm: true,
             ci: RunScript {
                 queue_s: 10,
                 run_s: 720,
+                ..Default::default()
+            },
+            images: RunScript {
+                queue_s: 15,
+                run_s: 960,
+                ..Default::default()
+            },
+            images_tag: RunScript {
+                queue_s: 5,
+                run_s: 40,
                 ..Default::default()
             },
             ..Default::default()
@@ -2034,6 +2301,17 @@ pub fn seed(path: &Path, version: &str, plan: Value) -> Store {
             s.public
                 .insert(p["url"].as_str().unwrap_or("").into(), blob);
         }
+    }
+    for i in plan["images"].as_array().into_iter().flatten() {
+        let nightly = format!("sha256:{}", "9".repeat(64));
+        s.packages.insert(
+            i["repository"].as_str().unwrap_or("").into(),
+            Package {
+                public: true,
+                digests: [nightly.clone()].into(),
+                tags: BTreeMap::from([("nightly".into(), nightly)]),
+            },
+        );
     }
     // Fixture pins in the plan must match the public bytes above.
     let mut plan = plan;

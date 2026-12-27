@@ -138,6 +138,13 @@ pub mod field {
     pub const PUBLICATION: &str = "publication_ms";
     /// The disposable Linux SBX export exercise inside admission (v3).
     pub const ADMISSION_SBX_EXPORT: &str = "admission_sbx_export_ms";
+    /// Default agent images: `images_run_ms`, `images_tag_ms` and
+    /// `images_verify_ms`. Additive; absent when a release had no images.
+    pub const IMAGES: [(&str, &str); 3] = [
+        ("images.run", "images_run_ms"),
+        ("images.tag", "images_tag_ms"),
+        ("images.verify", "images_verify_ms"),
+    ];
     /// Prefix of one real-host check's wall time (`check:<id>`).
     pub const CHECK_PREFIX: &str = "check:";
 }
@@ -474,6 +481,11 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
             i.event == "phase" && matches!(i.phase.as_str(), "land" | "tag" | "publish" | "verify")
         }),
     );
+    for (event, key) in field::IMAGES {
+        if s.intervals.iter().any(|i| i.event == event) {
+            durations.insert(key.into(), group(&|i| i.event == event));
+        }
+    }
     if s.cohort.requirement_set != REQUIREMENT_SET {
         durations.insert(
             field::ADMISSION_SBX_EXPORT.into(),
@@ -504,6 +516,7 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
             }),
             e if e.starts_with("check") => Some("checks"),
             e if e.starts_with("seal.") => Some("seal"),
+            e if e.starts_with("images.") => Some("images"),
             "confirm.prompt" => Some("confirmation"),
             "preparation" => Some("preparation"),
             "preflight.check" | "preflight.repair" | "admission.sbx-export" => Some("admission"),

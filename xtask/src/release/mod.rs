@@ -23,6 +23,7 @@ pub mod plan;
 mod preflight;
 mod produce;
 mod progress;
+mod registry;
 mod rehearse;
 pub mod run;
 mod status;

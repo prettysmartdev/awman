@@ -20,6 +20,8 @@ pub struct GhForge {
     /// The `gh` executable; a component test substitutes a fake at this
     /// subprocess boundary.
     program: PathBuf,
+    /// The `curl` executable of the anonymous registry reads.
+    curl: PathBuf,
     deadlines: Deadlines,
     /// The operator's interrupt. A transfer runs in its own process group and
     /// never sees the terminal's SIGINT, so the driver stops it explicitly.
@@ -211,8 +213,16 @@ impl GhForge {
             repo,
             checkout,
             program: PathBuf::from("gh"),
+            curl: PathBuf::from("curl"),
             deadlines: Deadlines::default(),
             interrupted,
+        }
+    }
+
+    fn registry(&self) -> super::registry::Registry<'_> {
+        super::registry::Registry {
+            curl: &self.curl,
+            deadline: self.deadlines.api,
         }
     }
 
@@ -316,6 +326,56 @@ impl GhForge {
                 ),
             ),
         })
+    }
+
+    /// `gh attestation verify` of a file or an `oci://` image; returns the
+    /// signer it required.
+    fn attestation(
+        &self,
+        subject: &std::ffi::OsStr,
+        signer_workflow: &str,
+        source_digest: &str,
+    ) -> Step<String> {
+        let signer = format!("{}/.github/workflows/{signer_workflow}", self.repo);
+        let mut cmd = self.command();
+        cmd.args(["attestation", "verify"])
+            .arg(subject)
+            .args([
+                "--repo",
+                &self.repo,
+                "--signer-workflow",
+                &signer,
+                "--source-digest",
+                source_digest,
+            ])
+            .args(["--deny-self-hosted-runners", "--format", "json"])
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = bounded(&mut cmd, None, self.deadlines.api)
+            .map_err(|e| spawn_error("gh attestation", e))?;
+        if !out.status.success() {
+            let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if status_of(&text).is_some() || text.contains("connect") {
+                return Err(classify(
+                    "attestation",
+                    ApiError {
+                        status: status_of(&text),
+                        text,
+                    },
+                ));
+            }
+            return Err(Stop::new(
+                "attestation-invalid",
+                format!(
+                    "{}: {}",
+                    subject.to_string_lossy(),
+                    text.lines().last().unwrap_or("verification failed")
+                ),
+            ));
+        }
+        Ok(signer)
     }
 
     fn to_file(&self, args: &[&str], dest: &Path) -> Step {
@@ -832,6 +892,7 @@ impl Forge for GhForge {
                 repo: self.repo.clone(),
                 checkout: self.checkout.clone(),
                 program: self.program.clone(),
+                curl: self.curl.clone(),
                 deadlines: Deadlines {
                     api: remaining,
                     transfer: self.deadlines.transfer,
@@ -954,54 +1015,36 @@ impl Forge for GhForge {
         ))
     }
 
+    fn image_package(&self, repository: &str) -> Step<bool> {
+        self.registry().readable(repository)
+    }
+
+    fn image_digest(&self, repository: &str, reference: &str) -> Step<Option<String>> {
+        self.registry().digest(repository, reference)
+    }
+
+    fn verify_image_attestation(
+        &self,
+        repository: &str,
+        index: &str,
+        signer_workflow: &str,
+        source_digest: &str,
+    ) -> Step {
+        let subject = format!("oci://{repository}@{index}");
+        self.attestation(subject.as_ref(), signer_workflow, source_digest)
+            .map(|_| ())
+    }
+
     fn verify_attestation(
         &self,
         file: &Path,
         signer_workflow: &str,
         source_digest: &str,
     ) -> Step<Attestation> {
-        let signer = format!("{}/.github/workflows/{signer_workflow}", self.repo);
-        let mut cmd = self.command();
-        cmd.args(["attestation", "verify"])
-            .arg(file)
-            .args([
-                "--repo",
-                &self.repo,
-                "--signer-workflow",
-                &signer,
-                "--source-digest",
-                source_digest,
-            ])
-            .args(["--deny-self-hosted-runners", "--format", "json"])
-            .env("GH_PROMPT_DISABLED", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let out = bounded(&mut cmd, None, self.deadlines.api)
-            .map_err(|e| spawn_error("gh attestation", e))?;
-        if !out.status.success() {
-            let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if status_of(&text).is_some() || text.contains("connect") {
-                return Err(classify(
-                    "attestation",
-                    ApiError {
-                        status: status_of(&text),
-                        text,
-                    },
-                ));
-            }
-            return Err(Stop::new(
-                "attestation-invalid",
-                format!(
-                    "{}: {}",
-                    file.display(),
-                    text.lines().last().unwrap_or("verification failed")
-                ),
-            ));
-        }
+        let signer_workflow = self.attestation(file.as_ref(), signer_workflow, source_digest)?;
         Ok(Attestation {
             subject_sha256: super::util::sha256_file(file)?,
-            signer_workflow: signer,
+            signer_workflow,
             source_digest: source_digest.into(),
             hosted: true,
         })

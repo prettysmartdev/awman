@@ -1,5 +1,6 @@
 //! `push`, `dispatch`, `collect` and `native` (design 3.3, 3.4, 7.6, 7.7).
 
+use super::images;
 use crate::release::error::{stop, Step, Stop};
 use crate::release::forge::{ArtifactInfo, JobTiming, RefWrite, RunInfo};
 use crate::release::journal::{Dispatch, KitRecord};
@@ -15,12 +16,16 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Upper bound for hosted work in one invocation; the state is kept.
 const HOSTED_LIMIT_MINUTES: i64 = 150;
 /// How long a dispatched run may take to become visible.
-const VISIBILITY_SECONDS: i64 = 180;
+pub(super) const VISIBILITY_SECONDS: i64 = 180;
+
+/// The item name of the one run that builds every image. Like `ci` it is
+/// not an asset: it never becomes a build record or a `SHA256SUMS` line.
+pub(super) const IMAGES: &str = "images";
 
 fn hosted_binding(item: &str) -> Binding {
-    if item == "ci" {
+    if matches!(item, "ci" | IMAGES) {
         Binding {
-            job_role: Some("ci".into()),
+            job_role: Some(item.into()),
             ..Default::default()
         }
     } else {
@@ -38,7 +43,7 @@ fn timing_gap(ctx: &Ctx, binding: Binding, reason: &str) {
     );
 }
 
-fn controller_wait(ctx: &Ctx, seconds: u64, why: &str) {
+pub(super) fn controller_wait(ctx: &Ctx, seconds: u64, why: &str) {
     let span = ctx.timing_begin(
         EventInput::interval("hosted", "controller.wait", Binding::default())
             .datum("reason", why)
@@ -48,7 +53,7 @@ fn controller_wait(ctx: &Ctx, seconds: u64, why: &str) {
     ctx.timing_end(span.as_deref(), Outcome::Succeeded, Data::new());
 }
 
-fn observe_attempt(ctx: &Ctx, item: &str, run: &RunInfo) {
+pub(super) fn observe_attempt(ctx: &Ctx, item: &str, run: &RunInfo) {
     if run.attempt <= 1 {
         return;
     }
@@ -866,7 +871,7 @@ fn collect_job_timings(ctx: &Ctx, item: &str, run: &RunInfo) {
     }
 }
 
-fn branch(ctx: &Ctx) -> String {
+pub(super) fn branch(ctx: &Ctx) -> String {
     ctx.j.push_ref.trim_start_matches("heads/").to_string()
 }
 
@@ -894,33 +899,55 @@ pub fn push(ctx: &mut Ctx) -> Step {
 }
 
 #[derive(Clone)]
-enum Slot {
+pub(super) enum Slot {
     Ci,
     Build(String),
+    /// Builds and pushes (by digest) every default agent image.
+    Images,
+    /// Writes the version tag of every sealed image; only the tag phase
+    /// uses it.
+    ImageTag,
 }
 
-fn slot<'c>(ctx: &'c mut Ctx, s: &Slot) -> &'c mut Dispatch {
+impl Slot {
+    fn name(&self) -> &str {
+        match self {
+            Slot::Ci => "ci",
+            Slot::Build(a) => a,
+            Slot::Images => IMAGES,
+            Slot::ImageTag => "images-tag",
+        }
+    }
+}
+
+pub(super) fn slot<'c>(ctx: &'c mut Ctx, s: &Slot) -> &'c mut Dispatch {
     match s {
         Slot::Ci => &mut ctx.j.ci.dispatch,
         Slot::Build(a) => &mut ctx.j.builds.entry(a.clone()).or_default().dispatch,
+        Slot::Images => &mut ctx.j.images_run.get_or_insert_default().dispatch,
+        Slot::ImageTag => &mut ctx.j.images_tag.get_or_insert_default().dispatch,
     }
 }
 
-fn workflow(ctx: &Ctx, s: &Slot) -> String {
+pub(super) fn workflow(ctx: &Ctx, s: &Slot) -> String {
     match s {
         Slot::Ci => ctx.plan.ci.workflow.clone(),
         Slot::Build(_) => ctx.plan.release_workflow.clone(),
+        Slot::Images => images::WORKFLOW.into(),
+        Slot::ImageTag => images::TAG_WORKFLOW.into(),
     }
 }
 
-fn key(ctx: &Ctx, s: &Slot) -> String {
+pub(super) fn key(ctx: &Ctx, s: &Slot) -> String {
     match s {
         Slot::Ci => ctx.j.key("ci"),
         Slot::Build(a) => format!("build-{}-{a}", ctx.j.short()),
+        Slot::Images => ctx.j.key(IMAGES),
+        Slot::ImageTag => ctx.j.key("images-tag"),
     }
 }
 
-fn inputs(ctx: &Ctx, s: &Slot) -> BTreeMap<String, String> {
+pub(super) fn inputs(ctx: &Ctx, s: &Slot) -> BTreeMap<String, String> {
     match s {
         Slot::Ci => {
             let mut i = ctx.plan.ci.inputs.clone();
@@ -933,12 +960,23 @@ fn inputs(ctx: &Ctx, s: &Slot) -> BTreeMap<String, String> {
             ("commit".to_string(), ctx.j.commit.clone()),
             ("key".to_string(), key(ctx, s)),
         ]),
+        Slot::Images | Slot::ImageTag => {
+            let mut i = BTreeMap::from([
+                ("version".to_string(), ctx.j.version.clone()),
+                ("commit".to_string(), ctx.j.commit.clone()),
+                ("key".to_string(), key(ctx, s)),
+            ]);
+            if matches!(s, Slot::Images) {
+                i.insert("mode".into(), images::mode(&ctx.j).into());
+            }
+            i
+        }
     }
 }
 
 /// Runs carrying this key in their run-name, oldest first. A run for any
 /// other commit never matches.
-fn matching(ctx: &Ctx, s: &Slot) -> Step<Vec<RunInfo>> {
+pub(super) fn matching(ctx: &Ctx, s: &Slot) -> Step<Vec<RunInfo>> {
     let k = key(ctx, s);
     let mut runs: Vec<_> = ctx
         .w
@@ -963,10 +1001,7 @@ fn attach(ctx: &mut Ctx, s: &Slot, runs: &[RunInfo]) -> Step {
     d.run_id = Some(canonical);
     d.acked = true;
     d.duplicates = dups;
-    let name = match s {
-        Slot::Ci => "ci",
-        Slot::Build(a) => a.as_str(),
-    };
+    let name = s.name();
     for run in runs {
         ctx.timing_event(
             EventInput::instant("hosted", "hosted.run.attached")
@@ -980,7 +1015,7 @@ fn attach(ctx: &mut Ctx, s: &Slot, runs: &[RunInfo]) -> Step {
                 .datum("duplicate", run.id != canonical)
                 .datum("created_at", run.created.to_rfc3339()),
         );
-        if run.completed() {
+        if run.completed() && !matches!(s, Slot::Images) {
             collect_job_timings(ctx, name, run);
         }
     }
@@ -1053,6 +1088,9 @@ pub fn dispatch(ctx: &mut Ctx) -> Step {
     }
     let mut slots = vec![Slot::Ci];
     slots.extend(ctx.plan.assets.iter().map(|a| Slot::Build(a.asset.clone())));
+    if !ctx.plan.images.is_empty() {
+        slots.push(Slot::Images);
+    }
     let git_ref = branch(ctx);
     // Pass 1: attach visible runs, otherwise persist intent, then send.
     for s in &slots {
@@ -1070,10 +1108,7 @@ pub fn dispatch(ctx: &mut Ctx) -> Step {
         d.key = k;
         d.pending_since = Some(now);
         d.acked = false;
-        let name = match s {
-            Slot::Ci => "ci",
-            Slot::Build(a) => a.as_str(),
-        };
+        let name = s.name();
         ctx.progress(name, format!("{name}: waiting for Actions run to appear"));
         ctx.save()?;
         let wf = workflow(ctx, s);
@@ -1260,6 +1295,13 @@ fn report_hosted(ctx: &Ctx) {
                 .is_some_and(|b| b.validated.is_some()),
         )
     }));
+    if !ctx.plan.images.is_empty() {
+        items.push((
+            IMAGES.to_string(),
+            ctx.j.images_run.as_ref().and_then(|r| r.dispatch.run_id),
+            images::complete(&ctx.plan, &ctx.j),
+        ));
+    }
     for (item, id, verified) in items {
         let Some(id) = id else {
             ctx.progress(&item, format!("{item}: waiting for run ID"));
@@ -1331,6 +1373,10 @@ const TRANSPORT_ACTIONS: &[&str] = &[
     "dtolnay/rust-toolchain",
 ];
 
+/// The one `run` step with a transport role: `images.yml` pushes finished,
+/// already tested images to the registry in it, and does nothing else there.
+const PUSH_STEP: &str = "Push by digest";
+
 /// Display names of the transport steps of `workflow` as defined at R. An
 /// unnamed step is shown by Actions as `Run <uses>`.
 fn transport_steps(ctx: &Ctx, workflow: &str) -> Vec<String> {
@@ -1345,6 +1391,10 @@ fn transport_steps(ctx: &Ctx, workflow: &str) -> Vec<String> {
     let jobs = doc["jobs"].as_mapping().cloned().unwrap_or_default();
     for (_, job) in jobs {
         for step in job["steps"].as_sequence().cloned().unwrap_or_default() {
+            if workflow == images::WORKFLOW && step["name"] == PUSH_STEP {
+                names.push(PUSH_STEP.into());
+                continue;
+            }
             let Some(uses) = step["uses"].as_str() else {
                 continue;
             };
@@ -1375,9 +1425,21 @@ fn is_transport(step: &str, roles: &[String]) -> bool {
     })
 }
 
+/// Whether this item already had its one automatic rerun.
+fn auto_retried<'c>(ctx: &'c mut Ctx, item: &str) -> &'c mut bool {
+    match item {
+        "ci" => &mut ctx.j.ci.auto_retried,
+        IMAGES => &mut ctx.j.images_run.get_or_insert_default().auto_retried,
+        build => {
+            let asset = build.trim_start_matches("build.").to_string();
+            &mut ctx.j.builds.entry(asset).or_default().auto_retried
+        }
+    }
+}
+
 /// Classify a finished, unsuccessful run (design 7.6). Returns `Ok(())`
 /// after the one automatic rerun of an infrastructure failure.
-fn failed_run(ctx: &mut Ctx, item: &str, run: &RunInfo, product_code: &str) -> Step {
+pub(super) fn failed_run(ctx: &mut Ctx, item: &str, run: &RunInfo, product_code: &str) -> Step {
     let conclusion = run.conclusion.clone().unwrap_or_default();
     if conclusion == "startup_failure" {
         stop!(
@@ -1397,6 +1459,12 @@ fn failed_run(ctx: &mut Ctx, item: &str, run: &RunInfo, product_code: &str) -> S
             )
         })
         .collect();
+    // The verdict job of images.yml only repeats that another job failed.
+    let failed: Vec<_> = if item == IMAGES && failed.iter().any(|j| j.name != "verdict") {
+        failed.into_iter().filter(|j| j.name != "verdict").collect()
+    } else {
+        failed
+    };
     // A failed step counts as infrastructure only when the workflow at R
     // (trusted, pinned source) gives it a transport/service role; any other
     // failed step, or an unknown one, is a product failure (fail closed).
@@ -1431,24 +1499,9 @@ fn failed_run(ctx: &mut Ctx, item: &str, run: &RunInfo, product_code: &str) -> S
             run.id
         );
     }
-    let already = if item == "ci" {
-        ctx.j.ci.auto_retried
-    } else {
-        ctx.j
-            .builds
-            .get(item.trim_start_matches("build."))
-            .is_some_and(|b| b.auto_retried)
-    };
+    let already = *auto_retried(ctx, item);
     if !already && ctx.retried.insert(item.to_string()) {
-        if item == "ci" {
-            ctx.j.ci.auto_retried = true;
-        } else {
-            ctx.j
-                .builds
-                .entry(item.trim_start_matches("build.").into())
-                .or_default()
-                .auto_retried = true;
-        }
+        *auto_retried(ctx, item) = true;
         ctx.save()?;
         ctx.store.log(
             "collect",
@@ -1498,17 +1551,6 @@ fn failed_run(ctx: &mut Ctx, item: &str, run: &RunInfo, product_code: &str) -> S
                 ),
         );
         result?;
-        match item {
-            "ci" => ctx.j.ci.auto_retried = true,
-            a => {
-                ctx.j
-                    .builds
-                    .entry(a.trim_start_matches("build.").to_string())
-                    .or_default()
-                    .auto_retried = true
-            }
-        }
-        ctx.save()?;
         return Ok(());
     }
     Err(Stop::new("build-infrastructure", format!("{item}: run {} lost its runner again (attempt {}); automatic retry exhausted for this attempt", run.id, run.attempt))
@@ -1650,7 +1692,7 @@ pub(super) fn verify_hosted_records(ctx: &mut Ctx) -> Step {
     for a in &assets {
         ensure_build_evidence(ctx, a)?;
     }
-    Ok(())
+    images::ensure_evidence(ctx)
 }
 
 fn step_ci(ctx: &mut Ctx) -> Step<bool> {
@@ -2043,7 +2085,7 @@ pub(crate) fn job(ctx: &Ctx, id: &str) -> Step<Option<NativeJob>> {
     }))
 }
 
-fn history_events(ctx: &Ctx, prefix: &str) -> Vec<timing::Event> {
+pub(super) fn history_events(ctx: &Ctx, prefix: &str) -> Vec<timing::Event> {
     let Some(recorder) = ctx.timing_recorder() else {
         return vec![];
     };
@@ -2643,6 +2685,7 @@ pub fn collect(ctx: &mut Ctx) -> Step {
         for a in &assets {
             done &= step_build(ctx, a)?;
         }
+        done &= images::step(ctx)?;
         natives_tick(ctx)?;
         report_hosted(ctx);
         if done {

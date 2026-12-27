@@ -160,6 +160,7 @@ pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> St
             e.code, e.message
         ));
     }
+    let receipt_ok = receipt.is_ok();
     match receipt {
         Ok(()) => s.push_str("verified: evidence/receipt.json is bound to the seal\n"),
         Err(why) if j.release.published => s.push_str(&format!(
@@ -167,6 +168,29 @@ pub fn render(j: &Journal, w: Option<&World>, receipt: Result<(), String>) -> St
             super::run::journal_command(j, false)
         )),
         Err(_) => {}
+    }
+    let verified = receipt_ok && j.publishes_images();
+    for (name, r) in &j.images {
+        let state = if !r.pushed {
+            "built (rehearsal: not pushed)"
+        } else if verified {
+            "verified"
+        } else if j.images_tagged.contains(name) {
+            "tagged"
+        } else {
+            "pushed; version tag pending"
+        };
+        s.push_str(&format!(
+            "  image {name}: {state} {}@{}\n",
+            r.repository, r.index
+        ));
+    }
+    if let (Some(run), true) = (&j.images_run, j.images.is_empty()) {
+        let id = run.dispatch.run_id.map(|id| id.to_string());
+        s.push_str(&format!(
+            "  images: pending (run {})\n",
+            id.as_deref().unwrap_or("not dispatched")
+        ));
     }
     for id in [
         crate::manifest::release_policy::APPLE_NATIVE,

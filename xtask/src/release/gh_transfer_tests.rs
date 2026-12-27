@@ -55,6 +55,7 @@ impl Fake {
             repo: "o/r".into(),
             checkout: sandbox.work(),
             program,
+            curl: "curl".into(),
             deadlines: Deadlines {
                 api: API,
                 transfer: TRANSFER,
@@ -365,4 +366,26 @@ fn a_helper_that_closed_its_output_does_not_outlive_a_completed_upload() {
         Duration::from_secs(5),
         || f.gone("helper").then_some(()),
     );
+}
+
+/// An image index is verified in the registry with the same signer, source
+/// and hosted-runner rules as a release asset.
+#[test]
+fn an_image_attestation_is_verified_by_digest_with_the_asset_rules() {
+    let f = Fake::new("release::gh::image_attestation");
+    let index = format!("sha256:{}", "a".repeat(64));
+    let commit = "2".repeat(40);
+    f.forge
+        .verify_image_attestation("ghcr.io/o/awman-codex", &index, "images.yml", &commit)
+        .unwrap();
+    let calls = f.calls();
+    let call = calls.last().unwrap().join(" ");
+    for part in [
+        format!("attestation verify oci://ghcr.io/o/awman-codex@{index}"),
+        "--signer-workflow o/r/.github/workflows/images.yml".into(),
+        format!("--source-digest {commit}"),
+        "--deny-self-hosted-runners".into(),
+    ] {
+        assert!(call.contains(&part), "{part}: {call}");
+    }
 }

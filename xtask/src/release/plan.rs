@@ -319,10 +319,6 @@ impl Plan {
         Ok(())
     }
 
-    pub fn image(&self, name: &str) -> Option<&ImagePlan> {
-        self.images.iter().find(|i| i.name == name)
-    }
-
     pub fn asset(&self, name: &str) -> Option<&AssetPlan> {
         self.assets.iter().find(|a| a.asset == name)
     }

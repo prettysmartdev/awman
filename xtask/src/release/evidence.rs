@@ -4,7 +4,7 @@
 //! receipt. All are deterministic for the same inputs so a retry after a
 //! lost response regenerates identical bytes.
 
-use super::journal::{Journal, SealedAsset};
+use super::journal::{ImageRecord, Journal, SealedAsset};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -53,6 +53,9 @@ pub struct ClaimDoc {
     pub decided_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_at_raw: Option<String>,
+    /// The one `images.yml` run of this attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images_run: Option<u64>,
 }
 
 pub fn host_name() -> String {
@@ -111,6 +114,7 @@ impl ClaimDoc {
             started: Some(j.started),
             decided_at: j.decided_at,
             decided_at_raw: j.decided_at_raw.clone(),
+            images_run: j.images_run.as_ref().and_then(|r| r.dispatch.run_id),
         }
     }
 }
@@ -172,7 +176,10 @@ pub fn release_evidence(j: &Journal) -> serde_json::Value {
             },
         );
     }
-    serde_json::json!({
+    for name in j.images.keys() {
+        gates.insert(format!("image.{name}"), "passed");
+    }
+    let mut evidence = serde_json::json!({
         "schema": super::journal::SCHEMA,
         "linux_host": j.linux_host,
         "native_ssh_destinations": j.native.keys()
@@ -193,7 +200,45 @@ pub fn release_evidence(j: &Journal) -> serde_json::Value {
         "assets": assets,
         "native": j.native,
         "gates": gates,
-    })
+    });
+    // Only with images: evidence sealed before they existed is regenerated
+    // and compared byte for byte.
+    if !j.images.is_empty() {
+        let run = j.images_run.clone().unwrap_or_default();
+        evidence["images"] = serde_json::json!({
+            "run_id": run.dispatch.run_id,
+            "run_attempt": run.run_attempt,
+            "items": j.images,
+        });
+    }
+    evidence
+}
+
+/// One image as the seal freezes it. `images-tag.yml` tags `index` in
+/// `repository` with the release version, and only when it was `pushed`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SealedImage {
+    pub name: String,
+    pub repository: String,
+    pub index: String,
+    pub platforms: BTreeMap<String, String>,
+    pub agent: Option<String>,
+    pub agent_version: Option<String>,
+    pub pushed: bool,
+}
+
+impl SealedImage {
+    pub fn new(name: &str, r: &ImageRecord) -> SealedImage {
+        SealedImage {
+            name: name.into(),
+            repository: r.repository.clone(),
+            index: r.index.clone(),
+            platforms: r.platforms.clone(),
+            agent: r.agent.clone(),
+            agent_version: r.agent_version.clone(),
+            pushed: r.pushed,
+        }
+    }
 }
 
 /// The immutable seal: hashes the frozen files; it never hashes itself.
@@ -208,6 +253,11 @@ pub struct Seal {
     pub policy_sha256: String,
     pub release_id: u64,
     pub assets: Vec<SealedAsset>,
+    /// Kept apart from `assets`, which must equal the draft's files. Never
+    /// written when empty: the digest is taken over re-serialized bytes, and
+    /// a seal from before images must keep its digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<SealedImage>,
 }
 
 impl Seal {
@@ -251,6 +301,18 @@ pub struct Receipt {
     pub seal_sha256: String,
     pub assets: Vec<ReceiptAsset>,
     pub verified_at: chrono::DateTime<chrono::Utc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ReceiptImage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReceiptImage {
+    pub name: String,
+    /// `<repository>:<version>`, what a user pulls.
+    pub reference: String,
+    pub index: String,
+    /// `verified`, or `rehearsal` when nothing was pushed, tagged or read.
+    pub outcome: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -258,6 +320,24 @@ pub struct ReceiptAsset {
     pub name: String,
     pub url: String,
     pub sha256: String,
+}
+
+/// What the receipt must say about the sealed images.
+pub fn receipt_images(j: &Journal, seal: &Seal) -> Vec<ReceiptImage> {
+    let outcome = if j.publishes_images() {
+        "verified"
+    } else {
+        "rehearsal"
+    };
+    seal.images
+        .iter()
+        .map(|i| ReceiptImage {
+            name: i.name.clone(),
+            reference: format!("{}:{}", i.repository, j.version),
+            index: i.index.clone(),
+            outcome: outcome.into(),
+        })
+        .collect()
 }
 
 /// A receipt proves verification only when its bytes are the recorded ones
@@ -282,10 +362,12 @@ pub fn check_receipt(path: &std::path::Path, j: &Journal, seal: &Seal) -> Result
         && Some(r.release_id) == j.release.draft_id
         && r.release_id == seal.release_id
         && r.seal_sha256 == seal.digest()
-        && names == want;
+        && names == want
+        && r.images == receipt_images(j, seal);
     if !bound {
         return Err(
-            "the receipt does not name this release, its seal and every sealed file".into(),
+            "the receipt does not name this release, its seal and every sealed file and image"
+                .into(),
         );
     }
     Ok(r)

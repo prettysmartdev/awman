@@ -85,6 +85,210 @@ fn expect(errors: &mut Vec<String>, ok: bool, what: &str) {
     }
 }
 
+/// CI gate and asset build runs; the image runs are counted separately.
+fn ci_and_build_dispatches(s: &Store) -> usize {
+    count(s, "dispatch ci.yml ") + count(s, "dispatch release.yml ")
+}
+/// Images of the current plan that have the version tag.
+fn tagged_images(s: &Store) -> usize {
+    s.packages
+        .values()
+        .filter(|p| p.tags.contains_key(VERSION))
+        .count()
+}
+/// Every planned image was built in one run, and its version tag serves the
+/// digest its record names.
+fn images_complete(e: &mut Vec<String>, world: &Path, s: &Store) {
+    let images = journal(world)["images"].clone();
+    let planned = forge_dir::plan_for(s, &"2".repeat(40))["images"].clone();
+    let planned = planned.as_array().map_or(0, Vec::len);
+    expect(
+        e,
+        images.as_object().is_some_and(|i| i.len() == planned)
+            && images.as_object().is_some_and(|i| {
+                i.values().all(|r| {
+                    let package = &s.packages[r["repository"].as_str().unwrap_or_default()];
+                    package.tags.get(VERSION).map(String::as_str) == r["index"].as_str()
+                })
+            }),
+        "an image version tag does not serve the recorded digest",
+    );
+    expect(
+        e,
+        count(s, "dispatch images.yml ") == 1,
+        "the images were not built in exactly one run",
+    );
+    expect(
+        e,
+        count(s, "tag-image ") == planned,
+        "an image tag was written more than once",
+    );
+}
+fn tagged_once(w: &Path, s: &Store, tag_runs: usize) -> Vec<String> {
+    let mut e = complete(w, s, 5);
+    expect(
+        &mut e,
+        count(s, "dispatch images-tag.yml ") == tag_runs,
+        &format!("expected {tag_runs} tagging runs"),
+    );
+    expect(
+        &mut e,
+        count(s, "tag ") == 1,
+        "the Git tag was touched again",
+    );
+    e
+}
+/// Stopped before the seal: no draft, no Git tag and no image tag.
+fn unsealed(s: &Store) -> Vec<String> {
+    let mut e = Vec::new();
+    expect(
+        &mut e,
+        s.releases.is_empty() && s.tags.is_empty() && tagged_images(s) == 0,
+        "something was sealed, tagged or published",
+    );
+    e
+}
+fn set_codex_public<const PUBLIC: bool>(w: &Path) {
+    Dir {
+        path: w.to_path_buf(),
+    }
+    .with(|s| {
+        s.packages
+            .get_mut("ghcr.io/prettysmartdev/awman-codex")
+            .expect("seeded package")
+            .public = PUBLIC;
+    });
+}
+
+/// Default agent images (issue #204): a failure at each step of the image
+/// path, driven through the same command as every other release fault.
+fn image_scenarios() -> Vec<Scenario> {
+    const TAG_DISPATCH: &str = "dispatch:images-tag.yml";
+    vec![
+        Scenario {
+            name: "image-build-failed",
+            setup: |s| {
+                s.script.images.fail.insert(1, "product".into());
+            },
+            calls: vec![call(Some("build-failed")), call(Some("build-failed"))],
+            check: |_, s| {
+                let mut e = unsealed(s);
+                expect(
+                    &mut e,
+                    count(s, "rerun ") == 0 && count(s, "dispatch images.yml ") == 1,
+                    "a failed image build was retried",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "image-push-transport",
+            setup: |s| {
+                s.script.images.fail.insert(1, "transport".into());
+            },
+            calls: vec![call(None)],
+            check: |w, s| {
+                let mut e = tagged_once(w, s, 1);
+                expect(
+                    &mut e,
+                    count(s, "rerun ") == 1,
+                    "a failed push was not rerun exactly once",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "image-package-private",
+            setup: |s| {
+                for p in s.packages.values_mut() {
+                    p.public = false;
+                }
+            },
+            calls: vec![call(Some("image-package-unavailable"))],
+            check: |_, s| {
+                let mut e = unsealed(s);
+                expect(
+                    &mut e,
+                    count(s, "dispatch ") + count(s, "push ") + count(s, "claim ") == 0,
+                    "work started before preflight passed",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "image-record-missing",
+            setup: |s| s.script.images.missing = Some("record".into()),
+            calls: vec![call(Some("image-evidence-invalid"))],
+            check: |_, s| unsealed(s),
+        },
+        Scenario {
+            name: "image-tag-partial",
+            // The first tagging run fails after one of the tags. The Git tag
+            // is public by then; the same command writes only the rest.
+            setup: |s| {
+                s.script.images_tag.fail.insert(1, "partial".into());
+            },
+            calls: vec![call(Some("image-tag-failed")), call(None)],
+            check: |w, s| tagged_once(w, s, 2),
+        },
+        Scenario {
+            name: "image-tag-killed",
+            // Killed right after the tagging run was sent: the resume waits
+            // for that run instead of sending another.
+            setup: |s| {
+                s.script.images_tag.run_s = 300; // still running at the resume
+                s.faults.push(fault(TAG_DISPATCH, 1, "crash-after-commit"));
+            },
+            calls: vec![call(Some("killed")), call(None)],
+            check: |w, s| {
+                let mut e = tagged_once(w, s, 1);
+                expect(
+                    &mut e,
+                    count(s, "fault ") == 1 && tagged_images(s) == 3,
+                    "not killed after the dispatch, or an image is untagged",
+                );
+                e
+            },
+        },
+        Scenario {
+            name: "image-tag-response-lost",
+            setup: |s| s.faults.push(fault(TAG_DISPATCH, 1, "error-after-commit")),
+            calls: vec![call(None)],
+            check: |w, s| {
+                let mut e = tagged_once(w, s, 1);
+                expect(&mut e, count(s, "fault ") == 1, "no response was lost");
+                e
+            },
+        },
+        Scenario {
+            name: "image-verify-private",
+            // Published, but one package is not public when it is verified.
+            setup: |s| s.faults.push(fault("checkpoint:verify", 1, "error")),
+            calls: vec![
+                call(Some("network")),
+                Call {
+                    before: |w| {
+                        set_codex_public::<false>(w);
+                        assert!(!w
+                            .join(format!("state/{VERSION}/evidence/receipt.json"))
+                            .exists());
+                    },
+                    ..call(Some("image-tag-failed"))
+                },
+                Call {
+                    before: |w| {
+                        assert!(!w
+                            .join(format!("state/{VERSION}/evidence/receipt.json"))
+                            .exists());
+                        set_codex_public::<true>(w);
+                    },
+                    ..call(None)
+                },
+            ],
+            check: |w, s| tagged_once(w, s, 2),
+        },
+    ]
+}
 /// Publication completed with exactly the sealed bytes at R.
 fn complete(world: &Path, s: &Store, dispatches: usize) -> Vec<String> {
     let mut e = Vec::new();
@@ -98,12 +302,13 @@ fn complete(world: &Path, s: &Store, dispatches: usize) -> Vec<String> {
     );
     expect(
         &mut e,
-        count(s, "dispatch ") == dispatches,
+        ci_and_build_dispatches(s) == dispatches,
         &format!(
-            "expected {dispatches} dispatches, saw {}",
-            count(s, "dispatch ")
+            "expected {dispatches} CI and build dispatches, saw {}",
+            ci_and_build_dispatches(s)
         ),
     );
+    images_complete(&mut e, world, s);
     expect(
         &mut e,
         world
@@ -324,7 +529,7 @@ pub fn scenarios() -> Vec<Scenario> {
                 );
                 expect(
                     &mut e,
-                    count(s, "dispatch ") == 5,
+                    ci_and_build_dispatches(s) == 5 && count(s, "dispatch images") == 1,
                     "resume dispatched again",
                 );
                 expect(
@@ -1063,6 +1268,7 @@ pub fn scenarios() -> Vec<Scenario> {
     ];
     scenarios.extend(super::native::rehearsal::scenarios());
     scenarios.extend(recovery_scenarios());
+    scenarios.extend(image_scenarios());
     scenarios
 }
 
@@ -1226,12 +1432,17 @@ fn recovery_scenarios() -> Vec<Scenario> {
 const RELEASE_YML: &str = "jobs:\n  validate:\n    steps:\n      - name: Smoke\n        run: cargo xtask smoke\n      - name: Validated release asset\n        uses: actions/upload-artifact@v7\n";
 
 /// Delete the retained hosted proof the seal depends on (verified CI JSON
-/// and every `build.json`), keeping the journal.
+/// and every `build.json` and `image.json`), keeping the journal.
 fn remove_hosted_evidence(w: &Path) {
     let state = w.join(format!("state/{VERSION}"));
     if let Ok(d) = std::fs::read_dir(state.join("ci")) {
         for f in d.flatten() {
             let _ = std::fs::remove_file(f.path());
+        }
+    }
+    if let Ok(d) = std::fs::read_dir(state.join("evidence/images")) {
+        for f in d.flatten() {
+            let _ = std::fs::remove_file(f.path().join("image.json"));
         }
     }
     if let Ok(d) = std::fs::read_dir(state.join("assets")) {
@@ -1767,6 +1978,13 @@ pub fn want(name: &str) -> Option<timing::Want> {
         },
         // A controller-only repair resumes on the same exact-commit evidence.
         "controller-repair-reuses-evidence" => w("verified", "complete", Stopped),
+        // ── Default agent images ──
+        "image-push-transport" | "image-tag-response-lost" => Want::complete(4),
+        "image-build-failed" => w("failed", "complete", Stopped),
+        "image-package-private" => w("blocked", "incomplete", NONE),
+        "image-record-missing" => w("failed", "complete", NONE),
+        "image-tag-partial" | "image-verify-private" => w("verified", "complete", Stopped),
+        "image-tag-killed" => w("verified", "incomplete", Killed),
         _ => return None,
     })
 }

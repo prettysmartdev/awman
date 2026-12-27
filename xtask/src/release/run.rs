@@ -377,6 +377,10 @@ fn rebuild(
         native_stage: BTreeMap::new(),
         decided_at_raw: doc.decided_at_raw.clone(),
         preflight: None,
+        images_run: None,
+        images: BTreeMap::new(),
+        images_tag: None,
+        images_tagged: BTreeSet::new(),
     };
     let done = |j: &mut Journal, phase: &str| {
         j.phases.insert(
@@ -404,6 +408,17 @@ fn rebuild(
             run_id: Some(*run),
             ..Default::default()
         };
+    }
+    if let Some(run) = doc.images_run {
+        j.images_run = Some(super::journal::ImagesRun {
+            dispatch: super::journal::Dispatch {
+                key: j.key("images"),
+                acked: true,
+                run_id: Some(run),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
     }
     j.release.draft_id = doc.draft_id;
     if doc.schema == 1 {
@@ -501,12 +516,21 @@ fn restore_sealed_evidence(
     }
     j.native = serde_json::from_value(ev["native"].clone())
         .map_err(|e| Stop::new("seal-mismatch", format!("native evidence: {e}")))?;
+    if let Some(images) = ev.get("images") {
+        j.images = serde_json::from_value(images["items"].clone())
+            .map_err(|e| Stop::new("seal-mismatch", format!("image evidence: {e}")))?;
+        if let Some(run) = &mut j.images_run {
+            run.run_attempt = images["run_attempt"].as_u64().unwrap_or(0) as u32;
+        }
+    }
     if ev != super::evidence::release_evidence(j)
         || j.native.len() != plan.native.len()
         || !plan
             .native
             .iter()
             .all(|n| j.native.get(&n.id).is_some_and(|r| r.outcome == "passed"))
+        || !super::phases::images::complete(plan, j)
+        || seal.images != super::phases::images::sealed(plan, j)
     {
         return Err(Stop::new(
             "seal-mismatch",
@@ -1147,6 +1171,7 @@ fn resume_checks(ctx: &mut Ctx) -> Step {
                 },
                 linux_host: ctx.linux_host.as_deref(),
                 rehearsal: ctx.j.rehearsal,
+                publishes_images: ctx.j.publishes_images(),
             },
             version: &ctx.j.tag_name(),
             commit: &ctx.j.commit,
@@ -1296,6 +1321,7 @@ fn start_new(
                     },
                     linux_host: linux_host.as_deref(),
                     rehearsal: opts.rehearse,
+                    publishes_images: !opts.rehearse && opts.rehearsal_repo.is_none(),
                 },
                 version: &tag_name,
                 commit: &head.commit,
@@ -1391,6 +1417,10 @@ fn start_new(
         native_stage: BTreeMap::new(),
         decided_at_raw: opts.decided_at_raw.clone(),
         preflight: Some(preflight),
+        images_run: None,
+        images: BTreeMap::new(),
+        images_tag: None,
+        images_tagged: BTreeSet::new(),
     };
     j.timing = meta;
     j.phases.insert(
@@ -1478,7 +1508,7 @@ fn still_done(ctx: &mut Ctx, phase: &str) -> Step<bool> {
                             .as_deref()
                             == Some(sha)
                     })
-                })
+                }) && super::phases::images::retained(ctx)
         }
         "land" => {
             let main = ctx
@@ -1498,7 +1528,7 @@ fn still_done(ctx: &mut Ctx, phase: &str) -> Step<bool> {
                 t.annotated
                     && t.commit == j.commit
                     && super::evidence::tag_seal(&t.message).as_deref() == Some(seal.as_str())
-            })
+            }) && super::phases::images::all_tagged(ctx)?
         }
         "publish" => {
             let id = j.release.draft_id;
