@@ -1446,7 +1446,8 @@ does the same each time:
 
 - Queued commands are cancelled, and running ones are killed, without the usual
   time to finish. A setup that still runs is stopped, except when a session
-  that had no owner gets its first lease.
+  that had no owner gets its first lease. A stopped setup leaves the session
+  `failed`. No owner can use it any more, so create a new one.
 - They end as `cancelled`, with `failure.code` `lease_expired`, `lease_lost`
   (taken over) or `lease_released`.
 - Nothing more of them is pushed, no snapshot that is still `pending` is stored,
@@ -2231,7 +2232,7 @@ curl -sk https://localhost:9876/v1/worker/commands/<command-id>/events \
 - An unknown command ID returns HTTP 404. A queued command with no log yet stays connected while it waits for a worker.
 - The `Content-Type` response header is `text/event-stream`.
 - While a command waits for a worker, the server sends an id-less `status_message` event saying it is waiting, then an SSE comment (`: waiting for command progress`) every 15 seconds. A quiet live stream also gets an id-less `: keepalive` comment every 15 seconds. Comments do not advance the resume cursor. There is no server-side worker-wait deadline and no `event: timeout`; HTTP client timeouts are separate from command completion. With cURL, use `-N` to display frames as they arrive and `--max-time 0` to disable cURL's overall timeout for long-running commands.
-- `attempt` is the 1-based execution number for the command. After a restart, a command whose completion was recorded before the interruption is finalized without being dispatched again. A command interrupted before completion is ended or queued again ([After a daemon restart](#after-a-daemon-restart)); if it is queued again, its next execution has a higher `attempt` number and sequence numbering starts again at 0. Its first persisted event is a `status_message` with phase `queue` and message `re-queued after restart (attempt N)`. If the server cannot read required recovery data, startup fails with the storage error rather than risking a duplicate side effect; fix or remove the damaged recovery file named by the error before restarting. `events.log` appends every attempt, preserving earlier events.
+- `attempt` is the 1-based execution number for the command. After a restart, a command whose completion was recorded before the interruption is finalized without being dispatched again. A command interrupted before completion is ended or queued again ([After a daemon restart](#after-a-daemon-restart)); if it is queued again, its next execution has a higher `attempt` number and sequence numbering starts again at 0. Its first persisted event is a `status_message` with phase `queue` and message `re-queued after restart (attempt N)`. A damaged recovery file does not keep the daemon from starting: awman sets it aside, logs it, and ends the command with `execution_lost` instead of risking a duplicate side effect. Only an unusable database stops the start. `events.log` appends every attempt, preserving earlier events.
 
 **Resume a stream:** pass the last persisted event ID as `Last-Event-ID` or as the `after` query parameter. The server replays persisted events strictly after that cursor; for a terminal command it also sends the terminal `done` frame so the client can observe completion. This terminal `done` is sent even when the supplied cursor equals or exceeds its ID, so clients should accept a repeated completion notification. If both resume inputs are provided, `?after=` takes precedence. Since earlier attempts remain in `events.log`, a cursor from an earlier attempt is valid and replay continues after it into later attempts. If the cursor's attempt is not present in the log, is 0, or is newer than the command's current attempt, replay restarts at the beginning of the current attempt with a comment such as `: resuming from the start of attempt 2`. A malformed effective cursor returns HTTP 400. A valid query cursor overrides even a malformed `Last-Event-ID` header.
 
@@ -3264,7 +3265,9 @@ Failure codes you may see in `result.failure` or a frame: `agent_mode_conflict`,
 `agent_not_ready`, `stale_execution`, `stale_revision`, `startup_timeout`,
 `status_support_insufficient`, `delivery_unknown`, `agent_turn_failed`,
 `agent_protocol_error`, `runtime_wait_failed`, `output_incomplete`, `cleanup_timeout` and
-`execution_lost`.
+`execution_lost`. `credentials_changed` (`error_status` 409) means that the conversation
+exists but can't be resumed: a credential of its interrupted run changed, or its secrets
+were not sent again ([Resuming after a crash](03-agent-sessions.md#resuming-after-a-crash)).
 
 **Cancellation and deadlines.** Cancelling the command stops the owned agent within
 `agents.automation.cancelTimeout` — an interrupt first, then a forced stop of only that

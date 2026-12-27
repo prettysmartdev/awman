@@ -300,8 +300,9 @@ for the protocol.
   never seen consumed) and is **not** re-queued or replayed. Its result names the native
   conversation if the agent had reported it. The daemon stops what the run left, saves
   its history and releases the profile by itself; until cleanup is confirmed the profile
-  stays `closing`. Continue with `--agent-session` and an explicit prompt in a new
-  execution. A run that was sent with command secrets needs them again within 24 hours,
+  stays `closing`, and the daemon keeps trying. Continue with `--agent-session` and an explicit prompt in a new
+  execution (not with OpenCode 2.x, whose conversations awman does not save). A run that
+  was sent with command secrets needs them again within 24 hours,
   and a credential that changed since refuses that conversation
   (`credentials_changed`); see
   [Resuming after a crash](03-agent-sessions.md#resuming-after-a-crash).

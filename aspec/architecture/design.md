@@ -1530,7 +1530,7 @@ period after a restart and then with a kill, and retries with a growing delay. O
 successful listing that shows none removes the row, and never while the command's own
 code can still launch one. What waits for that runs then: the teardown of a cancelled
 workflow, the release of settings profiles and the close of a draining session. No
-trouble with the runtime is an error of the start; unreadable data is.
+trouble with the runtime is an error of the start; an unusable database is.
 
 ### Leases and their fence
 

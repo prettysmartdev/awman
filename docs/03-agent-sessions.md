@@ -1662,11 +1662,12 @@ awman agents profile delete review --agent claude --yes
 Only one execution can write a profile at a time. A crashed or unfinished execution
 leaves it `closing` until awman confirms the container is gone and the snapshot is
 safe. `profile close` retries that cleanup against the runtime recorded for the profile, and also removes a container that was created and never started; if sanitizing fails, the previous
-consistent snapshot is kept. You do not have to run it after a crash: the next launch with the profile, or the daemon's next start, stops and removes whatever the lost run left and then releases the profile by itself. If awman cannot confirm that the container is gone or who owns it, the profile stays `closing` and its private run data is preserved. That is the case while the runtime is unavailable, and also when awman now uses another runtime endpoint (for example another Docker daemon) than the one that ran the agent. Make that endpoint available again; awman then retries. `profile list`, `close` and `delete` print their result in the terminal; in the TUI it appears in the status log (a failed close as an error), and through the API it is the command's `data` (the same JSON as `--json`) with a failed command status. A failed close exits non-zero. A live execution must be cancelled through its own
+consistent snapshot is kept. You do not have to run it after a crash: the next launch with the profile stops and removes whatever the lost run left and then releases the profile by itself. A daemon does the same in the background: at its start for its own commands, and every ten minutes for every profile. Commands that use another profile never wait for this. If awman cannot confirm that the container is gone or who owns it, the profile stays `closing` and its private run data is preserved. That is the case while the runtime is unavailable, and also when awman now uses another runtime endpoint (for example another Docker daemon) than the one that ran the agent. Make that endpoint available again; awman then retries. `profile list`, `close` and `delete` print their result in the terminal; in the TUI it appears in the status log (a failed close as an error), and through the API it is the command's `data` (the same JSON as `--json`) with a failed command status. A failed close exits non-zero. A live execution must be cancelled through its own
 command controls. Only an `inactive` profile can be deleted, and deletion removes its
 history. awman keeps the current and previous snapshot with no time-based expiry.
 `profile list` shows state and counts, never conversation IDs, transcript text or
-host paths. See [Configuration](07-configuration.md#agent-settings-profiles) for where
+host paths; `waiting_history_count` in its JSON says how many interrupted runs
+[wait for their secrets](#resuming-after-a-crash). See [Configuration](07-configuration.md#agent-settings-profiles) for where
 profiles live.
 
 ### Resuming a native conversation (`--agent-session`)
@@ -1681,9 +1682,10 @@ ID from another profile, or history that was not retained fails before launch
 Resuming starts a new process over the saved provider history; it does not attach to
 a running one and never re-sends an unfinished task. If the previous run was
 interrupted or its outcome is unknown, resume it with an explicit follow-up prompt
-instead of an idle `chat`. OpenCode databases are exported only for a known schema;
-for an unknown one settings are still kept but exact resume is refused with
-`native_capability_unavailable`. The saved history of OpenCode 1.x and 2.x is not
+instead of an idle `chat`. OpenCode 2.x keeps its conversations in a database, which
+awman does not save: the settings are kept, but resuming is refused with
+`native_capability_unavailable`. The same applies to an OpenCode 1.x that uses such a
+database. The saved history of OpenCode 1.x and 2.x is not
 interchangeable. Native-resume evidence in awman's own tests uses POSIX hosts only.
 
 #### Resuming after a crash
@@ -1708,7 +1710,24 @@ The wait for command secrets ends after 24 hours, when a command resumes the
 conversation with different secrets, or with `agents profile close`. The waiting history
 is then deleted, and the conversation is refused with `credentials_changed`. A resume
 without any secret is refused with the same code, but the history keeps waiting. Until
-then other commands can use the profile for other conversations.
+then other commands can use the profile for other conversations. At most 16 histories
+wait in one profile; one more ends the oldest wait.
+
+A running daemon deletes an expired history within about ten minutes, also when nobody
+uses the profile or its repository any more. If another command is using the profile at
+that moment, it is deleted after that command. Without a running daemon it stays on
+disk, readable only by you, until the next daemon start or the next command with a
+settings profile in that repository.
+
+Only the process that knows the run's credentials can tell that one has changed. For a
+command of the daemon that is the daemon. If another awman, perhaps with a different
+environment, comes across the interrupted run first, it saves the history if it can
+prove it, and otherwise leaves it waiting in the same way. The answer
+`credentials_changed` then comes from the daemon, or from the command that resumes the
+conversation, so resume it from the environment that the run had. For a run that you
+started in a terminal, only the resuming command decides.
+
+OpenCode 2.x has no resume after a crash, because awman does not save its conversations.
 
 Earlier conversations in the profile stay usable in every case. Do not rotate a
 credential or change the environment before you have resumed an interrupted
