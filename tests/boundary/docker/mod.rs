@@ -9,6 +9,7 @@
 pub mod engine;
 mod project;
 mod protected_git;
+mod recovery;
 mod source;
 #[cfg(unix)]
 pub(crate) mod tls;
