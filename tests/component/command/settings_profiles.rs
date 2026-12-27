@@ -23,6 +23,8 @@ struct Resources {
     label: Option<String>,
     running: bool,
     unavailable: bool,
+    /// Created and not started: neither listing has it.
+    unlisted: bool,
     /// Still listed, but gone by the time it is inspected.
     vanished: bool,
     stops: usize,
@@ -95,7 +97,7 @@ impl AgentRuntimeEngine for Runtime {
     }
     fn list_stopped(&self) -> Result<Vec<AgentHandle>, EngineError> {
         let r = self.resources.lock().unwrap();
-        Ok(if !r.running {
+        Ok(if !r.running && !r.unlisted {
             r.handle.clone().into_iter().collect()
         } else {
             vec![]
@@ -106,7 +108,7 @@ impl AgentRuntimeEngine for Runtime {
     }
     fn resource_label(&self, h: &AgentHandle, _: &str) -> Result<Option<String>, EngineError> {
         let r = self.resources.lock().unwrap();
-        if r.vanished {
+        if r.vanished || r.handle.is_none() {
             return Err(EngineError::AgentNotFound { id: h.id.clone() });
         }
         Ok(r.label.clone())
@@ -1170,27 +1172,182 @@ async fn identity_mismatch_never_publishes_a_replacement_conversation() {
     assert!(resumed
         .observe_native_session(NativeSessionId::parse(wrong).unwrap())
         .is_err());
+    let rejected = resumed.run_state().run_dir;
     let m = resumed
-        .leave(runtime.clone(), TurnStateAtExit::Unknown)
+        .leave(runtime, TurnStateAtExit::Unknown)
         .await
         .unwrap();
-    assert_eq!(m.state, ProfileState::Closing);
-    assert_eq!(m.native_sessions.len(), 1);
-    let l = layout(&session, "review");
-    let lease = l.try_lock(Duration::ZERO).unwrap().unwrap();
-    let spec = first_party("claude").unwrap().profile_state.unwrap();
-    let m = reconcile(
-        &lease,
-        m,
-        ReconcileMode::StopOwned,
-        runtime,
-        &spec,
-        TurnStateAtExit::Unknown,
-    )
-    .await
-    .unwrap();
+    // The container is gone, so the profile is free with its earlier history.
+    assert_eq!(m.state, ProfileState::Inactive, "{:?}", m.cleanup);
+    assert!(!rejected.exists());
+    assert!(matches!(
+        m.last_publication.unwrap().status,
+        PublicationStatus::RetainedPrevious
+    ));
     assert_eq!(m.native_sessions.len(), 1);
     assert_eq!(m.native_sessions[0].id.as_str(), id);
+}
+
+async fn resume(
+    session: &Session,
+    id: &str,
+    runtime: Arc<Runtime>,
+) -> Result<Option<ProfileSession>, CommandError> {
+    enter(
+        session,
+        &AgentName::new("claude").unwrap(),
+        &request("review", Some(id)),
+        &run(),
+        &first_party("claude").unwrap(),
+        runtime,
+    )
+    .await
+}
+/// A resumed run stopped before its agent confirmed the conversation stays
+/// locked while its container may still run, and the next run is accepted
+/// once it is gone.
+#[tokio::test]
+#[cfg(unix)] // settings profiles are unix-only
+async fn an_unconfirmed_resume_stays_locked_until_its_container_is_gone() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    for case in ["running", "created, not started", "runtime unavailable"] {
+        let s = TestSandbox::new();
+        let session = session(&s);
+        let runtime = Runtime::new();
+        let p = start(&session, "review", runtime.clone()).await;
+        transcript(&p, id);
+        p.leave(runtime.clone(), TurnStateAtExit::Complete)
+            .await
+            .unwrap();
+        let mut p = resume(&session, id, runtime.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let run_dir = p.run_state().run_dir;
+        let name = format!("awman-profile-{}", p.execution_id().as_str());
+        {
+            let mut r = runtime.resources.lock().unwrap();
+            r.label = Some(p.execution_id().as_str().into());
+            r.handle = Some(AgentHandle {
+                id: name.clone(),
+                name,
+                image_tag: "test".into(),
+                started_at: chrono::Utc::now(),
+            });
+            r.running = case == "running";
+            r.unlisted = case == "created, not started";
+            r.unavailable = case == "runtime unavailable";
+        }
+        p.reject_native_identity().unwrap();
+        let m = p
+            .leave(runtime.clone(), TurnStateAtExit::Interrupted)
+            .await
+            .unwrap();
+        assert_eq!(m.state, ProfileState::Closing, "{case}");
+        assert!(
+            matches!(
+                resume(&session, id, runtime.clone()).await,
+                Err(CommandError::SettingsProfileBusy(_))
+            ),
+            "{case}"
+        );
+        assert!(run_dir.exists(), "{case}");
+        {
+            let mut r = runtime.resources.lock().unwrap();
+            assert_eq!((r.stops, r.removes), (0, 0), "{case}");
+            r.handle = None;
+            r.running = false;
+            r.unavailable = false;
+        }
+        let p = resume(&session, id, runtime.clone())
+            .await
+            .unwrap()
+            .expect(case);
+        assert!(!run_dir.exists(), "{case}");
+        p.leave(runtime.clone(), TurnStateAtExit::Complete)
+            .await
+            .unwrap();
+    }
+}
+
+/// The whole command against the production Docker backend: an agent that ends
+/// without a line of output fails its own run and leaves the profile usable.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)] // settings profiles are unix-only
+async fn a_resumed_run_that_ends_before_its_first_line_leaves_the_profile_usable() {
+    use awman::command::{
+        commands::{
+            api_server::event_bus::EventBus,
+            exec_prompt::{ExecPromptCommand, ExecPromptCommandFlags},
+            Command,
+        },
+        dispatch::Engines,
+        launch::SessionLaunchFlags,
+    };
+    use awman::frontend::api::command_frontend::ApiDispatchFrontend;
+    let world = super::project::journeys::World::new(
+        "command::settings_profiles::a_resumed_run_that_ends_before_its_first_line_leaves_the_profile_usable",
+    );
+    std::fs::write(world.api.join(".awman/Dockerfile.claude"), "FROM scratch\n").unwrap();
+    let session = world.default_session(&world.api);
+    let engines = Engines::build(&session).unwrap();
+    let id = "11111111-1111-4111-8111-111111111111";
+    let p = enter(
+        &session,
+        &AgentName::new("claude").unwrap(),
+        &request("review", None),
+        &run(),
+        &first_party("claude").unwrap(),
+        engines.runtime.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    transcript(&p, id);
+    p.leave(engines.runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    // No container is left once `docker run` has ended.
+    world
+        .docker
+        .on(&["inspect"])
+        .stderr("no such object\n")
+        .exit(1);
+    for (attempt, exit) in [(1, 0), (2, 137), (3, 0)] {
+        world.docker.on(&["run"]).exit(exit);
+        let flags = ExecPromptCommandFlags {
+            prompt: Some("follow up".into()),
+            session: SessionLaunchFlags {
+                agent: Some("claude".into()),
+                non_interactive: true,
+                profile: request("review", Some(id)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let error = ExecPromptCommand::new(flags, engines.clone(), session.clone())
+            .run_with_frontend(Box::new(ApiDispatchFrontend::new(
+                "exec prompt",
+                &[],
+                EventBus::new(128).sender(),
+            )))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CommandError::NativeSessionNotFound),
+            "run {attempt}: {error}"
+        );
+        let launches = world.docker.calls();
+        let launches: Vec<_> = launches.iter().filter(|c| c.argv[0] == "run").collect();
+        assert_eq!(launches.len(), attempt, "run {attempt} reached Docker");
+        assert!(launches[attempt - 1].argv.iter().any(|arg| arg == id));
+        let lease = layout(&session, "review")
+            .try_lock(Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let m = lease.read_manifest().unwrap().unwrap();
+        assert_eq!(m.state, ProfileState::Inactive, "{:?}", m.cleanup);
+    }
 }
 #[test]
 fn sanitizer_allowlists_preserve_restrictions_and_drop_credential_endpoints() {

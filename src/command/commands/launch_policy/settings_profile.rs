@@ -734,6 +734,22 @@ async fn reconcile_inner(
             // execution owns it. Preserve the profile until that is resolved.
             return Ok(false);
         }
+        if mode == ReconcileMode::VerifyOnly && owner_probe.native_identity_rejected {
+            // A run stopped in its first moments can leave a container that is
+            // created but not started. The listings omit it and it may still
+            // start, so look it up by its configured name as well.
+            let configured = crate::engine::agent_runtime::AgentHandle {
+                id: owner_probe.resource_name.clone(),
+                name: owner_probe.resource_name.clone(),
+                image_tag: String::new(),
+                started_at: chrono::Utc::now(),
+            };
+            if let Some(label) = label_of(&configured)? {
+                if label.is_none_or(|label| label == owner_probe.execution_id.as_str()) {
+                    return Ok(false);
+                }
+            }
+        }
         // list_running_all/list_stopped completed successfully and no resource
         // carries this execution label, so the recorded execution is gone even
         // if the backend's resource name differs from the preview name.
@@ -784,37 +800,25 @@ async fn reconcile_inner(
         lease.write_manifest(&m)?;
         return Ok(m);
     }
-    if !owner.run_initialized {
+    // Nothing here may be published: the import never finished, or the agent
+    // never confirmed the conversation it was asked to resume.
+    let discarded = if !owner.run_initialized {
+        Some("private run initialization was interrupted")
+    } else if owner.native_identity_rejected {
+        Some("provider did not confirm the requested conversation")
+    } else {
+        None
+    };
+    if let Some(reason) = discarded {
         lease.remove_run_dir(&owner.execution_id)?;
         m.last_publication = Some(ProfilePublication {
             generation: m.current_generation,
             at: now(),
             status: PublicationStatus::RetainedPrevious,
-            reason: Some("private run initialization was interrupted".into()),
+            reason: Some(reason.into()),
         });
         inactive(&mut m);
         lease.write_manifest(&m)?;
-        return Ok(m);
-    }
-    if owner.native_identity_rejected {
-        if mode == ReconcileMode::StopOwned {
-            lease.remove_run_dir(&owner.execution_id)?;
-            m.last_publication = Some(ProfilePublication {
-                generation: m.current_generation,
-                at: now(),
-                status: PublicationStatus::RetainedPrevious,
-                reason: Some("provider did not confirm the requested conversation".into()),
-            });
-            inactive(&mut m);
-            lease.write_manifest(&m)?;
-        } else {
-            mark_closing(
-                lease,
-                &mut m,
-                CleanupReason::SnapshotRejected,
-                Some("provider did not confirm the requested conversation".into()),
-            )?;
-        }
         return Ok(m);
     }
     let output_incomplete =
