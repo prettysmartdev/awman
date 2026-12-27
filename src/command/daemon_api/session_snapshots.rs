@@ -233,7 +233,8 @@ fn storage(source: DataError) -> AdmissionError {
 
 fn check_open(store: &SqliteSessionStore, session: &str) -> Result<(), AdmissionError> {
     match store.command_admission(session).map_err(storage)? {
-        SessionCommandAdmission::Accepted => Ok(()),
+        // A snapshot is also taken beside a running container.
+        SessionCommandAdmission::Accepted | SessionCommandAdmission::CleanupPending => Ok(()),
         other => Err(AdmissionError::Session(other)),
     }
 }

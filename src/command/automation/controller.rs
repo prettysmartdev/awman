@@ -496,6 +496,18 @@ impl ExecutionController {
             .map(|(_, r)| r.clone())
     }
 
+    /// Whether the owner of an execution still runs, here or in another
+    /// process.
+    pub fn is_live(store: &AutomationStore, id: &ExecutionId) -> Result<bool, String> {
+        Ok(global().cell(id).is_some_and(|cell| {
+            !cell
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finished
+        }) || store.lease_held(id).map_err(store_error)?)
+    }
+
     /// Crash recovery: every execution a dead owner left launching, running
     /// or with pending publication is finalized without replay. An unsettled
     /// turn without provider acknowledgement becomes `delivery_unknown`; an
@@ -507,15 +519,7 @@ impl ExecutionController {
     /// the commands that need finalization.
     pub fn recover(store: &AutomationStore) -> Result<Vec<CommandId>, String> {
         store.recover_credential_updates().map_err(store_error)?;
-        let live = |id: &ExecutionId| -> Result<bool, String> {
-            Ok(global().cell(id).is_some_and(|cell| {
-                !cell
-                    .state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .finished
-            }) || store.lease_held(id).map_err(store_error)?)
-        };
+        let live = |id: &ExecutionId| Self::is_live(store, id);
         let mut commands = Vec::new();
         for record in store.list_recoverable().map_err(store_error)? {
             if record.launch_phase == LaunchPhase::Ended || live(&record.execution_id)? {

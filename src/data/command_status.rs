@@ -39,6 +39,32 @@ pub struct CommandCompletion {
     pub finished_at: String,
 }
 
+/// What happens to a command that was running when awman stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnRestart {
+    /// It is queued again.
+    Rerun,
+    /// It ends, and is never started again.
+    End,
+}
+
+impl OnRestart {
+    /// The spelling in the API and in `commands.on_restart`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rerun => "rerun",
+            Self::End => "end",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Rerun, Self::End]
+            .into_iter()
+            .find(|choice| choice.as_str() == value)
+    }
+}
+
 /// The lifecycle of one API command row (`commands.status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

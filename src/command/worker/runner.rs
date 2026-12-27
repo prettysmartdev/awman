@@ -2,9 +2,11 @@
 use super::*;
 use crate::command::commands::api_server::{
     event_bus::{EventBus, EventBusSender},
+    owned_runtime::{CommandContainers, CommandStops},
     queue_worker::{LeasePostProcess, QueueWorker, QueueWorkerDeps},
 };
 use crate::data::{
+    command_cleanups::CleanupReason,
     execution_event::{CommandStatusKind, EventPayload, ExecutionEvent},
     fs::api_db::{CommandFailure, CommandResult},
     session::{Session, SessionOpenOptions, SessionType},
@@ -74,6 +76,19 @@ pub(super) fn secret_redaction(
         }
     }
     redaction
+}
+
+/// A stop of the job's containers was not confirmed: keep trying.
+pub(super) fn hold_until_gone(
+    store: &Arc<crate::data::fs::api_db::SqliteSessionStore>,
+    job_id: &str,
+) {
+    let job = crate::data::ids::CommandId::parse(job_id).expect("generated job id");
+    if let Err(error) =
+        CommandCleanupStore::new(store.clone()).insert(&job, CleanupReason::StopNotConfirmed)
+    {
+        tracing::error!(%error, id = %job_id, "failed to record the cleanup of a lease");
+    }
 }
 
 /// Restart never re-executes a lease; a durable name marker identifies lost values.
@@ -1069,18 +1084,19 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
             None
         };
         let stop_containers = || async {
-            if let Err(error) =
-                crate::command::commands::api_server::owned_runtime::stop_command_containers(
+            // The run itself ends its phase containers, and may already be in
+            // the teardown that this cancel started.
+            if let Err(error) = CommandContainers::of(&job_id)
+                .agents_only()
+                .stop(
                     self.shared.engines.runtime.clone(),
-                    &job_id,
                     crate::engine::agent_runtime::StopRequest::graceful(),
                 )
                 .await
-                .and_then(
-                    crate::command::commands::api_server::owned_runtime::CommandStops::into_result,
-                )
+                .and_then(CommandStops::into_result)
             {
                 tracing::error!(%error, id = %job_id, "failed to stop cancelled command containers");
+                hold_until_gone(&self.shared.store, &job_id);
                 // The work server must not take the workspace as free,
                 // whoever cancelled the job.
                 let mut finish = active.finish.lock().unwrap();

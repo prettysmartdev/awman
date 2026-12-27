@@ -172,48 +172,29 @@ impl CommandLifecycleStore {
         })
     }
 
-    /// Includes previously finalized rows so crash recovery is repeatable.
-    pub fn cancelled_command_ids(&self) -> Result<Vec<CommandId>, DataError> {
+    /// Bootstrap: every queued command with a cancel marker becomes
+    /// `cancelled` (exit 130, result error "cancelled"). Returns their ids.
+    pub fn cancel_marked_queued(&self, finished_at: &str) -> Result<Vec<CommandId>, DataError> {
         self.store.with_conn(|conn| {
-            let mut stmt = conn.prepare("SELECT c.id FROM commands c JOIN command_cancellations k ON k.command_id=c.id WHERE c.status='cancelled'")?;
-            let rows = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        })
-    }
-
-    /// Bootstrap: every `queued`/`pending`/`running` row with a cancel marker
-    /// becomes `cancelled` (exit 130, result error "cancelled"), so the stale
-    /// recovery that follows never requeues it. Returns the ids.
-    pub fn finalize_interrupted_cancellations(
-        &self,
-        finished_at: &str,
-    ) -> Result<Vec<CommandId>, DataError> {
-        self.store.with_conn(|conn| {
-            let rows: Vec<(CommandId, String)> = {
-                let mut stmt = conn.prepare(
-                    "SELECT c.id, k.requested_at FROM commands c
-                     JOIN command_cancellations k ON k.command_id = c.id
-                     WHERE c.status IN ('queued', 'pending', 'running')",
-                )?;
-                let rows = stmt
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                rows
-            };
-            for (id, requested_at) in &rows {
-                conn.execute(
-                    "UPDATE commands SET status = 'cancelled', exit_code = ?1, finished_at = ?2, result = ?3
-                     WHERE id = ?4 AND status IN ('queued', 'pending', 'running')
-                       AND NOT EXISTS (SELECT 1 FROM agent_executions WHERE command_id = commands.id AND (launch_phase != 'ended' OR pending_events_json IS NOT NULL))",
+            let mut stmt = conn.prepare(
+                "UPDATE commands SET status = 'cancelled', exit_code = ?1, finished_at = ?2,
+                        result = json_set(?3, '$.cancelled_at', (SELECT requested_at FROM
+                            command_cancellations k WHERE k.command_id = commands.id))
+                 WHERE status IN ('queued', 'pending')
+                   AND id IN (SELECT command_id FROM command_cancellations)
+                 RETURNING id",
+            )?;
+            let ids = stmt
+                .query_map(
                     params![
                         CANCELLED_EXIT_CODE,
                         finished_at,
-                        cancelled_result_json(Some(requested_at)),
-                        id
+                        cancelled_result_json(None)
                     ],
-                )?;
-            }
-            Ok(rows.into_iter().map(|(id, _)| id).collect())
+                    |row| row.get(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ids)
         })
     }
 

@@ -17,6 +17,7 @@ use crate::command::{
     },
     dispatch::Engines,
     error::CommandError,
+    recovery::{CleanupParts, ContainerCleanups},
 };
 use crate::data::{
     config::{env::EnvSnapshot, EffectiveConfig},
@@ -162,12 +163,26 @@ impl DaemonRuntime {
         let worker = Arc::new(WorkerShared {
             api,
             command_cancels,
+            recovery: recovered.recovery.clone(),
         });
         let worker_feature = WorkerFeature::new(
             worker.clone(),
             b.push_frontend_factory,
             settings.worker.clone(),
         );
+        // As long as the daemon, whichever features are on.
+        let cleanups = ContainerCleanups::new(CleanupParts {
+            store: worker.store.clone(),
+            lifecycle_store: worker.lifecycle_store.clone(),
+            lifecycle: worker.lifecycle(),
+            sessions: worker.sessions.clone(),
+            runtime: engines.runtime.clone(),
+            paths: worker.paths.clone(),
+            cancels: worker.command_cancels.clone(),
+            teardown: worker_feature.clone(),
+        })?;
+        let cleanup_task = cleanups.spawn(core.shutdown());
+        cleanups.wait_at_start().await;
         let engine_host =
             super::features::engine::engine_host(&core, b.engine_presentation.clone());
         let squad_feature = SquadFeature::new(
@@ -218,6 +233,7 @@ impl DaemonRuntime {
             squad_feature,
             apply_worker: Box::new(move |s| worker_feature.apply_settings(s)),
             changes: tokio::sync::Mutex::new(()),
+            cleanup_task: Mutex::new(Some(cleanup_task)),
             shutdown_done: std::sync::atomic::AtomicBool::new(false),
             terminals: Default::default(),
         });

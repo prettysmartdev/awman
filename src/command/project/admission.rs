@@ -243,15 +243,17 @@ impl ProjectAdmissions {
         if seed.project_membership() != Some(&snapshot.pin().membership()) {
             return Err(refusal(AdmissionRefusal::JobMismatch));
         }
+        use crate::data::fs::api_db::SessionCommandAdmission;
+        let admission = api.store.command_admission(&request.session_id)?;
+        if admission == SessionCommandAdmission::CleanupPending {
+            return Err(CommandError::SessionCleanupPending);
+        }
         if !api
             .lifecycle()
             .setup_readiness(&request.session_id)
             .await
             .is_ready()
-            || !matches!(
-                api.store.command_admission(&request.session_id)?,
-                crate::data::fs::api_db::SessionCommandAdmission::Accepted
-            )
+            || admission != SessionCommandAdmission::Accepted
         {
             return Err(refusal(AdmissionRefusal::Unauthorized));
         }
@@ -299,7 +301,7 @@ impl ProjectAdmissions {
         )?;
         api.paths
             .prepare_command_dir(&request.session_id, &command_id)?;
-        api.store.enqueue_command_with_terminal_input(
+        api.store.enqueue_command_with_terms(
             &command_id,
             &request.session_id,
             "exec prompt",
@@ -312,7 +314,7 @@ impl ProjectAdmissions {
                 profile_owner: true,
                 ..Default::default()
             },
-            false,
+            Default::default(),
         )?;
         Ok(
             serde_json::json!({"id": command_id, "command_id": command_id, "session_id": request.session_id, "status": "queued"}),

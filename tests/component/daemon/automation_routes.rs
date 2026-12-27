@@ -20,6 +20,8 @@ fn submission(args: &[&str], interaction: Interaction) -> CommandSubmission {
     CommandSubmission {
         secrets: None,
         allow_remote_input: false,
+        on_restart: None,
+        lease_epoch: None,
         interaction: Some(interaction),
         subcommand: "chat".into(),
         args: args.iter().map(|s| (*s).to_owned()).collect(),

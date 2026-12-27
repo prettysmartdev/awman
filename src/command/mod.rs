@@ -53,3 +53,5 @@ pub mod git_credential_helper;
 pub mod worker;
 
 pub mod project;
+
+pub mod recovery;

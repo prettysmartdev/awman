@@ -24,6 +24,7 @@ use crate::command::commands::api_server::session_setup::BusSessionSetupPresente
 use crate::command::commands::api_server::{CancelOutcome, CloseOutcome, SetupReadiness};
 use crate::command::session_create::SessionCreateRequest;
 use crate::data::command_status::CommandStatus;
+use crate::data::command_status::OnRestart;
 use crate::data::execution_event::{EventCursor, ExecutionEvent};
 use crate::data::fs::api_db::SessionCommandAdmission;
 use crate::data::fs::api_db::SessionRecord;
@@ -211,6 +212,10 @@ struct CreateCommandRequest {
     subcommand: String,
     args: Vec<String>,
     #[serde(default)]
+    on_restart: Option<OnRestart>,
+    #[serde(default)]
+    lease_epoch: Option<serde_json::Number>,
+    #[serde(default)]
     labels: Labels,
     /// An inline work item for `exec prompt` / `exec workflow`: staged
     /// privately and treated as a remote work item, whatever
@@ -277,6 +282,12 @@ pub struct CommandResponse {
     /// WI 0143: whether `/awman/output` was actually mounted, once known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     outputs_mounted: Option<bool>,
+    /// As the command's sender set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    on_restart: Option<OnRestart>,
+    /// `pending` while the command's containers are not confirmed gone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleanup_status: Option<crate::data::automation::CleanupStatus>,
 }
 
 /// Capabilities a client can detect without parsing the version. Append only.
@@ -297,6 +308,8 @@ impl From<CreateCommandRequest> for CommandSubmission {
         Self {
             secrets: body.secrets.0,
             allow_remote_input: body.allow_remote_input,
+            on_restart: body.on_restart,
+            lease_epoch: body.lease_epoch,
             subcommand: body.subcommand,
             args: body.args,
             labels: body.labels,
@@ -334,6 +347,14 @@ fn admission_error(error: AdmissionError, session_id: &str) -> Response {
                 "session_id": session_id,
                 "hint": "Session is shutting down and no longer accepts commands."
             }))
+        }
+        AdmissionError::Session(SessionCommandAdmission::CleanupPending) => {
+            ApiError::from_command_error(&crate::command::error::CommandError::SessionCleanupPending).with_details(
+                serde_json::json!({
+                    "session_id": session_id,
+                    "hint": "Try again later, or use another session."
+                }),
+            )
         }
         AdmissionError::Session(SessionCommandAdmission::Closed) => {
             ApiError::session_not_found(format!("Session '{}' is closed", session_id))
@@ -477,6 +498,10 @@ fn command_response(
         automation,
         origin: job.origin,
         outputs_mounted: job.outputs_mounted,
+        on_restart: c.on_restart,
+        cleanup_status: c
+            .cleanup_pending
+            .then_some(crate::data::automation::CleanupStatus::Pending),
         allow_remote_input: c.allow_remote_input,
         listener: c.listener.clone(),
         listener_name: c.listener_name.clone(),

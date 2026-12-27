@@ -1068,6 +1068,8 @@ async fn profile_api_admission_requires_authenticated_local_owner() {
     let command = || CommandSubmission {
         secrets: None,
         allow_remote_input: false,
+        on_restart: None,
+        lease_epoch: None,
         interaction: None,
         subcommand: "agents profile list".into(),
         args: vec![],

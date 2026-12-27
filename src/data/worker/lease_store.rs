@@ -120,6 +120,14 @@ impl LeaseStore {
         )
     }
 
+    /// The lease that a job runs under.
+    pub fn for_job(&self, job: &str) -> Result<Option<LeaseRecord>, DataError> {
+        self.one(
+            "SELECT record FROM worker_leases WHERE job_id = ?1 ORDER BY claimed_at DESC LIMIT 1",
+            job,
+        )
+    }
+
     fn one(&self, sql: &str, key: &str) -> Result<Option<LeaseRecord>, DataError> {
         let json: Option<String> = self
             .store

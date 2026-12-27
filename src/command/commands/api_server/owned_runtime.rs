@@ -10,6 +10,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use crate::command::commands::launch_policy::settings_profile::EXECUTION_LABEL;
+use crate::data::ids::ExecutionId;
 use crate::data::oci_identity::ImageIdentity;
 use crate::data::session::Session;
 use crate::engine::agent_runtime::{
@@ -18,6 +20,15 @@ use crate::engine::agent_runtime::{
 };
 use crate::engine::container::options::{ContainerName, ResolvedContainerOptions};
 use crate::engine::error::EngineError;
+
+/// What follows [`command_container_prefix`] in the name of a container that
+/// runs a workflow's setup or teardown.
+pub(crate) const PHASE: &str = "phase-";
+
+/// The container of an agent execution under a settings profile.
+fn execution_container(execution: &ExecutionId) -> String {
+    format!("awman-profile-{}", execution.as_str())
+}
 
 /// Name prefix of every container launched for `command_id`.
 pub fn command_container_prefix(command_id: &str) -> String {
@@ -51,59 +62,104 @@ impl CommandStops {
     }
 }
 
-/// Stop and remove every container launched for `command_id`, in whatever
-/// state: one that was created and never started could still start. An error
-/// means that they could not be listed. Runs on the blocking pool, where it
-/// finishes even if the caller stops waiting.
-pub async fn stop_command_containers(
-    runtime: Arc<dyn AgentRuntimeEngine>,
-    command_id: &str,
-    request: StopRequest,
-) -> Result<CommandStops, EngineError> {
-    let command_id = command_id.to_string();
-    tokio::task::spawn_blocking(move || {
-        stop_command_containers_blocking(runtime.as_ref(), &command_id, &request)
-    })
-    .await
-    .map_err(|e| EngineError::Other(format!("the stop task failed: {e}")))?
+/// The containers of one command.
+#[derive(Debug, Clone)]
+pub struct CommandContainers {
+    command_id: String,
+    executions: Vec<ExecutionId>,
+    spare_phases: bool,
 }
 
-/// The containers are stopped at the same time, so this takes about as long
-/// as the slowest one.
-fn stop_command_containers_blocking(
-    runtime: &dyn AgentRuntimeEngine,
-    command_id: &str,
-    request: &StopRequest,
-) -> Result<CommandStops, EngineError> {
-    let handles = runtime.list_all_with_name_prefix(&command_container_prefix(command_id))?;
-    let results: Vec<_> = std::thread::scope(|scope| {
-        let stops: Vec<_> = handles
-            .iter()
-            .map(|handle| scope.spawn(move || runtime.stop(handle, request)))
-            .collect();
-        stops
-            .into_iter()
-            .map(|stop| stop.join().expect("container stop panicked"))
-            .collect()
-    });
-    let mut stops = CommandStops::default();
-    for (handle, result) in handles.iter().zip(results) {
-        match result.and_then(StopOutcome::into_result) {
-            Ok(()) => stops.gone += 1,
-            Err(error) => {
-                tracing::warn!(
-                    command_id,
-                    container = %handle.name,
-                    %error,
-                    "Failed to stop a cancelled command's container"
-                );
-                stops
-                    .not_confirmed
-                    .push(format!("{}: {error}", handle.name));
-            }
+impl CommandContainers {
+    pub fn of(command_id: &str) -> Self {
+        Self {
+            command_id: command_id.into(),
+            executions: Vec::new(),
+            spare_phases: false,
         }
     }
-    Ok(stops)
+
+    /// Also those of its agent executions, which are named after the execution.
+    pub fn with_executions(mut self, executions: Vec<ExecutionId>) -> Self {
+        self.executions = executions;
+        self
+    }
+
+    /// Only its agents. Its own process still runs, and may already be in the
+    /// teardown that follows them.
+    pub fn agents_only(mut self) -> Self {
+        self.spare_phases = true;
+        self
+    }
+
+    /// Stop and remove them, in whatever state: one that was created and
+    /// never started could still start. An error means that they could not be
+    /// listed. Runs on the blocking pool, where it finishes even if the
+    /// caller stops waiting.
+    pub async fn stop(
+        self,
+        runtime: Arc<dyn AgentRuntimeEngine>,
+        request: StopRequest,
+    ) -> Result<CommandStops, EngineError> {
+        tokio::task::spawn_blocking(move || self.stop_blocking(runtime.as_ref(), &request))
+            .await
+            .map_err(|e| EngineError::Other(format!("the stop task failed: {e}")))?
+    }
+
+    fn list(&self, runtime: &dyn AgentRuntimeEngine) -> Result<Vec<AgentHandle>, EngineError> {
+        let prefix = command_container_prefix(&self.command_id);
+        let mut handles = runtime.list_all_with_name_prefix(&prefix)?;
+        if self.spare_phases {
+            let phases = format!("{prefix}{PHASE}");
+            handles.retain(|handle| !handle.name.starts_with(&phases));
+        }
+        for execution in &self.executions {
+            handles.extend(runtime.list_all_with_label(EXECUTION_LABEL, execution.as_str())?);
+            handles.extend(runtime.list_all_with_name_prefix(&execution_container(execution))?);
+        }
+        let mut seen = std::collections::HashSet::new();
+        handles.retain(|handle| seen.insert(handle.id.clone()));
+        Ok(handles)
+    }
+
+    /// The containers are stopped at the same time, so this takes about as
+    /// long as the slowest one.
+    fn stop_blocking(
+        &self,
+        runtime: &dyn AgentRuntimeEngine,
+        request: &StopRequest,
+    ) -> Result<CommandStops, EngineError> {
+        let command_id = self.command_id.as_str();
+        let handles = self.list(runtime)?;
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let stops: Vec<_> = handles
+                .iter()
+                .map(|handle| scope.spawn(move || runtime.stop(handle, request)))
+                .collect();
+            stops
+                .into_iter()
+                .map(|stop| stop.join().expect("container stop panicked"))
+                .collect()
+        });
+        let mut stops = CommandStops::default();
+        for (handle, result) in handles.iter().zip(results) {
+            match result.and_then(StopOutcome::into_result) {
+                Ok(()) => stops.gone += 1,
+                Err(error) => {
+                    tracing::warn!(
+                        command_id,
+                        container = %handle.name,
+                        %error,
+                        "Failed to stop a command's container"
+                    );
+                    stops
+                        .not_confirmed
+                        .push(format!("{}: {error}", handle.name));
+                }
+            }
+        }
+        Ok(stops)
+    }
 }
 
 /// Delegates to `inner`, naming each launch that has no explicit name after
@@ -827,7 +883,7 @@ mod measurement_tests {
             ..Default::default()
         });
         let (stops, ()) = tokio::join!(
-            stop_command_containers(runtime.clone(), "c1", StopRequest::graceful()),
+            CommandContainers::of("c1").stop(runtime.clone(), StopRequest::graceful()),
             async { runtime.arrive() }
         );
         assert_eq!(stops.unwrap().into_result().unwrap(), 4);
@@ -841,7 +897,8 @@ mod measurement_tests {
             stuck: Some("b"),
             ..Default::default()
         });
-        let stops = stop_command_containers(runtime.clone(), "c1", StopRequest::graceful())
+        let stops = CommandContainers::of("c1")
+            .stop(runtime.clone(), StopRequest::graceful())
             .await
             .unwrap();
         assert_eq!((stops.gone, stops.not_confirmed.len()), (2, 1));

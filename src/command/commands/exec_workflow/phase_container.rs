@@ -261,9 +261,13 @@ impl PhaseContainerFactory<'_> {
                     LaunchFacts::phase_step(step.kind, &step.description)
                         .on_runtime(self.runtime.runtime_kind()),
                 );
-                let name = self
-                    .name_prefix
-                    .map(|prefix| format!("{prefix}phase-{}", uuid::Uuid::new_v4().simple()));
+                let name = self.name_prefix.map(|prefix| {
+                    format!(
+                        "{prefix}{}{}",
+                        crate::command::commands::api_server::owned_runtime::PHASE,
+                        uuid::Uuid::new_v4().simple()
+                    )
+                });
                 let request = crate::engine::container::background::BackgroundLaunchRequest {
                     private_git: self.transport,
                     labels: &[],

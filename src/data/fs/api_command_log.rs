@@ -276,7 +276,7 @@ impl CommandStateWriter {
     }
 
     /// The saved cleanup is still owed: teardown did not run beside an agent
-    /// that may still be running, so the next start finishes it.
+    /// that may still be running, so it runs once that agent is gone.
     pub fn keep_cleanup(&self) {
         self.cleanup_kept
             .store(true, std::sync::atomic::Ordering::SeqCst);

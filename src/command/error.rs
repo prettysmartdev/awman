@@ -578,6 +578,9 @@ pub enum CommandError {
     #[error("the session was created without snapshots")]
     SnapshotsNotEnabled,
 
+    #[error("a container of an earlier command in this session may still be running; awman keeps trying to remove it")]
+    SessionCleanupPending,
+
     /// The caller's epoch is lower than one that the session has seen.
     #[error("lease_epoch {epoch} is lower than one that this session has seen")]
     SnapshotLeaseLost { epoch: u64 },
@@ -1102,6 +1105,7 @@ impl CommandError {
         | CommandError::SnapshotWorkspaceChanged { .. }
         | CommandError::SnapshotsOwnerOnly
         | CommandError::SnapshotsNotEnabled
+        | CommandError::SessionCleanupPending
         | CommandError::SnapshotLeaseLost { .. }
         | CommandError::SnapshotPending { .. }
         | CommandError::SnapshotReleaseBusy
@@ -1191,6 +1195,7 @@ impl CommandError {
             | "snapshot_workspace_changed"
             | "snapshots_not_enabled"
             | "snapshot_pending"
+            | "session_cleanup_pending"
             | "merge_target_dirty"
             | "merge_conflict"
             | "worktree_exists"
@@ -1440,6 +1445,7 @@ impl CommandError {
             | CommandError::SnapshotWorkspaceChanged { .. }
             | CommandError::SnapshotsOwnerOnly
             | CommandError::SnapshotsNotEnabled
+            | CommandError::SessionCleanupPending
             | CommandError::SnapshotLeaseLost { .. }
             | CommandError::SnapshotPending { .. }
             | CommandError::SnapshotReleaseBusy
@@ -1696,6 +1702,7 @@ impl CommandError {
             CommandError::SnapshotWorkspaceChanged { .. } => "snapshot_workspace_changed",
             CommandError::SnapshotsOwnerOnly => "forbidden",
             CommandError::SnapshotsNotEnabled => "snapshots_not_enabled",
+            CommandError::SessionCleanupPending => "session_cleanup_pending",
             CommandError::SnapshotLeaseLost { .. } => "lease_lost",
             CommandError::SnapshotPending { .. } => "snapshot_pending",
             CommandError::SnapshotReleaseBusy => "worker_busy",

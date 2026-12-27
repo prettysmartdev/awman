@@ -483,7 +483,7 @@ package = "awman-cli"
 target = "test:component"
 contracts = ["component-daemon"]
 requires = []
-paths = ["tests/component/daemon/**", "src/command/daemon_runtime/**", "src/command/instance/**", "src/engine/daemon/**", "src/command/daemon/**", "src/frontend/daemon/**", "src/command/context/**", "src/command/daemon_api/**", "src/frontend/api/**", "src/data/context/**", "src/engine/workflow/context_files.rs", "src/command/project/**", "src/data/project/**", "src/data/worker/**", "src/command/worker/project.rs", "src/command/worker/events.rs", "src/data/frontend_protocol.rs", "src/data/instance_snapshot.rs", "src/data/terminal.rs", "src/command/terminals/**", "src/engine/terminal_hub/**"]
+paths = ["tests/component/daemon/**", "src/command/recovery/**", "src/data/command_cleanups.rs", "src/command/daemon_runtime/**", "src/command/instance/**", "src/engine/daemon/**", "src/command/daemon/**", "src/frontend/daemon/**", "src/command/context/**", "src/command/daemon_api/**", "src/frontend/api/**", "src/data/context/**", "src/engine/workflow/context_files.rs", "src/command/project/**", "src/data/project/**", "src/data/worker/**", "src/command/worker/project.rs", "src/command/worker/events.rs", "src/data/frontend_protocol.rs", "src/data/instance_snapshot.rs", "src/data/terminal.rs", "src/command/terminals/**", "src/engine/terminal_hub/**"]
 filter = "test(/^daemon::/)"
 
 [suites.component-squad]

@@ -14,10 +14,11 @@ use crate::command::session_create::{
     SessionCreatePlan, SessionCreatePolicy, SessionCreateRequest,
 };
 use crate::data::api_lifecycle_store::{CommandLifecycleStore, RunRecord};
+use crate::data::command_status::OnRestart;
 use crate::data::error::DataError;
 use crate::data::fs::api_db::{
-    IdempotencyBegin, IdempotencyOwner, IdempotencyResource, IdempotencyScope, LabelOwner,
-    NewSessionRow, RemoteSessionFields, SessionCommandAdmission, SqliteSessionStore,
+    CommandTerms, IdempotencyBegin, IdempotencyOwner, IdempotencyResource, IdempotencyScope,
+    LabelOwner, NewSessionRow, RemoteSessionFields, SessionCommandAdmission, SqliteSessionStore,
 };
 use crate::data::fs::api_labels::Labels;
 use crate::data::fs::api_paths::ApiPaths;
@@ -41,6 +42,11 @@ pub struct SessionSubmission {
 pub struct CommandSubmission {
     pub secrets: Option<Arc<crate::data::secret::CommandSecrets>>,
     pub allow_remote_input: bool,
+    /// What happens to the command if awman stops while it runs. `None` is
+    /// the default of its kind.
+    pub on_restart: Option<OnRestart>,
+    /// The epoch of the owner lease that the sender works under.
+    pub lease_epoch: Option<serde_json::Number>,
     pub interaction: Option<crate::data::config::daemon::Interaction>,
     pub subcommand: String,
     pub args: Vec<String>,
@@ -146,6 +152,20 @@ impl CommandSubmission {
             .parse_raw_args_with_profile(&path, &self.args, frontend)
             .map_err(AdmissionError::CommandValidation)?;
         self.validate_inline_work_item(&parsed, &catalogue.canonical_path(&path))?;
+        if self.on_restart == Some(OnRestart::Rerun) {
+            let refused = if parsed.automation_mode().is_some() {
+                Some("on_restart \"rerun\" is not possible with --automation: an automation run is never started again")
+            } else if self.lease_epoch.is_some() {
+                Some("on_restart \"rerun\" is not possible with lease_epoch: the owner of the lease starts a new command")
+            } else {
+                None
+            };
+            if let Some(refused) = refused {
+                return Err(AdmissionError::CommandValidation(
+                    CommandError::InvalidRequest(refused.into()),
+                ));
+            }
+        }
         Ok(parsed)
     }
 
@@ -840,7 +860,7 @@ impl ApiAdmission {
                 .insert(id.clone(), secrets.clone());
         }
 
-        if let Err(e) = self.store.enqueue_command_with_terminal_input(
+        if let Err(e) = self.store.enqueue_command_with_terms(
             command_id,
             session_id,
             &body.subcommand,
@@ -848,7 +868,11 @@ impl ApiAdmission {
             &log_path.to_string_lossy(),
             &body.labels,
             &self.request_context,
-            body.allow_remote_input,
+            CommandTerms {
+                allow_remote_input: body.allow_remote_input,
+                on_restart: body.on_restart,
+                lease_epoch: None,
+            },
         ) {
             inline_store.discard(session_id, command_id);
             self.engines.ephemeral_secrets.remove(&id);

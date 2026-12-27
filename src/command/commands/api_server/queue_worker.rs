@@ -14,6 +14,7 @@ use super::runtime::ApiSessionLifecycle;
 use crate::command::daemon_api::session_snapshots::SessionSnapshotWork;
 use crate::command::dispatch::{CommandOutcome, Dispatch, Engines};
 use crate::data::api_lifecycle_store::CommandLifecycleStore;
+use crate::data::command_cleanups::{CleanupReason, CommandCleanupStore};
 use crate::data::command_status::{CommandCompletion, CommandStatus};
 use crate::data::execution_event::{
     CommandStatusKind, EventPayload, PhaseStatusKind, StepStatusKind, FIRST_ATTEMPT,
@@ -25,7 +26,6 @@ use crate::data::fs::api_db::{
 };
 use crate::data::fs::api_paths::ApiPaths;
 use crate::data::session_manager::SessionManager;
-use crate::data::session_status::SessionStatus;
 
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounded row-write attempts for one completion; the sidecar covers the rest.
@@ -737,7 +737,7 @@ pub(crate) fn terminal_payload(command: &CommandRecord) -> EventPayload {
 
 /// Finish a command which never had a worker (setup failed, queued cancel),
 /// or repair its final pair at startup. No active bus exists for such a row.
-pub(super) fn finalize_unowned_command(
+pub(crate) fn finalize_unowned_command(
     store: &SqliteSessionStore,
     paths: &ApiPaths,
     id: &str,
@@ -1053,30 +1053,18 @@ pub struct QueueWorkerDeps<F: ApiCommandFrontendFactory> {
 }
 
 impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
-    /// Finish cancelled teardown before starting the normal worker pool.
-    pub async fn recover_cancelled_cleanup(
-        &self,
-    ) -> Result<(), crate::command::error::CommandError> {
-        // One record that cannot be recovered (for example, a named project
-        // that was edited or deleted since) must not block recovery of the
-        // later ones (security review L21). The first failure is returned.
-        let mut first_error = None;
-        for id in self.lifecycle_store.cancelled_command_ids()? {
-            if let Err(error) = self.recover_cancelled_one(&id).await {
-                tracing::warn!(command = %id.as_str(), %error, "cancelled cleanup recovery failed");
-                first_error.get_or_insert(error);
-            }
-        }
-        first_error.map_or(Ok(()), Err)
-    }
-
-    async fn recover_cancelled_one(
+    /// Run the teardown that a cancelled command still owes, if any. The
+    /// caller has seen that the command's containers are gone.
+    pub(crate) async fn finish_cancelled_teardown(
         &self,
         id: &crate::data::ids::CommandId,
     ) -> Result<(), crate::command::error::CommandError> {
         let Some(cmd) = self.store.get_command(id.as_str())? else {
             return Ok(());
         };
+        if cmd.status != CommandStatus::Cancelled {
+            return Ok(());
+        }
         let Some(cleanup) = self
             .paths
             .read_command_cleanup(&cmd.session_id, id.as_str())?
@@ -1119,8 +1107,6 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         // restarting sequence zero must not append duplicate event ids.
         self.paths
             .remove_command_cleanup(&cmd.session_id, id.as_str())?;
-        self.post_execution_check(&cmd.session_id, id.as_str())
-            .await;
         Ok(())
     }
 
@@ -1812,10 +1798,12 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         let handle = tokio::runtime::Handle::current();
         let command_path = subcommand.clone();
         let span = tracing::Span::current();
+        let running = self.cancels.enter(&command_id);
         let job = std::thread::Builder::new()
             .name("awman-command".into())
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
+                let _running = running;
                 let _span = span.enter();
                 let outcome = handle.block_on(
                     std::panic::AssertUnwindSafe(async move {
@@ -2037,11 +2025,20 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         // Cleanup has finished. Retire its recovery recipe before publishing
         // the terminal row; a crash after this point needs no repeated cleanup.
         // A cancelled run that skipped teardown beside an agent it could not
-        // stop keeps the recipe, and the next start finishes that teardown.
+        // stop keeps the recipe, and its teardown runs once the agent is gone.
         if state_writer.cleanup_kept() {
-            tracing::warn!(%command_id, "Cancelled teardown is kept for the next start");
+            tracing::warn!(%command_id, "Cancelled teardown waits for its agent to be gone");
         } else if let Err(error) = self.paths.remove_command_cleanup(&session_id, &command_id) {
             tracing::warn!(%error, "Failed to retire command cleanup recipe");
+        }
+        // The stop of a cancelled agent can fail without this command knowing,
+        // so nothing else starts in the session before its containers are seen
+        // to be gone.
+        if status == CommandStatus::Cancelled || state_writer.cleanup_kept() {
+            let cleanups = CommandCleanupStore::new(self.store.clone());
+            if let Err(error) = cleanups.insert(&secret_id, CleanupReason::StopNotConfirmed) {
+                tracing::error!(%command_id, %error, "Failed to record the cleanup of a cancelled command");
+            }
         }
         context_finish
             .publish(
@@ -2197,11 +2194,8 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         });
     }
 
-    /// Finish closing a draining session, and close a `/v1/worker/runs` session
-    /// asked to `close_on_finish` once its run command (`command_id`) is
-    /// terminal — `done`, `error` and `cancelled` alike. Both go through the
-    /// one `ApiSessionLifecycle::close`, so a remote clone is deleted exactly
-    /// as `DELETE /v1/worker/sessions/{id}` would.
+    /// [`ApiSessionLifecycle::after_command`], once the settings profiles of
+    /// the session were looked at.
     async fn post_execution_check(&self, session_id: &str, command_id: &str) {
         if let Some(session) = self.sessions.get_by_key(session_id) {
             let snapshot = session.read().await.clone();
@@ -2216,21 +2210,13 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
             }
         }
 
-        let closing = match self.store.get_session(session_id) {
-            Ok(session) => session.is_some_and(|s| s.status == SessionStatus::Closing),
-            Err(error) => {
-                tracing::error!(session_id, command_id, %error, "Failed to read session after command");
-                false
-            }
-        };
-        let run_finished = matches!(
-            self.lifecycle_store.run_for_session(&crate::data::ids::WorkerSessionId::parse(session_id).expect("validated persisted resource id")),
-            Ok(Some(ref run)) if run.close_on_finish && run.command_id.as_str() == command_id
-        );
-        if closing || run_finished {
-            if let Err(error) = self.lifecycle.close(session_id).await {
-                tracing::error!(worker_id = %self.worker_id, %error, session_id, "Failed to finish closing session");
-            }
+        let id = crate::data::ids::CommandId::parse(command_id).expect("persisted command id");
+        if let Err(error) = self
+            .lifecycle
+            .after_command(&self.lifecycle_store, session_id, &id)
+            .await
+        {
+            tracing::error!(worker_id = %self.worker_id, %error, session_id, "Failed to finish closing session");
         }
     }
 }
