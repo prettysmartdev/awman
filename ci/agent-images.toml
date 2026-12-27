@@ -22,7 +22,9 @@ template = "base"
 # Must equal the FROM line of templates/Dockerfile.base.
 from = "debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c"
 # Compressed size of one platform, in MiB. The image test fails above it.
-max_compressed_mib = 700
+# Limits are about 25% above the sizes measured on linux/amd64 on 2026-12-27
+# (base 288, codex 484, opencode 366, opencode-v2 410); claude is not measured yet.
+max_compressed_mib = 360
 # What the image test proves is present and runs (docs/11-runtimes.md lists the same).
 tools = [
   "git", "git-lfs", "gh", "ssh",
@@ -40,7 +42,7 @@ source = "https://github.com/openai/codex/blob/main/LICENSE"
 reviewed = "2026-12-27"
 publish = true
 version = ["codex", "--version"]
-max_compressed_mib = 1024
+max_compressed_mib = 620
 # Licence texts the upstream package does not ship; added under
 # /usr/share/licenses/awman-agent/ by the image build.
 notices = "codex"
@@ -52,7 +54,7 @@ source = "https://github.com/anomalyco/opencode/blob/dev/LICENSE"
 reviewed = "2026-12-27"
 publish = true
 version = ["opencode", "--version"]
-max_compressed_mib = 1024
+max_compressed_mib = 460
 notices = "opencode"
 
 [[agent]]
@@ -62,7 +64,7 @@ source = "https://github.com/anomalyco/opencode/blob/dev/LICENSE"
 reviewed = "2026-12-27"
 publish = true
 version = ["opencode", "--version"]
-max_compressed_mib = 1024
+max_compressed_mib = 520
 notices = "opencode"
 
 [[agent]]
