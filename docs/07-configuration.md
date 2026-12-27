@@ -1282,7 +1282,7 @@ A `closing` profile cannot be launched with or deleted. Run
 `awman agents profile close NAME --agent AGENT` to retry cleanup; if awman still
 cannot sanitize the new snapshot, close keeps the previous consistent one. The next
 launch with the profile also retries that cleanup and releases it by itself once the
-container is gone, unless awman could not confirm in time that a cancelled agent had stopped. A profile
+container is gone, unless a cancelled run may still create its container. A profile
 used by a live command is never taken over by `close` — cancel that command instead.
 `awman agents profile delete NAME --agent AGENT --yes` removes an inactive profile and
 its history; two simultaneous commands on one profile name get `settings_profile_busy`

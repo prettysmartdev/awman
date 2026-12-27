@@ -233,7 +233,7 @@ impl ProfileSession {
         self.lease.write_manifest(&self.manifest)?;
         Ok(())
     }
-    /// Record that a cancelled run was not confirmed stopped in time.
+    /// Record that a cancelled run's runtime client was still alive at its end.
     pub fn stop_unconfirmed(&mut self) -> Result<(), CommandError> {
         self.manifest
             .owner
@@ -640,6 +640,9 @@ async fn reconcile_inner(
         .to_duration();
     let deadline = Instant::now() + budget;
     let owner_probe = owner.clone();
+    // Set once a lookup has seen this execution's container.
+    let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw = seen.clone();
     let operation = tokio::task::spawn_blocking(move || -> Result<bool, EngineError> {
         if runtime.runtime_name() != owner_probe.runtime {
             return Err(EngineError::Config(
@@ -670,6 +673,7 @@ async fn reconcile_inner(
                     return Ok(false);
                 }
                 found = Some(*handle);
+                saw.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             if handle.name == owner_probe.resource_name && label.is_none() {
                 same_name_without_label = true;
@@ -745,7 +749,7 @@ async fn reconcile_inner(
             // execution owns it. Preserve the profile until that is resolved.
             return Ok(false);
         }
-        if mode == ReconcileMode::VerifyOnly && owner_probe.native_identity_rejected {
+        if mode == ReconcileMode::StopOwned || owner_probe.native_identity_rejected {
             // A run stopped in its first moments can leave a container that is
             // created but not started. Docker's listings omit it and it may
             // still start, so look it up by its configured name as well.
@@ -755,10 +759,19 @@ async fn reconcile_inner(
                 image_tag: String::new(),
                 started_at: chrono::Utc::now(),
             };
-            if let Some(label) = label_of(&configured)? {
-                if label.is_none_or(|label| label == owner_probe.execution_id.as_str()) {
-                    return Ok(false);
+            let ours = |label: &Option<String>| {
+                label.as_deref() == Some(owner_probe.execution_id.as_str())
+            };
+            let mut label = label_of(&configured)?;
+            if label.as_ref().is_some_and(ours) {
+                saw.store(true, std::sync::atomic::Ordering::SeqCst);
+                if mode == ReconcileMode::StopOwned {
+                    runtime.stop(&configured)?;
+                    label = label_of(&configured)?;
                 }
+            }
+            if label.is_some_and(|label| label.is_none() || ours(&label)) {
+                return Ok(false);
             }
         }
         // list_running_all/list_stopped completed successfully and no resource
@@ -766,7 +779,15 @@ async fn reconcile_inner(
         // if the backend's resource name differs from the preview name.
         Ok(true)
     });
-    match tokio::time::timeout(budget, operation).await {
+    let checked = tokio::time::timeout(budget, operation).await;
+    if seen.load(std::sync::atomic::Ordering::SeqCst) {
+        // An execution creates one container, so from now on its absence
+        // proves that it is gone.
+        if let Some(owner) = &mut m.owner {
+            owner.stop_unconfirmed = false;
+        }
+    }
+    match checked {
         Ok(Ok(Ok(true))) => {}
         Ok(Ok(Ok(false))) => {
             mark_closing(
@@ -795,10 +816,11 @@ async fn reconcile_inner(
         mark_closing(lease, &mut m, CleanupReason::CleanupTimeout, None)?;
         return Ok(m);
     }
-    if mode == ReconcileMode::VerifyOnly && owner.native_identity_rejected && owner.stop_unconfirmed
-    {
+    let stop_unconfirmed = m.owner.as_ref().is_some_and(|owner| owner.stop_unconfirmed);
+    if mode == ReconcileMode::VerifyOnly && owner.native_identity_rejected && stop_unconfirmed {
         // Finding no container proves nothing here: the client that creates it
-        // outlived the cancellation. Only an explicit close releases this.
+        // outlived the cancellation, and no lookup has seen the container yet.
+        // Only an explicit close releases this.
         mark_closing(
             lease,
             &mut m,

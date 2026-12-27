@@ -1350,12 +1350,17 @@ async fn a_resumed_run_that_ends_before_its_first_line_leaves_the_profile_usable
     }
 }
 
-/// A cancel that reaches its deadline while the runtime client is still
-/// creating the container finds no container, yet one may still start. Only
-/// `agents profile close` releases the profile.
-#[tokio::test(flavor = "multi_thread")]
+/// Cancel a resumed run whose `docker run` creates no container and does not
+/// return before the deadline.
 #[cfg(unix)] // settings profiles are unix-only
-async fn a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked() {
+async fn cancel_a_held_resume(
+    test: &'static str,
+    client_ends_late: bool,
+) -> (
+    super::project::journeys::World,
+    Session,
+    Arc<dyn AgentRuntimeEngine>,
+) {
     use awman::command::{
         commands::{
             api_server::event_bus::EventBus,
@@ -1367,9 +1372,7 @@ async fn a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked()
     };
     use awman::data::automation::AutomationMode;
     use awman::frontend::api::command_frontend::ApiDispatchFrontend;
-    let world = super::project::journeys::World::new(
-        "command::settings_profiles::a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked",
-    );
+    let world = super::project::journeys::World::new(test);
     awman_test_support::fixtures::ConfigTree::new()
         .global(serde_json::json!({
             "runtime": {"kind": "docker"},
@@ -1419,20 +1422,57 @@ async fn a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked()
         },
         ..Default::default()
     };
+    let bus = EventBus::new(128);
+    let mut events = bus.subscribe_log();
     let docker = world.docker.clone();
     let cancelling = tokio::task::spawn_blocking(move || {
         docker.wait_until_held(Duration::from_secs(60));
         cancel.cancel();
+        if client_ends_late {
+            let reported =
+                |event| format!("{event:?}").contains("before the cancellation deadline");
+            while !reported(events.blocking_recv().expect("the deadline is reported")) {}
+            docker.release();
+        }
     });
     let result = ExecPromptCommand::new(flags, engines.clone(), session.clone())
         .run_with_frontend(Box::new(ApiDispatchFrontend::new(
             "exec prompt",
             &[],
-            EventBus::new(128).sender(),
+            bus.sender(),
         )))
         .await;
     cancelling.await.unwrap();
     assert!(result.is_err());
+    (world, session, runtime)
+}
+
+/// The client ended after the deadline but before the run's end, so nothing
+/// can start its container any more.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)] // settings profiles are unix-only
+async fn a_runtime_client_that_ends_after_the_deadline_releases_the_profile() {
+    let (_world, session, runtime) = cancel_a_held_resume(
+        "command::settings_profiles::a_runtime_client_that_ends_after_the_deadline_releases_the_profile",
+        true,
+    )
+    .await;
+    let id = "11111111-1111-4111-8111-111111111111";
+    assert!(resume(&session, id, runtime).await.unwrap().is_some());
+}
+
+/// A cancel that reaches its deadline while the runtime client is still
+/// creating the container finds no container, yet one may still start. Only
+/// `agents profile close` releases the profile.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)] // settings profiles are unix-only
+async fn a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    let (world, session, runtime) = cancel_a_held_resume(
+        "command::settings_profiles::a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked",
+        false,
+    )
+    .await;
     let manifest = || {
         let lease = layout(&session, "review")
             .try_lock(Duration::ZERO)
@@ -1467,6 +1507,101 @@ async fn a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked()
     drop(lease);
     assert_eq!(m.state, ProfileState::Inactive, "{:?}", m.cleanup);
     assert!(resume(&session, id, runtime).await.unwrap().is_some());
+}
+
+/// A cancelled run's container that was seen once is gone when no lookup finds
+/// it any more: the profile needs no `agents profile close`.
+#[tokio::test]
+#[cfg(unix)] // settings profiles are unix-only
+async fn an_unconfirmed_stop_is_settled_once_its_container_was_seen() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    for unlisted in [false, true] {
+        let s = TestSandbox::new();
+        let session = session(&s);
+        let runtime = Runtime::new();
+        let mut p = rejected_resume(&session, id, &runtime).await;
+        p.stop_unconfirmed().unwrap();
+        {
+            let mut r = runtime.resources.lock().unwrap();
+            r.running = !unlisted;
+            r.unlisted = unlisted;
+        }
+        let m = p
+            .leave(runtime.clone(), TurnStateAtExit::Interrupted)
+            .await
+            .unwrap();
+        assert_eq!(m.state, ProfileState::Closing, "unlisted: {unlisted}");
+        assert!(!m.owner.unwrap().stop_unconfirmed, "unlisted: {unlisted}");
+        runtime.resources.lock().unwrap().handle = None;
+        assert!(resume(&session, id, runtime).await.unwrap().is_some());
+    }
+}
+
+/// `agents profile close` removes a container that was created and never
+/// started, which no listing shows, and keeps the profile while it cannot.
+#[tokio::test]
+#[cfg(unix)] // settings profiles are unix-only
+async fn closing_a_profile_removes_a_container_that_never_started() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    for removed in [true, false] {
+        let s = TestSandbox::new();
+        let session = session(&s);
+        let runtime = Runtime::new();
+        let p = rejected_resume(&session, id, &runtime).await;
+        {
+            let mut r = runtime.resources.lock().unwrap();
+            r.unlisted = true;
+            r.disappear_on_stop = removed;
+        }
+        let m = p
+            .leave(runtime.clone(), TurnStateAtExit::Interrupted)
+            .await
+            .unwrap();
+        assert_eq!(m.state, ProfileState::Closing);
+        let l = layout(&session, "review");
+        let lease = l.try_lock(Duration::ZERO).unwrap().unwrap();
+        let m = reconcile(
+            &lease,
+            m,
+            ReconcileMode::StopOwned,
+            runtime.clone(),
+            &first_party("claude").unwrap().profile_state.unwrap(),
+            TurnStateAtExit::Unknown,
+        )
+        .await
+        .unwrap();
+        let expected = if removed {
+            ProfileState::Inactive
+        } else {
+            ProfileState::Closing
+        };
+        assert_eq!(m.state, expected);
+        assert_eq!(runtime.resources.lock().unwrap().stops, 1);
+    }
+}
+
+/// A resumed run whose agent never confirmed the conversation, with its
+/// container known to the runtime.
+#[cfg(unix)] // settings profiles are unix-only
+async fn rejected_resume(session: &Session, id: &str, runtime: &Arc<Runtime>) -> ProfileSession {
+    let p = start(session, "review", runtime.clone()).await;
+    transcript(&p, id);
+    p.leave(runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    let mut p = resume(session, id, runtime.clone()).await.unwrap().unwrap();
+    let name = format!("awman-profile-{}", p.execution_id().as_str());
+    let mut r = runtime.resources.lock().unwrap();
+    r.label = Some(p.execution_id().as_str().into());
+    r.handle = Some(AgentHandle {
+        id: name.clone(),
+        name,
+        image_tag: "test".into(),
+        started_at: chrono::Utc::now(),
+    });
+    drop(r);
+    p.reject_native_identity().unwrap();
+    p
 }
 
 /// `agents profile close` on a rejected run stops its container, discards the

@@ -6,7 +6,7 @@
 
 ## Fixes
 
-- **Settings profiles unlock themselves.** When a headless run resumes a conversation and ends before the agent confirms it, the [settings profile](../07-configuration.md#agent-settings-profiles) is released once the container is gone, and the earlier conversation is kept. You no longer need `awman agents profile close` for this, unless awman could not confirm in time that a cancelled agent had stopped.
+- **Settings profiles unlock themselves.** When a headless run resumes a conversation and ends before the agent confirms it, the [settings profile](../07-configuration.md#agent-settings-profiles) is released once the container is gone, and the earlier conversation is kept. You no longer need `awman agents profile close` for this, unless a cancelled run may still create its container.
 
 ## Upgrade notes
 
