@@ -24,8 +24,8 @@ offline() {
   [ "$(id -u)" != 0 ] || fail "awman is root"
   [ "${HOME:-}" = /home/awman ] || fail "HOME is ${HOME:-unset}"
   [ "$(pwd)" = /workspace ] || fail "working directory is $(pwd)"
-  touch /workspace/.awman-write-test && rm /workspace/.awman-write-test || fail "/workspace is not writable"
-  touch "$HOME/.awman-write-test" && rm "$HOME/.awman-write-test" || fail "$HOME is not writable"
+  if ! { touch /workspace/.awman-write-test && rm /workspace/.awman-write-test; }; then fail "/workspace is not writable"; fi
+  if ! { touch "$HOME/.awman-write-test" && rm "$HOME/.awman-write-test"; }; then fail "$HOME is not writable"; fi
   ! command -v sudo >/dev/null 2>&1 || fail "sudo is installed"
   ! command -v doas >/dev/null 2>&1 || fail "doas is installed"
   if touch /usr/local/bin/.awman-write-test 2>/dev/null; then fail "awman can write to /usr/local/bin"; fi
@@ -64,7 +64,7 @@ offline() {
   ) || fail "a tool in the base does not work"
   rm -rf "$work"
   [ "$(npm config get prefix)" = /home/awman/.local ] || fail "npm prefix is $(npm config get prefix)"
-  case ":$PATH:" in *":/home/awman/.local/bin:"*) ;; *) fail "~/.local/bin is not on PATH" ;; esac
+  case ":$PATH:" in *":/home/awman/.local/bin:"*) ;; *) fail "$HOME/.local/bin is not on PATH" ;; esac
 
   if [ "$KIND" = agent ]; then
     # shellcheck disable=SC2086
