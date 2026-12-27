@@ -170,6 +170,15 @@ fn run_cleanup(
     let mut report = PrelaunchCleanupReport::default();
     for worktree in record.worktrees.iter().rev() {
         let result = clean_one(git, worktree, launched);
+        if result
+            == (WorktreeCleanupResult::Retained {
+                reason: WorktreeRetainReason::NotChecked,
+            })
+        {
+            if let Ok(nested) = git.nested_repositories(&worktree.path) {
+                nested.report(sink);
+            }
+        }
         sink.write_message(describe(worktree, &result));
         report.entries.push(PrelaunchCleanupEntry {
             path: worktree.path.clone(),
@@ -305,6 +314,9 @@ fn remove_if_unused(
         used,
     }) {
         WorktreeCleanupDecision::Retain(reason) => WorktreeCleanupResult::Retained { reason },
+        WorktreeCleanupDecision::Remove if changes.nested => WorktreeCleanupResult::Retained {
+            reason: WorktreeRetainReason::NotChecked,
+        },
         WorktreeCleanupDecision::Remove => {
             if let Err(e) = git.remove_clean_worktree(&worktree.repo_root, &worktree.path) {
                 return failed(e);
@@ -340,6 +352,9 @@ fn describe(worktree: &PrelaunchWorktree, result: &WorktreeCleanupResult) -> Use
                 WorktreeRetainReason::Resumed => "it belongs to a resumed run",
                 WorktreeRetainReason::Dirty => "it has uncommitted changes",
                 WorktreeRetainReason::Committed => "it has new commits or another checkout",
+                WorktreeRetainReason::NotChecked => {
+                    "it holds submodules or nested repositories that were not checked"
+                }
                 WorktreeRetainReason::Used => "another launch is using it",
                 WorktreeRetainReason::OwnershipTransferred => "the run owns it",
             };

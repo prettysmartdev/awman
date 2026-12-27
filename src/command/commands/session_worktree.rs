@@ -253,7 +253,10 @@ impl Resolver<'_> {
             .fast_forward_worktree(&worktree.path, branch, commit)?
         {
             WorktreeUpdate::FastForwarded => {
-                self.info(format!("Fast-forwarded '{branch}' to the fetched commit."))
+                self.info(format!("Fast-forwarded '{branch}' to the fetched commit."));
+                self.git
+                    .nested_repositories(&worktree.path)?
+                    .report(self.sink);
             }
             WorktreeUpdate::Unchanged => {}
             WorktreeUpdate::Dirty => self.warn(format!(

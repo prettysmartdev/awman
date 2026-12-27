@@ -1426,12 +1426,176 @@ filtered by name.
 - **Nested repositories and submodules** inside the workspace are the
   agent's writable data; only the selected repository's registry and
   linkage are protected.
+  Host `status` and worktree `diff` use `--ignore-submodules=dirty` and
+  `checkout` uses `--quiet`, so Git starts nothing inside them (see
+  [Host Git and nested repositories](#host-git-and-nested-repositories) for
+  what it still reads); callers that need a clean tree report what was
+  not checked and keep such a worktree. Host `stash` is refused when one is
+  present. Host merges run without the work tree (see below), and are refused
+  when the Git configuration asks for a signature check.
 - **Unqualified combinations.** The guarantee is claimed only for a
   runtime, host platform and filesystem with passing registered
   real-runtime evidence, including the guest's inability to unmount or
   remount the protected mounts. A combination without that evidence is
   blocked or unsupported, not protected.
 - **Host Docker access.** See below.
+
+### Host Git and nested repositories
+
+Host Git starts no program inside a nested repository: neither another Git nor
+a program that the nested configuration names. `status`, `diff` and `checkout`
+still read some files of a nested repository themselves, in the same process:
+`HEAD`, refs, and `config` for the repository's format. That tells them which
+commit a submodule has checked out. It is reading only, but a Git directory
+that Git can't parse can make such a command fail.
+
+Commits of leftover files and workspace snapshots never run host Git in a
+nested repository. Git only lists paths and stores objects, from a copy of the
+index in a private Git directory. awman reads each file itself, through held
+directory descriptors and without following links (`engine::git::file_list`
+for commits, `engine::git::snapshot` for snapshots). For line endings and other
+in-tree conversion in a commit, Git reads private copies that awman wrote; a
+snapshot keeps files byte for byte. Commands that compare or add work tree files (`add`, `status`,
+work tree `diff`, `commit`) must not be used there: they start Git inside a
+nested repository, with that repository's own configuration. What is left out
+is reported.
+
+These commits record a submodule at the commit that is checked out in it.
+awman finds that commit itself (`engine::git::nested_head`): it reads `HEAD`,
+loose refs and `packed-refs` as plain files, never through a link, with size
+limits, and never the nested configuration. The submodule's Git directory must
+be a `.git` directory in the work tree, or lie below `modules/` in the outer
+checkout's own Git directory. The path in a `.git` file is only compared as
+text; the directory is then opened from awman's own path. For every other
+layout (a Git directory elsewhere, links, `commondir`, reftable, malformed or
+oversized files) the entry of the index stays, and a warning gives the reason.
+The commit's object is not looked up, as in Git. A workspace snapshot keeps
+the entry of the index, and is refused if the submodule is not exactly at that
+commit or has changes. To tell, awman copies the submodule's Git data into a
+private directory of its own, without its configuration.
+
+Commits in a live checkout (the user's own, or a session worktree) and staging
+after a merge-fix agent follow the same rules (`engine::git::live_commit`).
+awman changes a private copy of the index and replaces the live one under
+Git's own `index.lock`, only if it is still what was read. On Windows, awman
+keeps the lock file open, but not the directories above it, so that Git and
+awman can replace other files there meanwhile (`HEAD`, `ORIG_HEAD`,
+`MERGE_HEAD`). The open file keeps these directories from being renamed. An
+entry whose file
+has the size, times and inode that the index records counts as unchanged, as
+in Git, and awman does not open it. Entries marked skip-worktree or
+assume-unchanged are left as they are, and changes outside a sparse checkout stay out with a warning. Git evaluates the
+sparse patterns in a private directory, with an empty work tree and its own
+index and object directory; if that fails, every changed path is left out.
+A `.gitattributes` file that the sparse checkout leaves out still applies: Git
+gets its entry of the index.
+Commits of leftover files build the index from a commit instead, so these marks
+do not apply to them. `git commit` runs
+there, but only with an empty private directory as its work tree
+(`GIT_WORK_TREE`) and the private index: it still handles merge state,
+messages and identity, and finds no nested repository that it could enter.
+Changes that `merge.autoStash` set aside go to the stash list, because Git
+would apply them to the empty directory.
+
+Merges (`engine::git::merge`: a worktree's branch, `merge_refs`, and the
+fast-forward of a reused worktree) never run `git merge`, which starts other Git
+commands in the work tree and follows `branch.<name>.mergeOptions`.
+
+- `git merge-tree --write-tree` computes the result from the two commits, in a
+  private directory. That directory gets the `.gitattributes` files of `HEAD`,
+  which select how files are merged, and an empty `.gitmodules` file. Without
+  the latter, Git takes the committed one and opens a submodule's repository
+  below `.git/modules`. Git's exit status decides whether there is a conflict.
+  Both names have to resolve to the same commits before and after.
+- A submodule that both sides moved to different commits is always a conflict.
+  Neither its settings nor its history are read to decide that.
+- `git commit-tree` makes the commit before anything in the checkout changes.
+- awman refuses a merge that would replace the non-empty directory of a
+  submodule by a file, or a file of another repository in the work tree, or a
+  directory that is or contains one, ignored or not. `git read-tree` would
+  delete them. A repository is a directory with a `.git`, or a bare one: a
+  directory with `HEAD`, `objects` and `refs` (the last two can be links),
+  unless the outer repository tracks all files in it. awman decides this from its own reads of the work
+  tree, which don't follow links. This check and the update of the files are
+  separate steps.
+- `git read-tree -m -u` then changes the files and a private copy of the
+  index, while the live index is locked. A dry run before it finds a local
+  change or an untracked file that is not ignored in the way, and then nothing
+  changes. Ignored files can be replaced, as with `git merge`. It reads which
+  commit a submodule has checked out, and for that the format settings of its
+  repository, but starts nothing there and changes no file of one that moves
+  to another commit. A submodule's directory with files stays when the
+  submodule is removed; if it becomes a directory of files, those are added to
+  it.
+- The new index replaces the live one, and `git update-ref` moves the branch
+  if it is still where it was. `ORIG_HEAD` is written before the files change.
+- `read-tree` writes one file after the other, so a failure can leave some of
+  them changed, and a full disk stops every further Git command. So awman
+  prepares the way back before the files change (`engine::git::merge::undo`),
+  and if that fails, nothing changes. `read-tree` first writes the files of the
+  merge to a private directory, with the `.gitattributes` files of the work tree
+  that the index doesn't have. The index before and after that shows which paths
+  change, also those that only the patterns of a sparse checkout add or remove.
+  The old files, with ignored ones in the way, are kept in a directory
+  `awman-merge-*` in the Git directory: as hard links, or as copies where links
+  are not possible. awman creates, reads and removes everything there relative to
+  the open directory, never through a link, and creates only new files. This
+  needs space for the new files in the temporary directory and in the work tree
+  together with the old ones, and for the old ones in a Git directory on another
+  file system.
+- A hard link changes a time of a file. awman's Git runs no filters and can't
+  compare a filtered file with its blob, so awman records the new times itself
+  (`engine::git::index_times`), in the private index and, after a failure, in the
+  live one while it is locked. It does that only for an entry whose data matched
+  the file before the link, and only if nothing but the data that the link or a
+  copy changes differs (the changed time; for a file put back as a copy also its
+  inode and owner). The data of symbolic links is not recorded.
+  A local change is still one, `core.trustCtime` stays as it is, and marks such
+  as assume-unchanged stay.
+- After a failure, awman compares each path with what was there before and with
+  what the merge writes. This needs no Git command, and no disk space where the
+  old files are hard links. A file of the merge is moved aside, compared again
+  and removed, and then the old files are put back. If the Git directory is on
+  another file system, the file is compared again in its place just before it is
+  removed, and a change between these two steps is lost. No step follows a link
+  in place of a directory. A file with other content stays, and the error names
+  it. A file with only the beginning of the merge's content is removed if Git
+  reported that it could not write a file, if the disk is full, or if Git was
+  killed and there is only one such file. awman can't tell it from a file that
+  someone made shorter in that moment. A path that can't be put back doesn't stop
+  the others, and the error names it as missing; no unfinished copy stays there.
+  Directories get their permissions back, but not another owner or an ACL.
+  FIFOs, sockets and devices below a replaced ignored directory have no copy, and
+  the error names them.
+- A merge deletes `awman-merge-*` when it ends, unless a file could not be
+  put back from it; then the error names the directory. If awman itself is killed, the
+  directory stays. The next merge in the same checkout deletes it while it holds the lock of the
+  index, without following a link, if it still has the mark (`reserve`) and no
+  process has that locked. One with the only copy of an ignored file stays, and
+  awman warns about it.
+- If a step after the replacement of the live index fails, such as moving the
+  branch, awman does the same and puts the old index back. If something was
+  staged meanwhile, `git read-tree` takes only the merge out of the index. If
+  the index can't be changed, the files stay too, and the error says so. Another
+  program that commits to the branch during a merge or its resolution stops the
+  merge; its commit is not undone.
+- A conflict is left as `git merge` leaves it (marker files, unmerged entries,
+  `MERGE_HEAD` or `SQUASH_MSG`, `MERGE_MSG`), so that the merge-fix agent and
+  the user can go on with ordinary Git commands. The index is built in a
+  private copy while the live one is locked, and replaces it last, so that
+  files with conflict markers are never staged as resolved. After a failure,
+  the lock stays until the files are taken back. Files in the Git directory
+  are replaced by renaming, never written through a link. In a sparse
+  checkout, a file in place of a conflict outside its area stops the merge
+  first, unless it equals the entry of the index.
+- After the merge-fix agent, awman warns about an unmerged path that never had
+  conflict markers and is staged as the merge target had it, or that the merge
+  target had deleted and is staged as the other side had it. After a squash,
+  the first case also keeps the worktree and its branch.
+- The merge target is checked for changes again before a merge is retried after
+  the merge-fix agent ran.
+- No merge path falls back to `git merge`. An older Git than 2.38 is refused for
+  merges only; a fast-forward of a reused worktree does not need it.
 
 ### The `docker()` host-control grant
 
@@ -1664,6 +1828,62 @@ push session without `git_auth` may use the daemon user's global Git
 configuration, credential helpers, SSH agent and SSH configuration. It cannot
 use system-wide Git settings. Repository-scoped transport settings are not
 trusted for host transport.
+
+#### Programs named by repository configuration
+
+Host Git commands are built not to use programs that a repository's
+configuration names, within the scope given below.
+`src/engine/git/host_command.rs` is the only constructor.
+
+- **Fixed settings** turn off the hooks directory, fsmonitor, signing, automatic
+  maintenance, external diff, submodule recursion and the `ext` protocol. Hook
+  events are turned off by name as well (`hook.<event>.enabled`), because Git
+  2.54 and later also run hooks that a configuration file defines.
+- **Named drivers** (`filter`, `diff`, `merge`, `hook.<name>`) are read by one
+  query first and overridden for the command, from every scope, the user's
+  global configuration included. The query follows every `includeIf` in the
+  repository's configuration whether or not its condition holds, and every
+  `config.worktree`, because `worktree add` and `worktree remove` also read what
+  applies only in a linked worktree. Names are passed as exact bytes. A
+  conditional include that is not a regular file, and more than 64 of them, are
+  refused.
+- **Transport programs** in the repository's scope are also overridden for
+  local commands. awman asks Git not to fetch missing objects of a partial
+  clone (`GIT_NO_LAZY_FETCH`, Git 2.45), and overrides the repository's
+  transport programs for all versions. In a partial clone, or if the repository
+  names an upload or receive program, local commands also refuse transport from
+  a path on this machine (`protocol.file.allow=never`). Commands that contact a
+  remote on purpose may use one in a partial clone.
+- **Commands that read or write content** use a private configuration file that
+  awman writes (`ConfigView`) on Unix: queries through `PrivateIndex`, the
+  commands of a merge that look at files or merge them, `stash`, the files of a
+  new worktree, and `worktree remove` without `--force`. The view holds only an
+  allowlist of settings that describe the repository, and the names of its merge
+  drivers with awman's own value, so a change of the repository's configuration
+  during the command has no effect. Objects, refs, HEAD and attributes stay the
+  live ones. What such a command writes to the configuration is lost, so awman
+  adds a worktree without its files first, and then writes those.
+- **One view for each operation.** The queries of one operation (a refresh of
+  the TUI's summary, a command result, a commit in a live checkout) share a view
+  and the overrides for the user's global drivers. That is safe because nobody
+  else writes the view. A global `includeIf "onbranch:…"` is followed whether or
+  not it holds, as the branch can change in between. awman assumes that the
+  user's global configuration does not change during an operation. No such result
+  is kept for commands that read the live configuration: each has its own query.
+- **Time limits.** Each of these queries ends after at most 60 seconds: Git
+  waits without end if an ignore file is a FIFO. awman copies an index only if
+  it is a regular file. In a commit of a live checkout and in a merge, each
+  command may take ten minutes, because the checkout can be large. This
+  includes the `status` that awman runs before it creates or merges a
+  worktree.
+- **Scope.** `checkout` and `reset` in clones that awman makes, `rerere`,
+  commands that only change refs, the index or the list of worktrees, `commit`
+  (with an empty work tree), and all commands on Windows, where making a view
+  needs a privilege, read the live configuration right after the query that
+  lists its drivers. The overrides fit the configuration as it was at that query.
+- **Minimum version.** The overrides need Git 2.31. An older host Git ignores
+  them, so awman checks in the same query that they took effect and refuses to
+  continue otherwise.
 
 When a session supplies `git_auth`, awman uses that credential consistently for
 clone, fetch, remote-ref lookup and push. It clears inherited Git credential

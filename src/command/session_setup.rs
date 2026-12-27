@@ -668,10 +668,9 @@ impl SessionSetup {
         }
     }
 
-    /// Merge each `merge_refs` entry, in order, as
-    /// `git merge --no-ff --no-edit origin/<ref>`. The first missing ref or
-    /// conflict stops the stage; the engine has already aborted a conflicting
-    /// merge, and its error names the conflicting paths.
+    /// Merge each `merge_refs` entry, in order, with a merge commit for each.
+    /// The first missing ref or conflict stops the stage; the engine leaves the
+    /// clone as it was, and its error names the conflicting paths.
     async fn merge_refs(
         &self,
         presenter: &mut dyn SessionSetupPresenter,

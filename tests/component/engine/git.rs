@@ -2163,7 +2163,9 @@ fn config_probe_no_matches_runs_discovery_but_failure_stops_before_discovery() {
         "engine::git::config_probe_no_matches_runs_discovery_but_failure_stops_before_discovery",
     );
     let fake = sandbox.install_fake(support::fake_cli_exe(), "git");
-    fake.on(&["config"]).exit(1);
+    // Git repeats the setting awman passes through the environment.
+    fake.on(&["config"])
+        .stdout("command\0command line:\0awman.settingsapplied\n1\0");
     fake.on(&["-c"])
         .stdout(&format!("{}\n", sandbox.work().display()));
     let g = engine(&sandbox);

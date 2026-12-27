@@ -1143,6 +1143,65 @@ fn links_and_submodule_entries_round_trip_without_running_agent_programs() {
     sandbox.finish();
 }
 
+/// Also not while its files are listed, and not when a snapshot is put into a
+/// clone that already has the submodule, at another commit and with changes.
+#[cfg(unix)]
+#[test]
+fn a_submodules_configuration_starts_nothing_in_a_clone_that_has_it() {
+    let sandbox = sandbox(
+        "engine::snapshot::a_submodules_configuration_starts_nothing_in_a_clone_that_has_it",
+    );
+    let world = World::new(&sandbox);
+    let repo = &world.repo;
+    let marker = super::leftovers::Marker::new(&sandbox);
+    let sub = marker.nested(&sandbox, "repo/sub");
+    marker.record(repo, "sub", &sub);
+    let old = sub.head();
+    // A new commit, the unfiltered content, and a file that is only known
+    // despite an ignore rule: a restore handles each in its own way.
+    sub.git(&["commit", "-q", "--allow-empty", "-m", "next"]);
+    let new = sub.head();
+    let entry = format!("160000,{new},sub");
+    repo.git(&["update-index", "--cacheinfo", &entry]);
+    sub.write("work.txt", "old");
+    repo.write("ignored", "known").write("new.txt", "new");
+    repo.git(&["add", "-f", "ignored"]);
+    let _ = std::fs::remove_file(&marker.file);
+
+    let mut git = world.private();
+    let taken = world.take(&mut git, 1);
+    marker.assert_not_run();
+    sub.write("work.txt", "new");
+    repo.write("a.txt", "later").write("later.txt", "later");
+    assert_incomplete(&world, "sub", SnapshotGap::SubmoduleChanges);
+    marker.assert_not_run();
+
+    let mut listed = world
+        .method()
+        .engine
+        .untracked_files(repo.path())
+        .expect("the files of the clone");
+    listed.sort();
+    assert_eq!(listed, ["later.txt", "new.txt"]);
+    marker.assert_not_run();
+
+    git.restore_snapshot(&taken.id, &guard()).unwrap();
+    marker.assert_not_run();
+    let read = |path: &str| std::fs::read_to_string(repo.path().join(path)).unwrap();
+    assert_eq!(
+        (read("a.txt"), read("sub/work.txt")),
+        ("a".into(), "new".into())
+    );
+    let staged = repo.git(&["ls-files", "--stage", "sub"]);
+    assert_eq!(staged, format!("160000 {new} 0\tsub"));
+    assert_ne!(old, new);
+
+    // The settings do name a program that would run.
+    sub.git(&["status", "--porcelain"]);
+    marker.assert_ran_and_reset();
+    sandbox.finish();
+}
+
 /// A clone with a submodule `sub` made by Git, which has one of its own.
 fn with_submodule(world: &World<'_>) -> PathBuf {
     let inner = RepoBuilder::new(world.sandbox, "inner")

@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use super::session_worktree::{failed, run_git};
-use super::{run_git_logged, GitEngine, GitFrontend};
+use super::{host_command, log_git_output, run_git_logged, GitCommand, GitEngine, GitFrontend};
 use crate::data::checkout_paths::teardown::{
     make_directories_removable, TeardownRecord, TeardownStore, TreeSnapshot, TEARDOWN_SCHEMA,
 };
@@ -122,9 +122,18 @@ impl GitEngine {
             args.push("--force");
         }
         args.push(text);
-        let output = match sink {
-            Some(sink) => run_git_logged(self.env(), &args, repo, sink)?,
-            None => run_git(self.env(), repo, &args)?,
+        let output = match (mode, sink) {
+            // Git reads the files to see whether they have changed.
+            (TeardownMode::CleanOnly, sink) => {
+                let output = host_command::settled_output(self.env(), repo, &args)?;
+                if let Some(sink) = sink {
+                    sink.command_started(&GitCommand::new(&args));
+                    log_git_output(&output, sink);
+                }
+                output
+            }
+            (_, Some(sink)) => run_git_logged(self.env(), &args, repo, sink)?,
+            (_, None) => run_git(self.env(), repo, &args)?,
         };
         if !output.status.success() && (!was_registered || self.registers_worktree(repo, path)?) {
             return Err(failed(&args, &output));

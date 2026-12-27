@@ -1219,24 +1219,180 @@ what to do with a dirty target using `--on-dirty-merge-target` or
   host uses its own default (API: `fail`).
 - `commit` commits all target changes before the merge.
 - `stash` stashes tracked and untracked changes, then merges. awman reports the
-  created `stash@{0}`; it does not automatically pop the stash.
+  created `stash@{0}`; it does not automatically pop the stash. A target that
+  holds a checked-out submodule or another Git repository is not stashed: awman
+  keeps the worktree and asks you to stash or commit the changes yourself (see
+  [Submodules and nested repositories](04-security-and-isolation.md#submodules-and-nested-repositories)).
 - `fail` keeps the worktree and aborts the merge-back with a dirty-target
   error.
 
-If Git reports that the merge failed, awman keeps the worktree and can ask
-whether to launch a merge-fix agent. `--on-merge-failure` or
-`worktree.mergeFix.onFailure` accepts `ask`, `agent`, or `keep`. The agent works
-in the merge target, receives the failed command, output, and unmerged paths,
-and is asked to resolve and stage the conflicts without committing. awman then
-checks for conflict markers and unmerged paths, stages the affected paths, and
-completes the merge (including the required commit for squash mode). If
-verification fails or the agent cannot start, the worktree is kept. Git paths
-are handled literally; non-UTF-8 names require manual resolution and preserve
-the worktree. A
-successful merge uses the normal cleanup path. For a failed squash, awman
-requires a staged result and retains the non-conflicting staged changes.
-An empty result, discarded index, or agent-authored squash commit cannot
-establish completion safely, so awman keeps the worktree for manual review.
+awman does not merge when your Git configuration asks for signature checks
+(`merge.verifySignatures`, or `--verify-signatures` in
+`branch.<name>.mergeOptions`), because awman does not check signatures. It
+stops with an error before it changes the target; merge the kept branch
+yourself. The same applies when awman fast-forwards a reused worktree or
+merges `merge_refs` into a session's branch.
+
+awman needs Git 2.38 or newer on the host to merge. With an older version, it
+names the version it found, changes nothing, and keeps the worktree; everything
+else works with the version named in
+[Host-side Git](04-security-and-isolation.md#host-side-git).
+
+Apart from the points below, a merge gives the same commit and files as
+`git merge`: one `Implement <branch>` commit in squash mode; otherwise a
+fast-forward if possible, or else a merge commit `Merge <branch>`.
+
+- `branch.<name>.mergeOptions`, `merge.autoStash` and `pull.twohead` have no
+  effect. `merge.ff` still has, except in squash mode: `false` always makes a
+  merge commit, and `only` stops a merge that is no fast-forward.
+- If a tag has the same name as the branch, awman merges the branch.
+- A submodule that moved on only one side gets its new commit in the merge. The
+  files in its directory stay as they are, and awman says so; run
+  `git submodule update` to check the new commit out. A submodule that moved to
+  different commits on both sides is always a conflict, also when one commit
+  contains the other: awman does not read the submodule's history.
+- Rules for merging files, such as `merge=union`, come from the
+  `.gitattributes` files that the target has committed, and from
+  `.git/info/attributes`. Changes to a `.gitattributes` file that are not
+  committed have no effect on the merge.
+- A merge that would put a file in place of a submodule's directory stops if
+  that directory is not empty. It also stops if a file would replace something
+  in another Git repository inside the target, or a directory that is or holds
+  one, also if an ignore rule covers it or if it is a bare repository. A bare
+  repository whose files the target has committed is replaced like other
+  files.
+
+awman asks Git first whether the merge can go ahead. If it would change a file
+that you edited or write over an untracked file, it stops, names the files,
+and changes nothing. If you marked a file with `--assume-unchanged` or
+`--skip-worktree` and edited it, Git's message names only that file. As with
+`git merge`, other files that an ignore rule covers can be replaced without a
+warning.
+
+When a submodule is removed or becomes a directory with files of its own, what
+was in its directory stays there.
+
+After a conflict, the target is as `git merge` leaves it: conflict markers in
+the files, and a merge that you can finish with `git commit` or, unless it was
+a squash, take back with `git merge --abort`. A few conflicts have no file to
+resolve, for example when one side moved the files of a directory to several
+others and the other side added a file to it. Git's message then says what to
+decide, and the merge is finished in the same way. In a sparse checkout, a
+conflict in a file outside its area stops the merge before it changes anything
+if there is already a file in that place that differs from the committed one.
+
+If a merge can't be completed for another reason, for example because the disk is
+full, because a step takes longer than ten minutes, or because another program
+moved or locked the branch meanwhile, awman takes its changes back and the error
+gives the reason. Before it changes a file, awman keeps the old files and writes
+the new ones to a temporary directory. If that fails, for example because there
+is not enough space, nothing is changed. The merge needs space for:
+
+- the new files, on the disk with your temporary files;
+- the new files again, on the disk with the work tree, where the old ones stay
+  until the merge ends;
+- the old files, on the disk with the Git directory, but only if that is another
+  one than the disk with the work tree, or if it has no hard links;
+- a few megabytes for the merge itself, on the first and the last of these.
+
+If the error says that the files are as they were, that includes ignored files
+that the merge had replaced. Otherwise, the error names:
+
+- files that you or a program changed in that moment. They stay as they are.
+- files that are missing because they could not be put back, for example because
+  there is a new file in place of their directory.
+- FIFOs, sockets and devices in an ignored directory that the merge had
+  replaced. awman has no copy of them.
+
+It names the first ten of each and counts the others. If one of the old files is
+only in awman's directory `awman-merge-*` in the Git directory, awman keeps that
+directory, and the error says where it is. Delete it when you have what you need
+from it. All other files are taken back. If awman could not take back the index,
+the error says that the result of the merge is still there.
+
+When Git can't write a file, it can leave the beginning of it, or an empty file.
+awman then removes each file of the merge that has only the beginning of its new
+content, and puts the old one back. If you or a program made such a file shorter
+in that moment, awman can't tell the difference, and takes that back as well.
+
+If awman itself is killed during a merge, it can't take anything back. It can
+leave `index.lock` in the Git directory; awman never removes a lock that it does
+not hold, so delete that file before the next merge. The next merge in the same
+checkout removes the directory `awman-merge-*` that is left. If that has the only
+copy of an ignored file, awman keeps it, and warns at each merge until you delete
+it.
+
+Two cases need a step from you before a merge goes ahead:
+
+- A file with a content filter (as Git LFS uses) that was checked out in the
+  same second as the last change of the index can count as edited, because awman's
+  Git runs no filters to compare it. Run `git status` once in the checkout, then
+  merge again.
+- A symbolic link that you marked with `--assume-unchanged` or `--skip-worktree`,
+  and that a failed merge had changed, is put back with new file data. The next
+  merge then reports it as not up to date. Remove the mark, run `git status`, and
+  set the mark again.
+
+If the merge failed, awman keeps the worktree and can ask whether to launch a
+merge-fix agent. `--on-merge-failure` or `worktree.mergeFix.onFailure` accepts
+`ask`, `agent`, or `keep`. The agent works in the merge target, receives the
+failed command, output, and unmerged paths, and is asked to resolve and stage
+the conflicts without committing. awman then checks for conflict markers and
+unmerged paths, stages the affected paths, and completes the merge (including
+the required commit for squash mode). A path without conflict markers, such as
+a binary file or one that a side deleted, can't be checked this way: if it is
+still as the merge target had it, awman completes the merge and warns that the
+other side's change is not in the result. After a squash, awman then keeps the
+worktree and its branch, because the squash commit does not refer to that
+change. awman also warns if a file that the merge target had deleted is in the
+result again with the other side's content. A submodule in a conflict is
+recorded at the commit that is checked out in it. If `HEAD` changed while the
+merge was in progress, awman does not complete it. If the merge had not
+started, awman checks the target for uncommitted changes again, as above, and
+then tries the merge once more. If verification fails or the agent cannot
+start, the worktree is kept. Git paths are handled literally; non-UTF-8 names
+require manual resolution and preserve the worktree. A successful merge uses
+the normal cleanup path. For a failed squash, awman requires a staged result
+and retains the non-conflicting staged changes. An empty result, discarded
+index, or agent-authored squash commit cannot establish completion safely, so
+awman keeps the worktree for manual review.
+
+When awman commits your changes, before a worktree is created or during the
+merge-back, it follows your ignore files, line-ending settings and commit
+identity as `git commit` does. It does not look inside submodules or other Git
+repositories in the checkout:
+
+- A submodule is recorded at the commit that is checked out in it, also if
+  nothing else changed. Uncommitted work inside it is not included.
+- If awman can't read that commit, the submodule keeps the one that the
+  checkout's index has for it, or in a merge conflict the one of the merge
+  target. This is also so for a submodule in a conflict that is not checked
+  out; if its directory is missing, it is recorded as removed. Record another
+  commit with `git add <path>`. See
+  [Submodules and nested repositories](04-security-and-isolation.md#submodules-and-nested-repositories)
+  for the layouts that awman reads.
+- A repository that the checkout does not know as a submodule is left out.
+
+Each of these is named in a warning.
+
+As with `git add`, some other changes stay out of the commit:
+
+- Files marked with `git update-index --assume-unchanged` or `--skip-worktree`
+  keep their committed version, without a warning.
+- In a sparse checkout, files outside its area are left out. One warning names
+  the first ten and counts the rest. Use `git add --sparse` to stage them
+  yourself.
+
+If a commit would contain nothing because everything was left out with a
+warning, awman makes no commit and the run continues. A worktree that still
+holds changes after its commit is kept after the merge.
+
+The log shows one line for the commit
+instead of the Git commands. If another Git command changes the index at the
+same moment, awman stops without committing; try again. If
+`merge.autoStash` set changes aside for a merge that awman concludes, they are
+kept in the stash list and a warning says so; restore them with
+`git stash pop`.
 
 For `exec workflow` on the API, headless defaults are `fail` for a dirty merge
 target and `keep` after a merge failure; explicitly pass `ask`, `commit`,
@@ -1491,7 +1647,10 @@ failed secondary publication is reported for that repository with a warning,
 and does not fail the run or stop the primary's automatic merge or publishing.
 If a branch was pushed and a later step for the same repository fails, the
 summary still says the branch was published, and work added to a checkout after
-its publication (new commits or uncommitted changes) is reported as such.
+its publication (new commits or uncommitted changes) is reported as such. awman's own
+check before a publication does not look inside a submodule and warns that it
+did not check there. The publication step in the container still uses plain
+`git status`, so uncommitted edits inside a submodule can stop it there.
 
 Secondary publication is never added to automatic publishing: primary push,
 pull-request and CI repair behavior cannot publish a secondary repository on
@@ -1518,7 +1677,7 @@ With `--worktree` (or the worktree implied by `--yolo`, `--auto` or `--dynamic`)
 - Before creating worktrees, awman checks every bound repository, including the primary. For each repository with tracked or untracked changes, choose **Commit first**, **Use last commit**, or **Abort**. Each prompt names the repository. Use last commit leaves its changes in the source checkout; abort stops before worktree creation. Existing resumed worktrees keep their own contents.
 - The primary repository's worktree behaves as described under [Worktrees](#worktrees), including the questions and [merge-back](#worktree-merge-back).
 - Every repository is suggested the same branch and worktree folder name, and the project's name is not part of it. Two projects that share a repository, or two runs with the same suggestion, never share a worktree: a name already taken gets the next free numeric suffix in **every** repository, so the names stay in step. You can review and edit the name for each repository in the single [names editor](#branch-and-worktree-names). Automatic cleanup never deletes a branch that already existed before the run, even when its unused worktree is removed.
-- Every bound repository gets its own worktree for the run, even when a step's `repos` list omits that repository. Each worktree starts from that repository's last commit, so uncommitted files in the original checkout are not copied into it. Repository-specific teardown actions operate on the selected repository's worktree; ordinary automatic final merge and publication still apply only to the primary. Awman removes an unused, unchanged secondary worktree, and keeps one that has changes, commits, or a safety reason that prevents removal. A kept checkout is reported for manual review with its repository, path, branch and whether it has uncommitted changes or new commits; the final status also calls out retained secondary checkouts. Use the [explicit secondary publication](#explicitly-publishing-a-secondary-repository) request when the workflow should push or open a pull request for one. A published checkout is also retained and its location is reported.
+- Every bound repository gets its own worktree for the run, even when a step's `repos` list omits that repository. Each worktree starts from that repository's last commit, so uncommitted files in the original checkout are not copied into it. Repository-specific teardown actions operate on the selected repository's worktree; ordinary automatic final merge and publication still apply only to the primary. Awman removes an unused, unchanged secondary worktree, and keeps one that has changes, commits, a checked-out submodule or nested repository, or a safety reason that prevents removal. A kept checkout is reported for manual review with its repository, path, branch and whether it has uncommitted changes or new commits; the final status also calls out retained secondary checkouts. Use the [explicit secondary publication](#explicitly-publishing-a-secondary-repository) request when the workflow should push or open a pull request for one. A published checkout is also retained and its location is reported.
 - Resuming reuses the worktrees, provided each is still on the run's branch; a worktree switched to another branch stops the resume (`project_worktree_branch_mismatch`). A fresh run never takes over a name that is in use: awman suggests a free one instead, and an existing branch is never reused, reset or overwritten. To continue earlier work, resume that run.
 - Only one invocation at a time can use a run's worktrees. A second `exec workflow` for the same run while the first is still running stops before preparing anything (`workflow_run_in_progress`). The claim ends with the process, so a crashed run never blocks a later resume.
 - Recreating (`--on-existing-worktree recreate` or the Recreate answer) discards the run's existing worktrees and branches in **every bound repository**, including their uncommitted changes and branch commits, then starts fresh from each source repository's `HEAD`. awman checks all existing worktrees before deleting any; a locked worktree, one that no longer belongs to its repository, or one that has switched branches blocks the operation (`project_worktree_recreate_blocked`). Missing secondary worktrees are created normally. Explicit `--on-existing-worktree recreate` also handles remaining secondary worktrees when the primary was already removed.

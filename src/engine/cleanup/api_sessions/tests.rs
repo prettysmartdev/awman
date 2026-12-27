@@ -244,6 +244,34 @@ fn a_clone_with_unpublished_work_is_kept() {
 }
 
 #[test]
+fn a_clone_with_a_populated_submodule_is_kept() {
+    let s = sandbox!("a_clone_with_a_populated_submodule_is_kept");
+    let f = Fixture::new(&s);
+    let (id, _, payload) = f.session();
+    f.close(&id);
+    let clone = RepoBuilder::at(&s, payload.join("app"))
+        .file("a", "a")
+        .init();
+    let sub = RepoBuilder::at(&s, clone.path().join("sub"))
+        .file("f", "f")
+        .init();
+    // Everything is committed and published, the submodule included.
+    sub.git(&["remote", "add", "origin", "https://example.invalid/sub"]);
+    sub.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    clone.commit("record sub");
+    clone.bare_remote("origin");
+
+    let candidate = f.candidate(&id);
+    assert_retained(
+        &candidate,
+        RetainKind::UnpublishedWork,
+        "sub: awman did not check inside",
+    );
+    assert!(matches!(f.remove(&candidate), RemovalOutcome::Retained(_)));
+    assert!(sub.path().join("f").exists());
+}
+
+#[test]
 fn a_missing_database_proves_nothing() {
     let s = sandbox!("a_missing_database_proves_nothing");
     let inputs = inputs(&s, None);

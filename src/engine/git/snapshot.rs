@@ -13,6 +13,7 @@ use std::ops::Bound;
 use std::path::Path;
 use std::time::SystemTime;
 
+use super::file_list::nul_separated;
 use super::remote_push::RemotePushGit;
 use super::snapshot_record::{FileRecord, FileStamp, MAX_NAMES};
 use super::transport::{HostGitTransport, StdinWriter, TransportGuard, NO_ATOMIC_PUSH};
@@ -1092,12 +1093,6 @@ pub(super) fn write_entry(entries: &mut Vec<u8>, known: &str, path: &[u8]) {
     entries.push(b'\t');
     entries.extend_from_slice(path);
     entries.push(0);
-}
-
-pub(super) fn nul_separated(output: &[u8]) -> impl Iterator<Item = &[u8]> {
-    output
-        .split(|byte| *byte == 0)
-        .filter(|item| !item.is_empty())
 }
 
 fn not_found(id: &SnapshotId) -> EngineError {

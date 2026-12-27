@@ -103,6 +103,19 @@ fn denial(reason: PublicationDenial) -> EngineError {
     EngineError::Config(reason.code().into())
 }
 
+/// Refuse a checkout with changes, and name what was not checked for them.
+fn require_clean_checkout<S: UserMessageSink + ?Sized>(
+    git: &crate::engine::git::GitEngine,
+    checkout: &Path,
+    sink: &mut S,
+) -> Result<(), EngineError> {
+    if !git.is_clean(checkout)? {
+        return Err(denial(PublicationDenial::DirtyCheckout));
+    }
+    git.nested_repositories(checkout)?.report(sink);
+    Ok(())
+}
+
 /// Runs for each actual attempt, after the main agents and again on resume.
 /// No inherited env, overlays, socket or primary credential enters this path.
 #[allow(clippy::too_many_arguments)]
@@ -196,9 +209,11 @@ pub(crate) fn build(
         })
         .map_err(denial)?;
     prepared.redaction.add(token.secret.clone());
-    if !engines.git_engine.is_clean(&repo.host_path)? {
-        return Err(denial(PublicationDenial::DirtyCheckout));
-    }
+    require_clean_checkout(
+        &engines.git_engine,
+        &repo.host_path,
+        &mut **factory.frontend.lock().unwrap(),
+    )?;
     let branch = engines
         .git_engine
         .try_current_branch(&repo.host_path)?
@@ -398,6 +413,42 @@ fn refuse_agent_authored_request(agent_authored: bool) -> Result<(), CommandErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_publication_names_the_submodule_that_was_not_checked() {
+        use awman_test_support::{fixtures::RepoBuilder, TestCase, TestSandbox};
+        #[cfg(windows)]
+        crate::engine::git::transport::install_windows_spawn(awman_host_shims::spawn_git);
+        let s = TestSandbox::for_test(TestCase::component(
+            "command::commands::exec_workflow::publication::tests::a_publication_names_the_submodule_that_was_not_checked",
+        ));
+        let env: BTreeMap<_, _> = (s.env().iter())
+            .map(|(k, v)| (k.to_string_lossy().into(), v.to_string_lossy().into()))
+            .collect();
+        let git = crate::engine::git::GitEngine::with_env(
+            crate::data::config::env::EnvSnapshot::from_full_env(env),
+        );
+        let repo = RepoBuilder::new(&s, "web").file("a", "a").init();
+        let sub = RepoBuilder::at(&s, repo.path().join("sub"))
+            .file("f", "f")
+            .init();
+        repo.commit("record sub");
+        let mut sink = crate::data::message::RecordingMessageSink::new();
+
+        sub.write("f", "edited inside");
+        require_clean_checkout(&git, repo.path(), &mut sink).unwrap();
+        let messages = sink.all();
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].level, MessageLevel::Warning);
+        let notice = "sub: awman did not check inside";
+        assert!(messages[0].text.starts_with(notice), "{messages:?}");
+
+        repo.write("a", "edited");
+        let error = require_clean_checkout(&git, repo.path(), &mut sink).unwrap_err();
+        let code = PublicationDenial::DirtyCheckout.code();
+        assert!(error.to_string().contains(code), "{error}");
+        assert_eq!(sink.all().len(), 1);
+    }
 
     /// Review finding M1: a publication request a dynamic leader generated is
     /// refused before any consent prompt.
