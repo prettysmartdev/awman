@@ -43,7 +43,7 @@ version = ["codex", "--version"]
 max_compressed_mib = 1024
 # Licence texts the upstream package does not ship; added under
 # /usr/share/licenses/awman-agent/ by the image build.
-notices = ["codex"]
+notices = "codex"
 
 [[agent]]
 name = "opencode"
@@ -53,7 +53,7 @@ reviewed = "2026-12-27"
 publish = true
 version = ["opencode", "--version"]
 max_compressed_mib = 1024
-notices = ["opencode"]
+notices = "opencode"
 
 [[agent]]
 name = "opencode-v2"
@@ -63,7 +63,7 @@ reviewed = "2026-12-27"
 publish = true
 version = ["opencode", "--version"]
 max_compressed_mib = 1024
-notices = ["opencode"]
+notices = "opencode"
 
 [[agent]]
 name = "claude"

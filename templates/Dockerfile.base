@@ -75,7 +75,9 @@ RUN NODE_VERSION=24.24.0; \
     tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner \
       --exclude='*/CHANGELOG.md' --exclude='*/README.md'; \
     rm -f /tmp/node.tar.xz; \
-    node --version; npm --version
+    node --version; npm --version; \
+    # npm leaves a compile cache in /tmp; an image ships none of it.
+    find /tmp -mindepth 1 -delete
 
 # ── uv ────────────────────────────────────────────────────────────────────────
 # Installs Python tools and Python versions into the home folder without root.

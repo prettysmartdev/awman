@@ -50,8 +50,9 @@ pub struct Agent {
     pub version: Vec<String>,
     #[serde(default)]
     pub max_compressed_mib: Option<u64>,
+    /// A folder under `ci/agent-images/notices/` with licence texts to add.
     #[serde(default)]
-    pub notices: Vec<String>,
+    pub notices: Option<String>,
 }
 
 /// One image that is built, tested and published.
@@ -67,7 +68,7 @@ pub struct Image {
     pub agent: Option<String>,
     pub version: Vec<String>,
     pub max_compressed_mib: u64,
-    pub notices: Vec<String>,
+    pub notices: Option<String>,
 }
 
 impl Agent {
@@ -102,7 +103,7 @@ impl ImageList {
             agent: None,
             version: Vec::new(),
             max_compressed_mib: self.base.max_compressed_mib,
-            notices: Vec::new(),
+            notices: None,
         }];
         for a in self.agents.iter().filter(|a| a.published()) {
             let name = format!("awman-{}", a.name);
