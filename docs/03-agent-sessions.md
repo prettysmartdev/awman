@@ -1346,7 +1346,7 @@ awman ships no manifest, never runs `aw init` for you, and never rewrites your m
 
 ### Set up aw
 
-1. **Install aw on your host and run `aw init`.** This writes your manifest to `~/.aw/manifests/default.toml` or `~/.config/aw/manifests/default.toml`. If `~/.aw` exists, it wins, even when it is empty.
+1. **Install aw v0.3.0 or newer on your host and run `aw init`.** aw v0.3.0 is the minimum that awman supports, and the version in the aw image. This writes your manifest to `~/.aw/manifests/default.toml` or `~/.config/aw/manifests/default.toml`. If `~/.aw` exists, it wins, even when it is empty.
 
 2. **Choose the tools you want.** `aw init` asks before it adds anything that touches files:
 
@@ -1435,6 +1435,7 @@ awman ready --agent aw
 - `--yes` and `--yolo` never approve a manifest. `--headless`, `--json`, the API, workers and Squad never ask; they fail with `aw_manifest_untrusted`.
 - Any change to an approved file, including adding a missing lock or changing a file's executable bit, asks again. Workflow steps and retries are checked each time, in the worktree that will actually run.
 - A component loaded from a `path` in your repository must be pinned by the lock or by the hook's `sha256`. Run `aw update -m <manifest>` on your host and keep the lock.
+- Pin a repository manifest that has a `[[plugin]]` before you approve it: run `aw update -m <manifest>` on your host and keep the lock. Otherwise the first launch writes the lock, which changes what you approved, and awman asks for approval a second time.
 - Links, hard links, special files and oversized files are refused.
 
 Approvals are kept in `~/.awman/trusted-aw-manifests.json` and are separate from [custom agent](15-custom-agents.md) approvals. See [Security & Isolation](04-security-and-isolation.md#aw-manifests).
