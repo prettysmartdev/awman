@@ -178,6 +178,22 @@ fn unpack(tar_path: &Path, dir: &Path) -> Result<()> {
         .with_context(|| format!("unpack {}", tar_path.display()))
 }
 
+/// A layout folder, unpacked from `<folder>.tar` beside it when only the
+/// archive is there (as after an artifact download).
+pub fn layout_dir(dir: &Path) -> Result<PathBuf> {
+    if !dir.join("index.json").exists() {
+        let tar_path = dir.with_extension("tar");
+        ensure!(
+            tar_path.exists(),
+            "neither {} nor {} exists",
+            dir.display(),
+            tar_path.display()
+        );
+        unpack(&tar_path, dir)?;
+    }
+    Ok(dir.to_path_buf())
+}
+
 pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRecord> {
     let image = req.image;
     let name = &image.name;
@@ -230,9 +246,18 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
         "--build-context".into(),
         format!("awman-notices={}", abs(&work.join("notices"))?.display()),
     ];
-    let base_digest = match (&image.agent, req.base) {
+    // The Debian pin: the same for every image, so a rebuilt awman-base alone
+    // never makes a nightly look changed.
+    let base_digest = list
+        .base
+        .from
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    match (&image.agent, req.base) {
         (Some(_), Some(base)) => {
-            let base = oci::read_platform(base)?;
+            let base = oci::read_platform(&layout_dir(base)?)?;
             ensure!(
                 base.platform == platform,
                 "the base layout is {}, this machine builds {platform}",
@@ -244,17 +269,10 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
                 abs(&base.layout)?.display(),
                 base.manifest
             ));
-            base.manifest
         }
         (Some(_), None) => bail!("--base <awman-base layout> is required for an agent image"),
-        (None, _) => list
-            .base
-            .from
-            .rsplit('@')
-            .next()
-            .unwrap_or_default()
-            .to_string(),
-    };
+        (None, _) => {}
+    }
     let context = work.join("context").display().to_string();
 
     // 1. Build and test. The test stages sit on top of the image's own
@@ -365,6 +383,23 @@ pub fn build(root: &Path, list: &ImageList, req: &Request) -> Result<PlatformRec
         config["Entrypoint"].as_array().is_none_or(|e| e.is_empty()),
         "{name}: the image has an entrypoint"
     );
+    // A proxy or a CA baked into the image is a build-machine detail. It is
+    // tolerated only in a local build that says so through the variable.
+    if std::env::var_os(EXTRA_ARGS_ENV).is_none() {
+        for env in config["Env"].as_array().into_iter().flatten() {
+            let name = env
+                .as_str()
+                .and_then(|e| e.split('=').next())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            ensure!(
+                !name.ends_with("_PROXY")
+                    && !name.contains("CA_BUNDLE")
+                    && !name.contains("CA_CERTS"),
+                "{name}: the image carries a build machine's {name} setting"
+            );
+        }
+    }
     let got = exported.labels();
     for (k, v) in &labels {
         ensure!(

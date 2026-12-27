@@ -6,6 +6,8 @@ use std::{collections::BTreeSet, path::Path};
 
 pub const LIST_PATH: &str = "ci/agent-images.toml";
 pub const SCHEMA: u32 = 1;
+/// `127.0.0.1:<port>/<path>`: publish to a local throwaway registry instead.
+pub const LOCAL_REGISTRY_ENV: &str = "AWMAN_IMAGES_LOCAL_REGISTRY";
 /// Templates that are not agents and have no entry of their own.
 const NOT_AGENTS: &[&str] = &["base", "project", "custom"];
 
@@ -92,6 +94,14 @@ impl Agent {
 
 impl ImageList {
     pub fn repository(&self, name: &str) -> String {
+        // A dry run may send every image to a throwaway registry on this
+        // machine. Only a loopback address is accepted, so the variable can
+        // never point the publish steps at another real registry.
+        if let Ok(prefix) = std::env::var(LOCAL_REGISTRY_ENV) {
+            if prefix.starts_with("127.0.0.1:") || prefix.starts_with("localhost:") {
+                return format!("{}/{name}", prefix.trim_end_matches('/'));
+            }
+        }
         format!("{}/{}/{name}", self.registry, self.namespace)
     }
     /// The base first, then every published agent in list order.
@@ -288,14 +298,15 @@ mod tests {
     #[test]
     fn an_agent_that_needs_an_agreement_waits_for_it() {
         let text = std::fs::read_to_string(crate::gates::root().join(LIST_PATH)).unwrap();
-        let waiting = parse(&text).unwrap();
+        // Whatever the committed answer is, test both.
+        let waiting = parse(&text.replace("agreed = true", "agreed = false")).unwrap();
         let claude = waiting.agents.iter().find(|a| a.name == "claude").unwrap();
-        if claude.agreed == Some(false) {
-            assert!(!claude.published());
-            assert!(claude.held_back().unwrap().contains("agreement"));
-            let agreed = parse(&text.replace("agreed = false", "agreed = true")).unwrap();
-            assert!(agreed.images().iter().any(|i| i.name == "awman-claude"));
-        }
+        assert_eq!(claude.agreed, Some(false));
+        assert!(!claude.published());
+        assert!(claude.held_back().unwrap().contains("agreement"));
+        assert!(!waiting.images().iter().any(|i| i.name == "awman-claude"));
+        let agreed = parse(&text.replace("agreed = false", "agreed = true")).unwrap();
+        assert!(agreed.images().iter().any(|i| i.name == "awman-claude"));
     }
 
     #[test]
