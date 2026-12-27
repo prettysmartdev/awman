@@ -554,13 +554,20 @@ impl<'a> World<'a> {
         // approval record no longer matches, so aw refuses on its own and
         // never calls the model.
         let swap = self.scripts.join("replace-manifest");
-        let mut replaced = approved.clone();
-        replaced.extend_from_slice(b"\n# replaced while the container started\n");
+        // aw compares what a manifest grants, not its bytes, so the
+        // replacement widens the model hook's network access.
+        let granted = "\"127.0.0.1:18791\"";
+        let text = String::from_utf8(approved.clone()).unwrap();
+        assert_eq!(text.matches(granted).count(), 1, "{text}");
+        let replaced = text
+            .replace(granted, "\"127.0.0.1:18791\", \"replaced.invalid:443\"")
+            .into_bytes();
+        assert_ne!(replaced, approved);
         std::fs::write(&swap, &replaced).unwrap();
         let before = self.requests().len();
         let out = self.one_shot(&["--yolo"], "JOURNEY SAY never");
         std::fs::remove_file(&swap).unwrap();
-        assert!(!out.exit.success(), "{out:?}");
+        assert_eq!(out.exit, Exit::Code(2), "{out:?}");
         assert!(out.stderr_text().contains("AW0152"), "{out:?}");
         assert_eq!(std::fs::read(&manifest).unwrap(), replaced, "{out:?}");
         assert_eq!(
