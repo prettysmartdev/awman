@@ -21,9 +21,11 @@ use crate::data::project::ProjectErrorCode;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::command::daemon_api::worker_snapshots::validate_snapshots;
 use crate::command::error::CommandError;
 use crate::data::mount_authority::MountAuthority;
 use crate::data::session::{GitRootResolver, SessionKind};
+use crate::data::workspace_snapshot::SessionSnapshots;
 
 /// URL schemes accepted for `remote` session repository URLs. Bare paths and
 /// `file:` URLs are intentionally excluded — a remote session must reference a
@@ -61,6 +63,8 @@ pub struct SessionCreateRequest {
     /// Absent (every legacy payload) means Default. With it, `workdir` and
     /// `repo_url` must be absent: the binding decides the directory.
     pub project: Option<crate::data::project::ProjectLaunchRef>,
+    /// Remote only. Lets the session's workspace be kept as snapshots.
+    pub snapshots: Option<SessionSnapshots>,
 }
 
 /// The security policy a [`SessionCreateRequest`] is validated against. Carries
@@ -364,6 +368,8 @@ pub struct SessionCreatePlan {
     pub mount_authority: Option<MountAuthority>,
     /// WI 0045: the admitted project pin and the record it matched.
     pub project: Option<Box<ProjectAdmission>>,
+    /// The key and the snapshot to start from; `None` for local.
+    pub snapshots: Option<SessionSnapshots>,
 }
 
 /// A project session admitted by policy: pinned once at admission; every
@@ -510,6 +516,9 @@ impl SessionCreateRequest {
                 if self.git_auth.is_some() {
                     return Err(CommandError::SessionFieldRemoteOnly { field: "git_auth" });
                 }
+                if self.snapshots.is_some() {
+                    return Err(CommandError::SessionFieldRemoteOnly { field: "snapshots" });
+                }
                 if self.base_ref.is_some() {
                     return Err(CommandError::SessionFieldRemoteOnly { field: "base_ref" });
                 }
@@ -555,6 +564,7 @@ impl SessionCreateRequest {
                     push: false,
                     mount_authority: Some(mount_authority),
                     project: None,
+                    snapshots: None,
                 })
             }
             SessionKind::Remote => {
@@ -621,6 +631,14 @@ impl SessionCreateRequest {
                 if self.push && branch.is_none() {
                     return Err(CommandError::SessionFieldRequiresBranch { field: "push" });
                 }
+                if let Some(snapshots) = &self.snapshots {
+                    let from = validate_snapshots(snapshots)?;
+                    if from.is_some() && (base_ref.is_some() || !merge_refs.is_empty()) {
+                        return Err(CommandError::SnapshotInvalid {
+                            reason: "from can't be combined with base_ref or merge_refs".into(),
+                        });
+                    }
+                }
                 let cloned =
                     crate::data::checkout_paths::clone_path(&policy.clone_base_dir, &repo_url);
                 Ok(SessionCreatePlan {
@@ -635,6 +653,7 @@ impl SessionCreateRequest {
                     push: self.push,
                     mount_authority: None,
                     project: None,
+                    snapshots: self.snapshots.clone(),
                 })
             }
         }
@@ -810,6 +829,7 @@ impl SessionCreateRequest {
             || self.base_ref.is_some()
             || !self.merge_refs.is_empty()
             || self.push
+            || self.snapshots.is_some()
         {
             return Err(invalid(
                 "project sessions use their bound local checkouts; remote session fields are not accepted",
@@ -838,6 +858,7 @@ impl SessionCreateRequest {
             push: false,
             mount_authority: Some(primary.authority.clone()),
             project: Some(Box::new(ProjectAdmission { pin, record })),
+            snapshots: None,
         })
     }
 }

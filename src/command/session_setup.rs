@@ -32,14 +32,20 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::command::commands::launch_policy::LaunchPolicy;
+use crate::command::daemon_api::session_snapshots::hash_of;
+use crate::command::daemon_api::snapshot_start::SnapshotStart;
 use crate::command::dispatch::Engines;
+use crate::command::error::CommandError;
 use crate::command::session_create::SessionCreatePlan;
 use crate::data::fs::api_db::SqliteSessionStore;
 use crate::data::fs::api_paths::ApiPaths;
+use crate::data::fs::work_tree::WorkTree;
 use crate::data::session::{SessionOpenOptions, SessionType};
 use crate::data::session_manager::SessionManager;
 use crate::data::session_setup_event::{SessionSetupState, SessionSetupStatus, SetupEventPayload};
 use crate::engine::error::EngineError;
+use crate::engine::git::snapshot::GitRefs;
+use crate::engine::git::transport::TransportGuard;
 use crate::engine::git::{GitFrontend, MergeRefOutcome};
 use crate::engine::ready::frontend::ReadyFrontend;
 use crate::engine::ready::{ReadyEngine, ReadyEngineOptions};
@@ -350,6 +356,91 @@ impl SessionSetup {
 
     /// One cancellation check point: `true` once the token has fired, after
     /// the cancel has been recorded and the run retired; the caller stops.
+    /// Setup never goes on from something else if `from` can't be used.
+    async fn start_from_snapshot(
+        &self,
+        presenter: &mut dyn SessionSetupPresenter,
+    ) -> Result<(), ()> {
+        let Some(snapshots) = self.plan.snapshots.clone() else {
+            return Ok(());
+        };
+        if snapshots.from.is_some() {
+            let message = "Starting from the workspace snapshot...";
+            self.stage(presenter, "restoring_snapshot", message);
+        }
+        let cancel = self.cancel.clone();
+        let started = match self.session_transport() {
+            Err(error) => Err(error),
+            Ok(transport) => {
+                let start = SnapshotStart {
+                    store: self.store.clone(),
+                    session: self.session_id.clone(),
+                    clone: self.plan.resolved_workdir.clone(),
+                    branch: self.plan.branch.clone(),
+                    snapshots,
+                    method: GitRefs {
+                        engine: (*self.engines.git_engine).clone(),
+                        url: self.plan.repo_url.clone().unwrap_or_default(),
+                        transport,
+                    },
+                };
+                tokio::task::spawn_blocking(move || start.run(&TransportGuard::new(cancel)))
+                    .await
+                    .unwrap_or_else(|error| Err(CommandError::Other(error.to_string())))
+            }
+        };
+        if self.cancelled_here(presenter).await {
+            return Err(());
+        }
+        if let Err(error) = started {
+            tracing::error!(session_id = %self.session_id, %error, "Could not start from the snapshot");
+            // Only if it isn't there. A caller may give it up for that, and not
+            // for a remote that it can't reach at the moment.
+            let gone = matches!(
+                error,
+                CommandError::SnapshotNotFound { .. }
+                    | CommandError::Engine(EngineError::SnapshotNotFound { .. })
+            );
+            let code = gone.then_some("snapshot_not_found");
+            self.fail_remote_coded(presenter, "snapshot", code, &error.to_string())
+                .await;
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// Only for a session with snapshots, which must not hold awman's files.
+    async fn untracked_files(&self) -> Option<Vec<String>> {
+        self.plan.snapshots.as_ref()?;
+        let root = self.plan.resolved_workdir.clone();
+        let listed = self
+            .blocking_git("list files", move |git| git.untracked_files(&root))
+            .await;
+        listed
+            .inspect_err(|error| {
+                tracing::error!(session_id = %self.session_id, %error, "Failed to list the clone's files")
+            })
+            .ok()
+    }
+
+    async fn record_placed_files(&self, before: &[String]) {
+        let after = self.untracked_files().await.unwrap_or_default();
+        let Ok(root) = WorkTree::open(&self.plan.resolved_workdir) else {
+            return;
+        };
+        let placed: std::collections::BTreeMap<_, _> = after
+            .into_iter()
+            .filter(|path| !before.contains(path))
+            .filter_map(|path| hash_of(&root, &path).map(|hash| (path, hash)))
+            .collect();
+        if placed.is_empty() {
+            return;
+        }
+        if let Err(error) = self.store.set_placed_files(&self.session_id, &placed) {
+            tracing::error!(session_id = %self.session_id, %error, "Failed to record awman's own files");
+        }
+    }
+
     async fn cancelled_here(&self, presenter: &mut dyn SessionSetupPresenter) -> bool {
         if !self.cancel.is_cancelled() {
             return false;
@@ -694,7 +785,10 @@ impl SessionSetup {
         ));
 
         // ── [remote only] Stages 1-2b: clone, branch, merges ─────────────────
-        if self.plan.kind == SessionKind::Remote && self.prepare_clone(presenter).await.is_err() {
+        if self.plan.kind == SessionKind::Remote
+            && (self.prepare_clone(presenter).await.is_err()
+                || self.start_from_snapshot(presenter).await.is_err())
+        {
             return;
         }
         // After the merges (or straight after the clone/branch when there are
@@ -882,6 +976,8 @@ impl SessionSetup {
         );
         drop(session_guard);
 
+        // What the ready run adds to the clone is awman's, not the agent's.
+        let before = self.untracked_files().await;
         let mut setup_frontend = presenter.ready_frontend();
 
         // Cap ReadyEngine at 10 minutes — any legitimate run, including a clean
@@ -928,6 +1024,9 @@ impl SessionSetup {
                 self.persist_status(SessionSetupStatus::Failed);
             }
             Ok(Ok(summary)) => {
+                if let Some(before) = before {
+                    self.record_placed_files(&before).await;
+                }
                 self.state(|s| s.set_ready(summary.clone()));
                 presenter.emit(SetupEventPayload::SetupComplete {
                     ready_summary: Box::new(summary),
@@ -1141,6 +1240,7 @@ mod persistence_contracts {
                 push: false,
                 mount_authority: None,
                 project: None,
+                snapshots: None,
             },
             engines.clone(),
             sessions.clone(),

@@ -21,6 +21,7 @@ use chrono::{DateTime, Utc};
 use tokio_util::sync::CancellationToken;
 
 use super::event_bus::EventBusSender;
+use crate::command::daemon_api::session_snapshots::PushNote;
 use crate::command::dispatch::catalogue::CommandCatalogue;
 use crate::command::work_item::{is_local_reference, parse_work_item_number};
 use crate::data::config::work_items::WorkItemSource;
@@ -161,11 +162,14 @@ pub(crate) struct PushBackContext {
     /// `workItems.source` of the session's repository: decides whether a bare
     /// `--work-item` value is a local number for the commit message.
     pub work_item_source: WorkItemSource,
+    /// Set for a session with workspace snapshots.
+    pub noted: Option<PushNote>,
 }
 
 /// Local preparation of a push-back: leftovers committed, nothing networked.
 struct Prepared {
     git: Arc<crate::engine::git::remote_push::RemotePushGit>,
+    head: String,
     branch: String,
     baseline: PushBaseline,
     /// Neither the command nor setup produced anything to publish; only a
@@ -200,6 +204,7 @@ fn prepare(
         git: Arc::new(git),
         branch: branch.clone(),
         nothing_new: head == baseline.head && !baseline.unpublished,
+        head,
         baseline,
     }))
 }
@@ -220,6 +225,7 @@ pub(crate) async fn publish_after_success(
         deadline,
         transport,
         work_item_source,
+        noted,
     } = ctx;
     let mut local_sink = PushEventSink(sink.0.clone());
     let mut local_guard = crate::engine::git::transport::TransportGuard::new(cancel.clone());
@@ -247,11 +253,21 @@ pub(crate) async fn publish_after_success(
         prepared.branch.clone(),
         PushRetryPolicy::for_command(deadline),
     );
+    let noted = match noted {
+        Some(note) => note.reserve(&prepared.head).await,
+        None => None,
+    };
     if prepared.nothing_new {
         publisher = publisher.verify_only();
+    } else if let Some((_, id)) = &noted {
+        publisher = publisher.noted(id.clone());
     }
     // The engine never force-pushes; rejection leaves the local commit in place.
     let outcome = publisher.run(&cancel, &mut NoGate, &sink).await?;
+    if let Some((note, id)) = noted {
+        let sent = matches!(outcome, PushOutcome::Pushed { .. });
+        note.finish(prepared.git.clone(), id, sent, deadline).await;
+    }
     let pushed = |sha: String| {
         PushBackOutcome::Pushed(PushedRef {
             remote: "origin".into(),
@@ -561,6 +577,7 @@ mod transport_contract_tests {
                 crate::engine::git::transport::CredentialSource::Ambient,
             ),
             work_item_source: WorkItemSource::Local,
+            noted: None,
         };
         let bus = EventBus::new(64);
         bus.redaction()

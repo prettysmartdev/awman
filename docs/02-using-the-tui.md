@@ -595,8 +595,8 @@ squad — your group of agents, working through the tasks you give them — appe
 
 Squad's tabs are:
 
-- **The dashboard**, always first and labelled `squad`. It is permanent and cannot be closed. Its command box is permanently inactive — it reads `Use ↑ ↓ ← → and Enter to navigate the squad dashboard · Ctrl-T new task` — because the task grid holds focus the whole time, so the arrows work immediately and **Esc** does nothing. **Ctrl-G** (the git sidebar) is a no-op here, since there is no repository to show.
-- **One tab per task run in progress**, labelled with the task's name. It opens in the background when the run starts (focus never moves to it), is an ordinary workflow tab, and closes by itself 30 seconds after the run ends. Its command box reads `This tab runs its own workflow; it takes no commands`. See [Squad task tabs](05-workflows.md#squad-task-tabs).
+- **The dashboard** comes first, with `squad` on the border and `dashboard` inside. It is permanent and cannot be closed. Its command box is permanently inactive — it reads `Use ↑ ↓ ← → and Enter to navigate the squad dashboard · Ctrl-T new task` — because the task grid holds focus the whole time, so the arrows work immediately and **Esc** does nothing. **Ctrl-G** (the git sidebar) is a no-op here, since there is no repository to show.
+- **One tab per task run in progress**, labelled with the task's name. While images build, the dashboard shows the image name and elapsed run time. The workflow tab opens in the background when the leader starts and closes by itself 30 seconds after the run ends. Its command box reads `This tab runs its own workflow; it takes no commands`. See [Squad task tabs](05-workflows.md#squad-task-tabs).
 
 The tabs are held by the squad daemon, so every TUI connected to it shows the same task tabs, and a TUI started while a run is in progress restores its tab.
 
@@ -742,14 +742,14 @@ Creating a project never moves your existing tabs.
 
 ### The project strip
 
-The project strip is always visible on the left. Its top centers `awman` beside the tab bar. Project squares start beside the execution window. **Default** comes first and groups tabs that don't belong to a named project. Each square shows a single initial, even when projects share the same initial. **Squad** stays pinned at the bottom, shown as `S` when compact and `Squad` when expanded.
+The project strip is always visible on the left. Its top centers `awman` beside the tab bar. Project squares start beside the execution window. **Default** comes first and groups tabs that don't belong to a named project. Each square shows a single initial, even when projects share the same initial. **Squad** stays pinned at the bottom, shown as `S` when compact and `squad` when expanded.
 
 Press **Ctrl+P** to see full project names. The bar above the command box shows the **Ctrl+P** hint only when the tab is idle. You can still use **Ctrl+P** while a command runs.
 
 - Cyan marks the active project (or Squad, when Squad is selected).
 - `!` means a tab in that project is stuck or waiting for an answer, or the project itself cannot be used right now.
 
-Press **Ctrl+P** to select. The strip expands to show full project names, with **default** in lowercase. The yellow highlight starts on the active project, a full-width **+ new project** row appears, and **Squad** sits below it. A left click on a project, **+ new project** or Squad does the same as moving the highlight there and pressing **Enter**. The status line names the highlighted project, with any problem it has. Choosing a project or pressing **Esc** returns the strip to squares.
+Press **Ctrl+P** to select. The strip expands to show full project names, with **default** in lowercase. The yellow highlight starts on the active project, a full-width **+ new project** row appears, and **squad** sits below it. A left click on a project, **+ new project** or Squad does the same as moving the highlight there and pressing **Enter**. The status line names the highlighted project, with any problem it has. Choosing a project or pressing **Esc** returns the strip to squares.
 
 If your next input is **Ctrl+P** again, it advances to the next project. Keep pressing **Ctrl+P** to cycle through projects, wrapping back to Default and skipping both **+ new project** and Squad; reach Squad with the arrow keys. Pause for more than one second to switch to the highlighted project, or press **Enter** to switch immediately. The first Ctrl+P alone never switches automatically. Using arrows or any other key cancels cycling and keeps selection manual; mouse or paste input also cancels cycling.
 

@@ -1083,6 +1083,7 @@ impl LocalTaskGateway {
             trigger_requested_at: None,
             last_run_status: None,
             last_run_phase: None,
+            building_image: None,
             unmet_env: Vec::new(),
         };
         let ((), config) = self.write_definition(

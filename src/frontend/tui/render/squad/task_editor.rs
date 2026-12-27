@@ -110,25 +110,22 @@ fn prerequisites_value(editor: &SquadTaskEditor) -> String {
     }
 }
 
+/// Empty inputs only. Review still checks the values and decides whether to offer Save.
+fn missing_detail(editor: &SquadTaskEditor, row: Row) -> Option<&'static str> {
+    match row {
+        Row::Name if editor.task_name().trim().is_empty() => Some("name"),
+        Row::Description if editor.description().trim().is_empty() => Some("description"),
+        Row::Interval if editor.interval().trim().is_empty() => Some("interval"),
+        _ => None,
+    }
+}
+
 /// `(label, value)` of one row, on one line each.
 fn row_text(editor: &SquadTaskEditor, row: Row) -> (String, String) {
-    let required = |value: String| {
-        if value.is_empty() {
-            "(required)".into()
-        } else {
-            value
-        }
-    };
     let pool = editor.own_pool();
     let (label, value) = match row {
-        Row::Name => (
-            "Name".to_string(),
-            required(terminal_safe_line(editor.task_name())),
-        ),
-        Row::Description => (
-            "Description".into(),
-            required(first_line(editor.description())),
-        ),
+        Row::Name => ("Name".to_string(), terminal_safe_line(editor.task_name())),
+        Row::Description => ("Description".into(), first_line(editor.description())),
         Row::Interval => ("Interval".into(), format!("Every {}", editor.interval())),
         Row::Workspace => ("Workspace".into(), workspace_text(editor)),
         Row::MountScope => (
@@ -244,7 +241,12 @@ fn row_text(editor: &SquadTaskEditor, row: Row) -> (String, String) {
     if editor.issues_for(row).next().is_some() {
         label.push_str("  [!]");
     }
-    (label, terminal_safe_line(&value))
+    let value = if missing_detail(editor, row).is_some() {
+        "(required)".into()
+    } else {
+        terminal_safe_line(&value)
+    };
+    (label, value)
 }
 
 fn muted(text: impl Into<String>) -> Line<'static> {
@@ -585,17 +587,41 @@ fn section_summary(editor: &SquadTaskEditor, section: &TaskEditorSection) -> Str
     }
 }
 
-fn section_marks(editor: &SquadTaskEditor, section: &TaskEditorSection) -> String {
+fn section_overview(editor: &SquadTaskEditor, section: &TaskEditorSection) -> (String, String) {
     let rows = editor.rows(section);
+    let mut summary = section_summary(editor, section);
     let mut marks = String::new();
-    if editor.section_changed(section) {
+    let changed = editor.section_changed(section);
+    let problems = rows
+        .iter()
+        .any(|row| editor.issues_for(*row).next().is_some());
+    if editor.is_new() {
+        match section {
+            TaskEditorSection::Details => {
+                let missing: Vec<_> = rows
+                    .iter()
+                    .filter_map(|&row| missing_detail(editor, row))
+                    .collect();
+                if !missing.is_empty() {
+                    summary = format!("Missing {}", missing.join(", "));
+                    marks.push_str("  [required]");
+                }
+            }
+            TaskEditorSection::Workspace if !editor.approvals.is_empty() => {
+                marks.push_str("  [confirm]");
+            }
+            TaskEditorSection::Review => {}
+            _ if !problems && !changed => marks.push_str("  [optional]"),
+            _ => {}
+        }
+    }
+    if marks.is_empty() && changed {
         marks.push_str("  [changed]");
     }
-    let problems: usize = rows.iter().map(|row| editor.issues_for(*row).count()).sum();
-    if problems > 0 {
+    if problems {
         marks.push_str("  [!]");
     }
-    marks
+    (summary, marks)
 }
 
 /// Problems that belong to no field, for the overview.
@@ -653,24 +679,17 @@ fn overview(editor: &SquadTaskEditor, width: u16) -> (Vec<String>, usize) {
     let selected = editor.overview.selected(SECTIONS.len());
     let cursor = lines.len() + selected;
     for (i, section) in SECTIONS.iter().enumerate() {
-        let line = format!(
-            "{} {:<22} {}{}",
+        let (summary, marks) = section_overview(editor, section);
+        let body = format!(
+            "{} {:<22} {}",
             if i == selected { "›" } else { " " },
             section_title(section),
-            terminal_safe_line(&section_summary(editor, section)),
-            section_marks(editor, section),
+            terminal_safe_line(&summary),
         );
         // One row per section, whatever the values are.
-        let marks = section_marks(editor, section);
-        let line = if unicode_width::UnicodeWidthStr::width(line.as_str()) > width.into() {
-            let room = usize::from(width)
-                .saturating_sub(unicode_width::UnicodeWidthStr::width(marks.as_str()));
-            let body = line.strip_suffix(marks.as_str()).unwrap_or(&line);
-            format!("{}{marks}", truncate_display(body, room))
-        } else {
-            line
-        };
-        lines.push(line);
+        let room = usize::from(width)
+            .saturating_sub(unicode_width::UnicodeWidthStr::width(marks.as_str()));
+        lines.push(format!("{}{marks}", truncate_display(&body, room)));
     }
     (lines, cursor)
 }
