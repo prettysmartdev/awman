@@ -10,8 +10,10 @@ use std::time::{Duration, Instant};
 mod config_scan;
 #[cfg(unix)]
 mod config_view;
+mod kept_pins;
 #[cfg(unix)]
 pub(super) use config_view::ConfigView;
+pub(super) use kept_pins::KeptPins;
 #[cfg(all(test, unix))]
 mod tests;
 

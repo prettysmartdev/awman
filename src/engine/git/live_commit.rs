@@ -101,6 +101,8 @@ pub(super) struct Checkout<'a> {
     /// except for those that [`Self::command`] makes.
     #[cfg(unix)]
     view: host_command::ConfigView,
+    /// The overrides for the commands that read the live configuration.
+    pins: host_command::KeptPins,
     git_dir: PathBuf,
     /// The directory of the live index. A linked worktree has its own.
     index_dir: PathBuf,
@@ -223,6 +225,7 @@ impl<'a> Checkout<'a> {
             root,
             #[cfg(unix)]
             view,
+            pins: host_command::KeptPins::new(plain(&git_dir)),
             git_dir,
             index_dir,
             private: path,
@@ -256,13 +259,22 @@ impl<'a> Checkout<'a> {
         #[cfg(unix)]
         return self.view.command(&self.engine.env, &self.root);
         #[cfg(not(unix))]
-        host_command::command_guarded(&self.engine.env, &plain(&self.root), guard)
+        self.live_command()
+    }
+
+    /// A command on the real files and the live index, with the live
+    /// configuration.
+    pub(super) fn live_command(&self) -> Result<Command> {
+        let root = plain(&self.root);
+        let mut command = self.pins.command(&self.engine.env, &root, &self.guard)?;
+        command.env("GIT_WORK_TREE", root);
+        Ok(command)
     }
 
     /// A command that may change the repository, with the live configuration.
     fn command(&self, work_tree: &Path) -> Result<Command> {
         let root = plain(&self.root);
-        let command = host_command::command_guarded(&self.engine.env, &root, &self.guard)?;
+        let command = self.pins.command(&self.engine.env, &root, &self.guard)?;
         Ok(self.placed(command, work_tree))
     }
 
@@ -372,8 +384,16 @@ impl<'a> Checkout<'a> {
     }
 
     /// The object that each revision names, if there is one.
-    fn resolve<const N: usize>(&self, revisions: [&str; N]) -> Result<[Option<String>; N]> {
-        let input = revisions.join("\n") + "\n";
+    pub(super) fn resolve<const N: usize>(
+        &self,
+        revisions: [&str; N],
+    ) -> Result<[Option<String>; N]> {
+        // Git reads one from each line, and no name has a line break.
+        let line = |revision: &str| match revision.contains('\n') {
+            true => "\n".into(),
+            false => format!("{revision}\n"),
+        };
+        let input: String = revisions.into_iter().map(line).collect();
         let args = ["cat-file", "--batch-check=%(objectname)"];
         let output = self
             .files()

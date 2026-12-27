@@ -129,3 +129,56 @@ fn a_local_command_in_a_partial_clone_contacts_no_local_repository() {
     }
     s.finish();
 }
+
+/// Several commands share one look at the repository's settings, but only as
+/// long as those stay the same.
+#[test]
+fn kept_overrides_follow_every_change_of_the_settings() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::git::host_command::tests::kept_overrides_follow_every_change_of_the_settings",
+    ));
+    let repo = RepoBuilder::new(&s, "app").file("a", "a").init();
+    let linked = repo.worktree("linked", "linked");
+    let env = environment(&s);
+    let guard = TransportGuard::new(Default::default());
+    let included = s.root().join("included");
+    let driver = |name: &str| format!("[filter \"{name}\"]\n\tclean = own\n");
+    for (dir, git_dir) in [
+        (repo.path(), ".git"),
+        (linked.as_path(), ".git/worktrees/linked"),
+    ] {
+        let git_dir = repo.path().join(git_dir);
+        let pins = KeptPins::new(git_dir.clone());
+        let overridden = |env: &EnvSnapshot, name: &str| {
+            let command = pins.command(env, dir, &guard).unwrap();
+            let wanted = format!("filter.{name}.clean=");
+            let found = command.get_args().any(|arg| arg == wanted.as_str());
+            found
+        };
+        assert!(!overridden(&env, "one"));
+        repo.git(&["config", "filter.one.clean", "own"]);
+        assert!(overridden(&env, "one"));
+        // Nothing changed, so this needs no Git, and would find none.
+        let without_git = EnvSnapshot::from_full_env(
+            [("PATH".to_owned(), s.root().display().to_string())].into(),
+        );
+        assert!(overridden(&without_git, "one"));
+
+        repo.git(&["config", "extensions.worktreeConfig", "true"]);
+        assert!(!overridden(&env, "worktree"));
+        std::fs::write(git_dir.join("config.worktree"), driver("worktree")).unwrap();
+        assert!(overridden(&env, "worktree"));
+
+        std::fs::write(&included, driver("before")).unwrap();
+        repo.git(&["config", "include.path", included.to_str().unwrap()]);
+        assert!(overridden(&env, "before"));
+        std::fs::write(&included, driver("after")).unwrap();
+        assert!(overridden(&env, "after"));
+
+        std::fs::remove_file(git_dir.join("config.worktree")).unwrap();
+        for section in ["filter.one", "include"] {
+            repo.git(&["config", "--remove-section", section]);
+        }
+    }
+    s.finish();
+}

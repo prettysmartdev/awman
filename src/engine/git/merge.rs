@@ -30,7 +30,7 @@ use super::file_list::{nul_separated, parents, split_entry};
 use super::live_commit::{info, nul_joined, Checkout};
 use super::nested::{display, IGNORE_NESTED_EDITS};
 use super::session_worktree::observe;
-use super::{host_command, index_times, path_from_git_bytes, GitEngine, GitFrontend};
+use super::{index_times, path_from_git_bytes, GitEngine, GitFrontend};
 use crate::data::fs::git_metadata::PendingMetadataPublication;
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::message::{MessageLevel, UserMessage};
@@ -124,7 +124,6 @@ struct Obstacle<'p> {
 
 /// A checkout in which something is merged.
 pub(super) struct Merge<'a> {
-    engine: &'a GitEngine,
     checkout: Checkout<'a>,
     /// The merged revision as conflict markers and the reflog name it.
     name: String,
@@ -271,23 +270,19 @@ impl<'a> Merge<'a> {
         kind: &str,
     ) -> Result<Option<Self>> {
         let checkout = Checkout::open(engine, root)?;
-        let head = commit_of(&checkout, "HEAD")?.ok_or_else(|| {
+        let mut name = name.to_owned();
+        let full = format!("refs/heads/{name}");
+        let [head, mut source, branch] = commits_of(&checkout, ["HEAD", &name, &full])?;
+        let head = head.ok_or_else(|| {
             EngineError::Git(format!("{} has no commit to merge into", root.display()))
         })?;
-        let mut name = name.to_owned();
-        let mut source = commit_of(&checkout, &name)?;
-        if kind == "branch" {
-            // Git prefers a tag with the same name.
-            let full = format!("refs/heads/{name}");
-            let branch = commit_of(&checkout, &full)?;
-            if branch.is_some() && branch != source {
-                name = full;
-                source = branch;
-            }
+        // Git prefers a tag with the same name.
+        if kind == "branch" && branch.is_some() && branch != source {
+            name = full;
+            source = branch;
         }
         let described = format!("{kind} '{name}'");
         Ok(source.map(|source| Self {
-            engine,
             checkout,
             name,
             described,
@@ -309,13 +304,14 @@ impl<'a> Merge<'a> {
         if let Some(refused) = self.unfinished()? {
             return Ok(refused);
         }
-        if self.is_ancestor(&self.source, &self.head)? {
+        let base = self.base()?;
+        if base.as_ref() == Some(&self.source) {
             self.remove_state(&MERGE_STATE);
             return Ok(Merged::AlreadyUpToDate);
         }
         let mut make_commit = fast_forward == FastForward::Never;
         if !make_commit {
-            if self.is_ancestor(&self.head, &self.source)? {
+            if base.as_ref() == Some(&self.head) {
                 // Git's own reading of `false`, `off`, `00` and so on.
                 let boolean = ["config", "--type=bool", "--get", "merge.ff"];
                 make_commit = self.checkout.text(&boolean)?.as_deref() == Some("false");
@@ -380,11 +376,12 @@ impl<'a> Merge<'a> {
         if let Some(refused) = self.unfinished()? {
             return Ok(refused);
         }
-        if self.is_ancestor(&self.source, &self.head)? {
+        let base = self.base()?;
+        if base.as_ref() == Some(&self.source) {
             self.remove_state(&MERGE_STATE);
             return Ok(Merged::NoChanges);
         }
-        let (tree, exit_code) = if self.is_ancestor(&self.head, &self.source)? {
+        let (tree, exit_code) = if base.as_ref() == Some(&self.head) {
             (self.tree_of(&self.source)?, 1)
         } else {
             let computed = match self.compute()? {
@@ -446,8 +443,10 @@ impl<'a> Merge<'a> {
                  fatal: Exiting because of an unresolved conflict.",
             )));
         }
-        for (name, what) in [("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick")] {
-            if commit_of(&self.checkout, name)?.is_some() {
+        let names = ["MERGE_HEAD", "CHERRY_PICK_HEAD"];
+        let commits = commits_of(&self.checkout, names)?;
+        for ((name, what), commit) in names.iter().zip(["merge", "cherry-pick"]).zip(commits) {
+            if commit.is_some() {
                 return Ok(Some(refused(
                     128,
                     &format!(
@@ -494,8 +493,8 @@ impl<'a> Merge<'a> {
             return Ok(Err(refused(code(&output), &text(&output.stderr))));
         }
         let computed = parse_merge_tree(&output.stdout, !output.status.success())?;
-        let source = commit_of(&self.checkout, &self.name)?;
-        if self.head_moved()? || source.as_ref() != Some(&self.source) {
+        let now = commits_of(&self.checkout, ["HEAD", &self.name])?;
+        if now.each_ref().map(Option::as_ref) != [Some(&self.head), Some(&self.source)] {
             return Err(EngineError::Git(format!(
                 "nothing was merged: HEAD or {} changed meanwhile; retry",
                 self.described
@@ -505,7 +504,8 @@ impl<'a> Merge<'a> {
     }
 
     fn head_moved(&self) -> Result<bool> {
-        Ok(commit_of(&self.checkout, "HEAD")?.as_ref() != Some(&self.head))
+        let [head] = commits_of(&self.checkout, ["HEAD"])?;
+        Ok(head.as_ref() != Some(&self.head))
     }
 
     /// Git reads the attributes for a merge, such as `merge=union`, from the
@@ -641,7 +641,7 @@ impl<'a> Merge<'a> {
         let nothing = |error: EngineError| {
             EngineError::Git(format!("nothing was merged: {}", self.reason(&error)))
         };
-        let old = commit_of(&self.checkout, "ORIG_HEAD")?;
+        let [old] = commits_of(&self.checkout, ["ORIG_HEAD"])?;
         let kept = self.keep(tree, changes, conflicts.keys(), locked, sink);
         let kept = kept.map_err(nothing)?;
         if let Err(error) = self.set_ref("ORIG_HEAD", &self.head) {
@@ -1181,13 +1181,14 @@ impl<'a> Merge<'a> {
             .ok_or_else(|| EngineError::Git(format!("{commit} has no tree")))
     }
 
-    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
-        let args = ["merge-base", "--is-ancestor", ancestor, descendant];
+    /// A best common ancestor. If one side has the other in its history, that
+    /// is the only one.
+    fn base(&self) -> Result<Option<String>> {
+        let args = ["merge-base", &self.head, &self.source];
         let output = self.checkout.run(&args)?;
         match output.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => checked("merge-base", output).map(|_| false),
+            Some(1) => Ok(None),
+            _ => checked("merge-base", output).map(|base| Some(text(&base))),
         }
     }
 
@@ -1197,10 +1198,8 @@ impl<'a> Merge<'a> {
 
     /// Run Git in the checkout itself, with the user's current settings.
     fn live<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<Output> {
-        let guard = self.checkout.guard();
-        let root = self.checkout.root();
-        let mut command = host_command::command_guarded(self.engine.env(), root, guard)?;
-        guard.output(command.args(args))
+        let mut command = self.checkout.live_command()?;
+        self.checkout.guard().output(command.args(args))
     }
 
     fn live_ok(&self, args: &[&str]) -> Result<Vec<u8>> {
@@ -1250,9 +1249,13 @@ pub(super) fn report(
     Ok(())
 }
 
-fn commit_of(checkout: &Checkout<'_>, name: &str) -> Result<Option<String>> {
-    let commit = format!("{name}^{{commit}}");
-    checkout.text(&["rev-parse", "--verify", "--quiet", &commit])
+/// The commit that each of these names, if there is one.
+fn commits_of<const N: usize>(
+    checkout: &Checkout<'_>,
+    names: [&str; N],
+) -> Result<[Option<String>; N]> {
+    let commits = names.map(|name| format!("{name}^{{commit}}"));
+    checkout.resolve(commits.each_ref().map(String::as_str))
 }
 
 /// `<tree>`, the unmerged entries, an empty field, and then for each message

@@ -46,6 +46,7 @@ pub(super) struct Pins {
     /// The repository is a partial clone, so a local command could fetch a
     /// missing object from another repository on this machine.
     no_local_fetch: bool,
+    includes_files: bool,
 }
 
 impl Pins {
@@ -56,8 +57,15 @@ impl Pins {
         });
     }
 
+    /// Whether the repository's configuration names other files.
+    pub(super) fn includes_files(&self) -> bool {
+        self.includes_files
+    }
+
     fn add(&mut self, entry: &Entry) {
         let key = &entry.key;
+        let includes = key.starts_with(b"include.") || key.starts_with(b"includeif.");
+        self.includes_files |= entry.from_repository && includes;
         let Some((section, name, variable)) = split_key(key) else {
             return;
         };
