@@ -101,3 +101,31 @@ fn a_worktree_is_added_as_a_whole() {
     assert_eq!(repo.git(&["worktree", "list"]).lines().count(), 2);
     s.finish();
 }
+
+/// In a partial clone, a Git that doesn't know `GIT_NO_LAZY_FETCH` would fetch
+/// a missing object from a repository on this machine.
+#[test]
+fn a_local_command_in_a_partial_clone_contacts_no_local_repository() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::git::host_command::tests::a_local_command_in_a_partial_clone_contacts_no_local_repository",
+    ));
+    let repo = RepoBuilder::new(&s, "app").file("a", "a").init();
+    let env = environment(&s);
+    let refuses = |command: Command| {
+        let mut arguments = command.get_args();
+        arguments.any(|argument| argument == "protocol.file.allow=never")
+    };
+    assert!(!refuses(command(&env, repo.path()).unwrap()));
+    for (key, value) in [
+        ("remote.origin.promisor", "true"),
+        ("extensions.partialClone", "origin"),
+    ] {
+        repo.git(&["config", key, value]);
+        assert!(refuses(command(&env, repo.path()).unwrap()), "{key}");
+        // A fetch that awman makes on purpose may have a local remote.
+        let fetch = transport_command(&env, repo.path(), "origin").unwrap();
+        assert!(!refuses(fetch), "{key}");
+        repo.git(&["config", "--unset", key]);
+    }
+    s.finish();
+}

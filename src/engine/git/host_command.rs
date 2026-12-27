@@ -101,6 +101,18 @@ pub(super) fn settled_output<S: AsRef<OsStr>>(
         })
 }
 
+/// A [`command`] that contacts a remote on purpose, also to get the missing
+/// objects of a partial clone. The remote can be on this machine.
+pub(super) fn remote_command(
+    snapshot: &EnvSnapshot,
+    cwd: &Path,
+    guard: &TransportGuard,
+) -> Result<Command> {
+    let mut pins = config_scan::scan(snapshot, cwd, guard, &[])?;
+    pins.allow_local_fetch();
+    checkout_command(snapshot, cwd, &pins)
+}
+
 /// A host Git command used only to observe repository state. Disabling
 /// optional locks keeps commands such as `status` from refreshing and
 /// replacing the index as a side effect. Commands that intentionally mutate
@@ -268,11 +280,9 @@ fn live_index(snapshot: &EnvSnapshot, cwd: &Path, guard: &TransportGuard) -> Res
 }
 
 pub(super) fn discovery_command(snapshot: &EnvSnapshot, cwd: &Path) -> Result<Command> {
-    discovery_command_guarded(
-        snapshot,
-        cwd,
-        &TransportGuard::new(tokio_util::sync::CancellationToken::new()),
-    )
+    let guard = TransportGuard::new(tokio_util::sync::CancellationToken::new());
+    let pins = config_scan::scan(snapshot, cwd, &guard, &[])?;
+    hardened_command(snapshot, cwd, &pins)
 }
 
 pub(super) fn command_guarded(
@@ -280,23 +290,22 @@ pub(super) fn command_guarded(
     cwd: &Path,
     guard: &TransportGuard,
 ) -> Result<Command> {
-    let mut command = discovery_command_guarded(snapshot, cwd, guard)?;
+    let pins = config_scan::scan(snapshot, cwd, guard, &[])?;
+    checkout_command(snapshot, cwd, &pins)
+}
+
+fn checkout_command(
+    snapshot: &EnvSnapshot,
+    cwd: &Path,
+    pins: &config_scan::Pins,
+) -> Result<Command> {
+    let mut command = hardened_command(snapshot, cwd, pins)?;
     if cwd.join(".git").exists() {
         command
             .arg("-c")
             .arg(format!("core.worktree={}", cwd.display()));
     }
     Ok(command)
-}
-
-/// Every host command that reads the live configuration starts here.
-fn discovery_command_guarded(
-    snapshot: &EnvSnapshot,
-    cwd: &Path,
-    guard: &TransportGuard,
-) -> Result<Command> {
-    let pins = config_scan::scan(snapshot, cwd, guard, &[])?;
-    hardened_command(snapshot, cwd, &pins)
 }
 
 /// A command with the fixed settings, and with `pins` for the programs that a
@@ -361,7 +370,7 @@ pub(super) fn transport_command_guarded(
     remote: &str,
     guard: &TransportGuard,
 ) -> Result<Command> {
-    let mut command = command_guarded(snapshot, cwd, guard)?;
+    let mut command = remote_command(snapshot, cwd, guard)?;
     let mut user_ssh_command = false;
     for (scope, key) in config_keys_with_scope(snapshot, cwd, UNTRUSTED_TRANSPORT_KEYS, guard)? {
         if !matches!(scope.as_str(), "global" | "system" | "command") {

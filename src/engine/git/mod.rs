@@ -72,7 +72,8 @@ fn run_git_logged(
     cwd: &Path,
     sink: &mut dyn GitFrontend,
 ) -> Result<std::process::Output, EngineError> {
-    run_git_logged_env(snapshot, args, cwd, &[], sink)
+    let command = |snapshot: &_, cwd: &_| host_command::command(snapshot, cwd);
+    run_git_logged_as(command, snapshot, args, cwd, sink)
 }
 
 /// Run a read-only Git query through the normal frontend path, with optional
@@ -91,12 +92,39 @@ fn run_git_logged_observation(
     Ok(output)
 }
 
-/// [`run_git_logged`] with extra environment variables for the child.
+/// [`run_git_logged`] for a command that contacts a remote, with extra
+/// environment variables for the child.
 fn run_git_logged_env(
     snapshot: &crate::data::config::env::EnvSnapshot,
     args: &[&str],
     cwd: &Path,
     env: &[(&str, &str)],
+    sink: &mut dyn GitFrontend,
+) -> Result<std::process::Output, EngineError> {
+    let command = |snapshot: &_, cwd: &_| {
+        let mut command = remote_command(snapshot, cwd)?;
+        command.envs(env.iter().copied());
+        Ok(command)
+    };
+    run_git_logged_as(command, snapshot, args, cwd, sink)
+}
+
+fn remote_command(
+    snapshot: &crate::data::config::env::EnvSnapshot,
+    cwd: &Path,
+) -> Result<std::process::Command, EngineError> {
+    let guard = transport::TransportGuard::new(Default::default());
+    host_command::remote_command(snapshot, cwd, &guard)
+}
+
+fn run_git_logged_as(
+    build: impl FnOnce(
+        &crate::data::config::env::EnvSnapshot,
+        &Path,
+    ) -> Result<std::process::Command, EngineError>,
+    snapshot: &crate::data::config::env::EnvSnapshot,
+    args: &[&str],
+    cwd: &Path,
     sink: &mut dyn GitFrontend,
 ) -> Result<std::process::Output, EngineError> {
     let command = GitCommand::new(args);
@@ -105,9 +133,8 @@ fn run_git_logged_env(
     // writes the same `$ git …` line this function used to compose itself
     // (F-45), so nothing changes for a frontend that has not opted in.
     sink.command_started(&command);
-    let output = host_command::command(snapshot, cwd)?
+    let output = build(snapshot, cwd)?
         .args(args)
-        .envs(env.iter().copied())
         .current_dir(cwd)
         .output()
         .map_err(|e| EngineError::Git(format!("invoke `{cmd_str}`: {e}")))?;
@@ -133,7 +160,7 @@ fn run_git_logged_cancellable(
     let io = |e: std::io::Error| EngineError::Git(format!("invoke `{cmd_str}`: {e}"));
     let mut stdout = tempfile::tempfile().map_err(io)?;
     let mut stderr = tempfile::tempfile().map_err(io)?;
-    let mut git = host_command::command_guarded(
+    let mut git = host_command::remote_command(
         snapshot,
         cwd,
         &transport::TransportGuard::new(cancel.clone()),
@@ -1019,7 +1046,7 @@ impl GitEngine {
         subdir: &str,
     ) -> Result<SparseCloneOutcome, EngineError> {
         let outcome = self.clone_repo_sparse_inner(url, dest, subdir, &mut |args, cwd| {
-            host_command::command(&self.env, cwd)?
+            remote_command(&self.env, cwd)?
                 .args(args)
                 // Blob-filtered checkouts fetch selected blobs from the
                 // promisor remote; ordinary host Git operations disallow it.
@@ -1150,7 +1177,7 @@ impl GitEngine {
     }
 
     fn pull_latest_with(&self, repo_dir: &Path, fetch_args: &[&str]) -> Result<(), EngineError> {
-        let fetch = host_command::command(&self.env, repo_dir)?
+        let fetch = remote_command(&self.env, repo_dir)?
             .args(fetch_args)
             .env("GIT_NO_LAZY_FETCH", "0")
             .current_dir(repo_dir)
@@ -1164,7 +1191,7 @@ impl GitEngine {
                 stderr.trim()
             )));
         }
-        let reset = host_command::command(&self.env, repo_dir)?
+        let reset = remote_command(&self.env, repo_dir)?
             .args(["reset", "--hard", "origin/HEAD"])
             .env("GIT_NO_LAZY_FETCH", "0")
             .current_dir(repo_dir)
@@ -1243,7 +1270,7 @@ impl GitEngine {
     /// remote's default branch. This intentionally discards local changes in
     /// a managed library clone.
     pub fn pull_latest(&self, repo_dir: &Path) -> Result<(), EngineError> {
-        let fetch = host_command::command(&self.env, repo_dir)?
+        let fetch = remote_command(&self.env, repo_dir)?
             .args(["fetch", "origin"])
             .current_dir(repo_dir)
             .output()
@@ -2254,7 +2281,7 @@ impl GitEngine {
         repo_dir: &Path,
         sink: &mut dyn GitFrontend,
     ) -> Result<(), EngineError> {
-        let fetch = run_git_logged(&self.env, &["fetch", "origin"], repo_dir, sink)?;
+        let fetch = run_git_logged_env(&self.env, &["fetch", "origin"], repo_dir, &[], sink)?;
         if !fetch.status.success() {
             let stderr = String::from_utf8_lossy(&fetch.stderr);
             return Err(EngineError::Git(format!(

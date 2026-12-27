@@ -20,9 +20,10 @@ const MINIMUM_GIT: &str = "2.31";
 /// Returned by [`scan`] only by a Git that reads `GIT_CONFIG_COUNT`.
 const MARKER: &str = "awman.settingsapplied";
 
-/// Settings that name a program, plus those that add configuration files.
+/// Settings that name a program, make a repository a partial clone, or add
+/// configuration files.
 /// Git prints section and variable names in lower case.
-const PATTERN: &str = "^(filter\\..*\\.(clean|smudge|process)|diff\\..*\\.(command|textconv)|merge\\..*\\.driver|hook\\..*\\.(command|event)|core\\.(sshcommand|gitproxy|askpass)|credential\\.(.*\\.)?helper|remote\\..*\\.(vcs|uploadpack|receivepack)|include\\.path|includeif\\..*\\.path|extensions\\.worktreeconfig|awman\\.settingsapplied)$";
+const PATTERN: &str = "^(filter\\..*\\.(clean|smudge|process)|diff\\..*\\.(command|textconv)|merge\\..*\\.driver|hook\\..*\\.(command|event)|core\\.(sshcommand|gitproxy|askpass)|credential\\.(.*\\.)?helper|remote\\..*\\.(vcs|uploadpack|receivepack|promisor)|include\\.path|includeif\\..*\\.path|extensions\\.(worktreeconfig|partialclone)|awman\\.settingsapplied)$";
 
 /// Conditional files followed for one command. A repository that names more
 /// is refused, not partly read.
@@ -42,6 +43,9 @@ pub(super) struct Pins {
     /// `core.gitProxy` uses its first match, so only the environment
     /// variable outranks a repository's value.
     no_git_proxy: bool,
+    /// The repository is a partial clone, so a local command could fetch a
+    /// missing object from another repository on this machine.
+    no_local_fetch: bool,
 }
 
 impl Pins {
@@ -78,14 +82,25 @@ impl Pins {
             b"remote" if variable == b"vcs" => self.pin(key.clone(), ""),
             // The first configured value wins, so it cannot be overridden.
             // It names a local program only for a remote on this machine.
-            b"remote" => self.pin("protocol.file.allow", "never"),
+            b"remote" if variable != b"promisor" => self.pin("protocol.file.allow", "never"),
+            b"remote" => self.no_local_fetch = true,
+            b"extensions" if variable == b"partialclone" => self.no_local_fetch = true,
             _ => {}
         }
+    }
+
+    /// For a command that contacts a remote on purpose. The remote of a partial
+    /// clone can be on this machine.
+    pub(super) fn allow_local_fetch(&mut self) {
+        self.no_local_fetch = false;
     }
 
     pub(super) fn apply(&self, command: &mut Command) -> Result<()> {
         if self.no_git_proxy {
             command.env("GIT_PROXY_COMMAND", "");
+        }
+        if self.no_local_fetch {
+            command.args(["-c", "protocol.file.allow=never"]);
         }
         for Pin { key, value } in &self.pins {
             match std::str::from_utf8(key) {

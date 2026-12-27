@@ -1264,7 +1264,11 @@ keep the entry of the index.
 Commits in a live checkout (the user's own, or a session worktree) and staging
 after a merge-fix agent follow the same rules (`engine::git::live_commit`).
 awman changes a private copy of the index and replaces the live one under
-Git's own `index.lock`, only if it is still what was read. An entry whose file
+Git's own `index.lock`, only if it is still what was read. On Windows, awman
+keeps the lock file open, but not the directories above it, so that Git and
+awman can replace other files there meanwhile (`HEAD`, `ORIG_HEAD`,
+`MERGE_HEAD`). The open file keeps these directories from being renamed. An
+entry whose file
 has the size, times and inode that the index records counts as unchanged, as
 in Git, and awman does not open it. Entries marked skip-worktree or
 assume-unchanged are left as they are, and changes outside a sparse checkout stay out with a warning. Git evaluates the
@@ -1606,7 +1610,10 @@ configuration names, within the scope given below.
 - **Transport programs** in the repository's scope are also overridden for
   local commands. awman asks Git not to fetch missing objects of a partial
   clone (`GIT_NO_LAZY_FETCH`, Git 2.45), and overrides the repository's
-  transport programs for all versions.
+  transport programs for all versions. In a partial clone, or if the repository
+  names an upload or receive program, local commands also refuse transport from
+  a path on this machine (`protocol.file.allow=never`). Commands that contact a
+  remote on purpose may use one in a partial clone.
 - **Commands that read or write content** use a private configuration file that
   awman writes (`ConfigView`) on Unix: queries through `PrivateIndex`, the
   commands of a merge that look at files or merge them, `stash`, the files of a
