@@ -44,7 +44,6 @@ use crate::data::session::{SessionOpenOptions, SessionType};
 use crate::data::session_manager::SessionManager;
 use crate::data::session_setup_event::{SessionSetupState, SessionSetupStatus, SetupEventPayload};
 use crate::engine::error::EngineError;
-use crate::engine::git::snapshot::GitRefs;
 use crate::engine::git::transport::TransportGuard;
 use crate::engine::git::{GitFrontend, MergeRefOutcome};
 use crate::engine::ready::frontend::ReadyFrontend;
@@ -372,17 +371,14 @@ impl SessionSetup {
         let started = match self.session_transport() {
             Err(error) => Err(error),
             Ok(transport) => {
+                let url = self.plan.repo_url.clone().unwrap_or_default();
                 let start = SnapshotStart {
                     store: self.store.clone(),
                     session: self.session_id.clone(),
                     clone: self.plan.resolved_workdir.clone(),
                     branch: self.plan.branch.clone(),
                     snapshots,
-                    method: GitRefs {
-                        engine: (*self.engines.git_engine).clone(),
-                        url: self.plan.repo_url.clone().unwrap_or_default(),
-                        transport,
-                    },
+                    method: self.engines.git_engine.snapshot_store(url, transport),
                 };
                 tokio::task::spawn_blocking(move || start.run(&TransportGuard::new(cancel)))
                     .await

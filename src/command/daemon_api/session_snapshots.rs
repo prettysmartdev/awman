@@ -44,7 +44,8 @@ use crate::engine::git::push_retry::{
     PUSH_RETRY_ATTEMPT_TIMEOUT,
 };
 use crate::engine::git::remote_push::RemotePushGit;
-use crate::engine::git::snapshot::{GitRefs, SnapshotMethod};
+use crate::engine::git::snapshot::SnapshotMethod;
+use crate::engine::git::snapshot_methods::SnapshotStore;
 use crate::engine::git::transport::{HostGitTransport, TransportGuard};
 use crate::engine::git::GitEngine;
 
@@ -212,7 +213,8 @@ pub async fn get(
     if record.snapshots.is_none() {
         return Err(refused(CommandError::SnapshotsNotEnabled));
     }
-    let id = parse_id("the ID", id).map_err(refused)?;
+    let methods = api.engines.git_engine.snapshot_methods();
+    let id = parse_id(methods, "the ID", id).map_err(refused)?;
     let row = state_of(api, session, &id, Some(Instant::now() + wait)).await?;
     if row.removed {
         return Err(refused(CommandError::SnapshotNotFound {
@@ -270,7 +272,7 @@ struct Remote {
     session: String,
     key: SnapshotKey,
     epoch: u64,
-    method: GitRefs,
+    method: SnapshotStore,
     stop: CancellationToken,
     /// Whether to give up when the session is closed.
     until_closed: bool,
@@ -282,6 +284,8 @@ struct Taking {
     clone: PathBuf,
     /// The newest snapshot that the caller has kept.
     stored: Option<SnapshotId>,
+    /// The method that stores the new one, as its ID names it.
+    made_by: String,
 }
 
 impl Taking {
@@ -297,9 +301,10 @@ impl Taking {
             let snapshots = record.snapshots.ok_or(CommandError::SnapshotsNotEnabled)?;
             let key = SnapshotKey::new(&snapshots.key);
             let epoch = parse_epoch(&request.lease_epoch)?;
+            let methods = api.engines.git_engine.snapshot_methods();
             let stored = request.stored.as_deref();
             let stored = stored
-                .map(|id| parse_id_of(&key, "stored", id))
+                .map(|id| parse_id_of(methods, &key, "stored", id))
                 .transpose()?;
             let url = record.repo_url.unwrap_or_default();
             let secrets = &api.engines.ephemeral_secrets;
@@ -323,17 +328,14 @@ impl Taking {
                     session: session.into(),
                     key,
                     epoch,
-                    method: GitRefs {
-                        engine: (*api.engines.git_engine).clone(),
-                        url,
-                        transport,
-                    },
+                    method: api.engines.git_engine.snapshot_store(url, transport),
                     stop: api.snapshots.gate.token(),
                     until_closed: true,
                 },
                 work: api.snapshots.clone(),
                 clone: record.cloned_path.unwrap_or(record.workdir).into(),
                 stored,
+                made_by: methods.for_new(api.snapshot_method()).into(),
             })
         };
         prepare().map_err(refused)
@@ -405,21 +407,26 @@ impl Taking {
             tree: row.tree.clone(),
             head: row.head.clone(),
         });
-        let (clone, method) = (self.clone.clone(), self.to.method.clone());
+        let (clone, git_refs) = (self.clone.clone(), self.to.method.git.clone());
+        let made_by = self.made_by.clone();
         let guard = TransportGuard::new(self.to.stop.clone());
         let before = kept.take();
         let read = tokio::task::spawn_blocking(move || {
             let placed = still_placed(&clone, &placed);
             let read = || -> Result<_, EngineError> {
-                let mut git = method.engine.isolate_snapshot(
+                let mut git = git_refs.engine.isolate_snapshot(
                     &clone,
-                    &method.url,
-                    method.transport.clone(),
+                    &git_refs.url,
+                    git_refs.transport.clone(),
                     guard.clone(),
                     before.as_deref(),
                 )?;
                 let taken =
                     git.take_snapshot(&key, epoch, number, base.as_ref(), &placed, &guard)?;
+                let taken = taken.map(|taken| WorkspaceSnapshot {
+                    id: taken.id.of_method(&made_by),
+                    ..taken
+                });
                 Ok((Arc::new(git), taken))
             };
             let read = read();
@@ -618,11 +625,7 @@ impl SessionSnapshotWork {
                 session: session.id.clone(),
                 key,
                 epoch: 0,
-                method: GitRefs {
-                    engine: engine.clone(),
-                    url: session.repo_url.clone()?,
-                    transport: transport.clone(),
-                },
+                method: engine.snapshot_store(session.repo_url.clone()?, transport.clone()),
                 stop: cancel.clone(),
                 until_closed: false,
             },
@@ -695,7 +698,8 @@ impl PushNote {
         let removal = async move {
             guard.attempt_end = Some(Instant::now() + PUSH_FIRST_ATTEMPT_TIMEOUT);
             let removal = tokio::task::spawn_blocking(move || {
-                self.to.method.remove_earlier_pushes(&git, &id, &guard)
+                let method = &self.to.method.git;
+                method.remove_earlier_pushes(&git, &id, &guard)
             });
             // The next push finds them again.
             match removal.await {

@@ -73,6 +73,14 @@ impl WorkerApi {
                 .push_enabled
             })
     }
+    /// The setting for new workspace snapshots.
+    pub fn snapshot_method(&self) -> crate::data::workspace_snapshot::SnapshotMethodName {
+        let live = self.live_config.read().expect("worker config lock");
+        live.as_ref()
+            .map(|config| config.daemon().worker.snapshot_method)
+            .unwrap_or_default()
+    }
+
     pub fn admission(&self) -> ApiAdmission {
         let live = self.live_config.read().expect("worker config lock").clone();
         let mut engines = self.engines.clone();

@@ -17,21 +17,20 @@ use crate::command::session_git_transport::{
 use crate::data::fs::api_db::{failure_codes, SqliteSessionStore};
 use crate::data::git_transport::GitAuthSpec;
 use crate::data::message::RecordingMessageSink;
-use crate::data::workspace_snapshot::{
-    SessionSnapshots, SnapshotId, SnapshotIdError, SnapshotKey, SnapshotMethodName,
-};
+use crate::data::workspace_snapshot::{SessionSnapshots, SnapshotId, SnapshotIdError, SnapshotKey};
 use crate::engine::error::EngineError;
 use crate::engine::git::push_retry::PUSH_FIRST_ATTEMPT_TIMEOUT;
-use crate::engine::git::snapshot::{GitRefs, SnapshotMethod, SnapshotRemoval};
+use crate::engine::git::snapshot::{SnapshotMethod, SnapshotRemoval};
+use crate::engine::git::snapshot_methods::{SnapshotMethods, SnapshotStore};
 use crate::engine::git::transport::TransportGuard;
 
 /// `snapshots` in `/v1/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotStatus {
     /// How new snapshots are stored.
-    pub method: SnapshotMethodName,
+    pub method: String,
     /// The methods whose snapshot IDs this awman can use.
-    pub readable: Vec<SnapshotMethodName>,
+    pub readable: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -141,16 +140,33 @@ pub(super) fn parse_epoch(epoch: &serde_json::Number) -> Result<u64, CommandErro
         .ok_or_else(|| invalid("lease_epoch must be a whole number from 0 to 9007199254740991"))
 }
 
-pub(super) fn parse_id(field: &str, id: &str) -> Result<SnapshotId, CommandError> {
+/// An ID that has the right form, of whatever method.
+fn read_id(field: &str, id: &str) -> Result<SnapshotId, CommandError> {
     match id.parse::<SnapshotId>() {
         Ok(id) if id.epoch() <= MAX_LEASE_EPOCH && id.number() < MAX_LEASE_EPOCH => Ok(id),
-        Ok(_) | Err(SnapshotIdError::Invalid) => {
-            Err(invalid(format!("{field} is not a snapshot ID")))
-        }
-        Err(SnapshotIdError::UnknownMethod { method }) => {
-            Err(CommandError::SnapshotMethodUnavailable { method })
+        Ok(_) => Err(unusable(field, SnapshotIdError::Invalid)),
+        Err(error) => Err(unusable(field, error)),
+    }
+}
+
+fn unusable(field: &str, error: SnapshotIdError) -> CommandError {
+    match error {
+        SnapshotIdError::Invalid => invalid(format!("{field} is not a snapshot ID")),
+        SnapshotIdError::UnknownMethod { method } => {
+            CommandError::SnapshotMethodUnavailable { method }
         }
     }
+}
+
+/// An ID of one of this awman's `methods`.
+pub(super) fn parse_id(
+    methods: &SnapshotMethods,
+    field: &str,
+    id: &str,
+) -> Result<SnapshotId, CommandError> {
+    let id = read_id(field, id)?;
+    methods.check(&id).map_err(|error| unusable(field, error))?;
+    Ok(id)
 }
 
 /// Refuse a number whose ID [`parse_id`] would not take back.
@@ -164,24 +180,34 @@ pub(super) fn check_number(number: u64) -> Result<(), CommandError> {
 }
 
 pub(super) fn parse_id_of(
+    methods: &SnapshotMethods,
     key: &SnapshotKey,
     field: &str,
     id: &str,
 ) -> Result<SnapshotId, CommandError> {
-    let id = parse_id(field, id)?;
+    let id = parse_id(methods, field, id)?;
     if id.key() != key {
         return Err(invalid(format!("{field} is a snapshot of another key")));
     }
     Ok(id)
 }
 
-/// Check `snapshots` of a new session, and return its `from`.
+/// Check `snapshots` of a new session, and return its `from`. Whether the method
+/// that made that is here is for [`check_from`].
 pub fn validate_snapshots(
     snapshots: &SessionSnapshots,
 ) -> Result<Option<SnapshotId>, CommandError> {
     parse_key(&snapshots.key)?;
     let from = snapshots.from.as_deref();
-    from.map(|from| parse_id("from", from)).transpose()
+    from.map(|from| read_id("from", from)).transpose()
+}
+
+pub fn check_from(
+    methods: &SnapshotMethods,
+    snapshots: &SessionSnapshots,
+) -> Result<(), CommandError> {
+    let from = snapshots.from.as_deref();
+    from.map_or(Ok(()), |from| parse_id(methods, "from", from).map(drop))
 }
 
 /// A session that starts from a snapshot of its own key has seen its epoch.
@@ -220,7 +246,7 @@ async fn run(
     let epoch = parse_epoch(&request.lease_epoch)?;
     let keep = request
         .keep
-        .map(|id| parse_id_of(&key, "keep", &id))
+        .map(|id| parse_id_of(api.engines.git_engine.snapshot_methods(), &key, "keep", &id))
         .transpose()?;
     if let Some(id) = &keep {
         if api.store.snapshot_is_unsafe(id)? {
@@ -232,15 +258,12 @@ async fn run(
             git_auth_scope(&url).map(|scope| Arc::new(SessionGitCredential { spec, scope }))
         })
         .transpose()?;
-    let method = GitRefs {
-        engine: (*api.engines.git_engine).clone(),
-        transport: transport_for_credential(
-            &api.engines.ephemeral_secrets,
-            &credential_socket_dir(&api.engines),
-            credential.as_ref(),
-        )?,
-        url,
-    };
+    let transport = transport_for_credential(
+        &api.engines.ephemeral_secrets,
+        &credential_socket_dir(&api.engines),
+        credential.as_ref(),
+    )?;
+    let method = api.engines.git_engine.snapshot_store(url, transport);
     let slot = Arc::clone(&api.snapshots.gate.slots)
         .try_acquire_owned()
         .map_err(|_| CommandError::SnapshotReleaseBusy)?;
@@ -267,7 +290,7 @@ async fn run(
 /// that is taken meanwhile must not name one that is about to go.
 pub(super) fn remove_older(
     store: &SqliteSessionStore,
-    method: &GitRefs,
+    method: &SnapshotStore,
     key: &SnapshotKey,
     epoch: u64,
     keep: Option<&SnapshotId>,
@@ -277,14 +300,14 @@ pub(super) fn remove_older(
     let mut going = |ids: &mut Vec<SnapshotId>| {
         let pending = store.pending_snapshots()?;
         ids.retain(|id| Some(id) != spare && !pending.contains(id));
-        store.mark_snapshots_removed(true, &method.url, ids)?;
+        store.mark_snapshots_removed(true, &method.git.url, ids)?;
         Ok(())
     };
     let sink = &mut RecordingMessageSink::new();
     let result = method.remove_older(key, epoch, keep, &mut going, sink, guard);
     // After an error, some may be gone.
     if let Ok(removal) = &result {
-        store.mark_snapshots_removed(false, &method.url, &removal.failed)?;
+        store.mark_snapshots_removed(false, &method.git.url, &removal.failed)?;
     }
     let timed_out = guard.remaining_timeout().is_zero();
     result.map_err(|error| remote_failure(error, timed_out))

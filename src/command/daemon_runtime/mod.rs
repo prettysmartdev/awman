@@ -12,7 +12,6 @@ use crate::data::{
     config::EffectiveConfig,
     daemon_state::*,
     fs::{daemon_paths::DaemonPaths, prerequisite_grants::PrerequisiteGrantStore},
-    workspace_snapshot::SnapshotMethodName,
 };
 use crate::engine::{
     auth::api_keys::ApiKeyStore,
@@ -425,6 +424,8 @@ impl DaemonRuntime {
         }
     }
     pub fn status_snapshot(&self) -> crate::command::daemon_api::core::StatusResponse {
+        let methods = self.engines.git_engine.snapshot_methods();
+        let new = methods.for_new(self.config().daemon().worker.snapshot_method);
         crate::command::daemon_api::core::StatusResponse {
             status: if self.any_feature_enabled() {
                 "ok"
@@ -455,8 +456,8 @@ impl DaemonRuntime {
                 }),
             snapshots: Some(
                 crate::command::daemon_api::worker_snapshots::SnapshotStatus {
-                    method: self.config().daemon().worker.snapshot_method,
-                    readable: SnapshotMethodName::READABLE.to_vec(),
+                    method: crate::engine::git::snapshot_methods::name_of(new),
+                    readable: methods.readable(),
                 },
             ),
         }

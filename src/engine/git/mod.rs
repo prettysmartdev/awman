@@ -34,6 +34,7 @@ pub mod push_retry;
 pub mod remote_push;
 mod session_worktree;
 pub mod snapshot;
+pub mod snapshot_methods;
 mod snapshot_record;
 mod snapshot_submodule;
 pub mod teardown;
@@ -412,6 +413,7 @@ pub struct NumstatEntry {
 #[derive(Debug, Clone)]
 pub struct GitEngine {
     env: crate::data::config::env::EnvSnapshot,
+    snapshot_methods: snapshot_methods::SnapshotMethods,
 }
 impl Default for GitEngine {
     fn default() -> Self {
@@ -454,7 +456,20 @@ impl GitEngine {
         Self::with_env(crate::engine::host_cli::process_env())
     }
     pub fn with_env(env: crate::data::config::env::EnvSnapshot) -> Self {
-        Self { env }
+        Self {
+            env,
+            snapshot_methods: Default::default(),
+        }
+    }
+    /// Other methods than the built-in one, from whoever hosts this engine.
+    pub fn with_snapshot_methods(self, methods: snapshot_methods::SnapshotMethods) -> Self {
+        Self {
+            snapshot_methods: methods,
+            ..self
+        }
+    }
+    pub fn snapshot_methods(&self) -> &snapshot_methods::SnapshotMethods {
+        &self.snapshot_methods
     }
     pub fn env(&self) -> &crate::data::config::env::EnvSnapshot {
         &self.env

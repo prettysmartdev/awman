@@ -22,7 +22,9 @@ use crate::data::fs::git_metadata::{GitMetadataCopy, MAX_FILE_BYTES};
 use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::git_transport::{GitTransportOp, SafeRemote};
 use crate::data::message::RecordingMessageSink;
-use crate::data::workspace_snapshot::{SnapshotGap, SnapshotId, SnapshotKey, WorkspaceSnapshot};
+use crate::data::workspace_snapshot::{
+    SnapshotGap, SnapshotId, SnapshotKey, WorkspaceSnapshot, GIT_REFS,
+};
 use crate::engine::error::EngineError;
 
 type Result<T> = std::result::Result<T, EngineError>;
@@ -98,7 +100,8 @@ pub trait SnapshotMethod: Send + Sync {
     /// Remove the snapshots of `key` that [`SnapshotId::may_remove`] allows,
     /// and say which are gone. `going` gets them first, and may leave out
     /// some. A `keep` that is not stored is
-    /// [`EngineError::SnapshotNotFound`], and nothing is removed.
+    /// [`EngineError::SnapshotNotFound`], and nothing is removed. One of
+    /// another method only tells what is older.
     fn remove_older(
         &self,
         key: &SnapshotKey,
@@ -201,7 +204,7 @@ impl SnapshotMethod for GitRefs {
         guard: &TransportGuard,
     ) -> Result<SnapshotRemoval> {
         let refs = self.refs_of(key, sink, guard)?;
-        if let Some(keep) = keep {
+        if let Some(keep) = keep.filter(|keep| keep.method() == GIT_REFS) {
             if refs.get(&keep.ref_name()).map(String::as_str) != Some(keep.commit()) {
                 return Err(not_found(keep));
             }

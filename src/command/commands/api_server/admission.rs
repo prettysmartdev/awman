@@ -448,6 +448,11 @@ impl ApiAdmission {
                 .validate(&policy, self.engines.git_engine.as_ref())
         }
         .map_err(AdmissionError::SessionCreation)?;
+        if let Some(snapshots) = &plan.snapshots {
+            let methods = self.engines.git_engine.snapshot_methods();
+            crate::command::daemon_api::worker_snapshots::check_from(methods, snapshots)
+                .map_err(AdmissionError::SessionCreation)?;
+        }
         // Refuse known repository conflicts before allocating durable state.
         // Remote repository config is unavailable until setup clones it.
         if let Some(authority) = &plan.mount_authority {

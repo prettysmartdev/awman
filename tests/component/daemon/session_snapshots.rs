@@ -1,11 +1,18 @@
 //! Workspace snapshots of sessions over the daemon's API: creating a session
 //! with them, taking one, and starting another session from it.
 #![cfg(unix)]
+mod journeys;
+mod methods;
+mod scale;
+
 use super::lease_exec::{Host, Options};
 use super::session_git_auth::{assert_not_persisted, git_auth, sandbox, start, with_helper, TOKEN};
 use super::support::{Api, Served};
 use awman::command::daemon_api::keys;
+use awman::data::fs::data_paths::DataPaths;
 use awman::data::workspace_snapshot::{SnapshotId, SnapshotKey};
+use awman::engine::git::snapshot_methods::SnapshotMethods;
+use awman::frontend::api::ApiFrontendFactory;
 use awman_test_support::fakes::{FakeCli, FakeGitHttp, GitHttpFault};
 use awman_test_support::wait_for_async;
 use serde_json::{json, Value};
@@ -102,6 +109,8 @@ async fn a_session_names_its_snapshots_when_it_is_created() {
 struct World {
     host: Host,
     owner: Option<Served>,
+    /// What the daemon has besides `git-refs` from its next restart on.
+    methods: SnapshotMethods,
 }
 
 impl World {
@@ -116,7 +125,12 @@ impl World {
 
     async fn with_agent(id: &'static str, options: Options, agent: impl FnOnce(&FakeCli)) -> Self {
         let host = Host::start(id, options, |_| {}, agent).await;
-        let mut world = Self { host, owner: None };
+        let methods = SnapshotMethods::default();
+        let mut world = Self {
+            host,
+            owner: None,
+            methods,
+        };
         world.remote(&["config", "http.receivepack", "true"]);
         world.listen().await;
         world
@@ -135,9 +149,26 @@ impl World {
 
     async fn restart(&mut self) {
         self.stop().await;
-        let config = self.host.config.clone();
-        self.host.server = Some(Api::restart_with_config(&self.host.s, config).await);
+        self.boot().await;
+    }
+
+    async fn boot(&mut self) {
+        let (config, methods) = (self.host.config.clone(), self.methods.clone());
+        let api = Api::restart_hosted(&self.host.s, config, ApiFrontendFactory, methods);
+        self.host.server = Some(api.await);
         self.listen().await;
+    }
+
+    /// Go on with the daemon of another machine: this one's knows nothing of
+    /// what the first one did, and neither the clones nor the data are here.
+    async fn other_machine(&mut self) {
+        self.stop().await;
+        let env = crate::support::env_snapshot(&self.host.s);
+        let data = DataPaths::from_env(&env).unwrap();
+        let gone = self.host.s.root().join("first-machine");
+        assert!(!gone.exists(), "a test has two machines");
+        std::fs::rename(data.home(), gone).unwrap();
+        self.boot().await;
     }
 
     async fn finish(mut self) {
