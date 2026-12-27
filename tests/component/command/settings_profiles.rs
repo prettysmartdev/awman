@@ -1191,7 +1191,7 @@ async fn identity_mismatch_never_publishes_a_replacement_conversation() {
 async fn resume(
     session: &Session,
     id: &str,
-    runtime: Arc<Runtime>,
+    runtime: Arc<dyn AgentRuntimeEngine>,
 ) -> Result<Option<ProfileSession>, CommandError> {
     enter(
         session,
@@ -1349,6 +1349,194 @@ async fn a_resumed_run_that_ends_before_its_first_line_leaves_the_profile_usable
         assert_eq!(m.state, ProfileState::Inactive, "{:?}", m.cleanup);
     }
 }
+
+/// A cancel that reaches its deadline while the runtime client is still
+/// creating the container finds no container, yet one may still start. Only
+/// `agents profile close` releases the profile.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)] // settings profiles are unix-only
+async fn a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked() {
+    use awman::command::{
+        commands::{
+            api_server::event_bus::EventBus,
+            exec_prompt::{ExecPromptCommand, ExecPromptCommandFlags},
+            Command,
+        },
+        dispatch::Engines,
+        launch::SessionLaunchFlags,
+    };
+    use awman::data::automation::AutomationMode;
+    use awman::frontend::api::command_frontend::ApiDispatchFrontend;
+    let world = super::project::journeys::World::new(
+        "command::settings_profiles::a_cancel_with_the_runtime_client_still_alive_keeps_the_profile_locked",
+    );
+    awman_test_support::fixtures::ConfigTree::new()
+        .global(serde_json::json!({
+            "runtime": {"kind": "docker"},
+            "agents": {
+                "auth": {"refresh": {"enabled": false}},
+                "automation": {"cancelTimeout": "3s", "outputDrainTimeout": "1s"}
+            }
+        }))
+        .write(&world.s, None);
+    std::fs::write(world.api.join(".awman/Dockerfile.claude"), "FROM scratch\n").unwrap();
+    let session = world.default_session(&world.api);
+    let engines = Engines::build(&session).unwrap();
+    let runtime: Arc<dyn AgentRuntimeEngine> = engines.runtime.clone();
+    let id = "11111111-1111-4111-8111-111111111111";
+    let p = enter(
+        &session,
+        &AgentName::new("claude").unwrap(),
+        &request("review", None),
+        &run(),
+        &first_party("claude").unwrap(),
+        runtime.clone(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    transcript(&p, id);
+    p.leave(runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    // The container does not exist yet, and `docker run` has not returned.
+    world
+        .docker
+        .on(&["inspect"])
+        .stderr("no such object\n")
+        .exit(1);
+    world.docker.on(&["run"]).hold_until_released();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let flags = ExecPromptCommandFlags {
+        prompt: Some("follow up".into()),
+        session: SessionLaunchFlags {
+            agent: Some("claude".into()),
+            non_interactive: true,
+            automation: Some(AutomationMode::Auto),
+            profile: request("review", Some(id)),
+            cancel: cancel.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let docker = world.docker.clone();
+    let cancelling = tokio::task::spawn_blocking(move || {
+        docker.wait_until_held(Duration::from_secs(60));
+        cancel.cancel();
+    });
+    let result = ExecPromptCommand::new(flags, engines.clone(), session.clone())
+        .run_with_frontend(Box::new(ApiDispatchFrontend::new(
+            "exec prompt",
+            &[],
+            EventBus::new(128).sender(),
+        )))
+        .await;
+    cancelling.await.unwrap();
+    assert!(result.is_err());
+    let manifest = || {
+        let lease = layout(&session, "review")
+            .try_lock(Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let m = lease.read_manifest().unwrap().unwrap();
+        (lease, m)
+    };
+    let (lease, m) = manifest();
+    drop(lease);
+    assert_eq!(m.state, ProfileState::Closing);
+    let owner = m.owner.unwrap();
+    assert!(owner.native_identity_rejected && owner.stop_unconfirmed);
+    // The next launch looks again and still finds nothing.
+    assert!(matches!(
+        resume(&session, id, runtime.clone()).await,
+        Err(CommandError::SettingsProfileBusy(_))
+    ));
+    world.docker.release();
+    let (lease, m) = manifest();
+    let spec = first_party("claude").unwrap().profile_state.unwrap();
+    let m = reconcile(
+        &lease,
+        m,
+        ReconcileMode::StopOwned,
+        runtime.clone(),
+        &spec,
+        TurnStateAtExit::Unknown,
+    )
+    .await
+    .unwrap();
+    drop(lease);
+    assert_eq!(m.state, ProfileState::Inactive, "{:?}", m.cleanup);
+    assert!(resume(&session, id, runtime).await.unwrap().is_some());
+}
+
+/// `agents profile close` on a rejected run stops its container, discards the
+/// run and keeps the earlier conversation.
+#[tokio::test]
+#[cfg(unix)] // settings profiles are unix-only
+async fn closing_an_unconfirmed_resume_stops_it_and_keeps_the_earlier_conversation() {
+    let id = "11111111-1111-4111-8111-111111111111";
+    let s = TestSandbox::new();
+    let session = session(&s);
+    let runtime = Runtime::new();
+    let p = start(&session, "review", runtime.clone()).await;
+    transcript(&p, id);
+    p.leave(runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    let mut p = resume(&session, id, runtime.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let run_dir = p.run_state().run_dir;
+    {
+        let mut r = runtime.resources.lock().unwrap();
+        r.label = Some(p.execution_id().as_str().into());
+        r.handle = Some(AgentHandle {
+            id: "owned".into(),
+            name: format!("awman-profile-{}", p.execution_id().as_str()),
+            image_tag: "test".into(),
+            started_at: chrono::Utc::now(),
+        });
+        r.running = true;
+    }
+    p.stop_unconfirmed().unwrap();
+    p.reject_native_identity().unwrap();
+    let m = p
+        .leave(runtime.clone(), TurnStateAtExit::Interrupted)
+        .await
+        .unwrap();
+    assert_eq!(m.state, ProfileState::Closing);
+    // A record from before `stop_unconfirmed` existed still loads.
+    let mut old = serde_json::to_value(&m).unwrap();
+    old["owner"]
+        .as_object_mut()
+        .unwrap()
+        .remove("stop_unconfirmed")
+        .unwrap();
+    let old: ProfileManifest = serde_json::from_value(old).unwrap();
+    assert!(!old.owner.unwrap().stop_unconfirmed);
+    let lease = layout(&session, "review")
+        .try_lock(Duration::ZERO)
+        .unwrap()
+        .unwrap();
+    let spec = first_party("claude").unwrap().profile_state.unwrap();
+    let m = reconcile(
+        &lease,
+        m,
+        ReconcileMode::StopOwned,
+        runtime.clone(),
+        &spec,
+        TurnStateAtExit::Unknown,
+    )
+    .await
+    .unwrap();
+    assert_eq!(m.state, ProfileState::Inactive, "{:?}", m.cleanup);
+    assert_eq!(runtime.resources.lock().unwrap().stops, 1);
+    assert!(!run_dir.exists());
+    assert_eq!(m.native_sessions.len(), 1);
+    assert_eq!(m.native_sessions[0].id.as_str(), id);
+}
+
 #[test]
 fn sanitizer_allowlists_preserve_restrictions_and_drop_credential_endpoints() {
     use awman::engine::agent::profile_state::{sanitize, SeedSanitizer::*};

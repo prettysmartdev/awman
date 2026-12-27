@@ -233,6 +233,16 @@ impl ProfileSession {
         self.lease.write_manifest(&self.manifest)?;
         Ok(())
     }
+    /// Record that a cancelled run was not confirmed stopped in time.
+    pub fn stop_unconfirmed(&mut self) -> Result<(), CommandError> {
+        self.manifest
+            .owner
+            .as_mut()
+            .expect("profile owner")
+            .stop_unconfirmed = true;
+        self.lease.write_manifest(&self.manifest)?;
+        Ok(())
+    }
     pub fn observe_native_session(&mut self, id: NativeSessionId) -> Result<(), CommandError> {
         let owner = self.manifest.owner.as_mut().expect("active profile owner");
         if owner
@@ -482,6 +492,7 @@ pub fn enter_sync(
     manifest.owner = Some(ProfileOwner {
         run_initialized: false,
         native_identity_rejected: false,
+        stop_unconfirmed: false,
         redaction_required: false,
         execution_id: id.clone(),
         session_id: session.id().to_string(),
@@ -736,8 +747,8 @@ async fn reconcile_inner(
         }
         if mode == ReconcileMode::VerifyOnly && owner_probe.native_identity_rejected {
             // A run stopped in its first moments can leave a container that is
-            // created but not started. The listings omit it and it may still
-            // start, so look it up by its configured name as well.
+            // created but not started. Docker's listings omit it and it may
+            // still start, so look it up by its configured name as well.
             let configured = crate::engine::agent_runtime::AgentHandle {
                 id: owner_probe.resource_name.clone(),
                 name: owner_probe.resource_name.clone(),
@@ -782,6 +793,18 @@ async fn reconcile_inner(
     }
     if Instant::now() > deadline {
         mark_closing(lease, &mut m, CleanupReason::CleanupTimeout, None)?;
+        return Ok(m);
+    }
+    if mode == ReconcileMode::VerifyOnly && owner.native_identity_rejected && owner.stop_unconfirmed
+    {
+        // Finding no container proves nothing here: the client that creates it
+        // outlived the cancellation. Only an explicit close releases this.
+        mark_closing(
+            lease,
+            &mut m,
+            CleanupReason::LivenessUnknown,
+            Some("the cancelled run was not confirmed stopped".into()),
+        )?;
         return Ok(m);
     }
     let run = lease.run_dir(&owner.execution_id);

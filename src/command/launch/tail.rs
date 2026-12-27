@@ -12,6 +12,7 @@ use crate::command::commands::session_worktree::{report_kept_session_worktree, S
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::command::project::worktree_guard::{LaunchMarker, PrelaunchWorktreeGuard};
+use crate::data::automation::CleanupStatus;
 use crate::data::fs::agent_profiles::TurnStateAtExit;
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::project::lease::ProjectUseLease;
@@ -134,6 +135,17 @@ impl LaunchTail {
             secondary(&mut outcome, CommandError::NativeSessionNotFound, frontend);
         }
         if let Some(mut profile) = self.profile.take() {
+            // Recorded before the rejection: a rejected run without this mark is
+            // released as soon as no lookup finds its container.
+            if self
+                .automation_finished
+                .as_ref()
+                .is_some_and(|f| f.automation.cleanup_status == CleanupStatus::Pending)
+            {
+                if let Err(error) = profile.stop_unconfirmed() {
+                    secondary(&mut outcome, error, frontend);
+                }
+            }
             if unconfirmed_resume {
                 if let Err(error) = profile.reject_native_identity() {
                     secondary(&mut outcome, error, frontend);
