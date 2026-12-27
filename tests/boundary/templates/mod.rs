@@ -430,6 +430,10 @@ export HOME=/home/awman AW_STATE_DIR=/home/awman/.local/state/aw
 mkdir -p "$HOME/.aw/manifests"
 cp "$HOME"/aw-boundary-prep/model-openai.{toml,lock} "$HOME/.aw/manifests/"
 export OPENAI_API_KEY=synthetic-offline AW_MANIFEST=$HOME/.aw/manifests/model-openai.toml
+# aw's input and output hooks need the terminal, and a manifest that grants
+# anything is the user's to trust before aw runs it.
+sed -i '/^name = "\(input-stdin\|output-cli\)"$/a permissions = { terminal = true }' "$AW_MANIFEST"
+aw trust --yes -m "$AW_MANIFEST"
 "#;
     // Closed stdin ends an empty interactive session without requesting a model.
     let first = engine.unique_name("aw-profile-first");

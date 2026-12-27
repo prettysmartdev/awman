@@ -1,11 +1,13 @@
 #!/usr/bin/perl
 # A Chat Completions server that does what the newest prompt says:
-#   JOURNEY SAY <text>            answer "JOURNEY-SAID <text>"
+#   JOURNEY SAY <word>            answer "JOURNEY-SAID-<word>"
 #   JOURNEY READ <path>           call read_file, then answer "JOURNEY-TOOL-DONE"
 #   JOURNEY WRITE <path> <text>   call write_file, then answer "JOURNEY-TOOL-DONE"
 #   JOURNEY SHELL <command>       call shell, then answer "JOURNEY-TOOL-DONE"
 #   JOURNEY WIDEN <hook>          ask for network access for the hook, then the same
-#   JOURNEY SLOW <text>           answer like SAY and never finish the turn
+#   JOURNEY SLOW <word>           answer like SAY and never finish the turn
+# An answer is one word: aw redraws its line between words, so a terminal
+# never holds two of them side by side.
 # Every request body is kept in the log directory, numbered in order,
 # so a test can prove what aw sent. It listens on loopback and calls nothing.
 use strict;
@@ -82,8 +84,13 @@ while (1) {
         event($client, '{}', 'tool_calls');
     } else {
         event($client, '{"role":"assistant","content":'
-            . quoted($calls{$verb} ? 'JOURNEY-TOOL-DONE' : "JOURNEY-SAID $rest") . '}');
-        if ($verb eq 'SLOW') { sleep 120; exit 0 }
+            . quoted($calls{$verb} ? 'JOURNEY-TOOL-DONE' : "JOURNEY-SAID-$rest") . '}');
+        if ($verb eq 'SLOW') {
+            # aw shows a word once the next one begins.
+            event($client, '{"content":" and"}');
+            sleep 120;
+            exit 0;
+        }
         event($client, '{}', 'stop');
     }
     print $client "data: [DONE]\n\n";

@@ -86,10 +86,11 @@ pub fn release_pins() -> BTreeMap<String, String> {
 
 /// The agent recipe of the journey repository: the shipped template on
 /// `base`, with aw renamed so that `/journey/aw` can start the model first.
+/// The script is mounted without the execute bit, so a shell reads it.
 pub fn recipe(base: &str) -> String {
     let shipped = awman::data::templates::agent_dockerfile_for("aw").expect("aw template");
     format!(
-        "{}\nUSER root\nRUN mv /usr/local/bin/aw /usr/local/bin/aw-released \\\n && printf '#!/bin/sh\\nexec /journey/aw \"$@\"\\n' > /usr/local/bin/aw \\\n && chmod 0755 /usr/local/bin/aw\nUSER awman\n",
+        "{}\nUSER root\nRUN mv /usr/local/bin/aw /usr/local/bin/aw-released \\\n && printf '#!/bin/sh\\nexec /bin/sh /journey/aw \"$@\"\\n' > /usr/local/bin/aw \\\n && chmod 0755 /usr/local/bin/aw\nUSER awman\n",
         shipped.replace("{{AWMAN_BASE_IMAGE}}", base)
     )
 }
@@ -99,10 +100,10 @@ pub fn recipe(base: &str) -> String {
 pub fn manifest(pins: &BTreeMap<String, String>) -> (String, String) {
     let hooks = [
         ("driver-default", ""),
-        ("input-stdin", ""),
+        ("input-stdin", "permissions = { terminal = true }\n"),
         ("context-basic", ""),
         ("gate-ask", ""),
-        ("output-cli", ""),
+        ("output-cli", "permissions = { terminal = true }\n"),
         (
             "model-openai",
             "config = { base_url = \"http://127.0.0.1:18791/v1\", model = \"journey\" }\n\
@@ -220,6 +221,8 @@ pub struct World<'a> {
     exe: &'a Path,
     pub repo: PathBuf,
     log: PathBuf,
+    /// Mounted read-only at `/journey`.
+    scripts: PathBuf,
 }
 
 /// Files the container's user may write, whatever its uid.
@@ -290,7 +293,6 @@ impl<'a> World<'a> {
                 format!("dir({}:/journey:ro)", scripts.display()),
                 format!("dir({}:/journey-log:rw)", log.display()),
                 "context(repo:rw)",
-                "env(NO_COLOR)",
             ]})
             .to_string(),
         )
@@ -300,6 +302,7 @@ impl<'a> World<'a> {
             exe,
             repo,
             log,
+            scripts,
         }
     }
 
@@ -366,7 +369,7 @@ impl<'a> World<'a> {
     pub fn one_shot_journey(&self) {
         let out = self.one_shot(&[], "JOURNEY SAY one-shot");
         out.assert_success();
-        assert_eq!(out.stdout_text().trim(), "JOURNEY-SAID one-shot", "{out:?}");
+        assert_eq!(out.stdout_text().trim(), "JOURNEY-SAID-one-shot", "{out:?}");
 
         let out = self.one_shot(&["--yolo"], "JOURNEY READ notes.txt");
         out.assert_success();
@@ -435,9 +438,9 @@ impl<'a> World<'a> {
             aw: self.terminal(&["exec", "prompt", "--agent", "aw", "JOURNEY SAY seeded"]),
             at: 0,
         };
-        chat.expect("JOURNEY-SAID seeded");
+        chat.expect("JOURNEY-SAID-seeded");
         chat.say("JOURNEY SAY follow-up");
-        chat.expect("JOURNEY-SAID follow-up");
+        chat.expect("JOURNEY-SAID-follow-up");
 
         chat.say("JOURNEY SHELL printf refused > refused.txt");
         chat.answer("Allow shell", "n");
@@ -454,12 +457,12 @@ impl<'a> World<'a> {
         }
 
         chat.say("JOURNEY SLOW unfinished");
-        chat.expect("JOURNEY-SAID unfinished");
+        chat.expect("JOURNEY-SAID-unfinished");
         chat.aw.write_all(b"\x03");
         chat.expect("interrupted");
         // Cancelling the turn ends neither aw nor its container.
         chat.say("JOURNEY SAY still-here");
-        chat.expect("JOURNEY-SAID still-here");
+        chat.expect("JOURNEY-SAID-still-here");
         chat.leave();
     }
 
@@ -468,13 +471,15 @@ impl<'a> World<'a> {
     /// approvals given in it.
     pub fn resume_journey(&self) {
         let profile = ["--settings-profile", "journey"];
-        let mut args = vec!["exec", "prompt", "--agent", "aw", "JOURNEY SAY remembered"];
+        // Options come before the prompt.
+        let mut args = vec!["exec", "prompt", "--agent", "aw"];
         args.extend(profile);
+        args.push("JOURNEY SAY remembered");
         let mut chat = Dialogue {
             aw: self.terminal(&args),
             at: 0,
         };
-        chat.expect("JOURNEY-SAID remembered");
+        chat.expect("JOURNEY-SAID-remembered");
         // The broadest approval a user can give, for this conversation only.
         chat.say("JOURNEY SHELL printf always > first.txt");
         chat.answer("Allow shell", "a");
@@ -495,7 +500,7 @@ impl<'a> World<'a> {
         };
         chat.expect(&format!("resumed session {id}"));
         chat.say("JOURNEY SAY again");
-        chat.expect("JOURNEY-SAID again");
+        chat.expect("JOURNEY-SAID-again");
         chat.say("JOURNEY SHELL printf always > second.txt");
         chat.answer("Allow shell", "n");
         chat.expect("JOURNEY-TOOL-DONE");
@@ -504,7 +509,7 @@ impl<'a> World<'a> {
         let sent = self.requests().split_off(before);
         // One request for the text, two around the refused command.
         assert_eq!(sent.len(), 3, "resuming must not repeat the first task");
-        assert!(sent[0].contains("JOURNEY-SAID remembered"), "{}", sent[0]);
+        assert!(sent[0].contains("JOURNEY-SAID-remembered"), "{}", sent[0]);
         self.one_kept_session();
     }
 
@@ -538,11 +543,33 @@ impl<'a> World<'a> {
         chat.expect("Approve aw manifest");
         chat.expect("Approve these inputs");
         chat.aw.write_all(b"y\r");
-        chat.expect("JOURNEY-SAID reviewed");
+        chat.expect("JOURNEY-SAID-reviewed");
         chat.leave();
 
         let manifest = self.repo.join("aw.toml");
         let approved = std::fs::read(&manifest).unwrap();
+
+        // The manifest is replaced after awman's last check, while the
+        // container starts (`/journey/aw` does it, just before aw). The
+        // approval record no longer matches, so aw refuses on its own and
+        // never calls the model.
+        let swap = self.scripts.join("replace-manifest");
+        let mut replaced = approved.clone();
+        replaced.extend_from_slice(b"\n# replaced while the container started\n");
+        std::fs::write(&swap, &replaced).unwrap();
+        let before = self.requests().len();
+        let out = self.one_shot(&["--yolo"], "JOURNEY SAY never");
+        std::fs::remove_file(&swap).unwrap();
+        assert!(!out.exit.success(), "{out:?}");
+        assert!(out.stderr_text().contains("AW0152"), "{out:?}");
+        assert_eq!(std::fs::read(&manifest).unwrap(), replaced, "{out:?}");
+        assert_eq!(
+            self.requests().len(),
+            before,
+            "aw called the model with a manifest nobody approved"
+        );
+        std::fs::write(&manifest, &approved).unwrap();
+
         self.one_shot(&["--yolo"], "JOURNEY WIDEN tools-fs")
             .assert_success();
         assert!(
