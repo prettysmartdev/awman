@@ -23,7 +23,7 @@ template = "base"
 from = "debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c"
 # Compressed size of one platform, in MiB. The image test fails above it.
 # Limits are about 25% above the sizes measured on linux/amd64 on 2026-12-27
-# (base 288, codex 484, opencode 366, opencode-v2 410); claude is not measured yet.
+# (base 288, codex 484, opencode 366, opencode-v2 410, claude 449).
 max_compressed_mib = 360
 # What the image test proves is present and runs (docs/11-runtimes.md lists the same).
 tools = [
@@ -78,7 +78,7 @@ publish = true
 agreement = "Anthropic Commercial Terms of Service"
 agreed = false
 version = ["claude", "--version"]
-max_compressed_mib = 1024
+max_compressed_mib = 560
 
 [[agent]]
 name = "copilot"
