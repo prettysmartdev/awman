@@ -38,6 +38,7 @@ async fn child_shell_sync_rotates_only_declared_values_and_read_only_queries_do_
             trigger_requested_at: None,
             last_run_status: None,
             last_run_phase: None,
+            building_image: None,
             unmet_env: vec![],
             prerequisites: None,
         })

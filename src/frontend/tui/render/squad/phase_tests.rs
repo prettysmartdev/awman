@@ -43,6 +43,7 @@ fn task(status: Option<RunStatus>, phase: Option<RunPhase>) -> Task {
         trigger_requested_at: None,
         last_run_status: status,
         last_run_phase: phase,
+        building_image: None,
         unmet_env: vec![],
     }
 }
@@ -62,6 +63,7 @@ fn run(status: RunStatus, phase: Option<RunPhase>) -> Run {
         unmet_env: vec![],
         phase,
         image_warning: None,
+        building_image: None,
     }
 }
 
@@ -181,6 +183,55 @@ fn empty_and_unavailable_workflow_states_keep_the_run_detail_sections() {
 }
 
 #[test]
+fn selection_moves_the_shading_and_thick_edge_but_keeps_status_colours() {
+    let mut paused = task(None, None);
+    paused.status = TaskStatus::Paused;
+    paused.unmet_env.push("TOKEN".into());
+    let mut building = task(Some(RunStatus::Running), Some(RunPhase::Building));
+    building.name = "beta".into();
+    let tasks = [paused, building];
+    // Two 31-cell cards, a two-cell gap, and an extra row for Env.
+    let mut terminal = Terminal::new(TestBackend::new(64, 9)).unwrap();
+    for selected in [0, 1] {
+        terminal
+            .draw(|frame| {
+                render_task_grid(&tasks, selected, frame.area(), frame);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for (i, (x, colour)) in [(0, Color::DarkGray), (33, Color::Cyan)]
+            .into_iter()
+            .enumerate()
+        {
+            let focused = i == selected;
+            let edge = &buffer[(x, 1)];
+            assert_eq!(edge.fg, colour);
+            assert_eq!(edge.symbol(), if focused { "┃" } else { "┆" });
+            let bg = if focused {
+                Color::Indexed(236)
+            } else {
+                Color::Reset
+            };
+            for y in 1..=6 {
+                for col in x + 1..x + 30 {
+                    assert_eq!(buffer[(col, y)].bg, bg);
+                }
+            }
+        }
+        assert_eq!(buffer[(31, 1)].bg, Color::Reset);
+        assert_eq!(buffer[(34, 1)].fg, Color::Cyan);
+        assert_eq!(
+            buffer[(1, 6)].fg,
+            if selected == 0 {
+                Color::Indexed(250)
+            } else {
+                Color::DarkGray
+            }
+        );
+    }
+}
+
+#[test]
 fn building_ranks_where_running_does() {
     let mut building = task(Some(RunStatus::Running), Some(RunPhase::Building));
     building.trigger_requested_at = Some(at());
@@ -200,9 +251,13 @@ fn building_ranks_where_running_does() {
 
 #[test]
 fn the_card_and_detail_show_building_then_running_then_the_outcome() {
-    let building = task(Some(RunStatus::Running), Some(RunPhase::Building));
-    assert!(card(&building).contains("Outcome: building"));
-    assert!(detail(&building).contains("Last run: building"));
+    let mut building = task(Some(RunStatus::Running), Some(RunPhase::Building));
+    building.building_image = Some("squad-alpha-agent".into());
+    for text in [card(&building), detail(&building)] {
+        assert!(text.contains("Building images · run "), "{text}");
+        assert!(text.contains("squad-alpha-agent"), "{text}");
+        assert!(text.contains("Tab opens when leader starts"), "{text}");
+    }
 
     let running = task(Some(RunStatus::Running), None);
     assert!(card(&running).contains("Outcome: running"));
@@ -221,9 +276,15 @@ fn the_card_and_detail_show_building_then_running_then_the_outcome() {
 
 #[test]
 fn the_history_row_and_run_detail_follow_the_live_run() {
-    let building = run(RunStatus::Running, Some(RunPhase::Building));
-    assert!(row(&history(vec![building.clone()], None)).contains("building"));
-    assert!(history(vec![building.clone()], Some(building)).contains("Status: building"));
+    let mut building = run(RunStatus::Running, Some(RunPhase::Building));
+    building.building_image = Some("squad-alpha-agent".into());
+    let table = history(vec![building.clone()], None);
+    assert!(row(&table).contains("building"));
+    let detail = history(vec![building.clone()], Some(building));
+    for text in [table, detail] {
+        assert!(text.contains("Building images · run "), "{text}");
+        assert!(text.contains("squad-alpha-agent"), "{text}");
+    }
 
     let running = run(RunStatus::Running, None);
     let drawn = row(&history(vec![running], None));

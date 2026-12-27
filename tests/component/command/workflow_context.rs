@@ -614,6 +614,7 @@ async fn scheduled_verdict_run(test: &'static str, proceed: bool, close: bool) {
         trigger_requested_at: None,
         last_run_status: None,
         last_run_phase: None,
+        building_image: None,
         unmet_env: vec![],
         prerequisites: None,
     };

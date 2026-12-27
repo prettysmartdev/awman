@@ -1051,12 +1051,20 @@ async fn real_terminal_sidebar_tab_switch_and_resize() {
     screen(&tui, 36, 120, "discard question", |s| s.contains("[d]"));
     tui.write_all(b"d");
     screen(&tui, 36, 120, "editor closed", |s| {
-        s.contains("No squad tasks yet") && !s.contains("New squad task") && !s.contains("aborted")
+        s.lines()
+            .nth(1)
+            .is_some_and(|line| line.contains("dashboard"))
+            && s.contains("No squad tasks yet")
+            && !s.contains("New squad task")
+            && !s.contains("aborted")
     });
     tui.write_all(b"\x10");
-    screen(&tui, 36, 120, "expanded project strip", |s| {
-        s.contains("Squad") && s.contains("default")
-    });
+    let expanded_strip = |s: &str| {
+        s.contains("default")
+            && s.split_once("+ new project")
+                .is_some_and(|(_, below)| below.contains("squad"))
+    };
+    screen(&tui, 36, 120, "expanded project strip", expanded_strip);
     tui.write_all(b"\x1b[A\x1b[A\r");
     screen(&tui, 36, 120, "default selected", |s| {
         s.contains("running: agents status")
@@ -1087,9 +1095,7 @@ async fn real_terminal_sidebar_tab_switch_and_resize() {
         (tui.output_so_far().len() > before_resize).then_some(())
     });
     tui.write_all(b"\x10");
-    screen(&tui, 24, 80, "resized project strip", |s| {
-        s.contains("Squad") && s.contains("default")
-    });
+    screen(&tui, 24, 80, "resized project strip", expanded_strip);
     tui.write_all(b"\x1b[B\r");
     screen(&tui, 24, 80, "dashboard after resize", |s| {
         s.contains("No squad tasks yet")

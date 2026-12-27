@@ -36,6 +36,7 @@ fn task(name: &str) -> Task {
         trigger_requested_at: None,
         last_run_status: None,
         last_run_phase: None,
+        building_image: None,
         unmet_env: vec![],
     }
 }
@@ -81,15 +82,17 @@ fn the_phase_is_additive_on_the_wire() {
     let task: Task = serde_json::from_value(task).unwrap();
     assert_eq!(task.last_run_phase, None);
 
-    store.set_run_phase(&run, Some(RunPhase::Building)).unwrap();
+    store.set_building_image(&run, Some("base")).unwrap();
     let building = serde_json::to_value(only_run(&store)).unwrap();
     assert_eq!(building["status"], json!("running"));
     assert_eq!(building["phase"], json!("building"));
+    assert_eq!(building["building_image"], json!("base"));
     let building: Run = serde_json::from_value(building).unwrap();
     assert_eq!(building.phase, Some(RunPhase::Building));
     let task = serde_json::to_value(store.get("alpha").unwrap().unwrap()).unwrap();
     assert_eq!(task["last_run_status"], json!("running"));
     assert_eq!(task["last_run_phase"], json!("building"));
+    assert_eq!(task["building_image"], json!("base"));
 }
 
 #[test]
@@ -136,9 +139,7 @@ fn an_older_database_gains_the_columns_and_its_rows_have_no_phase() {
     assert_eq!(run.status, RunStatus::Running);
     assert_eq!((run.phase, run.image_warning), (None, None));
     assert_eq!(task_phase(&store), None);
-    assert!(store
-        .set_run_phase(&run_id, Some(RunPhase::Building))
-        .unwrap());
+    assert!(store.set_building_image(&run_id, Some("base")).unwrap());
     assert_eq!(only_run(&store).phase, Some(RunPhase::Building));
 }
 
@@ -158,17 +159,25 @@ fn a_phase_this_binary_does_not_know_reads_as_none() {
 fn a_building_run_is_still_the_running_run() {
     let (store, task, run) = running();
     assert_eq!(task_phase(&store), None);
-    assert!(store.set_run_phase(&run, Some(RunPhase::Building)).unwrap());
+    assert!(store.set_building_image(&run, Some("base")).unwrap());
 
     let current = store.running_run_for(&task.id).unwrap().unwrap();
     assert_eq!(current.id, run);
     assert_eq!(current.status, RunStatus::Running);
     assert_eq!(current.phase, Some(RunPhase::Building));
+    assert_eq!(current.building_image.as_deref(), Some("base"));
+    store.set_building_image(&run, Some("agent")).unwrap();
+    assert_eq!(
+        store.list().unwrap()[0].building_image.as_deref(),
+        Some("agent")
+    );
     assert_eq!(task_phase(&store), Some(RunPhase::Building));
     let later = now() + chrono::Duration::hours(1);
     assert!(store.due_for_evaluation(later).unwrap().is_empty());
 
-    assert!(store.set_run_phase(&run, None).unwrap());
+    assert!(store.set_building_image(&run, None).unwrap());
+    assert_eq!(only_run(&store).building_image, None);
+    assert_eq!(store.list().unwrap()[0].building_image, None);
     assert_eq!(only_run(&store).phase, None);
     assert_eq!(only_run(&store).status, RunStatus::Running);
     assert_eq!(task_phase(&store), None);
@@ -192,14 +201,15 @@ fn every_final_outcome_clears_the_phase_and_it_cannot_come_back() {
         RunStatus::Interrupted,
     ] {
         let (store, _, run) = running();
-        store.set_run_phase(&run, Some(RunPhase::Building)).unwrap();
+        store.set_building_image(&run, Some("base")).unwrap();
         assert!(store
             .finish_run(&run, status, &Default::default(), now())
             .unwrap());
         assert_eq!(only_run(&store).status, status);
+        assert_eq!(only_run(&store).building_image, None);
         assert_eq!(only_run(&store).phase, None);
         // A report arriving after the run ended changes nothing.
-        assert!(!store.set_run_phase(&run, Some(RunPhase::Building)).unwrap());
+        assert!(!store.set_building_image(&run, Some("base")).unwrap());
         assert_eq!(only_run(&store).phase, None);
         assert_eq!(task_phase(&store), None);
     }
@@ -208,10 +218,11 @@ fn every_final_outcome_clears_the_phase_and_it_cannot_come_back() {
 #[test]
 fn orphan_recovery_interrupts_a_building_run_and_clears_its_phase() {
     let (store, task, run) = running();
-    store.set_run_phase(&run, Some(RunPhase::Building)).unwrap();
+    store.set_building_image(&run, Some("base")).unwrap();
     assert_eq!(store.reconcile_orphaned_runs(now()).unwrap(), 1);
     let run = only_run(&store);
     assert_eq!(run.status, RunStatus::Interrupted);
+    assert_eq!(run.building_image, None);
     assert_eq!(run.phase, None);
     assert!(run.error.unwrap().contains("daemon restarted"));
     assert!(store.running_run_for(&task.id).unwrap().is_none());

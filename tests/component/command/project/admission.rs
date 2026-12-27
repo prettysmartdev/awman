@@ -970,6 +970,7 @@ async fn squad_custom_leader_uses_the_target_admitted_project_view() {
         trigger_requested_at: None,
         last_run_status: None,
         last_run_phase: None,
+        building_image: None,
         unmet_env: vec![],
         prerequisites: None,
     };
