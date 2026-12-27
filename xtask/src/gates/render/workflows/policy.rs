@@ -104,6 +104,7 @@ fn allowed_write(path: &str, job: &str, scope: &str) -> bool {
                 "packages" | "id-token" | "attestations"
             )
             | ("images.yml", "cleanup", "packages")
+            | ("images.yml", "report", "issues")
             | ("images-tag.yml", "tag", "packages")
     )
 }
@@ -134,6 +135,8 @@ fn ordering_reason(path: &str, job: &str, need: &str) -> Option<&'static str> {
         ("nightly.yml", "ci-trends", "full") => Some("completed-run sampling barrier"),
         // Old nightlies are removed only after tonight's tags have moved.
         ("images.yml", "cleanup", "publish") => Some("clean up after the nightly tags moved"),
+        // The report reads the records that the whole run left behind.
+        ("images.yml", "report", "verdict") => Some("report after every record is uploaded"),
         _ => None,
     }
 }

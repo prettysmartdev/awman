@@ -200,6 +200,39 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             );
             Ok(ExitCode::SUCCESS)
         }
+        "check-release-tags" => {
+            // One `<version>.json` seal per published release, already
+            // checked against its Git tag by the caller.
+            let dir = PathBuf::from(need(rest, "--seals")?);
+            let mut seals = Vec::new();
+            for entry in std::fs::read_dir(&dir).with_context(|| dir.display().to_string())? {
+                let path = entry?.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let version = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .context("seal file name")?
+                    .to_string();
+                seals.push((version, crate::release::util::read_json(&path)?));
+            }
+            seals.sort_by(|a, b| a.0.cmp(&b.0));
+            let problems = publish::release_tags_intact(&publish::Skopeo, &seals)?;
+            for p in &problems {
+                eprintln!("FAIL: {p}");
+            }
+            println!(
+                "{} release seal(s) checked, {} problem(s)",
+                seals.len(),
+                problems.len()
+            );
+            Ok(if problems.is_empty() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
         "tag-release" => {
             let version = need(rest, "--version")?;
             publish::release_tag(&version)?;

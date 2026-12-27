@@ -389,6 +389,33 @@ pub fn read_record(path: &Path) -> Result<ImageRecord> {
     Ok(record)
 }
 
+/// Every image tag a published release sealed, checked against the
+/// registry: each must still name the sealed digest. Returns one line per
+/// tag that is missing or names something else.
+pub fn release_tags_intact(
+    reg: &dyn Registry,
+    seals: &[(String, serde_json::Value)],
+) -> Result<Vec<String>> {
+    let mut problems = Vec::new();
+    for (version, seal) in seals {
+        release_tag(version)?;
+        for entry in seal["images"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+            let repository = entry["repository"].as_str().context("image repository")?;
+            let index = entry["index"].as_str().context("image index")?;
+            oci::require_digest(index)?;
+            let target = format!("{repository}:{version}");
+            match reg.manifest(&target)?.map(|raw| oci::digest_of(&raw)) {
+                Some(d) if d == index => {}
+                Some(d) => problems.push(format!(
+                    "{target} names {d}, but the release sealed {index}"
+                )),
+                None => problems.push(format!("{target} is missing; the release sealed {index}")),
+            }
+        }
+    }
+    Ok(problems)
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -469,6 +496,31 @@ pub mod tests {
         // Nothing but `nightly` can be asked to move, a release tag least of all.
         assert!(set_tag(&reg, REPO, &new, "v0.16.0", true).is_err());
         assert!(set_tag(&reg, REPO, &new, "nightly-20261227", true).is_err());
+    }
+
+    #[test]
+    fn a_release_tag_that_moved_or_vanished_is_reported() {
+        let reg = FakeRegistry::default();
+        let sealed = reg.put(REPO, b"sealed");
+        let other = reg.put(REPO, b"other");
+        let seal = |v: &str| {
+            (
+                v.to_string(),
+                serde_json::json!({"images": [{"repository": REPO, "index": sealed}]}),
+            )
+        };
+        set_tag(&reg, REPO, &sealed, "v1.0.0", false).unwrap();
+        // Written behind the release flow's back.
+        reg.copy(&format!("{REPO}@{other}"), &format!("{REPO}:v1.1.0"))
+            .unwrap();
+        let problems =
+            release_tags_intact(&reg, &[seal("v1.0.0"), seal("v1.1.0"), seal("v1.2.0")]).unwrap();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains(":v1.1.0 names") && problems[0].contains(&other));
+        assert!(problems[1].contains(":v1.2.0 is missing"));
+        // A release sealed before images existed lists none and is fine.
+        let none = ("v0.9.0".to_string(), serde_json::json!({}));
+        assert!(release_tags_intact(&reg, &[none]).unwrap().is_empty());
     }
 
     #[test]

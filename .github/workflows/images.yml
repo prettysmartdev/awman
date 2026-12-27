@@ -433,9 +433,52 @@ jobs:
           [ "$OWNER_TYPE" != User ] || user=(--user)
           cargo run --locked --quiet -p xtask -- images cleanup --image "$IMAGE" --owner "$OWNER" "${user[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # A release tag on an image never moves. The registry cannot enforce that,
+  # so every night compares each `vX.Y.Z` image tag with the digest that
+  # release sealed (seal.json on its state branch, which must hash to the seal
+  # line of the annotated Git tag). Reads only.
+  release-tags:
+    name: Release tags still name their sealed digests
+    if: ${{ (inputs.mode || 'nightly') == 'nightly' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable (toolchain pinned below)
+        with:
+          toolchain: "1.94.0"
+      - name: Collect the seal of every published release that has images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --force origin \
+            'refs/tags/v*:refs/tags/v*' 'refs/heads/awman-release-state/v*:refs/awman/release-state/v*'
+          mkdir -p "$RUNNER_TEMP/seals"
+          git for-each-ref --format='%(refname:lstrip=3)' 'refs/awman/release-state/v*' | while read -r version; do
+            [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+            # Only a release that was tagged; an attempt still under way has no tag yet.
+            [ "$(git cat-file -t "refs/tags/$version" 2>/dev/null || true)" = tag ] || continue
+            expected=$(git cat-file tag "refs/tags/$version" | sed -n 's/^awman-release-seal: sha256:\([0-9a-f]\{64\}\)$/\1/p')
+            [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || continue
+            seal="$RUNNER_TEMP/seals/$version.json"
+            git cat-file blob "refs/awman/release-state/$version:seal.json" > "$seal" 2>/dev/null || { rm -f "$seal"; continue; }
+            printf '%s  %s\n' "$expected" "$seal" | sha256sum --check --strict - >/dev/null \
+              || { echo "FAIL: seal.json of $version does not match its Git tag" | tee -a "$GITHUB_STEP_SUMMARY" >&2; exit 1; }
+            # Wait for the release itself: its tag job may still be running.
+            [ "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$version" --jq '.draft' 2>/dev/null || echo true)" = false ] || rm -f "$seal"
+          done
+      - name: Compare each release tag with its sealed digest
+        run: cargo run --locked --quiet -p xtask -- images check-release-tags --seals "$RUNNER_TEMP/seals" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+
   verdict:
     name: verdict
-    needs: [plan, base, agent, accept, publish, cleanup]
+    needs: [plan, base, agent, accept, publish, cleanup, release-tags]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -460,9 +503,62 @@ jobs:
               status=1
             fi
           done
-          result="$(jq -r '.cleanup.result' <<<"$NEEDS")"
-          if [ "$MODE" = nightly ] && [ "$result" != success ]; then
-            echo "FAIL: cleanup: $result" | tee -a "$GITHUB_STEP_SUMMARY" >&2
-            status=1
-          fi
+          for job in cleanup release-tags; do
+            result="$(jq -r --arg j "$job" '.[$j].result' <<<"$NEEDS")"
+            if [ "$MODE" = nightly ] && [ "$result" != success ]; then
+              echo "FAIL: $job: $result" | tee -a "$GITHUB_STEP_SUMMARY" >&2
+              status=1
+            fi
+          done
           exit "$status"
+
+  # A scheduled nightly that fails for the same image two nights running
+  # opens one issue for that image, or adds to the open one; the night it
+  # passes again closes it. The only job that may write issues.
+  report:
+    name: Report an image that keeps failing
+    needs: [plan, verdict]
+    if: ${{ always() && github.event_name == 'schedule' && needs.plan.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - name: Open, update or close one issue per image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGES: ${{ needs.plan.outputs.images }}
+          WORKFLOW: images.yml
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          records() { gh api "$repo/actions/runs/$1/artifacts?per_page=100" --jq '.artifacts[].name'; }
+          now=$(records "$GITHUB_RUN_ID")
+          # The scheduled run before this one.
+          previous=$(gh api "$repo/actions/workflows/$WORKFLOW/runs?event=schedule&status=completed&per_page=5" \
+            --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID)][0].id // empty")
+          before=""
+          [ -z "$previous" ] || before=$(records "$previous")
+          for image in $(jq -r '.[]' <<<"$IMAGES"); do
+            title="Nightly image $image keeps failing"
+            number=$(gh api "$repo/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \
+              --jq "[.[] | select(.pull_request == null and .title == \"$title\")][0].number // empty")
+            if grep -qx "image-record-$image" <<<"$now"; then
+              if [ -n "$number" ]; then
+                gh api -X POST "$repo/issues/$number/comments" -f body="The nightly passed again for \`$image\`: $run_url" >/dev/null
+                gh api -X PATCH "$repo/issues/$number" -f state=closed >/dev/null
+              fi
+              continue
+            fi
+            body="The nightly build of \`$image\` failed on $(date -u +%F): $run_url
+
+          Its \`nightly\` tag was not moved and still names the last build that passed."
+            if [ -n "$number" ]; then
+              gh api -X POST "$repo/issues/$number/comments" -f body="$body" >/dev/null
+            elif [ -n "$previous" ] && ! grep -qx "image-record-$image" <<<"$before"; then
+              gh api -X POST "$repo/issues" -f title="$title" -f body="$body" >/dev/null
+            fi
+          done
