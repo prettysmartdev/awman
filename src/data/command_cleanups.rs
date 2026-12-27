@@ -20,6 +20,9 @@ pub enum CleanupReason {
     Restart,
     /// awman stopped the command and could not confirm it.
     StopNotConfirmed,
+    /// The owner lease that the command ran under ended. Nothing of it may go
+    /// on, not even its teardown.
+    LeaseEnded,
 }
 
 impl CleanupReason {
@@ -27,6 +30,7 @@ impl CleanupReason {
         match self {
             Self::Restart => "restart",
             Self::StopNotConfirmed => "stop_not_confirmed",
+            Self::LeaseEnded => "lease_ended",
         }
     }
 
@@ -34,6 +38,7 @@ impl CleanupReason {
     fn parse(value: &str) -> Self {
         match value {
             "stop_not_confirmed" => Self::StopNotConfirmed,
+            "lease_ended" => Self::LeaseEnded,
             _ => Self::Restart,
         }
     }
@@ -151,7 +156,8 @@ impl CommandCleanupStore {
             "INSERT INTO command_cleanups (command_id, session_id, reason, created_at)
              SELECT id, session_id, ?2, ?3 FROM commands WHERE id = ?1
              ON CONFLICT (command_id) DO UPDATE SET reason = excluded.reason
-                 WHERE excluded.reason = 'restart'",
+                 WHERE excluded.reason = 'restart'
+                    OR (excluded.reason = 'lease_ended' AND reason != 'restart')",
             params![command, reason.as_str(), chrono::Utc::now().to_rfc3339()],
         )?;
         Ok(())

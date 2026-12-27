@@ -68,6 +68,8 @@ pub struct SessionCreateRequest {
     /// The agents whose images setup prepares, in place of the default
     /// agent's. Absent means the default agent.
     pub agents: Option<Vec<String>>,
+    /// The owner lease that the session is created with.
+    pub lease: Option<crate::command::session_leases::LeaseRequest>,
 }
 
 /// The security policy a [`SessionCreateRequest`] is validated against. Carries

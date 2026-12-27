@@ -369,6 +369,7 @@ fn queue_worker<F: ApiCommandFrontendFactory + 'static>(
     )
     .with_daemon_settings(live_daemon_settings(shared.clone()))
     .with_snapshots(shared.snapshots.clone())
+    .with_leases(shared.leases.clone())
 }
 
 #[async_trait::async_trait]

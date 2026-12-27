@@ -3,10 +3,12 @@
 //! One row per claimed lease. The item snapshot is stored without its
 //! repository credentials (see [`LeaseRecord::claimed`]); `insert`/`update`
 //! strip them again so no caller can persist a token by accident.
+//!
+//! The table also holds the leases of external owners, see `owner_leases`.
 
 use std::sync::Arc;
 
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::data::error::DataError;
 use crate::data::fs::api_db::SqliteSessionStore;
@@ -15,7 +17,7 @@ use crate::data::worker::{LeaseRecord, LeaseState};
 
 #[derive(Clone)]
 pub struct LeaseStore {
-    store: Arc<SqliteSessionStore>,
+    pub(super) store: Arc<SqliteSessionStore>,
 }
 
 /// Filter for [`LeaseStore::list`]. Results are newest claim first; the
@@ -42,30 +44,42 @@ fn strip(lease: &LeaseRecord) -> LeaseRecord {
     lease
 }
 
+/// `kind` is `pulled` for a work server's lease and `owner` for an external
+/// owner's, which alone uses the columns after it.
+pub(in crate::data) fn migrate(conn: &Connection) -> Result<(), DataError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS worker_leases (
+            id              TEXT PRIMARY KEY,
+            server          TEXT NOT NULL,
+            server_lease_id TEXT NOT NULL,
+            epoch           INTEGER NOT NULL,
+            item_id         TEXT NOT NULL,
+            job_id          TEXT,
+            state           TEXT NOT NULL,
+            claimed_at      TEXT NOT NULL,
+            record          TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS worker_leases_server ON worker_leases (server, state);
+        CREATE INDEX IF NOT EXISTS worker_leases_job ON worker_leases (job_id);",
+    )?;
+    for (column, decl) in [
+        ("kind", "TEXT NOT NULL DEFAULT 'pulled'"),
+        ("owner", "TEXT"),
+        ("ttl_ms", "INTEGER"),
+        ("expires_at", "TEXT"),
+    ] {
+        SqliteSessionStore::add_column_if_missing(conn, "worker_leases", column, decl)?;
+    }
+    Ok(())
+}
+
 fn decode(row: &Row<'_>) -> rusqlite::Result<String> {
     row.get(0)
 }
 
 impl LeaseStore {
     pub fn open(store: Arc<SqliteSessionStore>) -> Result<Self, DataError> {
-        store.with_conn(|conn| {
-            conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS worker_leases (
-                    id              TEXT PRIMARY KEY,
-                    server          TEXT NOT NULL,
-                    server_lease_id TEXT NOT NULL,
-                    epoch           INTEGER NOT NULL,
-                    item_id         TEXT NOT NULL,
-                    job_id          TEXT,
-                    state           TEXT NOT NULL,
-                    claimed_at      TEXT NOT NULL,
-                    record          TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS worker_leases_server ON worker_leases (server, state);
-                CREATE INDEX IF NOT EXISTS worker_leases_job ON worker_leases (job_id);",
-            )?;
-            Ok(())
-        })?;
+        store.with_conn(migrate)?;
         Ok(Self { store })
     }
 
@@ -115,7 +129,7 @@ impl LeaseStore {
 
     pub fn get(&self, id: &LeaseId) -> Result<Option<LeaseRecord>, DataError> {
         self.one(
-            "SELECT record FROM worker_leases WHERE id = ?1",
+            "SELECT record FROM worker_leases WHERE id = ?1 AND kind = 'pulled'",
             id.as_str(),
         )
     }
@@ -141,7 +155,7 @@ impl LeaseStore {
         let rows: Vec<String> = self.store.with_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT record FROM worker_leases
-                 WHERE (?1 IS NULL OR server = ?1)
+                 WHERE kind = 'pulled' AND (?1 IS NULL OR server = ?1)
                  ORDER BY claimed_at DESC, id DESC",
             )?;
             let rows = stmt

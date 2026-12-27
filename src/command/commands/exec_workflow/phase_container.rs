@@ -135,7 +135,9 @@ pub(crate) struct PhaseContainerWorkspace {
 /// The setup and teardown factories share this launch boundary. Resolve the
 /// session policy before choosing whether the step owns a foreground PTY.
 pub(crate) struct PhaseContainerFactory<'a> {
-    pub name_prefix: Option<&'a str>,
+    /// The engine that the command launches through, which names its
+    /// containers and says whether it may still start one.
+    pub engine: &'a dyn crate::engine::agent_runtime::AgentRuntimeEngine,
     pub runtime: &'a Arc<ContainerRuntime>,
     pub frontend: &'a SharedWorkflowFrontend,
     pub agent_engine: &'a crate::engine::agent::AgentEngine,
@@ -158,6 +160,7 @@ impl PhaseContainerFactory<'_> {
         env: &super::prepare::PhaseEnvironment,
         overlays: &[OverlaySpec],
     ) -> Result<Box<dyn AgentExec>, EngineError> {
+        self.engine.may_launch()?;
         let launch = self.agent_engine.builtin_launch_settings(self.session)?;
         let host_access = self.agent_engine.host_access_requested(self.session)?;
         let mut view = self
@@ -264,7 +267,7 @@ impl PhaseContainerFactory<'_> {
                     LaunchFacts::phase_step(step.kind, &step.description)
                         .on_runtime(self.runtime.runtime_kind()),
                 );
-                let name = self.name_prefix.map(|prefix| {
+                let name = self.engine.container_name_prefix().map(|prefix| {
                     format!(
                         "{prefix}{}{}",
                         crate::command::commands::api_server::owned_runtime::PHASE,

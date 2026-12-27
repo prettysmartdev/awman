@@ -83,6 +83,12 @@ pub trait AgentRuntimeEngine: Send + Sync {
         None
     }
 
+    /// Whether what this runtime is used for may still start containers. An
+    /// error once the lease that it works under has ended.
+    fn may_launch(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     /// Stable machine name for this runtime (e.g. "docker", "apple-containers",
     /// "builtin-experimental"). Used for log lines and config round-trips.
     fn runtime_name(&self) -> &'static str;

@@ -1010,7 +1010,7 @@ impl ExecWorkflowCommand {
                                 .as_ref()
                                 .map_err(|e| EngineError::Other(e.to_string()))?;
                             let factory = super::phase_container::PhaseContainerFactory {
-                                name_prefix: engines.runtime.container_name_prefix(),
+                                engine: engines.runtime.as_ref(),
                                 runtime: &runtime,
                                 frontend: &shared_for_factory,
                                 agent_engine: &engines.agent_engine,
@@ -1136,13 +1136,15 @@ impl ExecWorkflowCommand {
             // A cancelled run tears down, in cancelled mode: push, pull
             // request and CI-poll steps are skipped, cleanup steps still run
             // (without `on_failure` remediation). Not when an agent could not
-            // be stopped: it may still be changing the workspace.
+            // be stopped: it may still be changing the workspace. And not when
+            // the run's lease has ended: the session is the next owner's.
             let mut teardown_outcome = crate::engine::workflow::PhaseOutcome::default();
             if cancelled && !teardown_steps.is_empty() && engine.agent_not_stopped() {
                 shared.lock().unwrap().keep_cancel_cleanup();
             }
             if !teardown_steps.is_empty() && !engine.abort_on_failure_triggered() {
-                let should_run = cancelled || teardown_on_failure || workflow_succeeded;
+                let should_run = (cancelled || teardown_on_failure || workflow_succeeded)
+                    && engines.runtime.may_launch().is_ok();
                 if should_run {
                     let base_image = resolve_phase_image(
                         &session,
@@ -1246,7 +1248,7 @@ impl ExecWorkflowCommand {
                             .as_ref()
                             .map_err(|e| EngineError::Other(e.to_string()))?;
                             let factory = super::phase_container::PhaseContainerFactory {
-                                name_prefix: engines.runtime.container_name_prefix(),
+                                engine: engines.runtime.as_ref(),
                                 runtime: &runtime,
                                 frontend: &shared,
                                 agent_engine: &engines.agent_engine,
@@ -2353,7 +2355,7 @@ pub(crate) async fn finish_cancelled_cleanup(
                     .as_ref()
                     .map_err(|e| EngineError::Other(e.to_string()))?;
                 super::phase_container::PhaseContainerFactory {
-                    name_prefix: engines.runtime.container_name_prefix(),
+                    engine: engines.runtime.as_ref(),
                     runtime,
                     frontend: &frontend,
                     agent_engine: &engines.agent_engine,

@@ -14,6 +14,7 @@ use crate::command::session_create::{validate_repo_url, DEFAULT_REPO_URL_SCHEMES
 use crate::command::session_git_transport::{
     credential_socket_dir, git_auth_scope, git_failure_code, transport_for_credential,
 };
+use crate::command::session_leases::{self, SessionLeases, MAX_LEASE_EPOCH};
 use crate::data::fs::api_db::{failure_codes, SqliteSessionStore};
 use crate::data::git_transport::GitAuthSpec;
 use crate::data::message::RecordingMessageSink;
@@ -23,6 +24,7 @@ use crate::engine::git::push_retry::PUSH_FIRST_ATTEMPT_TIMEOUT;
 use crate::engine::git::snapshot::{SnapshotMethod, SnapshotRemoval};
 use crate::engine::git::snapshot_methods::{SnapshotMethods, SnapshotStore};
 use crate::engine::git::transport::TransportGuard;
+use crate::engine::lease::LeaseFence;
 
 /// `snapshots` in `/v1/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,8 +59,6 @@ pub struct SnapshotsReleased {
     pub failed: usize,
 }
 
-/// The highest `lease_epoch`, which JSON numbers can hold exactly.
-const MAX_LEASE_EPOCH: u64 = (1 << 53) - 1;
 const MAX_KEY_CHARS: usize = 200;
 
 /// Each running release holds a thread and a Git process.
@@ -134,9 +134,7 @@ fn parse_key(key: &str) -> Result<SnapshotKey, CommandError> {
 }
 
 pub(super) fn parse_epoch(epoch: &serde_json::Number) -> Result<u64, CommandError> {
-    epoch
-        .as_u64()
-        .filter(|epoch| *epoch <= MAX_LEASE_EPOCH)
+    session_leases::parse_epoch(epoch)
         .ok_or_else(|| invalid("lease_epoch must be a whole number from 0 to 9007199254740991"))
 }
 
@@ -217,15 +215,20 @@ pub fn first_epoch(snapshots: &SessionSnapshots) -> Option<u64> {
 }
 
 /// The one check that a caller still owns the session's line of work: before
-/// a snapshot is taken, and again before it is pushed. Until sessions have
-/// owner leases, the caller's own number counts, which only goes up.
+/// a snapshot is taken, and again before it is pushed. On a leased session
+/// that is the live lease's epoch, whose fence is returned. On any other one
+/// the caller's own number counts, which only goes up.
 pub(super) fn check_epoch(
+    leases: &SessionLeases,
     store: &SqliteSessionStore,
     session: &str,
     epoch: u64,
-) -> Result<(), CommandError> {
+) -> Result<Option<LeaseFence>, CommandError> {
+    if leases.is_owned(session)? {
+        return leases.permit(session, Some(epoch));
+    }
     match store.raise_snapshot_epoch(session, epoch)? {
-        true => Ok(()),
+        true => Ok(None),
         false => Err(CommandError::SnapshotLeaseLost { epoch }),
     }
 }

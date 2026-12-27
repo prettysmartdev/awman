@@ -27,6 +27,7 @@ use crate::command::error::CommandError;
 use crate::command::session_git_transport::{
     credential_socket_dir, git_auth_scope, transport_for_credential,
 };
+use crate::command::session_leases::SessionLeases;
 use crate::data::error::DataError;
 use crate::data::fs::api_db::{
     failure_codes, SessionCommandAdmission, SessionRecord, SqliteSessionStore,
@@ -48,6 +49,7 @@ use crate::engine::git::snapshot::SnapshotMethod;
 use crate::engine::git::snapshot_methods::SnapshotStore;
 use crate::engine::git::transport::{HostGitTransport, TransportGuard};
 use crate::engine::git::GitEngine;
+use crate::engine::lease::LeaseFence;
 
 /// How often a running store looks whether its session was closed.
 const CLOSE_CHECK: Duration = Duration::from_millis(200);
@@ -269,6 +271,7 @@ async fn state_of(
 /// The store of a session's snapshots, for one owner of its key.
 struct Remote {
     store: Arc<SqliteSessionStore>,
+    leases: Arc<SessionLeases>,
     session: String,
     key: SnapshotKey,
     epoch: u64,
@@ -325,6 +328,7 @@ impl Taking {
             Ok(Self {
                 to: Remote {
                     store: api.store.clone(),
+                    leases: api.leases.clone(),
                     session: session.into(),
                     key,
                     epoch,
@@ -345,7 +349,7 @@ impl Taking {
     async fn run(self) -> Result<(SnapshotId, bool), CommandError> {
         let lane = self.work.lane(&self.to.session);
         let mut lane = lane.lock().await;
-        check_epoch(&self.to.store, &self.to.session, self.to.epoch)?;
+        self.to.check_epoch()?;
         if let Some(id) = &self.stored {
             if self.to.store.snapshot_is_unsafe(id)? {
                 return Err(CommandError::SnapshotPending { id: id.to_string() });
@@ -516,6 +520,14 @@ impl Taking {
     }
 }
 
+/// Wait until the lease that a store runs under ends. For ever without one.
+async fn ended(lease: &Option<LeaseFence>) {
+    match lease {
+        Some(lease) => lease.fenced().cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Remote {
     /// Store it with the retries that `policy` allows.
     async fn store_retrying(
@@ -533,7 +545,7 @@ impl Remote {
             if !self.is_open() {
                 return Err(closed());
             }
-            check_epoch(&self.store, &self.session, self.epoch).map_err(failure)?;
+            let lease = self.check_epoch().map_err(failure)?;
             let cancel = self.stop.child_token();
             let end = Instant::now() + policy.attempt_timeout(attempt);
             let mut guard = TransportGuard::new(cancel.clone());
@@ -549,6 +561,11 @@ impl Remote {
                     cancel.cancel();
                     let _ = push.await;
                     return Err(closed());
+                }
+                _ = ended(&lease) => {
+                    cancel.cancel();
+                    let _ = push.await;
+                    return Err(failure(CommandError::LeaseLost));
                 }
             };
             let error = match pushed {
@@ -574,8 +591,13 @@ impl Remote {
             tokio::select! {
                 go_on = backoff(after, &self.stop) => if !go_on { return Err(closed()) },
                 _ = self.closed() => return Err(closed()),
+                _ = ended(&lease) => return Err(failure(CommandError::LeaseLost)),
             }
         }
+    }
+
+    fn check_epoch(&self) -> Result<Option<LeaseFence>, CommandError> {
+        check_epoch(&self.leases, &self.store, &self.session, self.epoch)
     }
 
     fn is_open(&self) -> bool {
@@ -613,6 +635,7 @@ impl SessionSnapshotWork {
     pub(crate) fn push_note(
         self: &Arc<Self>,
         store: &Arc<SqliteSessionStore>,
+        leases: &Arc<SessionLeases>,
         session: &SessionRecord,
         engine: &GitEngine,
         transport: &HostGitTransport,
@@ -622,6 +645,7 @@ impl SessionSnapshotWork {
         Some(PushNote {
             to: Remote {
                 store: store.clone(),
+                leases: leases.clone(),
                 session: session.id.clone(),
                 key,
                 epoch: 0,
@@ -719,6 +743,7 @@ fn failure(error: CommandError) -> SnapshotFailure {
     let code = match &error {
         CommandError::SnapshotRemoteFailed { .. }
         | CommandError::GitAuthFailed { .. }
+        | CommandError::LeaseLost
         | CommandError::SnapshotLeaseLost { .. } => error.code(),
         _ => failure_codes::PUSH_FAILED,
     };

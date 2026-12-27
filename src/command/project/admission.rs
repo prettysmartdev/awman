@@ -248,6 +248,8 @@ impl ProjectAdmissions {
         if admission == SessionCommandAdmission::CleanupPending {
             return Err(CommandError::SessionCleanupPending);
         }
+        // Whoever holds the token is not the session's owner.
+        api.leases.permit(&request.session_id, None)?;
         if !api
             .lifecycle()
             .setup_readiness(&request.session_id)

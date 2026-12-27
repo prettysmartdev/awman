@@ -96,6 +96,9 @@ struct CreateSessionRequest {
     /// The agents whose images setup prepares (absent = the default agent).
     #[serde(default)]
     agents: Option<Vec<String>>,
+    /// Create the session with an owner lease (daemon's user only).
+    #[serde(default)]
+    lease: Option<LeaseRequest>,
     #[serde(default)]
     labels: Labels,
     /// WI 0145: decoded before the generic body by `git_auth::SessionBody`.
@@ -137,6 +140,9 @@ pub struct SessionResponse {
     /// As the session's creator sent it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agents: Option<Vec<String>>,
+    /// The last owner lease of the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease: Option<LeaseView>,
     #[serde(default)]
     #[serde(deserialize_with = "crate::command::daemon_api::worker::stored_labels")]
     labels: Labels,
@@ -182,6 +188,7 @@ impl From<SessionRecord> for SessionResponse {
     fn from(s: SessionRecord) -> Self {
         Self {
             setup: None,
+            lease: None,
             context_key: s.context_key,
             id: crate::data::ids::WorkerSessionId::parse(&s.id).expect("stored session id"),
             workdir: s.workdir,
@@ -308,6 +315,9 @@ struct CreateRunRequest {
     close_on_finish: bool,
 }
 
+use crate::command::commands::api_server::runtime::CancelSessionError;
+use crate::command::error::CommandError;
+use crate::command::session_leases::{LeaseRequest, LeaseView};
 use crate::frontend::api::error::ApiError;
 
 impl From<CreateCommandRequest> for CommandSubmission {
@@ -412,8 +422,15 @@ fn internal_error(message: &str) -> Response {
 }
 
 fn session_response(state: &AppState, row: SessionRecord) -> Response {
+    let lease = match state.leases.view(&row.id) {
+        Ok(lease) => lease,
+        Err(_) => return internal_error("Failed to read the session's lease"),
+    };
     match state.store.labels_for(LabelOwner::Session, &row.id) {
-        Ok(labels) => Json(SessionResponse::new(state, row, labels)).into_response(),
+        Ok(labels) => {
+            let session = SessionResponse::new(state, row, labels);
+            Json(SessionResponse { lease, ..session }).into_response()
+        }
         Err(_) => internal_error("Failed to read session labels"),
     }
 }
@@ -453,6 +470,43 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Peer {
                 .get::<super::local::OwnerAuthenticated>()
                 .is_some(),
         ))
+    }
+}
+
+/// Who sent a request that has no other use for its context.
+struct Sender(crate::data::daemon_state::CommandRequestContext);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Sender {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        use crate::data::daemon_state::{CommandListener, CommandRequestContext};
+        let listener = parts.extensions.get::<CommandListener>().copied();
+        let principal = parts.extensions.get::<Principal>();
+        Ok(Self(CommandRequestContext {
+            profile_owner: matches!(principal, Some(Principal::Owner)),
+            listener: listener.unwrap_or(CommandListener::Network),
+            ..Default::default()
+        }))
+    }
+}
+
+/// `?epoch=`: the owner lease that the caller holds.
+#[derive(Deserialize)]
+struct LeaseQuery {
+    epoch: Option<String>,
+}
+
+impl LeaseQuery {
+    fn number(&self) -> RouteResult<Option<serde_json::Number>> {
+        let epoch = self.epoch.as_deref();
+        epoch
+            .map(serde_json::from_str::<serde_json::Number>)
+            .transpose()
+            .map_err(|_| Box::new(bad_request("epoch must be a whole number")))
     }
 }
 
@@ -652,11 +706,13 @@ async fn handle_list_commands(
 
 async fn handle_cancel_command(
     State(state): State<Arc<AppState>>,
+    Sender(caller): Sender,
     peer: Peer,
     AxumPath(id): AxumPath<String>,
 ) -> Response {
     match worker::commands_cancel(
         &state,
+        &caller,
         &crate::data::ids::CommandId::parse(&id).expect("route validated command id"),
     )
     .await
@@ -691,6 +747,9 @@ async fn handle_cancel_command(
                 .into_response(),
             Err(_) => internal_error("Invalid stored cancellation timestamp"),
         },
+        Err(CancelSessionError::Cancel(error @ CommandError::LeaseOwnerOnly)) => {
+            ApiError::from_command_error(&error).into_response()
+        }
         Err(error) => {
             tracing::error!(?error, command_id = %id, "Command cancellation failed");
             internal_error(&error.to_string())
@@ -1272,6 +1331,20 @@ pub const ROUTES: &[RouteSpec] = &[
         capability: None,
     },
     RouteSpec {
+        method: "PUT",
+        path: "/v1/worker/sessions/{id}/lease",
+        op: Operation::WorkerSessionsLeasePut,
+        local_only: true,
+        capability: Some("session_leases"),
+    },
+    RouteSpec {
+        method: "DELETE",
+        path: "/v1/worker/sessions/{id}/lease",
+        op: Operation::WorkerSessionsLeaseDelete,
+        local_only: true,
+        capability: Some("session_leases"),
+    },
+    RouteSpec {
         method: "POST",
         path: "/v1/worker/snapshots/release",
         op: Operation::WorkerSnapshotsRelease,
@@ -1753,6 +1826,8 @@ fn worker_route(op: Operation, filter: MethodFilter) -> MethodRouter<Arc<AppStat
             axum::routing::on(filter, crate::frontend::api::outputs::handle_get_output)
         }
         Operation::WorkerRunsCreate => axum::routing::on(filter, handle_create_run),
+        Operation::WorkerSessionsLeasePut => axum::routing::on(filter, handle_claim_lease),
+        Operation::WorkerSessionsLeaseDelete => axum::routing::on(filter, handle_release_lease),
         Operation::WorkerSnapshotsRelease => axum::routing::on(filter, handle_release_snapshots),
         Operation::WorkerSessionsSnapshotsTake => axum::routing::on(filter, handle_take_snapshot),
         Operation::WorkerSessionsSnapshotsGet => axum::routing::on(filter, handle_get_snapshot),
@@ -1990,6 +2065,36 @@ async fn handle_create_run(
     .await
 }
 
+async fn handle_claim_lease(
+    State(state): State<Arc<AppState>>,
+    AxumPath(session): AxumPath<String>,
+    input: Result<Json<LeaseRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let request = match input {
+        Ok(Json(request)) => request,
+        Err(error) => return bad_request(error.body_text()),
+    };
+    match state.leases.claim(&session, &request) {
+        Ok(answer) => Json(answer).into_response(),
+        Err(error) => admission_error(error, &session),
+    }
+}
+
+async fn handle_release_lease(
+    State(state): State<Arc<AppState>>,
+    AxumPath(session): AxumPath<String>,
+    Query(query): Query<LeaseQuery>,
+) -> Response {
+    let epoch = match query.number() {
+        Ok(epoch) => epoch,
+        Err(response) => return *response,
+    };
+    match worker::sessions_lease_release(&state, &session, epoch.as_ref()) {
+        Ok(answer) => Json(answer).into_response(),
+        Err(error) => admission_error(error, &session),
+    }
+}
+
 type SnapshotBody =
     Result<Json<super::git_auth::SessionBody>, axum::extract::rejection::JsonRejection>;
 
@@ -2077,6 +2182,7 @@ async fn create_submission(
             project: body.project,
             snapshots: body.snapshots,
             agents: body.agents,
+            lease: body.lease,
         },
         labels: body.labels,
     };
@@ -2129,11 +2235,17 @@ async fn handle_list_sessions(
                 Ok(labels) => labels,
                 Err(_) => return internal_error("Failed to read session labels"),
             };
+            let mut leases = match state.leases.views() {
+                Ok(leases) => leases,
+                Err(_) => return internal_error("Failed to read session leases"),
+            };
             let list: Vec<SessionResponse> = sessions
                 .into_iter()
                 .map(|s| {
                     let labels = labels.remove(&s.id).unwrap_or_default();
-                    SessionResponse::new(&state, s, labels)
+                    let lease = leases.remove(&s.id);
+                    let session = SessionResponse::new(&state, s, labels);
+                    SessionResponse { lease, ..session }
                 })
                 .collect();
             keyed_response(list, &query.page, |v| v.id.as_str())
@@ -2166,8 +2278,14 @@ async fn handle_get_session(
 
 async fn handle_close_session(
     State(state): State<Arc<AppState>>,
+    Sender(caller): Sender,
     AxumPath(id): AxumPath<String>,
+    Query(query): Query<LeaseQuery>,
 ) -> Response {
+    let epoch = match query.number() {
+        Ok(epoch) => epoch,
+        Err(response) => return *response,
+    };
     let closing_readiness = || -> RouteResult<SessionResponse> {
         match state.store.get_session(&id) {
             Ok(Some(row)) => Ok(SessionResponse::new(&state, row, Labels::empty())),
@@ -2176,7 +2294,9 @@ async fn handle_close_session(
     };
     match worker::sessions_delete(
         &state,
+        &caller,
         &crate::data::ids::WorkerSessionId::parse(&id).expect("route validated session id"),
+        epoch.as_ref(),
     )
     .await
     {
@@ -2231,6 +2351,12 @@ async fn handle_close_session(
             Ok(Some(session)) => session_response(&state, session),
             _ => StatusCode::NO_CONTENT.into_response(),
         },
+        Err(
+            error @ (CommandError::LeaseRequired
+            | CommandError::LeaseLost
+            | CommandError::LeaseOwnerOnly
+            | CommandError::InvalidRequest(_)),
+        ) => ApiError::from_command_error(&error).into_response(),
         Err(error) => {
             tracing::error!(%error, session_id = %id, "Failed to close session");
             ApiError::internal("Failed to clean up remote session directory").into_response()

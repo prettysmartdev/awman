@@ -5,18 +5,91 @@
 //! read error rather than a state nothing matches.
 
 use crate::data::execution_event::CommandStatusKind;
+use crate::data::fs::api_db::{failure_codes, failure_stages, CommandFailure};
 
 /// Exit code recorded on a `cancelled` row: the SIGINT convention, the same
 /// code `CommandError::Aborted` maps to.
 pub const CANCELLED_EXIT_CODE: i32 = 130;
 
+/// Why a command was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CancelReason {
+    /// Someone asked for it.
+    Requested,
+    /// The owner of its session did not renew its lease.
+    LeaseExpired,
+    /// Another owner took its session over.
+    LeaseLost,
+    /// The owner of its session gave its lease back.
+    LeaseReleased,
+}
+
+impl CancelReason {
+    /// The spelling in `command_cancellations.reason` and in `failure.code`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Requested => failure_codes::CANCELLED,
+            Self::LeaseExpired => failure_codes::LEASE_EXPIRED,
+            Self::LeaseLost => failure_codes::LEASE_LOST,
+            Self::LeaseReleased => failure_codes::LEASE_RELEASED,
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        [Self::LeaseExpired, Self::LeaseLost, Self::LeaseReleased]
+            .into_iter()
+            .find(|reason| reason.as_str() == value)
+            .unwrap_or(Self::Requested)
+    }
+
+    /// Whether the owner lease of the command's session ended.
+    pub fn is_lease_end(self) -> bool {
+        self != Self::Requested
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Requested => "cancelled",
+            Self::LeaseExpired => "the owner of the session did not renew its lease in time",
+            Self::LeaseLost => "another owner has taken the session over",
+            Self::LeaseReleased => "the owner of the session released its lease",
+        }
+    }
+
+    pub fn failure(self, stage: &str) -> CommandFailure {
+        CommandFailure {
+            stage: stage.into(),
+            code: self.as_str().into(),
+            message: self.message().into(),
+            step: None,
+            details: None,
+        }
+    }
+}
+
+/// An accepted cancel of a running command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelRequest {
+    /// RFC 3339.
+    pub requested_at: String,
+    pub reason: CancelReason,
+}
+
 /// The `result` JSON of a `cancelled` row: `{"exit_code":130,"error":"cancelled"}`,
-/// plus `"cancelled_at"` when the command was cancelled while running.
-pub fn cancelled_result_json(cancelled_at: Option<&str>) -> String {
+/// plus `"cancelled_at"` when the command was cancelled while running, and
+/// `"failure"` when a lease ended it.
+pub fn cancelled_result_json(cancelled_at: Option<&str>, reason: CancelReason) -> String {
     let mut result = serde_json::json!({
         "exit_code": CANCELLED_EXIT_CODE,
-        "error": "cancelled",
+        "error": reason.message(),
     });
+    if reason.is_lease_end() {
+        let stage = match cancelled_at {
+            Some(_) => failure_stages::STEP,
+            None => failure_stages::PREFLIGHT,
+        };
+        result["failure"] = serde_json::json!(reason.failure(stage));
+    }
     if let Some(at) = cancelled_at {
         result["cancelled_at"] = serde_json::Value::String(at.to_string());
     }

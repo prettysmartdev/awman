@@ -18,6 +18,7 @@ use crate::command::{
     dispatch::Engines,
     error::CommandError,
     recovery::{CleanupParts, ContainerCleanups},
+    session_leases::{LeaseParts, SessionLeases},
 };
 use crate::data::{
     config::{env::EnvSnapshot, EffectiveConfig},
@@ -140,6 +141,19 @@ impl DaemonRuntime {
         )
         .await?;
         let command_cancels = recovered.command_cancels.clone();
+        let snapshots =
+            Arc::new(crate::command::daemon_api::session_snapshots::SessionSnapshotWork::default());
+        // Whichever features are on: a lease ends on time in any case.
+        let leases = SessionLeases::new(LeaseParts {
+            store: recovered.store.clone(),
+            lifecycle_store: recovered.lifecycle_store.clone(),
+            lifecycle: recovered.lifecycle().with_snapshots(snapshots.clone()),
+            canceller: recovered.canceller(),
+            setups: recovered.setup_cancels.clone(),
+            engines: engines.clone(),
+            paths: recovered.paths.clone(),
+        })?;
+        leases.restore()?;
         let api = Arc::new(crate::command::daemon_api::worker::WorkerApi {
             live_config: RwLock::new(Some(config.clone())),
             settings_tx: None,
@@ -152,7 +166,8 @@ impl DaemonRuntime {
             workdir_roots: recovered.workdir_roots.clone(),
             started_at: core.started_at(),
             setup_stopping: std::sync::atomic::AtomicBool::new(false),
-            snapshots: Default::default(),
+            snapshots,
+            leases,
             task_handles: tokio::sync::Mutex::new(Vec::new()),
             engines: engines.clone(),
             sessions: recovered.sessions.clone(),

@@ -2,6 +2,7 @@
 //! with them, taking one, and starting another session from it.
 #![cfg(unix)]
 mod journeys;
+mod leases;
 mod methods;
 mod scale;
 

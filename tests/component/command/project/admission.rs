@@ -4,6 +4,7 @@ use awman::{
         commands::api_server::{CommandCanceller, TokenRegistry},
         daemon_api::worker::WorkerApi,
         project::admission::*,
+        session_leases::{LeaseParts, SessionLeases},
     },
     data::{
         api_lifecycle_store::CommandLifecycleStore,
@@ -77,15 +78,32 @@ fn fixture_with_setup(
     sessions.insert_with_key(id, seed.clone()).unwrap();
     let lifecycle = CommandLifecycleStore::open(store.clone()).unwrap();
     let tokens = Arc::new(TokenRegistry::new());
+    let canceller = CommandCanceller::new(
+        store.clone(),
+        lifecycle.clone(),
+        tokens.clone(),
+        tokens.clone(),
+    );
+    let leases = SessionLeases::new(LeaseParts {
+        store: store.clone(),
+        lifecycle_store: lifecycle.clone(),
+        lifecycle: awman::command::commands::api_server::ApiSessionLifecycle::new(
+            store.clone(),
+            engines.clone(),
+            sessions.clone(),
+            paths.clone(),
+        ),
+        canceller: canceller.clone(),
+        setups: tokens.clone(),
+        engines: engines.clone(),
+        paths: paths.clone(),
+    })
+    .unwrap();
     let api = WorkerApi {
         live_config: Default::default(),
         settings_tx: None,
-        canceller: CommandCanceller::new(
-            store.clone(),
-            lifecycle.clone(),
-            tokens.clone(),
-            tokens.clone(),
-        ),
+        canceller,
+        leases,
         store,
         lifecycle_store: lifecycle,
         setup_cancels: tokens,

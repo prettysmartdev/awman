@@ -111,6 +111,11 @@ pub struct CommandQueueStatus {
     pub trace_parent: Option<String>,
 }
 impl CommandRequestContext {
+    /// The request came from the daemon's own user over the local listener.
+    pub fn is_local_owner(&self) -> bool {
+        self.profile_owner && self.listener == CommandListener::Local
+    }
+
     /// Version 00 W3C trace context. Invalid and all-zero identifiers are ignored.
     pub fn from_header(listener: CommandListener, header: Option<&str>) -> Self {
         let valid = |value: &&str| {

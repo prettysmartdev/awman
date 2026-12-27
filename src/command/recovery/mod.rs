@@ -150,13 +150,13 @@ impl RestartRecovery {
         if command.status != CommandStatus::Running {
             return Ok(());
         }
-        let requested_at = self.lifecycle.cancel_requested_at(&id_of(&command))?;
-        let outcome = RestartOutcome::of(&command, requested_at.is_some());
+        let request = self.lifecycle.cancel_request(&id_of(&command))?;
+        let outcome = RestartOutcome::of(&command, request.is_some());
         let changed = match outcome {
             RestartOutcome::Cancelled => self.lifecycle.cancel_if_running(
                 &id_of(&command),
                 &chrono::Utc::now().to_rfc3339(),
-                &requested_at.expect("a requested cancel has its time"),
+                &request.expect("a requested cancel is recorded"),
             )?,
             RestartOutcome::Ended => self.end(
                 &command,

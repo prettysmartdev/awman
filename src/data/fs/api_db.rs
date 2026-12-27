@@ -21,6 +21,7 @@ use crate::data::fs::api_paths::ApiPaths;
 use crate::data::session::SessionKind;
 use crate::data::session_setup_event::SessionSetupStatus;
 use crate::data::session_status::SessionStatus;
+use crate::data::worker::owner_leases::OwnerLease;
 
 /// Persistable session metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,7 +152,8 @@ pub struct CommandRecord {
 pub struct CommandTerms {
     pub allow_remote_input: bool,
     pub on_restart: Option<OnRestart>,
-    pub lease_epoch: Option<i64>,
+    /// The epoch of the owner lease that the command runs under.
+    pub lease_epoch: Option<u64>,
 }
 
 /// Rows used to build the session queue read model. Query order is the store's
@@ -425,6 +427,12 @@ pub mod failure_codes {
     /// The command ran under a lease when awman stopped. Its owner starts a new
     /// one.
     pub const DAEMON_RESTARTED: &str = "daemon_restarted";
+    /// The owner of the session did not renew its lease in time.
+    pub const LEASE_EXPIRED: &str = "lease_expired";
+    /// Another owner took the session over.
+    pub const LEASE_LOST: &str = "lease_lost";
+    /// The owner of the session gave its lease back.
+    pub const LEASE_RELEASED: &str = "lease_released";
     /// Anything the worker could not classify (a panic, a missing session).
     pub const INTERNAL: &str = "internal";
 }
@@ -822,6 +830,14 @@ impl SqliteSessionStore {
         Self::add_column_if_missing(conn, "commands", "active_execution_id", "TEXT")?;
         Self::add_column_if_missing(conn, "commands", "on_restart", "TEXT")?;
         Self::add_column_if_missing(conn, "commands", "lease_epoch", "INTEGER")?;
+        Self::add_column_if_missing(
+            conn,
+            "commands",
+            "completion_recorded",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        crate::data::api_lifecycle_store::migrate_cancellations(conn)?;
+        crate::data::worker::lease_store::migrate(conn)?;
         crate::data::command_cleanups::migrate(conn)?;
         crate::data::session_snapshots::migrate(conn)?;
         crate::data::automation_store::migrate(conn)?;
@@ -1272,6 +1288,8 @@ impl SqliteSessionStore {
             )?;
             let snapshots = "DELETE FROM session_snapshots WHERE session_id = ?1";
             conn.execute(snapshots, params![sid])?;
+            let lease = "DELETE FROM worker_leases WHERE id = ?1 AND kind = 'owner'";
+            conn.execute(lease, params![sid])?;
             conn.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
             deleted.push((sid.clone(), cmd_count));
         }
@@ -1759,6 +1777,8 @@ impl SqliteSessionStore {
         )
     }
 
+    /// [`DataError::SessionLease`], and nothing written, if the session has an
+    /// owner lease that `terms` do not name.
     #[allow(clippy::too_many_arguments)]
     pub fn enqueue_command_with_terms(
         &self,
@@ -1774,6 +1794,8 @@ impl SqliteSessionStore {
         let now = chrono::Utc::now().to_rfc3339();
         let mut conn = self.lock();
         let tx = conn.transaction()?;
+        let lease = OwnerLease::read(&tx, session_id)?;
+        OwnerLease::admits(lease.as_ref(), terms.lease_epoch).map_err(DataError::SessionLease)?;
         tx.execute(
             "DELETE FROM labels WHERE owner_kind=?1 AND owner_id=?2",
             params![LabelOwner::Command.as_str(), id],
@@ -1787,7 +1809,7 @@ impl SqliteSessionStore {
         tx.execute(
             "INSERT INTO commands (id, session_id, subcommand, args, status, log_path, queued_at, listener, trace_parent, allow_remote_input, listener_name, on_restart, lease_epoch)
              VALUES (?1, ?2, ?3, ?4, 'queued', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![id, session_id, subcommand, args, log_path, now,context.listener.as_str(),context.trace_parent, terms.allow_remote_input, context.listener_name, terms.on_restart.map(OnRestart::as_str), terms.lease_epoch],
+            params![id, session_id, subcommand, args, log_path, now,context.listener.as_str(),context.trace_parent, terms.allow_remote_input, context.listener_name, terms.on_restart.map(OnRestart::as_str), terms.lease_epoch.map(|epoch| epoch as i64)],
         )?;
         tx.commit()?;
         Ok(())
@@ -1968,7 +1990,7 @@ impl SqliteSessionStore {
     pub fn requeue_interrupted(&self, command: &CommandRecord) -> Result<bool, DataError> {
         let changed = self.lock().execute(
             "UPDATE commands SET status = 'queued', worker_id = NULL, started_at = NULL,
-                 attempt = attempt + 1
+                 attempt = attempt + 1, completion_recorded = 0
              WHERE id = ?1 AND status = 'running' AND attempt = ?2
                    AND NOT EXISTS (SELECT 1 FROM agent_executions WHERE command_id = commands.id AND launch_phase IN ('launching', 'running', 'ended'))",
             params![command.id, command.attempt],
@@ -2013,14 +2035,21 @@ impl SqliteSessionStore {
 
     /// Close a session: set status to 'closed' and closed_at timestamp.
     /// Unlike close_session which only works on 'active' sessions, this works
-    /// from any non-closed status.
+    /// from any non-closed status. Its owner lease is released with it.
     pub fn close_session_force(&self, id: &str, closed_at: &str) -> Result<bool, DataError> {
-        let conn = self.lock();
-        let affected = conn.execute(
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let affected = tx.execute(
             "UPDATE sessions SET status = 'closed', closed_at = ?1
              WHERE id = ?2 AND status != 'closed'",
             params![closed_at, id],
         )?;
+        tx.execute(
+            "UPDATE worker_leases SET state = 'released'
+             WHERE id = ?1 AND kind = 'owner' AND state = 'held'",
+            params![id],
+        )?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 }

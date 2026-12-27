@@ -237,7 +237,7 @@ impl ContainerCleanups {
         // The agent of a run that awman gave up itself had its grace.
         let graceful = first && restart && row.attempts == 0;
         let tried = self
-            .stop(id, graceful)
+            .stop(&row, graceful)
             .await
             .unwrap_or_else(|error| Tried::NotConfirmed(error.to_string()));
         let now = Instant::now();
@@ -278,13 +278,15 @@ impl ContainerCleanups {
         }
     }
 
-    async fn stop(&self, id: &CommandId, graceful: bool) -> Result<Tried, CommandError> {
+    async fn stop(&self, row: &CommandCleanup, graceful: bool) -> Result<Tried, CommandError> {
+        let id = &row.command_id;
         // Asked before the containers are listed: a command that ends in
         // between has launched its last one.
         let may_launch = self.owners.may_launch(id)?;
         let mut containers =
             CommandContainers::of(id.as_str()).with_executions(self.rows.executions(id)?);
-        if may_launch {
+        // A command whose lease has ended gets no teardown either.
+        if may_launch && row.reason != CleanupReason::LeaseEnded {
             containers = containers.agents_only();
         }
         let request = if graceful {

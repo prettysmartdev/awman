@@ -590,6 +590,15 @@ pub enum CommandError {
     #[error("a container of an earlier command in this session may still be running; awman keeps trying to remove it")]
     SessionCleanupPending,
 
+    #[error("the session belongs to an owner with a lease; send its current epoch")]
+    LeaseRequired,
+
+    #[error("this epoch does not own the session now; take the session over with a higher one")]
+    LeaseLost,
+
+    #[error("a session's lease is only for this computer's owner, over the local listener")]
+    LeaseOwnerOnly,
+
     /// The caller's epoch is lower than one that the session has seen.
     #[error("lease_epoch {epoch} is lower than one that this session has seen")]
     SnapshotLeaseLost { epoch: u64 },
@@ -1115,6 +1124,9 @@ impl CommandError {
         | CommandError::SnapshotEmptyRepository
         | CommandError::SnapshotWorkspaceChanged { .. }
         | CommandError::SnapshotsOwnerOnly
+        | CommandError::LeaseRequired
+        | CommandError::LeaseLost
+        | CommandError::LeaseOwnerOnly
         | CommandError::SnapshotsNotEnabled
         | CommandError::SessionCleanupPending
         | CommandError::SnapshotLeaseLost { .. }
@@ -1263,7 +1275,10 @@ impl CommandError {
                 // An unfamiliar remote code remains intact, but never claims a
                 // caller-error HTTP status just because its exit value is 2/4.
                 Self::Relayed(_) => 500,
-                Self::SnapshotReleaseBusy | Self::SnapshotLeaseLost { .. } => 409,
+                Self::SnapshotReleaseBusy
+                | Self::SnapshotLeaseLost { .. }
+                | Self::LeaseRequired
+                | Self::LeaseLost => 409,
                 Self::SnapshotRemoteFailed { .. } => 502,
                 _ => match self.exit_code() {
                     2 => 400,
@@ -1459,6 +1474,9 @@ impl CommandError {
             | CommandError::SnapshotEmptyRepository
             | CommandError::SnapshotWorkspaceChanged { .. }
             | CommandError::SnapshotsOwnerOnly
+            | CommandError::LeaseRequired
+            | CommandError::LeaseLost
+            | CommandError::LeaseOwnerOnly
             | CommandError::SnapshotsNotEnabled
             | CommandError::SessionCleanupPending
             | CommandError::SnapshotLeaseLost { .. }
@@ -1717,7 +1735,9 @@ impl CommandError {
             CommandError::SnapshotIncomplete { .. } => "snapshot_incomplete",
             CommandError::SnapshotEmptyRepository => "snapshot_empty_repository",
             CommandError::SnapshotWorkspaceChanged { .. } => "snapshot_workspace_changed",
-            CommandError::SnapshotsOwnerOnly => "forbidden",
+            CommandError::SnapshotsOwnerOnly | CommandError::LeaseOwnerOnly => "forbidden",
+            CommandError::LeaseRequired => "lease_required",
+            CommandError::LeaseLost => "lease_lost",
             CommandError::SnapshotsNotEnabled => "snapshots_not_enabled",
             CommandError::SessionCleanupPending => "session_cleanup_pending",
             CommandError::SnapshotLeaseLost { .. } => "lease_lost",

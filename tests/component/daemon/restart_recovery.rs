@@ -5,14 +5,18 @@ use super::lease_exec::{Host, Options};
 use super::support::Api;
 use awman::command::commands::api_server::owned_runtime::command_container_prefix;
 use awman::data::command_cleanups::{CleanupReason, CommandCleanupStore};
-use awman::data::command_status::OnRestart;
+use awman::data::command_status::{CancelReason, OnRestart};
 use awman::data::daemon_state::{CommandListener, CommandRequestContext};
 use awman::data::execution_event::EventPayload;
 use awman::data::fs::api_db::{CommandTerms, SqliteSessionStore};
 use awman::data::fs::api_labels::Labels;
 use awman::data::fs::api_paths::ApiPaths;
 use awman::data::ids::{CommandId, LeaseId};
-use awman::data::worker::LeaseState;
+use awman::data::worker::{
+    lease_store::LeaseStore,
+    owner_leases::{OwnerLease, OwnerLeaseState},
+    LeaseState,
+};
 use awman_test_support::fakes::FakeCli;
 use awman_test_support::wait_for_async;
 use serde_json::{json, Value};
@@ -79,9 +83,23 @@ fn interrupted(
     subcommand: &str,
     args: &[&str],
     on_restart: Option<OnRestart>,
-    lease_epoch: Option<i64>,
+    lease_epoch: Option<u64>,
 ) -> CommandId {
     let (store, id) = (store(host), CommandId::new());
+    if let Some(epoch) = lease_epoch {
+        let lease = OwnerLease {
+            session_id: session.into(),
+            owner: "owner".into(),
+            epoch,
+            ttl_ms: 600_000,
+            expires_at: chrono::Utc::now() + Duration::from_secs(600),
+            state: OwnerLeaseState::Held,
+        };
+        LeaseStore::open(store.clone())
+            .unwrap()
+            .replace_owner_lease(&lease, CancelReason::LeaseLost)
+            .unwrap();
+    }
     let log = paths(host).command_log_path(session, id.as_str());
     std::fs::create_dir_all(log.parent().unwrap()).unwrap();
     store
@@ -217,7 +235,7 @@ async fn a_restart_ends_or_repeats_each_interrupted_command_by_its_kind() {
         &'a str,
         &'a [&'a str],
         Option<OnRestart>,
-        Option<i64>,
+        Option<u64>,
         (&'a str, Option<&'a str>),
     );
     let cases: [Case; 9] = [

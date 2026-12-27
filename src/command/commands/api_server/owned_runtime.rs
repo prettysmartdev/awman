@@ -20,6 +20,7 @@ use crate::engine::agent_runtime::{
 };
 use crate::engine::container::options::{ContainerName, ResolvedContainerOptions};
 use crate::engine::error::EngineError;
+use crate::engine::lease::{Fenced, LeaseFence};
 
 /// What follows [`command_container_prefix`] in the name of a container that
 /// runs a workflow's setup or teardown.
@@ -172,12 +173,14 @@ pub struct CommandOwnedRuntime {
     hub: Option<Arc<crate::engine::terminal_hub::TerminalHub>>,
     owner: Option<crate::data::terminal::TerminalOwnerInfo>,
     output_writer: Option<crate::data::fs::api_command_log::CommandStateWriter>,
+    lease: Option<LeaseFence>,
 }
 
 impl CommandOwnedRuntime {
     pub fn new(inner: Arc<dyn AgentRuntimeEngine>, command_id: &str) -> Self {
         Self {
             output_writer: None,
+            lease: None,
             hub: inner.terminal_hub(),
             owner: crate::data::ids::CommandId::parse(command_id)
                 .ok()
@@ -200,6 +203,13 @@ impl CommandOwnedRuntime {
     }
     pub fn with_owner(mut self, owner: crate::data::terminal::TerminalOwnerInfo) -> Self {
         self.owner = Some(owner);
+        self
+    }
+
+    /// The lease that the command runs under. Once it has ended, nothing more
+    /// is launched.
+    pub fn with_lease(mut self, lease: Option<LeaseFence>) -> Self {
+        self.lease = lease;
         self
     }
 
@@ -265,6 +275,13 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
                 .then_some(self.prefix.as_str())
             })
             .or_else(|| self.inner.container_name_prefix())
+    }
+
+    fn may_launch(&self) -> Result<(), EngineError> {
+        match self.lease.as_ref().and_then(LeaseFence::fence_reason) {
+            Some(reason) => Err(EngineError::Other(Fenced(reason).to_string())),
+            None => self.inner.may_launch(),
+        }
     }
 
     fn runtime_name(&self) -> &'static str {
@@ -346,6 +363,7 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
                 }
             }
         }
+        self.may_launch()?;
         let instance = self.inner.build(options)?;
         Ok(match (&self.hub, &self.owner) {
             (Some(hub), Some(owner)) => crate::engine::agent_runtime::execution::with_terminal_launch(instance,

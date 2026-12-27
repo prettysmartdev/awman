@@ -2,16 +2,18 @@
 //! `/v1/worker/runs` linkage (WI 0135).
 //!
 //! They sit beside `SqliteSessionStore`'s own tables and reach the database
-//! only through its public `with_conn`, so `SqliteSessionStore::migrate` does
-//! not need to know about them. `CommandLifecycleStore::open` creates them
-//! idempotently; every other method is one statement (or one short loop of
-//! them) under the store's connection lock.
+//! only through its public `with_conn`. `CommandLifecycleStore::open` creates
+//! them idempotently; every other method is one statement (or one short loop
+//! of them) under the store's connection lock. The cancel requests are also
+//! written where a lease ends, so `SqliteSessionStore::migrate` creates them.
 
 use std::sync::Arc;
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::data::command_status::{cancelled_result_json, CANCELLED_EXIT_CODE};
+use crate::data::command_status::{
+    cancelled_result_json, CancelReason, CancelRequest, CANCELLED_EXIT_CODE,
+};
 use crate::data::error::DataError;
 use crate::data::fs::api_db::SqliteSessionStore;
 use crate::data::ids::{CommandId, WorkerSessionId};
@@ -33,15 +35,44 @@ pub struct CommandLifecycleStore {
     store: Arc<SqliteSessionStore>,
 }
 
+pub(in crate::data) fn migrate_cancellations(conn: &Connection) -> Result<(), DataError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS command_cancellations (
+            command_id   TEXT PRIMARY KEY,
+            requested_at TEXT NOT NULL
+        );",
+    )?;
+    SqliteSessionStore::add_column_if_missing(
+        conn,
+        "command_cancellations",
+        "reason",
+        "TEXT NOT NULL DEFAULT 'cancelled'",
+    )
+}
+
+impl CancelRequest {
+    pub(crate) fn read(conn: &Connection, command: &CommandId) -> Result<Option<Self>, DataError> {
+        Ok(conn
+            .query_row(
+                "SELECT requested_at, reason FROM command_cancellations WHERE command_id = ?1",
+                params![command],
+                |row| {
+                    Ok(Self {
+                        requested_at: row.get(0)?,
+                        reason: CancelReason::parse(&row.get::<_, String>(1)?),
+                    })
+                },
+            )
+            .optional()?)
+    }
+}
+
 impl CommandLifecycleStore {
     pub fn open(store: Arc<SqliteSessionStore>) -> Result<Self, DataError> {
         store.with_conn(|conn| {
+            migrate_cancellations(conn)?;
             conn.execute_batch(
-                "CREATE TABLE IF NOT EXISTS command_cancellations (
-                    command_id   TEXT PRIMARY KEY,
-                    requested_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS command_secret_names (
+                "CREATE TABLE IF NOT EXISTS command_secret_names (
                     command_id TEXT PRIMARY KEY,
                     names_json TEXT NOT NULL
                 );
@@ -112,7 +143,7 @@ impl CommandLifecycleStore {
         command_id: &CommandId,
         finished_at: &str,
     ) -> Result<bool, DataError> {
-        let result = cancelled_result_json(None);
+        let result = cancelled_result_json(None, CancelReason::Requested);
         self.store.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE commands SET status = 'cancelled', exit_code = ?1, finished_at = ?2, result = ?3
@@ -124,15 +155,15 @@ impl CommandLifecycleStore {
     }
 
     /// Mark a `running` command that no worker owns `cancelled` (exit 130,
-    /// `cancelled_at = requested_at`). Only for a row orphaned by a crash; an
+    /// `cancelled_at` from the request). Only for a row orphaned by a crash; an
     /// owned row is finalised by its worker. `Ok(true)` when a row changed.
     pub fn cancel_if_running(
         &self,
         command_id: &CommandId,
         finished_at: &str,
-        requested_at: &str,
+        request: &CancelRequest,
     ) -> Result<bool, DataError> {
-        let result = cancelled_result_json(Some(requested_at));
+        let result = cancelled_result_json(Some(&request.requested_at), request.reason);
         self.store.with_conn(|conn| {
             let changed = conn.execute(
                 "UPDATE commands SET status = 'cancelled', exit_code = ?1, finished_at = ?2, result = ?3
@@ -161,15 +192,19 @@ impl CommandLifecycleStore {
     }
 
     pub fn cancel_requested_at(&self, command_id: &CommandId) -> Result<Option<String>, DataError> {
-        self.store.with_conn(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT requested_at FROM command_cancellations WHERE command_id = ?1",
-                    params![command_id],
-                    |row| row.get(0),
-                )
-                .optional()?)
-        })
+        Ok(self
+            .cancel_request(command_id)?
+            .map(|request| request.requested_at))
+    }
+
+    /// The accepted cancel of a command: a request for it, or the end of the
+    /// lease that it ran under.
+    pub fn cancel_request(
+        &self,
+        command_id: &CommandId,
+    ) -> Result<Option<CancelRequest>, DataError> {
+        self.store
+            .with_conn(|conn| CancelRequest::read(conn, command_id))
     }
 
     /// Bootstrap: every queued command with a cancel marker becomes
@@ -189,7 +224,7 @@ impl CommandLifecycleStore {
                     params![
                         CANCELLED_EXIT_CODE,
                         finished_at,
-                        cancelled_result_json(None)
+                        cancelled_result_json(None, CancelReason::Requested)
                     ],
                     |row| row.get(0),
                 )?

@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::command::error::CommandError;
 use crate::data::api_lifecycle_store::CommandLifecycleStore;
 use crate::data::command_cleanups::{CleanupReason, CommandCleanupStore};
-use crate::data::command_status::CommandStatus;
+use crate::data::command_status::{CancelReason, CancelRequest, CommandStatus};
 use crate::data::fs::api_db::{CommandRecord, SqliteSessionStore};
 
 /// In-process map from an id (command id, or session id for setups) to the
@@ -258,20 +258,23 @@ impl CommandCanceller {
                 .expect("validated persisted resource id"),
             &now,
         )?;
-        let requested_at = self
+        let request = self
             .lifecycle
-            .cancel_requested_at(
+            .cancel_request(
                 &crate::data::ids::CommandId::parse(command_id)
                     .expect("validated persisted resource id"),
             )?
-            .unwrap_or(now.clone());
+            .unwrap_or(CancelRequest {
+                requested_at: now.clone(),
+                reason: CancelReason::Requested,
+            });
         let owned = self.commands.cancel_or(command_id, || {
             let id = crate::data::ids::CommandId::parse(command_id).expect("validated command id");
             // Nobody stopped its containers, and once it has ended no
             // recovery looks for them.
             CommandCleanupStore::new(self.store.clone()).insert(&id, CleanupReason::Restart)?;
             if !self.finalize_from_sidecar(command_id)? {
-                self.lifecycle.cancel_if_running(&id, &now, &requested_at)?;
+                self.lifecycle.cancel_if_running(&id, &now, &request)?;
             }
             Ok::<(), CommandError>(())
         })?;
@@ -291,7 +294,7 @@ impl CommandCanceller {
         Ok(CancelOutcome::Stopping {
             command_id: record.id,
             session_id: record.session_id,
-            requested_at,
+            requested_at: request.requested_at,
         })
     }
 
