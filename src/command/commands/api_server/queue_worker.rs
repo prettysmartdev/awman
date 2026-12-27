@@ -1738,6 +1738,13 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         // The API frontend supplies the presentation adapter through its
         // factory; Layer 2 owns everything around command execution.
         let state_writer = CommandStateWriter::new(self.paths.clone(), &session_id, &command_id);
+        // A re-queued command continues what its interrupted attempt left:
+        // its own worktree and its saved workflow steps.
+        let state_writer = if cmd.attempt > FIRST_ATTEMPT {
+            state_writer.continuing()
+        } else {
+            state_writer
+        };
         let interaction = self.interaction_for(&cmd);
         let job_interaction = interaction.interaction;
         // A lease prompt body stays private session input: `exec prompt`

@@ -1985,9 +1985,10 @@ this. If you started awman with another one, for example with a different
 `DOCKER_HOST`, the session stays blocked until awman runs with the first one
 again. awman's log names both.
 
-A workflow that used a [worktree](#existing-worktrees) finds that worktree when
-it runs again. Send it with `--on-existing-worktree resume` to let it continue
-from its saved steps; without it, the second attempt ends with
+A workflow that is queued again continues in the [worktree](#existing-worktrees)
+it made itself and from its saved steps; steps that had finished are not run a
+second time. A worktree that the command did not make is treated as for any
+other command: without `--on-existing-worktree resume` the attempt ends with
 `worktree_exists`.
 
 #### Get command status

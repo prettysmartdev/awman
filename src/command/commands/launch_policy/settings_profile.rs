@@ -844,14 +844,13 @@ pub(super) async fn reconcile_inner(
         // if the backend's resource name differs from the preview name.
         Ok(true)
     };
-    let client = (owner.launch_attempted && mode != ReconcileMode::VerifyOnly)
-        .then(|| {
-            let client = LaunchClient::of(owner.resource_name.as_str());
-            match launch_cli {
-                Some(cli) => client.run_by(cli),
-                None => client,
-            }
-        });
+    let client = (owner.launch_attempted && mode != ReconcileMode::VerifyOnly).then(|| {
+        let client = LaunchClient::of(owner.resource_name.as_str());
+        match launch_cli {
+            Some(cli) => client.run_by(cli),
+            None => client,
+        }
+    });
     let operation = tokio::task::spawn_blocking(move || match client {
         Some(client) => profile_recovery::confirm_gone(deadline, |by| client.end(by), look),
         None => look(),

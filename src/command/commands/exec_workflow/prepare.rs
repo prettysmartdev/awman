@@ -190,6 +190,18 @@ pub(crate) fn offer_state_resume(
             frontend.write_message(UserMessage { level: MessageLevel::Info, text: "Retrying unfinished repository publication with the saved main-step progress; publication grants will be checked again".into() });
             return Ok(StateResumeOutcome::Proceed { resumed: true });
         }
+        if frontend.continues_interrupted_run() {
+            // The steps finished before a restart cut this command short.
+            // Only what follows them is still owed.
+            frontend.write_message(UserMessage {
+                level: MessageLevel::Info,
+                text: format!(
+                    "Every step of '{workflow_name}' finished before the restart; \
+                     not running them again."
+                ),
+            });
+            return Ok(StateResumeOutcome::Proceed { resumed: true });
+        }
         // Every step of the saved run succeeded. Resuming it would run
         // nothing, so retire the state rather than offer a choice that has
         // only one sane answer.
