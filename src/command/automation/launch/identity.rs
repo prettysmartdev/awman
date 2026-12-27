@@ -2,7 +2,6 @@
 
 use super::HeadlessRun;
 use crate::data::automation::{AutomationState, StatusSource, StatusSupport};
-use crate::data::automation_records::DeliveryPhase;
 use crate::data::error::DataError;
 use crate::data::execution_event::EventPayload;
 use crate::data::settings_profile::NativeSessionId;
@@ -28,22 +27,15 @@ impl HeadlessRun {
         next.status_support = StatusSupport::Full;
         next.status_source = StatusSource::Native;
         next.status_reason = None;
-        // The delivery first: a crash between the writes must never leave a
-        // stored identity on a turn that still reads as undelivered.
-        store.mark_delivery(
+        store.observe_identity(
             &self.turn.turn_id,
-            DeliveryPhase::Acknowledged,
-            &execution_id,
+            self.snapshot.revision,
+            &next,
+            chrono::Utc::now(),
         )?;
-        store.transition_execution(self.snapshot.revision, &next, None)?;
+        // Only what is stored counts as seen: after a failure the finish
+        // writes and announces it again.
         self.snapshot = next;
-        store.observe_turn(
-            &self.turn.turn_id,
-            &execution_id,
-            Some(id),
-            None,
-            Some(chrono::Utc::now()),
-        )?;
         self.emit(EventPayload::AgentIdentity {
             execution_id: execution_id.clone(),
             native_session_id: id.clone(),

@@ -491,6 +491,14 @@ async fn a_lost_run_ends_with_the_conversation_that_was_seen() {
         run.launching().unwrap();
         run.running().unwrap();
         if seen {
+            // A write that fails is repeated in full, not taken for done.
+            let ddl = |sql: &str| db.with_conn(|c| Ok(c.execute_batch(sql)?)).unwrap();
+            ddl(
+                "CREATE TRIGGER full_disk BEFORE UPDATE OF native_session_id ON agent_turns
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            );
+            run.observe_identity(&id).unwrap_err();
+            ddl("DROP TRIGGER full_disk");
             run.observe_identity(&id).unwrap();
             // Seen again, it is neither stored nor announced again.
             run.observe_identity(&id).unwrap();
