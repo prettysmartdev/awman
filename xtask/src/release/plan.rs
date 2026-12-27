@@ -32,6 +32,24 @@ pub struct Plan {
     pub evidence_validity_days: Option<u32>,
     pub assets: Vec<AssetPlan>,
     pub native: Vec<NativePlan>,
+    /// Default agent images (`ci/agent-images.toml`), the base first. Empty
+    /// for a plan pinned before images existed: no image obligation at all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImagePlan>,
+}
+
+/// One container image this release builds, seals and tags.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ImagePlan {
+    /// The package name, e.g. `awman-codex`.
+    pub name: String,
+    /// The full repository, e.g. `ghcr.io/prettysmartdev/awman-codex`.
+    pub repository: String,
+    pub platforms: Vec<String>,
+    /// The agent it carries; `None` for the base image.
+    #[serde(default)]
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -252,6 +270,7 @@ impl Plan {
                 return bad(format!("native check {} lists a test twice", n.id));
             }
         }
+        self.validate_images()?;
         for d in self.downloads_all() {
             if !is_sha256(&d.sha256) || !d.url.starts_with("https://") {
                 return Err(Stop::new(
@@ -264,6 +283,44 @@ impl Plan {
             }
         }
         Ok(())
+    }
+
+    fn validate_images(&self) -> Step {
+        let bad = |m: String| Err(Stop::new("manifest-stale", m));
+        if self.images.is_empty() {
+            return Ok(());
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for i in &self.images {
+            let plain = |s: &str| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            };
+            if !plain(&i.name) || !names.insert(i.name.as_str()) {
+                return bad(format!("image {:?} is malformed or listed twice", i.name));
+            }
+            // `<registry>/<namespace>/<name>`: the parts name real URLs later.
+            let parts: Vec<&str> = i.repository.split('/').collect();
+            if parts.len() != 3 || !parts[0].contains('.') || !plain(parts[1]) || parts[2] != i.name
+            {
+                return bad(format!(
+                    "image {} has an unusable repository {}",
+                    i.name, i.repository
+                ));
+            }
+            if i.platforms != ["linux/amd64", "linux/arm64"] {
+                return bad(format!("image {} must cover both platforms", i.name));
+            }
+        }
+        if self.images.iter().filter(|i| i.agent.is_none()).count() != 1 {
+            return bad("the image list needs exactly one base image".into());
+        }
+        Ok(())
+    }
+
+    pub fn image(&self, name: &str) -> Option<&ImagePlan> {
+        self.images.iter().find(|i| i.name == name)
     }
 
     pub fn asset(&self, name: &str) -> Option<&AssetPlan> {
@@ -342,6 +399,43 @@ pub mod tests {
         assert_eq!(plan.native.len(), 4);
         assert!(is_sha256(&digest));
         assert!(plan.native.iter().all(|n| n.required));
+    }
+
+    fn with_images() -> serde_json::Value {
+        let mut v: serde_json::Value = serde_json::from_slice(&fixture_bytes()).unwrap();
+        v["images"] = serde_json::json!([
+            {"name":"awman-base","repository":"ghcr.io/prettysmartdev/awman-base",
+             "platforms":["linux/amd64","linux/arm64"],"agent":null},
+            {"name":"awman-codex","repository":"ghcr.io/prettysmartdev/awman-codex",
+             "platforms":["linux/amd64","linux/arm64"],"agent":"codex"}]);
+        v
+    }
+
+    #[test]
+    fn images_are_optional_but_must_be_complete_and_unique() {
+        let parse = |v: &serde_json::Value| Plan::parse(&serde_json::to_vec(v).unwrap());
+        let good = with_images();
+        assert_eq!(parse(&good).unwrap().0.images.len(), 2);
+        // A plan from before images existed: no obligation, and the empty
+        // list is never written back.
+        let mut old = good.clone();
+        old.as_object_mut().unwrap().remove("images");
+        let (plan, _) = parse(&old).unwrap();
+        assert!(plan.images.is_empty());
+        assert!(!serde_json::to_string(&plan).unwrap().contains("images"));
+        type Edit = fn(&mut serde_json::Value);
+        let edits: [Edit; 5] = [
+            |v| v["images"][1]["name"] = "awman-base".into(),
+            |v| v["images"][1]["repository"] = "ghcr.io/prettysmartdev/other".into(),
+            |v| v["images"][1]["platforms"] = serde_json::json!(["linux/amd64"]),
+            |v| v["images"][0]["agent"] = "codex".into(),
+            |v| v["images"][1]["tag"] = "latest".into(),
+        ];
+        for edit in edits {
+            let mut v = good.clone();
+            edit(&mut v);
+            assert_eq!(parse(&v).unwrap_err().code, "manifest-stale");
+        }
     }
 
     #[test]
