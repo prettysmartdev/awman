@@ -3202,7 +3202,10 @@ exits, the command is cancelled, or the owner sends `close_execution`. Reconnect
 shows the current screen and `automation_state`; it never replays earlier turns,
 resubmits a task or takes input control. A daemon restart does not resume the execution:
 it is recorded as `execution_lost` (or `delivery_unknown` if a task was reserved but its
-delivery was never observed) and is never re-queued.
+delivery was never observed) and is never re-queued. `result.automation.native_session_id`
+is the agent's conversation if it was seen before the restart, and `null` otherwise.
+Resume it with `--agent-session` in a new command, with the same `secrets` if the lost
+command had any; see [Resuming after a crash](03-agent-sessions.md#resuming-after-a-crash).
 
 **Terminal protocol.** Terminal WebSockets use the single `awman.terminal.v1`
 subprotocol; there is no negotiation and no second codec. In addition to the frames
@@ -3256,7 +3259,8 @@ conversation ID and snapshot, and `GET /v1/worker/commands/{id}/turns` pages the
 records (ascending command-wide ordinal, `limit` default 50, max 200, opaque `cursor`).
 Failure codes you may see in `result.failure` or a frame: `agent_mode_conflict`,
 `agent_mode_unsupported`,
-`native_capability_unavailable`, `native_session_not_found`, `settings_profile_busy`,
+`native_capability_unavailable`, `native_session_not_found`, `credentials_changed`,
+`settings_profile_busy`,
 `agent_not_ready`, `stale_execution`, `stale_revision`, `startup_timeout`,
 `status_support_insufficient`, `delivery_unknown`, `agent_turn_failed`,
 `agent_protocol_error`, `runtime_wait_failed`, `output_incomplete`, `cleanup_timeout` and

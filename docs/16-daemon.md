@@ -297,10 +297,14 @@ for the protocol.
   execution.
 - **Restarts.** If the daemon stops while an execution is running, the execution is
   recorded as lost (`execution_lost`, or `delivery_unknown` when a task was reserved but
-  never seen consumed) and is **not** re-queued or replayed. Its profile stays `closing`
-  until cleanup is confirmed; `awman agents profile close NAME --agent AGENT` retries it
-  once the container is gone. Use the saved native conversation with
-  `--agent-session` to continue in a new execution.
+  never seen consumed) and is **not** re-queued or replayed. Its result names the native
+  conversation if the agent had reported it. The daemon stops what the run left, saves
+  its history and releases the profile by itself; until cleanup is confirmed the profile
+  stays `closing`. Continue with `--agent-session` and an explicit prompt in a new
+  execution. A run that was sent with command secrets needs them again within 24 hours,
+  and a credential that changed since refuses that conversation
+  (`credentials_changed`); see
+  [Resuming after a crash](03-agent-sessions.md#resuming-after-a-crash).
 - **Completion and storage failures.** A turn counts as complete only after its result is
   recorded and its lifecycle events are durably written. If recording fails, the command ends
   with a storage error, further task input stops and nothing is retried or resent. If the

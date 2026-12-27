@@ -1662,7 +1662,7 @@ awman agents profile delete review --agent claude --yes
 Only one execution can write a profile at a time. A crashed or unfinished execution
 leaves it `closing` until awman confirms the container is gone and the snapshot is
 safe. `profile close` retries that cleanup against the runtime recorded for the profile, and also removes a container that was created and never started; if sanitizing fails, the previous
-consistent snapshot is kept. The next launch with the profile also retries it and releases the profile by itself once the container is gone, unless a cancelled run may still create its container. If awman cannot confirm that the container is gone or who owns it (for example the recorded runtime is currently unavailable), the profile stays `closing` and its private run data is preserved: make that runtime available again and rerun `profile close`. `profile list`, `close` and `delete` print their result in the terminal; in the TUI it appears in the status log (a failed close as an error), and through the API it is the command's `data` (the same JSON as `--json`) with a failed command status. A failed close exits non-zero. A live execution must be cancelled through its own
+consistent snapshot is kept. You do not have to run it after a crash: the next launch with the profile, or the daemon's next start, stops and removes whatever the lost run left and then releases the profile by itself. If awman cannot confirm that the container is gone or who owns it, the profile stays `closing` and its private run data is preserved. That is the case while the runtime is unavailable, and also when awman now uses another runtime endpoint (for example another Docker daemon) than the one that ran the agent. Make that endpoint available again; awman then retries. `profile list`, `close` and `delete` print their result in the terminal; in the TUI it appears in the status log (a failed close as an error), and through the API it is the command's `data` (the same JSON as `--json`) with a failed command status. A failed close exits non-zero. A live execution must be cancelled through its own
 command controls. Only an `inactive` profile can be deleted, and deletion removes its
 history. awman keeps the current and previous snapshot with no time-based expiry.
 `profile list` shows state and counts, never conversation IDs, transcript text or
@@ -1685,6 +1685,34 @@ instead of an idle `chat`. OpenCode databases are exported only for a known sche
 for an unknown one settings are still kept but exact resume is refused with
 `native_capability_unavailable`. The saved history of OpenCode 1.x and 2.x is not
 interchangeable. Native-resume evidence in awman's own tests uses POSIX hosts only.
+
+#### Resuming after a crash
+
+awman records the conversation ID as soon as the agent reports it. If awman or the
+daemon is then killed, you can continue with `--agent-session` and an explicit prompt
+in a new command on the same machine.
+
+The agent's saved history can contain credentials, so awman redacts it before keeping
+it. After a crash it first proves that it knows every secret value the run was given:
+it resolves the credentials again and compares them with keyed hashes it stored during
+the run. The values themselves are never stored. What happens next depends on the
+result:
+
+| After the crash | Result |
+|---|---|
+| Every credential is still the same | The history is redacted and saved. The conversation can be resumed |
+| The run also had [command secrets](04-security-and-isolation.md#api-command-secrets), which only the caller has | The history waits, unpublished, in an owner-only folder. Send the same `secrets` again with the command that resumes the conversation |
+| A credential changed or is missing (also a rotated key or an `env()` variable that is no longer set) | The unsaved part of the run is deleted. Resuming that conversation fails with `credentials_changed` |
+
+The wait for command secrets ends after 24 hours, when a command resumes the
+conversation with different secrets, or with `agents profile close`. The waiting history
+is then deleted, and the conversation is refused with `credentials_changed`. A resume
+without any secret is refused with the same code, but the history keeps waiting. Until
+then other commands can use the profile for other conversations.
+
+Earlier conversations in the profile stay usable in every case. Do not rotate a
+credential or change the environment before you have resumed an interrupted
+conversation that you still need.
 
 ### Automation (`--automation`)
 
