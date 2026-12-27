@@ -405,7 +405,8 @@ pub fn into_command_result(finished: &FinishedExecution) -> Result<(), CommandEr
     }
 }
 
-type Exit = Result<crate::engine::agent_runtime::AgentExitInfo, crate::engine::error::EngineError>;
+pub(crate) type Exit =
+    Result<crate::engine::agent_runtime::AgentExitInfo, crate::engine::error::EngineError>;
 
 /// How an automation route's accepted stop ended.
 pub(crate) struct Stopped {
