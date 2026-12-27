@@ -22,6 +22,7 @@ mod local_security;
 mod contexts;
 
 mod cancel_cleanup;
+mod kill_points;
 pub(crate) mod lease_exec;
 mod restart_recovery;
 mod session_leases;

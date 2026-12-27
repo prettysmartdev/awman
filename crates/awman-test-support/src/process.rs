@@ -483,6 +483,23 @@ impl OwnedChild {
         self.core.kill_and_reap();
     }
 
+    /// Kill only the process itself and reap it, as a crash does: what it had
+    /// started in its group runs on. The test ends that too, and keeps this
+    /// value until then; whatever still runs when it is dropped, or at the end
+    /// of the test, is killed and reported as a leak.
+    pub fn crash(&mut self) -> Exit {
+        self.stdin.take();
+        self.core.kill_leader();
+        wait::poll(Duration::from_secs(5), || self.core.try_exit())
+            .unwrap_or_else(|| panic!("`{}` outlived SIGKILL", self.core.label))
+    }
+
+    /// Whether anything that the process started in its group still runs after
+    /// its own end.
+    pub fn has_survivors(&self) -> bool {
+        self.core.exit().is_some() && self.core.group_has_members()
+    }
+
     /// The child's stdin. Panics unless it was spawned with [`Stdin::Piped`].
     pub fn stdin(&mut self) -> &mut dyn Write {
         self.stdin
@@ -720,6 +737,21 @@ impl ChildCore {
             self.cancel_deadline();
         }
         Some(exit)
+    }
+
+    /// Kill the leader and nothing else. [`Self::try_exit`] reaps it.
+    fn kill_leader(&self) {
+        if let Some(child) = self.child.lock().unwrap().as_mut() {
+            let _ = child.kill();
+        }
+    }
+
+    fn group_has_members(&self) -> bool {
+        #[cfg(windows)]
+        let members = self.group.has_survivors();
+        #[cfg(not(windows))]
+        let members = self.group.has_members();
+        !self.group_gone.load(Ordering::SeqCst) && members
     }
 
     /// Kill the whole tree and reap the leader. Idempotent.
