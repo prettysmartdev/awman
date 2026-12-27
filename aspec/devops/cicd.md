@@ -16,7 +16,9 @@ workflows `ci.yml` and `nightly.yml` are **generated** from it by
 `ci.yml` run, and the `xtask-gates` suite) fails on any difference between the
 manifest, the generated files, the Makefile contract and this document's
 contract block. Change the manifest, re-render, never edit a generated workflow
-by hand. How tests are written and organised is in [testing.md](testing.md);
+by hand. The other workflows are hand-written and checked by the workflow lint;
+`images-check.yml` is generated from `images.yml` by
+`cargo xtask images render-check`. How tests are written and organised is in [testing.md](testing.md);
 the release procedure is in [release.md](release.md).
 
 <!-- gates:begin contract -->
@@ -62,7 +64,7 @@ twice.
 | `native-diagnostic` | operator only: `make validate-native` on the host being diagnosed | broad native guest, boundary, soak and Linux replacement/upgrade breadth; no hosted job is rendered for it |
 
 The `release` gate has a 15 minute budget and runs in parallel with the four
-asset builds. A previous `pr`, `main` or `nightly` run may satisfy it only when
+asset builds and the image build. A previous `pr`, `main` or `nightly` run may satisfy it only when
 authenticated evidence proves every required cell at the exact release commit.
 
 **What blocks a release.** (1) The `release` gate. (2) For each of the four
@@ -72,8 +74,10 @@ smoke suites (smoke, entrypoints, access reduction) on that asset's hosted OS.
 the release plan: signed offline boot and persisted-state upgrade of the macOS
 asset, an Apple Containers session with it (suite `artifact-apple-smoke`),
 offline KVM boot of the Linux amd64 asset and a Docker session with it (suite
-`artifact-docker-smoke`). (4) Anonymous verification of the
-published bytes. Nothing else blocks. CI evidence is verified by
+`artifact-docker-smoke`). (4) Every default agent image built, tested, attested
+and recorded by `images.yml` at the release commit, then tagged by
+`images-tag.yml`. (5) Anonymous verification of the
+published bytes and images. Nothing else blocks. CI evidence is verified by
 the same gates-owned verifier exposed by `cargo xtask gates verify-release-evidence`,
 called in process by the release controller; native results are
 re-derived from their raw files by the release command; neither is trusted from
@@ -124,6 +128,9 @@ reported as passed because it was skipped.
 | `ci.yml` (generated) | pull request, merge group, push to `main`, `workflow_call`, `workflow_dispatch` (`gate` is `pr`, `main` or `release`; `ref`, `key`) | the `pr`, `main` and `release` gates, and the base of `nightly` |
 | `nightly.yml` (generated) | daily schedule, `workflow_dispatch` | the `nightly` gate and its modes |
 | `release.yml` | `workflow_dispatch` (`asset`, `version`, `commit`, `key`) | one asset per run on hosted runners: `produce` builds, signs and attests the exact bytes and its native kits (two each for `awman-macos-arm64` and `awman-linux-amd64`); `validate` verifies the attestation, smoke-tests those bytes and writes the build record |
+| `images.yml` | daily schedule (04:41 UTC), `workflow_dispatch` (`mode` is `nightly`, `release` or `rehearse`; `version`, `commit`, `key`) | build, test, push by digest and attest the default agent images; move `nightly` and clean up in nightly mode |
+| `images-check.yml` (generated from `images.yml`) | pull requests that change the templates, the image list, the image code or its workflows | the same plan, build and test jobs, with no write permission and no push |
+| `images-tag.yml` | `workflow_dispatch` (`version`, `commit`, `key`), sent by `make release` | point the `vX.Y.Z` tag of each sealed image at its sealed digest |
 | `fixtures.yml` | `workflow_dispatch` | pull the reviewed Alpine digest, derive and attest the architecture-specific (arm64 and amd64) guest fixtures, publish an immutable fixture prerelease that is never marked Latest |
 
 Fixture releases use `fixtures-<source commit>` tags and remain downloadable by
@@ -141,6 +148,49 @@ downloads the assets, verifies both architectures with `cargo xtask fixtures
 pin`, checks the manifest and commits the reviewed pins. It stops if `main`
 moves before dispatch or if the branch's fixture inputs differ from `main`.
 `make release` only consumes the committed pins and never publishes fixtures.
+
+### Agent image workflows
+
+`ci/agent-images.toml` lists the images, the agents that are not published with
+the reason, the size limits and the clean-up age. An agent is published only
+when its licence review allows it, and one that needs an agreement only once
+that is recorded as `agreed`. `cargo xtask images check` fails when an agent
+template has no entry, and when `images-check.yml` differs from `images.yml`.
+
+| Job of `images.yml` | Does | Writes |
+|---|---|---|
+| plan | validates the inputs and the commit, lists the images | nothing |
+| base, agent | build each image once per platform on a native hosted runner, as an OCI layout archive | nothing |
+| accept | runs `boundary-agent-images` ([testing.md](testing.md#default-agent-images)) on each archive and records the SHA-256 it accepted | nothing |
+| publish | checks that the archives are the accepted bytes, joins both platforms, pushes by digest, attests provenance, one SBOM per platform and the record, then moves the nightly tags | `packages`, `id-token`, `attestations` |
+| cleanup | removes old versions (nightly only) | `packages` |
+| release-tags | compares every published `vX.Y.Z` image tag with its release's seal (nightly only) | nothing |
+| verdict | fails the run and names every image without a record | nothing |
+| report | scheduled runs only: opens one issue for an image that failed two scheduled runs in a row, comments on it, and closes it when the image passes | `issues` |
+
+The one job of `images-tag.yml` has `packages: write`. No other job in the
+repository does. Neither workflow can be started by a pull request, a push or
+another workflow, uses a secret other than the job's `GITHUB_TOKEN`, a local
+action or an environment; the workflow lint rejects each. Images are never
+rebuilt between test and push.
+
+**Nightly rule.** An image is published when it has no `nightly` yet, when its
+agent version, its inputs (base recipe, template, checks) or its Debian digest
+differ from the current nightly, or when that nightly is at least
+`nightly_refresh_days` (7) old. Otherwise nothing is pushed. The fixed tag
+`nightly-YYYYMMDD` is written first and `nightly` moves last, so a failure at any
+earlier step leaves `nightly` on the last good build. A second, different build
+on one UTC day is refused, because the dated tag is fixed. A failed agent image
+does not stop the others; a failed base stops all of them. There is no `latest`
+tag, and only `images-tag.yml` writes `v*` tags.
+
+**Clean-up rule.** Kept: every `v*` tag, `nightly`, any tag of unknown form,
+dated nightlies and anything else younger than `nightly_keep_days` (30), and
+every platform manifest and attestation that belongs to something kept. The rest
+is deleted. That includes what superseded, abandoned or unfinished releases pushed by
+digest; the age limit exceeds the 14 days for which release evidence is valid.
+Nothing is deleted when a listing or manifest cannot be read, is inconsistent or
+exceeds 5000 versions. `cargo xtask images cleanup --dry-run` prints the plan.
 
 ### `ci.yml` job graph
 
@@ -225,6 +275,10 @@ and break a sequence of measured main-gate budget overruns.
   `stable` branch head and always given an explicit `toolchain:`. The workflow lint
   rejects a tag or branch reference. Update a pin by resolving the new tag to its
   commit and editing the manifest or renderer, not the YAML.
+- Default agent images: the Debian base image by digest, Node.js and uv by
+  version and checksum in `templates/Dockerfile.base`, and the BuildKit builder
+  in `images.yml`. Debian packages and the installers of unpinned agents are not
+  pinned; the image's labels and SBOM record what was installed.
 - Caches (`actions/cache`) are keyed by the schema, build cell, platform image,
   triple, toolchain, profile, features, packages, nextest pin, manifest version,
   `Cargo.lock`, `rust-toolchain.toml` and `.cargo/config.toml`. On a miss the
@@ -253,6 +307,9 @@ local `uses: ./` action in `release.yml`; the workflow lint rejects each.
 - `release.yml` has top-level `contents: read`. Only the `produce` job holds
   `id-token` and `attestations` write, and `validate` only reads. Neither can
   create a release; the operator's login does that.
+- `images.yml` and `images-tag.yml` also have top-level `contents: read` and grant
+  write scopes [per job](#agent-image-workflows). They push and tag container
+  images with the job's own token; they cannot create a release or a Git tag.
 - Before a long run the release command checks, for every local workflow call,
   that the callee's permissions are within the caller's grant (the
   permission-closure check), and that the dispatched workflows match the pinned
@@ -274,7 +331,9 @@ validated release commit itself (fast-forward, or a server-side merge commit
 when `main` moved) and creates the tag with that login.
 
 The default `GITHUB_TOKEN` should be read-only; allow only pinned actions; keep
-`timing-*` artifacts for at least 90 days; create the `flaky-test` issue label.
+`timing-*` artifacts for at least 90 days; create the `flaky-test` issue label. The default agent image packages need a
+[one-time setup](release.md#one-time-package-setup): public, with the Admin role
+for this repository's Actions.
 
 ## Versioning
 
@@ -290,6 +349,10 @@ The default `GITHUB_TOKEN` should be read-only; allow only pinned actions; keep
   `awman-windows-amd64.exe`) and `SHA256SUMS`. Every executable carries a GitHub
   build provenance attestation; users verify it as described in
   `docs/11-runtimes.md`.
+- Default agent images: `ghcr.io/prettysmartdev/awman-*`, for `linux/amd64` and
+  `linux/arm64`, tagged `vX.Y.Z` with each release and `nightly` between
+  releases. Each has a build provenance attestation, and each platform an SPDX SBOM
+  attestation. See `docs/11-runtimes.md`.
 - A release is built once, validated as those exact bytes, sealed as a draft and
   published by turning that draft into a release after one confirmation. A
   published tag and published assets are never moved or replaced. Asset uploads

@@ -41,7 +41,7 @@ capability and either gets it or the run is `blocked`.
 |---|---|---|---|
 | `unit` | pure contract modules and doctests | pure functions and data; files in a private temp directory only | never: no sockets, no processes |
 | `component` | `tests/component/` (package `awman-cli`, target `component`) | commands, engine, daemon, squad, worker and frontends against fakes; runs both the builtin and the daemon backend | never |
-| `boundary` | `tests/boundary/` (target `boundary`) | the real Docker Engine, registry, Git transports, and Apple Containers, to prove the fakes tell the truth | only those named in `AWMAN_TEST_HOST_RESOURCES` |
+| `boundary` | `tests/boundary/` (target `boundary`) | the real Docker Engine, registry, Git transports, and Apple Containers, to prove the fakes tell the truth; also the built [default agent images](#default-agent-images) | only those named in `AWMAN_TEST_HOST_RESOURCES` |
 | `guest` | `tests/guest/` (target `guest`, feature `guest-drivers`) | real builtin microVM guests: boot, exec, import, network, upgrade, builder, strategy | hypervisor, verified payload, pinned fixtures |
 | `artifact` | `tests/artifact/` (target `artifact`) | the exact signed release executables, run as a user would, with no access to library code | the executable under test |
 | `soak` | `tests/boundary/soak/`, guest soak | hosted latency, fuzz and registry runs nightly; long guest runs only in the operator-run native diagnostic | as the suite declares |
@@ -574,7 +574,8 @@ interruption boundaries, bounded `gh` transfers, upload and publication
 reconciliation, and timing completeness. The fake-SSH tests that execute the
 Linux payload are Linux-only: on macOS and Windows they are absent from the
 suite, not passing. Suite `xtask-pipeline` runs the fault-world scenarios of
-`make release-rehearse` and requires its list to equal the compiled registry.
+`make release-rehearse` and requires its list to equal the compiled registry;
+they include failed, private, unrecorded and partly tagged agent images.
 The image build-lease and credential-deduplication races are product contracts in
 `component-core-internals` and `component-data`; the focused release gate does
 not run them. None of this is evidence that a real Apple Containers service,
@@ -620,6 +621,28 @@ throughput, `strip` output or kit size. Those and the Linux predecessor pin and 
 are **BLOCKED** evidence until run on the selected hosts, and fault-world
 durations (modelled virtual time and driver overhead) are never publication
 timing.
+
+### Default agent images
+
+`boundary-agent-images` tests the exact image archives that `images.yml` later
+pushes. It is in no gate: `images.yml` and `images-check.yml` name it explicitly
+and grant `agent-images=<dir>`, a directory of OCI layout archives. A missing
+archive is `BLOCKED`, never a pass. For each image it runs `verify.sh` inside a
+container without network and then checks the exported bytes:
+
+- the agent image runs as `awman` in `/home/awman`, with no `sudo`, no password
+  and only the expected setuid programs;
+- every tool of the base works, the agent prints its version, and the licence
+  notices are present;
+- with network, `npm`, `pip`, `uv` and `rustup` install without root;
+- the labels, platform, layer format and size limit are right, no proxy or CA
+  setting and no credential is in the configuration or layers, and awman's own
+  archive import accepts the image.
+
+These images never run an agent session or hold a credential. The registry side
+(push by digest, tag rules, nightly decision, clean-up plan) is covered with fakes
+in `unit-xtask`, and `boundary-templates` builds the base template. Pulling a
+published image from `ghcr.io` with `awman ready` is not covered by any suite.
 
 ### Broad native diagnostic
 

@@ -143,6 +143,132 @@ awman ready --build --no-cache   # rebuild from scratch
 
 ---
 
+## Default agent images
+
+With each release from v0.16.0, awman publishes ready images on `ghcr.io`, so that you can start an agent without writing or building a recipe first. [Getting started](00-getting-started.md#start-from-a-ready-image) shows the shortest way to use one. A project with its own `Dockerfile.dev` and `.awman/Dockerfile.<agent>` works as before, and awman never switches a project to a default image by itself: you choose it in the project's setup.
+
+| Image | Contains |
+|---|---|
+| `ghcr.io/prettysmartdev/awman-base` | [The default base](#what-the-default-base-holds) |
+| `ghcr.io/prettysmartdev/awman-codex` | Codex on that base |
+| `ghcr.io/prettysmartdev/awman-opencode` | OpenCode 1.x on that base |
+| `ghcr.io/prettysmartdev/awman-opencode-v2` | OpenCode 2.x on that base |
+
+Every reference covers `linux/amd64` and `linux/arm64`; the runtime picks the platform of its host. The packages are public, so no registry login is needed. An agent image is installed by the same `Dockerfile.<agent>` template that awman builds locally, and is a download of a few hundred megabytes.
+
+### Tags and labels
+
+| Tag | Moves | Meaning |
+|---|---|---|
+| `vX.Y.Z` | never | Built from the source of awman `vX.Y.Z` and published with that release |
+| `nightly` | yes | The newest nightly build that passed its tests |
+| `nightly-YYYYMMDD` | no | The build of that day, removed after 30 days |
+
+There is no `latest` tag. A night in which nothing changed publishes nothing, so not every day has a dated tag. If an image fails its tests one night, its `nightly` stays on the last good build. The nightly Codex image has the newest Codex version; OpenCode follows the version pinned in awman's templates.
+
+Labels say what is inside an image:
+
+| Label | Value |
+|---|---|
+| `awman.agent`, `awman.agent.cli.version` | The agent and the version it printed inside the finished image (agent images only) |
+| `org.opencontainers.image.version` | `vX.Y.Z` or `nightly-YYYYMMDD` |
+| `org.opencontainers.image.revision` | The awman commit it was built from |
+| `org.opencontainers.image.created` | The build date |
+| `org.opencontainers.image.base.digest` | The Debian image underneath |
+
+```sh
+docker buildx imagetools inspect ghcr.io/prettysmartdev/awman-codex:v0.16.0 --format '{{json .Image}}'
+```
+
+### Pinning by digest
+
+Prefer a digest to a tag. A digest names one exact image, so a teammate, a CI run and a rebuild next month all get the same one, and nobody can change it afterwards. Read it once and put it in your project's setup:
+
+```sh
+docker buildx imagetools inspect ghcr.io/prettysmartdev/awman-codex:v0.16.0   # the "Digest:" line
+skopeo inspect docker://ghcr.io/prettysmartdev/awman-codex:v0.16.0 --format '{{.Digest}}'
+```
+
+Use the digest of the image as a whole, not one of the per-platform digests listed below it; it works on both platforms. To upgrade, read the digest of the newer release and replace the old one, then run `awman ready --build`. You can [verify where an image came from](04-security-and-isolation.md#verifying-a-default-image) before you pin it.
+
+If you want the newest agent version and accept that the image changes under you, use the `nightly` tag. awman keeps the copy it already has until you ask for a new one: on `builtin`, run `awman ready --build`; on Docker, run `docker pull` for the reference and then `awman ready --build`. Don't pin a `nightly-YYYYMMDD` image for long, by tag or by digest: it is removed after 30 days.
+
+### Using a default image
+
+- **Builtin** pulls it from the registry; see [Pulling a default agent image](#pulling-a-default-agent-image).
+- **Docker and Apple Containers** build from two one-line Dockerfiles; see [Getting started](00-getting-started.md#on-docker-or-apple-containers).
+
+### What the default base holds
+
+Debian 12 (bookworm) with:
+
+| Group | Tools |
+|---|---|
+| Source control | `git`, `git-lfs`, `gh`, `ssh` |
+| Build | `gcc`, `g++` and `make` (`build-essential`), `cmake`, `pkg-config` |
+| Languages | `python3` (also as `python`) with `pip` and `venv`, Node.js 24 LTS with `npm`, `uv` |
+| Search and text | `rg` (ripgrep), `fd`, `jq`, `yq`, `less`, `patch`, `diff` |
+| Network and archives | `curl`, `wget`, CA certificates, `unzip`, `zip`, `xz`, `zstd`, `tar` |
+| Other | `ps` (procps), `file`, `tree`, `sqlite3`, a UTF-8 locale |
+
+Rust, Go, Java and Docker are not included. The published agent images also have what the agent's own template installs.
+
+### Installing more without root
+
+The agent runs as the user `awman`, without root and without `sudo`, so `apt-get install` does not work in a session. These installers write to its home folder and do work:
+
+| To install | Run | Lands in |
+|---|---|---|
+| A Node.js tool | `npm install -g <package>` | `~/.local` |
+| A Python package | `pip install <package>` | `~/.local` |
+| A Python tool, or another Python version | `uv tool install <package>`, `uv python install <version>` | `~/.local` |
+| Rust | `curl -fsSL https://sh.rustup.rs \| sh -s -- -y` | `~/.cargo` |
+
+`~/.local/bin` and `~/.cargo/bin` are already on the `PATH`. What an agent installs this way is gone when its container ends.
+
+### Moving to your own image
+
+Make your own image when:
+
+- the project needs a toolchain that the base lacks, such as Rust, Go or Java, or system packages from `apt`;
+- you want exact versions of your tools;
+- the agent installs the same things in every session.
+
+You can keep the default base and add to it. In `Dockerfile.dev`:
+
+```dockerfile
+FROM ghcr.io/prettysmartdev/awman-base@sha256:<digest>
+USER root
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends <packages> \
+    && rm -rf /var/lib/apt/lists/*
+```
+
+Install Node.js tools for the image with `npm install -g --prefix=/usr/local <package>`; without the prefix they land in the agent's home folder. Commands in this file run as root during the build, while the agent still runs as `awman`.
+
+Use awman's normal agent recipe on top of it. If you had replaced `.awman/Dockerfile.<agent>` with a single `FROM` line, delete that file, and awman writes the normal one again. Then build both images:
+
+```sh
+awman ready --build
+```
+
+On the builtin runtime, also remove the image's entry from `runtime.builtin.images` and [choose a source for the image you build](#getting-an-agent-image).
+
+### Agents without a default image
+
+An agent is published only when its licence terms clearly let awman redistribute it. For the others, awman builds the image on your machine, as it always has:
+
+| Agent | Why there is no default image |
+|---|---|
+| `claude` | Its terms allow preinstalling under a commercial agreement, which the awman maintainers have not entered into yet |
+| `copilot` | Its licence allows redistribution only as part of a larger application or service, and an image made for this one agent does not clearly qualify |
+| `cline` | Its npm package installs dependencies whose licence forbids passing them on |
+| `cursor`, `antigravity` | Their terms grant no right to redistribute the CLI |
+
+[Custom agents](15-custom-agents.md#building-on-the-default-base) are built locally too. All of these can use `awman-base` as their project image.
+
+---
+
 ## Builtin microVM (experimental)
 
 `builtin` runs each agent session in a Linux microVM whose VM code, kernel, and guest agent are **embedded in the awman executable** (it is powered by Microsandbox). Each VM starts another process of that same executable. There is no separate runtime to install, and no Docker, `container` or `sbx` is needed to *run* agents.
@@ -247,7 +373,7 @@ An unsigned build fails to start agents with `embedded worker startup failed; ve
 
 ### Getting an agent image
 
-Docker and Apple Containers build `awman-<project>:latest` and `awman-<project>-<agent>:latest` from `Dockerfile.dev` and `.awman/Dockerfile.<agent>`. By default the builtin runtime **imports** finished images from a source you choose; you can opt into source-matched local builds with `runtime.builtin.builder.enabled` (see [Building from a local image source](#building-from-a-local-image-source)). Without that setting, build the images yourself and tell awman where to import them from.
+Docker and Apple Containers build `awman-<project>:latest` and `awman-<project>-<agent>:latest` from `Dockerfile.dev` and `.awman/Dockerfile.<agent>`. By default the builtin runtime **imports** finished images from a source you choose; you can opt into source-matched local builds with `runtime.builtin.builder.enabled` (see [Building from a local image source](#building-from-a-local-image-source)). Without that setting, pull a [default agent image](#pulling-a-default-agent-image), or build the images yourself and tell awman where to import them from.
 
 **On a Mac, the simplest route is Apple Containers.** If you already use the `apple` runtime, the images are already in its store: set `"imageSource": {"type": "apple-local"}` and run `awman ready` (see [Apple Containers store](#apple-containers-store)). Otherwise build them with `container build` (same arguments as `docker build` below) and use the same source. Docker, a registry, or an archive file work too:
 
@@ -342,7 +468,29 @@ With `{ "type": "apple-local" }`, `awman ready` asks the Apple Containers servic
 }
 ```
 
-**Registry settings.** `runtime.builtin.registries` is keyed by `host[:port]`:
+#### Pulling a default agent image
+
+awman's [default agent images](#default-agent-images) are ordinary registry sources. Give each agent its own entry in `runtime.builtin.images`, with the digest you want:
+
+```json
+{
+  "runtime": { "builtin": {
+      "images": {
+        "awman-myproject-codex:latest": {
+          "type": "registry",
+          "registry": "ghcr.io",
+          "reference": "prettysmartdev/awman-codex@sha256:<digest>"
+        }
+      }
+  } }
+}
+```
+
+Run `awman ready` to pull it. No `registries` entry or login is needed. awman picks the host's platform from the image, refuses content that does not match the pinned digest, and applies the same [checks and limits](#building-from-a-local-image-source) as to any other import. Use `images` rather than `imageSource`: a fixed `reference` names one agent's image and is wrong for every other agent. If `runtime.builtin.network` restricts your sessions, that has no effect on this pull, which awman does on the host.
+
+#### Registry settings
+
+`runtime.builtin.registries` is keyed by `host[:port]`:
 
 ```json
 {
@@ -738,7 +886,9 @@ You can skip this section if you only use awman. It applies to maintainers
 publishing a release with `make release`, which tests the exact release binaries
 on real hosts before anything is published. A release has four shipping assets
 and four required native checks. A missing, blocked or failed one stops the
-release, and no other runtime is substituted:
+release, and no other runtime is substituted. It also builds, tests and tags the
+[default agent images](#default-agent-images) on GitHub; a missing or failed
+image stops the release in the same way. The native checks are:
 
 | Check | Host | What it covers |
 |---|---|---|
@@ -839,6 +989,8 @@ again.
 | `network` during an upload | Check your connection and run the same command |
 | `upload-conflict` | Inspect the draft release. An existing file that does not match is never replaced for you |
 | `seal-mismatch` | The sealed release was changed on GitHub. Do not publish it; choose a new version |
+| `image-package-unavailable` | An image package on `ghcr.io` is missing or private. The command lists each one with its settings page: make it public there |
+| `image-tag-failed` | Some image version tags could not be written or read. Inspect the named run; the same command writes only the missing ones |
 
 `FAILED` is different: a check ran and found a defect, including a test object
 that could not be removed. Rerunning does not clear it. Inspect the evidence the
