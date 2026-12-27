@@ -692,6 +692,7 @@ pub(super) async fn reconcile_inner(
     // Set once a lookup has seen this execution's container.
     let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saw = seen.clone();
+    let launch_cli = runtime.launch_cli();
     let look = move || -> Result<bool, EngineError> {
         if runtime.runtime_name() != owner_probe.runtime {
             return Err(EngineError::Config(
@@ -844,7 +845,13 @@ pub(super) async fn reconcile_inner(
         Ok(true)
     };
     let client = (owner.launch_attempted && mode != ReconcileMode::VerifyOnly)
-        .then(|| LaunchClient::of(owner.resource_name.as_str()));
+        .then(|| {
+            let client = LaunchClient::of(owner.resource_name.as_str());
+            match launch_cli {
+                Some(cli) => client.run_by(cli),
+                None => client,
+            }
+        });
     let operation = tokio::task::spawn_blocking(move || match client {
         Some(client) => profile_recovery::confirm_gone(deadline, |by| client.end(by), look),
         None => look(),
