@@ -1301,10 +1301,10 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
     pub async fn run_until(self, stop: tokio_util::sync::CancellationToken) {
         for session in self.sessions.list().await {
             if let Err(error) =
-                crate::command::commands::launch_policy::settings_profile::reconcile_repository(
-                    &session,
-                    self.engines.runtime.clone(),
+                crate::command::commands::launch_policy::profile_recovery::ProfileRecovery::new(
+                    &self.engines,
                 )
+                .reconcile_repository(&session)
                 .await
             {
                 tracing::warn!(%error,"profile startup reconciliation remains pending");
@@ -2307,10 +2307,10 @@ impl<F: ApiCommandFrontendFactory> QueueWorker<F> {
         if let Some(session) = self.sessions.get_by_key(session_id) {
             let snapshot = session.read().await.clone();
             if let Err(error) =
-                crate::command::commands::launch_policy::settings_profile::reconcile_repository(
-                    &snapshot,
-                    self.engines.runtime.clone(),
+                crate::command::commands::launch_policy::profile_recovery::ProfileRecovery::new(
+                    &self.engines,
                 )
+                .reconcile_repository(&snapshot)
                 .await
             {
                 tracing::warn!(%error,"profile completion reconciliation remains pending");

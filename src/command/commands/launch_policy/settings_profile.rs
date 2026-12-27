@@ -1,5 +1,6 @@
 //! Profile admission and closure policy. The OS lease spans a complete run;
 //! durable ownership fences a surviving guest after an awman crash.
+use super::profile_recovery::{self, ProfileRecovery, RunHistory};
 use crate::command::error::CommandError;
 use crate::data::fs::agent_profiles::*;
 use crate::data::fs::DataPaths;
@@ -8,7 +9,9 @@ use crate::data::session::{AgentName, Session};
 use crate::data::settings_profile::{NativeSessionId, ProfileState, SettingsProfileName};
 use crate::engine::agent::profile_state::{ProfileRunState, ProfileStateSpec};
 use crate::engine::agent::{AgentDefinition, AgentRunOptions};
-use crate::engine::agent_runtime::{AgentRuntimeEngine, StopOutcome, StopRequest};
+use crate::engine::agent_runtime::{
+    launch_client::LaunchClient, AgentRuntimeEngine, StopOutcome, StopRequest,
+};
 use crate::engine::error::EngineError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -167,6 +170,8 @@ pub struct ProfileSession {
     manifest: ProfileManifest,
     spec: ProfileStateSpec,
     redaction: Option<crate::engine::auth::redaction::RedactionSet>,
+    caller: crate::engine::auth::redaction::RedactionSet,
+    redaction_key: crate::data::fs::redaction_key::RedactionKeyFile,
 }
 impl ProfileSession {
     pub(crate) fn on_cleanup(
@@ -182,13 +187,41 @@ impl ProfileSession {
         &mut self,
         redaction: crate::engine::auth::redaction::RedactionSet,
     ) -> Result<(), CommandError> {
+        self.bind_run_redaction(redaction, &Default::default())
+    }
+    /// [`Self::bind_redaction`], and keep the set provable after a crash:
+    /// `caller` holds the values in it that only came with the command.
+    pub fn bind_run_redaction(
+        &mut self,
+        redaction: crate::engine::auth::redaction::RedactionSet,
+        caller: &crate::engine::auth::redaction::RedactionSet,
+    ) -> Result<(), CommandError> {
         self.manifest
             .owner
             .as_mut()
             .ok_or_else(|| CommandError::SettingsProfileBusy("profile has no owner".into()))?
             .redaction_required = true;
         self.lease.write_manifest(&self.manifest)?;
+        profile_recovery::record_redaction(
+            &self.lease,
+            &self.redaction_key,
+            self.execution_id(),
+            &redaction,
+            caller,
+        )?;
         self.redaction = Some(redaction);
+        self.caller = caller.clone();
+        Ok(())
+    }
+    /// Record that the runtime is asked for this execution's container now:
+    /// from here on one can exist, or still come to exist.
+    pub fn launch_attempted(&mut self) -> Result<(), CommandError> {
+        self.manifest
+            .owner
+            .as_mut()
+            .expect("active profile owner")
+            .launch_attempted = true;
+        self.lease.write_manifest(&self.manifest)?;
         Ok(())
     }
     pub fn execution_id(&self) -> &ExecutionId {
@@ -312,11 +345,13 @@ impl ProfileSession {
             runtime,
             Some(self.spec.clone()),
             turn,
-            self.redaction,
+            RunHistory::Live(self.redaction),
         )
         .await
     }
 }
+/// Enter without access to any credential; a launch uses
+/// [`ProfileRecovery::enter`].
 pub async fn enter(
     session: &Session,
     agent: &AgentName,
@@ -325,17 +360,9 @@ pub async fn enter(
     def: &AgentDefinition,
     runtime: Arc<dyn AgentRuntimeEngine>,
 ) -> Result<Option<ProfileSession>, CommandError> {
-    if request.name.is_some() {
-        reconcile_repository(session, runtime.clone()).await?;
-    }
-    let session = session.clone();
-    let agent = agent.clone();
-    let request = request.clone();
-    let run = run.clone();
-    let def = def.clone();
-    tokio::task::spawn_blocking(move || enter_sync(&session, &agent, &request, &run, &def, runtime))
+    ProfileRecovery::without_credentials(runtime)
+        .enter(session, agent, request, run, def)
         .await
-        .map_err(|e| CommandError::Other(format!("profile admission worker failed: {e}")))?
 }
 /// The side-effect-free refusals of [`enter`]: the agent declares a profile
 /// state layout and a requested native session
@@ -457,11 +484,15 @@ pub fn enter_sync(
         if manifest.state == ProfileState::Active {
             mark_closing(&lease, &mut manifest, CleanupReason::OwnerLost, None)?;
         }
-        return Err(CommandError::SettingsProfileBusy(
-            "previous execution cleanup is unconfirmed".into(),
-        ));
+        let detail = manifest.cleanup.as_ref().and_then(|c| c.last_error.clone());
+        return Err(CommandError::SettingsProfileBusy(format!(
+            "previous execution cleanup is unconfirmed{}",
+            detail.map(|d| format!(" ({d})")).unwrap_or_default()
+        )));
     }
+    lease.sweep_runs(&manifest)?;
     if let Some(id) = &request.agent_session {
+        profile_recovery::check_resumable(&manifest, id)?;
         if let Some(reason) = &manifest.history_unavailable {
             return Err(unsupported(agent, reason));
         }
@@ -487,12 +518,15 @@ pub fn enter_sync(
         }
     }
     let timeouts = session.effective_config().automation_timeouts()?;
+    let runtime_endpoint = profile_recovery::current_endpoint(runtime.as_ref())?;
     let id = ExecutionId::new();
     manifest.state = ProfileState::Active;
     manifest.owner = Some(ProfileOwner {
         run_initialized: false,
         native_identity_rejected: false,
         stop_unconfirmed: false,
+        launch_attempted: false,
+        runtime_endpoint,
         redaction_required: false,
         execution_id: id.clone(),
         session_id: session.id().to_string(),
@@ -539,6 +573,8 @@ pub fn enter_sync(
         manifest,
         spec: spec.clone(),
         redaction: None,
+        caller: Default::default(),
+        redaction_key: profile_recovery::redaction_key(session)?,
         completion: std::sync::Mutex::new(None),
     }))
 }
@@ -553,6 +589,9 @@ fn unsupported(agent: &AgentName, reason: &str) -> CommandError {
 pub enum ReconcileMode {
     VerifyOnly,
     StopOwned,
+    /// The run was lost. Whatever its launch left is stopped and removed; a
+    /// run that never got to its launch is only verified.
+    RecoverLost,
 }
 fn mark_closing(
     lease: &ProfileLease,
@@ -577,13 +616,16 @@ fn mark_closing(
     lease.write_manifest(m)?;
     Ok(())
 }
-fn inactive(m: &mut ProfileManifest) {
+pub(super) fn inactive(m: &mut ProfileManifest) {
     m.state = ProfileState::Inactive;
     m.owner = None;
     m.cleanup = None;
 }
 /// Reconciliation is bounded by the saved cancellation budget. A timed-out
 /// runtime operation may still finish, but durable closing state fences entry.
+///
+/// The run is taken for lost and its credentials cannot be resolved here: see
+/// [`ProfileRecovery`] for the recovery that can.
 pub async fn reconcile(
     lease: &ProfileLease,
     m: ProfileManifest,
@@ -592,7 +634,8 @@ pub async fn reconcile(
     spec: &ProfileStateSpec,
     turn: TurnStateAtExit,
 ) -> Result<ProfileManifest, CommandError> {
-    reconcile_inner(lease, m, mode, runtime, Some(spec.clone()), turn, None).await
+    let history = RunHistory::Recovered(None);
+    reconcile_inner(lease, m, mode, runtime, Some(spec.clone()), turn, history).await
 }
 
 /// Close an owned run when its provider definition has been removed or made
@@ -605,26 +648,20 @@ pub async fn reconcile_retaining_previous(
     mode: ReconcileMode,
     runtime: Arc<dyn AgentRuntimeEngine>,
 ) -> Result<ProfileManifest, CommandError> {
-    reconcile_inner(
-        lease,
-        m,
-        mode,
-        runtime,
-        None,
-        TurnStateAtExit::Unknown,
-        None,
-    )
-    .await
+    let turn = TurnStateAtExit::Unknown;
+    let history = RunHistory::Recovered(None);
+    reconcile_inner(lease, m, mode, runtime, None, turn, history).await
 }
 
-async fn reconcile_inner(
+/// `history` is a lost run's unless the caller still holds its redaction set.
+pub(super) async fn reconcile_inner(
     lease: &ProfileLease,
     mut m: ProfileManifest,
     mode: ReconcileMode,
     runtime: Arc<dyn AgentRuntimeEngine>,
     spec: Option<ProfileStateSpec>,
     turn: TurnStateAtExit,
-    redaction: Option<crate::engine::auth::redaction::RedactionSet>,
+    history: RunHistory,
 ) -> Result<ProfileManifest, CommandError> {
     if m.state.admits_writer() {
         return Ok(m);
@@ -640,6 +677,8 @@ async fn reconcile_inner(
         .to_duration();
     let deadline = Instant::now() + budget;
     let owner_probe = owner.clone();
+    // Whatever a lost launch left has to go before its absence proves anything.
+    let lost_launch = mode == ReconcileMode::RecoverLost && owner.launch_attempted;
     // Set once a lookup has seen this execution's container.
     let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saw = seen.clone();
@@ -650,6 +689,18 @@ async fn reconcile_inner(
             ));
         }
         runtime.availability()?;
+        profile_recovery::verify_endpoint(runtime.as_ref(), &owner_probe)?;
+        if owner_probe.launch_attempted && mode != ReconcileMode::VerifyOnly {
+            LaunchClient::of(owner_probe.resource_name.as_str()).end(deadline)?;
+        }
+        if lost_launch {
+            return profile_recovery::remove_lost_container(
+                runtime.as_ref(),
+                &owner_probe,
+                deadline,
+                || saw.store(true, std::sync::atomic::Ordering::SeqCst),
+            );
+        }
         let running = runtime.list_running_all()?;
         let stopped = runtime.list_stopped()?;
         let resources = running.iter().chain(stopped.iter()).collect::<Vec<_>>();
@@ -682,7 +733,7 @@ async fn reconcile_inner(
         if let Some(handle) = found {
             let mut stop_error = None;
             if running.iter().any(|h| h.id == handle.id) {
-                if mode == ReconcileMode::VerifyOnly {
+                if mode != ReconcileMode::StopOwned {
                     return Ok(false);
                 }
                 stop_error = runtime
@@ -822,7 +873,8 @@ async fn reconcile_inner(
         return Ok(m);
     }
     let stop_unconfirmed = m.owner.as_ref().is_some_and(|owner| owner.stop_unconfirmed);
-    if mode == ReconcileMode::VerifyOnly && owner.native_identity_rejected && stop_unconfirmed {
+    let only_looked = mode != ReconcileMode::StopOwned && !lost_launch;
+    if only_looked && owner.native_identity_rejected && stop_unconfirmed {
         // Finding no container proves nothing here: the client that creates it
         // outlived the cancellation, and no lookup has seen the container yet.
         // Only an explicit close releases this.
@@ -871,8 +923,23 @@ async fn reconcile_inner(
         lease.write_manifest(&m)?;
         return Ok(m);
     }
-    let output_incomplete =
-        owner.redaction_required && redaction.as_ref().is_none_or(|r| r.is_retired());
+    let (redaction, output_incomplete) = match (history, &spec) {
+        (RunHistory::Live(redaction), _) => {
+            let incomplete =
+                owner.redaction_required && redaction.as_ref().is_none_or(|r| r.is_retired());
+            (redaction, incomplete)
+        }
+        (RunHistory::Recovered(_), None) => (None, false),
+        (RunHistory::Recovered(lost), Some(spec)) => {
+            let may_wait = mode != ReconcileMode::StopOwned;
+            let lost = lost.as_deref();
+            match profile_recovery::settle(lost, lease, &mut m, &owner, spec, may_wait).await? {
+                // A lost run is only ever exported through its proven set.
+                Some(proven) => (Some(proven), false),
+                None => return Ok(m),
+            }
+        }
+    };
     let spec = spec.filter(|_| !output_incomplete);
     let Some(spec) = spec else {
         lease.remove_run_dir(&owner.execution_id)?;
@@ -975,8 +1042,10 @@ async fn reconcile_inner(
         }
         Err(e) => {
             let io = snapshot_io(&e);
-            if mode == ReconcileMode::StopOwned {
+            let hopeless = mode == ReconcileMode::RecoverLost && !io;
+            if mode == ReconcileMode::StopOwned || hopeless {
                 // Explicit close acknowledges discarding an unpublishable run.
+                // A lost run's tree can never change into a publishable one.
                 lease.remove_run_dir(&owner.execution_id)?;
                 m.last_publication = Some(ProfilePublication {
                     generation: m.current_generation,
@@ -1005,57 +1074,14 @@ async fn reconcile_inner(
     Ok(m)
 }
 
-/// Existing daemon lifecycle hooks call this bounded owner-local pass. No
-/// process is stopped by automatic reconciliation.
+/// [`ProfileRecovery::reconcile_repository`] without access to any credential.
 pub async fn reconcile_repository(
     session: &Session,
     runtime: Arc<dyn AgentRuntimeEngine>,
 ) -> Result<(), CommandError> {
-    let repo = ProfileRepoBinding::from_session(session)?;
-    let paths = DataPaths::from_env(session.env())?;
-    for row in list_profiles(&paths, &repo, None)? {
-        if row.state.admits_writer() {
-            continue;
-        }
-        let agent = AgentName::new(&row.agent)?;
-        let name = SettingsProfileName::parse(&row.name)
-            .map_err(|e| CommandError::Other(e.to_string()))?;
-        let layout = ProfileLayout::new(&paths, &repo, &agent, &name);
-        let reconciled = (|| -> Result<Option<(ProfileLease, ProfileManifest)>, CommandError> {
-            let Some(lease) = layout.try_lock(Duration::ZERO)? else {
-                return Ok(None);
-            };
-            Ok(lease.read_manifest()?.map(|m| (lease, m)))
-        })();
-        match reconciled {
-            Ok(Some((lease, m))) => {
-                if let Ok(def) =
-                    crate::engine::agent::AgentRegistry::resolve_for_session(session, &agent)
-                {
-                    if let Some(spec) = &def.profile_state {
-                        let recorded = recorded_runtime(session, &m, runtime.clone());
-                        if let Err(error) = reconcile(
-                            &lease,
-                            m,
-                            ReconcileMode::VerifyOnly,
-                            recorded,
-                            spec,
-                            TurnStateAtExit::Unknown,
-                        )
-                        .await
-                        {
-                            tracing::warn!(profile=%row.name, %error, "profile reconciliation failed; continuing with other profiles");
-                        }
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(profile=%row.name, %error, "profile reconciliation failed; continuing with other profiles")
-            }
-        }
-    }
-    Ok(())
+    ProfileRecovery::without_credentials(runtime)
+        .reconcile_repository(session)
+        .await
 }
 
 fn snapshot_io(error: &EngineError) -> bool {
@@ -1176,7 +1202,7 @@ impl ProfileSession {
             runtime,
             Some(self.spec.clone()),
             turn,
-            self.redaction.clone(),
+            RunHistory::Live(self.redaction.clone()),
         )
         .await?;
         self.manifest = published;
@@ -1235,6 +1261,7 @@ impl ProfileSession {
         owner.base_generation = proof.generation;
         owner.run_initialized = false;
         owner.native_identity_rejected = false;
+        owner.launch_attempted = false;
         owner.started_at = now();
         owner.resource_name = format!("awman-profile-{}", new_id.as_str());
         owner.resource_label = format!("{EXECUTION_LABEL}={}", new_id.as_str());
@@ -1249,6 +1276,11 @@ impl ProfileSession {
         self.lease.write_manifest(&self.manifest)?;
         let result = (|| {
             let dir = self.lease.create_run_dir(&new_id)?;
+            if let Some(set) = &self.redaction {
+                let (lease, key) = (&self.lease, &self.redaction_key);
+                profile_recovery::record_redaction(lease, key, &new_id, set, &self.caller)
+                    .map_err(|e| EngineError::Other(e.to_string()))?;
+            }
             self.spec
                 .import(&self.lease.generation_tree(proof.generation), &dir)
         })();

@@ -928,10 +928,10 @@ impl ExecWorkflowCommand {
             // Recover profiles a crashed earlier run left claimed before any step
             // enters one, exactly as chat and exec prompt do on entry.
             if profile_owner && uses_profiles {
-                crate::command::commands::launch_policy::settings_profile::reconcile_repository(
-                    &session,
-                    engines.runtime.clone(),
+                crate::command::commands::launch_policy::profile_recovery::ProfileRecovery::new(
+                    engines,
                 )
+                .reconcile_repository(&session)
                 .await?;
             }
 
@@ -1098,10 +1098,10 @@ impl ExecWorkflowCommand {
             };
             if profile_owner {
                 if let Err(error) =
-                    crate::command::commands::launch_policy::settings_profile::reconcile_repository(
-                        &session,
-                        engines.runtime.clone(),
+                    crate::command::commands::launch_policy::profile_recovery::ProfileRecovery::new(
+                        engines,
                     )
+                    .reconcile_repository(&session)
                     .await
                 {
                     tracing::warn!(%error,"workflow profile cleanup remains pending");

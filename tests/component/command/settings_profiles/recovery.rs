@@ -1,0 +1,714 @@
+//! What becomes of a settings profile whose awman process was lost: its
+//! history is published through a proven redaction set, waits for the
+//! command's secrets, or is refused with `credentials_changed`.
+#![cfg(unix)] // settings profiles are unix-only
+use super::{layout, request, run, session, start, transcript, Runtime};
+use crate::support::no_secrets;
+use awman::{
+    command::{
+        commands::launch_policy::{
+            profile_recovery::{
+                ProfileRecovery, ProfileRecoveryOutcome as Outcome, RunCredentials,
+            },
+            settings_profile::{ProfileRequest, ProfileSession},
+        },
+        error::CommandError,
+    },
+    data::{
+        fs::{agent_profiles::*, DataPaths},
+        ids::ExecutionId,
+        session::{AgentHandle, AgentName, Session},
+        settings_profile::{NativeSessionId, ProfileState},
+    },
+    engine::{
+        agent::{first_party::first_party, first_party::FIRST_PARTY_AGENTS, AgentRunOptions},
+        auth::{credential::SecretString, redaction::RedactionSet},
+    },
+};
+use awman_test_support::TestSandbox;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+const EARLIER: &str = "11111111-1111-4111-8111-111111111111";
+const LOST: &str = "22222222-2222-4222-8222-222222222222";
+const OTHER: &str = "33333333-3333-4333-8333-333333333333";
+/// Characters that every encoding changes.
+const HOST: &str = "host/s3cret+\"one\" ü=";
+const ADDED: &str = "rotated/s3cret+\"two\"=";
+const SENT: &str = "sent/s3cret+\"three\"=";
+
+/// The credentials that this machine and the current command can offer.
+#[derive(Default)]
+struct Offered {
+    host: Mutex<Vec<&'static str>>,
+    sent: Mutex<Vec<&'static str>>,
+}
+fn set_of(values: &[&str]) -> RedactionSet {
+    let set = RedactionSet::new();
+    for value in values {
+        set.add(SecretString::new(*value));
+    }
+    set
+}
+impl RunCredentials for Offered {
+    fn host(&self, _: &Session, _: &AgentName) -> RedactionSet {
+        set_of(&self.host.lock().unwrap())
+    }
+    fn caller(&self, _: &Session) -> RedactionSet {
+        set_of(&self.sent.lock().unwrap())
+    }
+}
+
+struct World {
+    s: TestSandbox,
+    session: Session,
+    runtime: Arc<Runtime>,
+    offered: Arc<Offered>,
+    clock: Arc<Mutex<chrono::DateTime<chrono::Utc>>>,
+}
+impl World {
+    /// A profile `review` with one complete, earlier conversation.
+    async fn new() -> Self {
+        Self::within(TestSandbox::new()).await
+    }
+    async fn within(s: TestSandbox) -> Self {
+        let session = session(&s);
+        let runtime = Runtime::new();
+        let p = start(&session, "review", runtime.clone()).await;
+        transcript(&p, EARLIER);
+        p.leave(runtime.clone(), TurnStateAtExit::Complete)
+            .await
+            .unwrap();
+        Self {
+            s,
+            session,
+            runtime,
+            offered: Default::default(),
+            clock: Arc::new(Mutex::new(chrono::Utc::now())),
+        }
+    }
+    fn offer(&self, host: &[&'static str], sent: &[&'static str]) {
+        *self.offered.host.lock().unwrap() = host.to_vec();
+        *self.offered.sent.lock().unwrap() = sent.to_vec();
+    }
+    fn recovery(&self) -> ProfileRecovery {
+        let clock = self.clock.clone();
+        ProfileRecovery::with(self.runtime.clone(), self.offered.clone())
+            .with_clock(move || *clock.lock().unwrap())
+    }
+    /// A run that was given `values`, of which `sent` came with the command,
+    /// wrote them all into its conversation, and was then lost.
+    async fn crash(&self, values: &[&str], sent: &[&str], seen: bool) -> ExecutionId {
+        let mut p = start(&self.session, "review", self.runtime.clone()).await;
+        self.write_history(&p, values);
+        p.bind_run_redaction(set_of(values), &set_of(sent)).unwrap();
+        p.launch_attempted().unwrap();
+        if seen {
+            p.observe_native_session(NativeSessionId::parse(LOST).unwrap())
+                .unwrap();
+        }
+        p.execution_id().clone()
+    }
+    fn write_history(&self, p: &ProfileSession, values: &[&str]) {
+        transcript(p, LOST);
+        let file = p
+            .run_state()
+            .run_dir
+            .join(format!(".claude/projects/workspace-tokenizer/{LOST}.jsonl"));
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        for value in values {
+            let line = serde_json::json!({"sessionId": LOST, "type": "user", "text": value});
+            text.push_str(&format!("{line}\n"));
+        }
+        std::fs::write(file, text).unwrap();
+    }
+    async fn recover(&self, id: &ExecutionId) -> Outcome {
+        self.recovery()
+            .recover_lost_run(&self.session, id)
+            .await
+            .unwrap()
+    }
+    async fn enter(
+        &self,
+        request: &ProfileRequest,
+        run: &AgentRunOptions,
+    ) -> Result<ProfileSession, CommandError> {
+        let agent = AgentName::new("claude").unwrap();
+        let definition = first_party("claude").unwrap();
+        self.recovery()
+            .enter(&self.session, &agent, request, run, &definition)
+            .await
+            .map(Option::unwrap)
+    }
+    /// Resume `id` and leave again, with a new line in its conversation.
+    async fn resume(&self, id: &str) -> Result<(), CommandError> {
+        let p = self.enter(&request("review", Some(id)), &run()).await?;
+        p.leave(self.runtime.clone(), TurnStateAtExit::Complete)
+            .await?;
+        Ok(())
+    }
+    fn manifest(&self) -> ProfileManifest {
+        self.lease().read_manifest().unwrap().unwrap()
+    }
+    fn lease(&self) -> ProfileLease {
+        layout(&self.session, "review")
+            .try_lock(Duration::ZERO)
+            .unwrap()
+            .unwrap()
+    }
+    fn data(&self) -> PathBuf {
+        DataPaths::from_env(self.session.env())
+            .unwrap()
+            .root()
+            .to_path_buf()
+    }
+    fn key_file(&self) -> PathBuf {
+        awman::data::fs::redaction_key::RedactionKeyFile::new(
+            DataPaths::from_env(self.session.env()).unwrap().daemon(),
+        )
+        .path()
+    }
+    /// The lost conversation as it is published now.
+    fn published(&self) -> String {
+        let lease = self.lease();
+        let generation = lease.read_manifest().unwrap().unwrap().current_generation;
+        let file = format!(".claude/projects/workspace-tokenizer/{LOST}.jsonl");
+        std::fs::read_to_string(lease.generation_tree(generation).join(file)).unwrap()
+    }
+    fn assert_no_secret_on_disk(&self) {
+        no_secrets::assert_absent(&self.s.awman_home(), &[HOST, ADDED, SENT]);
+        no_secrets::assert_absent(&self.data(), &[HOST, ADDED, SENT]);
+    }
+    /// The run is refused for good, and only it.
+    async fn assert_refused(&self) {
+        let m = self.manifest();
+        assert_eq!(m.state, ProfileState::Inactive);
+        assert_eq!(m.history_unavailable, None);
+        assert!(m.pending.is_empty());
+        let publication = m.last_publication.unwrap();
+        assert!(matches!(
+            publication.status,
+            PublicationStatus::RetainedPrevious
+        ));
+        assert_eq!(publication.reason.as_deref(), Some("credentials_changed"));
+        self.assert_no_secret_on_disk();
+        assert_credentials_changed(self.resume(LOST).await);
+        self.resume(EARLIER).await.unwrap();
+        // Also after a later publication and with the right values.
+        self.offer(&[HOST, ADDED], &[SENT]);
+        assert_credentials_changed(self.resume(LOST).await);
+    }
+}
+fn assert_credentials_changed(result: Result<(), CommandError>) {
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), "credentials_changed", "{error}");
+}
+fn discarded() -> Outcome {
+    Outcome::Discarded {
+        reason: "credentials_changed".into(),
+    }
+}
+
+#[tokio::test]
+async fn a_lost_run_is_published_redacted_and_its_conversation_can_be_resumed() {
+    let world = World::new().await;
+    let id = world.crash(&[HOST, ADDED], &[], true).await;
+    world.offer(&[ADDED, "unrelated", HOST], &[]);
+    assert_eq!(
+        world.recover(&id).await,
+        Outcome::Published { generation: 3 }
+    );
+    assert_eq!(world.recover(&id).await, Outcome::NothingToDo);
+    assert_eq!(world.published().matches("***").count(), 2);
+    world.assert_no_secret_on_disk();
+    let m = world.manifest();
+    assert_eq!(m.state, ProfileState::Inactive);
+    let record = m.native_sessions.iter().find(|r| r.id.as_str() == LOST);
+    assert!(matches!(
+        record.unwrap().turn_state,
+        TurnStateAtExit::Interrupted
+    ));
+    // An interrupted turn is continued only with an explicit prompt.
+    let silent = AgentRunOptions {
+        initial_prompt: None,
+        ..run()
+    };
+    let refused = world.enter(&request("review", Some(LOST)), &silent).await;
+    assert!(refused.err().unwrap().to_string().contains("follow-up"));
+    world.resume(LOST).await.unwrap();
+    world.resume(EARLIER).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_run_lost_before_its_conversation_was_seen_keeps_the_earlier_ones() {
+    let world = World::new().await;
+    world.crash(&[HOST], &[], false).await;
+    // Any launch recovers first; nobody has to close the profile.
+    world.resume(EARLIER).await.unwrap();
+    assert!(world.manifest().refused.is_empty());
+    world.assert_no_secret_on_disk();
+}
+
+#[tokio::test]
+async fn a_changed_or_missing_credential_refuses_only_that_conversation() {
+    for offered in [vec!["another value"], vec![], vec![HOST]] {
+        let world = World::new().await;
+        let id = world.crash(&[HOST, ADDED], &[], true).await;
+        world.offer(&offered, &[]);
+        assert_eq!(world.recover(&id).await, discarded(), "{offered:?}");
+        world.assert_refused().await;
+    }
+}
+
+#[tokio::test]
+async fn a_missing_or_replaced_key_or_record_refuses() {
+    for damage in [
+        "no key",
+        "other key",
+        "short key",
+        "no record",
+        "bad record",
+    ] {
+        let world = World::new().await;
+        let id = world.crash(&[HOST], &[], true).await;
+        world.offer(&[HOST], &[]);
+        let record = world.lease().redaction_record_path(&id);
+        match damage {
+            "no key" => std::fs::remove_file(world.key_file()),
+            "other key" => std::fs::write(world.key_file(), [7; 32]),
+            "short key" => std::fs::write(world.key_file(), [7; 3]),
+            "no record" => std::fs::remove_file(record),
+            _ => std::fs::write(record, "{}"),
+        }
+        .unwrap();
+        assert_eq!(world.recover(&id).await, discarded(), "{damage}");
+        if damage == "short key" {
+            std::fs::remove_file(world.key_file()).unwrap();
+        }
+        world.assert_refused().await;
+    }
+}
+
+#[tokio::test]
+async fn a_value_added_during_the_run_is_part_of_the_proof() {
+    for (offered, published) in [(vec![HOST, ADDED], true), (vec![HOST], false)] {
+        let world = World::new().await;
+        let mut p = start(&world.session, "review", world.runtime.clone()).await;
+        let set = set_of(&[HOST]);
+        p.bind_run_redaction(set.clone(), &set_of(&[])).unwrap();
+        p.launch_attempted().unwrap();
+        set.try_add_many([SecretString::new(ADDED)]).unwrap();
+        world.write_history(&p, &[HOST, ADDED]);
+        p.observe_native_session(NativeSessionId::parse(LOST).unwrap())
+            .unwrap();
+        let id = p.execution_id().clone();
+        drop(p);
+        world.offer(&offered, &[]);
+        let outcome = world.recover(&id).await;
+        assert_eq!(outcome == Outcome::Published { generation: 3 }, published);
+        world.assert_no_secret_on_disk();
+    }
+}
+
+/// The interrupted run's private copy is the one place that may still hold
+/// the values: owner-only and outside every generation.
+fn assert_waits_privately(world: &World, id: &ExecutionId) {
+    use std::os::unix::fs::PermissionsExt;
+    let copy = world.lease().run_dir(id);
+    let holding = no_secrets::files_with(&world.data(), &[HOST, SENT]);
+    assert!(!holding.is_empty());
+    assert!(holding.iter().all(|file| file.starts_with(&copy)));
+    let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+    assert_eq!(mode & 0o077, 0);
+}
+
+#[tokio::test]
+async fn a_lost_run_waits_for_the_secrets_that_its_command_brought() {
+    let world = World::new().await;
+    let id = world.crash(&[HOST, SENT], &[SENT], true).await;
+    world.offer(&[HOST], &[]);
+    let Outcome::AwaitingSecrets { until } = world.recover(&id).await else {
+        panic!("only the caller has the missing value");
+    };
+    let wait = until - chrono::Utc::now();
+    assert!(wait > chrono::Duration::hours(23) && wait <= chrono::Duration::hours(24));
+    assert!(matches!(
+        world.recover(&id).await,
+        Outcome::AwaitingSecrets { .. }
+    ));
+    assert_waits_privately(&world, &id);
+    // Another conversation uses the profile meanwhile, more than once.
+    for _ in 0..3 {
+        world.resume(EARLIER).await.unwrap();
+    }
+    let p = world.enter(&request("review", None), &run()).await.unwrap();
+    transcript(&p, OTHER);
+    p.leave(world.runtime.clone(), TurnStateAtExit::Complete)
+        .await
+        .unwrap();
+    // Without any secret nothing is wrong yet.
+    assert_credentials_changed(world.resume(LOST).await);
+    assert_waits_privately(&world, &id);
+    world.offer(&[HOST], &[SENT]);
+    world.resume(LOST).await.unwrap();
+    assert_eq!(world.published().matches("***").count(), 2);
+    world.assert_no_secret_on_disk();
+    assert!(world.manifest().pending.is_empty());
+    assert_eq!(world.recover(&id).await, Outcome::NothingToDo);
+    for id in [EARLIER, OTHER, LOST] {
+        world.resume(id).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_secret_a_day_or_a_close_ends_the_wait() {
+    for end in ["wrong secret", "a day", "clock set back", "close"] {
+        let world = World::new().await;
+        let id = world.crash(&[HOST, SENT], &[SENT], true).await;
+        world.offer(&[HOST], &[]);
+        assert!(matches!(
+            world.recover(&id).await,
+            Outcome::AwaitingSecrets { .. }
+        ));
+        let almost = chrono::Utc::now() + chrono::Duration::minutes(23 * 60 + 58);
+        *world.clock.lock().unwrap() = almost;
+        world
+            .recovery()
+            .reconcile_repository(&world.session)
+            .await
+            .unwrap();
+        assert_waits_privately(&world, &id);
+        match end {
+            "wrong secret" => {
+                world.offer(&[HOST], &["something else"]);
+                assert_credentials_changed(world.resume(LOST).await);
+            }
+            "a day" | "clock set back" => {
+                let hours = if end == "a day" { 25 } else { -2 };
+                *world.clock.lock().unwrap() = chrono::Utc::now() + chrono::Duration::hours(hours);
+                world
+                    .recovery()
+                    .reconcile_repository(&world.session)
+                    .await
+                    .unwrap();
+            }
+            _ => {
+                let lease = world.lease();
+                let m = lease.read_manifest().unwrap().unwrap();
+                let spec = first_party("claude").unwrap().profile_state;
+                let agent = AgentName::new("claude").unwrap();
+                let m = world
+                    .recovery()
+                    .close(&world.session, &agent, &lease, m, spec)
+                    .await
+                    .unwrap();
+                assert!(m.pending.is_empty());
+            }
+        }
+        assert!(!world.lease().run_dir(&id).exists(), "{end}");
+        assert!(!world.lease().redaction_record_path(&id).exists());
+        *world.clock.lock().unwrap() = chrono::Utc::now();
+        world.assert_no_secret_on_disk();
+        assert_credentials_changed(world.resume(LOST).await);
+        world.resume(EARLIER).await.unwrap();
+    }
+}
+
+fn held(outcome: Outcome) -> String {
+    let Outcome::Held { reason } = outcome else {
+        panic!("the profile must stay held: {outcome:?}");
+    };
+    reason
+}
+
+#[tokio::test]
+async fn a_profile_is_freed_only_by_the_endpoint_that_ran_it() {
+    let world = World::new().await;
+    *world.runtime.endpoint.lock().unwrap() = Some("docker:a");
+    let id = world.crash(&[], &[], true).await;
+    for other in [Some("docker:b"), None] {
+        *world.runtime.endpoint.lock().unwrap() = other;
+        let reason = held(world.recover(&id).await);
+        assert!(other.is_none() || (reason.contains("docker:a") && reason.contains("docker:b")));
+        let busy = world.resume(EARLIER).await.unwrap_err();
+        assert!(matches!(busy, CommandError::SettingsProfileBusy(_)));
+    }
+    *world.runtime.endpoint.lock().unwrap() = Some("docker:a");
+    assert!(matches!(
+        world.recover(&id).await,
+        Outcome::Published { .. }
+    ));
+}
+
+/// The container that a lost launch left behind, in its first moments.
+fn leave_container(world: &World, id: &ExecutionId, running: bool) {
+    let mut r = world.runtime.resources.lock().unwrap();
+    r.handle = Some(AgentHandle {
+        id: "container".into(),
+        name: format!("awman-profile-{}", id.as_str()),
+        image_tag: "image".into(),
+        started_at: chrono::Utc::now(),
+    });
+    r.label = Some(id.as_str().into());
+    r.running = running;
+    r.unlisted = !running;
+}
+
+#[tokio::test]
+async fn a_container_that_a_lost_launch_left_is_removed_before_the_profile_is_free() {
+    for running in [false, true] {
+        let world = World::new().await;
+        let id = world.crash(&[], &[], true).await;
+        leave_container(&world, &id, running);
+        world.runtime.resources.lock().unwrap().stop_uncertain = true;
+        held(world.recover(&id).await);
+        assert_eq!(world.manifest().state, ProfileState::Closing);
+        world.runtime.resources.lock().unwrap().stop_uncertain = false;
+        assert!(matches!(
+            world.recover(&id).await,
+            Outcome::Published { .. }
+        ));
+        let r = world.runtime.resources.lock().unwrap();
+        assert!(r.handle.is_none() && r.stops == 2);
+    }
+    // A container of that name whose owner cannot be read is not touched.
+    let world = World::new().await;
+    let id = world.crash(&[], &[], true).await;
+    leave_container(&world, &id, false);
+    world.runtime.resources.lock().unwrap().label = None;
+    held(world.recover(&id).await);
+    assert_eq!(world.runtime.resources.lock().unwrap().removes, 0);
+}
+
+/// `docker run` outlives awman and may still create its container.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runtime_client_that_outlived_awman_is_ended_first() {
+    let world = World::within(crate::support::sandbox(
+        "command::settings_profiles::recovery::a_runtime_client_that_outlived_awman_is_ended_first",
+    ))
+    .await;
+    let id = world.crash(&[], &[], true).await;
+    let run = |fake: &'static str, execution: &ExecutionId| {
+        let cli = world.s.install_fake(crate::support::fake_cli_exe(), fake);
+        cli.on(&["run"]).hold_until_released();
+        let name = format!("awman-profile-{}", execution.as_str());
+        let client = world.s.command(cli.exe());
+        let client = client
+            .args(["run", "--rm", "--name", &name, "image"])
+            .spawn();
+        cli.wait_until_held(Duration::from_secs(30));
+        client
+    };
+    let mut ours = run("docker", &id);
+    let mut theirs = run("container", &ExecutionId::new());
+    assert!(matches!(
+        world.recover(&id).await,
+        Outcome::Published { .. }
+    ));
+    assert!(ours.try_exit().is_some_and(|exit| !exit.success()));
+    assert!(
+        theirs.try_exit().is_none(),
+        "only this run's client is ended"
+    );
+    theirs.kill_and_reap();
+}
+
+/// A run that never reached its launch has nothing to look for, and nothing
+/// was given to an agent.
+#[tokio::test]
+async fn a_run_lost_before_its_launch_frees_the_profile() {
+    let world = World::new().await;
+    let p = start(&world.session, "review", world.runtime.clone()).await;
+    let id = p.execution_id().clone();
+    drop(p);
+    assert!(matches!(
+        world.recover(&id).await,
+        Outcome::Published { .. }
+    ));
+    world.resume(EARLIER).await.unwrap();
+}
+
+/// One saved conversation for each built-in agent that can resume one after a
+/// headless run. `Err` says why an agent has none.
+fn sample(agent: &str) -> Result<(String, String), &'static str> {
+    let id = LOST;
+    let (path, line) = match agent {
+        "claude" => (
+            format!(".claude/projects/work/{id}.jsonl"),
+            serde_json::json!({"sessionId": id}),
+        ),
+        "codex" => (
+            format!(".codex/sessions/2026/01/01/rollout-2026-01-01T00-00-00-{id}.jsonl"),
+            serde_json::json!({"type": "session_meta", "payload": {"id": id}}),
+        ),
+        "opencode" => (
+            format!(".local/share/opencode/storage/session/work/{id}.json"),
+            serde_json::json!({"sessionID": id}),
+        ),
+        "opencode-v2" => return Err("its history is a database, which is never exported"),
+        "cursor" => (
+            format!(".cursor/chats/0123456789abcdef/{id}/meta.json"),
+            serde_json::json!({}),
+        ),
+        "copilot" => (
+            format!(".copilot/session-state/{id}/events.jsonl"),
+            serde_json::json!({"sessionId": id}),
+        ),
+        "cline" => (
+            format!(".cline/data/tasks/{id}/task.json"),
+            serde_json::json!({"taskId": id}),
+        ),
+        "antigravity" => (
+            format!(".gemini/antigravity-cli/conversations/{id}.jsonl"),
+            serde_json::json!({"conversation_id": id}),
+        ),
+        other => panic!("add a sample conversation for the new built-in agent `{other}`"),
+    };
+    Ok((path, format!("{line}\n")))
+}
+
+#[tokio::test]
+async fn every_built_in_agent_resumes_a_headless_conversation_after_a_crash() {
+    let mut without_resume = vec![];
+    for name in FIRST_PARTY_AGENTS {
+        let definition = first_party(name).unwrap();
+        if definition.profile_state.is_none() || definition.resume_selector(&run()).is_err() {
+            without_resume.push(*name);
+            continue;
+        }
+        let (path, line) = match sample(name) {
+            Ok(sample) => sample,
+            Err(reason) => {
+                assert!(
+                    definition.profile_state.unwrap().database_history,
+                    "{name}: {reason}"
+                );
+                without_resume.push(*name);
+                continue;
+            }
+        };
+        let world = World::new().await;
+        world.offer(&[HOST], &[]);
+        let agent = AgentName::new(*name).unwrap();
+        let enter = |request: ProfileRequest| {
+            let (recovery, session) = (world.recovery(), world.session.clone());
+            let (agent, definition) = (agent.clone(), definition.clone());
+            async move {
+                recovery
+                    .enter(&session, &agent, &request, &run(), &definition)
+                    .await
+                    .map(Option::unwrap)
+            }
+        };
+        let mut p = enter(request("lost", None)).await.unwrap();
+        let file = p.run_state().run_dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let said = serde_json::json!({"text": HOST});
+        std::fs::write(file, format!("{line}{said}\n")).unwrap();
+        p.bind_run_redaction(set_of(&[HOST]), &set_of(&[])).unwrap();
+        p.launch_attempted().unwrap();
+        p.observe_native_session(NativeSessionId::parse(LOST).unwrap())
+            .unwrap();
+        drop(p);
+        let p = enter(request("lost", Some(LOST)))
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        drop(p);
+        world.assert_no_secret_on_disk();
+    }
+    assert_eq!(without_resume, ["opencode-v2"]);
+}
+
+/// The whole path through the real binary: `awman` is killed while its agent
+/// runs, and a new command resumes the conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_command_is_resumed_by_a_new_one_with_the_same_credentials() {
+    for (value, resumed) in [(HOST, true), (ADDED, false)] {
+        let mut world = crate::command::project::journeys::World::new(
+            "command::settings_profiles::recovery::a_killed_command_is_resumed_by_a_new_one_with_the_same_credentials",
+        );
+        std::fs::write(world.api.join(".awman/Dockerfile.claude"), "FROM scratch\n").unwrap();
+        world.docker.on(&["info"]).stdout("daemon-a\n");
+        world
+            .docker
+            .on(&["inspect"])
+            .stderr("no such object\n")
+            .exit(1);
+        world.s.env_mut().set("CRASH_TOKEN", HOST);
+        world
+            .s
+            .env_mut()
+            .set("ANTHROPIC_API_KEY", "sk-ant-crash-key");
+        let session = world.default_session(&world.api);
+        let init = format!(r#"{{"type":"system","subtype":"init","session_id":"{LOST}"}}"#);
+        world
+            .docker
+            .on(&["run"])
+            .stdout(&format!("{init}\n"))
+            .hold_after_output();
+        let command = |world: &crate::command::project::journeys::World, extra: &[&str]| {
+            crate::support::awman(&world.s)
+                .current_dir(&world.api)
+                .args(["exec", "prompt", "--headless", "--agent", "claude"])
+                .args(["--settings-profile", "review"])
+                .args(["--overlay", "env(CRASH_TOKEN)"])
+                .args(extra)
+        };
+        let mut lost = command(&world, &["first task"]).spawn();
+        world.docker.wait_until_held(Duration::from_secs(60));
+        // The identity is in the record while the agent still runs.
+        let file = layout(&session, "review").root().join("manifest.json");
+        let manifest = || -> ProfileManifest {
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap()
+        };
+        awman_test_support::wait_for(
+            "the conversation in the profile's record",
+            Duration::from_secs(30),
+            || {
+                manifest()
+                    .owner
+                    .filter(|owner| !owner.observed_native_sessions.is_empty())
+            },
+        );
+        let owner = manifest().owner.unwrap();
+        assert!(owner.launch_attempted && owner.redaction_required);
+        let run_dir = file
+            .parent()
+            .unwrap()
+            .join("runs")
+            .join(owner.execution_id.as_str());
+        let history = run_dir.join(".claude/projects/work");
+        std::fs::create_dir_all(&history).unwrap();
+        let line = serde_json::json!({"sessionId": LOST, "text": HOST});
+        std::fs::write(history.join(format!("{LOST}.jsonl")), format!("{line}\n")).unwrap();
+        lost.kill_and_reap();
+        world.docker.release();
+
+        let done = r#"{"type":"result","subtype":"success","result":"done"}"#;
+        world
+            .docker
+            .on(&["run"])
+            .stdout(&format!("{init}\n{done}\n"));
+        world.s.env_mut().set("CRASH_TOKEN", value);
+        let output = command(&world, &["--agent-session", LOST, "go on"]).run();
+        let launches: Vec<_> = world
+            .docker
+            .calls()
+            .into_iter()
+            .filter(|call| call.argv[0] == "run")
+            .collect();
+        let text = format!("{}{}", output.stdout_text(), output.stderr_text());
+        if resumed {
+            output.assert_success();
+            assert_eq!(launches.len(), 2);
+            assert!(launches[1].argv.windows(2).any(|w| w == ["--resume", LOST]));
+        } else {
+            assert_eq!(launches.len(), 1, "{text}");
+            assert!(text.contains("a credential that it used changed"), "{text}");
+        }
+        no_secrets::assert_absent(&world.s.awman_home(), &[HOST, "sk-ant-crash-key"]);
+    }
+}

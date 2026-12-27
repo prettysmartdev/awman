@@ -261,6 +261,9 @@ pub enum CommandError {
     SettingsProfileBusy(String),
     #[error("native session not found in this profile")]
     NativeSessionNotFound,
+    /// An interrupted run's history cannot be proven free of secrets.
+    #[error("conversation {id} cannot be resumed: {reason}")]
+    CredentialsChanged { id: String, reason: &'static str },
     #[error("owner-local profile access required")]
     ProfileOwnerRequired,
     #[error(transparent)]
@@ -1135,7 +1138,7 @@ impl CommandError {
         | CommandError::SnapshotRemoteFailed { .. }
         | CommandError::CredentialsLost
         | CommandError::CommandSecretsLost => 1,
-        CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::ProfileOwnerRequired => 1,
+        CommandError::SettingsProfileBusy(_) | CommandError::NativeSessionNotFound | CommandError::CredentialsChanged { .. } | CommandError::ProfileOwnerRequired => 1,
         CommandError::WorkflowRepoScope { .. } => 2,
         CommandError::LeaseWorkflowRefused { .. }
         | CommandError::WorkflowAcpFallbackRefused { .. }
@@ -1194,6 +1197,7 @@ impl CommandError {
             | "prerequisite_widening_refused" => 403,
             "unknown_agent"
             | "native_session_not_found"
+            | "credentials_changed"
             | "not_found"
             | "snapshot_not_found"
             | "api_workdir_not_found"
@@ -1375,6 +1379,7 @@ impl CommandError {
             }
             CommandError::SettingsProfileBusy(_)
             | CommandError::NativeSessionNotFound
+            | CommandError::CredentialsChanged { .. }
             | CommandError::ProfileOwnerRequired => PREFLIGHT,
             CommandError::WorkflowRepoScope { .. }
             | CommandError::LeaseWorkflowRefused { .. }
@@ -1612,6 +1617,9 @@ impl CommandError {
             }
             CommandError::NativeSessionNotFound => {
                 crate::data::agent_failure::NATIVE_SESSION_NOT_FOUND
+            }
+            CommandError::CredentialsChanged { .. } => {
+                crate::data::agent_failure::CREDENTIALS_CHANGED
             }
             CommandError::ProfileOwnerRequired => "forbidden",
             CommandError::WorkflowRepoScope { .. } => "workflow_repo_scope",

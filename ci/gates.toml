@@ -1226,7 +1226,7 @@ package = "awman-cli"
 target = "test:component"
 contracts = ["component-command"]
 requires = []
-paths = ["tests/component/command/settings_profiles.rs", "tests/component/command/native_resume.rs", "src/command/**", "src/engine/agent/**", "src/engine/agent_output/**", "src/engine/overlay/**", "src/engine/container/**", "src/data/fs/**", "src/data/settings_profile.rs"]
+paths = ["tests/component/command/settings_profiles.rs", "tests/component/command/settings_profiles/**", "tests/component/command/native_resume.rs", "src/command/**", "src/engine/agent/**", "src/engine/agent_output/**", "src/engine/overlay/**", "src/engine/container/**", "src/data/fs/**", "src/data/settings_profile.rs"]
 filter = "test(/^command::settings_profiles::/) | test(/^command::native_resume::/)"
 
 # Local operator evidence only; no hosted runner is advertised as having KVM.

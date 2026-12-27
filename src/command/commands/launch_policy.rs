@@ -1446,6 +1446,7 @@ mod agent_policy_tests {
     }
 }
 
+pub mod profile_recovery;
 pub mod settings_profile;
 
 #[cfg(test)]

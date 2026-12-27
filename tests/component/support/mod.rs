@@ -9,6 +9,7 @@
 
 pub mod backend;
 pub mod linear;
+pub mod no_secrets;
 
 use awman::data::config::env::EnvSnapshot;
 use awman_test_support::{OwnedCommand, TestCase, TestSandbox};

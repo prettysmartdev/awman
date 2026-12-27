@@ -7,6 +7,8 @@ use crate::data::settings_profile::NativeSessionId;
 use crate::engine::error::EngineError;
 use std::path::{Path, PathBuf};
 
+mod merge;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileRoot {
     pub home_relative: String,

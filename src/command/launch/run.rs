@@ -55,6 +55,7 @@ pub(crate) async fn run(
             .await?,
         ..started
     };
+    tail.launch_attempted()?;
     let route = Route {
         engines,
         intent,

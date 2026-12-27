@@ -28,6 +28,7 @@ pub mod capabilities;
 
 pub mod execution;
 pub mod frontend;
+pub(crate) mod launch_client;
 pub mod output_tail;
 pub mod program_status;
 pub mod session;
