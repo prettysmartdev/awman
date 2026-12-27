@@ -4,6 +4,7 @@
 //! and its response table are the ones every frontend, the daemon and squad
 //! share; only the frontend's answers are the test's.
 use crate::command::automation_admission::aw_chunks;
+use awman::command::commands::api_server::owned_runtime::CommandOwnedRuntime;
 use awman::data::{
     message::{UserMessage, UserMessageSink},
     program_status::{EffectiveStatus, ProgramState},
@@ -11,11 +12,12 @@ use awman::data::{
     workflow_definition::{Workflow, WorkflowFormat, WorkflowStep},
     workflow_state::{CountdownKind, StepState, WorkflowState},
 };
+use awman::engine::daemon::core::{TerminalHub, TerminalHubConfig};
 use awman::engine::{
     agent_runtime::{
         execution::{AgentExecution, CancelHandle},
         session::stop_cancelled_agent,
-        AgentFrontend, AgentIo, AgentProgress, AgentStatus,
+        AgentFrontend, AgentIo, AgentProgress, AgentRuntimeEngine, AgentStatus,
     },
     container::{
         options::{ContainerName, ContainerOption, Entrypoint, ImageRef, ResolvedContainerOptions},
@@ -64,7 +66,10 @@ impl AgentFrontend for Terminal {
 }
 
 struct Containers {
-    runtime: Arc<ContainerRuntime>,
+    /// Wrapped as every command wraps it: the terminal hub drains the agent's
+    /// output, so a status report printed just before exit is seen before the
+    /// exit code is.
+    runtime: Arc<dyn AgentRuntimeEngine>,
     env: awman::data::config::env::EnvSnapshot,
     launched: Arc<Mutex<Vec<String>>>,
 }
@@ -229,7 +234,13 @@ async fn run(s: TestSandbox, scenario: Scenario) -> Ended {
                 attended: scenario.attended,
             }),
             agent_factory: Box::new(Containers {
-                runtime: ContainerRuntime::docker_handle(env.clone()),
+                runtime: Arc::new(
+                    CommandOwnedRuntime::new(
+                        ContainerRuntime::docker_handle(env.clone()),
+                        awman::data::ids::CommandId::new().as_str(),
+                    )
+                    .with_hub(Arc::new(TerminalHub::new(TerminalHubConfig::default()))),
+                ),
                 env,
                 launched: launched.clone(),
             }),
