@@ -123,6 +123,12 @@ impl PendingMetadataPublication {
             .rewrite(bytes, modified)
             .map_err(|e| MetadataPublishError::io(Path::new("index.lock"), e))
     }
+    /// Allow others to rename files into the destination's directory while the
+    /// lock is held, as Git does with its own locks. Only Windows prevents it.
+    pub fn release_directories(&mut self) {
+        #[cfg(windows)]
+        self.lock.release_directories();
+    }
     /// Rename the lock over the destination (an atomic directory-entry swap).
     pub fn commit(self) -> Result<(), MetadataPublishError> {
         self.lock.commit()

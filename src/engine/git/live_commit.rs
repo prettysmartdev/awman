@@ -504,18 +504,22 @@ impl<'a> Checkout<'a> {
         self.guard.timeout = timeout;
     }
 
-    /// Take Git's lock of the live index, which has to be as it was read.
+    /// Take Git's lock of the live index, which has to be as it was read. While
+    /// it is held, Git and awman replace other files next to the index, such as
+    /// `ORIG_HEAD`, `MERGE_HEAD` or a detached `HEAD`.
     fn lock(
         &self,
         updated: &Updated,
     ) -> std::result::Result<PendingMetadataPublication, MetadataPublishError> {
         let live = self.index_dir.join("index");
         let index = self.private.join("index");
-        if index.exists() {
-            GitMetadataCopy::prepare(&index, &live, &updated.live)
+        let mut pending = if index.exists() {
+            GitMetadataCopy::prepare(&index, &live, &updated.live)?
         } else {
-            GitMetadataCopy::prepare_from(&mut std::io::empty(), &live, Some(&updated.live))
-        }
+            GitMetadataCopy::prepare_from(&mut std::io::empty(), &live, Some(&updated.live))?
+        };
+        pending.release_directories();
+        Ok(pending)
     }
 
     /// Whether the index differs from the tree `head`.

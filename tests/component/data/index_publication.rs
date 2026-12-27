@@ -280,6 +280,46 @@ fn tree_copies_skip_foreign_locks_and_mirrors_drop_stale_copies() {
     s.finish();
 }
 
+/// Git replaces `ORIG_HEAD` and others by a rename while awman holds the lock
+/// of the index next to them. Windows refuses that as long as a directory on the
+/// way is open without write sharing.
+#[test]
+fn other_files_can_be_replaced_next_to_a_lock_with_released_directories() {
+    let s = support::sandbox(
+        "data::index_publication::other_files_can_be_replaced_next_to_a_lock_with_released_directories",
+    );
+    let git = s.work().join("git");
+    let moved = s.work().join("moved");
+    std::fs::create_dir(&git).unwrap();
+    std::fs::write(git.join("index"), "old").unwrap();
+    for (commit, expected) in [(false, "old"), (true, "new")] {
+        let mut pending =
+            GitMetadataCopy::prepare_from(&mut b"new".as_slice(), &git.join("index"), None)
+                .unwrap();
+        pending.release_directories();
+        for content in ["first", "second"] {
+            std::fs::write(git.join("ORIG_HEAD.lock"), content).unwrap();
+            std::fs::rename(git.join("ORIG_HEAD.lock"), git.join("ORIG_HEAD")).unwrap();
+            let replaced = std::fs::read_to_string(git.join("ORIG_HEAD")).unwrap();
+            assert_eq!(replaced, content);
+        }
+        // The lock is still there, and on Windows it keeps the directory.
+        assert_eq!(dir_names(&git), ["ORIG_HEAD", "index", "index.lock"]);
+        if cfg!(windows) {
+            assert!(std::fs::rename(&git, &moved).is_err());
+            assert!(std::fs::remove_file(git.join("index.lock")).is_err());
+        }
+        match commit {
+            true => pending.commit().unwrap(),
+            false => drop(pending),
+        }
+        assert_eq!(dir_names(&git), ["ORIG_HEAD", "index"]);
+        let index = std::fs::read_to_string(git.join("index")).unwrap();
+        assert_eq!(index, expected);
+    }
+    s.finish();
+}
+
 #[cfg(unix)]
 #[test]
 fn a_replaced_lock_is_never_published_or_removed_as_ours() {
