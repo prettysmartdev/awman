@@ -1197,7 +1197,6 @@ impl CommandError {
             | "prerequisite_widening_refused" => 403,
             "unknown_agent"
             | "native_session_not_found"
-            | "credentials_changed"
             | "not_found"
             | "snapshot_not_found"
             | "api_workdir_not_found"
@@ -1210,6 +1209,7 @@ impl CommandError {
             | "workflow_file_not_found" => 404,
             "workflow_acp_unsupported"
             | "settings_profile_busy"
+            | "credentials_changed"
             | "process_scoped_setting"
             | "native_capability_unavailable"
             | "agent_projects_disabled"

@@ -116,6 +116,12 @@ pub struct ProfileOwner {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_endpoint: Option<String>,
     pub execution_id: ExecutionId,
+    /// The run served a command of the daemon's worker, so its credentials
+    /// came from the daemon that uses this data folder. Only that daemon can
+    /// tell that one of them changed. A foreground run has no such owner: no
+    /// later process is known to have its environment.
+    #[serde(default)]
+    pub worker: bool,
     pub session_id: String,
     pub command_id: Option<String>,
     pub runtime: String,
@@ -129,7 +135,8 @@ pub struct ProfileOwner {
     pub agent_session: Option<NativeSessionId>,
     pub observed_native_sessions: Vec<NativeSessionId>,
 }
-/// An interrupted run whose history waits for the command secrets that only
+/// An interrupted run whose history waits for a process that knows every
+/// secret value the run was given, for example the command secrets that only
 /// its caller has. Its private copy and its hashes stay owner-only at
 /// [`ProfileLease::run_dir`] until they are proven, refused or too old.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +146,12 @@ pub struct PendingHistory {
     pub base_generation: u64,
     /// When recovery found the run lost.
     pub since: String,
+    /// See [`ProfileOwner::worker`].
+    #[serde(default)]
+    pub worker: bool,
+    /// The history is published; only its private copy is left to remove.
+    #[serde(default)]
+    pub published: bool,
 }
 /// A conversation that may not be resumed any more, and the stable reason.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -612,11 +625,65 @@ pub struct ProfileListing {
     pub execution_id: Option<ExecutionId>,
     pub cleanup_reason: Option<String>,
     pub last_publication: Option<ProfilePublication>,
-    /// Conversations of interrupted runs that wait for their command secrets.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub awaiting_secrets: Vec<NativeSessionId>,
+    /// Interrupted runs whose history waits for its secrets. A count: a
+    /// listing never names a conversation.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub waiting_history_count: usize,
     #[serde(skip)]
     pub pending: Vec<PendingHistory>,
+}
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+/// Every profile below the data folder, whichever repository it belongs to,
+/// with its record as it reads now. What cannot be read safely is skipped and
+/// logged, so one damaged store never hides another.
+pub fn every_profile(paths: &DataPaths) -> Vec<(ProfileLayout, ProfileManifest)> {
+    let mut found = vec![];
+    for (key, repo) in children(&paths.repos_dir()) {
+        let boundary = repo.beneath(crate::data::settings_profile::AGENT_PROFILES_DIR);
+        for (agent, agent_dir) in children(&boundary) {
+            for (name, root) in children(&agent_dir) {
+                let (Ok(_), Ok(name)) = (AgentName::new(&agent), SettingsProfileName::parse(&name))
+                else {
+                    continue;
+                };
+                let read = check_existing_chain(&boundary, &root)
+                    .and_then(|()| read_manifest(&root.join("manifest.json")));
+                let manifest = match read {
+                    Ok(Some(manifest)) => manifest,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        tracing::warn!(profile = %root.display(), %error, "a settings profile cannot be read");
+                        continue;
+                    }
+                };
+                // The lease validates everything else.
+                if manifest.repository.key == key {
+                    let layout = ProfileLayout {
+                        repository: manifest.repository.clone(),
+                        agent: agent.clone(),
+                        name,
+                        boundary: boundary.clone(),
+                        root,
+                    };
+                    found.push((layout, manifest));
+                }
+            }
+        }
+    }
+    found
+}
+/// The named children of `dir`; none when it is absent or unreadable.
+fn children(dir: &TrustedBase) -> Vec<(String, TrustedBase)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
+    let names = entries.flatten().map(|entry| entry.file_name());
+    names
+        .filter_map(|name| name.into_string().ok())
+        .map(|name| (name.clone(), dir.beneath(name)))
+        .collect()
 }
 pub fn list_profiles(
     paths: &DataPaths,
@@ -664,7 +731,7 @@ pub fn list_profiles(
                 execution_id: None,
                 cleanup_reason: Some("manifest unreadable".into()),
                 last_publication: None,
-                awaiting_secrets: vec![],
+                waiting_history_count: 0,
                 pending: vec![],
             };
             if let Ok(Some(m)) = m {
@@ -685,11 +752,8 @@ pub fn list_profiles(
                             .unwrap_or_default()
                     });
                     row.last_publication = m.last_publication;
-                    row.awaiting_secrets = m
-                        .pending
-                        .iter()
-                        .flat_map(|pending| pending.native_sessions.clone())
-                        .collect();
+                    row.waiting_history_count =
+                        m.pending.iter().filter(|run| !run.published).count();
                     row.pending = m.pending;
                 }
             }

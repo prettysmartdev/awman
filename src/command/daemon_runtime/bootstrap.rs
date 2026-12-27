@@ -201,6 +201,10 @@ impl DaemonRuntime {
                 ),
         })?;
         let cleanup_task = cleanups.spawn(core.shutdown());
+        crate::command::commands::launch_policy::profile_upkeep::ProfileUpkeep::new(
+            &engines, &b.env,
+        )?
+        .spawn(core.shutdown());
         cleanups.wait_at_start().await;
         let engine_host =
             super::features::engine::engine_host(&core, b.engine_presentation.clone());

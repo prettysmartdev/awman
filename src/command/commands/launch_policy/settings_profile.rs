@@ -1,6 +1,6 @@
 //! Profile admission and closure policy. The OS lease spans a complete run;
 //! durable ownership fences a surviving guest after an awman crash.
-use super::profile_recovery::{self, ProfileRecovery, RunHistory};
+use super::profile_recovery::{self, ProfileRecovery, RunHistory, Unproven};
 use crate::command::error::CommandError;
 use crate::data::fs::agent_profiles::*;
 use crate::data::fs::DataPaths;
@@ -34,6 +34,8 @@ pub(crate) fn output_incomplete(manifest: &ProfileManifest) -> bool {
 pub struct ProfileRequest {
     pub name: Option<SettingsProfileName>,
     pub agent_session: Option<NativeSessionId>,
+    /// See [`ProfileOwner::worker`].
+    pub worker: bool,
 }
 impl ProfileRequest {
     pub fn parse(name: Option<&str>, id: Option<&str>) -> Result<Self, CommandError> {
@@ -56,6 +58,7 @@ impl ProfileRequest {
                 .map(NativeSessionId::parse)
                 .transpose()
                 .map_err(|e| invalid(e.to_string()))?,
+            worker: false,
         })
     }
     pub fn from_context(
@@ -484,10 +487,9 @@ pub fn enter_sync(
         if manifest.state == ProfileState::Active {
             mark_closing(&lease, &mut manifest, CleanupReason::OwnerLost, None)?;
         }
-        let detail = manifest.cleanup.as_ref().and_then(|c| c.last_error.clone());
         return Err(CommandError::SettingsProfileBusy(format!(
-            "previous execution cleanup is unconfirmed{}",
-            detail.map(|d| format!(" ({d})")).unwrap_or_default()
+            "previous execution cleanup is unconfirmed ({})",
+            profile_recovery::held_reason(&manifest)
         )));
     }
     lease.sweep_runs(&manifest)?;
@@ -529,6 +531,7 @@ pub fn enter_sync(
         runtime_endpoint,
         redaction_required: false,
         execution_id: id.clone(),
+        worker: request.worker,
         session_id: session.id().to_string(),
         command_id: None,
         runtime: runtime.runtime_name().into(),
@@ -592,6 +595,9 @@ pub enum ReconcileMode {
     /// The run was lost. Whatever its launch left is stopped and removed; a
     /// run that never got to its launch is only verified.
     RecoverLost,
+    /// The run was lost, and it is only looked at: a container that is left
+    /// keeps the profile held, and nothing waits for one to stop.
+    VerifyLost,
 }
 fn mark_closing(
     lease: &ProfileLease,
@@ -634,7 +640,7 @@ pub async fn reconcile(
     spec: &ProfileStateSpec,
     turn: TurnStateAtExit,
 ) -> Result<ProfileManifest, CommandError> {
-    let history = RunHistory::Recovered(None);
+    let history = RunHistory::Recovered(None, Unproven::Keep);
     reconcile_inner(lease, m, mode, runtime, Some(spec.clone()), turn, history).await
 }
 
@@ -649,7 +655,7 @@ pub async fn reconcile_retaining_previous(
     runtime: Arc<dyn AgentRuntimeEngine>,
 ) -> Result<ProfileManifest, CommandError> {
     let turn = TurnStateAtExit::Unknown;
-    let history = RunHistory::Recovered(None);
+    let history = RunHistory::Recovered(None, Unproven::Keep);
     reconcile_inner(lease, m, mode, runtime, None, turn, history).await
 }
 
@@ -670,19 +676,23 @@ pub(super) async fn reconcile_inner(
         .owner
         .clone()
         .ok_or_else(|| CommandError::Other("profile owner absent".into()))?;
-    let budget = owner
+    let mut budget = owner
         .cancel_timeout
         .parse::<crate::data::config::units::DurationStr>()
         .map_err(CommandError::Other)?
         .to_duration();
+    if mode == ReconcileMode::VerifyLost {
+        budget = budget.min(profile_recovery::LOOK_BUDGET);
+    }
     let deadline = Instant::now() + budget;
     let owner_probe = owner.clone();
     // Whatever a lost launch left has to go before its absence proves anything.
-    let lost_launch = mode == ReconcileMode::RecoverLost && owner.launch_attempted;
+    let lost = matches!(mode, ReconcileMode::RecoverLost | ReconcileMode::VerifyLost);
+    let lost_launch = lost && owner.launch_attempted;
     // Set once a lookup has seen this execution's container.
     let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saw = seen.clone();
-    let operation = tokio::task::spawn_blocking(move || -> Result<bool, EngineError> {
+    let look = move || -> Result<bool, EngineError> {
         if runtime.runtime_name() != owner_probe.runtime {
             return Err(EngineError::Config(
                 "recorded profile runtime is unavailable".into(),
@@ -690,14 +700,12 @@ pub(super) async fn reconcile_inner(
         }
         runtime.availability()?;
         profile_recovery::verify_endpoint(runtime.as_ref(), &owner_probe)?;
-        if owner_probe.launch_attempted && mode != ReconcileMode::VerifyOnly {
-            LaunchClient::of(owner_probe.resource_name.as_str()).end(deadline)?;
-        }
         if lost_launch {
             return profile_recovery::remove_lost_container(
                 runtime.as_ref(),
                 &owner_probe,
                 deadline,
+                mode == ReconcileMode::RecoverLost,
                 || saw.store(true, std::sync::atomic::Ordering::SeqCst),
             );
         }
@@ -834,6 +842,12 @@ pub(super) async fn reconcile_inner(
         // carries this execution label, so the recorded execution is gone even
         // if the backend's resource name differs from the preview name.
         Ok(true)
+    };
+    let client = (owner.launch_attempted && mode != ReconcileMode::VerifyOnly)
+        .then(|| LaunchClient::of(owner.resource_name.as_str()));
+    let operation = tokio::task::spawn_blocking(move || match client {
+        Some(client) => profile_recovery::confirm_gone(deadline, |by| client.end(by), look),
+        None => look(),
     });
     let checked = tokio::time::timeout(budget, operation).await;
     if seen.load(std::sync::atomic::Ordering::SeqCst) {
@@ -898,6 +912,8 @@ pub(super) async fn reconcile_inner(
         return Ok(m);
     }
     if !run.exists() {
+        // An interrupted removal left the rest of the copy, or its hashes.
+        lease.remove_run_dir(&owner.execution_id)?;
         inactive(&mut m);
         lease.write_manifest(&m)?;
         return Ok(m);
@@ -929,11 +945,14 @@ pub(super) async fn reconcile_inner(
                 owner.redaction_required && redaction.as_ref().is_none_or(|r| r.is_retired());
             (redaction, incomplete)
         }
-        (RunHistory::Recovered(_), None) => (None, false),
-        (RunHistory::Recovered(lost), Some(spec)) => {
-            let may_wait = mode != ReconcileMode::StopOwned;
+        (RunHistory::Recovered(..), None) => (None, false),
+        (RunHistory::Recovered(lost, unproven), Some(spec)) => {
             let lost = lost.as_deref();
-            match profile_recovery::settle(lost, lease, &mut m, &owner, spec, may_wait).await? {
+            let unproven = match mode {
+                ReconcileMode::StopOwned => Unproven::Refuse,
+                _ => unproven,
+            };
+            match profile_recovery::settle(lost, lease, &mut m, &owner, spec, unproven).await? {
                 // A lost run is only ever exported through its proven set.
                 Some(proven) => (Some(proven), false),
                 None => return Ok(m),
@@ -1042,7 +1061,7 @@ pub(super) async fn reconcile_inner(
         }
         Err(e) => {
             let io = snapshot_io(&e);
-            let hopeless = mode == ReconcileMode::RecoverLost && !io;
+            let hopeless = lost && !io;
             if mode == ReconcileMode::StopOwned || hopeless {
                 // Explicit close acknowledges discarding an unpublishable run.
                 // A lost run's tree can never change into a publishable one.

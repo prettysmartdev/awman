@@ -408,7 +408,7 @@ impl ExecWorkflowCommand {
             }
         }
         let workspace_access = prepared.access.command();
-        let uses_profiles = prepared.workflow.uses_settings_profiles(settings_profile);
+        let profiles = prepared.workflow.settings_profiles(settings_profile);
         if let Some(dir) = output_dir {
             crate::data::fs::command_outputs::prepare_output_dir(dir, false).map_err(|source| {
                 crate::data::error::DataError::Io {
@@ -925,13 +925,13 @@ impl ExecWorkflowCommand {
                 },
             )?;
 
-            // Recover profiles a crashed earlier run left claimed before any step
-            // enters one, exactly as chat and exec prompt do on entry.
-            if profile_owner && uses_profiles {
+            // Recover the workflow's profiles that a crashed earlier run left claimed
+            // before any step enters one, exactly as chat and exec prompt do on entry.
+            if profile_owner && !profiles.is_empty() {
                 crate::command::commands::launch_policy::profile_recovery::ProfileRecovery::new(
                     engines,
                 )
-                .reconcile_repository(&session)
+                .recover_requested(&session, None, &profiles)
                 .await?;
             }
 

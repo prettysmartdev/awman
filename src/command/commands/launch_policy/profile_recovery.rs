@@ -14,9 +14,16 @@
 //! - anything else changed or is missing: nothing is published, the private
 //!   copy goes, and the conversation is refused with `credentials_changed`.
 //!
+//! That last answer is final, so not every process may give it: another awman
+//! with another environment knows nothing about the run's credentials. A run
+//! of the daemon's worker is judged by the daemon ([`ProfileOwner::worker`]),
+//! and any run by a command that resumes its conversation and by `agents
+//! profile close`. Everyone else publishes what it can prove and otherwise
+//! leaves the history waiting ([`Unproven`]).
+//!
 //! Earlier conversations of the profile stay usable in every case.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -40,9 +47,14 @@ use crate::engine::error::EngineError;
 
 /// How long an interrupted run's private copy waits for its command secrets.
 pub const SECRETS_WAIT: Duration = Duration::from_secs(24 * 60 * 60);
+/// What a look at a lost run's container may take. A command is waiting.
+pub(super) const LOOK_BUDGET: Duration = Duration::from_secs(5);
 /// A profile keeps at most this many waiting copies; the oldest goes first.
 const MAX_PENDING: usize = 16;
 
+/// Why the last run published nothing while its history waits.
+const AWAITING_SECRETS: &str = "awaiting_secrets";
+const AWAITING_CREDENTIALS: &str = "awaiting_credentials";
 const SEND_SECRETS: &str = "its command was sent with secrets that only the caller has; \
 send the same secrets with this command";
 const CHANGED: &str = "a credential that it used changed or is missing";
@@ -52,8 +64,18 @@ pub trait RunCredentials: Send + Sync {
     /// Values that this host resolves by itself: the environment that `env()`
     /// overlays read, the agent's own credential and the fixed Git identity.
     fn host(&self, session: &Session, agent: &AgentName) -> RedactionSet;
-    /// Values that a caller sent with the command that runs now.
+    /// Values that a caller sent with the command that runs now, or with its
+    /// session.
     fn caller(&self, session: &Session) -> RedactionSet;
+    /// Whether the command that runs now itself came with secrets. A session's
+    /// Git credential is there for every command and answers nothing.
+    fn command_brought_secrets(&self) -> bool {
+        false
+    }
+    /// See [`ProfileOwner::worker`].
+    fn for_worker_command(&self) -> bool {
+        false
+    }
 }
 
 struct NoCredentials;
@@ -104,6 +126,14 @@ impl RunCredentials for EngineCredentials {
     fn caller(&self, session: &Session) -> RedactionSet {
         caller_values(&self.0, session)
     }
+    fn command_brought_secrets(&self) -> bool {
+        self.0
+            .command_secrets()
+            .is_some_and(|secrets| secrets.values().next().is_some())
+    }
+    fn for_worker_command(&self) -> bool {
+        self.0.ephemeral_secrets.for_worker_command()
+    }
 }
 
 /// The values that came with the running command or with its session.
@@ -127,7 +157,19 @@ pub(super) enum RunHistory {
     Live(Option<RedactionSet>),
     /// The run was lost, so its set has to be proven. `None` when no
     /// credential can be resolved to prove it with.
-    Recovered(Option<Box<LostHistory>>),
+    Recovered(Option<Box<LostHistory>>, Unproven),
+}
+
+/// What becomes of a lost history that this process cannot prove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Unproven {
+    /// It waits: another process may know what this one does not.
+    Keep,
+    /// The daemon that ran it asks. Only its caller's secrets can be missing;
+    /// anything else has changed for good.
+    AskCaller,
+    /// Nobody will ask for it any more.
+    Refuse,
 }
 
 #[derive(Clone)]
@@ -136,6 +178,8 @@ pub(super) struct LostHistory {
     session: Session,
     agent: AgentName,
     credentials: Arc<dyn RunCredentials>,
+    /// What `credentials` offers, resolved once for all runs of a profile.
+    resolved: Arc<OnceLock<(RedactionSet, RedactionSet)>>,
 }
 
 impl LostHistory {
@@ -165,9 +209,13 @@ impl LostHistory {
             if record.values.is_empty() {
                 return RedactionProof::check(Some(&digest), Some(&record), &[]);
             }
-            let host = lost.credentials.host(&lost.session, &lost.agent);
-            let caller = lost.credentials.caller(&lost.session);
-            RedactionProof::check(Some(&digest), Some(&record), &[&host, &caller])
+            let (host, caller) = lost.resolved.get_or_init(|| {
+                (
+                    lost.credentials.host(&lost.session, &lost.agent),
+                    lost.credentials.caller(&lost.session),
+                )
+            });
+            RedactionProof::check(Some(&digest), Some(&record), &[host, caller])
         })
         .await
         .map_err(|e| CommandError::Other(format!("credential comparison worker failed: {e}")))
@@ -182,7 +230,7 @@ pub(super) async fn settle(
     m: &mut ProfileManifest,
     owner: &ProfileOwner,
     spec: &ProfileStateSpec,
-    may_wait: bool,
+    unproven: Unproven,
 ) -> Result<Option<RedactionSet>, CommandError> {
     let proof = if owner.redaction_required {
         match lost {
@@ -195,11 +243,18 @@ pub(super) async fn settle(
         // No container was built, so nothing was given to an agent.
         RedactionProof::Proven(RedactionSet::new())
     };
-    match proof {
-        RedactionProof::Proven(set) => return Ok(Some(set)),
-        RedactionProof::AwaitingCaller
-            if may_wait && !owner.observed_native_sessions.is_empty() =>
-        {
+    let wait = match (&proof, unproven) {
+        (RedactionProof::AwaitingCaller, Unproven::Keep) => Some(AWAITING_SECRETS),
+        // A conversation that nobody can name is never resumed.
+        (RedactionProof::AwaitingCaller, Unproven::AskCaller) => {
+            (!owner.observed_native_sessions.is_empty()).then_some(AWAITING_SECRETS)
+        }
+        (RedactionProof::Changed, Unproven::Keep) => Some(AWAITING_CREDENTIALS),
+        _ => None,
+    };
+    match (proof, wait) {
+        (RedactionProof::Proven(set), _) => return Ok(Some(set)),
+        (_, Some(reason)) => {
             spec.purge_excluded(&lease.run_dir(&owner.execution_id))?;
             let excess = (m.pending.len() + 1).saturating_sub(MAX_PENDING);
             let oldest: Vec<_> = m.pending.iter().take(excess).cloned().collect();
@@ -209,12 +264,14 @@ pub(super) async fn settle(
                 native_sessions: owner.observed_native_sessions.clone(),
                 base_generation: owner.base_generation,
                 since: now(),
+                worker: owner.worker,
+                published: false,
             });
-            retained(m, "awaiting_secrets");
+            retained(m, reason);
             inactive(m);
             lease.write_manifest(m)?;
         }
-        _ => {
+        (_, None) => {
             // The refusal is written first: a crash in between must not
             // leave a conversation that merely looks unknown.
             m.refuse(
@@ -281,6 +338,13 @@ pub(super) fn discard(
             CREDENTIALS_CHANGED,
         );
     }
+    let reason = m
+        .last_publication
+        .as_ref()
+        .and_then(|p| p.reason.as_deref());
+    if matches!(reason, Some(AWAITING_SECRETS | AWAITING_CREDENTIALS)) {
+        retained(m, CREDENTIALS_CHANGED);
+    }
     lease.write_manifest(m)?;
     for run in runs {
         lease.remove_run_dir(&run.execution_id)?;
@@ -310,6 +374,45 @@ pub(super) fn check_resumable(
         return refused(CHANGED);
     }
     Ok(())
+}
+
+/// Why a profile is still held. Whoever starts an agent may read this, so it
+/// names no path and no runtime endpoint; the record and the log have those.
+pub(super) fn held_reason(m: &ProfileManifest) -> &'static str {
+    match m.cleanup.as_ref().map(|cleanup| cleanup.reason) {
+        Some(CleanupReason::LivenessUnknown) => {
+            "its container may still exist, or awman cannot tell whose it is"
+        }
+        Some(CleanupReason::RuntimeUnavailable) => {
+            "the runtime that ran it does not answer, or awman now uses another one"
+        }
+        Some(CleanupReason::CleanupTimeout) => "the runtime did not answer in time",
+        Some(CleanupReason::SnapshotRejected) => "its history could not be sanitized",
+        Some(CleanupReason::SnapshotIo) => "its history could not be read or saved",
+        _ => "its awman process ended before the cleanup",
+    }
+}
+
+/// Look for a lost launch's container with [`LaunchClient::end`] around it: a
+/// client that is left can create the container after the look, so only a look
+/// that follows the last client proves that it is gone. The look comes even
+/// when a client cannot be ended: that must never keep a container alive that
+/// is there to be stopped, and it may be the container that keeps the client.
+///
+/// [`LaunchClient::end`]: crate::engine::agent_runtime::launch_client::LaunchClient::end
+pub(super) fn confirm_gone(
+    deadline: Instant,
+    end_clients: impl Fn(Instant) -> Result<(), EngineError>,
+    look: impl Fn() -> Result<bool, EngineError>,
+) -> Result<bool, EngineError> {
+    let now = Instant::now();
+    let ended = end_clients(now + deadline.saturating_duration_since(now) / 4);
+    let gone = look()?;
+    if ended.is_ok() || !gone {
+        return Ok(gone);
+    }
+    end_clients(deadline)?;
+    look()
 }
 
 /// The endpoint that ran an execution is the only one that can prove its
@@ -346,11 +449,13 @@ pub(super) fn current_endpoint(
 /// Stop and remove the container of a lost launch, in whatever state it is:
 /// one that was created and never started is in no listing of running or
 /// stopped containers. It is looked up by its name and by its label.
+/// Without `stop` it is only looked for.
 /// `Ok(true)` when none is left; `saw` is told when one was there.
 pub(super) fn remove_lost_container(
     runtime: &dyn AgentRuntimeEngine,
     owner: &ProfileOwner,
     deadline: Instant,
+    stop: bool,
     saw: impl Fn(),
 ) -> Result<bool, EngineError> {
     let execution = owner.execution_id.as_str();
@@ -362,6 +467,9 @@ pub(super) fn remove_lost_container(
             return Ok(false);
         }
         saw();
+        if !stop {
+            return Ok(false);
+        }
         // Nobody waits for this agent any more, and its output is lost.
         let kill = StopRequest::kill(deadline.saturating_duration_since(Instant::now()));
         runtime.stop(&handle, &kill)?.into_result()?;
@@ -429,7 +537,8 @@ pub enum ProfileRecoveryOutcome {
     NothingToDo,
     /// The redacted history is saved; its conversation can be resumed.
     Published { generation: u64 },
-    /// The profile is free. The history waits for the command's secrets.
+    /// The profile is free. The history waits for the command's secrets, or
+    /// for a process that knows the run's credentials.
     AwaitingSecrets { until: DateTime<Utc> },
     /// The profile is free, and nothing of the run was published. The reason
     /// is `credentials_changed` or says why there was nothing to publish.
@@ -482,42 +591,66 @@ impl ProfileRecovery {
     /// that lives on, and stops and removes a container that it finds. The
     /// history is then published, set aside or refused, and the profile is
     /// free without `agents profile close`. Safe to call again at any time.
+    ///
+    /// For the daemon that ran the execution: only for its own runs is a
+    /// credential that it cannot find again a changed one.
     pub async fn recover_lost_run(
         &self,
         session: &Session,
         execution_id: &ExecutionId,
     ) -> Result<ProfileRecoveryOutcome, CommandError> {
-        let repo = ProfileRepoBinding::from_session(session)?;
-        let paths = DataPaths::from_env(session.env())?;
-        for row in list_profiles(&paths, &repo, None)? {
+        for row in rows(session, None)? {
             if row.execution_id.as_ref() == Some(execution_id) {
-                return self.recover(session, &row).await;
+                return self
+                    .recover(session, &row, ReconcileMode::RecoverLost, true)
+                    .await;
             }
-            if let Some(run) = row
-                .pending
-                .iter()
-                .find(|run| &run.execution_id == execution_id)
-            {
-                return Ok(awaiting(run));
+            let waits = |run: &PendingHistory| &run.execution_id == execution_id;
+            if let Some(run) = row.pending.iter().find(|run| waits(run)) {
+                return self.settle_again(session, &row, run).await;
             }
         }
         Ok(ProfileRecoveryOutcome::NothingToDo)
     }
 
-    /// Recover every profile of the session's repository that a lost run
-    /// still holds, and end the waits that lasted too long.
+    /// Look at every profile of the session's repository that a lost run
+    /// still holds, and end the waits that lasted too long. Commands wait for
+    /// this, so nothing is stopped here: a container that is left keeps only
+    /// its own profile held, until a launch wants that profile, the command's
+    /// cleanup or [`ProfileUpkeep`](super::profile_upkeep::ProfileUpkeep).
     pub async fn reconcile_repository(&self, session: &Session) -> Result<(), CommandError> {
-        let repo = ProfileRepoBinding::from_session(session)?;
-        let paths = DataPaths::from_env(session.env())?;
-        for row in list_profiles(&paths, &repo, None)? {
+        for row in rows(session, None)? {
             let outcome = if row.state.admits_writer() {
-                self.end_expired_waits(session, &row)
+                self.end_waits(&layout_of(session, &row)?.1, &row.pending)
             } else {
-                self.recover(session, &row).await.map(drop)
+                let look = ReconcileMode::VerifyLost;
+                self.recover(session, &row, look, false).await.map(drop)
             };
-            if let Err(error) = outcome {
-                tracing::warn!(profile=%row.name, %error, "profile reconciliation failed; continuing with other profiles");
+            unless_ok(&row, outcome);
+        }
+        Ok(())
+    }
+
+    /// Release the profiles called `names` for a launch that wants them:
+    /// stop what a lost run left, and publish the histories that this process
+    /// can prove. Other profiles are not looked at.
+    pub async fn recover_requested(
+        &self,
+        session: &Session,
+        agent: Option<&AgentName>,
+        names: &[SettingsProfileName],
+    ) -> Result<(), CommandError> {
+        for row in rows(session, agent)? {
+            if !names.iter().any(|name| name.as_str() == row.name) {
+                continue;
             }
+            let outcome = if row.state.admits_writer() {
+                self.publish_proven(session, &row).await
+            } else {
+                let stop = ReconcileMode::RecoverLost;
+                self.recover(session, &row, stop, false).await.map(drop)
+            };
+            unless_ok(&row, outcome);
         }
         Ok(())
     }
@@ -533,14 +666,16 @@ impl ProfileRecovery {
         def: &AgentDefinition,
     ) -> Result<Option<ProfileSession>, CommandError> {
         if let Some(name) = &request.name {
-            self.reconcile_repository(session).await?;
+            self.recover_requested(session, Some(agent), std::slice::from_ref(name))
+                .await?;
             if let (Some(id), Some(spec)) = (&request.agent_session, &def.profile_state) {
                 self.settle_resumed(session, agent, name, id, spec).await?;
             }
         }
         let session = session.clone();
         let agent = agent.clone();
-        let request = request.clone();
+        let mut request = request.clone();
+        request.worker |= self.credentials.for_worker_command();
         let run = run.clone();
         let def = def.clone();
         let runtime = self.runtime.clone();
@@ -570,7 +705,7 @@ impl ProfileRecovery {
                 runtime,
                 spec,
                 TurnStateAtExit::Interrupted,
-                RunHistory::Recovered(Some(Box::new(self.lost(session, agent)?))),
+                RunHistory::Recovered(Some(Box::new(self.lost(session, agent)?)), Unproven::Refuse),
             )
             .await?;
         }
@@ -589,74 +724,88 @@ impl ProfileRecovery {
             session: session.clone(),
             agent: agent.clone(),
             credentials: self.credentials.clone(),
+            resolved: Default::default(),
         })
     }
 
-    fn layout(
-        &self,
-        session: &Session,
-        row: &ProfileListing,
-    ) -> Result<(AgentName, ProfileLayout), CommandError> {
-        let repo = ProfileRepoBinding::from_session(session)?;
-        let paths = DataPaths::from_env(session.env())?;
-        let agent = AgentName::new(&row.agent)?;
-        let name = SettingsProfileName::parse(&row.name)
-            .map_err(|e| CommandError::Other(e.to_string()))?;
-        let layout = ProfileLayout::new(&paths, &repo, &agent, &name);
-        Ok((agent, layout))
-    }
-
+    /// `daemon` when the daemon that ran the execution asks.
     async fn recover(
         &self,
         session: &Session,
         row: &ProfileListing,
+        mode: ReconcileMode,
+        daemon: bool,
     ) -> Result<ProfileRecoveryOutcome, CommandError> {
-        let held = |reason: &str| {
-            Ok(ProfileRecoveryOutcome::Held {
-                reason: reason.into(),
-            })
-        };
-        let (agent, layout) = self.layout(session, row)?;
+        let (agent, layout) = layout_of(session, row)?;
         let Some(lease) = layout.try_lock(Duration::ZERO)? else {
-            return held("another awman process uses the profile");
+            return Ok(held("another awman process uses the profile"));
         };
         let Some(m) = lease.read_manifest()? else {
             return Ok(ProfileRecoveryOutcome::NothingToDo);
         };
+        let definition = crate::engine::agent::AgentRegistry::resolve_for_session(session, &agent)?;
+        let Some(spec) = definition.profile_state.clone() else {
+            return Ok(held("the agent declares no profile state layout any more"));
+        };
+        let runtime = settings_profile::recorded_runtime(session, &m, self.runtime.clone());
+        let ours = daemon && m.owner.as_ref().is_some_and(|owner| owner.worker);
+        let unproven = if ours {
+            Unproven::AskCaller
+        } else {
+            Unproven::Keep
+        };
+        let history = RunHistory::Recovered(Some(Box::new(self.lost(session, &agent)?)), unproven);
+        self.settle_lost(&lease, m, mode, runtime, spec, history)
+            .await
+    }
+
+    /// Recover a lost run without its session, so without any credential: its
+    /// container goes, the profile is released, and its history waits.
+    pub(super) async fn recover_unattended(
+        &self,
+        layout: &ProfileLayout,
+        spec: ProfileStateSpec,
+    ) -> Result<ProfileRecoveryOutcome, CommandError> {
+        let Some(lease) = layout.try_lock(Duration::ZERO)? else {
+            return Ok(held("another awman process uses the profile"));
+        };
+        let Some(m) = lease.read_manifest()? else {
+            return Ok(ProfileRecoveryOutcome::NothingToDo);
+        };
+        if m.state_layout != spec.layout_key() {
+            return Ok(held("the profile has another provider state layout"));
+        }
+        let (mode, runtime) = (ReconcileMode::RecoverLost, self.runtime.clone());
+        let history = RunHistory::Recovered(None, Unproven::Keep);
+        self.settle_lost(&lease, m, mode, runtime, spec, history)
+            .await
+    }
+
+    async fn settle_lost(
+        &self,
+        lease: &ProfileLease,
+        mut m: ProfileManifest,
+        mode: ReconcileMode,
+        runtime: Arc<dyn AgentRuntimeEngine>,
+        spec: ProfileStateSpec,
+        history: RunHistory,
+    ) -> Result<ProfileRecoveryOutcome, CommandError> {
+        self.discard_expired(lease, &mut m)?;
         let Some(owner) = m.owner.clone() else {
             return Ok(ProfileRecoveryOutcome::NothingToDo);
         };
-        let definition = crate::engine::agent::AgentRegistry::resolve_for_session(session, &agent)?;
-        let Some(spec) = definition.profile_state.clone() else {
-            return held("the agent declares no profile state layout any more");
-        };
-        let runtime = settings_profile::recorded_runtime(session, &m, self.runtime.clone());
         let before = m.current_generation;
-        let m = settings_profile::reconcile_inner(
-            &lease,
-            m,
-            ReconcileMode::RecoverLost,
-            runtime,
-            Some(spec),
-            TurnStateAtExit::Interrupted,
-            RunHistory::Recovered(Some(Box::new(self.lost(session, &agent)?))),
-        )
-        .await?;
+        let turn = TurnStateAtExit::Interrupted;
+        let m =
+            settings_profile::reconcile_inner(lease, m, mode, runtime, Some(spec), turn, history)
+                .await?;
         if !m.state.admits_writer() {
-            let cleanup = m.cleanup.as_ref();
-            return Ok(ProfileRecoveryOutcome::Held {
-                reason: cleanup
-                    .and_then(|c| c.last_error.clone())
-                    .unwrap_or_else(|| {
-                        cleanup.map_or_else(String::new, |c| format!("{:?}", c.reason))
-                    }),
-            });
+            let detail = m.cleanup.as_ref().and_then(|c| c.last_error.as_deref());
+            tracing::warn!(profile = %m.name, execution = %owner.execution_id, detail, "the profile of a lost run stays held");
+            return Ok(held(held_reason(&m)));
         }
-        if let Some(run) = m
-            .pending
-            .iter()
-            .find(|run| run.execution_id == owner.execution_id)
-        {
+        let waits = |run: &&PendingHistory| run.execution_id == owner.execution_id;
+        if let Some(run) = m.pending.iter().find(waits) {
             return Ok(awaiting(run));
         }
         if m.current_generation > before || m.current_generation > owner.base_generation {
@@ -673,8 +822,7 @@ impl ProfileRecovery {
     }
 
     fn expired(&self, run: &PendingHistory) -> bool {
-        // Already published; only its copy is left.
-        if run.native_sessions.is_empty() {
+        if run.published {
             return true;
         }
         let Ok(since) = DateTime::parse_from_rfc3339(&run.since) else {
@@ -687,30 +835,125 @@ impl ProfileRecovery {
             || waited < chrono::Duration::minutes(-5)
     }
 
-    fn end_expired_waits(
+    fn discard_expired(
         &self,
-        session: &Session,
-        row: &ProfileListing,
+        lease: &ProfileLease,
+        m: &mut ProfileManifest,
     ) -> Result<(), CommandError> {
-        // The profile is only locked when there is something to do: a lock
-        // held for a moment makes another command's launch fail.
-        if !row.pending.iter().any(|run| self.expired(run)) {
-            return Ok(());
-        }
-        let (_, layout) = self.layout(session, row)?;
-        let Some(lease) = layout.try_lock(Duration::ZERO)? else {
-            return Ok(());
-        };
-        let Some(mut m) = lease.read_manifest()? else {
-            return Ok(());
-        };
         let expired: Vec<_> = m
             .pending
             .iter()
             .filter(|run| self.expired(run))
             .cloned()
             .collect();
-        discard(&lease, &mut m, &expired)
+        discard(lease, m, &expired)
+    }
+
+    /// End the waits of one profile that lasted too long. `pending` is what
+    /// its record said without the lock. Needs no credential.
+    pub(super) fn end_waits(
+        &self,
+        layout: &ProfileLayout,
+        pending: &[PendingHistory],
+    ) -> Result<(), CommandError> {
+        // The profile is only locked when there is something to do: a lock
+        // held for a moment makes another command's launch fail.
+        if !pending.iter().any(|run| self.expired(run)) || !layout.exists() {
+            return Ok(());
+        }
+        let Some(lease) = layout.try_lock(Duration::ZERO)? else {
+            return Ok(());
+        };
+        match lease.read_manifest()? {
+            Some(mut m) => self.discard_expired(&lease, &mut m),
+            None => Ok(()),
+        }
+    }
+
+    /// Publish the waiting histories of a free profile that this process can
+    /// prove. The others keep waiting.
+    async fn publish_proven(
+        &self,
+        session: &Session,
+        row: &ProfileListing,
+    ) -> Result<(), CommandError> {
+        if row.pending.is_empty() {
+            return Ok(());
+        }
+        let (agent, layout) = layout_of(session, row)?;
+        let Some(lease) = layout.try_lock(Duration::ZERO)? else {
+            return Ok(());
+        };
+        let Some(mut m) = lease.read_manifest()? else {
+            return Ok(());
+        };
+        self.discard_expired(&lease, &mut m)?;
+        let definition = crate::engine::agent::AgentRegistry::resolve_for_session(session, &agent)?;
+        let Some(spec) = definition.profile_state.as_ref() else {
+            return Ok(());
+        };
+        let lost = self.lost(session, &agent)?;
+        for run in m.pending.clone() {
+            if let RedactionProof::Proven(set) = lost.check(&lease, &run.execution_id).await? {
+                publish_waiting(&lease, &mut m, run, spec, set).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The daemon asks again about a run whose history already waits, perhaps
+    /// because another process released the profile first.
+    async fn settle_again(
+        &self,
+        session: &Session,
+        row: &ProfileListing,
+        run: &PendingHistory,
+    ) -> Result<ProfileRecoveryOutcome, CommandError> {
+        let (agent, layout) = layout_of(session, row)?;
+        let Some(lease) = layout.try_lock(Duration::ZERO)? else {
+            // The container is gone, and the history can wait.
+            return Ok(awaiting(run));
+        };
+        let Some(mut m) = lease.read_manifest()? else {
+            return Ok(ProfileRecoveryOutcome::NothingToDo);
+        };
+        self.discard_expired(&lease, &mut m)?;
+        let current = |m: &ProfileManifest| {
+            let mut pending = m.pending.iter();
+            pending
+                .find(|p| p.execution_id == run.execution_id)
+                .cloned()
+        };
+        let Some(run) = current(&m).filter(|_| m.state.admits_writer()) else {
+            return Ok(ProfileRecoveryOutcome::NothingToDo);
+        };
+        let definition = crate::engine::agent::AgentRegistry::resolve_for_session(session, &agent)?;
+        let Some(spec) = definition.profile_state.as_ref() else {
+            return Ok(awaiting(&run));
+        };
+        let lost = self.lost(session, &agent)?;
+        let discarded = || {
+            Ok(ProfileRecoveryOutcome::Discarded {
+                reason: CREDENTIALS_CHANGED.into(),
+            })
+        };
+        match lost.check(&lease, &run.execution_id).await? {
+            RedactionProof::Proven(set) => {
+                match publish_waiting(&lease, &mut m, run, spec, set).await {
+                    Ok(()) => Ok(ProfileRecoveryOutcome::Published {
+                        generation: m.current_generation,
+                    }),
+                    Err(CommandError::NativeSessionNotFound) => discarded(),
+                    Err(error) => Err(error),
+                }
+            }
+            RedactionProof::AwaitingCaller if !run.native_sessions.is_empty() => Ok(awaiting(&run)),
+            _ if !run.worker => Ok(awaiting(&run)),
+            _ => {
+                discard(&lease, &mut m, &[run])?;
+                discarded()
+            }
+        }
     }
 
     /// `id` is resumed while its history may wait for secrets: check it with
@@ -748,9 +991,9 @@ impl ProfileRecovery {
             .check(&lease, &run.execution_id)
             .await?
         {
-            RedactionProof::Proven(set) => publish_waiting(&lease, m, run, spec, set).await,
+            RedactionProof::Proven(set) => publish_waiting(&lease, &mut m, run, spec, set).await,
             // Nothing was sent, so nothing was wrong: the copy keeps waiting.
-            RedactionProof::AwaitingCaller if self.credentials.caller(session).is_empty() => {
+            RedactionProof::AwaitingCaller if !self.credentials.command_brought_secrets() => {
                 check_resumable(&m, id)
             }
             _ => {
@@ -758,6 +1001,39 @@ impl ProfileRecovery {
                 check_resumable(&m, id)
             }
         }
+    }
+}
+
+/// The profiles of the session's repository, as their records read now.
+fn rows(session: &Session, agent: Option<&AgentName>) -> Result<Vec<ProfileListing>, CommandError> {
+    let repo = ProfileRepoBinding::from_session(session)?;
+    let paths = DataPaths::from_env(session.env())?;
+    Ok(list_profiles(&paths, &repo, agent)?)
+}
+
+fn layout_of(
+    session: &Session,
+    row: &ProfileListing,
+) -> Result<(AgentName, ProfileLayout), CommandError> {
+    let repo = ProfileRepoBinding::from_session(session)?;
+    let paths = DataPaths::from_env(session.env())?;
+    let agent = AgentName::new(&row.agent)?;
+    let name =
+        SettingsProfileName::parse(&row.name).map_err(|e| CommandError::Other(e.to_string()))?;
+    let layout = ProfileLayout::new(&paths, &repo, &agent, &name);
+    Ok((agent, layout))
+}
+
+/// One profile's failure never keeps the others from being looked at.
+fn unless_ok(row: &ProfileListing, outcome: Result<(), CommandError>) {
+    if let Err(error) = outcome {
+        tracing::warn!(profile=%row.name, %error, "profile reconciliation failed; continuing with other profiles");
+    }
+}
+
+fn held(reason: &str) -> ProfileRecoveryOutcome {
+    ProfileRecoveryOutcome::Held {
+        reason: reason.into(),
     }
 }
 
@@ -778,7 +1054,7 @@ pub(super) fn redaction_key(session: &Session) -> Result<RedactionKeyFile, Comma
 /// Publish a waiting run's history into the newest generation.
 async fn publish_waiting(
     lease: &ProfileLease,
-    mut m: ProfileManifest,
+    m: &mut ProfileManifest,
     run: PendingHistory,
     spec: &ProfileStateSpec,
     set: RedactionSet,
@@ -800,16 +1076,36 @@ async fn publish_waiting(
     if !run.native_sessions.iter().all(kept) {
         // The newer history and this one share a file, and the newer one
         // wins. What is left cannot be resumed.
-        discard(lease, &mut m, &[run])?;
+        discard(lease, m, &[run])?;
         return Err(CommandError::NativeSessionNotFound);
     }
     let generation = m.current_generation + 1;
+    // A run that was lost before it named its conversation may still have
+    // saved one, as an ordinary publication would find it.
+    let mut found = run.native_sessions.clone();
+    found.extend(
+        snapshot
+            .sessions
+            .iter()
+            .filter(|id| {
+                let named = |record: &NativeSessionRecord| &record.id == *id;
+                !run.native_sessions.contains(id)
+                    && !m.native_sessions.iter().any(named)
+                    && (spec.allow_leading_dash || !id.as_str().starts_with('-'))
+            })
+            .cloned(),
+    );
+    if found.len() + m.native_sessions.len() > MAX_NATIVE_SESSIONS {
+        return Err(CommandError::Other(
+            "native session record budget exceeded".into(),
+        ));
+    }
     m.native_sessions
         .retain(|record| kept(&record.id) && !run.native_sessions.contains(&record.id));
     for record in &mut m.native_sessions {
         record.last_generation = generation;
     }
-    for id in &run.native_sessions {
+    for id in &found {
         m.native_sessions.push(NativeSessionRecord {
             id: id.clone(),
             first_generation: generation,
@@ -828,20 +1124,60 @@ async fn publish_waiting(
         status: PublicationStatus::Published,
         reason: None,
     });
-    // Without conversations, the entry only says that its copy must go.
+    // From here on the entry only says that its copy must go.
     for pending in &mut m.pending {
         if pending.execution_id == run.execution_id {
+            pending.published = true;
             pending.native_sessions.clear();
         }
     }
-    lease.publish(stage, &m)?;
+    lease.publish(stage, m)?;
     let published: Vec<_> = m
         .pending
         .iter()
-        .filter(|pending| pending.native_sessions.is_empty())
+        .filter(|pending| pending.published)
         .cloned()
         .collect();
-    discard(lease, &mut m, &published)?;
+    discard(lease, m, &published)?;
     lease.prune_generations(&[generation, generation.saturating_sub(1)])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// `lives`: how many looks the client outlives.
+    fn confirm(lives: usize, found: bool) -> (Option<bool>, String) {
+        let (looks, steps) = (Cell::new(0), RefCell::new(String::new()));
+        let result = confirm_gone(
+            Instant::now() + Duration::from_secs(20),
+            |by| {
+                assert!(by <= Instant::now() + Duration::from_secs(20));
+                steps.borrow_mut().push('c');
+                if looks.get() >= lives {
+                    Ok(())
+                } else {
+                    Err(EngineError::Container("still there".into()))
+                }
+            },
+            || {
+                steps.borrow_mut().push('l');
+                looks.set(looks.get() + 1);
+                Ok(!found)
+            },
+        );
+        (result.ok(), steps.into_inner())
+    }
+
+    /// The container of a client that cannot be ended is stopped all the
+    /// same, and only a look after the last client proves anything.
+    #[test]
+    fn a_client_that_stays_never_keeps_its_container_from_being_looked_for() {
+        assert_eq!(confirm(0, false), (Some(true), "cl".into()));
+        assert_eq!(confirm(1, false), (Some(true), "clcl".into()));
+        assert_eq!(confirm(9, false), (None, "clc".into()));
+        assert_eq!(confirm(9, true), (Some(false), "cl".into()));
+    }
 }

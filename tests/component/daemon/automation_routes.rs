@@ -529,3 +529,53 @@ async fn a_lost_run_ends_with_the_conversation_that_was_seen() {
     }
     restarted.shutdown().await;
 }
+
+/// A history that waits for its secrets is deleted on time by the daemon
+/// alone: no session, command or repository folder has to be there.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg(unix)] // settings profiles are unix-only
+async fn a_start_deletes_the_histories_that_waited_too_long() {
+    use awman::data::{
+        fs::{agent_profiles::*, DataPaths},
+        ids::ExecutionId,
+        session::AgentName,
+        settings_profile::{NativeSessionId, SettingsProfileName},
+    };
+    use std::time::Duration;
+    let sandbox = support::sandbox(
+        "daemon::automation_routes::a_start_deletes_the_histories_that_waited_too_long",
+    );
+    let folder = sandbox.work().join("gone");
+    std::fs::create_dir_all(&folder).unwrap();
+    let repo = ProfileRepoBinding::new(&folder).unwrap();
+    std::fs::remove_dir(&folder).unwrap();
+    let paths = DataPaths::from_env(&support::env_snapshot(&sandbox)).unwrap();
+    let agent = AgentName::new("claude").unwrap();
+    let mut copies = vec![];
+    for (name, hours) in [("expired", 25), ("recent", 1)] {
+        let name = SettingsProfileName::parse(name).unwrap();
+        let layout = ProfileLayout::new(&paths, &repo, &agent, &name);
+        let lease = layout.try_lock(Duration::ZERO).unwrap().unwrap();
+        let mut manifest = ProfileManifest::new(&repo, &agent, &name);
+        let execution_id = ExecutionId::new();
+        copies.push(lease.create_run_dir(&execution_id).unwrap());
+        manifest.pending.push(PendingHistory {
+            execution_id,
+            native_sessions: vec![NativeSessionId::parse("session-1").unwrap()],
+            base_generation: 0,
+            since: (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339(),
+            worker: true,
+            published: false,
+        });
+        lease.write_manifest(&manifest).unwrap();
+    }
+    let server = Api::with_config(&sandbox, worker_config()).await;
+    awman_test_support::wait_for_async(
+        "the expired history to be deleted",
+        Duration::from_secs(30),
+        || async { (!copies[0].exists()).then_some(()) },
+    )
+    .await;
+    assert!(copies[1].exists());
+    server.shutdown().await;
+}

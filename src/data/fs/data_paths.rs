@@ -148,7 +148,12 @@ impl DataPaths {
     /// Per-repo state directory: `<root>/repos/<first 16 hex of sha256(git_root)>`.
     pub fn repo_state_dir(&self, git_root: &Path) -> TrustedBase {
         let hash = crate::data::fs::hash::sha256_hex(git_root.to_string_lossy().as_bytes());
-        self.root.beneath("repos").beneath(&hash[..16])
+        self.repos_dir().beneath(&hash[..16])
+    }
+
+    /// Holds one state directory for each repository.
+    pub fn repos_dir(&self) -> TrustedBase {
+        self.root.beneath("repos")
     }
 
     /// Path to the shared sqlite database (`<root>/awman.db`).

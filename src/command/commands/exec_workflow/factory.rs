@@ -671,6 +671,7 @@ impl CommandLayerFactory {
                 .clone()
                 .or_else(|| self.settings_profile.clone()),
             agent_session: None,
+            worker: self.engines.ephemeral_secrets.for_worker_command(),
         };
         // Entering the settings profile blocks, so it runs on the blocking
         // pool. Credentials mirror the same step in `chat` and `exec_prompt`

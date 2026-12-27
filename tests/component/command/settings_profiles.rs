@@ -1970,8 +1970,9 @@ async fn retired_or_lost_profile_redaction_withholds_new_history() {
         awman::data::fs::agent_profiles::PublicationStatus::RetainedPrevious
     ));
     assert!(before.try_lock(Duration::ZERO).unwrap().is_some());
-    // A run that was lost with its set is refused by its own conversation,
-    // and the rest of the profile stays usable.
+    // A run that was lost with its set publishes nothing. Without any
+    // credential this process cannot tell that one changed, so it waits, and
+    // the rest of the profile stays usable.
     let mut profile = start(&session, "lost-redaction", runtime.clone()).await;
     let id = NativeSessionId::parse("11111111-1111-4111-8111-111111111111").unwrap();
     transcript(&profile, id.as_str());
@@ -2004,11 +2005,10 @@ async fn retired_or_lost_profile_redaction_withholds_new_history() {
     .unwrap();
     assert_eq!(manifest.state, ProfileState::Inactive);
     assert_eq!(manifest.history_unavailable, None);
-    assert_eq!(manifest.refused.len(), 1);
-    assert_eq!(
-        (&manifest.refused[0].id, &*manifest.refused[0].reason),
-        (&id, "credentials_changed")
-    );
+    assert!(manifest.refused.is_empty());
+    assert_eq!(manifest.pending.len(), 1);
+    assert_eq!(manifest.pending[0].native_sessions, [id]);
+    assert!(manifest.native_sessions.is_empty());
     s.finish();
 }
 

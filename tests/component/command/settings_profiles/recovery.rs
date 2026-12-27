@@ -10,6 +10,7 @@ use awman::{
             profile_recovery::{
                 ProfileRecovery, ProfileRecoveryOutcome as Outcome, RunCredentials,
             },
+            profile_upkeep::ProfileUpkeep,
             settings_profile::{ProfileRequest, ProfileSession},
         },
         error::CommandError,
@@ -45,6 +46,10 @@ const SENT: &str = "sent/s3cret+\"three\"=";
 struct Offered {
     host: Mutex<Vec<&'static str>>,
     sent: Mutex<Vec<&'static str>>,
+    /// The Git credential that every command of the session has.
+    session: Mutex<Vec<&'static str>>,
+    /// The next launch serves a command of the daemon's worker.
+    worker: Mutex<bool>,
 }
 fn set_of(values: &[&str]) -> RedactionSet {
     let set = RedactionSet::new();
@@ -58,7 +63,15 @@ impl RunCredentials for Offered {
         set_of(&self.host.lock().unwrap())
     }
     fn caller(&self, _: &Session) -> RedactionSet {
-        set_of(&self.sent.lock().unwrap())
+        let set = set_of(&self.sent.lock().unwrap());
+        set.absorb(&set_of(&self.session.lock().unwrap()));
+        set
+    }
+    fn command_brought_secrets(&self) -> bool {
+        !self.sent.lock().unwrap().is_empty()
+    }
+    fn for_worker_command(&self) -> bool {
+        *self.worker.lock().unwrap()
     }
 }
 
@@ -99,10 +112,26 @@ impl World {
         ProfileRecovery::with(self.runtime.clone(), self.offered.clone())
             .with_clock(move || *clock.lock().unwrap())
     }
-    /// A run that was given `values`, of which `sent` came with the command,
-    /// wrote them all into its conversation, and was then lost.
+    /// A run of the daemon's worker, or in the foreground.
+    async fn launch(&self, worker: bool) -> ProfileSession {
+        *self.offered.worker.lock().unwrap() = worker;
+        let p = self.enter(&request("review", None), &run()).await.unwrap();
+        *self.offered.worker.lock().unwrap() = false;
+        p
+    }
+    /// A run of the daemon that was given `values`, of which `sent` came with
+    /// the command, wrote them all into its conversation, and was then lost.
     async fn crash(&self, values: &[&str], sent: &[&str], seen: bool) -> ExecutionId {
-        let mut p = start(&self.session, "review", self.runtime.clone()).await;
+        let p = self.launch(true).await;
+        self.lose(p, values, sent, seen)
+    }
+    fn lose(
+        &self,
+        mut p: ProfileSession,
+        values: &[&str],
+        sent: &[&str],
+        seen: bool,
+    ) -> ExecutionId {
         self.write_history(&p, values);
         p.bind_run_redaction(set_of(values), &set_of(sent)).unwrap();
         p.launch_attempted().unwrap();
@@ -124,6 +153,17 @@ impl World {
             text.push_str(&format!("{line}\n"));
         }
         std::fs::write(file, text).unwrap();
+    }
+    fn upkeep(&self) -> Arc<ProfileUpkeep> {
+        Arc::new(ProfileUpkeep::with(self.recovery(), self.session.env()).unwrap())
+    }
+    /// What every command of the repository does before and after its work.
+    async fn reconcile(&self) {
+        let recovery = self.recovery();
+        recovery.reconcile_repository(&self.session).await.unwrap();
+    }
+    fn pass(&self, hours: i64) {
+        *self.clock.lock().unwrap() = chrono::Utc::now() + chrono::Duration::hours(hours);
     }
     async fn recover(&self, id: &ExecutionId) -> Outcome {
         self.recovery()
@@ -205,6 +245,7 @@ impl World {
 fn assert_credentials_changed(result: Result<(), CommandError>) {
     let error = result.unwrap_err();
     assert_eq!(error.code(), "credentials_changed", "{error}");
+    assert_eq!(error.http_status(), 409);
 }
 fn discarded() -> Outcome {
     Outcome::Discarded {
@@ -245,11 +286,15 @@ async fn a_lost_run_is_published_redacted_and_its_conversation_can_be_resumed() 
 #[tokio::test]
 async fn a_run_lost_before_its_conversation_was_seen_keeps_the_earlier_ones() {
     let world = World::new().await;
-    world.crash(&[HOST], &[], false).await;
+    let id = world.crash(&[HOST], &[], false).await;
     // Any launch recovers first; nobody has to close the profile.
     world.resume(EARLIER).await.unwrap();
+    assert_waits_privately(&world, &id);
+    // The daemon that ran it knows that its credential changed.
+    assert_eq!(world.recover(&id).await, discarded());
     assert!(world.manifest().refused.is_empty());
     world.assert_no_secret_on_disk();
+    world.resume(EARLIER).await.unwrap();
 }
 
 #[tokio::test]
@@ -296,7 +341,7 @@ async fn a_missing_or_replaced_key_or_record_refuses() {
 async fn a_value_added_during_the_run_is_part_of_the_proof() {
     for (offered, published) in [(vec![HOST, ADDED], true), (vec![HOST], false)] {
         let world = World::new().await;
-        let mut p = start(&world.session, "review", world.runtime.clone()).await;
+        let mut p = world.launch(true).await;
         let set = set_of(&[HOST]);
         p.bind_run_redaction(set.clone(), &set_of(&[])).unwrap();
         p.launch_attempted().unwrap();
@@ -365,7 +410,7 @@ async fn a_lost_run_waits_for_the_secrets_that_its_command_brought() {
 
 #[tokio::test]
 async fn a_wrong_secret_a_day_or_a_close_ends_the_wait() {
-    for end in ["wrong secret", "a day", "clock set back", "close"] {
+    for end in ["wrong secret", "a day", "idle", "clock set back", "close"] {
         let world = World::new().await;
         let id = world.crash(&[HOST, SENT], &[SENT], true).await;
         world.offer(&[HOST], &[]);
@@ -375,11 +420,8 @@ async fn a_wrong_secret_a_day_or_a_close_ends_the_wait() {
         ));
         let almost = chrono::Utc::now() + chrono::Duration::minutes(23 * 60 + 58);
         *world.clock.lock().unwrap() = almost;
-        world
-            .recovery()
-            .reconcile_repository(&world.session)
-            .await
-            .unwrap();
+        world.reconcile().await;
+        world.upkeep().end_waits().await;
         assert_waits_privately(&world, &id);
         match end {
             "wrong secret" => {
@@ -387,13 +429,18 @@ async fn a_wrong_secret_a_day_or_a_close_ends_the_wait() {
                 assert_credentials_changed(world.resume(LOST).await);
             }
             "a day" | "clock set back" => {
-                let hours = if end == "a day" { 25 } else { -2 };
-                *world.clock.lock().unwrap() = chrono::Utc::now() + chrono::Duration::hours(hours);
-                world
-                    .recovery()
-                    .reconcile_repository(&world.session)
-                    .await
-                    .unwrap();
+                world.pass(if end == "a day" { 25 } else { -2 });
+                world.reconcile().await;
+            }
+            // Nobody uses the repository again. The daemon needs nothing of
+            // it: neither a session nor its folder.
+            "idle" => {
+                world.pass(25);
+                let work = world.s.work().to_path_buf();
+                let away = work.with_extension("away");
+                std::fs::rename(&work, &away).unwrap();
+                world.upkeep().end_waits().await;
+                std::fs::rename(&away, &work).unwrap();
             }
             _ => {
                 let lease = world.lease();
@@ -417,6 +464,124 @@ async fn a_wrong_secret_a_day_or_a_close_ends_the_wait() {
     }
 }
 
+/// Only the daemon that ran it can say that a credential changed. Every other
+/// process publishes what it can prove, and otherwise destroys nothing.
+#[tokio::test]
+async fn another_process_never_refuses_a_run_that_it_did_not_own() {
+    for proven_by in ["daemon", "launch"] {
+        let world = World::new().await;
+        let id = world.crash(&[HOST], &[], true).await;
+        world.offer(&["another environment"], &[]);
+        world.reconcile().await;
+        assert_waits_privately(&world, &id);
+        world.resume(EARLIER).await.unwrap();
+        world.upkeep().release_lost_runs().await;
+        assert_waits_privately(&world, &id);
+        assert!(world.manifest().refused.is_empty());
+        world.offer(&[HOST], &[]);
+        if proven_by == "daemon" {
+            let outcome = world.recover(&id).await;
+            assert!(matches!(outcome, Outcome::Published { .. }), "{outcome:?}");
+        } else {
+            world.resume(EARLIER).await.unwrap();
+        }
+        assert_eq!(world.published().matches("***").count(), 1);
+        world.assert_no_secret_on_disk();
+        world.resume(LOST).await.unwrap();
+    }
+    // The daemon knows no more about a foreground run than anyone else.
+    let world = World::new().await;
+    let id = world.lose(world.launch(false).await, &[HOST], &[], true);
+    for _ in 0..2 {
+        let outcome = world.recover(&id).await;
+        assert!(matches!(outcome, Outcome::AwaitingSecrets { .. }));
+    }
+    assert_waits_privately(&world, &id);
+    // Resuming it is the one way to ask for an answer.
+    assert_credentials_changed(world.resume(LOST).await);
+    world.assert_refused().await;
+}
+
+/// A session's Git credential is there for each of its commands, so it does
+/// not count as an attempt to send the secrets.
+#[tokio::test]
+async fn a_session_credential_is_not_taken_for_the_secrets_of_the_command() {
+    let world = World::new().await;
+    let id = world.crash(&[HOST, SENT], &[SENT], true).await;
+    world.offer(&[HOST], &[]);
+    *world.offered.session.lock().unwrap() = vec!["git/t0ken"];
+    world.recover(&id).await;
+    assert_credentials_changed(world.resume(LOST).await);
+    assert_waits_privately(&world, &id);
+    world.offer(&[HOST], &[SENT]);
+    world.resume(LOST).await.unwrap();
+    world.assert_no_secret_on_disk();
+}
+
+#[tokio::test]
+async fn a_listing_counts_waiting_histories_and_names_none() {
+    let world = World::new().await;
+    let id = world.crash(&[SENT], &[SENT], true).await;
+    world.recover(&id).await;
+    let repo = ProfileRepoBinding::from_session(&world.session).unwrap();
+    let paths = DataPaths::from_env(world.session.env()).unwrap();
+    let listing = list_profiles(&paths, &repo, None).unwrap();
+    let listing = serde_json::to_value(&listing).unwrap();
+    assert_eq!(listing[0]["waiting_history_count"], 1);
+    let text = listing.to_string();
+    assert!(!text.contains(LOST) && !text.contains(EARLIER), "{text}");
+}
+
+/// Killed while it removed the private copy: neither the rest of the copy nor
+/// its hashes stay behind.
+#[tokio::test]
+async fn an_interrupted_removal_is_finished() {
+    let world = World::new().await;
+    let id = world.crash(&[HOST], &[], true).await;
+    let (copy, record, rest) = {
+        let lease = world.lease();
+        let copy = lease.run_dir(&id);
+        let rest = copy.with_file_name(format!(".{}.removing", id.as_str()));
+        (copy, lease.redaction_record_path(&id), rest)
+    };
+    std::fs::rename(&copy, &rest).unwrap();
+    assert!(record.exists());
+    world.recover(&id).await;
+    assert_eq!(world.manifest().state, ProfileState::Inactive);
+    assert!(!rest.exists() && !record.exists());
+    world.assert_no_secret_on_disk();
+}
+
+/// Other commands only look at a lost run's container. Whoever needs the
+/// profile stops it, and so does the daemon in the background.
+#[tokio::test]
+async fn only_a_launch_of_that_profile_or_the_daemon_stops_a_lost_container() {
+    for by in ["launch", "daemon"] {
+        let world = World::new().await;
+        let id = world.crash(&[HOST], &[], true).await;
+        leave_container(&world, &id, true);
+        world.reconcile().await;
+        let elsewhere = world.enter(&request("other", None), &run()).await.unwrap();
+        elsewhere
+            .leave(world.runtime.clone(), TurnStateAtExit::Complete)
+            .await
+            .unwrap();
+        assert_eq!(world.manifest().state, ProfileState::Closing);
+        assert_eq!(world.runtime.resources.lock().unwrap().stops, 0);
+        if by == "launch" {
+            world.offer(&[HOST], &[]);
+            world.resume(LOST).await.unwrap();
+        } else {
+            // Without a session there is no credential: the history waits.
+            world.upkeep().release_lost_runs().await;
+            assert_waits_privately(&world, &id);
+        }
+        assert_eq!(world.manifest().state, ProfileState::Inactive);
+        let r = world.runtime.resources.lock().unwrap();
+        assert!(r.handle.is_none() && r.stops == 1);
+    }
+}
+
 fn held(outcome: Outcome) -> String {
     let Outcome::Held { reason } = outcome else {
         panic!("the profile must stay held: {outcome:?}");
@@ -432,9 +597,16 @@ async fn a_profile_is_freed_only_by_the_endpoint_that_ran_it() {
     for other in [Some("docker:b"), None] {
         *world.runtime.endpoint.lock().unwrap() = other;
         let reason = held(world.recover(&id).await);
-        assert!(other.is_none() || (reason.contains("docker:a") && reason.contains("docker:b")));
         let busy = world.resume(EARLIER).await.unwrap_err();
         assert!(matches!(busy, CommandError::SettingsProfileBusy(_)));
+        // The answer says what to look at; which endpoints they are stays in
+        // the owner's record and log.
+        for text in [reason, busy.to_string()] {
+            assert!(text.contains("now uses another one"), "{text}");
+            assert!(!text.contains("docker:"), "{text}");
+        }
+        let detail = world.manifest().cleanup.unwrap().last_error.unwrap();
+        assert!(detail.contains("docker:a") && detail.contains("docker:b"));
     }
     *world.runtime.endpoint.lock().unwrap() = Some("docker:a");
     assert!(matches!(
