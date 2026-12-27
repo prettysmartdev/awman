@@ -161,7 +161,7 @@ impl SnapshotStart {
             if let Some(tree) = git.merge_onto(snapshot, &tip, guard)? {
                 return Ok(Start::Files { tree, head: tip });
             }
-            "the changes are in conflict, or Git is older than 2.40"
+            "the changes are in conflict, or Git is older than 2.38"
         } else {
             "both have commits that the other one lacks"
         };

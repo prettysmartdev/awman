@@ -1379,7 +1379,7 @@ If the session's branch has moved on since the snapshot, it matters who pushed:
   or if the branch is not on the remote.
 - **Only somebody else pushed.** The session starts on the newest commit of the
   branch, with the snapshot's changes on top, not committed. If they are in
-  conflict, or the daemon's Git is older than 2.40, the session starts with
+  conflict, or the daemon's Git is older than 2.38, the session starts with
   exactly the snapshot, and the daemon's log says why.
 
 #### Take a snapshot

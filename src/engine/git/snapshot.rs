@@ -563,7 +563,11 @@ impl RemotePushGit {
     }
 
     /// The tree with the snapshot's changes to its own `HEAD` applied to `tip`.
-    /// `None` if they are in conflict, or if this Git can't tell (before 2.40).
+    /// `None` if they are in conflict, or if this Git can't tell (before 2.38).
+    ///
+    /// The snapshot's `HEAD` must be an ancestor of `tip`. It is the only parent
+    /// of the snapshot's commit, so it is the base that Git finds by itself, and
+    /// `--merge-base`, which only Git 2.40 knows, is not needed.
     pub fn merge_onto(
         &self,
         snapshot: &WorkspaceSnapshot,
@@ -571,9 +575,7 @@ impl RemotePushGit {
         guard: &TransportGuard,
     ) -> Result<Option<String>> {
         self.prepare_snapshot_metadata()?;
-        let base = format!("--merge-base={}", snapshot.head);
-        let commit = snapshot.id.commit();
-        let args = ["merge-tree", "--write-tree", &base, tip, commit];
+        let args = ["merge-tree", "--write-tree", tip, snapshot.id.commit()];
         let output = self.snapshot_output(&args, None, guard)?;
         // 1 is a conflict, and 129 a Git that doesn't know the option.
         if matches!(output.status.code(), Some(1 | 129)) {
