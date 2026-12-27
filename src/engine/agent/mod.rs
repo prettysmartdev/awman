@@ -3366,6 +3366,7 @@ mod native_plan_option_tests {
         traces
     }
 
+    #[cfg(unix)]
     #[test]
     fn aw_raw_system_prompt_and_spilled_task_use_separate_channels() {
         let sb = sandbox("aw_raw_system_prompt_and_spilled_task_use_separate_channels");

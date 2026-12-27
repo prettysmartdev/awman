@@ -326,12 +326,16 @@ async fn exec_prompt_delivers_every_library_skill_to_every_builtin_agent() {
         "command::skill_overlays::exec_prompt_delivers_every_library_skill_to_every_builtin_agent",
     );
     let f = fixture(&s, "skills-prompt");
-    super::aw_manifest::seed(
-        &f.engines.agent_engine,
-        &f.session,
-        &mut AgentRunOptions::default(),
-    );
-    for agent in BUILTIN {
+    // awman can inspect aw's manifest only on Unix; elsewhere aw is refused.
+    let aw = cfg!(unix);
+    if aw {
+        super::aw_manifest::seed(
+            &f.engines.agent_engine,
+            &f.session,
+            &mut AgentRunOptions::default(),
+        );
+    }
+    for agent in BUILTIN.iter().filter(|agent| aw || **agent != "aw") {
         let native = first_party(agent)
             .and_then(|def| def.skills_mount)
             .unwrap_or_else(|| panic!("{agent} has no native skills directory"));

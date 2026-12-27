@@ -80,6 +80,29 @@ pub(crate) fn seed(engine: &AgentEngine, session: &Session, run: &mut AgentRunOp
 
 const MINIMAL: &str = include_str!("../../fixtures/aw/manifests/init-minimal/aw.toml");
 
+/// Inspecting aw's inputs needs no-follow file access, which awman has only
+/// on Unix. Elsewhere aw is refused before anything is reviewed or launched.
+#[cfg(not(unix))]
+#[test]
+fn aw_is_refused_where_its_inputs_cannot_be_inspected() {
+    let s = crate::support::sandbox(
+        "command::aw_manifest::aw_is_refused_where_its_inputs_cannot_be_inspected",
+    );
+    let e = engine(&s);
+    let session = super::settings_profiles::session(&s);
+    fs::write(s.work().join("aw.toml"), MINIMAL).unwrap();
+    assert_eq!(
+        e.inspect_aw(&session, &agent(), &AgentRunOptions::default())
+            .err()
+            .unwrap()
+            .code(),
+        "aw_manifest_uninspectable"
+    );
+    drop(session);
+    s.finish();
+}
+
+#[cfg(unix)]
 #[test]
 fn delivery_uses_reviewed_record_across_replacements() {
     let s = crate::support::sandbox(
@@ -157,6 +180,7 @@ fn delivery_uses_reviewed_record_across_replacements() {
     s.finish();
 }
 
+#[cfg(unix)]
 #[test]
 fn sibling_lock_and_process_config_presence_are_bound() {
     let s = crate::support::sandbox(
@@ -214,6 +238,7 @@ fn sibling_lock_and_process_config_presence_are_bound() {
     s.finish();
 }
 
+#[cfg(unix)]
 #[test]
 fn actual_pr_worktree_and_cancellation_never_fall_back() {
     let s = crate::support::sandbox(
@@ -262,6 +287,7 @@ fn actual_pr_worktree_and_cancellation_never_fall_back() {
     s.finish();
 }
 
+#[cfg(unix)]
 #[test]
 fn host_setup_secrets_and_relocation() {
     let s = crate::support::sandbox("command::aw_manifest::host_setup_secrets_and_relocation");
@@ -573,6 +599,7 @@ fn overlay_masks_workspace_and_fifo_process_file_is_never_opened() {
     s.finish();
 }
 
+#[cfg(unix)]
 #[test]
 fn only_delivered_selectors_and_secret_names_count() {
     let mut s = crate::support::sandbox(
@@ -687,6 +714,7 @@ fn settings_and_state_follow_the_image_home() {
 
 /// `/awman` is named once, only when the finished launch mounts something
 /// there that no other named directory covers.
+#[cfg(unix)]
 #[test]
 fn awman_directory_is_named_once_from_the_final_mounts() {
     use awman::engine::overlay::ContextOverlay;
@@ -754,6 +782,7 @@ fn awman_directory_is_named_once_from_the_final_mounts() {
 /// A read-only launch keeps the user's settings copy writable, names its XDG
 /// defaults without tripping the relocation refusal, and says beforehand that
 /// aw cannot write a missing lock.
+#[cfg(unix)]
 #[test]
 fn read_only_workspace_launches_and_warns_about_a_missing_lock() {
     let s = crate::support::sandbox(
@@ -798,6 +827,7 @@ fn read_only_workspace_launches_and_warns_about_a_missing_lock() {
     s.finish();
 }
 
+#[cfg(unix)]
 #[test]
 fn fixed_locations_cannot_be_overridden_and_relocated_homes_are_reported() {
     use awman::data::config::overlays::DirectorySpec;
@@ -855,6 +885,7 @@ fn fixed_locations_cannot_be_overridden_and_relocated_homes_are_reported() {
 
 /// A plugin may ship its own component as its `skills` hook. Its state is
 /// unknown to awman, so only the hook aw itself supplies qualifies.
+#[cfg(unix)]
 #[test]
 fn only_aws_own_plugin_skills_hook_qualifies() {
     let s =

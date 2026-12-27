@@ -113,6 +113,7 @@ fn host_manifest(s: &TestSandbox) {
 
 /// awman adds no meaning to what aw prints: the answer, its diagnostics and
 /// its exit code reach the caller as they were, and no version is probed.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn one_shot_output_errors_and_exit_codes_are_forwarded_unchanged() {
     let w = World::new(
@@ -165,6 +166,7 @@ async fn one_shot_output_errors_and_exit_codes_are_forwarded_unchanged() {
 
 /// Every step is checked against the tree as the step before left it: a lock
 /// that appears after the review stops the next step, which never starts.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_step_that_changes_the_reviewed_setup_stops_the_next_step() {
     let w = World::new(
@@ -205,6 +207,7 @@ async fn a_step_that_changes_the_reviewed_setup_stops_the_next_step() {
 }
 
 /// `ready` says that a definition named `aw` is not used, and leaves it alone.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn ready_warns_about_a_custom_definition_named_aw_and_uses_the_built_in() {
     let w = World::new(

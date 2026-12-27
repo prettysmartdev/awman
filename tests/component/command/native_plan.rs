@@ -918,6 +918,7 @@ async fn an_overlay_replacing_checked_opencode_config_is_refused() {
     s.finish();
 }
 
+#[cfg(unix)]
 #[test]
 fn aw_manifest_refusal_across_api_chat_prompt_and_workflow() {
     std::thread::Builder::new()

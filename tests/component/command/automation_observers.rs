@@ -1352,8 +1352,8 @@ fn bus_secrets_are_redacted_before_the_immutable_native_answer_commit() {
 /// program in the same terminal cannot complete the turn, aw's own split
 /// `done` can, the viewer still receives every byte, and Ctrl-C during work
 /// cancels the owned command instead of reaching aw as an interrupt.
-#[tokio::test]
-async fn aw_status_crosses_the_terminal_wrapper_and_ctrl_c_is_cancellation() {
+#[test]
+fn aw_status_crosses_the_terminal_wrapper_and_ctrl_c_is_cancellation() {
     use awman::command::automation::frontend::AutomationFrontend;
     use awman::engine::agent_runtime::{AgentFrontend, AgentIo, AgentProgress, AgentStatus};
     struct Terminal(Option<AgentIo>);
@@ -1371,109 +1371,119 @@ async fn aw_status_crosses_the_terminal_wrapper_and_ctrl_c_is_cancellation() {
     }
     for cancelled in [false, true] {
         let host = Host::new("command::automation_observers::aw_status_crosses_the_terminal_wrapper_and_ctrl_c_is_cancellation");
-        let execution = ExecutionId::new();
-        let owned = global()
-            .start(ControllerLaunch {
-                host: host.host(),
-                execution_id: execution,
-                snapshot: fixture_snapshot(),
-                config: AdmissionConfig {
-                    minimum: AutomationMode::Auto.minimum_status_support(),
-                    osc_enabled: true,
-                    native_channel: false,
-                    delivery: true,
-                },
-                adapter: adapter(AutomationAdapterKind::Aw),
-                timeouts: timeouts(),
-                requested_native: None,
-                profile_binding: binding(),
-                runtime: "fixture".into(),
-                initial_task: Some("one task".into()),
-            })
+        // A runtime of its own: the wrapper's pumps hold the execution, and
+        // with it the host's database, until their runtime is gone. Windows
+        // cannot remove the sandbox while that file is open.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
             .unwrap();
-        host.started.lock().unwrap().push(owned.clone());
-        let (stdout, mut viewer) = tokio::sync::mpsc::unbounded_channel();
-        let (stderr, _stderr) = tokio::sync::mpsc::unbounded_channel();
-        let (keys, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut wrapped = AutomationFrontend::wrap(
-            Box::new(Terminal(Some(AgentIo {
-                stdout,
-                stderr,
-                stdin_tx: keys.clone(),
-                stdin_rx,
-                resize: None,
-                initial_size: None,
-            }))),
-            owned.clone(),
-            true,
-        );
-        owned.launching();
-        owned.running();
-        let mut io = wrapped.take_io();
-        let mut sent = Vec::new();
-        let mut print = |bytes: &[u8]| {
-            sent.extend_from_slice(bytes);
-            io.stdout.send(bytes.to_vec()).unwrap();
-        };
-        // The initial task waits for aw's own idle record.
-        print(b"\x1b]7501;app=other:state=idle\x1b\\");
-        print(b"\x1b]7501;app=aw:state=idle\x1b\\");
-        let task = tokio::time::timeout(Duration::from_secs(5), io.stdin_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(task, b"\x1b[200~one task\x1b[201~\r");
-        until("the task was written", || {
-            owned.active_turn_phase()
-                == Some(awman::command::automation::admission::TurnPhase::Written)
-        })
-        .await;
-        print(b"\x1b]7501;app=aw:state=working\x1b\\");
-        until("aw is working", || {
-            owned.snapshot().state == AutomationState::Working
-        })
-        .await;
-        print(b"\x1b]7501;app=other:state=done\x1b\\");
-        if cancelled {
-            keys.send(vec![0x03]).unwrap();
-            tokio::time::timeout(Duration::from_secs(5), owned.stop_requested().cancelled())
-                .await
+        runtime.block_on(async {
+            let execution = ExecutionId::new();
+            let owned = global()
+                .start(ControllerLaunch {
+                    host: host.host(),
+                    execution_id: execution,
+                    snapshot: fixture_snapshot(),
+                    config: AdmissionConfig {
+                        minimum: AutomationMode::Auto.minimum_status_support(),
+                        osc_enabled: true,
+                        native_channel: false,
+                        delivery: true,
+                    },
+                    adapter: adapter(AutomationAdapterKind::Aw),
+                    timeouts: timeouts(),
+                    requested_native: None,
+                    profile_binding: binding(),
+                    runtime: "fixture".into(),
+                    initial_task: Some("one task".into()),
+                })
                 .unwrap();
-            assert!(io.stdin_rx.try_recv().is_err(), "no raw interrupt byte");
-        } else {
-            print(b"\x1b]7501;app=aw:sta");
-            print(b"te=done\x1b");
-            print(b"\\\x1b]7501;state=clear\x1b\\");
-        }
-        drop(io);
-        assert_eq!(
-            owned.join_drains(Duration::from_secs(5)).await,
-            OutputStatus::Complete
-        );
-        let finished = owned.finish(ExitFacts {
-            exit_code: Some(0),
-            wait_error: None,
-            output_status: OutputStatus::Complete,
-            cleanup_status: CleanupStatus::Complete,
-        });
-        assert_eq!(finished.cancelled, cancelled);
-        assert!(!finished.automation.completion_verified);
-        let turns = owned.turns();
-        assert_eq!(turns.len(), 1);
-        let result = turns[0].result.as_ref().unwrap();
-        assert_eq!(
-            result.status,
+            host.started.lock().unwrap().push(owned.clone());
+            let (stdout, mut viewer) = tokio::sync::mpsc::unbounded_channel();
+            let (stderr, _stderr) = tokio::sync::mpsc::unbounded_channel();
+            let (keys, stdin_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut wrapped = AutomationFrontend::wrap(
+                Box::new(Terminal(Some(AgentIo {
+                    stdout,
+                    stderr,
+                    stdin_tx: keys.clone(),
+                    stdin_rx,
+                    resize: None,
+                    initial_size: None,
+                }))),
+                owned.clone(),
+                true,
+            );
+            owned.launching();
+            owned.running();
+            let mut io = wrapped.take_io();
+            let mut sent = Vec::new();
+            let mut print = |bytes: &[u8]| {
+                sent.extend_from_slice(bytes);
+                io.stdout.send(bytes.to_vec()).unwrap();
+            };
+            // The initial task waits for aw's own idle record.
+            print(b"\x1b]7501;app=other:state=idle\x1b\\");
+            print(b"\x1b]7501;app=aw:state=idle\x1b\\");
+            let task = tokio::time::timeout(Duration::from_secs(5), io.stdin_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(task, b"\x1b[200~one task\x1b[201~\r");
+            until("the task was written", || {
+                owned.active_turn_phase()
+                    == Some(awman::command::automation::admission::TurnPhase::Written)
+            })
+            .await;
+            print(b"\x1b]7501;app=aw:state=working\x1b\\");
+            until("aw is working", || {
+                owned.snapshot().state == AutomationState::Working
+            })
+            .await;
+            print(b"\x1b]7501;app=other:state=done\x1b\\");
             if cancelled {
-                TurnStatus::Cancelled
+                keys.send(vec![0x03]).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), owned.stop_requested().cancelled())
+                    .await
+                    .unwrap();
+                assert!(io.stdin_rx.try_recv().is_err(), "no raw interrupt byte");
             } else {
-                TurnStatus::CompletedUnverified
+                print(b"\x1b]7501;app=aw:sta");
+                print(b"te=done\x1b");
+                print(b"\\\x1b]7501;state=clear\x1b\\");
             }
-        );
-        assert_ne!(result.completion_source, CompletionSource::Native);
-        let mut seen = Vec::new();
-        while let Ok(bytes) = viewer.try_recv() {
-            seen.extend(bytes);
-        }
-        assert_eq!(seen, sent, "output is forwarded unchanged");
+            drop(io);
+            assert_eq!(
+                owned.join_drains(Duration::from_secs(5)).await,
+                OutputStatus::Complete
+            );
+            let finished = owned.finish(ExitFacts {
+                exit_code: Some(0),
+                wait_error: None,
+                output_status: OutputStatus::Complete,
+                cleanup_status: CleanupStatus::Complete,
+            });
+            assert_eq!(finished.cancelled, cancelled);
+            assert!(!finished.automation.completion_verified);
+            let turns = owned.turns();
+            assert_eq!(turns.len(), 1);
+            let result = turns[0].result.as_ref().unwrap();
+            assert_eq!(
+                result.status,
+                if cancelled {
+                    TurnStatus::Cancelled
+                } else {
+                    TurnStatus::CompletedUnverified
+                }
+            );
+            assert_ne!(result.completion_source, CompletionSource::Native);
+            let mut seen = Vec::new();
+            while let Ok(bytes) = viewer.try_recv() {
+                seen.extend(bytes);
+            }
+            assert_eq!(seen, sent, "output is forwarded unchanged");
+        });
+        drop(runtime);
     }
 }
