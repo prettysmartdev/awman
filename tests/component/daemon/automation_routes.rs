@@ -33,6 +33,7 @@ fn submission(args: &[&str], interaction: Interaction) -> CommandSubmission {
 fn context(listener: CommandListener, owner: bool) -> CommandRequestContext {
     CommandRequestContext {
         profile_owner: owner,
+        direct: owner,
         listener_name: None,
         listener,
         trace_parent: None,

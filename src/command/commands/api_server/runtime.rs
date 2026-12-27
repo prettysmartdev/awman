@@ -776,7 +776,30 @@ impl ApiSessionLifecycle {
         Ok(())
     }
 
+    /// awman's own close of a session whose work has ended.
     pub async fn close(&self, session_id: &str) -> Result<CloseOutcome, CommandError> {
+        self.close_when(session_id, |store| {
+            store.update_session_status(session_id, SessionStatus::Closing)
+        })
+        .await
+    }
+
+    /// A user's close, with the `epoch` of the owner lease that they hold. It
+    /// is checked together with the first write.
+    pub async fn close_for(
+        &self,
+        session_id: &str,
+        epoch: Option<u64>,
+    ) -> Result<CloseOutcome, CommandError> {
+        self.close_when(session_id, |store| store.begin_close(session_id, epoch))
+            .await
+    }
+
+    async fn close_when(
+        &self,
+        session_id: &str,
+        begin: impl FnOnce(&SqliteSessionStore) -> Result<bool, crate::data::error::DataError>,
+    ) -> Result<CloseOutcome, CommandError> {
         let session = match self.store.get_session(session_id)? {
             None => return Ok(CloseOutcome::NotFound),
             Some(session) if session.status == SessionStatus::Closed => {
@@ -799,8 +822,13 @@ impl ApiSessionLifecycle {
 
         // Step 1: mark closing before cancelling queued work, closing the
         // command-admission gate before a racing POST can enqueue another job.
-        self.store
-            .update_session_status(session_id, SessionStatus::Closing)?;
+        let begun = begin(&self.store).map_err(|error| match error {
+            crate::data::error::DataError::SessionLease(refusal) => refusal.into(),
+            error => CommandError::Data(error),
+        })?;
+        if !begun {
+            return Ok(CloseOutcome::Closed);
+        }
         // Step 2: cancel any queued jobs that entered before the gate closed.
         let cancelled = self.store.cancel_queued_for_session(session_id)?;
         // Cancelled before a worker owned them: their secrets go now.

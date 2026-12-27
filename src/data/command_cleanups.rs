@@ -54,8 +54,20 @@ pub struct CommandCleanup {
     /// How many tries ended without the confirmation.
     pub attempts: u32,
     pub last_error: Option<String>,
+    /// awman stopped since the command ran, so a request of its lost runtime
+    /// client can still be under way. Kept beside the reason: a lease that
+    /// has ended stays the reason.
+    pub restarted: bool,
     /// A try failed. The session refuses new commands.
     pub stuck: bool,
+}
+
+/// The runtime that a command launches its containers in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRuntime {
+    pub name: String,
+    /// `None` when its identity could not be read.
+    pub endpoint: Option<String>,
 }
 
 pub(super) fn migrate(conn: &Connection) -> Result<(), DataError> {
@@ -67,7 +79,8 @@ pub(super) fn migrate(conn: &Connection) -> Result<(), DataError> {
             created_at TEXT NOT NULL,
             attempts   INTEGER NOT NULL DEFAULT 0,
             last_error TEXT,
-            stuck      INTEGER NOT NULL DEFAULT 0
+            stuck      INTEGER NOT NULL DEFAULT 0,
+            restarted  INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS command_cleanups_session ON command_cleanups (session_id);",
     )?;
@@ -104,7 +117,8 @@ pub struct CommandCleanupStore {
     store: Arc<SqliteSessionStore>,
 }
 
-const ROW: &str = "SELECT command_id, session_id, reason, created_at, attempts, last_error, stuck \
+const ROW: &str =
+    "SELECT command_id, session_id, reason, created_at, attempts, last_error, stuck, restarted \
                    FROM command_cleanups";
 
 fn row(row: &Row<'_>) -> rusqlite::Result<CommandCleanup> {
@@ -116,6 +130,7 @@ fn row(row: &Row<'_>) -> rusqlite::Result<CommandCleanup> {
         attempts: row.get(4)?,
         last_error: row.get(5)?,
         stuck: row.get(6)?,
+        restarted: row.get(7)?,
     })
 }
 
@@ -146,19 +161,28 @@ impl CommandCleanupStore {
         })
     }
 
-    /// [`Self::insert`] inside the caller's own transaction.
+    /// [`Self::insert`] inside the caller's own transaction. The end of a
+    /// lease is never replaced as the reason: it is what forbids the command's
+    /// teardown.
     pub fn insert_in(
         conn: &Connection,
         command: &CommandId,
         reason: CleanupReason,
     ) -> Result<(), DataError> {
         conn.execute(
-            "INSERT INTO command_cleanups (command_id, session_id, reason, created_at)
-             SELECT id, session_id, ?2, ?3 FROM commands WHERE id = ?1
-             ON CONFLICT (command_id) DO UPDATE SET reason = excluded.reason
-                 WHERE excluded.reason = 'restart'
-                    OR (excluded.reason = 'lease_ended' AND reason != 'restart')",
-            params![command, reason.as_str(), chrono::Utc::now().to_rfc3339()],
+            "INSERT INTO command_cleanups (command_id, session_id, reason, created_at, restarted)
+             SELECT id, session_id, ?2, ?3, ?4 FROM commands WHERE id = ?1
+             ON CONFLICT (command_id) DO UPDATE SET
+                 reason = CASE
+                     WHEN reason = 'lease_ended' OR excluded.reason = 'stop_not_confirmed'
+                     THEN reason ELSE excluded.reason END,
+                 restarted = MAX(restarted, excluded.restarted)",
+            params![
+                command,
+                reason.as_str(),
+                chrono::Utc::now().to_rfc3339(),
+                reason == CleanupReason::Restart
+            ],
         )?;
         Ok(())
     }
@@ -246,6 +270,42 @@ impl CommandCleanupStore {
         })
     }
 
+    /// Record where the command's containers are created, before the first one
+    /// is. Only the same runtime can tell later that they are gone.
+    pub fn record_runtime(
+        &self,
+        command: &CommandId,
+        runtime: &CommandRuntime,
+    ) -> Result<(), DataError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE commands SET runtime_name = ?2, runtime_endpoint = ?3 WHERE id = ?1",
+                params![command, runtime.name, runtime.endpoint],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// `None` for a command that launched nothing, or ran before awman
+    /// recorded it.
+    pub fn runtime_of(&self, command: &CommandId) -> Result<Option<CommandRuntime>, DataError> {
+        self.store.with_conn(|conn| {
+            let runtime = conn
+                .query_row(
+                    "SELECT runtime_name, runtime_endpoint FROM commands WHERE id = ?1",
+                    params![command],
+                    |row| Ok((row.get::<_, Option<String>>(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            Ok(runtime.and_then(|(name, endpoint)| {
+                Some(CommandRuntime {
+                    name: name?,
+                    endpoint,
+                })
+            }))
+        })
+    }
+
     /// The agent executions of a command. Their containers are named after
     /// them, not after the command.
     pub fn executions(&self, command: &CommandId) -> Result<Vec<ExecutionId>, DataError> {
@@ -257,5 +317,48 @@ impl CommandCleanupStore {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(ids)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(store: &SqliteSessionStore) -> CommandId {
+        store
+            .insert_session("s", "/w", "2026-01-01T00:00:00Z")
+            .unwrap();
+        let id = CommandId::new();
+        store
+            .enqueue_command(id.as_str(), "s", "exec prompt", "[]", "/log")
+            .unwrap();
+        id
+    }
+
+    #[test]
+    fn the_end_of_a_lease_stays_the_reason_and_a_restart_is_noted_beside_it() {
+        use CleanupReason::{LeaseEnded, Restart, StopNotConfirmed};
+        for (reasons, kept, restarted) in [
+            (&[LeaseEnded, Restart][..], LeaseEnded, true),
+            (&[Restart, LeaseEnded], LeaseEnded, true),
+            (&[LeaseEnded, StopNotConfirmed], LeaseEnded, false),
+            (&[StopNotConfirmed, Restart], Restart, true),
+            (&[Restart, StopNotConfirmed], Restart, true),
+            (&[StopNotConfirmed, LeaseEnded], LeaseEnded, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(SqliteSessionStore::open(dir.path()).unwrap());
+            let id = command(&store);
+            let rows = CommandCleanupStore::new(store);
+            for reason in reasons {
+                rows.insert(&id, *reason).unwrap();
+            }
+            let row = rows.get(&id).unwrap().unwrap();
+            assert_eq!(
+                (row.reason, row.restarted),
+                (kept, restarted),
+                "{reasons:?}"
+            );
+        }
     }
 }

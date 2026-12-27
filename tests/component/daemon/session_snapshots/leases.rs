@@ -82,3 +82,66 @@ async fn a_command_whose_lease_ends_during_its_push_is_not_done() {
     drop(session);
     world.finish().await;
 }
+
+/// Nobody renews the lease any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_on_its_way_to_the_remote_ends_when_the_lease_expires() {
+    let world = World::start(
+        "daemon::session_snapshots::leases::what_is_on_its_way_to_the_remote_ends_when_the_lease_expires",
+    )
+    .await;
+    let short =
+        |epoch: u64| json!({"owner": format!("owner-{epoch}"), "epoch": epoch, "ttl_ms": 2000});
+    let snapshot = world.ready(json!({"lease": lease(1)})).await;
+    let command = world.ready(json!({"push": true, "lease": lease(1)})).await;
+    let held = world.hold_pushes();
+    snapshot.write("new.txt", "1");
+    let (status, taken) = snapshot
+        .post(json!({"lease_epoch": 1, "wait": false}))
+        .await;
+    assert_eq!(status, 202, "{taken}");
+    command.write("a", "work");
+    let began = world.host.s.root().join("began");
+    let hold = held.0.display();
+    world.hook(&format!(
+        "touch '{}'; [ -p '{hold}' ] && read line < '{hold}'; exit 0",
+        began.display()
+    ));
+    let id = command.path.rsplit('/').next().unwrap();
+    let body = json!({"session_id": id, "lease_epoch": 1, "subcommand": "exec prompt",
+        "args": ["--agent", "claude", "hi"]});
+    let (status, sent) = world.ask("POST", COMMANDS, Some(body)).await;
+    assert_eq!(status, 202, "{sent}");
+    wait_for_async("its push began", Duration::from_secs(30), || async {
+        began.exists().then_some(())
+    })
+    .await;
+    for session in [&snapshot, &command] {
+        let path = format!("{}/lease", session.path);
+        let (status, answer) = world.ask("PUT", &path, Some(short(1))).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+    let state = snapshot.settled(taken["id"].as_str().unwrap()).await;
+    // A snapshot has one name for every way to lose the lease.
+    assert_eq!(state["state"], "failed", "{state}");
+    let code = state["failure"]["code"].as_str().unwrap().to_owned();
+    assert!(
+        ["lease_lost", "lease_expired"].contains(&code.as_str()),
+        "{state}"
+    );
+    let path = format!("{COMMANDS}/{}", sent["id"].as_str().unwrap());
+    let ended = wait_for_async("it ended", Duration::from_secs(30), || async {
+        let (_, value) = world.ask("GET", &path, None).await;
+        (value["status"] != "running").then_some(value)
+    })
+    .await;
+    assert_eq!(
+        (&ended["status"], &ended["result"]["failure"]["code"]),
+        (&json!("cancelled"), &json!("lease_expired")),
+        "{ended}"
+    );
+    assert_eq!(ended["result"]["pushed"], Value::Null, "{ended}");
+    held.release();
+    drop((snapshot, command));
+    world.finish().await;
+}

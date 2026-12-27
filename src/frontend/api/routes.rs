@@ -473,7 +473,12 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Peer {
     }
 }
 
-/// Who sent a request that has no other use for its context.
+/// The listener gate's one decision whether a request reached the owner's own
+/// listener directly. Without it, it did not.
+#[derive(Clone, Copy)]
+struct SentDirectly;
+
+/// Who sent a request.
 struct Sender(crate::data::daemon_state::CommandRequestContext);
 
 impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Sender {
@@ -484,13 +489,17 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Sender {
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
         use crate::data::daemon_state::{CommandListener, CommandRequestContext};
-        let listener = parts.extensions.get::<CommandListener>().copied();
-        let principal = parts.extensions.get::<Principal>();
-        Ok(Self(CommandRequestContext {
-            profile_owner: matches!(principal, Some(Principal::Owner)),
-            listener: listener.unwrap_or(CommandListener::Network),
-            ..Default::default()
-        }))
+        let recorded = &parts.extensions;
+        let listener = recorded.get::<CommandListener>().copied();
+        let trace_parent = parts.headers.get("traceparent");
+        let mut context = CommandRequestContext::from_header(
+            listener.unwrap_or(CommandListener::Network),
+            trace_parent.and_then(|v| v.to_str().ok()),
+        );
+        context.profile_owner = matches!(recorded.get::<Principal>(), Some(Principal::Owner));
+        context.direct = recorded.get::<SentDirectly>().is_some();
+        context.listener_name = recorded.get::<ReceivingListener>().map(|r| r.0.clone());
+        Ok(Self(context))
     }
 }
 
@@ -1641,11 +1650,13 @@ pub fn build_router_for_listener(api: Arc<DaemonApi>, policy: ListenerPolicy) ->
                     let origin_or_forwarded = request.headers().contains_key("origin")
                         || request.headers().contains_key("forwarded")
                         || request.headers().contains_key("x-forwarded-for");
-                    if (matches!(&policy, ListenerPolicy::Network { .. })
-                        || foreign_origin
-                        || origin_or_forwarded)
-                        && spec.op.owner_local_automation()
-                    {
+                    let direct = matches!(&policy, ListenerPolicy::Local)
+                        && !foreign_origin
+                        && !origin_or_forwarded;
+                    if direct {
+                        request.extensions_mut().insert(SentDirectly);
+                    }
+                    if !direct && spec.op.owner_local_automation() {
                         return ApiError::request_forbidden(
                             "this operation is available only to the local owner",
                         )
@@ -1659,9 +1670,7 @@ pub fn build_router_for_listener(api: Arc<DaemonApi>, policy: ListenerPolicy) ->
                     let mut resident_route = false;
                     if spec.op.owner() == Feature::Engine {
                         use axum::RequestExt;
-                        let owner = !foreign_origin
-                            && !origin_or_forwarded
-                            && matches!(policy, ListenerPolicy::Local)
+                        let owner = direct
                             && matches!(
                                 request.extensions().get::<Principal>(),
                                 Some(Principal::Owner)
@@ -1971,9 +1980,8 @@ async fn handle_workdirs(
 
 async fn handle_create_session(
     axum::Extension(principal): axum::Extension<Principal>,
-    receiving: Option<axum::Extension<ReceivingListener>>,
+    Sender(context): Sender,
     State(state): State<Arc<AppState>>,
-    axum::Extension(listener): axum::Extension<crate::data::daemon_state::CommandListener>,
     headers: HeaderMap,
     input: Result<Json<super::git_auth::SessionBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
@@ -1981,12 +1989,6 @@ async fn handle_create_session(
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
-    let mut context = crate::data::daemon_state::CommandRequestContext::from_header(
-        listener,
-        headers.get("traceparent").and_then(|v| v.to_str().ok()),
-    );
-    context.listener_name = receiving.map(|r| r.0 .0);
-    context.profile_owner = matches!(principal, Principal::Owner);
     let st = &state;
     with_idempotency(
         &state,
@@ -2008,9 +2010,8 @@ async fn handle_create_session(
 
 async fn handle_create_run(
     axum::Extension(principal): axum::Extension<Principal>,
-    receiving: Option<axum::Extension<ReceivingListener>>,
+    Sender(context): Sender,
     State(state): State<Arc<AppState>>,
-    axum::Extension(listener): axum::Extension<crate::data::daemon_state::CommandListener>,
     headers: HeaderMap,
     input: Result<
         Json<super::command_secrets::RequestBody<true>>,
@@ -2025,12 +2026,6 @@ async fn handle_create_run(
         Ok(body) => body,
         Err(error) => return error.into_response(),
     };
-    let mut context = crate::data::daemon_state::CommandRequestContext::from_header(
-        listener,
-        headers.get("traceparent").and_then(|v| v.to_str().ok()),
-    );
-    context.listener_name = receiving.map(|r| r.0 .0);
-    context.profile_owner = matches!(principal, Principal::Owner);
     let st = &state;
     let canonical = value.to_string();
     with_idempotency(
@@ -2366,9 +2361,8 @@ async fn handle_close_session(
 
 async fn handle_create_command(
     axum::Extension(principal): axum::Extension<Principal>,
-    receiving: Option<axum::Extension<ReceivingListener>>,
+    Sender(context): Sender,
     State(state): State<Arc<AppState>>,
-    axum::Extension(listener): axum::Extension<crate::data::daemon_state::CommandListener>,
     headers: HeaderMap,
     input: Result<
         Json<super::command_secrets::RequestBody<false>>,
@@ -2380,12 +2374,6 @@ async fn handle_create_command(
             Ok(body) => body,
             Err(error) => return error.into_response(),
         };
-    let mut context = crate::data::daemon_state::CommandRequestContext::from_header(
-        listener,
-        headers.get("traceparent").and_then(|v| v.to_str().ok()),
-    );
-    context.listener_name = receiving.map(|r| r.0 .0);
-    context.profile_owner = matches!(principal, Principal::Owner);
     let mut body: CreateCommandRequest = match serde_json::from_value(value.clone()) {
         Ok(body) => body,
         Err(error) => return bad_request(error.to_string()),
@@ -2862,6 +2850,7 @@ async fn resource_handler(
     State(api): State<Arc<DaemonApi>>,
     axum::Extension(op): axum::Extension<Operation>,
     Caller(viewer): Caller,
+    directly: Option<axum::Extension<SentDirectly>>,
     params: Option<AxumPath<HashMap<String, String>>>,
     Query(pairs): Query<Vec<(String, String)>>,
     body: axum::body::Bytes,
@@ -2932,7 +2921,18 @@ async fn resource_handler(
         };
     }
     match op {
-        Operation::CoreStatus => command!(core::status(&api, &viewer).await),
+        Operation::CoreStatus => {
+            // What a status shows only to the owner is not for a web page or
+            // for whoever is behind a proxy.
+            let viewer = match directly {
+                Some(_) => viewer,
+                None => crate::data::terminal::ViewerIdentity {
+                    origin: Default::default(),
+                    ..viewer
+                },
+            };
+            command!(core::status(&api, &viewer).await)
+        }
         Operation::CoreShutdown => {
             Json(serde_json::json!({"pid": core::request_shutdown(&api)})).into_response()
         }

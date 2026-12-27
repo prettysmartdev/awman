@@ -183,7 +183,7 @@ pub async fn sessions_delete(
 ) -> Result<crate::command::commands::api_server::CloseOutcome, crate::command::error::CommandError>
 {
     let epoch = epoch.map(|epoch| epoch_field("epoch", epoch)).transpose()?;
-    if epoch.is_some() && !context.is_local_owner() {
+    if epoch.is_some() && !context.may_use_leases() {
         return Err(crate::command::error::CommandError::LeaseOwnerOnly);
     }
     // Repeating the close of a closed session is no error.
@@ -191,7 +191,7 @@ pub async fn sessions_delete(
     if open {
         api.leases.permit(id.as_str(), epoch)?;
     }
-    let outcome = api.lifecycle().close(id.as_str()).await?;
+    let outcome = api.lifecycle().close_for(id.as_str(), epoch).await?;
     if let Ok(commands) = api.store.list_commands_for_session(id.as_str(), i64::MAX) {
         for command in commands.into_iter().filter(|c| c.status.is_terminal()) {
             api.engines
@@ -330,7 +330,7 @@ pub async fn commands_cancel(
     crate::command::commands::api_server::runtime::CancelSessionError,
 > {
     use crate::command::commands::api_server::runtime::CancelSessionError;
-    if !context.is_local_owner() {
+    if !context.may_use_leases() {
         // Over the network, the work of a session's owner can only be read.
         let session = commands_get(api, id).map(|command| command.map(|c| c.session_id));
         let owned = session.and_then(|id| id.map_or(Ok(false), |id| api.leases.is_owned(&id)));

@@ -11,12 +11,14 @@ use awman::data::execution_event::EventPayload;
 use awman::data::fs::api_db::{CommandTerms, SqliteSessionStore};
 use awman::data::fs::api_labels::Labels;
 use awman::data::fs::api_paths::ApiPaths;
-use awman::data::ids::{CommandId, LeaseId};
+use awman::data::ids::{CommandId, ExecutionId, LeaseId};
 use awman::data::worker::{
     lease_store::LeaseStore,
     owner_leases::{OwnerLease, OwnerLeaseState},
     LeaseState,
 };
+use awman::data::workflow_state::StepState;
+use awman::data::workflow_state_store::WorkflowStateStore;
 use awman_test_support::fakes::FakeCli;
 use awman_test_support::wait_for_async;
 use serde_json::{json, Value};
@@ -73,7 +75,18 @@ fn paths(host: &Host) -> ApiPaths {
 /// The database of a daemon that does not run.
 fn store(host: &Host) -> Arc<SqliteSessionStore> {
     assert!(host.server.is_none());
+    database(host)
+}
+
+/// The database, also while a daemon uses it.
+fn database(host: &Host) -> Arc<SqliteSessionStore> {
     Arc::new(SqliteSessionStore::open_from_paths(&paths(host)).unwrap())
+}
+
+fn sql(host: &Host, statements: &str) {
+    database(host)
+        .with_conn(|conn| Ok(conn.execute_batch(statements)?))
+        .unwrap();
 }
 
 /// A command as a daemon leaves it that dies while the command runs.
@@ -112,6 +125,7 @@ fn interrupted(
             &Labels::empty(),
             &CommandRequestContext {
                 profile_owner: false,
+                direct: false,
                 listener_name: None,
                 listener: CommandListener::Local,
                 trace_parent: None,
@@ -126,6 +140,51 @@ fn interrupted(
     let claimed = store.claim_next_command("worker-dead").unwrap().unwrap();
     assert_eq!(claimed.id, id.as_str());
     id
+}
+
+/// The agent execution of an automation command, as a daemon leaves it that
+/// dies while its agent runs.
+fn lost_automation_run(host: &Host, command: &CommandId, execution: &ExecutionId) {
+    use awman::command::automation::{controller::AutomationHost, launch::HeadlessRun};
+    use awman::data::automation::{AutomationState, StatusSource, StatusSupport};
+    use awman::data::automation_records::{AutomationSnapshot, ExecutionProfileBinding};
+    use awman::data::automation_store::AutomationStore;
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../fixtures/terminal-frames.json")).unwrap();
+    let mut snapshot: AutomationSnapshot =
+        serde_json::from_value(fixture["automation_examples"]["snapshot"].clone()).unwrap();
+    snapshot.execution_id = execution.clone();
+    snapshot.state = AutomationState::Starting;
+    snapshot.revision = 0;
+    snapshot.active_turn_id = None;
+    snapshot.native_session_id = None;
+    snapshot.status_support = StatusSupport::None;
+    snapshot.status_source = StatusSource::None;
+    let binding = ExecutionProfileBinding {
+        repository_key: "123456789abcdef0".into(),
+        root_sha256: "123456789abcdef0".repeat(4),
+        provider: snapshot.provider.clone(),
+        name: awman::data::settings_profile::SettingsProfileName::parse("fixture").unwrap(),
+    };
+    let mut run = HeadlessRun::reserve(
+        AutomationHost {
+            store: AutomationStore::open(store(host)).unwrap(),
+            command_id: command.clone(),
+            attempt: 1,
+            owner_key: "uid:test:restart".into(),
+            events: None,
+            finished: None,
+        },
+        snapshot,
+        binding,
+        "fixture".into(),
+        None,
+        &Default::default(),
+        "say hello",
+    )
+    .unwrap();
+    run.launching().unwrap();
+    run.running().unwrap();
 }
 
 fn container(command: &CommandId) -> String {
@@ -278,6 +337,16 @@ async fn a_restart_ends_or_repeats_each_interrupted_command_by_its_kind() {
         list(&host.docker, command);
         let _ = session;
     }
+    // The next owner waits for the containers of a leased command, so they are
+    // killed at once. Every other agent is asked to stop first.
+    for (case, command) in cases.iter().zip(&commands) {
+        let name = container(command);
+        let asked = |call: &awman_test_support::fakes::Call| {
+            call.argv[0] == "stop" && call.argv.contains(&name)
+        };
+        let graceful = host.docker.calls().iter().any(asked);
+        assert_eq!(graceful, case.3.is_none(), "{case:?}");
+    }
     for ((case, session), command) in cases.iter().zip(&sessions).zip(&commands) {
         let (status, code) = case.4;
         let value = until(&host, command, "the command ended", |value| {
@@ -368,11 +437,6 @@ async fn a_restart_ends_a_pulled_command_with_its_result_and_event() {
 /// command.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_stops_the_agent_of_a_lost_automation_run() {
-    use awman::command::automation::{controller::AutomationHost, launch::HeadlessRun};
-    use awman::data::automation::{AutomationState, StatusSource, StatusSupport};
-    use awman::data::automation_records::{AutomationSnapshot, ExecutionProfileBinding};
-    use awman::data::automation_store::AutomationStore;
-    use awman::data::ids::ExecutionId;
     let mut host =
         host("daemon::restart_recovery::a_restart_stops_the_agent_of_a_lost_automation_run").await;
     let session = session(&host).await;
@@ -380,44 +444,7 @@ async fn a_restart_stops_the_agent_of_a_lost_automation_run() {
     let args = ["--automation", "headless", "--agent", "claude", "say hello"];
     let command = interrupted(&host, &session, "exec prompt", &args, None, None);
     let execution = ExecutionId::new();
-    {
-        let fixture: Value =
-            serde_json::from_str(include_str!("../../fixtures/terminal-frames.json")).unwrap();
-        let mut snapshot: AutomationSnapshot =
-            serde_json::from_value(fixture["automation_examples"]["snapshot"].clone()).unwrap();
-        snapshot.execution_id = execution.clone();
-        snapshot.state = AutomationState::Starting;
-        snapshot.revision = 0;
-        snapshot.active_turn_id = None;
-        snapshot.native_session_id = None;
-        snapshot.status_support = StatusSupport::None;
-        snapshot.status_source = StatusSource::None;
-        let binding = ExecutionProfileBinding {
-            repository_key: "123456789abcdef0".into(),
-            root_sha256: "123456789abcdef0".repeat(4),
-            provider: snapshot.provider.clone(),
-            name: awman::data::settings_profile::SettingsProfileName::parse("fixture").unwrap(),
-        };
-        let mut run = HeadlessRun::reserve(
-            AutomationHost {
-                store: AutomationStore::open(store(&host)).unwrap(),
-                command_id: command.clone(),
-                attempt: 1,
-                owner_key: "uid:test:restart".into(),
-                events: None,
-                finished: None,
-            },
-            snapshot,
-            binding,
-            "fixture".into(),
-            None,
-            &Default::default(),
-            "say hello",
-        )
-        .unwrap();
-        run.launching().unwrap();
-        run.running().unwrap();
-    }
+    lost_automation_run(&host, &command, &execution);
     let name = format!("awman-profile-{}", execution.as_str());
     let filter = format!("name={name}");
     let listing = ["ps", "-a", "--no-trunc", "--filter", &filter];
@@ -679,5 +706,364 @@ async fn on_restart_is_checked_when_a_command_is_sent() {
     })
     .await;
     assert_eq!(value["on_restart"], "rerun", "{value}");
+    host.finish(|_, _| {}).await;
+}
+
+fn alive(process: &mut awman_test_support::OwnedChild) -> bool {
+    process.try_exit().is_none()
+}
+
+/// awman was killed while its `docker run` lived on. That process can still
+/// create the container after every listing, whatever ended the command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runtime_client_that_outlived_awman_is_ended_before_its_session_is_free() {
+    let mut host = host(
+        "daemon::restart_recovery::a_runtime_client_that_outlived_awman_is_ended_before_its_session_is_free",
+    )
+    .await;
+    let (one, two) = (session(&host).await, session(&host).await);
+    host.stop().await;
+    let restarted = interrupted(&host, &one, "exec prompt", &PROMPT, None, None);
+    let leased = interrupted(&host, &two, "exec prompt", &PROMPT, None, Some(1));
+    CommandCleanupStore::new(store(&host))
+        .insert(&leased, CleanupReason::LeaseEnded)
+        .unwrap();
+    // One with the same arguments that is not the runtime's CLI.
+    let other = host
+        .s
+        .install_fake(crate::support::fake_cli_exe(), "bystander");
+    let run = |cli: &FakeCli, command: &CommandId, held: usize| {
+        cli.on(&["run"]).hold_until_released();
+        let name = container(command);
+        let client = host.s.command(cli.exe());
+        let client = client
+            .args(["run", "--rm", "--name", &name, "image"])
+            .spawn();
+        awman_test_support::wait_for("the client runs", Duration::from_secs(20), || {
+            let calls = cli.calls();
+            (calls.iter().filter(|call| call.held).count() >= held).then_some(())
+        });
+        client
+    };
+    let mut clients = [
+        run(&host.docker, &restarted, 1),
+        run(&host.docker, &leased, 2),
+    ];
+    let mut bystander = run(&other, &restarted, 1);
+
+    boot(&mut host).await;
+    for (command, client) in [&restarted, &leased].into_iter().zip(&mut clients) {
+        until(&host, command, "the cleanup is over", |value| {
+            value.get("cleanup_status").is_none()
+        })
+        .await;
+        let exit = client.try_exit().expect("the client lives on");
+        assert!(!exit.success());
+    }
+    assert!(alive(&mut bystander), "another program was ended");
+    bystander.kill_and_reap();
+    host.finish(|_, _| {}).await;
+}
+
+/// awman started again with another Docker, which knows nothing of the
+/// container.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_endpoint_that_a_command_ran_in_frees_its_session() {
+    let mut host =
+        host("daemon::restart_recovery::only_the_endpoint_that_a_command_ran_in_frees_its_session")
+            .await;
+    let identity = ["info", "--format", "{{.ID}}"];
+    host.docker.on(&identity).stdout("first\n");
+    let session = session(&host).await;
+    let (code, sent) = submit(&host, &session).await;
+    assert!((200..300).contains(&code), "{sent}");
+    let done = CommandId::parse(sent["id"].as_str().unwrap()).unwrap();
+    until(&host, &done, "the command ended", |v| v["status"] == "done").await;
+    host.stop().await;
+    let rows = CommandCleanupStore::new(store(&host));
+    let recorded = rows.runtime_of(&done).unwrap().unwrap();
+    assert_eq!(
+        (recorded.name.as_str(), recorded.endpoint.as_deref()),
+        ("docker", Some("docker:first"))
+    );
+    let command = interrupted(&host, &session, "exec prompt", &PROMPT, None, None);
+    rows.record_runtime(&command, &recorded).unwrap();
+
+    let refused = |host: &Host| {
+        let row = CommandCleanupStore::new(database(host)).get(&command);
+        row.unwrap().expect("the row stays").last_error
+    };
+    host.docker.on(&identity).stdout("second\n");
+    boot(&mut host).await;
+    let error = wait_for_async("it is not confirmed", Duration::from_secs(20), || async {
+        refused(&host)
+    })
+    .await;
+    assert!(
+        error.contains("docker:first") && error.contains("docker:second"),
+        "{error}"
+    );
+    let (code, body) = submit(&host, &session).await;
+    assert_eq!(
+        (code, &body["code"]),
+        (409, &json!("session_cleanup_pending"))
+    );
+
+    // Neither when it can't be asked for its identity.
+    host.docker.on(&identity).stderr("no answer\n").exit(1);
+    wait_for_async("it is not confirmed", Duration::from_secs(20), || async {
+        refused(&host).filter(|error| error.contains("could not be identified"))
+    })
+    .await;
+    host.docker.on(&identity).stdout("first\n");
+    until(&host, &command, "the cleanup is over", |value| {
+        value.get("cleanup_status").is_none()
+    })
+    .await;
+    host.finish(|_, _| {}).await;
+}
+
+/// The profile of a lost run knows where it ran, and says that this isn't it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_profile_that_is_still_held_keeps_its_session_held() {
+    use crate::command::settings_profiles::lost_profile_run;
+    let mut host = host(
+        "daemon::restart_recovery::a_settings_profile_that_is_still_held_keeps_its_session_held",
+    )
+    .await;
+    let identity = ["info", "--format", "{{.ID}}"];
+    let session = session(&host).await;
+    host.stop().await;
+    let args = ["--automation", "headless", "--agent", "claude", "say hello"];
+    let command = interrupted(&host, &session, "exec prompt", &args, None, None);
+    let execution = lost_profile_run(&host.s, &host.seed, "docker:first").await;
+    lost_automation_run(&host, &command, &execution);
+
+    host.docker.on(&identity).stdout("second\n");
+    boot(&mut host).await;
+    wait_for_async("the profile is held", Duration::from_secs(20), || async {
+        let row = CommandCleanupStore::new(database(&host)).get(&command);
+        let error = row.unwrap().expect("the row stays").last_error;
+        error.filter(|error| error.contains("settings profile"))
+    })
+    .await;
+    let (code, body) = submit(&host, &session).await;
+    assert_eq!(
+        (code, &body["code"]),
+        (409, &json!("session_cleanup_pending"))
+    );
+    host.docker.on(&identity).stdout("first\n");
+    until(&host, &command, "the cleanup is over", |value| {
+        value.get("cleanup_status").is_none()
+    })
+    .await;
+    host.finish(|_, _| {}).await;
+}
+
+/// The agent failed by itself, and its container stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_command_holds_its_session_until_its_container_is_gone() {
+    let mut host = host(
+        "daemon::restart_recovery::a_failed_command_holds_its_session_until_its_container_is_gone",
+    )
+    .await;
+    let session = session(&host).await;
+    host.docker.on(&["run"]).stderr("lost\n").exit(125);
+    host.docker
+        .on(&["ps", "-a", "--no-trunc", "--filter"])
+        .stderr("Cannot connect to the Docker daemon\n")
+        .exit(1);
+    let (code, sent) = submit(&host, &session).await;
+    assert!((200..300).contains(&code), "{sent}");
+    let command = CommandId::parse(sent["id"].as_str().unwrap()).unwrap();
+    let value = until(&host, &command, "the command ended", |value| {
+        value["status"] == "error"
+    })
+    .await;
+    assert_eq!(value["cleanup_status"], "pending", "{value}");
+    wait_for_async("the session is held", Duration::from_secs(20), || async {
+        let (code, body) = submit(&host, &session).await;
+        (code == 409 && body["code"] == "session_cleanup_pending").then_some(())
+    })
+    .await;
+    host.docker.on(&["ps", "-a", "--no-trunc", "--filter"]);
+    until(&host, &command, "the cleanup is over", |value| {
+        value.get("cleanup_status").is_none()
+    })
+    .await;
+
+    // That it may be left can't be recorded: then the command does not end
+    // before a restart has recorded it.
+    let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON command_cleanups \
+                  BEGIN SELECT RAISE(ABORT, 'refused'); END";
+    sql(&host, refuse);
+    let (code, sent) = wait_for_async("the session is free", Duration::from_secs(20), || async {
+        Some(submit(&host, &session).await).filter(|(code, _)| *code != 409)
+    })
+    .await;
+    assert!((200..300).contains(&code), "{sent}");
+    let command = CommandId::parse(sent["id"].as_str().unwrap()).unwrap();
+    let completion = paths(&host).command_completion_path(&session, command.as_str());
+    wait_for_async("its end is kept", Duration::from_secs(20), || async {
+        completion.exists().then_some(())
+    })
+    .await;
+    assert_eq!(view(&host, &command).await["status"], "running");
+    host.stop().await;
+    sql(&host, "DROP TRIGGER refuse");
+    boot(&mut host).await;
+    let value = until(&host, &command, "the command ended", |value| {
+        value["status"] == "error" && value.get("cleanup_status").is_none()
+    })
+    .await;
+    assert_ne!(value["result"]["failure"]["code"], "execution_lost");
+    assert_eq!(launches(&host, &command), 1);
+    host.finish(|_, _| {}).await;
+}
+
+/// What is wrong with one command never keeps the daemon from starting. Here
+/// one has two different ends: none of them is guessed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_with_two_ends_is_left_alone_and_the_daemon_starts() {
+    let mut host = host(
+        "daemon::restart_recovery::a_command_with_two_ends_is_left_alone_and_the_daemon_starts",
+    )
+    .await;
+    let (one, two) = (session(&host).await, session(&host).await);
+    host.stop().await;
+    let args = ["--automation", "headless", "--agent", "claude", "say hello"];
+    let command = interrupted(&host, &one, "exec prompt", &args, None, None);
+    let execution = ExecutionId::new();
+    lost_automation_run(&host, &command, &execution);
+    // Its result does not say the same as its execution.
+    let end = |verified: bool| {
+        json!({"execution_id": execution, "native_session_id": null, "last_turn_id": null,
+            "native_start_mode": "default", "workspace_access": "read_write",
+            "status_support": "none", "completion_verified": verified,
+            "output_status": "complete", "cleanup_status": "complete"})
+    };
+    let (ended, saved) = (end(false), json!({"automation": end(true)}));
+    sql(
+        &host,
+        &format!(
+            "UPDATE commands SET result = '{saved}' WHERE id = '{command}'; \
+             UPDATE agent_executions SET final_assurance_json = '{ended}', \
+             launch_phase = 'ended', ended_at = created_at WHERE execution_id = '{execution}'"
+        ),
+    );
+    boot(&mut host).await;
+    assert_eq!(launches(&host, &command), 0);
+    let (code, sent) = submit(&host, &two).await;
+    assert!((200..300).contains(&code), "{sent}");
+    let next = CommandId::parse(sent["id"].as_str().unwrap()).unwrap();
+    until(&host, &next, "the session works", |v| v["status"] == "done").await;
+    assert_eq!(launches(&host, &command), 0);
+    host.finish(|_, _| {}).await;
+}
+
+/// The files and rows of a command can be damaged too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn damaged_records_of_a_command_end_only_that_command() {
+    let mut host =
+        host("daemon::restart_recovery::damaged_records_of_a_command_end_only_that_command").await;
+    let (one, two) = (session(&host).await, session(&host).await);
+    host.stop().await;
+    // It may have ended before awman stopped, so it is not run again.
+    let workflow = ["kept.toml", "--agent", "claude"];
+    let unreadable = interrupted(&host, &one, "exec workflow", &workflow, None, None);
+    let completion = paths(&host).command_completion_path(&one, unreadable.as_str());
+    std::fs::write(&completion, "{ torn").unwrap();
+    let args = ["--automation", "headless", "--agent", "claude", "say hello"];
+    let missing = interrupted(&host, &two, "exec prompt", &args, None, None);
+    lost_automation_run(&host, &missing, &ExecutionId::new());
+    sql(
+        &host,
+        &format!("PRAGMA foreign_keys = OFF; DELETE FROM commands WHERE id = '{missing}'"),
+    );
+
+    boot(&mut host).await;
+    let value = until(&host, &unreadable, "the command ended", |value| {
+        value["status"] == "error" && value.get("cleanup_status").is_none()
+    })
+    .await;
+    assert_eq!(value["result"]["failure"]["code"], "execution_lost");
+    assert_eq!(launches(&host, &unreadable), 0);
+    assert!(!completion.exists());
+    let aside = completion.with_extension("json.unreadable");
+    assert_eq!(std::fs::read_to_string(aside).unwrap(), "{ torn");
+    for session in [&one, &two] {
+        let (code, sent) = submit(&host, session).await;
+        assert!((200..300).contains(&code), "{sent}");
+        let next = CommandId::parse(sent["id"].as_str().unwrap()).unwrap();
+        until(&host, &next, "the session works", |v| v["status"] == "done").await;
+    }
+    host.finish(|_, _| {}).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_workflow_goes_on_after_its_finished_steps() {
+    let mut host =
+        host("daemon::restart_recovery::a_workflow_goes_on_after_its_finished_steps").await;
+    let steps = "[[steps]]\nname = \"one\"\nprompt = \"first part\"\n\n\
+                 [[steps]]\nname = \"two\"\ndepends_on = [\"one\"]\nprompt = \"second part\"\n";
+    std::fs::write(host.seed.join("steps.toml"), steps).unwrap();
+    let args = [
+        "steps.toml",
+        "--agent",
+        "claude",
+        "--on-existing-worktree",
+        "resume",
+    ];
+    let session = session(&host).await;
+    // A run leaves its worktree and its state behind. It is changed to what is
+    // saved when awman dies between the two steps.
+    let body = json!({"session_id": session, "subcommand": "exec workflow", "args": args});
+    host.docker.on(&["run"]).hold_until_released();
+    let commands = "/v1/worker/commands";
+    let running = &host;
+    let ask = |path: String, body| async move {
+        let request = running
+            .api()
+            .request("POST", &path, Some(&running.key), None, body);
+        let (code, answer) = request.await;
+        assert!((200..300).contains(&code), "{answer}");
+        answer
+    };
+    let sent = ask(commands.into(), Some(body)).await;
+    let first = CommandId::parse(sent["id"].as_str().unwrap()).unwrap();
+    wait_for_async("the first step runs", Duration::from_secs(20), || async {
+        let calls = host.docker.calls();
+        calls.iter().any(|call| call.held).then_some(())
+    })
+    .await;
+    ask(format!("{commands}/{first}/cancel"), None).await;
+    host.docker.release();
+    until(&host, &first, "the command ended", |v| {
+        v["status"] == "cancelled" && v.get("cleanup_status").is_none()
+    })
+    .await;
+    host.stop().await;
+    let worktrees = host.s.awman_home().join("worktrees");
+    let repository = std::fs::read_dir(worktrees).unwrap().next().unwrap();
+    let worktree = repository.unwrap().path().join("awman-steps");
+    let states = WorkflowStateStore::at_git_root(worktree);
+    let mut saved = states.load_for_key(None, "workflow").unwrap().unwrap();
+    saved.set_status("one", StepState::Succeeded);
+    saved.set_status("two", StepState::Pending);
+    states.save(&saved).unwrap();
+    host.docker.on(&["run"]).stdout("done\n");
+    let command = interrupted(&host, &session, "exec workflow", &args, None, None);
+
+    boot(&mut host).await;
+    until(&host, &command, "the command ended", |v| {
+        v["status"] == "done"
+    })
+    .await;
+    assert_eq!(launches(&host, &command), 1);
+    let log = paths(&host).command_log_path(&session, command.as_str());
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("(1/2 steps completed)"), "{log}");
+    assert!(log.contains("two → succeeded"), "{log}");
+    assert!(!log.contains("one → running"), "{log}");
     host.finish(|_, _| {}).await;
 }

@@ -1402,7 +1402,7 @@ awman daemon api --raw PUT /v1/worker/sessions/<session-id>/lease --json \
 
 | Field | Meaning |
 |-------|---------|
-| `owner` | 1 to 200 characters. A name of your choice for whoever holds the lease. |
+| `owner` | 1 to 200 characters, none of them a control character. A name of your choice for whoever holds the lease. |
 | `epoch` | A whole number from 0 to 9007199254740991. Every new owner needs a higher one than the last. |
 | `ttl_ms` | 2000 to 600000. How long the lease lasts from this request on. |
 
@@ -1478,7 +1478,9 @@ builtin VM ends together with the daemon.
 pipe. An API key on a network listener gets HTTP 403 `forbidden` for the lease
 routes and for `lease`, `lease_epoch` and `?epoch=`. It can read a leased session
 and its commands, but not send, cancel or close anything in it. The local owner
-can cancel a single command without the epoch.
+can cancel a single command without the epoch. A request that a web page or a
+proxy passed on, with an `Origin`, `Forwarded` or `X-Forwarded-For` header, gets
+the same answer as one from the network.
 
 ### Workspace snapshots
 
@@ -1971,12 +1973,22 @@ beginning, on top of what its agent had already changed.
 awman also stops the containers that such a command left. Until the runtime has
 confirmed that they are gone, nothing else starts in the session, and the
 command's detail response has `"cleanup_status": "pending"`. The same applies
-to a command that was cancelled and whose containers could not be stopped. If
-stopping them fails, new commands for the session are refused with HTTP 409
+to a command that ended in any other way and whose containers could not be
+stopped. If stopping them fails, new commands for the session are refused with HTTP 409
 `session_cleanup_pending`, a workflow's teardown waits, and awman keeps trying
 in the background. Other sessions are not affected, and no restart is needed
 once the containers are gone. `cleanups_pending` in `GET /v1/status` counts
 these commands.
+
+Only the Docker or Apple Containers endpoint that ran the command can confirm
+this. If you started awman with another one, for example with a different
+`DOCKER_HOST`, the session stays blocked until awman runs with the first one
+again. awman's log names both.
+
+A workflow that used a [worktree](#existing-worktrees) finds that worktree when
+it runs again. Send it with `--on-existing-worktree resume` to let it continue
+from its saved steps; without it, the second attempt ends with
+`worktree_exists`.
 
 #### Get command status
 

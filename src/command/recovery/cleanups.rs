@@ -14,9 +14,11 @@ use crate::command::{
         api_server::{
             cancel::TokenRegistry, owned_runtime::CommandContainers, ApiSessionLifecycle,
         },
-        launch_policy::profile_recovery::ProfileRecovery,
+        launch_policy::profile_recovery::{ProfileRecovery, ProfileRecoveryOutcome},
     },
     error::CommandError,
+    session_create::SessionCreatePolicy,
+    session_setup::restore_session,
 };
 use crate::data::{
     api_lifecycle_store::CommandLifecycleStore,
@@ -28,18 +30,23 @@ use crate::data::{
         api_paths::ApiPaths,
     },
     ids::{CommandId, ExecutionId},
+    session::Session,
     session_manager::SessionManager,
     worker::{lease_store::LeaseStore, paths::try_lease_owner, LeaseState},
 };
-use crate::engine::agent_runtime::{AgentRuntimeEngine, StopRequest};
+use crate::engine::{
+    agent_runtime::{AgentRuntimeEngine, StopRequest},
+    git::GitEngine,
+};
 
 /// How often the rows are read. Another process can add one.
 const TICK: Duration = Duration::from_millis(250);
 /// The wait after a failed try. It doubles up to [`LONGEST_WAIT`].
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
-/// A `docker run` that outlived awman can create its container after the
-/// containers were listed, so they are listed again this much later.
+/// The last request of a runtime client that has ended can still create a
+/// container after the containers were listed, so they are listed again this
+/// much later.
 const LIST_AGAIN_AFTER: Duration = Duration::from_secs(1);
 /// For one try with a kill, the listing included.
 const KILL_BUDGET: Duration = Duration::from_secs(20);
@@ -50,7 +57,9 @@ const START_WAIT: Duration = Duration::from_secs(2);
 #[async_trait::async_trait]
 pub trait CancelledTeardown: Send + Sync {
     /// Does nothing for a command that owes none. Only called once the
-    /// command's containers are confirmed gone.
+    /// command's containers are confirmed gone. [`CommandError::LeaseLost`]
+    /// if the session got another owner meanwhile: then the teardown was
+    /// stopped and is not owed any more, but it may have left a container.
     async fn finish(&self, command: &CommandId) -> Result<(), CommandError>;
 }
 
@@ -131,12 +140,17 @@ struct Progress {
     tried: bool,
     /// When a try first left no container.
     gone_since: Option<Instant>,
+    /// One listing without a container is not enough.
+    list_again: bool,
 }
 
 enum Tried {
     /// The runtime confirmed it, and nothing here can launch another one.
     Gone {
-        found: usize,
+        /// A container or a runtime client that could still create one.
+        found: bool,
+        /// A runtime client was ended just now.
+        client_ended: bool,
     },
     /// Nothing is left, but the command's own code still runs.
     StillRuns,
@@ -155,6 +169,7 @@ pub struct CleanupParts {
     pub teardown: Arc<dyn CancelledTeardown>,
     /// Publishes or refuses the history of a lost run, and frees its profile.
     pub profiles: ProfileRecovery,
+    pub git: Arc<GitEngine>,
 }
 
 pub struct ContainerCleanups {
@@ -234,42 +249,33 @@ impl ContainerCleanups {
         }
         let id = &row.command_id;
         let _trying = Trying(&self, id);
-        let restart = row.reason == CleanupReason::Restart;
         let first = !self.update(id, |p| std::mem::replace(&mut p.tried, true));
         // The agent of a run that awman gave up itself had its grace.
-        let graceful = first && restart && row.attempts == 0;
+        let graceful = first && row.reason == CleanupReason::Restart && row.attempts == 0;
         let tried = self
             .stop(&row, graceful)
             .await
             .unwrap_or_else(|error| Tried::NotConfirmed(error.to_string()));
         let now = Instant::now();
         let gone = match tried {
-            Tried::Gone { found } => self.update(id, |p| {
-                if found > 0 {
+            Tried::Gone {
+                found,
+                client_ended,
+            } => self.update(id, |p| {
+                if found {
                     p.gone_since = Some(now);
                 }
+                p.list_again |= client_ended || row.restarted;
                 let since = *p.gone_since.get_or_insert(now);
                 p.not_before = Some(now + LIST_AGAIN_AFTER);
-                !restart || (found == 0 && now >= since + LIST_AGAIN_AFTER)
+                !p.list_again || (!found && now >= since + LIST_AGAIN_AFTER)
             }),
             Tried::StillRuns => self.update(id, |p| {
                 p.gone_since = None;
                 p.not_before = Some(now + TICK);
                 false
             }),
-            Tried::NotConfirmed(error) => {
-                tracing::warn!(command_id = %id, %error, "A command's containers are not confirmed gone");
-                self.update(id, |p| {
-                    let wait = p.wait.map_or(FIRST_WAIT, |w| (w * 2).min(LONGEST_WAIT));
-                    p.gone_since = None;
-                    p.wait = Some(wait);
-                    p.not_before = Some(now + wait);
-                });
-                if let Err(error) = self.rows.try_failed(id, &error) {
-                    tracing::error!(command_id = %id, %error, "Failed to record a cleanup");
-                }
-                return;
-            }
+            Tried::NotConfirmed(error) => return self.not_confirmed(id, &error),
         };
         if let Err(error) = self.rows.stopped(id) {
             tracing::error!(command_id = %id, %error, "Failed to record a cleanup");
@@ -280,8 +286,28 @@ impl ContainerCleanups {
         }
     }
 
+    /// The session stays held, and the row is tried again later.
+    fn not_confirmed(&self, id: &CommandId, error: &str) {
+        tracing::warn!(command_id = %id, %error, "A command's containers are not confirmed gone");
+        self.update(id, |p| {
+            let wait = p.wait.map_or(FIRST_WAIT, |w| (w * 2).min(LONGEST_WAIT));
+            p.gone_since = None;
+            p.wait = Some(wait);
+            p.not_before = Some(Instant::now() + wait);
+        });
+        if let Err(error) = self.rows.try_failed(id, error) {
+            tracing::error!(command_id = %id, %error, "Failed to record a cleanup");
+        }
+    }
+
     async fn stop(&self, row: &CommandCleanup, graceful: bool) -> Result<Tried, CommandError> {
         let id = &row.command_id;
+        // Under a lease, the next owner waits for these containers.
+        let leased = self
+            .parts
+            .store
+            .get_command(id.as_str())?
+            .is_some_and(|command| command.lease_epoch.is_some());
         // Asked before the containers are listed: a command that ends in
         // between has launched its last one.
         let may_launch = self.owners.may_launch(id)?;
@@ -291,30 +317,54 @@ impl ContainerCleanups {
         if may_launch && row.reason != CleanupReason::LeaseEnded {
             containers = containers.agents_only();
         }
-        let request = if graceful {
+        let request = if graceful && !leased {
             StopRequest::graceful()
         } else {
             StopRequest::kill(KILL_BUDGET)
         };
-        let stops = containers.stop(self.parts.runtime.clone(), request).await?;
+        let stops = containers
+            .settle(
+                self.parts.runtime.clone(),
+                request,
+                self.rows.runtime_of(id)?,
+            )
+            .await?;
         Ok(if !stops.not_confirmed.is_empty() {
             Tried::NotConfirmed(stops.not_confirmed.join("; "))
         } else if may_launch {
             Tried::StillRuns
         } else {
-            Tried::Gone { found: stops.gone }
+            Tried::Gone {
+                found: stops.gone > 0 || stops.client_ended,
+                client_ended: stops.client_ended,
+            }
         })
     }
 
     /// The command's containers are gone. Its row goes last, so a stop of
-    /// awman in between repeats this.
+    /// awman in between repeats this. The row also stays while something here
+    /// still doubts that they are gone.
     async fn finish(&self, row: &CommandCleanup) {
         let id = &row.command_id;
-        if let Err(error) = self.parts.teardown.finish(id).await {
-            tracing::error!(command_id = %id, %error, "The teardown of a cancelled command failed; the next start tries it again");
-        }
         if let Err(error) = self.executions_gone(row).await {
-            tracing::warn!(command_id = %id, %error, "The settings profile of an ended run is not released yet");
+            return self.not_confirmed(id, &error);
+        }
+        match self.parts.teardown.finish(id).await {
+            Ok(()) => {}
+            // The next try ends what the stopped teardown left.
+            Err(error @ (CommandError::LeaseLost | CommandError::LeaseRequired)) => {
+                tracing::warn!(command_id = %id, %error, "The teardown of a cancelled command was stopped");
+                return self.update(id, |p| p.gone_since = None);
+            }
+            Err(error) => {
+                tracing::error!(command_id = %id, %error, "The teardown of a cancelled command failed; the next start tries it again");
+                match self.stop(row, false).await {
+                    Ok(Tried::Gone { .. }) => {}
+                    Ok(Tried::StillRuns) => return,
+                    Ok(Tried::NotConfirmed(error)) => return self.not_confirmed(id, &error),
+                    Err(error) => return self.not_confirmed(id, &error.to_string()),
+                }
+            }
         }
         if let Err(error) = self.rows.confirmed_gone(id) {
             tracing::error!(command_id = %id, %error, "Failed to record a cleanup");
@@ -331,29 +381,71 @@ impl ContainerCleanups {
         }
     }
 
-    /// The containers of the command's agent executions are confirmed gone:
-    /// release the settings profiles that they used.
-    async fn executions_gone(&self, row: &CommandCleanup) -> Result<(), CommandError> {
-        let executions = self.rows.executions(&row.command_id)?;
+    /// The containers of the command's agent executions are gone: release the
+    /// settings profiles that they used. An error says why a container of one
+    /// may be left after all: the profile knows the endpoint and the process
+    /// that it was launched with.
+    async fn executions_gone(&self, row: &CommandCleanup) -> Result<(), String> {
+        let text = |error: &dyn std::fmt::Display| error.to_string();
+        let executions = self
+            .rows
+            .executions(&row.command_id)
+            .map_err(|e| text(&e))?;
         if executions.is_empty() {
             return Ok(());
         }
+        let session = self.session(&row.session_id).await?;
+        // Without the checkout no command can start in it, and its profiles
+        // can't be found: they are kept by the path.
+        let checkout = session.definition_root().exists();
+        if !checkout {
+            tracing::warn!(command_id = %row.command_id, path = %session.definition_root().display(), "The checkout of a lost run is gone, so its settings profile is not recovered");
+        }
+        for execution in executions.iter().filter(|_| checkout) {
+            let outcome = self
+                .parts
+                .profiles
+                .recover_lost_run(&session, execution)
+                .await
+                .map_err(|error| {
+                    format!("the settings profile of a lost run could not be recovered: {error}")
+                })?;
+            tracing::info!(command_id = %row.command_id, %execution, ?outcome, "Recovered the settings profile of a lost run");
+            if let ProfileRecoveryOutcome::Held { reason } = outcome {
+                return Err(format!(
+                    "the settings profile of a lost run is still held: {reason}"
+                ));
+            }
+        }
         let automation = AutomationStore::from_store(&self.parts.store);
         for execution in &executions {
-            automation.finish_profile_cleanup(execution, true)?;
+            automation
+                .finish_profile_cleanup(execution, true)
+                .map_err(|e| text(&e))?;
         }
-        if let Some(session) = self.parts.sessions.get_by_key(&row.session_id) {
-            let session = session.read().await.clone();
-            for execution in &executions {
-                let outcome = self
-                    .parts
-                    .profiles
-                    .recover_lost_run(&session, execution)
-                    .await?;
-                tracing::info!(command_id = %row.command_id, %execution, ?outcome, "Recovered the settings profile of a lost run");
-            }
-            self.parts.profiles.reconcile_repository(&session).await?;
+        // About the other profiles of the repository, not this command.
+        if let Err(error) = self.parts.profiles.reconcile_repository(&session).await {
+            tracing::warn!(command_id = %row.command_id, %error, "The settings profiles of a repository are not reconciled yet");
         }
         Ok(())
+    }
+
+    /// The command's session, or one from what is stored of it. That is
+    /// enough to find its profiles, and is used for nothing else.
+    async fn session(&self, id: &str) -> Result<Session, String> {
+        if let Some(session) = self.parts.sessions.get_by_key(id) {
+            return Ok(session.read().await.clone());
+        }
+        let record = self
+            .parts
+            .store
+            .get_session(id)
+            .map_err(|error| error.to_string())?
+            .ok_or("the command's session is not stored any more")?;
+        let env = self.parts.sessions.env();
+        let policy = SessionCreatePolicy::new(Vec::new(), self.parts.paths.session_dir(id));
+        let git = self.parts.git.as_ref();
+        restore_session(&self.parts.store, &record, &policy, env, git)
+            .map_err(|error| format!("the command's session could not be read: {error}"))
     }
 }

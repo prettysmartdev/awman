@@ -36,6 +36,7 @@ struct Resources {
     replace_on_stop: bool,
 }
 pub(super) struct Runtime {
+    name: &'static str,
     caps: Capabilities,
     resources: Mutex<Resources>,
     /// `None`: a runtime without an endpoint identity.
@@ -43,7 +44,11 @@ pub(super) struct Runtime {
 }
 impl Runtime {
     pub(super) fn new() -> Arc<Self> {
+        Self::named("profile-test")
+    }
+    fn named(name: &'static str) -> Arc<Self> {
         Arc::new(Self {
+            name,
             caps: Capabilities {
                 image_acquisition: awman::engine::agent_runtime::ImageAcquisition::Build,
                 per_launch_vm_settings: false,
@@ -78,7 +83,7 @@ impl AgentRuntimeEngine for Runtime {
         self.import_image_cancellable(request, sink, cancel)
     }
     fn runtime_name(&self) -> &'static str {
-        "profile-test"
+        self.name
     }
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
         let endpoint = *self.endpoint.lock().unwrap();
@@ -266,6 +271,24 @@ fn transcript(p: &ProfileSession, id: &str) {
         format!("{{\"sessionId\":\"{id}\",\"type\":\"assistant\"}}\n"),
     )
     .unwrap();
+}
+/// A run with a settings profile whose awman was killed, in the Docker with
+/// this identity. Returns its execution.
+pub(crate) async fn lost_profile_run(
+    s: &TestSandbox,
+    checkout: &std::path::Path,
+    endpoint: &'static str,
+) -> awman::data::ids::ExecutionId {
+    let options = SessionOpenOptions {
+        env: Some(crate::support::env_snapshot(s)),
+        ..Default::default()
+    };
+    let session = Session::open_at_git_root(checkout.into(), checkout.into(), options).unwrap();
+    let runtime = Runtime::named("docker");
+    *runtime.endpoint.lock().unwrap() = Some(endpoint);
+    let mut run = start(&session, "review", runtime).await;
+    run.launch_attempted().unwrap();
+    run.execution_id().clone()
 }
 #[tokio::test]
 #[cfg(unix)] // settings profiles are unix-only
@@ -1092,6 +1115,7 @@ async fn profile_api_admission_requires_authenticated_local_owner() {
     assert!(refused.is_err());
     let context = CommandRequestContext {
         profile_owner: true,
+        direct: true,
         listener: CommandListener::Local,
         ..Default::default()
     };

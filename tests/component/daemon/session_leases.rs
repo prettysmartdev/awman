@@ -248,6 +248,8 @@ async fn only_the_current_owner_uses_a_leased_session() {
     for (broken, value) in [
         ("owner", json!("")),
         ("owner", json!("x".repeat(201))),
+        ("owner", json!("a\u{1b}[2Jb")),
+        ("owner", json!("a\nb")),
         ("epoch", json!(-1)),
         ("epoch", json!(1.5)),
         ("epoch", json!(1u64 << 53)),
@@ -657,14 +659,10 @@ async fn a_restart_continues_a_live_lease_and_ends_one_that_expired_meanwhile() 
     w.finish().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_end_of_a_lease_stops_the_setup_of_its_session() {
-    let w = World::start(
-        "daemon::session_leases::the_end_of_a_lease_stops_the_setup_of_its_session",
-        |docker| {
-            docker.on(&["build"]).hold_until_released();
-        },
-    )
+async fn the_setup_of_an_ended_lease_stops(id: &'static str, expires: bool) {
+    let w = World::start(id, |docker| {
+        docker.on(&["build"]).hold_until_released();
+    })
     .await;
     let id = w.create(json!({"lease": lease(1, LONG)})).await;
     wait_for_async("its setup runs", PATIENCE, || async {
@@ -672,12 +670,31 @@ async fn the_end_of_a_lease_stops_the_setup_of_its_session() {
         calls.iter().any(|call| call.held).then_some(())
     })
     .await;
-    assert_eq!(w.release(&id, 1).await.0, 200);
-    w.session_until(&id, "its setup ended", |s| s["setup_status"] == "failed")
+    if expires {
+        assert_eq!(w.claim(&id, lease(1, 2000)).await.0, 200);
+    } else {
+        assert_eq!(w.release(&id, 1).await.0, 200);
+    }
+    let ended = w
+        .session_until(&id, "its setup ended", |s| s["setup_status"] == "failed")
         .await;
+    let state = if expires { "expired" } else { "released" };
+    assert_eq!(ended["lease"]["state"], state);
     assert_eq!(w.host.runs().len(), 0);
     w.host.docker.release();
     w.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_end_of_a_lease_stops_the_setup_of_its_session() {
+    let id = "daemon::session_leases::the_end_of_a_lease_stops_the_setup_of_its_session";
+    the_setup_of_an_ended_lease_stops(id, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_that_expires_stops_the_setup_of_its_session() {
+    let id = "daemon::session_leases::a_lease_that_expires_stops_the_setup_of_its_session";
+    the_setup_of_an_ended_lease_stops(id, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -713,4 +730,244 @@ async fn a_workflow_whose_lease_ended_does_not_tear_down_in_the_next_owners_work
     let late = |call: &Call| call.argv.iter().any(|arg| arg.contains("late-teardown"));
     assert!(!docker.calls().iter().any(late), "it tore down");
     w.finish().await;
+}
+
+/// Leases are for the daemon's own user. A web page that this user opened, or a
+/// proxy in front of the socket, also gets there as that user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_somebody_passed_on_can_use_no_lease() {
+    let w = World::start(
+        "daemon::session_leases::a_request_that_somebody_passed_on_can_use_no_lease",
+        |_| {},
+    )
+    .await;
+    let id = w.ready(Some(1)).await;
+    let path = format!("{SESSIONS}/{id}");
+    let runs = json!({"session": w.body(json!({"lease": lease(1, LONG)})),
+        "command": {"subcommand": "exec prompt", "args": ["hi"], "lease_epoch": 1}});
+    let base = &w.owner.as_ref().unwrap().base;
+    let page = Some("https://page.example");
+    for (method, path, body) in [
+        ("PUT", format!("{path}/lease"), Some(lease(2, LONG))),
+        (
+            "POST",
+            SESSIONS.into(),
+            Some(w.body(json!({"lease": lease(1, LONG)}))),
+        ),
+        ("POST", "/v1/worker/runs".into(), Some(runs)),
+        ("POST", COMMANDS.into(), Some(prompt(&id, Some(1)))),
+        ("DELETE", format!("{path}?epoch=1"), None),
+    ] {
+        let api = w.host.api();
+        let answer = api
+            .request_at(base, method, &path, None, page, body.clone())
+            .await;
+        assert_eq!(code(&answer).0, 403, "{method} {path}: {}", answer.1);
+        // Not because of what it asks for.
+        if method == "DELETE" {
+            assert_eq!(w.ask(method, &path, body).await.0, 200);
+        }
+    }
+    w.finish().await;
+}
+
+/// Two owners that both believe to be the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_owners_with_the_same_epoch_one_gets_the_session() {
+    let w = World::start(
+        "daemon::session_leases::of_two_owners_with_the_same_epoch_one_gets_the_session",
+        |_| {},
+    )
+    .await;
+    let id = w.ready(None).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("{}{SESSIONS}/{id}/lease", w.owner.as_ref().unwrap().base);
+    for epoch in 1..=20u64 {
+        let both = Arc::new(tokio::sync::Barrier::new(2));
+        let claims = ["one", "two"].map(|owner| {
+            let (both, request) = (both.clone(), client.put(&url));
+            let request = request.json(&json!({"owner": owner, "epoch": epoch, "ttl_ms": LONG}));
+            tokio::spawn(async move {
+                both.wait().await;
+                let answer = request.send().await.unwrap();
+                let status = answer.status().as_u16();
+                (owner, (status, answer.json::<Value>().await.unwrap()))
+            })
+        });
+        let mut won = Vec::new();
+        for claim in claims {
+            let (owner, answer) = claim.await.unwrap();
+            match code(&answer) {
+                (200, _) => won.push(owner),
+                refused => assert_eq!(refused, (409, "lease_lost")),
+            }
+        }
+        assert_eq!(won.len(), 1, "epoch {epoch}: {won:?}");
+        let seen = w.session(&id).await["lease"].clone();
+        assert_eq!(
+            (&seen["owner"], &seen["epoch"]),
+            (&json!(won[0]), &json!(epoch))
+        );
+    }
+    w.finish().await;
+}
+
+/// The lease has expired, but that is not written yet when its next command is
+/// claimed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_claimed_after_its_lease_expired_says_so() {
+    let w = World::start(
+        "daemon::session_leases::a_command_claimed_after_its_lease_expired_says_so",
+        held,
+    )
+    .await;
+    let docker = &w.host.docker;
+    let id = w.ready(Some(1)).await;
+    let command = w.run(&id, 1).await;
+    w.agent(&command).await;
+    let queued = w.run(&id, 1).await;
+    let sql = |statement: &str| {
+        let env = crate::support::env_snapshot(&w.host.s);
+        let paths = ApiPaths::from_env(&env).unwrap();
+        let store = SqliteSessionStore::open_from_paths(&paths).unwrap();
+        store
+            .with_conn(|conn| Ok(conn.execute_batch(statement)?))
+            .unwrap();
+    };
+    sql(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF state ON worker_leases \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    );
+    docker.on(&["stop"]).touch(&docker.dir().join("release"));
+    removable(docker);
+    assert_eq!(w.claim(&id, lease(1, 2000)).await.0, 200);
+    w.assert_cancelled(&command, "lease_expired").await;
+    w.assert_cancelled(&queued, "lease_expired").await;
+    assert_eq!(w.launches(&queued).len(), 0);
+    sql("DROP TRIGGER refuse");
+    w.finish().await;
+}
+
+/// A cancelled workflow whose teardown waited until its agent was gone.
+struct Owed {
+    w: World,
+    id: String,
+    command: String,
+}
+
+const OWED: &str = "echo owed-teardown";
+
+/// Cancelled under epoch 1, beside an agent that can't be stopped.
+async fn owed_teardown(id: &'static str) -> Owed {
+    let w = World::start(id, |docker| {
+        held(docker);
+        docker.on(&["run", "-d"]).stdout("feedfacefeedface\n");
+    })
+    .await;
+    let workflow = format!(
+        "[[steps]]\nname = \"only\"\nprompt = \"work\"\n\n\
+         [[teardown]]\ntype = \"run_shell\"\ncommand = \"{OWED}\"\n"
+    );
+    std::fs::write(w.host.seed.join("kept.toml"), workflow).unwrap();
+    let docker = &w.host.docker;
+    let id = w.ready(Some(1)).await;
+    let mut body = prompt(&id, Some(1));
+    body["subcommand"] = json!("exec workflow");
+    body["args"] = json!(["kept.toml", "--agent", "claude"]);
+    let (status, created) = w.ask("POST", COMMANDS, Some(body)).await;
+    assert_eq!(status, 202, "{created}");
+    let command = created["id"].as_str().unwrap().to_owned();
+    let run = w.agent(&command).await;
+    list(docker, &run);
+    for stop in ["stop", "rm"] {
+        docker
+            .on(&[stop])
+            .stderr("permission denied\n")
+            .exit(1)
+            .touch(&docker.dir().join("release"));
+    }
+    let cancel = format!("{COMMANDS}/{command}/cancel");
+    assert_eq!(w.ask("POST", &cancel, None).await.0, 202);
+    let ended = w.ended(&command).await;
+    assert_eq!(
+        (&ended["status"], &ended["cleanup_status"]),
+        (&json!("cancelled"), &json!("pending")),
+        "{ended}"
+    );
+    Owed { w, id, command }
+}
+
+fn owed_steps(docker: &FakeCli) -> usize {
+    let calls = docker.calls();
+    let owed = |call: &&Call| call.argv.iter().any(|arg| arg.contains(OWED));
+    calls.iter().filter(owed).count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owed_teardown_does_not_run_after_its_lease_ended() {
+    let owed = owed_teardown(
+        "daemon::session_leases::an_owed_teardown_does_not_run_after_its_lease_ended",
+    )
+    .await;
+    let (w, docker) = (&owed.w, &owed.w.host.docker);
+    assert_eq!(w.release(&owed.id, 1).await.0, 200);
+    assert_eq!(w.claim(&owed.id, lease(2, LONG)).await.0, 200);
+    for stop in ["stop", "rm"] {
+        docker.on(&[stop]);
+    }
+    docker.on(&["ps", "-a"]);
+    docker.on(&["run"]).stdout("agent finished\n");
+    let next = wait_for_async("the session is free", PATIENCE, || async {
+        let (status, answer) = w.submit(&owed.id, Some(2)).await;
+        (status == 202).then(|| answer["id"].as_str().unwrap().to_owned())
+    })
+    .await;
+    assert_eq!(w.ended(&next).await["status"], "done");
+    assert_eq!(owed_steps(docker), 0, "it tore down");
+    owed.w.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owed_teardown_stops_when_its_lease_expires() {
+    let owed =
+        owed_teardown("daemon::session_leases::an_owed_teardown_stops_when_its_lease_expires")
+            .await;
+    let (w, docker) = (&owed.w, &owed.w.host.docker);
+    forget(docker);
+    docker.on(&["exec"]).hold_until_released();
+    docker.on(&["stop"]);
+    docker.on(&["rm"]);
+    // Its agent is gone, so the teardown runs, under a lease that is live.
+    let prefix = command_container_prefix(&owed.command);
+    let phase = wait_for_async("the teardown runs", PATIENCE, || async {
+        let calls = docker.calls();
+        let own = |call: &&Call| {
+            call.argv[0] == "run"
+                && call.argv.contains(&"-d".to_owned())
+                && call.argv.iter().any(|arg| arg.starts_with(&prefix))
+        };
+        let waits = owed_steps(docker) == 1;
+        calls.iter().find(own).filter(|_| waits).cloned()
+    })
+    .await;
+    list(docker, &phase);
+    removable(docker);
+    assert_eq!(w.claim(&owed.id, lease(1, 2000)).await.0, 200);
+    let renewed = Instant::now();
+    wait_for_async("its container is killed", PATIENCE, || async {
+        (removals(docker, &phase) > 0).then_some(())
+    })
+    .await;
+    let gone = renewed.elapsed();
+    assert!(gone < Duration::from_secs(4), "after {gone:?}");
+    forget(docker);
+    assert_eq!(w.claim(&owed.id, lease(2, LONG)).await.0, 200);
+    docker.on(&["run"]).stdout("agent finished\n");
+    let next = wait_for_async("the session is free", PATIENCE, || async {
+        let (status, answer) = w.submit(&owed.id, Some(2)).await;
+        (status == 202).then(|| answer["id"].as_str().unwrap().to_owned())
+    })
+    .await;
+    assert_eq!(w.ended(&next).await["status"], "done");
+    owed.w.finish().await;
 }

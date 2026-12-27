@@ -7,13 +7,19 @@
 //! containers a cancelled command left behind are found by that prefix and
 //! stopped, and no other command's agents are touched.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio_util::sync::CancellationToken;
 
 use crate::command::commands::launch_policy::settings_profile::EXECUTION_LABEL;
-use crate::data::ids::ExecutionId;
+use crate::data::command_cleanups::{CommandCleanupStore, CommandRuntime};
+use crate::data::ids::{CommandId, ExecutionId};
 use crate::data::oci_identity::ImageIdentity;
 use crate::data::session::Session;
+use crate::engine::agent_runtime::launch_client::LaunchClient;
 use crate::engine::agent_runtime::{
     AgentDetail, AgentHandle, AgentInstance, AgentRuntimeEngine, AgentStats, Capabilities,
     ImageImportRequest, ImportedImage, StopOutcome, StopRequest,
@@ -25,6 +31,9 @@ use crate::engine::lease::{Fenced, LeaseFence};
 /// What follows [`command_container_prefix`] in the name of a container that
 /// runs a workflow's setup or teardown.
 pub(crate) const PHASE: &str = "phase-";
+
+/// What the runtime clients of a command may take to end.
+const CLIENT_BUDGET: Duration = Duration::from_secs(2);
 
 /// The container of an agent execution under a settings profile.
 fn execution_container(execution: &ExecutionId) -> String {
@@ -45,6 +54,9 @@ pub fn command_container_prefix(command_id: &str) -> String {
 pub struct CommandStops {
     /// How many are confirmed gone.
     pub gone: usize,
+    /// A runtime client was ended ([`CommandContainers::settle`]). A container
+    /// that it had asked for can still appear.
+    pub client_ended: bool,
     /// Why each of the others may still be running.
     pub not_confirmed: Vec<String>,
 }
@@ -107,6 +119,61 @@ impl CommandContainers {
             .map_err(|e| EngineError::Other(format!("the stop task failed: {e}")))?
     }
 
+    /// [`Self::stop`] for a command that awman may have lost: an empty listing
+    /// proves nothing while a runtime client can still create a container, or
+    /// when another runtime is asked than the one that `launched_in` names.
+    /// Runs on the blocking pool.
+    pub async fn settle(
+        self,
+        runtime: Arc<dyn AgentRuntimeEngine>,
+        request: StopRequest,
+        launched_in: Option<CommandRuntime>,
+    ) -> Result<CommandStops, EngineError> {
+        tokio::task::spawn_blocking(move || {
+            let runtime = runtime.as_ref();
+            let clients = self.end_clients(runtime);
+            // A container that is there is stopped, whatever the clients do.
+            let mut stops = CommandStops::default();
+            if let Some(launched_in) = &launched_in {
+                if let Err(reason) = same_runtime(runtime, launched_in) {
+                    stops.not_confirmed.push(reason);
+                }
+            }
+            if stops.not_confirmed.is_empty() {
+                stops = self.stop_blocking(runtime, &request)?;
+            }
+            match clients {
+                Ok(ended) => stops.client_ended = ended,
+                Err(error) => stops.not_confirmed.push(error.to_string()),
+            }
+            Ok(stops)
+        })
+        .await
+        .map_err(|e| EngineError::Other(format!("the stop task failed: {e}")))?
+    }
+
+    /// Whether there was a client.
+    fn end_clients(&self, runtime: &dyn AgentRuntimeEngine) -> Result<bool, EngineError> {
+        // Without a CLI, this process or its own children are the clients.
+        let Some(cli) = runtime.launch_cli() else {
+            return Ok(false);
+        };
+        let prefix = command_container_prefix(&self.command_id);
+        let mut clients = LaunchClient::with_name_prefix(&prefix).run_by(cli);
+        if self.spare_phases {
+            clients = clients.sparing_prefix(format!("{prefix}{PHASE}"));
+        }
+        for execution in &self.executions {
+            clients = clients.and(execution_container(execution));
+        }
+        match clients.end_all(Instant::now() + CLIENT_BUDGET) {
+            // Not possible on this platform. The containers are still listed
+            // a second time after a restart.
+            Err(EngineError::NotImplemented(_)) => Ok(false),
+            result => result,
+        }
+    }
+
     fn list(&self, runtime: &dyn AgentRuntimeEngine) -> Result<Vec<AgentHandle>, EngineError> {
         let prefix = command_container_prefix(&self.command_id);
         let mut handles = runtime.list_all_with_name_prefix(&prefix)?;
@@ -163,6 +230,34 @@ impl CommandContainers {
     }
 }
 
+/// Why `runtime` can't tell what became of a container of `launched_in`.
+fn same_runtime(
+    runtime: &dyn AgentRuntimeEngine,
+    launched_in: &CommandRuntime,
+) -> Result<(), String> {
+    let name = &launched_in.name;
+    if runtime.runtime_name() != name {
+        return Err(format!(
+            "the command ran in the {name} runtime, but awman uses {} now; start awman with the runtime it had",
+            runtime.runtime_name()
+        ));
+    }
+    // Unknown since the launch: the same kind of runtime is all there is to
+    // go by.
+    let Some(endpoint) = &launched_in.endpoint else {
+        return Ok(());
+    };
+    match runtime.project_runtime_endpoint() {
+        Ok(now) if &now == endpoint => Ok(()),
+        Ok(now) => Err(format!(
+            "the command ran in {endpoint}, but awman uses {now} now; start awman with the {name} endpoint it had"
+        )),
+        Err(error) => Err(format!(
+            "the {name} endpoint, which has to be {endpoint}, could not be identified: {error}"
+        )),
+    }
+}
+
 /// Delegates to `inner`, naming each launch that has no explicit name after
 /// the command, and measures whether `/awman/output` was really mounted:
 /// the entrypoint acknowledges a receipt only the mounted directory can hold.
@@ -174,6 +269,12 @@ pub struct CommandOwnedRuntime {
     owner: Option<crate::data::terminal::TerminalOwnerInfo>,
     output_writer: Option<crate::data::fs::api_command_log::CommandStateWriter>,
     lease: Option<LeaseFence>,
+    halt: CancellationToken,
+    record: Option<(CommandCleanupStore, CommandId)>,
+    recorded: Mutex<bool>,
+    launched: AtomicBool,
+    /// The containers whose stop is not confirmed.
+    unconfirmed: Mutex<HashSet<String>>,
 }
 
 impl CommandOwnedRuntime {
@@ -181,6 +282,11 @@ impl CommandOwnedRuntime {
         Self {
             output_writer: None,
             lease: None,
+            halt: CancellationToken::new(),
+            record: None,
+            recorded: Mutex::new(false),
+            launched: AtomicBool::new(false),
+            unconfirmed: Default::default(),
             hub: inner.terminal_hub(),
             owner: crate::data::ids::CommandId::parse(command_id)
                 .ok()
@@ -213,6 +319,62 @@ impl CommandOwnedRuntime {
         self
     }
 
+    /// Once `halt` is cancelled, nothing more is launched.
+    pub fn with_halt(mut self, halt: CancellationToken) -> Self {
+        self.halt = halt;
+        self
+    }
+
+    /// Record the runtime's endpoint for the command before its first launch,
+    /// so that a later awman asks the same one what became of it.
+    pub fn with_runtime_record(mut self, store: CommandCleanupStore, command: CommandId) -> Self {
+        self.record = Some((store, command));
+        self
+    }
+
+    /// Whether a container may be left although the command has ended
+    /// without a cancel: a stop was not confirmed, or it `failed` after a
+    /// launch, when nobody may have seen its container go.
+    pub fn may_have_left_one(&self, failed: bool) -> bool {
+        let unconfirmed = self.unconfirmed.lock().unwrap_or_else(|p| p.into_inner());
+        !unconfirmed.is_empty() || (failed && self.launched.load(Ordering::SeqCst))
+    }
+
+    fn record_runtime(&self) -> Result<(), EngineError> {
+        let Some((store, command)) = &self.record else {
+            return Ok(());
+        };
+        let mut recorded = self.recorded.lock().unwrap_or_else(|p| p.into_inner());
+        if *recorded {
+            return Ok(());
+        }
+        let endpoint = match self.inner.project_runtime_endpoint() {
+            Ok(endpoint) => Some(endpoint),
+            // It has no identity, now or later.
+            Err(EngineError::NotImplemented(_)) => {
+                *recorded = true;
+                return Ok(());
+            }
+            Err(error) => {
+                tracing::warn!(command_id = %command, %error, "The runtime's endpoint is unknown");
+                None
+            }
+        };
+        let known = endpoint.is_some();
+        let runtime = CommandRuntime {
+            name: self.inner.runtime_name().into(),
+            endpoint,
+        };
+        store.record_runtime(command, &runtime).map_err(|error| {
+            EngineError::Other(format!(
+                "the command's runtime could not be recorded: {error}"
+            ))
+        })?;
+        // One that is unknown is asked for again at the next launch.
+        *recorded = known;
+        Ok(())
+    }
+
     pub fn with_output_writer(
         mut self,
         writer: crate::data::fs::api_command_log::CommandStateWriter,
@@ -242,6 +404,9 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
     }
     fn host_access_address(&self) -> Result<Option<std::net::IpAddr>, EngineError> {
         self.inner.host_access_address()
+    }
+    fn launch_cli(&self) -> Option<std::path::PathBuf> {
+        self.inner.launch_cli()
     }
     fn project_runtime_endpoint(&self) -> Result<String, EngineError> {
         self.inner.project_runtime_endpoint()
@@ -279,9 +444,17 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
 
     fn may_launch(&self) -> Result<(), EngineError> {
         match self.lease.as_ref().and_then(LeaseFence::fence_reason) {
-            Some(reason) => Err(EngineError::Other(Fenced(reason).to_string())),
-            None => self.inner.may_launch(),
+            Some(reason) => return Err(EngineError::Other(Fenced(reason).to_string())),
+            None if self.halt.is_cancelled() => {
+                return Err(EngineError::Other(
+                    Fenced(crate::engine::lease::FenceReason::Lost).to_string(),
+                ))
+            }
+            None => self.inner.may_launch()?,
         }
+        self.record_runtime()?;
+        self.launched.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     fn runtime_name(&self) -> &'static str {
@@ -393,7 +566,14 @@ impl AgentRuntimeEngine for CommandOwnedRuntime {
         handle: &AgentHandle,
         request: &StopRequest,
     ) -> Result<StopOutcome, EngineError> {
-        self.inner.stop(handle, request)
+        let unconfirmed = || self.unconfirmed.lock().unwrap_or_else(|p| p.into_inner());
+        // Noted before the stop, which can outlive whoever waits for it.
+        unconfirmed().insert(handle.id.clone());
+        let stopped = self.inner.stop(handle, request);
+        if matches!(stopped, Ok(StopOutcome::Gone)) {
+            unconfirmed().remove(&handle.id);
+        }
+        stopped
     }
 
     fn attach(&self, handle: &AgentHandle) -> Result<Box<dyn AgentInstance>, EngineError> {

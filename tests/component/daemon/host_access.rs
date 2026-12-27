@@ -128,6 +128,20 @@ async fn status_tells_the_owner_the_address_that_docker_has_now() {
     assert_eq!(status.get("host_access"), None);
     assert!(!capabilities(&status).contains(&"host_access".into()));
 
+    // Neither does a web page that the owner has open.
+    let request = world.server.request_at(
+        &world.owner.base,
+        "GET",
+        "/v1/status",
+        None,
+        Some("https://page.example"),
+        None,
+    );
+    let (code, status) = request.await;
+    assert_eq!(code, 200, "{status}");
+    assert_eq!(status.get("host_access"), None);
+    assert!(!capabilities(&status).contains(&"host_access".into()));
+
     // A restarted Docker has another bridge.
     gateway(&world.docker, "127.0.0.2");
     #[cfg(target_os = "linux")]

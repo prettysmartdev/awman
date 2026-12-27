@@ -246,6 +246,10 @@ impl SessionLeases {
                 "lease.owner must have 1 to {MAX_OWNER_CHARS} characters"
             ));
         }
+        // It is shown in logs and in terminals.
+        if request.owner.chars().any(char::is_control) {
+            return invalid("lease.owner must not have control characters".into());
+        }
         let epoch = epoch_field("lease.epoch", &request.epoch)?;
         let ttl = request.ttl_ms.as_u64().map(Duration::from_millis);
         let Some(ttl) = ttl.filter(|ttl| (self.shortest_ttl..=LONGEST_TTL).contains(ttl)) else {
@@ -387,6 +391,21 @@ impl SessionLeases {
         match fence.filter(|fence| fence.epoch() == epoch && fence.may_report()) {
             Some(fence) => Ok(Some(fence)),
             None => Err(CommandError::LeaseLost),
+        }
+    }
+
+    /// Why the lease of `epoch` does not admit anything any more.
+    pub(crate) fn why_ended(&self, session: &str, epoch: u64) -> CancelReason {
+        let fence = self.lock().get(session).cloned();
+        let fenced = fence.filter(|fence| fence.epoch() == epoch);
+        if let Some(reason) = fenced.and_then(|fence| fence.fence_reason()) {
+            return cancelled_by_lease(reason).reason;
+        }
+        let row = self.rows.owner_lease(session).ok().flatten();
+        match row.filter(|lease| lease.epoch == epoch).map(|l| l.state) {
+            Some(OwnerLeaseState::Expired) => CancelReason::LeaseExpired,
+            Some(OwnerLeaseState::Released) => CancelReason::LeaseReleased,
+            Some(OwnerLeaseState::Held) | None => CancelReason::LeaseLost,
         }
     }
 

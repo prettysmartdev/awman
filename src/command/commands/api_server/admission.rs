@@ -237,7 +237,7 @@ impl ApiAdmission {
     fn permit(&self, session: &str, command: &CommandSubmission) -> Result<(), AdmissionError> {
         let epoch = command.epoch()?;
         let permit = match &self.leases {
-            Some(leases) => leases.permit_from(self.is_local_owner(), session, epoch),
+            Some(leases) => leases.permit_from(self.may_use_leases(), session, epoch),
             None => Ok(None),
         };
         permit.map(drop).map_err(AdmissionError::CommandAdmission)
@@ -286,6 +286,10 @@ impl ApiAdmission {
         Ok(())
     }
     /// The request came from the daemon's own user over the local listener.
+    fn may_use_leases(&self) -> bool {
+        self.request_context.may_use_leases()
+    }
+
     fn is_local_owner(&self) -> bool {
         self.request_context.is_local_owner()
     }
@@ -457,7 +461,7 @@ impl ApiAdmission {
         }
         let lease = match &submission.request.lease {
             None => None,
-            Some(_) if !self.is_local_owner() => {
+            Some(_) if !self.may_use_leases() => {
                 let error = CommandError::LeaseOwnerOnly;
                 return Err(AdmissionError::SessionCreation(error));
             }
@@ -471,7 +475,7 @@ impl ApiAdmission {
         let command = command.map(|c| self.resolve_interaction(c)).transpose()?;
         if let Some(command) = &command {
             command.validate_for(self.frontend_kind())?;
-            if command.lease_epoch.is_some() && !self.is_local_owner() {
+            if command.lease_epoch.is_some() && !self.may_use_leases() {
                 let error = CommandError::LeaseOwnerOnly;
                 return Err(AdmissionError::CommandAdmission(error));
             }

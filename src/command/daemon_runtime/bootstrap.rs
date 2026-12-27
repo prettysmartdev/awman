@@ -199,6 +199,7 @@ impl DaemonRuntime {
                 crate::command::commands::launch_policy::profile_recovery::ProfileRecovery::new(
                     &engines,
                 ),
+            git: engines.git_engine.clone(),
         })?;
         let cleanup_task = cleanups.spawn(core.shutdown());
         crate::command::commands::launch_policy::profile_upkeep::ProfileUpkeep::new(

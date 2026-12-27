@@ -87,6 +87,7 @@ async fn automation_flag_projection_matches_accepted_modes_and_replay() {
     let admission = f.admission.clone().with_request_context(
         awman::data::daemon_state::CommandRequestContext {
             profile_owner: true,
+            direct: true,
             ..Default::default()
         },
     );

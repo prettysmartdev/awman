@@ -830,6 +830,8 @@ impl SqliteSessionStore {
         Self::add_column_if_missing(conn, "commands", "active_execution_id", "TEXT")?;
         Self::add_column_if_missing(conn, "commands", "on_restart", "TEXT")?;
         Self::add_column_if_missing(conn, "commands", "lease_epoch", "INTEGER")?;
+        Self::add_column_if_missing(conn, "commands", "runtime_name", "TEXT")?;
+        Self::add_column_if_missing(conn, "commands", "runtime_endpoint", "TEXT")?;
         Self::add_column_if_missing(
             conn,
             "commands",
@@ -2030,6 +2032,23 @@ impl SqliteSessionStore {
             "UPDATE sessions SET status = ?1 WHERE id = ?2",
             params![status.as_str(), id],
         )?;
+        Ok(affected > 0)
+    }
+
+    /// Mark a session `closing` for a request that names `epoch`, or none. The
+    /// session's lease is checked in the same transaction, so that no owner
+    /// can take the session over in between. [`DataError::SessionLease`], and
+    /// nothing written, if the request may not touch it.
+    pub fn begin_close(&self, id: &str, epoch: Option<u64>) -> Result<bool, DataError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        OwnerLease::admits(OwnerLease::read(&tx, id)?.as_ref(), epoch)
+            .map_err(DataError::SessionLease)?;
+        let affected = tx.execute(
+            "UPDATE sessions SET status = ?1 WHERE id = ?2 AND status != 'closed'",
+            params![SessionStatus::Closing.as_str(), id],
+        )?;
+        tx.commit()?;
         Ok(affected > 0)
     }
 

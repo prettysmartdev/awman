@@ -314,6 +314,7 @@ impl ProjectAdmissions {
             &Default::default(),
             &crate::data::daemon_state::CommandRequestContext {
                 profile_owner: true,
+                direct: true,
                 ..Default::default()
             },
             Default::default(),

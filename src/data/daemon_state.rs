@@ -100,6 +100,9 @@ impl CommandListener {
 pub struct CommandRequestContext {
     /// Transport-authenticated owner, never a request body claim.
     pub profile_owner: bool,
+    /// Nothing says that somebody else is behind it: it came over the owner's
+    /// own socket, and neither from a web page nor through a proxy.
+    pub direct: bool,
     pub listener_name: Option<String>,
     pub listener: CommandListener,
     pub trace_parent: Option<String>,
@@ -114,6 +117,12 @@ impl CommandRequestContext {
     /// The request came from the daemon's own user over the local listener.
     pub fn is_local_owner(&self) -> bool {
         self.profile_owner && self.listener == CommandListener::Local
+    }
+
+    /// The same for what an owner lease allows: a request that a web page or a
+    /// proxy passed on does not count as the owner's.
+    pub fn may_use_leases(&self) -> bool {
+        self.is_local_owner() && self.direct
     }
 
     /// Version 00 W3C trace context. Invalid and all-zero identifiers are ignored.
@@ -134,6 +143,7 @@ impl CommandRequestContext {
         };
         Self {
             profile_owner: false,
+            direct: false,
             listener,
             listener_name: None,
             trace_parent: header.filter(valid).map(str::to_string),

@@ -19,7 +19,7 @@ use crate::command::{
         inline_work_item::InlineWorkItemStore,
         queue_worker::{
             finalize_completed_from_sidecars, finalize_unowned_command,
-            recover_automation_executions,
+            recover_automation_executions, unless_database,
         },
     },
     dispatch::Engines,
@@ -74,7 +74,7 @@ impl RestartRecovery {
     /// End or requeue every command whose owner is gone. Its containers are
     /// recorded first: whatever happens in between, nothing starts in its
     /// session before they are confirmed gone. An error is one of the
-    /// database or of a recorded completion that can't be read.
+    /// database; what is wrong with a single command only ends that command.
     pub fn recover(&self) -> Result<(), DataError> {
         let interrupted = self.interrupted()?;
         for command in &interrupted {
@@ -90,10 +90,12 @@ impl RestartRecovery {
         self.cleanups.insert_all(&held, CleanupReason::Restart)?;
 
         // What a command recorded about its own end is never rewritten.
-        finalize_completed_from_sidecars(&self.store, &self.paths)?;
+        let unknown = finalize_completed_from_sidecars(&self.store, &self.paths)?;
         recover_automation_executions(&self.store, &self.paths)?;
         for command in &interrupted {
-            self.settle(&command.id)?;
+            let ended = unknown.iter().any(|id| id.as_str() == command.id);
+            // One that can't be ended is not started again either.
+            unless_database(self.settle(&command.id, ended), &id_of(command))?;
         }
         for id in self
             .lifecycle
@@ -143,7 +145,8 @@ impl RestartRecovery {
         })
     }
 
-    fn settle(&self, id: &str) -> Result<(), DataError> {
+    /// `may_have_ended`: its recorded completion was of no use.
+    fn settle(&self, id: &str, may_have_ended: bool) -> Result<(), DataError> {
         let Some(command) = self.store.get_command(id)? else {
             return Ok(());
         };
@@ -151,7 +154,10 @@ impl RestartRecovery {
             return Ok(());
         }
         let request = self.lifecycle.cancel_request(&id_of(&command))?;
-        let outcome = RestartOutcome::of(&command, request.is_some());
+        let outcome = match RestartOutcome::of(&command, request.is_some()) {
+            RestartOutcome::Requeued if may_have_ended => RestartOutcome::Lost,
+            outcome => outcome,
+        };
         let changed = match outcome {
             RestartOutcome::Cancelled => self.lifecycle.cancel_if_running(
                 &id_of(&command),
@@ -232,8 +238,12 @@ impl RestartRecovery {
             self.engines.ephemeral_secrets.remove(&id_of(command));
             InlineWorkItemStore::new(self.paths.clone()).remove(&command.session_id, &command.id);
             // Only a command that was asked to cancel owes its teardown.
-            self.paths
-                .remove_command_cleanup(&command.session_id, &command.id)?;
+            if let Err(error) = self
+                .paths
+                .remove_command_cleanup(&command.session_id, &command.id)
+            {
+                tracing::warn!(command_id = %command.id, %error, "Failed to retire command cleanup recipe");
+            }
         }
         Ok(ended)
     }

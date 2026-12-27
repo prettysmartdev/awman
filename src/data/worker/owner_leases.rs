@@ -70,7 +70,9 @@ pub enum LeaseRefusal {
 
 impl OwnerLease {
     /// Whether a request that names `epoch`, or none, may touch a session
-    /// whose last owner lease is `lease`.
+    /// whose last owner lease is `lease`. Here and not in Layer 2, because it
+    /// is asked inside the transactions that enqueue a command and close a
+    /// session.
     pub fn admits(lease: Option<&Self>, epoch: Option<u64>) -> Result<(), LeaseRefusal> {
         let lease = lease.filter(|lease| lease.state != OwnerLeaseState::Released);
         match (lease, epoch) {
@@ -245,7 +247,15 @@ impl LeaseStore {
 }
 
 /// Cancel what is queued, mark what runs, and hold the session for every
-/// container that may be left.
+/// container that may be left. A command that was cancelled before and still
+/// waits for its containers to go is marked too: the teardown that it owes
+/// must not run in the next owner's workspace.
+///
+/// Like [`OwnerLease::admits`], this is a rule about leases in Layer 0. Layer
+/// 2 (`SessionLeases`) decides when a lease ends and what follows, but the
+/// lease row, the commands and their cleanup rows have to change in one
+/// transaction, and only this layer can hold one: with a stop of awman in
+/// between, a command of the next owner could start beside the old containers.
 fn end_work(
     tx: &Transaction<'_>,
     session: &str,
@@ -284,17 +294,38 @@ fn end_work(
             ended.finishing.push(command);
             continue;
         }
-        // The end of the lease outranks a cancel that was asked for before it:
-        // nothing of the command may go on, its teardown included.
-        tx.execute(
-            "INSERT INTO command_cancellations (command_id, requested_at, reason) \
-             VALUES (?1, ?2, ?3) ON CONFLICT (command_id) DO UPDATE SET reason = excluded.reason \
-             WHERE reason = 'cancelled'",
-            params![command, now, reason.as_str()],
-        )?;
+        mark_ended(tx, &command, &now, reason)?;
         ended.running.push(command);
     }
+    let owing = tx
+        .prepare(
+            "SELECT c.id FROM commands c JOIN command_cleanups k ON k.command_id = c.id \
+             WHERE c.session_id = ?1 AND c.status = 'cancelled'",
+        )?
+        .query_map([session], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<CommandId>>>()?;
+    for command in owing {
+        CommandCleanupStore::insert_in(tx, &command, CleanupReason::LeaseEnded)?;
+        mark_ended(tx, &command, &now, reason)?;
+    }
     Ok(ended)
+}
+
+/// The end of the lease outranks a cancel that was asked for before it:
+/// nothing of the command may go on, its teardown included.
+fn mark_ended(
+    tx: &Transaction<'_>,
+    command: &CommandId,
+    now: &str,
+    reason: CancelReason,
+) -> Result<(), DataError> {
+    tx.execute(
+        "INSERT INTO command_cancellations (command_id, requested_at, reason) \
+         VALUES (?1, ?2, ?3) ON CONFLICT (command_id) DO UPDATE SET reason = excluded.reason \
+         WHERE reason = 'cancelled'",
+        params![command, now, reason.as_str()],
+    )?;
+    Ok(())
 }
 
 impl SqliteSessionStore {
@@ -484,6 +515,44 @@ mod tests {
             .unwrap();
         assert_eq!(f.claim(), Some(next));
         assert!(!f.store.raise_snapshot_epoch("s", 9).unwrap());
+    }
+
+    #[test]
+    fn a_close_is_decided_by_the_lease_of_the_moment_it_is_written() {
+        use crate::data::session_status::SessionStatus;
+        let f = Fixture::new();
+        f.take(2);
+        let status = || f.store.get_session("s").unwrap().unwrap().status;
+        for (epoch, refusal) in [
+            (Some(1), LeaseRefusal::Lost),
+            (None, LeaseRefusal::Required),
+        ] {
+            let closed = f.store.begin_close("s", epoch);
+            assert!(matches!(closed, Err(DataError::SessionLease(refused)) if refused == refusal));
+            assert_ne!(status(), SessionStatus::Closing);
+        }
+        assert!(f.store.begin_close("s", Some(2)).unwrap());
+        assert_eq!(status(), SessionStatus::Closing);
+    }
+
+    #[test]
+    fn the_end_of_a_lease_also_ends_what_a_cancelled_command_still_owes() {
+        let f = Fixture::new();
+        let id = f.enqueue(Some(1)).unwrap();
+        f.claim().unwrap();
+        let done = crate::data::command_status::CommandStatus::Cancelled;
+        f.store
+            .complete_command(id.as_str(), done, Some(130), None)
+            .unwrap();
+        let rows = CommandCleanupStore::new(f.store.clone());
+        rows.insert(&id, CleanupReason::StopNotConfirmed).unwrap();
+        let ended = f.end(1).unwrap();
+        assert_eq!(ended.stopping(), [], "it ended before");
+        let row = rows.get(&id).unwrap().unwrap();
+        assert_eq!(row.reason, CleanupReason::LeaseEnded);
+        let read = |conn: &Connection| crate::data::command_status::CancelRequest::read(conn, &id);
+        let request = f.store.with_conn(read).unwrap().unwrap();
+        assert_eq!(request.reason, CancelReason::LeaseExpired);
     }
 
     #[test]
