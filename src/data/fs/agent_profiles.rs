@@ -102,6 +102,10 @@ pub struct ProfileOwner {
     pub run_initialized: bool,
     #[serde(default)]
     pub native_identity_rejected: bool,
+    /// The cancellation deadline passed with the runtime client still alive,
+    /// so a container that no lookup finds may yet be created and started.
+    #[serde(default)]
+    pub stop_unconfirmed: bool,
     pub execution_id: ExecutionId,
     pub session_id: String,
     pub command_id: Option<String>,

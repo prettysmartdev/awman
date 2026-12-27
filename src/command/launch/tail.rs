@@ -7,11 +7,13 @@
 //! launch is never reported as `NativeSessionNotFound`).
 
 use crate::command::automation::controller::FinishedExecution;
+use crate::command::automation::launch::Exit;
 use crate::command::commands::launch_policy::settings_profile::{self, ProfileSession};
 use crate::command::commands::session_worktree::{report_kept_session_worktree, SessionWorktree};
 use crate::command::dispatch::Engines;
 use crate::command::error::CommandError;
 use crate::command::project::worktree_guard::{LaunchMarker, PrelaunchWorktreeGuard};
+use crate::data::automation::CleanupStatus;
 use crate::data::fs::agent_profiles::{PublicationStatus, TurnStateAtExit};
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::data::project::lease::ProjectUseLease;
@@ -20,6 +22,10 @@ use crate::data::settings_profile::SettingsProfileName;
 use crate::engine::agent_output::native_observation::NativeStream;
 
 use super::{SessionLaunch, SessionLaunchFrontend, SessionLaunchOutcome};
+
+/// How long the end of a run waits for the exit of a client whose output has
+/// already ended.
+const LATE_EXIT: std::time::Duration = std::time::Duration::from_millis(500);
 
 pub(crate) struct LaunchTail {
     prelaunch: Option<PrelaunchWorktreeGuard>,
@@ -31,6 +37,9 @@ pub(crate) struct LaunchTail {
     /// A headless profile run observes the agent's native session output.
     observe_native: bool,
     pub automation_finished: Option<FinishedExecution>,
+    /// The exit of a cancelled run that had not come by the cancellation
+    /// deadline. It can still come while the run's output drains.
+    pub late_exit: Option<tokio::sync::oneshot::Receiver<Exit>>,
     /// Named in the retry command when profile cleanup stays unconfirmed.
     profile_name: Option<SettingsProfileName>,
     agent: AgentName,
@@ -48,6 +57,7 @@ impl LaunchTail {
             native_stream: NativeStream::new(intent.flags.profile.agent_session.clone()),
             observe_native: false,
             automation_finished: None,
+            late_exit: None,
         }
     }
 
@@ -143,6 +153,24 @@ impl LaunchTail {
             secondary(&mut outcome, CommandError::NativeSessionNotFound, frontend);
         }
         if let Some(mut profile) = self.profile.take() {
+            // Recorded before the rejection: a rejected run without this mark is
+            // released as soon as no lookup finds its container. Once the
+            // runtime client has ended, that is proof enough; a wait that
+            // failed does not say that it has.
+            let client_ended = match self.late_exit.take() {
+                Some(exit) => matches!(tokio::time::timeout(LATE_EXIT, exit).await, Ok(Ok(Ok(_)))),
+                None => false,
+            };
+            if !client_ended
+                && self
+                    .automation_finished
+                    .as_ref()
+                    .is_some_and(|f| f.automation.cleanup_status == CleanupStatus::Pending)
+            {
+                if let Err(error) = profile.stop_unconfirmed() {
+                    secondary(&mut outcome, error, frontend);
+                }
+            }
             if unconfirmed_resume {
                 if let Err(error) = profile.reject_native_identity() {
                     secondary(&mut outcome, error, frontend);

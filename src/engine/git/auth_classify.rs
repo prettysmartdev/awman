@@ -235,7 +235,8 @@ impl GitTransportFailure {
                 | "no space left on device"
                 | "cannot create work tree"
                 | "remote branch not found"
-                | "repository not found" => _sanitized_detail,
+                | "repository not found"
+                | super::transport::NO_ATOMIC_PUSH => _sanitized_detail,
                 _ => "remote operation failed",
             },
         };

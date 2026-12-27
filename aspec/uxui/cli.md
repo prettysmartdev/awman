@@ -877,6 +877,8 @@ stored: `git-refs`, the default and only value. It is global only, so a
 repository can't choose where its files go. `GET /v1/status` names the method
 in use and the ones this awman can read under `snapshots`.
 Snapshots are for the owner-only local listener; a network key gets `403`.
+The `workspace_snapshots` capability says that a remote session can take them
+and start from one.
 
 ### Workspace exclusions
 

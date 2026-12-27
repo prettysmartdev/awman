@@ -8,6 +8,10 @@
 
 - **Docker Sandboxes (`sbx`) runtime.** awman no longer supports Docker Sandboxes. Docker, Apple Containers and the builtin microVM runtime remain. See [Migrating from Docker Sandboxes](../11-runtimes.md#migrating-from-docker-sandboxes).
 
+## Fixes
+
+- **Settings profiles unlock themselves.** When a headless run resumes a conversation and ends before the agent confirms it, the [settings profile](../07-configuration.md#agent-settings-profiles) is released once the container is gone, and the earlier conversation is kept. You no longer need `awman agents profile close` for this, unless a cancelled run may still create its container.
+
 ## Upgrade notes
 
 - **Rename a custom agent called `aw`.** The built-in now takes that name, so `.awman/agents/aw.toml` and `~/.awman/agents/aw.toml` are ignored with a warning. Rename the definition and your references before upgrading; awman leaves the files unchanged. See [Custom agents](../15-custom-agents.md#renaming-a-custom-agent-called-aw).

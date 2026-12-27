@@ -3,12 +3,14 @@
 //! operations use no system/global config; transport alone uses host credentials.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use super::transport::{CredentialSource, HostGitTransport, TransportGuard};
 use super::{CommitIdentity, GitCommand, GitEngine, GitFrontend};
 use crate::data::fs::git_metadata::{GitMetadataCopy, MetadataPublishError, MetadataSnapshot};
+use crate::data::fs::work_tree::{WorkTree, WorkTreeEntry};
 use crate::data::git_transport::{GitTransportOp, SafeRemote};
 use crate::data::message::{MessageLevel, UserMessage};
 use crate::engine::error::EngineError;
@@ -79,6 +81,9 @@ impl PrivateGitMount {
     }
 }
 
+/// The names of private directories, which are beside the clone.
+pub(super) const PRIVATE_PREFIX: &str = "awman-push-";
+
 pub struct RemotePushGit {
     env: crate::data::config::env::EnvSnapshot,
     private: tempfile::TempDir,
@@ -92,6 +97,8 @@ pub struct RemotePushGit {
     /// What the destination `HEAD` and `index` held when the private copy
     /// was taken; publication refuses to replace anything newer.
     baseline: std::sync::Mutex<MetadataBaseline>,
+    /// Only for snapshots.
+    pub(super) files: super::snapshot_record::FileRecord,
 }
 
 impl Drop for RemotePushGit {
@@ -162,6 +169,64 @@ fn copy_regular(source: &Path, dest: &Path) -> Result<()> {
             dest.display()
         ))
     })
+}
+
+/// A loose ref is one line. More than this is none.
+const MAX_REF_BYTES: u64 = 64 << 10;
+
+/// Copy the loose refs. An agent can put files of any size and number there,
+/// so each is limited, and so are all together.
+fn copy_refs(metadata: &Path, to: &Path) -> Result<()> {
+    const MAX_REFS: usize = 200_000;
+    let root = WorkTree::open(metadata).map_err(io)?;
+    let mut left = MAX_REFS;
+    let mut todo = vec![PathBuf::from("refs")];
+    while let Some(directory) = todo.pop() {
+        // A ref that Git is packing at this moment is in `packed-refs` then.
+        let Some(names) = root.list(&directory, left).map_err(io)? else {
+            continue;
+        };
+        left -= names.len();
+        fs::create_dir_all(to.join(&directory)).map_err(io)?;
+        for name in names {
+            let at = directory.join(&name);
+            match root.entry(&at).map_err(io)? {
+                WorkTreeEntry::Directory { .. } => todo.push(at),
+                WorkTreeEntry::Absent => {}
+                _ if name.as_encoded_bytes().ends_with(b".lock") => {}
+                WorkTreeEntry::File { file, .. } => {
+                    let mut bytes = Vec::new();
+                    file.take(MAX_REF_BYTES + 1)
+                        .read_to_end(&mut bytes)
+                        .map_err(io)?;
+                    if bytes.len() as u64 > MAX_REF_BYTES {
+                        return Err(EngineError::Git("a Git ref is too large".into()));
+                    }
+                    fs::write(to.join(&at), bytes).map_err(io)?;
+                }
+                WorkTreeEntry::Link(_) => {
+                    return Err(EngineError::Git("a Git ref is a link".into()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// All but `info`, which can name objects elsewhere on the host.
+fn copy_objects(metadata: &Path, to: &Path) -> Result<()> {
+    let objects = metadata.join("objects");
+    let at = |error| io_at(&objects, error);
+    if !fs::symlink_metadata(&objects).map_err(at)?.is_dir() {
+        return Err(EngineError::Git("unsafe Git objects directory".into()));
+    }
+    for entry in fs::read_dir(&objects).map_err(at)? {
+        let entry = entry.map_err(at)?;
+        if entry.file_name() != "info" {
+            copy_regular(&entry.path(), &to.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Mirror one destination file privately and return the snapshot of exactly
@@ -238,6 +303,25 @@ impl GitEngine {
         Ok(isolated)
     }
 
+    /// Delete the private directories beside `clone` that are left there. None
+    /// of them may be in use. One that can't be deleted is only logged.
+    pub fn delete_private_directories(&self, clone: &Path) -> Result<()> {
+        let Some(parent) = clone.parent().filter(|parent| parent.is_dir()) else {
+            return Ok(());
+        };
+        for entry in fs::read_dir(parent).map_err(|error| io_at(parent, error))? {
+            let entry = entry.map_err(|error| io_at(parent, error))?;
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(PRIVATE_PREFIX) {
+                let path = entry.path();
+                if let Err(error) = self.delete_directory(&path) {
+                    tracing::warn!(path = %path.display(), %error, "Failed to delete a private Git directory");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn isolate_remote_push(&self, repo: &Path, url: &str) -> Result<RemotePushGit> {
         let metadata = repo.join(".git");
         if !fs::symlink_metadata(&metadata).map_err(io)?.is_dir() {
@@ -279,13 +363,26 @@ impl GitEngine {
         transport: HostGitTransport,
         guard: TransportGuard,
     ) -> Result<RemotePushGit> {
+        let objects = |to: &Path| copy_objects(&repo.join(".git"), to);
+        self.isolate_with_objects(repo, url, transport, guard, &objects)
+    }
+
+    /// `objects` puts the clone's objects into the directory that it is given.
+    pub(super) fn isolate_with_objects(
+        &self,
+        repo: &Path,
+        url: &str,
+        transport: HostGitTransport,
+        guard: TransportGuard,
+        objects: &dyn Fn(&Path) -> Result<()>,
+    ) -> Result<RemotePushGit> {
         let metadata = repo.join(".git");
         if !fs::symlink_metadata(&metadata).map_err(io)?.is_dir() {
             return Err(EngineError::Git(
                 "remote clone must have a real .git directory".into(),
             ));
         }
-        self.isolate_transport_with_guard(repo, &metadata, url, transport, Some(guard))
+        self.isolate_transport_with_guard(repo, &metadata, url, transport, Some(guard), objects)
     }
 
     fn isolate_transport_with(
@@ -295,7 +392,8 @@ impl GitEngine {
         url: &str,
         transport: HostGitTransport,
     ) -> Result<RemotePushGit> {
-        self.isolate_transport_with_guard(repo, metadata, url, transport, None)
+        let objects = |to: &Path| copy_objects(metadata, to);
+        self.isolate_transport_with_guard(repo, metadata, url, transport, None, &objects)
     }
     fn isolate_transport_with_guard(
         &self,
@@ -304,6 +402,7 @@ impl GitEngine {
         url: &str,
         transport: HostGitTransport,
         local_guard: Option<TransportGuard>,
+        objects: &dyn Fn(&Path) -> Result<()>,
     ) -> Result<RemotePushGit> {
         if let Some(guard) = &local_guard {
             guard.check()?;
@@ -316,7 +415,7 @@ impl GitEngine {
             .parent()
             .ok_or_else(|| EngineError::Git("clone has no parent directory".into()))?;
         let private = tempfile::Builder::new()
-            .prefix("awman-push-")
+            .prefix(PRIVATE_PREFIX)
             .tempdir_in(parent)
             .map_err(|error| io_at(parent, error))?;
         let git = RemotePushGit {
@@ -331,6 +430,7 @@ impl GitEngine {
             remote: SafeRemote::from_url(url),
             local_guard,
             baseline: Default::default(),
+            files: Default::default(),
         };
         let dir = git.private.path();
         fs::create_dir_all(dir.join("objects"))
@@ -346,26 +446,14 @@ impl GitEngine {
             head: Some(head),
             index: Some(snapshot(&metadata.join("index"))?),
         };
-        for name in ["refs", "packed-refs", "shallow"] {
+        copy_refs(metadata, dir)?;
+        for name in ["packed-refs", "shallow"] {
             let source = metadata.join(name);
             if source.try_exists().map_err(|error| io_at(&source, error))? {
                 copy_regular(&source, &dir.join(name))?;
             }
         }
-        if !fs::symlink_metadata(metadata.join("objects"))
-            .map_err(|error| io_at(&metadata.join("objects"), error))?
-            .is_dir()
-        {
-            return Err(EngineError::Git("unsafe Git objects directory".into()));
-        }
-        for entry in fs::read_dir(metadata.join("objects"))
-            .map_err(|error| io_at(&metadata.join("objects"), error))?
-        {
-            let entry = entry.map_err(|error| io_at(&metadata.join("objects"), error))?;
-            if entry.file_name() != "info" {
-                copy_regular(&entry.path(), &dir.join("objects").join(entry.file_name()))?;
-            }
-        }
+        objects(&dir.join("objects"))?;
         // Config is authored here, never copied from the writable clone.
         fs::write(
             dir.join("config"),
@@ -959,6 +1047,14 @@ impl RemotePushGit {
             self.save_commit()?;
         }
         Ok(())
+    }
+
+    /// Where the work tree's own `HEAD` and `index` are.
+    pub(super) fn source_metadata(&self) -> PathBuf {
+        match &self.original {
+            Some((_, admin)) => admin.clone(),
+            None => self.repo.join(".git"),
+        }
     }
 
     pub(super) fn save_commit(&self) -> Result<()> {

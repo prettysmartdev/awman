@@ -446,6 +446,7 @@ async fn headless_automation(
             if stopped.cleanup_pending {
                 // Published by the deadline; the cleanup obligation stays.
                 run.cleanup_pending();
+                tail.late_exit = Some(wait_rx);
             }
             stopped.exit
         }

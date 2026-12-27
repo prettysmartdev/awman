@@ -556,8 +556,35 @@ pub enum CommandError {
     #[error("snapshot method '{method}' is not available in this awman")]
     SnapshotMethodUnavailable { method: String },
 
-    #[error("workspace snapshot '{id}' is not stored in this repository")]
+    #[error("workspace snapshot '{id}' was not found")]
     SnapshotNotFound { id: String },
+
+    /// Nothing was taken. `path` is one example of what would be missing.
+    #[error("the snapshot would leave out files at {path}, because {reason}")]
+    SnapshotIncomplete {
+        path: String,
+        reason: crate::data::workspace_snapshot::SnapshotGap,
+    },
+
+    #[error("the repository has no commit yet, so no snapshot can be taken")]
+    SnapshotEmptyRepository,
+
+    #[error("the workspace changed while the snapshot was taken ({path}); try again")]
+    SnapshotWorkspaceChanged { path: String },
+
+    #[error("snapshots are only for this computer's owner, over the local listener")]
+    SnapshotsOwnerOnly,
+
+    #[error("the session was created without snapshots")]
+    SnapshotsNotEnabled,
+
+    /// The caller's epoch is lower than one that the session has seen.
+    #[error("lease_epoch {epoch} is lower than one that this session has seen")]
+    SnapshotLeaseLost { epoch: u64 },
+
+    /// `stored` or `keep` names a snapshot that no other machine has yet.
+    #[error("snapshot '{id}' is not stored (yet), so older ones must stay")]
+    SnapshotPending { id: String },
 
     #[error("too many snapshot releases are running; try again later")]
     SnapshotReleaseBusy,
@@ -862,6 +889,13 @@ impl From<EngineError> for CommandError {
             EngineError::ProjectAgentDirsUnsupported { agent } => {
                 CommandError::ProjectAgentDirsUnsupported { agent }
             }
+            EngineError::SnapshotIncomplete { path, reason } => {
+                CommandError::SnapshotIncomplete { path, reason }
+            }
+            EngineError::SnapshotEmptyRepository => CommandError::SnapshotEmptyRepository,
+            EngineError::SnapshotWorkspaceChanged { path } => {
+                CommandError::SnapshotWorkspaceChanged { path }
+            }
             EngineError::MalformedSseEvent(msg) => CommandError::MalformedSseEvent(msg),
             EngineError::RemoteTransport(msg) => CommandError::RemoteTransport(msg),
             // A command error that crossed the engine comes back unchanged.
@@ -935,6 +969,9 @@ impl CommandError {
             Self::Relayed(error) => error.details.clone(),
             Self::SnapshotMethodUnavailable { method } => {
                 Some(serde_json::json!({ "method": method }))
+            }
+            Self::SnapshotIncomplete { path, reason } => {
+                Some(serde_json::json!({ "path": path, "reason": reason }))
             }
             Self::Startup { source, .. } => source.details(),
             Self::Engine(EngineError::Caller(inner)) => inner
@@ -1060,6 +1097,13 @@ impl CommandError {
         CommandError::GitAuthFailed { .. }
         | CommandError::SnapshotMethodUnavailable { .. }
         | CommandError::SnapshotNotFound { .. }
+        | CommandError::SnapshotIncomplete { .. }
+        | CommandError::SnapshotEmptyRepository
+        | CommandError::SnapshotWorkspaceChanged { .. }
+        | CommandError::SnapshotsOwnerOnly
+        | CommandError::SnapshotsNotEnabled
+        | CommandError::SnapshotLeaseLost { .. }
+        | CommandError::SnapshotPending { .. }
         | CommandError::SnapshotReleaseBusy
         | CommandError::SnapshotRemoteFailed { .. }
         | CommandError::CredentialsLost
@@ -1148,6 +1192,11 @@ impl CommandError {
             | "antigravity_setup_required"
             | "credentials_lost"
             | "snapshot_method_unavailable"
+            | "snapshot_incomplete"
+            | "snapshot_empty_repository"
+            | "snapshot_workspace_changed"
+            | "snapshots_not_enabled"
+            | "snapshot_pending"
             | "merge_target_dirty"
             | "merge_conflict"
             | "worktree_exists"
@@ -1202,7 +1251,7 @@ impl CommandError {
                 // An unfamiliar remote code remains intact, but never claims a
                 // caller-error HTTP status just because its exit value is 2/4.
                 Self::Relayed(_) => 500,
-                Self::SnapshotReleaseBusy => 409,
+                Self::SnapshotReleaseBusy | Self::SnapshotLeaseLost { .. } => 409,
                 Self::SnapshotRemoteFailed { .. } => 502,
                 _ => match self.exit_code() {
                     2 => 400,
@@ -1394,6 +1443,13 @@ impl CommandError {
             | CommandError::SnapshotInvalid { .. }
             | CommandError::SnapshotMethodUnavailable { .. }
             | CommandError::SnapshotNotFound { .. }
+            | CommandError::SnapshotIncomplete { .. }
+            | CommandError::SnapshotEmptyRepository
+            | CommandError::SnapshotWorkspaceChanged { .. }
+            | CommandError::SnapshotsOwnerOnly
+            | CommandError::SnapshotsNotEnabled
+            | CommandError::SnapshotLeaseLost { .. }
+            | CommandError::SnapshotPending { .. }
             | CommandError::SnapshotReleaseBusy
             | CommandError::RemoteSessionMissing
             | CommandError::WorkItemNotFound { .. }
@@ -1643,6 +1699,13 @@ impl CommandError {
             CommandError::SnapshotInvalid { .. } => "snapshot_invalid",
             CommandError::SnapshotMethodUnavailable { .. } => "snapshot_method_unavailable",
             CommandError::SnapshotNotFound { .. } => "snapshot_not_found",
+            CommandError::SnapshotIncomplete { .. } => "snapshot_incomplete",
+            CommandError::SnapshotEmptyRepository => "snapshot_empty_repository",
+            CommandError::SnapshotWorkspaceChanged { .. } => "snapshot_workspace_changed",
+            CommandError::SnapshotsOwnerOnly => "forbidden",
+            CommandError::SnapshotsNotEnabled => "snapshots_not_enabled",
+            CommandError::SnapshotLeaseLost { .. } => "lease_lost",
+            CommandError::SnapshotPending { .. } => "snapshot_pending",
             CommandError::SnapshotReleaseBusy => "worker_busy",
             CommandError::SnapshotRemoteFailed { code, .. } => code,
             CommandError::CommandSecretsLost => "secrets_lost",
@@ -1846,6 +1909,42 @@ mod propagation_tests {
             ("queue_pick_failed", 1, "preflight")
         );
         assert_eq!(failed.to_string(), "queue pick: server down");
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_taken_says_why() {
+        use crate::data::workspace_snapshot::SnapshotGap;
+        for (reason, name) in [
+            (SnapshotGap::SparseCheckout, "sparse_checkout"),
+            (SnapshotGap::SubmoduleChanges, "submodule_changes"),
+            (SnapshotGap::NestedRepository, "nested_repository"),
+        ] {
+            let path = "lib/x".to_string();
+            let error = CommandError::from(EngineError::SnapshotIncomplete { path, reason });
+            assert_eq!(
+                (error.code(), error.http_status(), error.details()),
+                (
+                    "snapshot_incomplete",
+                    409,
+                    Some(serde_json::json!({ "path": "lib/x", "reason": name }))
+                )
+            );
+        }
+        let path = "f".to_string();
+        for (error, code) in [
+            (
+                EngineError::SnapshotEmptyRepository,
+                "snapshot_empty_repository",
+            ),
+            (
+                EngineError::SnapshotWorkspaceChanged { path },
+                "snapshot_workspace_changed",
+            ),
+        ] {
+            let error = CommandError::from(error);
+            assert_eq!((error.code(), error.http_status()), (code, 409));
+            assert_eq!((error.exit_code(), error.stage()), (1, "preflight"));
+        }
     }
 
     #[test]

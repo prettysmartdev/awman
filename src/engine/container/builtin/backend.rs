@@ -672,7 +672,9 @@ impl ContainerBackend for BuiltinBackend {
         handle: &AgentHandle,
         key: &str,
     ) -> Result<Option<String>, EngineError> {
-        let summary = self.driver.get(&handle.id)?;
+        // Key by the awman name, as `stats` does: a profile check looks up the
+        // name it configured and never saw the sandbox id.
+        let summary = self.driver.get(&naming::sandbox_name_for(&handle.name))?;
         naming::check_protocol(&summary.labels)?;
         Ok(summary.labels.get(key).cloned())
     }
