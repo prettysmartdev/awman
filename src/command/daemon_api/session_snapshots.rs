@@ -114,16 +114,26 @@ impl SessionSnapshotWork {
     }
 
     /// The session is closed. A job that still runs ends by itself, and then
-    /// `clean_up` runs in the background.
-    pub fn forget(&self, session: &str, clean_up: impl FnOnce() + Send + 'static) {
-        let mut lanes = self.lanes.lock().expect("snapshot lanes lock");
-        let lane = lanes.remove(session).unwrap_or_default();
+    /// `clean_up` runs in the background. A session with neither starts no
+    /// task, so nothing of it outlives the close.
+    pub fn forget(&self, session: &str, clean_up: Option<impl FnOnce() + Send + 'static>) {
+        let lane = self
+            .lanes
+            .lock()
+            .expect("snapshot lanes lock")
+            .remove(session);
+        if lane.is_none() && clean_up.is_none() {
+            return;
+        }
+        let lane = lane.unwrap_or_default();
         tokio::spawn(async move {
             let mut lane = lane.lock().await;
             lane.kept = None;
-            lane.queue(async {
-                let _ = tokio::task::spawn_blocking(clean_up).await;
-            });
+            if let Some(clean_up) = clean_up {
+                lane.queue(async {
+                    let _ = tokio::task::spawn_blocking(clean_up).await;
+                });
+            }
         });
     }
 

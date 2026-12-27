@@ -946,12 +946,11 @@ impl ApiSessionLifecycle {
             .ephemeral_secrets
             .remove_session_git_auth(session_id);
         if let Some(work) = &self.snapshots {
-            let (lifecycle, session) = (self.clone(), session.clone());
-            work.forget(session_id, move || {
-                if session.snapshots.is_some() {
-                    lifecycle.delete_private_directories_of(&session);
-                }
+            let clean_up = session.snapshots.is_some().then(|| {
+                let (lifecycle, session) = (self.clone(), session.clone());
+                move || lifecycle.delete_private_directories_of(&session)
             });
+            work.forget(session_id, clean_up);
         }
         if let Some(session) = self.sessions.get_by_key(session_id) {
             let id = session.read().await.id();
