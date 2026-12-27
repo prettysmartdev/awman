@@ -868,11 +868,7 @@ impl GitEngine {
         } else {
             vec!["worktree", "add", wt_str, "-b", branch]
         };
-        let output = host_command::command(&self.env, git_root)?
-            .args(&args)
-            .current_dir(git_root)
-            .output()
-            .map_err(|e| EngineError::Git(format!("invoke `git worktree add`: {e}")))?;
+        let output = self.add_worktree(git_root, worktree_path, &args)?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(EngineError::Git(format!(
@@ -881,6 +877,38 @@ impl GitEngine {
             )));
         }
         Ok(())
+    }
+
+    /// Run `args`, a `git worktree add` for `path`, in two steps: register the
+    /// worktree, then check its files out with settled settings. As with Git,
+    /// nothing is left of the worktree if the second step fails.
+    pub(in crate::engine::git) fn add_worktree<S: AsRef<std::ffi::OsStr>>(
+        &self,
+        repo: &Path,
+        path: &Path,
+        args: &[S],
+    ) -> Result<std::process::Output, EngineError> {
+        let added = host_command::command(&self.env, repo)?
+            .args(&args[..2])
+            .arg("--no-checkout")
+            .args(&args[2..])
+            .current_dir(repo)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| EngineError::Git(format!("invoke `git worktree add`: {e}")))?;
+        if !added.status.success() {
+            return Ok(added);
+        }
+        // What `git worktree add` itself runs.
+        let reset = ["reset", "--hard", "--no-recurse-submodules"];
+        let filled = host_command::settled_output(&self.env, path, &reset);
+        if !matches!(&filled, Ok(output) if output.status.success()) {
+            let _ = self.teardown_worktree(repo, path, TeardownMode::Discard, None);
+            return filled;
+        }
+        let mut output = added;
+        output.stdout.extend(filled?.stdout);
+        Ok(output)
     }
 
     /// Remove a worktree, discarding its contents: registration and
@@ -1719,12 +1747,10 @@ impl GitEngine {
                 git_root.display()
             )));
         }
-        let output = run_git_logged(
-            &self.env,
-            &["stash", "push", "--include-untracked", "-m", message],
-            git_root,
-            sink,
-        )?;
+        let args = ["stash", "push", "--include-untracked", "-m", message];
+        sink.command_started(&GitCommand::new(&args));
+        let output = host_command::settled_output(&self.env, git_root, &args)?;
+        log_git_output(&output, sink);
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(EngineError::Git(format!(
@@ -1784,7 +1810,9 @@ impl GitEngine {
         } else {
             vec!["worktree", "add", wt_str, "-b", branch, &base]
         };
-        let output = run_git_logged(&self.env, &args, git_root, sink)?;
+        sink.command_started(&GitCommand::new(&args));
+        let output = self.add_worktree(git_root, worktree_path, &args)?;
+        log_git_output(&output, sink);
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let mut message = format!("git worktree add failed: {}", stderr.trim());

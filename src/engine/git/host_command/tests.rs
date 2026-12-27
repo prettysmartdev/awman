@@ -4,6 +4,13 @@ use super::*;
 use awman_test_support::fixtures::RepoBuilder;
 use awman_test_support::{TestCase, TestSandbox};
 
+fn environment(s: &TestSandbox) -> EnvSnapshot {
+    let variables = s.env();
+    let variables = variables.iter();
+    let text = |value: &std::ffi::OsStr| value.to_str().unwrap().to_owned();
+    EnvSnapshot::from_full_env(variables.map(|(k, v)| (text(k), text(v))).collect())
+}
+
 /// Git waits for the other end of a FIFO. A query has to end all the same.
 #[test]
 fn a_query_ends_when_git_waits_for_a_fifo() {
@@ -11,12 +18,7 @@ fn a_query_ends_when_git_waits_for_a_fifo() {
         "engine::git::host_command::tests::a_query_ends_when_git_waits_for_a_fifo",
     ));
     let repo = RepoBuilder::new(&s, "app").file("a", "a").init();
-    let env = s
-        .env()
-        .iter()
-        .map(|(k, v)| (k.to_str().unwrap().into(), v.to_str().unwrap().into()))
-        .collect();
-    let env = EnvSnapshot::from_full_env(env);
+    let env = environment(&s);
     let private = PrivateIndex::open(&env, repo.path()).unwrap();
     let status = ["status", "--porcelain"];
     let short = Duration::from_millis(300);
@@ -28,5 +30,74 @@ fn a_query_ends_when_git_waits_for_a_fifo() {
         .assert_success();
     let error = private.output_within(&status, short).unwrap_err();
     assert!(error.to_string().contains("timed out"), "{error}");
+    s.finish();
+}
+
+/// Commands that write files see the settings as they were at the start, and
+/// among them those that awman needs from the repository.
+#[test]
+fn a_command_that_writes_files_uses_one_copy_of_the_settings() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::git::host_command::tests::a_command_that_writes_files_uses_one_copy_of_the_settings",
+    ));
+    let repo = RepoBuilder::new(&s, "app").file("a", "a").init();
+    let env = environment(&s);
+    for (key, value) in [
+        ("user.name", "Only Here"),
+        ("core.autocrlf", "input"),
+        ("merge.conflictStyle", "diff3"),
+        ("merge.own.driver", "own %A"),
+        ("filter.own.clean", "own"),
+    ] {
+        repo.git(&["config", key, value]);
+    }
+    let list = ["config", "--show-origin", "--list"];
+    let output = settled_output(&env, repo.path(), &list).unwrap();
+    assert!(output.status.success());
+    let output = String::from_utf8(output.stdout).unwrap();
+    let live = repo.path().join(".git/config");
+    assert!(!output.contains(live.to_str().unwrap()), "{output}");
+    assert!(!output.contains(":.git/config"), "{output}");
+    for line in [
+        "user.name=Only Here",
+        "core.autocrlf=input",
+        "merge.conflictstyle=diff3",
+        "merge.own.driver=false",
+    ] {
+        assert!(output.contains(line), "{line} is missing in {output}");
+    }
+    assert!(!output.contains("own %A") && !output.contains("clean=own"));
+    s.finish();
+}
+
+/// A new worktree has the files of its commit, and nothing is left of it if
+/// they can't be written.
+#[test]
+fn a_worktree_is_added_as_a_whole() {
+    let s = TestSandbox::for_test(TestCase::component(
+        "engine::git::host_command::tests::a_worktree_is_added_as_a_whole",
+    ));
+    let repo = RepoBuilder::new(&s, "app").file("a", "a\n").init();
+    repo.write("b.enc", "text\n").commit("more");
+    let engine = crate::engine::git::GitEngine::with_env(environment(&s));
+    let path = s.work().join("new");
+    engine.create_worktree(repo.path(), &path, "one").unwrap();
+    assert_eq!(std::fs::read_to_string(path.join("a")).unwrap(), "a\n");
+    assert!(engine.uncommitted_files(&path).unwrap().is_empty());
+
+    let blob = repo.git(&["rev-parse", "HEAD:b.enc"]);
+    let blob = blob.trim();
+    let object = repo
+        .path()
+        .join(".git/objects")
+        .join(&blob[..2])
+        .join(&blob[2..]);
+    std::fs::remove_file(object).unwrap();
+    let path = s.work().join("other");
+    engine
+        .create_worktree(repo.path(), &path, "two")
+        .unwrap_err();
+    assert!(!path.exists());
+    assert_eq!(repo.git(&["worktree", "list"]).lines().count(), 2);
     s.finish();
 }

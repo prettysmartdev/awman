@@ -72,6 +72,35 @@ pub(super) fn command(snapshot: &EnvSnapshot, cwd: &Path) -> Result<Command> {
     Ok(command)
 }
 
+/// Run a command that writes files of the checkout at `cwd`. On Unix it reads
+/// its settings from a [`ConfigView`], so that they are the same from start to
+/// end. What it writes to the repository's configuration is lost.
+pub(super) fn settled_output<S: AsRef<OsStr>>(
+    snapshot: &EnvSnapshot,
+    cwd: &Path,
+    args: &[S],
+) -> Result<Output> {
+    #[cfg(unix)]
+    let view = ConfigView::new(
+        snapshot,
+        cwd,
+        &TransportGuard::new(tokio_util::sync::CancellationToken::new()),
+    )?;
+    #[cfg(unix)]
+    let mut command = view.command(snapshot, cwd)?;
+    #[cfg(not(unix))]
+    let mut command = command(snapshot, cwd)?;
+    command
+        .args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| {
+            let name = args.first().map_or("".as_ref(), AsRef::as_ref);
+            EngineError::Git(format!("invoke `git {}`: {e}", name.display()))
+        })
+}
+
 /// A host Git command used only to observe repository state. Disabling
 /// optional locks keeps commands such as `status` from refreshing and
 /// replacing the index as a side effect. Commands that intentionally mutate

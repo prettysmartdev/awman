@@ -247,12 +247,16 @@ impl<'a> Checkout<'a> {
     /// A command that reads or stores objects and changes the private index.
     /// On Unix it reads the settings of [`Self::view`].
     fn plumbing(&self, work_tree: &Path, guard: &TransportGuard) -> Result<Command> {
+        Ok(self.placed(self.settled(guard)?, work_tree))
+    }
+
+    /// A command with the settings of [`Self::view`] on Unix.
+    fn settled(&self, guard: &TransportGuard) -> Result<Command> {
         guard.check()?;
         #[cfg(unix)]
-        let command = self.view.command(&self.engine.env, &self.root)?;
+        return self.view.command(&self.engine.env, &self.root);
         #[cfg(not(unix))]
-        let command = host_command::command_guarded(&self.engine.env, &plain(&self.root), guard)?;
-        Ok(self.placed(command, work_tree))
+        host_command::command_guarded(&self.engine.env, &plain(&self.root), guard)
     }
 
     /// A command that may change the repository, with the live configuration.
@@ -332,9 +336,24 @@ impl<'a> Checkout<'a> {
     /// Run Git on the real files, but with the private index. Only for commands
     /// that start no other.
     pub(super) fn run_on_files(&self, args: &[&str], input: &[u8]) -> Result<Output> {
-        let mut command = self.command(&self.root)?;
+        let mut command = self.plumbing(&self.root, &self.guard)?;
         command.args(args);
         self.feed(command, input)
+    }
+
+    /// As [`Self::run`], for a command that only reads and stores objects.
+    pub(super) fn run_on_objects(&self, args: &[&str]) -> Result<Output> {
+        let tree = self.empty_tree();
+        let mut command = self.plumbing(&tree, &self.guard)?;
+        command.current_dir(plain(&tree)).args(args);
+        self.feed(command, b"")
+    }
+
+    /// Run Git on the real files and with the live index.
+    pub(super) fn run_live(&self, args: &[&str]) -> Result<Output> {
+        let mut command = self.settled(&self.guard)?;
+        command.args(args);
+        self.feed(command, b"")
     }
 
     fn feed(&self, mut command: Command, input: &[u8]) -> Result<Output> {
@@ -448,7 +467,7 @@ impl<'a> Checkout<'a> {
 
     /// Run Git with the private index, on the files in another directory.
     pub(super) fn run_in(&self, tree: &Path, args: &[&str], input: &[u8]) -> Result<Output> {
-        let mut command = self.command(tree)?;
+        let mut command = self.plumbing(tree, &self.guard)?;
         command.current_dir(plain(tree)).args(args);
         self.feed(command, input)
     }

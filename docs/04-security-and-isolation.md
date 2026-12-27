@@ -171,7 +171,7 @@ An empty submodule directory, as in a new worktree, does not count.
 
 Git commands awman runs on the host (creating worktrees, merging back, committing) are set up not to execute repository-supplied code: hooks (including hooks defined in Git configuration), fsmonitor, external diff/merge drivers and content filters are disabled, and so are commit, tag and push signing and automatic maintenance. Commits awman makes on the host are therefore unsigned; sign them yourself afterwards if your branch policy requires it. Git commands an agent runs inside its container use the repository's normal configuration.
 
-awman reads the repository's Git configuration right before each such command. Let agents finish before you merge or commit through awman, so that the settings do not change meanwhile. Status and diffs use a private copy of the settings on macOS and Linux, but not on Windows.
+On macOS and Linux, commands that compare, merge or write files use a copy of the repository's Git settings from the start of the operation. On Windows, and for the other commands, awman reads the settings again right before each command. Let agents finish before you merge or commit through awman, because files they write meanwhile can stop a merge.
 
 This needs Git 2.31 or newer on the host. awman refuses to run an older Git in a repository and names the version it found; update Git and retry. Worktree sessions need Git 2.36 or newer, and merges Git 2.38 or newer: merging a worktree back, and `merge_refs` of remote sessions. awman also refuses a repository whose Git configuration has a conditional include (`includeIf`) that names something other than a regular file, such as a pipe or device, or more than 64 conditional files. The error says what to change.
 

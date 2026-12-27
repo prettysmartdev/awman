@@ -482,7 +482,7 @@ impl<'a> Merge<'a> {
         }
         self.copy_attributes()?;
         // Conflict markers show the names, so Git has to resolve them itself.
-        let output = self.checkout.run(&[
+        let output = self.checkout.run_on_objects(&[
             "merge-tree",
             "--write-tree",
             "-z",
@@ -528,7 +528,7 @@ impl<'a> Merge<'a> {
         let args = ["update-index", "-z", "--index-info"];
         checked("update-index", self.checkout.run_with(&args, &entries)?)?;
         let args = ["checkout-index", "--all", "--force"];
-        checked("checkout-index", self.checkout.run(&args)?)?;
+        checked("checkout-index", self.checkout.run_on_objects(&args)?)?;
         Ok(())
     }
 
@@ -686,7 +686,8 @@ impl<'a> Merge<'a> {
     /// is no local change. The command fails if there is a local change, and
     /// `read-tree` decides about those.
     fn refresh(&self) -> Result<()> {
-        self.live(&["update-index", "-q", "--ignore-submodules", "--refresh"])?;
+        let args = ["update-index", "-q", "--ignore-submodules", "--refresh"];
+        self.checkout.run_live(&args)?;
         Ok(())
     }
 
@@ -1194,7 +1195,7 @@ impl<'a> Merge<'a> {
         self.checkout.text(&["config", "--get", key])
     }
 
-    /// Run Git in the checkout itself. Only for commands that start no other.
+    /// Run Git in the checkout itself, with the user's current settings.
     fn live<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<Output> {
         let guard = self.checkout.guard();
         let root = self.checkout.root();
@@ -1202,9 +1203,8 @@ impl<'a> Merge<'a> {
         guard.output(command.args(args))
     }
 
-    fn live_ok<S: AsRef<OsStr>>(&self, args: &[S]) -> Result<Vec<u8>> {
-        let what = args[0].as_ref().to_string_lossy().into_owned();
-        checked(&what, self.live(args)?)
+    fn live_ok(&self, args: &[&str]) -> Result<Vec<u8>> {
+        checked(args[0], self.checkout.run_live(args)?)
     }
 }
 

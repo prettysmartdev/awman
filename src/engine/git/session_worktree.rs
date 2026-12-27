@@ -741,7 +741,7 @@ impl GitEngine {
         let mut args: Vec<&OsStr> = vec![OsStr::new("worktree"), OsStr::new("add")];
         args.push(path.as_os_str());
         args.push(OsStr::new(branch));
-        git_ok(self.env(), repo, &args)?;
+        self.worktree_add(repo, path, &args)?;
         let head =
             git_ok(self.env(), path, &["symbolic-ref", "--quiet", "HEAD"]).unwrap_or_default();
         if head != format!("refs/heads/{branch}") {
@@ -798,7 +798,15 @@ impl GitEngine {
             path.as_os_str(),
             OsStr::new(commit),
         ];
-        git_ok(self.env(), repo, &args).map(|_| ())
+        self.worktree_add(repo, path, &args)
+    }
+
+    fn worktree_add(&self, repo: &Path, path: &Path, args: &[&OsStr]) -> Result<(), EngineError> {
+        let output = self.add_worktree(repo, path, args)?;
+        match output.status.success() {
+            true => Ok(()),
+            false => Err(failed(args, &output)),
+        }
     }
 
     /// Whether a worktree is still exactly as it was added: on `branch`, at

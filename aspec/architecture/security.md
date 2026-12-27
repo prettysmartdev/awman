@@ -1607,11 +1607,15 @@ configuration names, within the scope given below.
   local commands. awman asks Git not to fetch missing objects of a partial
   clone (`GIT_NO_LAZY_FETCH`, Git 2.45), and overrides the repository's
   transport programs for all versions.
-- **Queries that compare content** go through `PrivateIndex`. On Unix, Git then
-  reads a private configuration file that awman writes (`ConfigView`). It holds
-  only an allowlist of settings that describe the repository, none of which
-  names a program, so a change of the repository's configuration during the
-  query has no effect. Objects, refs, HEAD and attributes stay the live ones.
+- **Commands that read or write content** use a private configuration file that
+  awman writes (`ConfigView`) on Unix: queries through `PrivateIndex`, the
+  commands of a merge that look at files or merge them, `stash`, the files of a
+  new worktree, and `worktree remove` without `--force`. The view holds only an
+  allowlist of settings that describe the repository, and the names of its merge
+  drivers with awman's own value, so a change of the repository's configuration
+  during the command has no effect. Objects, refs, HEAD and attributes stay the
+  live ones. What such a command writes to the configuration is lost, so awman
+  adds a worktree without its files first, and then writes those.
 - **One view for each operation.** The queries of one operation (a refresh of
   the TUI's summary, a command result, a commit in a live checkout) share a view
   and the overrides for the user's global drivers. That is safe because nobody
@@ -1625,12 +1629,11 @@ configuration names, within the scope given below.
   command may take ten minutes, because the checkout can be large. This
   includes the `status` that awman runs before it creates or merges a
   worktree.
-- **Scope.** Commands that change the repository (`checkout`, `stash`, `reset`,
-  `worktree add`, the commands of a merge, and `write-tree` and `commit` at the
-  end of a commit), observations not made through `PrivateIndex`, and all
-  commands on Windows, where making a view needs a privilege, read the live
-  configuration right after the query that lists its drivers. The overrides fit
-  the configuration as it was at that query, so it should not change meanwhile.
+- **Scope.** `checkout` and `reset` in clones that awman makes, `rerere`,
+  commands that only change refs, the index or the list of worktrees, `commit`
+  (with an empty work tree), and all commands on Windows, where making a view
+  needs a privilege, read the live configuration right after the query that
+  lists its drivers. The overrides fit the configuration as it was at that query.
 - **Minimum version.** The overrides need Git 2.31. An older host Git ignores
   them, so awman checks in the same query that they took effect and refuses to
   continue otherwise.

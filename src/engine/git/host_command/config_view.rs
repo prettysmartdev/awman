@@ -1,7 +1,7 @@
-//! A repository view for read-only queries whose configuration awman writes.
+//! A view of a repository whose configuration awman writes.
 //!
-//! All queries of one operation see the same settings, whatever happens to the
-//! repository's file meanwhile. A query through this view never opens the repository's configuration: Git
+//! All commands of one operation see the same settings, whatever happens to the
+//! repository's file meanwhile. A command through this view never opens the repository's configuration: Git
 //! reads a private file that holds only settings which describe the
 //! repository. Objects, refs, HEAD and the index stay the live ones.
 use super::super::transport::TransportGuard;
@@ -88,6 +88,10 @@ fn keep(section: &[u8], name: &[u8], variable: &[u8]) -> bool {
         b"diff" => is(&["binary"]),
         b"remote" => is(&["url", "pushurl", "fetch"]),
         b"submodule" => !is(&["update"]),
+        // A driver stays, because without one Git merges the file as text.
+        // [`view_config`] replaces its command.
+        b"merge" => true,
+        b"user" | b"author" | b"committer" => is(&["name", "email", "useconfigonly"]),
         _ => false,
     }
 }
@@ -223,6 +227,10 @@ fn view_config(list: &[u8]) -> Vec<u8> {
         if !keep(section, name, variable) {
             continue;
         }
+        let value = match (section, variable) {
+            (b"merge", b"driver") => Some(&b"false"[..]),
+            _ => value,
+        };
         out.push(b'[');
         out.extend(section);
         // `branch..merge` has an empty subsection, `status.short` has none.
