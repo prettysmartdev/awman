@@ -6,8 +6,11 @@
 //! `409 lease_lost` or a revoked link fires [`HeartbeatControl::cancelled`];
 //! after a lost lease [`HeartbeatControl::may_report`] is false, so the run's
 //! result is discarded instead of posted.
+//!
+//! The lease itself is a [`LeaseFence`]: a heartbeat answer is one of the
+//! sources that renew it.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use awman_wsp::{HeartbeatRequest, HeartbeatState};
@@ -18,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::error::WorkerEngineError;
 use super::session::{LeaseApi, LeaseRef};
+use crate::engine::lease::{FenceReason, LeaseClaim, LeaseFence};
 
 /// The heartbeat interval when the server sends none (15 s).
 pub const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(15);
@@ -65,12 +69,8 @@ pub enum HeartbeatEnd {
 #[derive(Clone)]
 pub struct HeartbeatControl {
     status: Arc<watch::Sender<HeartbeatStatus>>,
-    cancel: CancellationToken,
+    lease: LeaseFence,
     stop: CancellationToken,
-    lost: Arc<std::sync::atomic::AtomicBool>,
-    fenced: CancellationToken,
-    expires_at: watch::Receiver<DateTime<Utc>>,
-    cancel_reason: Arc<Mutex<Option<String>>>,
     /// How many [`AwaitingInputGuard`]s are held (pending dialogs).
     waiting: Arc<watch::Sender<usize>>,
 }
@@ -91,46 +91,48 @@ impl HeartbeatControl {
         self.set_status(status);
     }
 
+    /// The lease shared by heartbeats, events, credentials and reporting.
+    pub fn lease_fence(&self) -> &LeaseFence {
+        &self.lease
+    }
+
     /// Fires on `cancel: true`, a lost lease or a revoked link: the run must
     /// stop and its containers be cancelled.
     pub fn cancelled(&self) -> CancellationToken {
-        self.cancel.clone()
+        self.lease.cancelled()
     }
 
     /// False once the lease was lost: never post the result or a release.
     pub fn may_report(&self) -> bool {
-        if self.expires_at() <= Utc::now() {
-            self.fence();
-        }
-        !self.lost.load(std::sync::atomic::Ordering::SeqCst)
+        self.lease.may_report()
     }
 
-    /// One fencing latch shared by heartbeats, events, credentials and reporting.
+    /// The lease was lost.
     pub fn fence(&self) {
-        self.lost.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.fenced.cancel();
-        self.cancel.cancel();
+        self.lease.fence(FenceReason::Lost);
+    }
+
+    /// The link was revoked, and every lease with it.
+    pub fn fence_revoked(&self) {
+        self.lease.fence(FenceReason::Revoked);
     }
 
     /// Unlike ordinary cancellation, fencing forbids further events.
     pub fn fenced(&self) -> CancellationToken {
-        self.fenced.clone()
+        self.lease.fenced()
     }
 
     pub fn cancel_reason(&self) -> Option<String> {
-        self.cancel_reason
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.lease.cancel_reason()
     }
 
-    /// The lease expiry from the latest heartbeat answer.
+    /// The lease expiry from the latest renewal.
     pub fn expires_at(&self) -> DateTime<Utc> {
-        *self.expires_at.borrow()
+        self.lease.expires_at()
     }
 
     pub fn expiry_watch(&self) -> watch::Receiver<DateTime<Utc>> {
-        self.expires_at.clone()
+        self.lease.expiry_watch()
     }
 
     /// End the loop (the run finished; the result follows).
@@ -180,6 +182,11 @@ impl Drop for AwaitingInputGuard {
     }
 }
 
+/// Time left until an expiry that the server sent, read as soon as it arrives.
+fn time_left(expires_at: DateTime<Utc>) -> Duration {
+    (expires_at - Utc::now()).to_std().unwrap_or_default()
+}
+
 /// The state a beat reports: a pending dialog turns `running` into
 /// `awaiting_input`; preparing and pushing are reported as they are.
 fn reported_state(state: HeartbeatState, waiting: usize) -> HeartbeatState {
@@ -201,23 +208,20 @@ impl HeartbeatLoop {
         expires_at: DateTime<Utc>,
     ) -> (HeartbeatControl, JoinHandle<HeartbeatEnd>) {
         let (status_tx, mut status_rx) = watch::channel(initial);
-        let (expires_tx, expires_rx) = watch::channel(expires_at);
         let control = HeartbeatControl {
             status: Arc::new(status_tx),
-            cancel: CancellationToken::new(),
+            lease: LeaseFence::new(
+                LeaseClaim::new(lease.server_lease_id.clone(), lease.epoch),
+                time_left(expires_at),
+                expires_at,
+            ),
             stop: CancellationToken::new(),
-            lost: Arc::default(),
-            fenced: CancellationToken::new(),
-            expires_at: expires_rx,
-            cancel_reason: Arc::default(),
             waiting: Arc::new(watch::channel(0).0),
         };
         let task = {
             let control = control.clone();
             tokio::spawn(async move {
                 let mut waiting_rx = control.waiting.subscribe();
-                let mut deadline = tokio::time::Instant::now()
-                    + (expires_at - Utc::now()).to_std().unwrap_or_default();
                 let mut retry_soon = false;
                 let mut first = true;
                 // Set once the server answers `cancel: true`. The loop keeps
@@ -230,18 +234,16 @@ impl HeartbeatLoop {
                     },
                     None => HeartbeatEnd::Stopped,
                 };
+                let fenced = |reason| match reason {
+                    FenceReason::Revoked => HeartbeatEnd::LinkRevoked,
+                    _ => HeartbeatEnd::LeaseLost,
+                };
                 loop {
-                    if tokio::time::Instant::now() >= deadline {
-                        control.fence();
-                        return HeartbeatEnd::LeaseLost;
-                    }
                     if !first {
                         let wait = if retry_soon { interval / 3 } else { interval };
                         tokio::select! {
                             biased;
-                            _ = tokio::time::sleep_until(deadline) => {
-                                control.fence(); return HeartbeatEnd::LeaseLost;
-                            },
+                            reason = control.lease.ended() => return fenced(reason),
                             _ = control.stop.cancelled() => return stopped(&cancelled),
                             changed = status_rx.changed() => {
                                 if changed.is_err() {
@@ -261,34 +263,20 @@ impl HeartbeatLoop {
                     };
                     let answer = tokio::select! {
                         biased;
-                        _ = tokio::time::sleep_until(deadline) => {
-                            control.fence(); return HeartbeatEnd::LeaseLost;
-                        },
+                        reason = control.lease.ended() => return fenced(reason),
                         _ = control.stop.cancelled() => return stopped(&cancelled),
                         answer = api.heartbeat(&lease, &request) => answer,
                     };
                     match answer {
                         Ok(response) => {
-                            if tokio::time::Instant::now() >= deadline
-                                || control.expires_at() <= Utc::now()
-                                || response.expires_at <= Utc::now()
+                            let expires_in = time_left(response.expires_at);
+                            if let Err(ended) = control.lease.renew(expires_in, response.expires_at)
                             {
-                                control.fence();
-                                return HeartbeatEnd::LeaseLost;
+                                return fenced(ended.0);
                             }
-                            deadline = tokio::time::Instant::now()
-                                + (response.expires_at - Utc::now())
-                                    .to_std()
-                                    .unwrap_or_default();
                             retry_soon = false;
-                            let _ = expires_tx.send(response.expires_at);
                             if response.cancel && cancelled.is_none() {
-                                *control
-                                    .cancel_reason
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner()) =
-                                    response.cancel_reason.clone();
-                                control.cancel.cancel();
+                                control.lease.cancel(response.cancel_reason.clone());
                                 cancelled = Some(response.cancel_reason);
                             }
                         }
@@ -297,7 +285,7 @@ impl HeartbeatLoop {
                             return HeartbeatEnd::LeaseLost;
                         }
                         Err(WorkerEngineError::LinkRevoked) => {
-                            control.fence();
+                            control.fence_revoked();
                             return HeartbeatEnd::LinkRevoked;
                         }
                         Err(error) => {
@@ -309,5 +297,120 @@ impl HeartbeatLoop {
             })
         };
         (control, task)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::data::execution_event::ExecutionEvent;
+    use awman_wsp::{Credentials, HeartbeatResponse};
+    use tokio::sync::mpsc;
+    use tokio::time::Instant;
+
+    /// Answers each heartbeat with the next scripted answer, then never again.
+    struct ScriptedApi(tokio::sync::Mutex<mpsc::UnboundedReceiver<Answer>>);
+    type Answer = Result<Duration, WorkerEngineError>;
+
+    #[async_trait::async_trait]
+    impl LeaseApi for ScriptedApi {
+        async fn heartbeat(
+            &self,
+            _: &LeaseRef,
+            _: &HeartbeatRequest,
+        ) -> Result<HeartbeatResponse, WorkerEngineError> {
+            let answer = self.0.lock().await.recv().await;
+            match answer {
+                Some(answer) => Ok(HeartbeatResponse {
+                    expires_at: Utc::now() + answer?,
+                    cancel: false,
+                    cancel_reason: None,
+                }),
+                None => std::future::pending().await,
+            }
+        }
+        async fn post_events(
+            &self,
+            _: &LeaseRef,
+            _: &[ExecutionEvent],
+        ) -> Result<usize, WorkerEngineError> {
+            unreachable!("only heartbeats")
+        }
+        async fn credentials(&self, _: &LeaseRef) -> Result<Credentials, WorkerEngineError> {
+            unreachable!("only heartbeats")
+        }
+    }
+
+    fn spawn(
+        ttl: Duration,
+    ) -> (
+        mpsc::UnboundedSender<Answer>,
+        HeartbeatControl,
+        JoinHandle<HeartbeatEnd>,
+    ) {
+        let (answers, rx) = mpsc::unbounded_channel();
+        let (control, task) = HeartbeatLoop::spawn(
+            Arc::new(ScriptedApi(tokio::sync::Mutex::new(rx))),
+            LeaseRef {
+                server_lease_id: "server-lease".into(),
+                epoch: 3,
+            },
+            Duration::from_secs(1),
+            HeartbeatStatus::new(HeartbeatState::Running),
+            Utc::now() + ttl,
+        );
+        (answers, control, task)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_heartbeat_answer_and_a_direct_renewal_move_the_same_fence() {
+        let start = Instant::now();
+        let (answers, control, task) = spawn(Duration::from_secs(60));
+        let mut expiry = control.expiry_watch();
+        assert_eq!(control.lease_fence().owner(), "server-lease");
+        assert_eq!(control.lease_fence().epoch(), 3);
+
+        answers.send(Ok(Duration::from_secs(120))).unwrap();
+        expiry.changed().await.unwrap();
+        let from_heartbeat = control.expires_at();
+        assert!(from_heartbeat > Utc::now() + Duration::from_secs(100));
+
+        let direct = Duration::from_secs(300);
+        control
+            .lease_fence()
+            .renew(direct, Utc::now() + direct)
+            .unwrap();
+        assert!(control.expires_at() > from_heartbeat);
+
+        // No answer comes any more: the loop ends at the direct renewal's
+        // deadline, not at the one from the heartbeat.
+        assert_eq!(task.await.unwrap(), HeartbeatEnd::LeaseLost);
+        assert!(start.elapsed() >= direct);
+        assert!(!control.may_report());
+        assert_eq!(
+            control.lease_fence().fence_reason(),
+            Some(FenceReason::Expired)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_loop_tells_a_lost_lease_from_a_revoked_link() {
+        for (error, end, reason) in [
+            (
+                WorkerEngineError::LeaseLost,
+                HeartbeatEnd::LeaseLost,
+                FenceReason::Lost,
+            ),
+            (
+                WorkerEngineError::LinkRevoked,
+                HeartbeatEnd::LinkRevoked,
+                FenceReason::Revoked,
+            ),
+        ] {
+            let (answers, control, task) = spawn(Duration::from_secs(60));
+            answers.send(Err(error)).unwrap();
+            assert_eq!(task.await.unwrap(), end);
+            assert_eq!(control.lease_fence().fence_reason(), Some(reason));
+        }
     }
 }

@@ -119,19 +119,20 @@ struct FencedApi {
 }
 impl FencedApi {
     fn check(&self) -> RunResult<()> {
-        if self.control.may_report() && !self.session.is_revoked() {
+        if self.session.is_revoked() {
+            self.control.fence_revoked();
+        }
+        if self.control.may_report() {
             Ok(())
         } else {
-            self.control.fence();
             Err(WorkerEngineError::LeaseLost)
         }
     }
     fn observe<T>(&self, result: RunResult<T>) -> RunResult<T> {
-        if matches!(
-            &result,
-            Err(WorkerEngineError::LeaseLost | WorkerEngineError::LinkRevoked)
-        ) {
-            self.control.fence();
+        match &result {
+            Err(WorkerEngineError::LeaseLost) => self.control.fence(),
+            Err(WorkerEngineError::LinkRevoked) => self.control.fence_revoked(),
+            _ => {}
         }
         result
     }
@@ -615,7 +616,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
             let monitor_session = session.clone();
             let monitor_done = active.done.clone();
             let revocation = tokio::spawn(async move {
-                tokio::select! { _ = monitor_session.revoked().cancelled_owned() => monitor_active.control.fence(), _ = monitor_done.cancelled() => {} }
+                tokio::select! { _ = monitor_session.revoked().cancelled_owned() => monitor_active.control.fence_revoked(), _ = monitor_done.cancelled() => {} }
             });
             let timeout_done = active.done.clone();
             let timeout_control = active.control.clone();
@@ -659,7 +660,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
                 finish.release.clone()
             };
             if session.is_revoked() {
-                active.control.fence();
+                active.control.fence_revoked();
             }
             redaction.redact_result(&mut result);
             let request = request.map(|(reason, message)| {
@@ -1181,14 +1182,23 @@ async fn terminal_report(
     session: &WspSession,
     report: impl std::future::Future<Output = RunResult<()>>,
 ) -> RunResult<()> {
-    if !control.may_report() || session.is_revoked() {
-        control.fence();
+    let may_report = || {
+        if session.is_revoked() {
+            control.fence_revoked();
+        }
+        control.may_report()
+    };
+    if !may_report() {
         return Err(WorkerEngineError::LeaseLost);
     }
     tokio::select! {
         biased;
-        _ = async { loop { if !control.may_report() || session.is_revoked() { control.fence(); break; } tokio::time::sleep(Duration::from_millis(10)).await; } } => Err(WorkerEngineError::LeaseLost),
-        result = report => { if !control.may_report() || session.is_revoked() { control.fence(); Err(WorkerEngineError::LeaseLost) } else { result } },
+        _ = control.lease_fence().ended() => Err(WorkerEngineError::LeaseLost),
+        _ = session.revoked().cancelled_owned() => {
+            control.fence_revoked();
+            Err(WorkerEngineError::LeaseLost)
+        }
+        result = report => if may_report() { result } else { Err(WorkerEngineError::LeaseLost) },
     }
 }
 
@@ -1227,29 +1237,10 @@ pub(super) async fn drain_events(
     mut events: tokio::task::JoinHandle<RunResult<u64>>,
     control: &HeartbeatControl,
 ) -> Result<(), String> {
-    let mut expiry = control.expiry_watch();
-    let fenced = control.fenced();
-    loop {
-        let remaining = (*expiry.borrow_and_update() - Utc::now())
-            .to_std()
-            .unwrap_or_default();
-        tokio::select! {
-            biased;
-            _ = fenced.cancelled() => break,
-            _ = tokio::time::sleep(remaining) => { control.fence(); break; },
-            result = &mut events => return result.map_err(|e| e.to_string())?.map(|_| ()).map_err(|e| e.to_string()),
-            changed = expiry.changed() => {
-                if changed.is_err() {
-                    tokio::select! {
-                        biased;
-                        _ = fenced.cancelled() => {},
-                        _ = tokio::time::sleep(remaining) => control.fence(),
-                        result = &mut events => return result.map_err(|e| e.to_string())?.map(|_| ()).map_err(|e| e.to_string()),
-                    }
-                    break;
-                }
-            },
-        }
+    tokio::select! {
+        biased;
+        _ = control.lease_fence().ended() => {}
+        result = &mut events => return result.map_err(|e| e.to_string())?.map(|_| ()).map_err(|e| e.to_string()),
     }
     events.abort();
     let _ = events.await;

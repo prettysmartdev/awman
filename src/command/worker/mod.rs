@@ -485,7 +485,7 @@ impl<F: ApiCommandFrontendFactory + 'static> PullController<F> {
                             .values()
                             .filter(|a| &a.server == name)
                         {
-                            active.control.fence();
+                            active.control.fence_revoked();
                         }
                     }
                 }
