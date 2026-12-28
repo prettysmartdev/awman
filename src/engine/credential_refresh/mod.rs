@@ -58,6 +58,12 @@ impl LeaseFactoryHandle {
     pub fn new(factory: Arc<dyn CredentialLeaseFactory>) -> Self {
         Self(factory)
     }
+
+    /// Retain the session's host exclusions before guest paths replace them
+    /// in container options. This never starts a ping or a lease.
+    pub(crate) fn add_checkout_roots(&self, roots: Vec<std::path::PathBuf>) {
+        self.0.add_checkout_roots(roots);
+    }
 }
 
 impl PartialEq for LeaseFactoryHandle {
@@ -110,21 +116,17 @@ pub(crate) fn register_container_leases(
     container: &str,
 ) -> Vec<CredentialLease> {
     if let Some(factory) = &options.lease_factory {
-        // A named-project launch's working directory and add-dirs are guest
-        // paths; register the plan's host roots too (security review M2).
-        let roots = options
-            .working_dir
-            .iter()
-            .cloned()
-            .chain(options.agent_add_dirs.iter().map(|(_, p)| p.clone()))
-            .chain(
-                options
-                    .project_workspace
-                    .iter()
-                    .flat_map(|view| view.plan().host_roots()),
-            )
-            .collect();
-        factory.0.add_checkout_roots(roots);
+        // AgentEngine supplied the session's host roots before lowering its
+        // workspace to guest paths. Direct named-project options can retain
+        // their plan's host roots here too. WorkingDir and agent_add_dirs are
+        // guest paths and cannot identify a host checkout.
+        factory.add_checkout_roots(
+            options
+                .project_workspace
+                .iter()
+                .flat_map(|view| view.plan().host_roots())
+                .collect(),
+        );
     }
     if options.refreshable_credentials.is_empty() {
         return Vec::new();

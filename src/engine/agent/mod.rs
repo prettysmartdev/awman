@@ -2306,6 +2306,10 @@ impl AgentEngine {
         // unconditionally when the engine has a factory so the backends never
         // have to consult process-global state to find one.
         if let Some(factory) = self.lease_factory.as_ref() {
+            factory.add_checkout_roots(crate::engine::ready::host_agent::ping_excluded_roots(
+                session,
+                view.as_ref().map(|view| view.plan()),
+            ));
             options.push(ContainerOption::CredentialLeaseFactory(factory.clone()));
         }
 

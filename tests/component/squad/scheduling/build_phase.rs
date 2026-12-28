@@ -44,6 +44,7 @@ struct Fixture {
     paths: SquadPaths,
     store: Arc<TaskStore>,
     clock: Arc<ManualClock>,
+    refresh_roots: Arc<Mutex<Vec<PathBuf>>>,
     root: PathBuf,
     // Drop after the database, evaluator, and fake CLI release their files.
     sandbox: TestSandbox,
@@ -107,6 +108,7 @@ fn fixture(id: &'static str) -> Fixture {
         paths,
         store,
         clock,
+        refresh_roots: Arc::new(Mutex::new(Vec::new())),
         root,
         sandbox,
     }
@@ -181,6 +183,38 @@ impl Fixture {
     }
 }
 
+/// Observe the actual roots handed to the production live monitor. Guest
+/// workdirs cannot stand in for the host checkouts a ping must exclude.
+struct RecordedRefresh {
+    monitor: Arc<awman::engine::credential_refresh::CredentialRefreshMonitor>,
+    roots: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl awman::engine::credential_refresh::CredentialLeaseFactory for RecordedRefresh {
+    fn add_checkout_roots(&self, roots: Vec<PathBuf>) {
+        self.roots.lock().unwrap().extend(roots.clone());
+        self.monitor.add_checkout_roots(roots);
+    }
+
+    fn register_lease(
+        &self,
+        delivery: &awman::engine::auth::RefreshableCredentialDelivery,
+        container: &str,
+    ) -> awman::engine::credential_refresh::CredentialLease {
+        self.monitor.register(delivery, container)
+    }
+
+    fn register_redacted_lease(
+        &self,
+        delivery: &awman::engine::auth::RefreshableCredentialDelivery,
+        container: &str,
+        redaction: awman::engine::auth::redaction::RedactionSet,
+    ) -> awman::engine::credential_refresh::CredentialLease {
+        self.monitor
+            .register_redacted(delivery, container, redaction)
+    }
+}
+
 impl Fixture {
     fn with_refresh(&mut self) -> PathBuf {
         use awman::engine::auth::credential::{claude_spec, CredentialBinding};
@@ -204,11 +238,27 @@ impl Fixture {
         );
         self.engines.overlay_engine = overlay.clone();
         self.engines.agent_engine = Arc::new(
-            AgentEngine::new(overlay, self.engines.runtime.clone())
-                .with_lease_factory(Some(LeaseFactoryHandle::new(Arc::new(monitor.clone())))),
+            AgentEngine::new(overlay, self.engines.runtime.clone()).with_lease_factory(Some(
+                LeaseFactoryHandle::new(Arc::new(RecordedRefresh {
+                    monitor: monitor.clone(),
+                    roots: self.refresh_roots.clone(),
+                })),
+            )),
         );
         self.engines.credential_monitor = Some(monitor);
         source
+    }
+
+    fn assert_refresh_roots(&self) {
+        let roots = self.refresh_roots.lock().unwrap();
+        assert!(
+            roots.contains(&self.root),
+            "host task root missing: {roots:?}"
+        );
+        assert!(
+            !roots.contains(&PathBuf::from("/workspace")),
+            "guest workdir used as a host exclusion: {roots:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -262,6 +312,7 @@ async fn successful_ping_without_rotation_cannot_start_an_expired_leader() {
         "{error}"
     );
     assert_eq!(fake.calls().len(), 1);
+    f.assert_refresh_roots();
     assert!(!f
         .docker
         .calls()
@@ -362,6 +413,7 @@ async fn expired_leader_waits_for_live_rotation_before_docker_run() {
                 .then(|| Path::new(host).join(".credentials.json"))
         })
         .expect("staged Claude settings mount");
+    f.assert_refresh_roots();
     let staged = std::fs::read_to_string(file).unwrap();
     assert!(staged.contains("owned-new") && !staged.contains("host-only"));
     f.docker.release();

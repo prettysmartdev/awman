@@ -757,7 +757,7 @@ async fn reconcile_inner(
                 id: owner_probe.resource_name.clone(),
                 name: owner_probe.resource_name.clone(),
                 image_tag: String::new(),
-                started_at: chrono::Utc::now(),
+                started_at: awman_time::Utc::now(),
             };
             let ours = |label: &Option<String>| {
                 label.as_deref() == Some(owner_probe.execution_id.as_str())

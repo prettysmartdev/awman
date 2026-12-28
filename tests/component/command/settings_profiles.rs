@@ -1232,7 +1232,7 @@ async fn an_unconfirmed_resume_stays_locked_until_its_container_is_gone() {
                 id: name.clone(),
                 name,
                 image_tag: "test".into(),
-                started_at: chrono::Utc::now(),
+                started_at: awman_time::Utc::now(),
             });
             r.running = case == "running";
             r.unlisted = case == "created, not started";
@@ -1597,7 +1597,7 @@ async fn rejected_resume(session: &Session, id: &str, runtime: &Arc<Runtime>) ->
         id: name.clone(),
         name,
         image_tag: "test".into(),
-        started_at: chrono::Utc::now(),
+        started_at: awman_time::Utc::now(),
     });
     drop(r);
     p.reject_native_identity().unwrap();
@@ -1630,7 +1630,7 @@ async fn closing_an_unconfirmed_resume_stops_it_and_keeps_the_earlier_conversati
             id: "owned".into(),
             name: format!("awman-profile-{}", p.execution_id().as_str()),
             image_tag: "test".into(),
-            started_at: chrono::Utc::now(),
+            started_at: awman_time::Utc::now(),
         });
         r.running = true;
     }

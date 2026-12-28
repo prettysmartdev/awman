@@ -39,7 +39,7 @@ fn lease_guard() -> LeaseGitGuard {
     LeaseGitGuard {
         cancel: Default::default(),
         expiry: None,
-        deadline: chrono::Utc::now() + chrono::Duration::hours(1),
+        deadline: awman_time::Utc::now() + awman_time::Duration::hours(1),
     }
 }
 
