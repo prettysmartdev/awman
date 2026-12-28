@@ -1781,9 +1781,15 @@ archives and checks their configuration and layers again itself, without running
 a program from the image, before it logs in to the registry. A version tag is
 written only for a digest in a seal that matches the release's annotated Git tag,
 and only after every image in that seal has a valid attestation of `images.yml`
-for the release commit.
+for the release commit. There is one other accepted source, for an image that a
+release went out without: the file `late-image-<name>.json` on the release-state branch.
+That seal must list the name as left out, the file must name the same version,
+commit and repository, and the digest needs the same attestation. The release
+command writes the file once, and a tag is never moved to a second digest.
 
-Accepted residual risks: package write access can move a tag outside these
+Accepted residual risks: the late-image file is not covered by the seal, so a
+person with write access to the state branch could choose which attested build of
+the release commit an image that was left out gets. Package write access can move a tag outside these
 workflows, which the nightly detects (a differing or unknown version tag and
 missing evidence all fail) but does not prevent. An unedited `images.yml` refuses
 a nightly off the default branch, but a person who may push a branch and dispatch

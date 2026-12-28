@@ -45,13 +45,14 @@ fn release_workflow_accepts_exactly_the_inputs_the_command_dispatches() {
     );
 }
 
-/// xtask/src/release/phases/hosted.rs `inputs()` sends exactly these.
+/// xtask/src/release/phases/hosted.rs `inputs()` and phases/late.rs send
+/// exactly these.
 #[test]
 fn image_workflows_accept_exactly_the_inputs_the_command_dispatches() {
     let images = yaml(".github/workflows/images.yml");
     let mut inputs = dispatch_inputs(&images);
     inputs.sort();
-    assert_eq!(inputs, ["commit", "key", "mode", "version"]);
+    assert_eq!(inputs, ["commit", "image", "key", "mode", "version"]);
     let modes =
         serde_yaml::to_string(&images["on"]["workflow_dispatch"]["inputs"]["mode"]["options"])
             .unwrap();
@@ -66,13 +67,17 @@ fn image_workflows_accept_exactly_the_inputs_the_command_dispatches() {
             "commit",
             "dry_run",
             "key",
+            "late_image",
             "seal_sha256",
             "state_branch",
             "version"
         ]
     );
-    // The tagging run sends only the first three.
-    for i in ["dry_run", "seal_sha256", "state_branch"] {
+    // The tagging run of a release sends none of these, and only a late image
+    // is built alone.
+    let image = &images["on"]["workflow_dispatch"]["inputs"]["image"]["required"];
+    assert_ne!(image.as_bool(), Some(true));
+    for i in ["dry_run", "late_image", "seal_sha256", "state_branch"] {
         let required = &tag["on"]["workflow_dispatch"]["inputs"][i]["required"];
         assert_ne!(required.as_bool(), Some(true), "{i}");
     }

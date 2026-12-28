@@ -161,9 +161,11 @@ Every reference covers `linux/amd64` and `linux/arm64`; the runtime picks the pl
 
 | Tag | Moves | Meaning |
 |---|---|---|
-| `vX.Y.Z` | never | Built from the source of awman `vX.Y.Z` and published with that release |
+| `vX.Y.Z` | never | Built from the source of awman `vX.Y.Z` and published with that release, or shortly after it |
 | `nightly` | yes | The newest nightly build that passed its tests |
 | `nightly-YYYYMMDD` | no | The build of that day, removed after 30 days |
+
+A release can go out before one of its agent images is ready, for example when the agent's own installer is down. The `vX.Y.Z` tag of that image is then missing until the image follows; the other images are not affected. Until then, use the image of the previous release or build your own.
 
 There is no `latest` tag. If nothing changed, an image is published again only once its nightly is 7 days old, so not every day has a dated tag. If an image fails its tests one night, its `nightly` stays on the last good build. The nightly Codex and Claude Code images have the newest version of their agent; OpenCode follows the version pinned in awman's templates.
 
@@ -892,7 +894,9 @@ on real hosts before anything is published. A release has four shipping assets
 and four required native checks. A missing, blocked or failed one stops the
 release, and no other runtime is substituted. It also builds, tests and tags the
 [default agent images](#default-agent-images) on GitHub; a missing or failed
-image stops the release in the same way. The native checks are:
+image stops the release too, but a maintainer can choose to
+[release without a failed agent image](../aspec/devops/release.md#releasing-without-an-image)
+and add it later. The native checks are:
 
 | Check | Host | What it covers |
 |---|---|---|

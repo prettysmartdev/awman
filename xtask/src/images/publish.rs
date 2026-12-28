@@ -517,6 +517,54 @@ pub fn tag_release(
     Ok((lines, failed))
 }
 
+/// Write the version tag of one image that the sealed release left out. The
+/// seal cannot name its digest, so `late` does; the seal still decides that
+/// this name may come late, and the attestation that the release commit made
+/// the bytes.
+pub fn tag_late(
+    reg: &dyn Registry,
+    image: &Image,
+    seal: &serde_json::Value,
+    late: &crate::release::evidence::LateImage,
+    (version, commit): (&str, &str),
+    attested: &mut dyn FnMut(&str) -> Result<()>,
+) -> Result<String> {
+    release_tag(version)?;
+    ensure!(
+        seal["version"] == version && seal["commit"] == commit,
+        "the seal is for another release"
+    );
+    let lists = |key: &str| {
+        (seal[key].as_array().into_iter().flatten()).any(|i| {
+            i["name"] == image.name.as_str() || i["repository"] == image.repository.as_str()
+        })
+    };
+    let left_out = (seal["images_left_out"].as_array().into_iter().flatten())
+        .any(|i| i["name"] == image.name.as_str() && i["repository"] == image.repository.as_str());
+    ensure!(
+        left_out && !lists("images") && image.agent.is_some(),
+        "{version} did not leave out {}",
+        image.name
+    );
+    ensure!(
+        late.schema == 1
+            && late.name == image.name
+            && late.repository == image.repository
+            && late.version == version
+            && late.commit == commit,
+        "the late image file is for another image or release"
+    );
+    oci::require_digest(&late.index)?;
+    let reference = format!("{}@{}", late.repository, late.index);
+    attested(&reference)
+        .with_context(|| format!("{reference}: no valid attestation; no tag written"))?;
+    let outcome = set_tag(reg, &late.repository, &late.index, version, false)?;
+    Ok(format!(
+        "{}:{version} -> {} ({outcome:?})",
+        late.repository, late.index
+    ))
+}
+
 pub fn release_tag(version: &str) -> Result<()> {
     ensure!(
         crate::release::util::valid_version(version),
@@ -970,5 +1018,97 @@ pub mod tests {
             b.0.agent_version = Some("1.2.3\n::error::x".into());
         }
         assert!(run(&version, "o3").is_err());
+    }
+
+    /// The state branch names the digest of a late image; the seal decides
+    /// whether that name may come late, and the attestation whether the bytes
+    /// are this release's.
+    #[test]
+    fn a_late_image_is_tagged_only_when_the_seal_left_it_out() {
+        use crate::release::evidence::LateImage;
+        use serde_json::json;
+        let list = crate::images::list::load(&crate::gates::root()).unwrap();
+        let (base, image) = (list.images()[0].clone(), list.images()[1].clone());
+        let reg = FakeRegistry::default();
+        let index = reg.put(&image.repository, b"late");
+        let (version, commit) = ("v1.0.0", "2".repeat(40));
+        let entry = |i: &Image| json!({"name": i.name, "repository": i.repository});
+        let seal = json!({"version": version, "commit": commit,
+            "images": [entry(&base)], "images_left_out": [entry(&image)]});
+        let late = LateImage {
+            schema: 1,
+            name: image.name.clone(),
+            repository: image.repository.clone(),
+            version: version.into(),
+            commit: commit.clone(),
+            index: index.clone(),
+            platforms: BTreeMap::new(),
+            agent: image.agent.clone(),
+            agent_version: Some("1.2.3".into()),
+            run_id: 7,
+        };
+        let tag = |image: &Image, seal: &serde_json::Value, late: &LateImage, genuine: bool| {
+            tag_late(&reg, image, seal, late, (version, &commit), &mut |r| {
+                assert_eq!(r, format!("{}@{index}", image.repository));
+                ensure!(genuine, "no attestation");
+                Ok(())
+            })
+        };
+        let nothing = json!({"version": version, "commit": commit, "images": [entry(&base)]});
+        let mut both = seal.clone();
+        both["images"] = json!([entry(&base), entry(&image)]);
+        let mut other = seal.clone();
+        other["commit"] = json!("3".repeat(40));
+        for (image, seal) in [
+            (&image, &nothing),
+            (&image, &both),
+            (&image, &other),
+            (&base, &seal),
+        ] {
+            tag(image, seal, &late, true).unwrap_err();
+        }
+        for wrong in [
+            LateImage {
+                name: base.name.clone(),
+                ..late.clone()
+            },
+            LateImage {
+                repository: base.repository.clone(),
+                ..late.clone()
+            },
+            LateImage {
+                version: "v1.0.1".into(),
+                ..late.clone()
+            },
+            LateImage {
+                commit: "3".repeat(40),
+                ..late.clone()
+            },
+            LateImage {
+                index: "sha256:x".into(),
+                ..late.clone()
+            },
+        ] {
+            tag(&image, &seal, &wrong, true).unwrap_err();
+        }
+        let e = tag(&image, &seal, &late, false).unwrap_err();
+        assert!(format!("{e:#}").contains("no valid attestation"), "{e:#}");
+        assert!(reg.writes.borrow().is_empty());
+
+        assert!(tag(&image, &seal, &late, true).unwrap().contains("Written"));
+        assert!(tag(&image, &seal, &late, true).unwrap().contains("Already"));
+        let second = LateImage {
+            index: reg.put(&image.repository, b"second"),
+            ..late.clone()
+        };
+        let e = tag_late(
+            &reg,
+            &image,
+            &seal,
+            &second,
+            (version, &commit),
+            &mut |_| Ok(()),
+        );
+        assert!(format!("{:#}", e.unwrap_err()).contains("never moved"));
     }
 }

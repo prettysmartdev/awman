@@ -14,6 +14,9 @@
 //!   check-release-tags --releases DIR      every vX.Y.Z image tag still names its sealed digest
 //!   tag-release --version V --seal FILE --repo O/R --commit C [--dry-run]
 //!                                          write vX.Y.Z for each sealed and attested digest, once
+//!   tag-late --version V --seal FILE --image N --late FILE --repo O/R --commit C
+//!                                          the same for one image that the seal left out and that
+//!                                          was built later at the release commit
 //!   cleanup --image N --owner O [--user] [--dry-run]
 //!                                          remove old nightlies, never what a release reaches
 //!
@@ -50,6 +53,24 @@ fn refuse_overrides(var: &dyn Fn(&str) -> bool) -> Result<()> {
             anyhow::ensure!(!var(name), "{name} must not be set on GitHub Actions");
         }
     }
+    Ok(())
+}
+
+/// Proof that this repository's image workflow built a reference from
+/// `commit`, on a hosted runner.
+fn attested(repo: &str, commit: &str, reference: &str) -> Result<()> {
+    let signer = format!("{repo}/{}", check_workflow::SOURCE);
+    let out = std::process::Command::new("gh")
+        .args(["attestation", "verify", &format!("oci://{reference}")])
+        .args(["--repo", repo, "--signer-workflow", &signer])
+        .args(["--source-digest", commit, "--deny-self-hosted-runners"])
+        .output()
+        .context("gh")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "gh attestation verify: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
     Ok(())
 }
 
@@ -247,8 +268,9 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
         }
         "check-release-tags" => {
             // `published` lists the versions with a release that is not a
-            // draft; `tags/<version>` holds each annotated tag object and
-            // `seals/<version>` each seal.json that exists.
+            // draft; `tags/<version>` holds each annotated tag object,
+            // `seals/<version>` each seal.json that exists and
+            // `late/<version>/` the late-image-<name>.json files beside it.
             let dir = PathBuf::from(need(rest, "--releases")?);
             let mut releases: std::collections::BTreeMap<String, audit::Release> =
                 Default::default();
@@ -266,6 +288,17 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
                     } else {
                         release.seal = Some(bytes);
                     }
+                }
+            }
+            for version in std::fs::read_dir(dir.join("late")).context("late")? {
+                let version = version?;
+                let release = releases
+                    .entry(version.file_name().to_string_lossy().into_owned())
+                    .or_default();
+                for file in std::fs::read_dir(version.path())? {
+                    let file = file?;
+                    let name = file.file_name().to_string_lossy().into_owned();
+                    release.late.insert(name, std::fs::read(file.path())?);
                 }
             }
             let repositories: Vec<String> =
@@ -292,30 +325,15 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
             let seal: serde_json::Value =
                 crate::release::util::read_json(&PathBuf::from(need(rest, "--seal")?))?;
             let (repo, commit) = (need(rest, "--repo")?, need(rest, "--commit")?);
-            let signer = format!("{repo}/{}", check_workflow::SOURCE);
             // The seal says which digest; the attestation says that this
             // repository's image workflow built it from the release commit.
-            let mut attested = |reference: &str| -> Result<()> {
-                let out = std::process::Command::new("gh")
-                    .args(["attestation", "verify", &format!("oci://{reference}")])
-                    .args(["--repo", &repo, "--signer-workflow", &signer])
-                    .args(["--source-digest", &commit, "--deny-self-hosted-runners"])
-                    .output()
-                    .context("gh")?;
-                anyhow::ensure!(
-                    out.status.success(),
-                    "gh attestation verify: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-                Ok(())
-            };
             let (lines, failed) = publish::tag_release(
                 &publish::Skopeo,
                 &list.images(),
                 &seal,
                 &version,
                 rest.iter().any(|a| a == "--dry-run"),
-                &mut attested,
+                &mut |reference| attested(&repo, &commit, reference),
             )?;
             for l in &lines {
                 println!("{l}");
@@ -324,6 +342,23 @@ pub fn run(args: &[String]) -> Result<ExitCode> {
                 failed == 0,
                 "{failed} image tag(s) could not be written; run the release command again"
             );
+            Ok(ExitCode::SUCCESS)
+        }
+        "tag-late" => {
+            let seal: serde_json::Value =
+                crate::release::util::read_json(&PathBuf::from(need(rest, "--seal")?))?;
+            let late: crate::release::evidence::LateImage =
+                crate::release::util::read_json(&PathBuf::from(need(rest, "--late")?))?;
+            let (repo, commit) = (need(rest, "--repo")?, need(rest, "--commit")?);
+            let line = publish::tag_late(
+                &publish::Skopeo,
+                &list.image(&need(rest, "--image")?)?,
+                &seal,
+                &late,
+                (&need(rest, "--version")?, &commit),
+                &mut |reference| attested(&repo, &commit, reference),
+            )?;
+            println!("{line}");
             Ok(ExitCode::SUCCESS)
         }
         "cleanup" => {

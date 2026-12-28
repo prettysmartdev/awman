@@ -180,6 +180,19 @@ pub struct ImageRecord {
     pub validated: Option<DateTime<Utc>>,
 }
 
+/// A planned image that failed in this attempt's image run and that the
+/// operator named in `WITHOUT_IMAGES`. The release goes out without it, and
+/// `make release-image` can add it later.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LeftOutImage {
+    pub name: String,
+    pub repository: String,
+    /// The failed job and step.
+    pub reason: String,
+    /// When the choice was recorded.
+    pub at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct NativeRecord {
@@ -303,6 +316,9 @@ pub struct Journal {
     /// Images whose version tag was read back with the sealed digest.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub images_tagged: BTreeSet<String>,
+    /// Images the operator chose to release without (`WITHOUT_IMAGES`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images_left_out: Vec<LeftOutImage>,
 }
 
 /// Where a native check without a result currently is (WI 0140 §2.6):

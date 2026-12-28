@@ -130,7 +130,10 @@ and, separately, a breakdown verdict with reason codes.
   taken are present and closed, retained work links back to its original
   timings, and a loss-free ledger checkpoint follows the finish. The four image
   fields are additive: a missing one never makes a sample INCOMPLETE, and samples
-  without images have none.
+  without images have none. A release that used `WITHOUT_IMAGES` has the point
+  event `images.left-out`; the report names the images on the line
+  `images left out (WITHOUT_IMAGES)` and in `images_left_out` of the JSON output.
+  Building and tagging such an image later (`make release-image`) is not timed.
 - **INCOMPLETE**: something required is missing, for example a missing event or
   source timestamp, an unclosed interval, a truncated or failed ledger write,
   lost ledger history, an incomplete host trace, or a pre-schema ledger.

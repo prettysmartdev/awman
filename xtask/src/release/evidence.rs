@@ -4,7 +4,7 @@
 //! receipt. All are deterministic for the same inputs so a retry after a
 //! lost response regenerates identical bytes.
 
-use super::journal::{ImageRecord, Journal, SealedAsset};
+use super::journal::{ImageRecord, Journal, LeftOutImage, SealedAsset};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -56,6 +56,8 @@ pub struct ClaimDoc {
     /// The one `images.yml` run of this attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images_run: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images_left_out: Vec<LeftOutImage>,
 }
 
 pub fn host_name() -> String {
@@ -115,6 +117,7 @@ impl ClaimDoc {
             decided_at: j.decided_at,
             decided_at_raw: j.decided_at_raw.clone(),
             images_run: j.images_run.as_ref().and_then(|r| r.dispatch.run_id),
+            images_left_out: j.images_left_out.clone(),
         }
     }
 }
@@ -179,6 +182,9 @@ pub fn release_evidence(j: &Journal) -> serde_json::Value {
     for name in j.images.keys() {
         gates.insert(format!("image.{name}"), "passed");
     }
+    for i in &j.images_left_out {
+        gates.insert(format!("image.{}", i.name), "left-out");
+    }
     let mut evidence = serde_json::json!({
         "schema": super::journal::SCHEMA,
         "linux_host": j.linux_host,
@@ -210,6 +216,9 @@ pub fn release_evidence(j: &Journal) -> serde_json::Value {
             "run_attempt": run.run_attempt,
             "items": j.images,
         });
+    }
+    if !j.images_left_out.is_empty() {
+        evidence["images_left_out"] = serde_json::json!(j.images_left_out);
     }
     evidence
 }
@@ -258,7 +267,36 @@ pub struct Seal {
     /// a seal from before images must keep its digest.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<SealedImage>,
+    /// Planned images this release goes out without. The only names that
+    /// `images-tag.yml` may later tag from a [`LateImage`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images_left_out: Vec<LeftOutImage>,
 }
+
+/// `late-image-<name>.json` on the release-state branch: an image that the
+/// sealed release left out and that was built afterwards at its Git tag. The
+/// seal cannot name it, so this file does. Written once.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct LateImage {
+    pub schema: u32,
+    pub name: String,
+    pub repository: String,
+    pub version: String,
+    pub commit: String,
+    pub index: String,
+    pub platforms: BTreeMap<String, String>,
+    pub agent: Option<String>,
+    pub agent_version: Option<String>,
+    /// The `images.yml` run that built it.
+    pub run_id: u64,
+}
+
+/// Beside `seal.json`, not in a folder: a claim is read one level deep.
+pub fn late_image_file(name: &str) -> String {
+    format!("{LATE_IMAGE_PREFIX}{name}.json")
+}
+pub const LATE_IMAGE_PREFIX: &str = "late-image-";
 
 impl Seal {
     pub fn bytes(&self) -> Vec<u8> {
@@ -303,6 +341,8 @@ pub struct Receipt {
     pub verified_at: chrono::DateTime<chrono::Utc>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ReceiptImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images_left_out: Vec<LeftOutImage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -363,7 +403,8 @@ pub fn check_receipt(path: &std::path::Path, j: &Journal, seal: &Seal) -> Result
         && r.release_id == seal.release_id
         && r.seal_sha256 == seal.digest()
         && names == want
-        && r.images == receipt_images(j, seal);
+        && r.images == receipt_images(j, seal)
+        && r.images_left_out == seal.images_left_out;
     if !bound {
         return Err(
             "the receipt does not name this release, its seal and every sealed file and image"

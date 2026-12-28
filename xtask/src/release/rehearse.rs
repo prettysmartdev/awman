@@ -190,6 +190,39 @@ fn image_scenarios() -> Vec<Scenario> {
             },
         },
         Scenario {
+            name: "image-left-out",
+            // One installer is down: the operator names that image, and the
+            // release goes out with the others.
+            setup: |s| {
+                s.script.images.fail.insert(1, "product".into());
+            },
+            calls: vec![
+                call(Some("image-build-failed")),
+                Call {
+                    opts: |o| o.without_images = vec!["awman-codex".into()],
+                    ..call(None)
+                },
+            ],
+            check: |w, s| {
+                let mut e = Vec::new();
+                let left_out = journal(w)["images_left_out"][0]["name"].clone();
+                expect(
+                    &mut e,
+                    published(s) && left_out == "awman-codex",
+                    "not published, or the missing image is not recorded",
+                );
+                expect(
+                    &mut e,
+                    tagged_images(s) == 2
+                        && !s.packages["ghcr.io/prettysmartdev/awman-codex"]
+                            .tags
+                            .contains_key(VERSION),
+                    "the wrong images were tagged",
+                );
+                e
+            },
+        },
+        Scenario {
             name: "image-push-transport",
             setup: |s| {
                 s.script.images.fail.insert(1, "transport".into());
@@ -2030,7 +2063,9 @@ pub fn want(name: &str) -> Option<timing::Want> {
         "image-tag-check-failed" => w("blocked", "complete", NONE),
         "image-package-private" => w("blocked", "incomplete", NONE),
         "image-record-missing" => w("failed", "complete", NONE),
-        "image-tag-partial" | "image-verify-private" => w("verified", "complete", Stopped),
+        "image-tag-partial" | "image-verify-private" | "image-left-out" => {
+            w("verified", "complete", Stopped)
+        }
         "image-tag-killed" => w("verified", "incomplete", Killed),
         _ => return None,
     })

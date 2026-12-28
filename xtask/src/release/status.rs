@@ -189,6 +189,14 @@ pub fn render(
     };
     let recorded = j.images.keys().filter(|n| !images.contains(n));
     for name in images.iter().chain(recorded) {
+        if let Some(l) = j.images_left_out.iter().find(|l| &l.name == name) {
+            s.push_str(&format!(
+                "  image {name}: LEFT OUT by WITHOUT_IMAGES ({}); after the release, {} adds it\n",
+                l.reason,
+                super::phases::images::late_command(&j.version, name)
+            ));
+            continue;
+        }
         let Some(r) = j.images.get(name) else {
             let build = run(j.images_run.as_ref().map(|r| &r.dispatch));
             s.push_str(&format!("  image {name}: pending ({build})\n"));

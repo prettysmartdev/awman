@@ -291,6 +291,36 @@ fn one_command_publishes_and_verifies_exactly_the_validated_bytes() {
     assert_eq!(w.calls("publish "), 1);
 }
 
+/// The two operator commands around an image whose installer is down.
+#[test]
+fn an_image_is_left_out_by_name_and_follows_by_its_own_command() {
+    let w = W::new("pipeline::release::left_out");
+    w.edit(|s| s["script"]["images"]["fail"] = json!({"1": "product"}));
+    let stop = w.release(&[]);
+    stop.stopped(1, "FAILED", "image-build-failed");
+    w.release(&["--without-images", "awman-base"])
+        .stopped(2, "BLOCKED", "without-images-refused");
+    w.release(&["--without-images", "awman-codex,"]).passed();
+    assert_eq!(w.calls("tag-image "), 2);
+    w.edit(|s| s["script"]["images"]["fail"] = json!({}));
+    let follow = |image: &str| {
+        let world = w.world.to_str().unwrap();
+        w.xtask(&[
+            "release",
+            "image",
+            "--version",
+            VERSION,
+            "--image",
+            image,
+            "--world",
+            world,
+        ])
+    };
+    follow("awman-opencode").stopped(2, "BLOCKED", "late-image-refused");
+    follow("awman-codex").passed();
+    assert_eq!(w.calls("tag-image "), 3);
+}
+
 // An old plan from the source checkout is never admitted as current.
 fn legacy_mac_plan(w: &W) {
     w.edit(|s| {
@@ -945,6 +975,7 @@ scenario_tests! {
     rehearse_upload_timeout_then_lost_response => "upload-timeout-then-lost-response",
     rehearse_controller_repair_reuses_evidence => "controller-repair-reuses-evidence",
     rehearse_image_build_failed => "image-build-failed",
+    rehearse_image_left_out => "image-left-out",
     rehearse_image_push_transport => "image-push-transport",
     rehearse_image_builder_lost => "image-builder-lost",
     rehearse_image_package_private => "image-package-private",

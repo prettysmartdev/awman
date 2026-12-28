@@ -7,13 +7,16 @@
 #   - The digests come from seal.json on the release's state branch, and that
 #     file must hash to the seal digest in the annotated Git tag. No digest
 #     is taken from an input.
+#   - With `late_image` it tags one image that the release left out and that
+#     was built afterwards. The seal must list the name as left out; the digest
+#     comes from late-image-<name>.json on the same branch.
 #   - With `dry_run` it writes no tag and needs no Git tag: the command names
 #     the state branch and the seal's digest, and the job checks that seal, the
 #     login, and that each pushed digest is served and attested. The command
 #     runs this before the confirmation. A tagging run ignores both inputs.
 #   - A tag that already names the sealed digest is left alone. A tag that
 #     names another digest is refused: a release tag never moves.
-#   - Before the first tag, every sealed digest must have a build provenance
+#   - Before the first tag, every digest must have a build provenance
 #     attestation of images.yml for this very commit.
 #   - Running it again is harmless, so the release command may repeat it. The
 #     command's own anonymous read of each tag is the proof, not this run.
@@ -49,6 +52,10 @@ on:
         description: Dry run only; the release-state branch that holds the seal
         type: string
         default: ""
+      late_image:
+        description: Tag only this image, which the sealed release left out
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -64,6 +71,7 @@ env:
   RELEASE_VERSION: ${{ inputs.version }}
   COMMIT: ${{ inputs.commit }}
   DRY_RUN: ${{ inputs.dry_run }}
+  LATE_IMAGE: ${{ inputs.late_image }}
 
 defaults:
   run:
@@ -124,12 +132,25 @@ jobs:
           jq -e --arg v "$RELEASE_VERSION" --arg c "$COMMIT" --arg dry "$DRY_RUN" \
             '.version == $v and .commit == $c and (.images | length > 0) and ($dry == "true" or all(.images[]; .pushed == true))' "$seal" >/dev/null \
             || { echo "the seal is not for this release, or lists no pushed images" >&2; exit 1; }
+          if [ -n "$LATE_IMAGE" ]; then
+            [ "$DRY_RUN" != true ] || { echo "a late image has no dry run" >&2; exit 1; }
+            [[ "$LATE_IMAGE" =~ ^[a-z0-9-]+$ ]] || { echo "bad image name" >&2; exit 1; }
+            jq -e --arg i "$LATE_IMAGE" 'any(.images_left_out[]?; .name == $i)' "$seal" >/dev/null \
+              || { echo "the release did not leave out $LATE_IMAGE" >&2; exit 1; }
+            git cat-file blob "refs/awman/release-state:late-image-$LATE_IMAGE.json" > "$RUNNER_TEMP/late.json"
+          fi
       - name: Write the release tag on each image, once (a dry run only checks)
         env:
           GH_TOKEN: ${{ github.token }}
           ACTOR: ${{ github.actor }}
         run: |
           printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          if [ -n "$LATE_IMAGE" ]; then
+            "$XTASK" images tag-late --version "$RELEASE_VERSION" --seal "$RUNNER_TEMP/seal.json" \
+              --image "$LATE_IMAGE" --late "$RUNNER_TEMP/late.json" \
+              --repo "$GITHUB_REPOSITORY" --commit "$COMMIT" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+            exit
+          fi
           dry=()
           [ "$DRY_RUN" != true ] || dry=(--dry-run)
           "$XTASK" images tag-release --version "$RELEASE_VERSION" --seal "$RUNNER_TEMP/seal.json" \

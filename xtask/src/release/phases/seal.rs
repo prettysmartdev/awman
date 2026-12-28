@@ -34,6 +34,9 @@ mod upload_tests;
 #[path = "images_tests.rs"]
 mod images_tests;
 #[cfg(test)]
+#[path = "late_tests.rs"]
+mod late_tests;
+#[cfg(test)]
 #[path = "publish_tests.rs"]
 mod publish_tests;
 
@@ -228,7 +231,7 @@ pub fn expiry(ctx: &Ctx) -> Step {
             ctx.j.native.get(&n.id).and_then(|r| r.finished),
         ));
     }
-    for i in &ctx.plan.images {
+    for i in super::images::wanted(&ctx.plan, &ctx.j) {
         times.push((
             format!("image.{}", i.name),
             ctx.j.images.get(&i.name).and_then(|r| r.validated),
@@ -813,6 +816,7 @@ pub fn seal(ctx: &mut Ctx, parent: Option<&str>) -> Step {
         release_id: draft.id,
         assets: sealed,
         images: super::images::sealed(&ctx.plan, &ctx.j),
+        images_left_out: ctx.j.images_left_out.clone(),
     };
     let frozen = EventInput::interval(
         "seal",

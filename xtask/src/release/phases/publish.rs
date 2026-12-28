@@ -684,6 +684,7 @@ pub fn verify(ctx: &mut Ctx, parent: Option<&str>) -> Step {
         assets,
         verified_at: ctx.w.clock.now(),
         images: receipt_images(&ctx.j, &seal),
+        images_left_out: seal.images_left_out.clone(),
     };
     // Only the first receipt of an attempt is its finish; a later
     // re-verification is measured but never moves it.

@@ -128,9 +128,9 @@ reported as passed because it was skipped.
 | `ci.yml` (generated) | pull request, merge group, push to `main`, `workflow_call`, `workflow_dispatch` (`gate` is `pr`, `main` or `release`; `ref`, `key`) | the `pr`, `main` and `release` gates, and the base of `nightly` |
 | `nightly.yml` (generated) | daily schedule, `workflow_dispatch` | the `nightly` gate and its modes |
 | `release.yml` | `workflow_dispatch` (`asset`, `version`, `commit`, `key`) | one asset per run on hosted runners: `produce` builds, signs and attests the exact bytes and its native kits (two each for `awman-macos-arm64` and `awman-linux-amd64`); `validate` verifies the attestation, smoke-tests those bytes and writes the build record |
-| `images.yml` | daily schedule (04:41 UTC), `workflow_dispatch` (`mode` is `nightly`, `release` or `rehearse`; `version`, `commit`, `key`) | build, test, push by digest and attest the default agent images; move `nightly` and clean up in nightly mode |
+| `images.yml` | daily schedule (04:41 UTC), `workflow_dispatch` (`mode` is `nightly`, `release` or `rehearse`; `version`, `commit`, `key`, `image`) | build, test, push by digest and attest the default agent images; move `nightly` and clean up in nightly mode |
 | `images-check.yml` (generated from `images.yml`) | pull requests that change the templates, the image list, the image code or its workflows | the same plan, build and test jobs, with no write permission and no push |
-| `images-tag.yml` | `workflow_dispatch` (`version`, `commit`, `key`; `dry_run`, `seal_sha256`, `state_branch`), sent by `make release` | point the `vX.Y.Z` tag of each sealed image at its sealed digest; with `dry_run`, check everything and write nothing |
+| `images-tag.yml` | `workflow_dispatch` (`version`, `commit`, `key`; `dry_run`, `seal_sha256`, `state_branch`; `late_image`), sent by `make release` and `make release-image` | point the `vX.Y.Z` tag of each sealed image at its sealed digest; with `dry_run`, check everything and write nothing; with `late_image`, tag one image that the release left out |
 | `fixtures.yml` | `workflow_dispatch` | pull the reviewed Alpine digest, derive and attest the architecture-specific (arm64 and amd64) guest fixtures, publish an immutable fixture prerelease that is never marked Latest |
 
 Fixture releases use `fixtures-<source commit>` tags and remain downloadable by
@@ -164,7 +164,7 @@ template has no entry, and when `images-check.yml` differs from `images.yml`.
 | accept | runs `boundary-agent-images` ([testing.md](testing.md#default-agent-images)) on each archive and reports the SHA-256 of each accepted one as a job output (`accepted_amd64`, `accepted_arm64`), which no other job can overwrite as it could an artifact | nothing |
 | publish | hashes the archives against those outputs, unpacks them itself, checks configuration and layers again without running anything from the image (`xtask/src/images/inspect.rs`), joins both platforms, makes one SBOM per platform with a checksum-pinned `syft`, pushes by digest, attests the image, the SBOMs and the record, then moves the nightly tags | `packages`, `id-token`, `attestations` |
 | cleanup | removes old versions (nightly only) | `packages` |
-| release-tags | starts from the published releases and compares each `vX.Y.Z` image tag with the digest that release sealed (nightly only). From the first release with images on, a missing Git tag, state branch, seal or image tag fails, and so does a version tag that no seal names (`xtask/src/images/audit.rs`) | nothing |
+| release-tags | starts from the published releases and compares each `vX.Y.Z` image tag with the digest that release sealed (nightly only). From the first release with images on, a missing Git tag, state branch, seal or image tag fails, and so does a version tag that no seal names (`xtask/src/images/audit.rs`). The one exception is an image that the seal lists in `images_left_out`: its tag may be missing until `make release-image` has recorded it, and is then compared with that record | nothing |
 | verdict | fails the run when a job failed or an image has no record, and names both | nothing |
 | report | scheduled runs only: opens one issue for an image that failed two scheduled runs in a row, comments on it, and closes it when the image passes | `issues` |
 
@@ -180,6 +180,15 @@ writes issues for images. For these two workflows the lint
 - rejects `uses`, `container` and `services` on a job, and local or container
   actions in a step;
 - requires `persist-credentials: false` on every checkout.
+
+**Late images.** A release may [leave out an image](release.md#releasing-without-an-image)
+that failed to build. `images.yml` with `image` (release mode only) builds that one
+image later, at the Git tag, and `images-tag.yml` with `late_image` tags it. The
+digest then comes from a second accepted source, `late-image-<name>.json` on the
+release-state branch. It counts only for a name in the sealed
+`images_left_out`, and only with an attestation of `images.yml` for the release
+commit. `release-tags` accepts a missing tag only for such a name while no file
+exists, and otherwise compares the tag with the file.
 
 Images are never rebuilt between test and push. The publishing tool is compiled
 before a job logs in to the registry.

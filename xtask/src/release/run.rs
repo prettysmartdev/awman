@@ -42,6 +42,9 @@ pub struct Options {
     /// `REHEARSAL_REPO`: complete publication rehearsal in a disposable,
     /// allowlisted repository under the `rehearsal-*` tag namespace.
     pub rehearsal_repo: Option<String>,
+    /// `WITHOUT_IMAGES`: images that failed in this attempt's image run and
+    /// that this release goes out without. Given each time, never inherited.
+    pub without_images: Vec<String>,
 }
 
 pub struct Ctx<'a> {
@@ -63,6 +66,8 @@ pub struct Ctx<'a> {
     pub invoked: std::time::Instant,
     pub progress: Option<Progress>,
     pub fresh: bool,
+    /// `WITHOUT_IMAGES` of this invocation.
+    pub without_images: Vec<String>,
 }
 
 impl Ctx<'_> {
@@ -112,6 +117,16 @@ impl Ctx<'_> {
         }
         let key = self.claim_key();
         let parent = self.j.claim_oid.clone();
+        // A published release can have late images here, which only this
+        // branch records. Every write replaces the whole tree.
+        if self.j.release.seal_sha256.is_some() && seal.is_none() {
+            let current = self.w.forge.read_claim(&key)?;
+            for (name, bytes) in current.map(|c| c.files).unwrap_or_default() {
+                if name.starts_with(super::evidence::LATE_IMAGE_PREFIX) {
+                    files.insert(name, bytes);
+                }
+            }
+        }
         match self.w.forge.write_claim(
             &key,
             parent.as_deref(),
@@ -382,6 +397,7 @@ fn rebuild(
         images_tag_check: None,
         images_tag: None,
         images_tagged: BTreeSet::new(),
+        images_left_out: doc.images_left_out.clone(),
     };
     let done = |j: &mut Journal, phase: &str| {
         j.phases.insert(
@@ -532,6 +548,7 @@ fn restore_sealed_evidence(
             .all(|n| j.native.get(&n.id).is_some_and(|r| r.outcome == "passed"))
         || !super::phases::images::complete(plan, j)
         || seal.images != super::phases::images::sealed(plan, j)
+        || seal.images_left_out != j.images_left_out
     {
         return Err(Stop::new(
             "seal-mismatch",
@@ -975,6 +992,15 @@ fn run_invocation(
         store.attach_timing(r.clone());
     }
 
+    if !opts.without_images.is_empty()
+        && (opts.supersede || superseding.is_some() || journal.is_none())
+    {
+        return Err(Stop::new(
+            "without-images-refused",
+            "this is a new attempt: only an image that failed in its own image run can be left out",
+        ));
+    }
+
     // ── explicit supersede of an unsealed attempt ───────────────────────
     if opts.supersede && !recovering_supersede && superseding.is_none() {
         if let Some(j) = journal.take() {
@@ -1080,6 +1106,7 @@ fn run_invocation(
                 invoked,
                 progress: None,
                 fresh: false,
+                without_images: opts.without_images.clone(),
             };
             if let Some(m) = &ctx.j.timing {
                 let previous = m.invocation_ids.last().cloned().unwrap_or_default();
@@ -1107,6 +1134,7 @@ fn run_invocation(
                 // Record the new owner (and keep the old one) before any mutation.
                 ctx.update_claim(None)?;
             }
+            super::phases::images::check_choice(&ctx)?;
             resume_checks(&mut ctx)?;
             drive(&mut ctx)
         }
@@ -1423,6 +1451,7 @@ fn start_new(
         images_tag_check: None,
         images_tag: None,
         images_tagged: BTreeSet::new(),
+        images_left_out: Vec::new(),
     };
     j.timing = meta;
     j.phases.insert(
@@ -1476,6 +1505,7 @@ fn start_new(
         invoked,
         progress: None,
         fresh: true,
+        without_images: Vec::new(),
     };
     drive(&mut ctx)
 }
@@ -1819,6 +1849,14 @@ fn print_timings(ctx: &Ctx) {
                 println!("  {p:<10} {:>6} s", (f - s).num_seconds());
             }
         }
+    }
+    for l in &ctx.j.images_left_out {
+        println!(
+            "  WITHOUT {}: {}; to add it: {}",
+            l.name,
+            l.reason,
+            super::phases::images::late_command(&ctx.j.version, &l.name)
+        );
     }
     println!("  timings: {}", ctx.store.path("timings.jsonl").display());
     let health = ctx.store.timing_health();

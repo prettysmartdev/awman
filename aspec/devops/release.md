@@ -461,8 +461,12 @@ used as the socket root.
 ```sh
 make release [VERSION=vX.Y.Z] [LINUX_HOST=user@host] [YES=1] \
              [SUPERSEDE=1] [TAKEOVER=<owner-id>] [REHEARSE=1] \
-             [DECIDED_AT=<RFC 3339 time>] [REHEARSAL_REPO=<owner/repo>]
+             [DECIDED_AT=<RFC 3339 time>] [REHEARSAL_REPO=<owner/repo>] \
+             [WITHOUT_IMAGES=<image>,...]
 ```
+
+`WITHOUT_IMAGES` is for one case only: an image that failed in this attempt; see
+[Releasing without an image](#releasing-without-an-image).
 
 `DECIDED_AT` records the release decision, taken before version, notes and
 documentation preparation, for example `DECIDED_AT=2026-12-01T09:00:00Z`. The
@@ -522,7 +526,8 @@ an hour.
 ### Default agent images
 
 `ci/agent-images.toml` lists the images. The release handles all of them or
-stops; there is no waiver.
+stops. The operator may then leave out a failed agent image by name; see
+[Releasing without an image](#releasing-without-an-image).
 
 1. *Build* (`dispatch`, `collect`): one `images.yml` run in `release` mode at R
    builds, tests, pushes by digest and attests every image. Its
@@ -560,6 +565,60 @@ the real packages: `images.yml` runs in `rehearse` mode, which builds, tests and
 records the images only. The dry run of `images-tag.yml` then covers the build of
 its tool, the seal on the state branch and the login, but no digest: the seal
 says that no image was pushed.
+
+#### Releasing without an image
+
+A vendor's installer can be down for longer than a release can wait. After the
+stop `image-build-failed` (or `build-infrastructure`, once the automatic rerun
+has failed too) the operator may name the failed images:
+
+```sh
+make release VERSION=vX.Y.Z WITHOUT_IMAGES=awman-codex   # plus the other options of the recovery line
+```
+
+- The choice is always explicit. The stop message names the option, but the
+  command it prints does not contain it, and `YES=1` alone never implies it.
+- Only an agent image whose build, test or acceptance check failed in the finished
+  image run of this attempt can be named. The command refuses
+  (`without-images-refused`) a name that is not in the plan, `awman-base`, an
+  image that passed, an image that was accepted and only could not be pushed or
+  attested, a run that has not finished, and a sealed attempt.
+- Every image that is missing must be named; otherwise nothing is left out.
+- The choice belongs to one attempt. It is recorded in the journal and the claim
+  as `images_left_out` (name, repository, reason, time), so a resume does not need
+  the option again. A new attempt, `SUPERSEDE=1` included, starts with all
+  images and refuses the option until its own image run has failed.
+- The seal, `release-evidence.json` and the receipt carry the same list. The
+  confirmation, `release-status` and the timing report name the image. A seal
+  without the list has the same bytes as before the option existed.
+- A recorded choice is not taken back within the attempt. To include the image
+  after all, use `SUPERSEDE=1` before the seal. After it, answer `n` at the
+  confirmation and [abandon](#status-abandon-and-doctor) the attempt.
+
+The image follows when its installer works again:
+
+```sh
+make release-image VERSION=vX.Y.Z IMAGE=awman-codex
+```
+
+1. It requires a published release whose annotated Git tag matches the seal on
+   the release-state branch, and a name in that seal's `images_left_out`.
+   Everything else is `late-image-refused`.
+2. It dispatches `images.yml` in `release` mode at the Git tag for this image
+   only. Its base is built again in the same run and is not published.
+3. It checks the record, the anonymous read of the digest and the attestation as
+   a release does, then writes `late-image-<name>.json` to the release-state
+   branch: name, repository, version, commit, index and platform digests, agent
+   version and run. The file is written once; a different digest is refused.
+4. It dispatches `images-tag.yml` at the Git tag with `late_image`. The job takes
+   the digest from that file, only for a name that the seal left out, and only
+   with an attestation of `images.yml` for the release commit. Then the command
+   reads the tag back without a login.
+
+After any stop, run the same command again. It finds its runs and the recorded
+digest; a build is used again for 7 days while nothing is recorded. The
+nightly comparison of release tags accepts a missing tag only for a name that the seal left
+out, and compares a late tag with its file.
 
 #### One-time package setup
 
@@ -668,7 +727,9 @@ Copy a ledger you want to keep before `release-abandon`, which deletes it.
 |---|---|
 | Laptop slept, command interrupted or killed | Nothing; polling resumes against the pinned runs. |
 | Classified hosted infrastructure failure | The failed job on retained inputs, automatically once. |
-| An image build or its test failed | Nothing was tagged. If a service or a vendor's installer was down, re-run the failed jobs of the image run on GitHub, then run the same command: it picks up the new attempt. If the recipe or its test is wrong, fix it, commit and use `SUPERSEDE=1`. |
+| An image build or its test failed | Nothing was tagged. If a service or a vendor's installer was down, re-run the failed jobs of the image run on GitHub, then run the same command: it picks up the new attempt. If the installer stays down, release [without that image](#releasing-without-an-image). If the recipe or its test is wrong, fix it, commit and use `SUPERSEDE=1`. |
+| Stopped after `WITHOUT_IMAGES` was accepted | Nothing. The choice is recorded; the same command without the option continues. |
+| `make release-image` stopped | Run it again. An unfinished run is awaited; a recorded image is not built again, only tagged. |
 | The dry run of the tagging job failed | Nothing is public yet. The same command dispatches a new dry run. If the workflow itself is wrong, the sealed attempt cannot be superseded: [abandon](#status-abandon-and-doctor) it, fix the workflow and release from the new commit. |
 | Stopped while tagging the images | An unfinished `images-tag.yml` run is awaited, not sent again. After a failed one, a new run writes only the missing tags. The draft stays private until all are correct. |
 | Host unreachable or lost mid-check | Only that host's unfinished checks after the host is back; a passed result is reused. Cleanup authenticates and stops the recorded remote worker before removing its claimed resources. |
@@ -696,7 +757,7 @@ evidence: fix the cause, commit and run `make release SUPERSEDE=1` to start a ne
 commit. Rerunning until green is not a policy. A sealed or tagged identity
 cannot be superseded; choose a new version. The one exception is
 `image-build-failed`: vendors' installers are outside awman's control, so its
-failed jobs may be re-run at the same commit.
+failed jobs may be re-run at the same commit, or the image may be left out.
 
 ### Uploads
 
@@ -771,7 +832,11 @@ prerequisite, confirm with `make release-doctor` (add `EXERCISE=1` for the bound
 | `seal-mismatch` | The sealed release changed: an asset is missing, extra, incomplete or different, the release was moved to another tag, or its ownership marker was removed. Do not publish it; choose a new version. |
 | `workflow-missing` | Merge the named workflow to the default branch. |
 | `image-package-unavailable` | The message names each package and its settings page. Create and publish it as in the [one-time setup](#one-time-package-setup). |
-| `image-build-failed` (FAILED) | A build, test or publishing step of the image run failed. Re-run its failed jobs on GitHub if the cause was outside awman; otherwise fix it and use `SUPERSEDE=1`. |
+| `image-build-failed` (FAILED) | A build, test or publishing step of the image run failed. Re-run its failed jobs on GitHub if the cause was outside awman; otherwise fix it and use `SUPERSEDE=1`. To release without the image for now, add `WITHOUT_IMAGES=<image>`. |
+| `without-images-refused` | The message says why a name cannot be [left out](#releasing-without-an-image). Drop it and run the command again. |
+| `late-image-refused` | `make release-image` was used for an image that the published release did not leave out, or another digest is already recorded. Nothing was tagged. |
+| `late-image-build-failed` (FAILED) | The late image failed to build or test. Wait for the installer and run `make release-image` again. A recipe that must change needs a new version: the Git tag's source is fixed. |
+| `late-image-tag-failed` | The tagging run of a late image failed. Inspect the named run, then run `make release-image` again. |
 | `image-tag-check-failed` | The dry run of `images-tag.yml` failed or GitHub refused it. Inspect the named run; nothing irreversible has happened. |
 | `image-tag-failed` | Some version tags are missing after the tagging run, or could not be read. Inspect the named `images-tag.yml` run and the package's Actions access, then run the same command. |
 | `image-tag-foreign` (FAILED) | A version tag names a digest this release did not seal. It is never overwritten; find out who wrote it and choose a new version. |
@@ -816,7 +881,7 @@ make release-abandon VERSION=vX.Y.Z   # delete this attempt's own draft, claim a
 
 `release-status` shows each phase, the first error with its recovery, each
 of the four native outcomes with its host and reason, each image (`pending`,
-`pushed; version tag pending`, `tagged`, `verified`, `built` in a rehearsal, or `pending` with the image run), the dry run of the tagging job, and the age and result of the latest
+`pushed; version tag pending`, `tagged`, `verified`, `built` in a rehearsal, `pending` with the image run, or `LEFT OUT` with the reason and the command that adds it later), the dry run of the tagging job, and the age and result of the latest
 `main` and nightly gates. A native check with no result yet,
 including one not started or still running, is also listed as BLOCKED; read the
 first error and its logs before repairing a service. A published release without a
@@ -926,7 +991,8 @@ the stops in order, invocation, attempt and retry counts, admission, hosted queu
 check, seal/upload, publish/anonymous verification, pauses, recovery, the time
 to the last stop, and whether this one release met the under-60-minute and
 45-minute normal-path targets. A release with images adds one `images:` line:
-build run, tagging and anonymous verification. Phase groups are the union of their intervals and
+build run, tagging and anonymous verification. A release that left images out
+names them on a line of its own. Phase groups are the union of their intervals and
 overlap one another: never add them. `unknown` means unavailable, not zero.
 Per-job queue and run times and artifact transfers are in
 `samples[].components` of the JSON output. The report required after a release
@@ -1046,6 +1112,21 @@ a release without blocking it:
 - `ghcr.io` and the vendors' installers are required during a release. The agent
   version of an unpinned agent is whatever its installer served that day; the
   seal records it.
+- A release that left an image out has no version tag for that agent until
+  `make release-image` has run; nothing reminds the maintainer except the nightly's
+  note and `release-status`. The release notes do not mention it unless the
+  maintainer adds it.
+- A late image is built from the release's source, but at a later time: its base is
+  rebuilt then and is not the released `awman-base` digest, and its agent is the version
+  served that day.
+- The file that names a late digest is not bound to the Git tag, because the seal
+  is older. Someone who can write the state branch could name another digest
+  there, but only one that `images.yml` attested for the release commit, and only
+  for a name that the seal left out.
+- `make release-image` has no lock and no timing ledger. Two operators may both
+  build; the first recorded digest wins. An untagged digest is subject to the
+  nightly clean-up, so a recorded late image should be tagged soon. A nightly that runs between the
+  record and the tag reports the tag as missing once.
 - The Linux host, Apple Containers and Docker are required dependencies. An unavailable one retains valid work and publication waits.
 
 Not weakened: no host agent execution, no credential sent to the Linux host, no

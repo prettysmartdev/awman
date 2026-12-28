@@ -9,7 +9,8 @@
 #   release   dispatched by `make release` at the release commit. Pushes each
 #             tested image BY DIGEST ONLY. No tag is written here: the release
 #             command seals the digests and `images-tag.yml` writes `vX.Y.Z`
-#             after the confirmation.
+#             after the confirmation. With `image`, only that agent image: one
+#             that a published release left out (`make release-image`).
 #   rehearse  as release, but nothing is pushed anywhere.
 #
 # Build and test jobs hold no write permission. Only `publish` (and the
@@ -41,6 +42,10 @@ on:
         required: false
       key:
         description: Idempotency key of the release attempt (set by the command)
+        type: string
+        required: false
+      image:
+        description: Build only this agent image; release only
         type: string
         required: false
 
@@ -104,8 +109,15 @@ jobs:
         id: plan
         env:
           RELEASE_VERSION: ${{ inputs.version }}
+          ONLY_IMAGE: ${{ inputs.image }}
         run: |
           plan=$(cargo run --locked --quiet -p xtask -- images plan)
+          if [ -n "$ONLY_IMAGE" ]; then
+            [ "$MODE" = release ] || { echo "one image alone is built for a release only" >&2; exit 1; }
+            plan=$(jq -ce --arg i "$ONLY_IMAGE" \
+              'select(any(.agents[]; . == $i)) | .agents = [$i] | .images |= map(select(.name == $i))' <<<"$plan") \
+              || { echo "$ONLY_IMAGE is not a published agent image" >&2; exit 1; }
+          fi
           echo "agents=$(jq -c .agents <<<"$plan")" >> "$GITHUB_OUTPUT"
           echo "images=$(jq -c '[.images[].name]' <<<"$plan")" >> "$GITHUB_OUTPUT"
           if [ "$MODE" = nightly ]; then
@@ -500,7 +512,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           dir="$RUNNER_TEMP/releases"
-          mkdir -p "$dir/tags" "$dir/seals"
+          mkdir -p "$dir/tags" "$dir/seals" "$dir/late"
           # An error of the API ends the step: only a complete answer counts.
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq '.[] | select(.draft | not) | .tag_name' > "$dir/all"
@@ -521,6 +533,13 @@ jobs:
             if git cat-file -e "refs/awman/release-state/$version:seal.json" 2>/dev/null; then
               git cat-file blob "refs/awman/release-state/$version:seal.json" > "$dir/seals/$version"
             fi
+            # Images that followed a release which left them out.
+            git ls-tree --name-only "refs/awman/release-state/$version" > "$dir/files"
+            while read -r file; do
+              [[ "$file" =~ ^late-image-[a-z0-9-]+\.json$ ]] || continue
+              mkdir -p "$dir/late/$version"
+              git cat-file blob "refs/awman/release-state/$version:$file" > "$dir/late/$version/$file"
+            done < "$dir/files"
           done < "$dir/states"
       - name: Compare each release tag with its sealed digest
         env:

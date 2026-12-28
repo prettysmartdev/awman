@@ -253,7 +253,12 @@ fn image_jobs(fail: Option<&str>) -> Vec<ImageJob> {
             }
             None if !needs.iter().any(|n| broken.contains(n)) => ("success", None),
             None if condition.contains("always()") || condition.contains("!cancelled()") => {
-                let script = steps.iter().find(|s| !s["run"].is_null()).and_then(named);
+                // Archives that awman refused exist; they have no hash.
+                let refused = id == "publish" && root.is_some_and(|r| r.1 == "accept");
+                let script = steps
+                    .iter()
+                    .find(|s| !s["run"].is_null() && (!refused || s["id"] == "record"))
+                    .and_then(named);
                 ("failure", script)
             }
             None => ("skipped", None),
@@ -273,6 +278,15 @@ fn image_jobs(fail: Option<&str>) -> Vec<ImageJob> {
         assert!(!broken.is_empty(), "images.yml has no job `{}`", root.1);
     }
     out
+}
+
+/// Two late builds of one image share their key and differ in their bytes.
+fn run_seed(run: &Run) -> String {
+    if run.inputs.contains_key("image") {
+        run.info.id.to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// Whether a run is the dry run of `images-tag.yml`.
@@ -782,6 +796,15 @@ impl DirForge {
                 .into(),
             );
             run.info.updated = done;
+            let images_failed = r.info.workflow == "images.yml"
+                && r.fail.is_some()
+                && r.artifacts.is_empty()
+                && IMAGE_FAILURES
+                    .iter()
+                    .any(|f| Some(f.0) == r.fail.as_deref());
+            if images_failed {
+                self.materialize_images(s, &mut run);
+            }
             if (r.fail.is_none() || r.fail.as_deref() == Some("partial")) && !r.materialized {
                 self.materialize(s, &mut run);
                 run.materialized = true;
@@ -791,7 +814,8 @@ impl DirForge {
     }
 
     /// `images.yml`: push by digest (release mode only) and write one
-    /// attested record per image.
+    /// attested record per image. A scripted failure is one of awman-codex;
+    /// the others are published all the same.
     fn materialize_images(&self, s: &mut Store, run: &mut Run) {
         let commit = run.info.head_sha.clone();
         let input = |k: &str| run.inputs.get(k).cloned().unwrap_or_default();
@@ -810,9 +834,13 @@ impl DirForge {
         let plan = plan_for(s, &commit);
         for i in plan["images"].as_array().cloned().unwrap_or_default() {
             let name = i["name"].as_str().unwrap_or_default().to_string();
+            let one = input("image");
+            if (!one.is_empty() && one != name) || (run.fail.is_some() && name == "awman-codex") {
+                continue;
+            }
             let repository = i["repository"].as_str().unwrap_or_default().to_string();
             let damaged = |kind: &str| name == "awman-codex" && damage == kind;
-            let seed = format!("{name} {}", input("key"));
+            let seed = format!("{name} {} {}", input("key"), run_seed(run));
             let index = digest(format!("index {seed}"));
             let platforms: BTreeMap<String, String> = i["platforms"]
                 .as_array()
@@ -886,14 +914,31 @@ impl DirForge {
             return;
         }
         let seal: super::evidence::Seal = serde_json::from_str(&seal).expect("sealed bytes");
-        for i in seal.images {
-            let package = s.packages.entry(i.repository.clone()).or_default();
-            if package.tags.contains_key(&version) || !package.digests.contains(&i.index) {
+        let late = run.inputs.get("late_image").filter(|n| !n.is_empty());
+        let wanted: Vec<(String, String)> = match late {
+            None => (seal.images.into_iter())
+                .map(|i| (i.repository, i.index))
+                .collect(),
+            // The state branch names the digest, the seal allows the name.
+            Some(name) => {
+                let file = s.claims[&version]
+                    .1
+                    .get(&super::evidence::late_image_file(name));
+                let late: Option<super::evidence::LateImage> =
+                    file.map(|f| serde_json::from_str(f).expect("late image"));
+                (late.into_iter())
+                    .filter(|l| seal.images_left_out.iter().any(|o| o.name == l.name))
+                    .map(|l| (l.repository, l.index))
+                    .collect()
+            }
+        };
+        for (repository, index) in wanted {
+            let package = s.packages.entry(repository.clone()).or_default();
+            if package.tags.contains_key(&version) || !package.digests.contains(&index) {
                 continue;
             }
-            package.tags.insert(version.clone(), i.index.clone());
-            s.calls
-                .push(format!("tag-image {}:{version}", i.repository));
+            package.tags.insert(version.clone(), index);
+            s.calls.push(format!("tag-image {repository}:{version}"));
             if run.fail.as_deref() == Some("partial") {
                 return;
             }

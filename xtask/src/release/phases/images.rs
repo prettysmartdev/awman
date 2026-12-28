@@ -5,6 +5,9 @@
 //! version tag. What an anonymous reader gets from the registry is the proof,
 //! never the conclusion of that run.
 //!
+//! An image that failed can be left out of the release, by an explicit choice
+//! (`WITHOUT_IMAGES`) that the seal records; `late.rs` adds it afterwards.
+//!
 //! A plan without images (pinned before they existed) has no obligation
 //! here. No rehearsal pushes, tags or reads the real packages.
 
@@ -12,15 +15,16 @@ use super::hosted::{self, Slot};
 use super::seal::{data, load_seal, timed, timed_end};
 use crate::release::error::{stop, Step, Stop};
 use crate::release::evidence::{Seal, SealedImage};
-use crate::release::forge::{ArtifactInfo, RunInfo};
-use crate::release::journal::{ImageRecord, Journal};
+use crate::release::forge::{ArtifactInfo, JobInfo, RunInfo};
+use crate::release::journal::{ImageRecord, Journal, LeftOutImage};
 use crate::release::plan::{ImagePlan, Plan};
 use crate::release::run::Ctx;
 use crate::release::timing::{Binding, Data, Edge, EventInput, Outcome, Stamp};
 use crate::release::util::{is_sha256, read_json, sha256_file};
+use crate::release::world::World;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(in crate::release) const WORKFLOW: &str = "images.yml";
 pub(in crate::release) const TAG_WORKFLOW: &str = "images-tag.yml";
@@ -56,13 +60,22 @@ pub(super) fn mode(j: &Journal) -> &'static str {
     }
 }
 
-/// Every image of the plan has a verified record.
+/// The planned images this release goes out with.
+pub(super) fn wanted<'p>(plan: &'p Plan, j: &'p Journal) -> impl Iterator<Item = &'p ImagePlan> {
+    let left_out = |i: &ImagePlan| j.images_left_out.iter().any(|l| l.name == i.name);
+    plan.images.iter().filter(move |i| !left_out(i))
+}
+
+/// Every image of the plan has a verified record or was left out by choice.
+/// Only an agent image of the plan can be left out.
 pub(in crate::release) fn complete(plan: &Plan, j: &Journal) -> bool {
-    j.images.len() == plan.images.len()
-        && plan
-            .images
-            .iter()
-            .all(|i| j.images.get(&i.name).is_some_and(|r| r.validated.is_some()))
+    let known = |l: &LeftOutImage| {
+        (plan.images.iter())
+            .any(|i| i.agent.is_some() && i.name == l.name && i.repository == l.repository)
+    };
+    j.images_left_out.iter().all(known)
+        && j.images.len() == wanted(plan, j).count()
+        && wanted(plan, j).all(|i| j.images.get(&i.name).is_some_and(|r| r.validated.is_some()))
 }
 
 /// What the seal freezes, in plan order.
@@ -90,11 +103,18 @@ pub(in crate::release) fn retained(ctx: &Ctx) -> bool {
         .all(|(name, r)| record_matches(ctx, name, r))
 }
 
-fn is_digest(s: &str) -> bool {
+pub(super) fn is_digest(s: &str) -> bool {
     s.strip_prefix("sha256:").is_some_and(is_sha256)
 }
 
-fn check_record(j: &Journal, plan: &ImagePlan, r: &ImageJson) -> Step {
+/// The release that an `image.json` must have been made for.
+pub(super) struct Expected<'e> {
+    pub commit: &'e str,
+    pub version: &'e str,
+    pub mode: &'e str,
+}
+
+fn check_record(e: &Expected, plan: &ImagePlan, r: &ImageJson) -> Step {
     let invalid = |m: &str| {
         Err(Stop::new(
             "image-evidence-invalid",
@@ -104,10 +124,10 @@ fn check_record(j: &Journal, plan: &ImagePlan, r: &ImageJson) -> Step {
     if r.schema != 1 || r.name != plan.name || r.repository != plan.repository {
         return invalid("names another image");
     }
-    if r.commit != j.commit || r.version != j.version {
+    if r.commit != e.commit || r.version != e.version {
         return invalid("names another commit or version");
     }
-    if r.mode != mode(j) || r.pushed != j.publishes_images() {
+    if r.mode != e.mode || r.pushed != (e.mode == "release") {
         return invalid("was made in another mode");
     }
     // The version is shown to the operator: one short printable word or two.
@@ -147,12 +167,11 @@ fn as_image_evidence(e: Stop) -> Stop {
     }
 }
 
-fn download(ctx: &Ctx, run_id: u64, a: &ArtifactInfo, name: &str) -> Step<PathBuf> {
-    let file = record_path(ctx, name);
+fn download(w: &World, run_id: u64, a: &ArtifactInfo, name: &str, file: &Path) -> Step {
     let dir = file.parent().expect("record has a directory");
     let _ = std::fs::remove_dir_all(dir);
-    crate::release::util::private_dir(&ctx.store.path("evidence/images"))?;
-    ctx.w.forge.download_artifact(run_id, a, dir)?;
+    crate::release::util::private_dir(dir.parent().expect("a directory for all records"))?;
+    w.forge.download_artifact(run_id, a, dir)?;
     if !file.is_file() {
         stop!(
             "image-evidence-invalid",
@@ -160,7 +179,7 @@ fn download(ctx: &Ctx, run_id: u64, a: &ArtifactInfo, name: &str) -> Step<PathBu
             a.id
         );
     }
-    Ok(file)
+    Ok(())
 }
 
 /// One step of `collect`: `Ok(true)` once every image record is verified.
@@ -181,15 +200,22 @@ pub(super) fn step(ctx: &mut Ctx) -> Step<bool> {
         return Ok(false);
     }
     record_run_timing(ctx, &run);
-    if !run.succeeded() {
-        hosted::failed_run(ctx, hosted::IMAGES, &run, "image-build-failed")?;
-        return Ok(false);
+    // Once the choice is recorded, the failed run stands for the others.
+    if !run.succeeded() && ctx.j.images_left_out.is_empty() {
+        match hosted::failed_run(ctx, hosted::IMAGES, &run, "image-build-failed") {
+            Ok(()) => return Ok(false),
+            Err(e) if matches!(&*e.code, "image-build-failed" | "build-infrastructure") => {
+                leave_out(ctx, &run, e)?
+            }
+            Err(e) => return Err(e),
+        }
     }
     let artifacts = ctx.w.forge.artifacts(id)?;
     // Before the first record is saved: the sealed evidence names this
     // attempt even when the driver is killed after the last record.
     ctx.j.images_run.get_or_insert_default().run_attempt = run.attempt;
-    for image in ctx.plan.images.clone() {
+    let images: Vec<ImagePlan> = wanted(&ctx.plan, &ctx.j).cloned().collect();
+    for image in images {
         if ctx.j.images.contains_key(&image.name) {
             continue;
         }
@@ -207,85 +233,317 @@ fn verify_record(
     artifacts: &[ArtifactInfo],
     image: &ImagePlan,
 ) -> Step<ImageRecord> {
-    let wanted = format!("image-record-{}", image.name);
-    // A rerun of failed jobs may upload a record again; the newest counts.
-    let a = artifacts
-        .iter()
-        .filter(|a| a.name == wanted)
-        .max_by_key(|a| a.id)
-        .ok_or_else(|| {
-            Stop::new(
-                "image-evidence-invalid",
-                format!("images run {} has no {wanted} artifact", run.id),
-            )
-        })?;
-    if a.expired {
-        stop!(
-            "retained-bytes-missing",
-            "{}: artifact {} of run {} expired",
-            image.name,
-            a.id,
-            run.id
+    let expected = Expected {
+        commit: &ctx.j.commit,
+        version: &ctx.j.version,
+        mode: mode(&ctx.j),
+    };
+    let file = record_path(ctx, &image.name);
+    reader(ctx, |r| r.record(&expected, run, artifacts, image, &file))
+}
+
+/// The jobs of `images.yml` that belong to one image, and the step that turns
+/// away an image which awman or the last checks did not accept. The jobs that
+/// serve all images say nothing about one of them.
+pub(super) fn build_job(name: &str) -> String {
+    format!("Build {name} (")
+}
+pub(super) fn publish_job(name: &str) -> String {
+    format!("Publish {name}")
+}
+pub(super) const ACCEPTED_STEP: &str =
+    "Check the accepted archives, join the platforms and write the record";
+
+/// How one image failed to build or test in this run; `None` when it did not.
+/// An image that passed and only could not be pushed or attested did not fail.
+pub(super) fn failure(
+    run: &RunInfo,
+    jobs: &[JobInfo],
+    artifacts: &[ArtifactInfo],
+    name: &str,
+) -> Option<String> {
+    if has_record(artifacts, name) {
+        return None;
+    }
+    let ended = |j: &&JobInfo| {
+        matches!(
+            j.conclusion.as_deref(),
+            Some("failure" | "cancelled" | "timed_out")
+        )
+    };
+    let build = (jobs.iter().filter(ended)).find(|j| j.name.starts_with(&build_job(name)));
+    let refused = || {
+        (jobs.iter().filter(ended)).find(|j| {
+            j.name == publish_job(name) && j.failed_steps.iter().any(|s| s == ACCEPTED_STEP)
+        })
+    };
+    let job = build.or_else(refused)?;
+    let step = (job.failed_steps.first())
+        .map(|s| format!(" step `{s}`"))
+        .unwrap_or_default();
+    Some(format!(
+        "job `{}`{step} ended `{}` in images run {} attempt {}",
+        job.name,
+        job.conclusion.as_deref().unwrap_or("unknown"),
+        run.id,
+        run.attempt
+    ))
+}
+
+fn has_record(artifacts: &[ArtifactInfo], name: &str) -> bool {
+    let record = format!("image-record-{name}");
+    artifacts.iter().any(|a| a.name == record)
+}
+
+/// Refuse a `WITHOUT_IMAGES` that names anything but images which failed in
+/// the finished image run of this attempt. Nothing is recorded here.
+pub(in crate::release) fn check_choice(ctx: &Ctx) -> Step {
+    let mut seen = None;
+    for name in &ctx.without_images {
+        let refuse = |why: String| {
+            Err(Stop::new(
+                "without-images-refused",
+                format!("{name}: {why}"),
+            ))
+        };
+        let Some(image) = ctx.plan.images.iter().find(|i| &i.name == name) else {
+            return refuse("it is not an image of this release".into());
+        };
+        if image.agent.is_none() {
+            return refuse("every agent image stands on it; it is never left out".into());
+        }
+        if ctx.j.images_left_out.iter().any(|l| &l.name == name) {
+            continue; // chosen before: the same command again
+        }
+        if ctx.j.release.seal_sha256.is_some() {
+            return refuse("the release is sealed; its images cannot change".into());
+        }
+        if ctx.j.images.contains_key(name) {
+            return refuse("its build passed".into());
+        }
+        if seen.is_none() {
+            let run = ctx.j.images_run.as_ref().and_then(|r| r.dispatch.run_id);
+            let Some(run) = run else {
+                return refuse("the image run of this attempt has not started".into());
+            };
+            let run = ctx.w.forge.run(run)?;
+            if !run.completed() {
+                return refuse(format!("images run {} has not finished", run.id));
+            }
+            let jobs = ctx.w.forge.jobs(run.id)?;
+            let artifacts = ctx.w.forge.artifacts(run.id)?;
+            seen = Some((run, jobs, artifacts));
+        }
+        let (run, jobs, artifacts) = seen.as_ref().expect("read above");
+        if run.succeeded() || failure(run, jobs, artifacts, name).is_none() {
+            return refuse(format!(
+                "it did not fail to build or test in images run {}",
+                run.id
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The image run failed for good. Go on without the images that failed, but
+/// only when this invocation names every one of them; otherwise stop with
+/// `stop` and say how.
+fn leave_out(ctx: &mut Ctx, run: &RunInfo, mut stop: Stop) -> Step {
+    let jobs = ctx.w.forge.jobs(run.id)?;
+    let artifacts = ctx.w.forge.artifacts(run.id)?;
+    let now = ctx.w.clock.now();
+    // Every image without a record, and why it may be left out if it may.
+    let missing: Vec<(&ImagePlan, Option<LeftOutImage>)> = (ctx.plan.images.iter())
+        .filter(|i| !has_record(&artifacts, &i.name))
+        .map(|i| {
+            let reason = failure(run, &jobs, &artifacts, &i.name).filter(|_| i.agent.is_some());
+            let left_out = reason.map(|reason| LeftOutImage {
+                name: i.name.clone(),
+                repository: i.repository.clone(),
+                reason,
+                at: now,
+            });
+            (i, left_out)
+        })
+        .collect();
+    let choice: Option<Vec<LeftOutImage>> = missing.iter().map(|(_, l)| l.clone()).collect();
+    // Something else failed (nothing is missing), or an image is missing that
+    // cannot be left out: the option would not help.
+    let Some(choice) = choice.filter(|c| !c.is_empty()) else {
+        return Err(stop);
+    };
+    let unnamed: Vec<&str> = (choice.iter().map(|l| l.name.as_str()))
+        .filter(|n| !ctx.without_images.iter().any(|w| w == n))
+        .collect();
+    if !unnamed.is_empty() {
+        let all: Vec<&str> = choice.iter().map(|l| l.name.as_str()).collect();
+        if !ctx.without_images.is_empty() {
+            stop.message = format!(
+                "{}; WITHOUT_IMAGES does not name {}, so nothing was left out",
+                stop.message,
+                unnamed.join(", ")
+            );
+        }
+        // Before the words `make release`: the exact command replaces the rest.
+        stop.remedy = format!(
+            "to release without {} for now, add WITHOUT_IMAGES={} to the command; otherwise {}",
+            all.join(" and "),
+            all.join(","),
+            stop.remedy
+        );
+        return Err(stop);
+    }
+    for l in &choice {
+        let note = format!("{}: left out of this release: {}", l.name, l.reason);
+        ctx.event(&note);
+        ctx.store.log("collect", &note);
+        ctx.timing_event(
+            EventInput::instant("hosted", "images.left-out")
+                .datum("image", l.name.clone())
+                .datum("reason", l.reason.clone()),
         );
     }
-    let file = download(ctx, run.id, a, &image.name)?;
-    let r: ImageJson = read_json(&file).map_err(|e| {
-        Stop::new(
-            "image-evidence-invalid",
-            format!("{}: image.json: {e:#}", image.name),
-        )
-    })?;
-    check_record(&ctx.j, image, &r)?;
-    let attestation = ctx
-        .w
-        .forge
-        .verify_attestation(&file, WORKFLOW, &ctx.j.commit)
-        .map_err(as_image_evidence)?;
-    if ctx.j.publishes_images() {
-        // The record is attested; the bytes it names must be there too.
-        // A push can take a moment to become readable. Nothing readable is
-        // also what a private package looks like, so it is no verdict on the
-        // evidence.
-        let mut found = read_public(ctx, &image.repository, &r.index)?;
-        for _ in 1..READS {
-            if found.is_some() {
-                break;
-            }
-            ctx.w.interrupted()?;
-            hosted::controller_wait(ctx, READ_WAIT_SECONDS, "image-visibility");
-            found = read_public(ctx, &image.repository, &r.index)?;
-        }
-        match found {
-            Some(d) if d == r.index => {}
-            Some(other) => stop!(
-                "image-evidence-invalid",
-                "{}: the registry serves {other} for the pushed digest {}@{}",
-                image.name,
-                image.repository,
-                r.index
-            ),
-            None => stop!(
-                "image-package-unavailable",
-                "{}: nobody without a login can read the pushed digest {}@{}",
-                image.name,
-                image.repository,
-                r.index
-            ),
-        }
-        verify_provenance(ctx, &image.repository, &r.index)?;
-    }
-    Ok(ImageRecord {
-        repository: r.repository,
-        agent: r.agent,
-        agent_version: r.agent_version,
-        index: r.index,
-        platforms: r.platforms,
-        pushed: r.pushed,
-        record_sha256: sha256_file(&file)?,
-        artifact_id: a.id,
-        attestation,
-        validated: Some(run.updated),
+    ctx.j.images_left_out = choice;
+    ctx.save()?;
+    ctx.update_claim(None)
+}
+
+/// Reads of evidence and of the registry that `late.rs` needs too, without an
+/// attempt of its own. `wait` is how the caller sleeps between two tries.
+pub(super) struct Reader<'r> {
+    pub w: &'r World,
+    pub wait: &'r dyn Fn(u64, &str),
+}
+
+fn reader<T>(ctx: &Ctx, read: impl FnOnce(&Reader) -> T) -> T {
+    read(&Reader {
+        w: ctx.w,
+        wait: &|seconds, why| hosted::controller_wait(ctx, seconds, why),
     })
+}
+
+impl Reader<'_> {
+    /// The verified record of one image: attested, for exactly this release, and
+    /// (when it was pushed) served to anyone with its build provenance.
+    pub fn record(
+        &self,
+        expected: &Expected,
+        run: &RunInfo,
+        artifacts: &[ArtifactInfo],
+        image: &ImagePlan,
+        file: &Path,
+    ) -> Step<ImageRecord> {
+        let wanted = format!("image-record-{}", image.name);
+        // A rerun of failed jobs may upload a record again; the newest counts.
+        let a = artifacts
+            .iter()
+            .filter(|a| a.name == wanted)
+            .max_by_key(|a| a.id)
+            .ok_or_else(|| {
+                Stop::new(
+                    "image-evidence-invalid",
+                    format!("images run {} has no {wanted} artifact", run.id),
+                )
+            })?;
+        if a.expired {
+            stop!(
+                "retained-bytes-missing",
+                "{}: artifact {} of run {} expired",
+                image.name,
+                a.id,
+                run.id
+            );
+        }
+        download(self.w, run.id, a, &image.name, file)?;
+        let r: ImageJson = read_json(file).map_err(|e| {
+            Stop::new(
+                "image-evidence-invalid",
+                format!("{}: image.json: {e:#}", image.name),
+            )
+        })?;
+        check_record(expected, image, &r)?;
+        let attestation = self
+            .w
+            .forge
+            .verify_attestation(file, WORKFLOW, expected.commit)
+            .map_err(as_image_evidence)?;
+        if r.pushed {
+            // The record is attested; the bytes it names must be there too.
+            // A push can take a moment to become readable. Nothing readable is
+            // also what a private package looks like, so it is no verdict on the
+            // evidence.
+            let mut found = self.public(&image.repository, &r.index)?;
+            for _ in 1..READS {
+                if found.is_some() {
+                    break;
+                }
+                self.w.interrupted()?;
+                (self.wait)(READ_WAIT_SECONDS, "image-visibility");
+                found = self.public(&image.repository, &r.index)?;
+            }
+            match found {
+                Some(d) if d == r.index => {}
+                Some(other) => stop!(
+                    "image-evidence-invalid",
+                    "{}: the registry serves {other} for the pushed digest {}@{}",
+                    image.name,
+                    image.repository,
+                    r.index
+                ),
+                None => stop!(
+                    "image-package-unavailable",
+                    "{}: nobody without a login can read the pushed digest {}@{}",
+                    image.name,
+                    image.repository,
+                    r.index
+                ),
+            }
+            self.provenance(&image.repository, &r.index, expected.commit)?;
+        }
+        Ok(ImageRecord {
+            repository: r.repository,
+            agent: r.agent,
+            agent_version: r.agent_version,
+            index: r.index,
+            platforms: r.platforms,
+            pushed: r.pushed,
+            record_sha256: sha256_file(file)?,
+            artifact_id: a.id,
+            attestation,
+            validated: Some(run.updated),
+        })
+    }
+
+    /// One anonymous read. A transport failure is retried; missing is an answer.
+    pub fn public(&self, repository: &str, reference: &str) -> Step<Option<String>> {
+        self.retried(|| self.w.forge.image_digest(repository, reference))
+    }
+
+    /// The build provenance of an index, with the operator's `gh` login. An
+    /// unreachable registry or attestation service is retried and stays
+    /// `network`: it says nothing about the image.
+    pub fn provenance(&self, repository: &str, index: &str, commit: &str) -> Step {
+        self.retried(|| {
+            self.w
+                .forge
+                .verify_image_attestation(repository, index, WORKFLOW, commit)
+        })
+        .map_err(as_image_evidence)
+    }
+
+    fn retried<T>(&self, read: impl Fn() -> Step<T>) -> Step<T> {
+        let mut tries = 1;
+        loop {
+            match read() {
+                Err(e) if e.code == "network" && tries < READS => {
+                    self.w.interrupted()?;
+                    (self.wait)(READ_WAIT_SECONDS, "registry-read");
+                    tries += 1;
+                }
+                other => return other,
+            }
+        }
+    }
 }
 
 /// Every retained record must still be there; a missing or altered one is
@@ -309,7 +567,7 @@ pub(super) fn ensure_evidence(ctx: &mut Ctx) -> Step {
                 r.artifact_id
             );
         };
-        download(ctx, run_id, a, &name)?;
+        download(ctx.w, run_id, a, &name, &record_path(ctx, &name))?;
         if !record_matches(ctx, &name, &r) {
             stop!(
                 "image-evidence-invalid",
@@ -323,7 +581,8 @@ pub(super) fn ensure_evidence(ctx: &mut Ctx) -> Step {
 
 /// The images part of the confirmation summary.
 pub(super) fn summary(j: &Journal, seal: &Seal) -> String {
-    seal.images
+    let images: String = seal
+        .images
         .iter()
         .map(|i| {
             format!(
@@ -340,38 +599,34 @@ pub(super) fn summary(j: &Journal, seal: &Seal) -> String {
                 }
             )
         })
-        .collect()
+        .collect();
+    let left_out: String = seal
+        .images_left_out
+        .iter()
+        .map(|l| {
+            format!(
+                "  LEFT OUT: {0} gets no {1} image in this release, because it failed: {2}\n            to add it after the release: {3}\n",
+                l.name,
+                j.version,
+                l.reason,
+                late_command(&j.version, &l.name)
+            )
+        })
+        .collect();
+    images + &left_out
 }
 
-/// One anonymous read. A transport failure is retried; missing is an answer.
+/// How a left-out image follows its release.
+pub(in crate::release) fn late_command(version: &str, name: &str) -> String {
+    format!("make release-image VERSION={version} IMAGE={name}")
+}
+
 fn read_public(ctx: &Ctx, repository: &str, reference: &str) -> Step<Option<String>> {
-    retried(ctx, || ctx.w.forge.image_digest(repository, reference))
+    reader(ctx, |r| r.public(repository, reference))
 }
 
-/// The build provenance of an index, with the operator's `gh` login. An
-/// unreachable registry or attestation service is retried and stays
-/// `network`: it says nothing about the image.
 fn verify_provenance(ctx: &Ctx, repository: &str, index: &str) -> Step {
-    retried(ctx, || {
-        ctx.w
-            .forge
-            .verify_image_attestation(repository, index, WORKFLOW, &ctx.j.commit)
-    })
-    .map_err(as_image_evidence)
-}
-
-fn retried<T>(ctx: &Ctx, read: impl Fn() -> Step<T>) -> Step<T> {
-    let mut tries = 1;
-    loop {
-        match read() {
-            Err(e) if e.code == "network" && tries < READS => {
-                ctx.w.interrupted()?;
-                hosted::controller_wait(ctx, READ_WAIT_SECONDS, "registry-read");
-                tries += 1;
-            }
-            other => return other,
-        }
-    }
+    reader(ctx, |r| r.provenance(repository, index, &ctx.j.commit))
 }
 
 /// Which sealed images still lack their version tag, for an anonymous

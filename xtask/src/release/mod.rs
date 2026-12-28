@@ -43,11 +43,16 @@ usage: cargo xtask release <subcommand> [args]
   run [--version vX.Y.Z] [--linux-host user@host] [--yes] [--supersede]
       [--takeover OWNER] [--rehearse]
       [--decided-at RFC3339] [--rehearsal-repo OWNER/REPO]
+      [--without-images NAME,NAME]
                                            start or resume a release (make release);
                                            --linux-host overrides the saved KVM/Docker host;
                                            the hour target counts from --decided-at;
                                            --rehearsal-repo: complete rehearsal in an
-                                           allowlisted disposable repository
+                                           allowlisted disposable repository;
+                                           --without-images: go on without images that
+                                           failed in this attempt's image run
+  image --version vX.Y.Z --image NAME      build and tag an image that a published release
+                                           left out (make release-image)
   doctor [--version vX.Y.Z] [--linux-host user@host] [--rehearse]
       [--exercise]              default: read-only inspection, operations NOT EXERCISED;
                                           --exercise: bounded owned operations and verified cleanup;
@@ -63,7 +68,7 @@ usage: cargo xtask release <subcommand> [args]
   check-workflows [--root DIR]             permission closure and release.yml contract
   produce | kit-pack | smoke | build-record  steps of release.yml (hosted runners)
 
-Test seam: --world DIR runs run/doctor/status/abandon against the
+Test seam: --world DIR runs run/image/doctor/status/abandon against the
 directory-backed fault world (forge_dir.rs) instead of GitHub and real hosts;
 `world-seed --world DIR` creates one. --state DIR overrides the private state
 root (also AWMAN_RELEASE_STATE).
@@ -252,6 +257,7 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
         }
         "run" => {
             let decided_at_raw = a.value("--decided-at")?;
+            let without_images = a.value("--without-images")?.unwrap_or_default();
             let opts = run::Options {
                 version: a.value("--version")?,
                 linux_host: explicit_linux_host(
@@ -271,6 +277,11 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
                             .map_err(|e| anyhow::anyhow!("--decided-at {t}: {e}"))
                     })
                     .transpose()?,
+                without_images: without_images
+                    .split(',')
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .collect(),
             };
             let yes = a.flag("--yes");
             let world_dir = a.value("--world")?;
@@ -312,6 +323,37 @@ pub fn run(args: &[String]) -> anyhow::Result<ExitCode> {
             let _watch = progress::InterruptWatch::start(operator_signal, root.clone());
             Ok(report(
                 journal::StateRoot::new(root).and_then(|r| run::run(&w, &r, &opts)),
+            ))
+        }
+        "image" => {
+            let (version, image) = (a.value("--version")?, a.value("--image")?);
+            let world_dir = a.value("--world")?;
+            let state = a.value("--state")?.map(PathBuf::from);
+            a.done()?;
+            let (Some(version), Some(image)) = (
+                version.filter(|v| !v.is_empty()),
+                image.filter(|i| !i.is_empty()),
+            ) else {
+                anyhow::bail!("image needs --version vX.Y.Z and --image NAME");
+            };
+            let (w, root) = match &world_dir {
+                Some(d) => (
+                    forge_dir::world(Path::new(d), interrupt_flag()),
+                    state.unwrap_or_else(|| Path::new(d).join("state")),
+                ),
+                None => (
+                    production_world(false, interrupt_flag())?,
+                    state.map(Ok).unwrap_or_else(default_state_root)?,
+                ),
+            };
+            let request = phases::late::Request {
+                version: &version,
+                image: &image,
+                canonical_repo: world_dir.is_none().then_some(CANONICAL_REPO),
+                state_root: &root,
+            };
+            Ok(report(
+                journal::StateRoot::new(root.clone()).and_then(|_| phases::late::run(&w, &request)),
             ))
         }
         "status" | "abandon" => {

@@ -69,6 +69,9 @@ pub struct SampleReport {
     pub selected_sbx_hosts: Vec<String>,
     #[serde(default)]
     pub unacquired_jobs: Vec<String>,
+    /// Images the final attempt went on without (`WITHOUT_IMAGES`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images_left_out: Vec<String>,
     pub recovery: bool,
     pub unresolved_failure: bool,
     /// Stop codes of the lineage in time order (`code@outcome`), so a
@@ -750,6 +753,11 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
         .collect();
     unacquired_jobs.sort();
     unacquired_jobs.dedup();
+    let images_left_out: std::collections::BTreeSet<String> = s
+        .final_events()
+        .filter(|e| e.name() == "images.left-out")
+        .filter_map(|e| Some(e.input.data.get("image")?.as_str()?.to_string()))
+        .collect();
     SampleReport {
         historical: s.cohort.requirement_set != REQUIREMENT_SET,
         sample_id: s.sample_id.clone(),
@@ -768,6 +776,7 @@ pub fn sample_report(sample: &ValidatedSample) -> SampleReport {
         bindings,
         selected_sbx_hosts,
         unacquired_jobs,
+        images_left_out: images_left_out.into_iter().collect(),
         recovery,
         unresolved_failure,
         stops: stops
@@ -1388,6 +1397,7 @@ mod tests {
             bindings: vec![],
             selected_sbx_hosts: vec![],
             unacquired_jobs: vec![],
+            images_left_out: vec![],
             recovery: false,
             unresolved_failure: !ok,
             stops: Vec::new(),

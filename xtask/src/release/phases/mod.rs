@@ -1,6 +1,7 @@
 //! One function per phase of design 3.1; `run.rs` decides which to run.
 pub(super) mod hosted;
 pub(super) mod images;
+pub(super) mod late;
 mod publish;
 pub mod seal;
 

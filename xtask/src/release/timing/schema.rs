@@ -678,6 +678,7 @@ pub const CATALOGUE: &[(&str, Shape)] = &[
     ("images.tag-check", Shape::Interval),
     ("images.tag", Shape::Interval),
     ("images.verify", Shape::Interval),
+    ("images.left-out", Shape::Instant),
     // real hosts
     ("check.inputs-ready", Shape::Instant),
     ("check.dependency-wait", Shape::Interval),
