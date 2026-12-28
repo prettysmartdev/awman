@@ -150,44 +150,18 @@ pub(crate) fn register_container_leases(
     }
 }
 
-/// Put the access token of a staged credential file into the launch's
-/// redaction set, so that it is there before the agent starts. A value
-/// that a later refresh writes is added by the monitor and this one stays.
+/// Put the values of a staged credential file into the launch's redaction
+/// set, so that they are there before the agent starts. A value that a later
+/// refresh writes is added by the monitor and these stay.
 ///
 /// The file is read where it was staged; the values never travel with the
-/// delivery. A file that cannot be read as JSON adds nothing.
+/// delivery.
 pub(crate) fn enroll_staged_credential(
     delivery: &RefreshableCredentialDelivery,
     redaction: &crate::engine::auth::redaction::RedactionSet,
 ) {
-    fn tokens(value: &serde_json::Value, found: &mut Vec<String>) {
-        match value {
-            serde_json::Value::Object(fields) => {
-                for (key, value) in fields {
-                    match value {
-                        serde_json::Value::String(text)
-                            if key.replace('_', "").eq_ignore_ascii_case("accesstoken") =>
-                        {
-                            found.push(text.clone());
-                        }
-                        other => tokens(other, found),
-                    }
-                }
-            }
-            serde_json::Value::Array(items) => items.iter().for_each(|item| tokens(item, found)),
-            _ => {}
-        }
-    }
-    let Ok(bytes) = std::fs::read(&delivery.staged_path) else {
-        return;
-    };
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return;
-    };
-    let mut found = Vec::new();
-    tokens(&value, &mut found);
-    for token in found {
-        redaction.add(crate::engine::auth::credential::SecretString::new(token));
+    for value in crate::engine::auth::redaction::login_values_at(&delivery.staged_path) {
+        redaction.add(value);
     }
 }
 

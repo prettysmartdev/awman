@@ -13,6 +13,75 @@ use super::credential::SecretString;
 /// A live stream's held-back bytes, as registered with its set.
 type StreamBuffer = Weak<Mutex<Vec<u8>>>;
 
+/// A string in a login file is hidden when it has at least this many
+/// characters. Ordinary words, and the short names such files hold beside
+/// their tokens (`oauth`, `bearer`, a plan), are shorter and stay readable;
+/// tokens, keys and account identifiers are at least this long.
+pub const LOGIN_VALUE_MIN_CHARS: usize = 20;
+
+/// A larger login file is not read: it is no token store awman knows.
+const LOGIN_FILE_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The values to hide in output for one login file: every string value of
+/// its JSON of at least [`LOGIN_VALUE_MIN_CHARS`] characters, whatever its
+/// key. A string that itself holds JSON is searched as well. A file that is
+/// not JSON is one value (a bare token).
+pub fn login_values(contents: &[u8]) -> Vec<SecretString> {
+    fn strings(value: &serde_json::Value, found: &mut Vec<String>) {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => {
+                if let Ok(inner @ (Value::Object(_) | Value::Array(_))) = serde_json::from_str(text)
+                {
+                    strings(&inner, found);
+                }
+                found.push(text.clone());
+            }
+            Value::Array(items) => items.iter().for_each(|item| strings(item, found)),
+            Value::Object(fields) => fields.values().for_each(|field| strings(field, found)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    match serde_json::from_slice(contents) {
+        Ok(value) => strings(&value, &mut found),
+        Err(_) => found.extend(
+            std::str::from_utf8(contents)
+                .ok()
+                .map(|text| text.trim().to_owned()),
+        ),
+    }
+    found
+        .into_iter()
+        .filter(|text| text.chars().count() >= LOGIN_VALUE_MIN_CHARS)
+        .map(SecretString::new)
+        .collect()
+}
+
+/// [`login_values`] of the login file at `path`, or of every file below a
+/// login folder, as it is now. Links are not followed. What is absent or
+/// cannot be read holds no value.
+pub fn login_values_at(path: &std::path::Path) -> Vec<SecretString> {
+    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if metadata.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return Vec::new();
+        };
+        return entries
+            .flatten()
+            .flat_map(|entry| login_values_at(&entry.path()))
+            .collect();
+    }
+    if !metadata.is_file() || metadata.len() > LOGIN_FILE_MAX_BYTES {
+        return Vec::new();
+    }
+    std::fs::read(path)
+        .map(|contents| login_values(&contents))
+        .unwrap_or_default()
+}
+
 /// What must outlive this process about a run's set: a durable record of
 /// which values it holds, without the values (see
 /// [`redaction_proof`](super::redaction_proof)).

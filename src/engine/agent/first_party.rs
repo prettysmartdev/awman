@@ -914,5 +914,14 @@ fn host_settings_spec(name: &str) -> super::host_settings::HostSettingsSpec {
         } else {
             vec![]
         },
+        login_paths: strings(match name {
+            "claude" => &[".claude/.credentials.json"],
+            "codex" => &[".codex/auth.json"],
+            "opencode" | "opencode-v2" => &[".local/share/opencode/auth.json"],
+            "copilot" => &[".copilot/mcp-oauth-config", ".copilot/mcp-secrets"],
+            "cline" => &[".cline/data/secrets.json"],
+            "antigravity" => &[".gemini/antigravity-cli/antigravity-oauth-token"],
+            _ => &[],
+        }),
     }
 }

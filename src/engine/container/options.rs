@@ -319,6 +319,10 @@ pub enum ContainerOption {
     /// A refreshable credential already planted in a staged settings overlay.
     /// It carries paths and an opaque fingerprint only — never secret bytes.
     RefreshableCredential(RefreshableCredentialDelivery),
+    /// A login file or folder that awman copied or wrote into this launch's
+    /// private settings. The path only; its values are read at launch and
+    /// hidden in output.
+    LoginFile(PathBuf),
     /// Who registers the leases for this launch's refreshable credentials
     /// (F-38). Absent means leases are disabled — see
     /// [`ResolvedContainerOptions::lease_factory`].
@@ -582,6 +586,9 @@ fn covered_credential_services(
 /// Credential names only, allowing native Docker reattach to recover the
 /// same output protection from the container environment without persisting values.
 pub(crate) const OUTPUT_SECRET_ENV_LABEL: &str = "awman.output-secret-env";
+/// The host paths of the launch's login files, as a JSON array, for the same
+/// purpose: reattach reads the values from the files.
+pub(crate) const OUTPUT_SECRET_FILES_LABEL: &str = "awman.output-secret-files";
 
 /// Resolved option bag — all options merged into a single struct that the
 /// backend consumes. Conflicting options are detected here.
@@ -653,6 +660,8 @@ pub struct ResolvedContainerOptions {
     pub agent_credentials: Vec<(String, String)>,
     /// File-delivered credentials that the refresh monitor will later lease.
     pub refreshable_credentials: Vec<RefreshableCredentialDelivery>,
+    /// From `ContainerOption::LoginFile`.
+    pub login_files: Vec<PathBuf>,
     /// Who hands out the leases for `refreshable_credentials`, carried
     /// explicitly rather than reached through a process-global (F-38).
     ///
@@ -1544,6 +1553,7 @@ impl ResolvedContainerOptions {
             ContainerOption::RefreshableCredential(credential) => {
                 self.refreshable_credentials.push(credential);
             }
+            ContainerOption::LoginFile(path) => self.login_files.push(path),
             ContainerOption::CredentialLeaseFactory(factory) => {
                 self.lease_factory = Some(factory);
             }
@@ -1644,6 +1654,17 @@ impl ResolvedContainerOptions {
         for (_, value) in &self.agent_credentials {
             self.output_redaction
                 .add(crate::engine::auth::credential::SecretString::new(value));
+        }
+        self.labels
+            .retain(|(key, _)| key != OUTPUT_SECRET_FILES_LABEL);
+        if !self.login_files.is_empty() {
+            for path in &self.login_files {
+                for value in crate::engine::auth::redaction::login_values_at(path) {
+                    self.output_redaction.add(value);
+                }
+            }
+            let paths = serde_json::to_string(&self.login_files).expect("paths serialize");
+            self.labels.push((OUTPUT_SECRET_FILES_LABEL.into(), paths));
         }
     }
 
