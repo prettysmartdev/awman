@@ -1706,6 +1706,11 @@ result:
 | The run also had [command secrets](04-security-and-isolation.md#api-command-secrets), which only the caller has | The history waits, unpublished, in an owner-only folder. Send the same `secrets` again with the command that resumes the conversation |
 | A credential changed or is missing (also a rotated key or an `env()` variable that is no longer set) | The unsaved part of the run is deleted. Resuming that conversation fails with `credentials_changed` |
 
+"Every credential" includes the agent's own login as it was when the run started. If
+awman refreshed that login during the run, for example because the token expired, the
+value from the start can no longer be resolved after a crash, and that conversation is
+refused with `credentials_changed`. A run that ends normally is not affected.
+
 The wait for command secrets ends after 24 hours, when a command resumes the
 conversation with different secrets, or with `agents profile close`. The waiting history
 is then deleted, and the conversation is refused with `credentials_changed`. A resume

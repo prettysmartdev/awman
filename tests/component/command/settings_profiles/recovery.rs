@@ -339,7 +339,13 @@ async fn a_missing_or_replaced_key_or_record_refuses() {
 
 #[tokio::test]
 async fn a_value_added_during_the_run_is_part_of_the_proof() {
-    for (offered, published) in [(vec![HOST, ADDED], true), (vec![HOST], false)] {
+    for (offered, published) in [
+        (vec![HOST, ADDED], true),
+        (vec![HOST], false),
+        // A value that replaced the first one during the run does not prove
+        // the run on its own.
+        (vec![ADDED], false),
+    ] {
         let world = World::new().await;
         let mut p = world.launch(true).await;
         let set = set_of(&[HOST]);
