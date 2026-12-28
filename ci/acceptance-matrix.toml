@@ -614,7 +614,8 @@ tests = [
   "awman-cli::component data::aw_image_pins::every_component_is_prepared_by_digest_and_no_setup_is_left_in_the_image",
 ]
 
-# Authored and registered; nothing below has run against a published aw.
+# The linux-x64 image build runs in the pr gate against the published aw
+# v0.3.0. Authored and registered; nothing else below has run against it.
 # aw-trust-real-*, aw-profile-real-fresh-container-resume.
 [[cell]]
 subsystem = "aw-image"
@@ -623,10 +624,11 @@ backend = "both"
 runtime = "docker"
 platform = "linux-x64"
 feature = "default"
-status = "blocked"
-reason = "boundary-templates aw tests need the published aw v0.3.0 archives and component digests in templates/Dockerfile.aw"
-owner = "maintainer"
-release_impact = "do not merge or release the aw built-in: its image cannot be built"
+status = "covered"
+gate = "pr"
+tests = [
+  "awman-cli::boundary templates::the_aw_template_builds_amd64_with_offline_warm_cache",
+]
 
 [[cell]]
 subsystem = "aw-image"
@@ -636,7 +638,7 @@ runtime = "docker"
 platform = "linux-arm64"
 feature = "default"
 status = "blocked"
-reason = "boundary-templates aw tests need the published aw v0.3.0 archives and component digests in templates/Dockerfile.aw"
+reason = "the template is pinned to the published aw v0.3.0, but no hosted linux-arm64 cell runs boundary-templates and the arm64 build has not been run"
 owner = "maintainer"
 release_impact = "do not merge or release the aw built-in: its image cannot be built"
 
@@ -648,7 +650,7 @@ runtime = "docker"
 platform = "linux-x64"
 feature = "default"
 status = "blocked"
-reason = "boundary-aw-docker needs the reviewed aw v0.3.0 pins and a granted Docker engine"
+reason = "boundary-aw-docker is in no hosted gate and has not been run against the published aw v0.3.0; it needs a granted Docker engine"
 owner = "maintainer"
 release_impact = "real one-shot, interactive, reviewed-setup and resumed aw sessions are not qualified on Docker"
 
@@ -660,7 +662,7 @@ runtime = "docker"
 platform = "linux-arm64"
 feature = "default"
 status = "blocked"
-reason = "boundary-aw-docker needs the reviewed aw v0.3.0 pins and a granted Docker engine"
+reason = "boundary-aw-docker is in no hosted gate and has not been run against the published aw v0.3.0; it needs a granted Docker engine"
 owner = "maintainer"
 release_impact = "real one-shot, interactive, reviewed-setup and resumed aw sessions are not qualified on Docker"
 
@@ -672,7 +674,7 @@ runtime = "apple-containers"
 platform = "macos-arm64"
 feature = "default"
 status = "blocked"
-reason = "boundary-aw-apple needs the reviewed aw v0.3.0 pins and a granted Apple container service"
+reason = "boundary-aw-apple has not been run against the published aw v0.3.0; it needs a granted Apple container service"
 owner = "maintainer"
 release_impact = "real aw sessions are not qualified on Apple Containers"
 
@@ -684,7 +686,7 @@ runtime = "builtin"
 platform = "macos-arm64"
 feature = "builtin"
 status = "blocked"
-reason = "guest-aw needs the reviewed aw v0.3.0 pins, a hypervisor and a granted container store to build the image"
+reason = "guest-aw has not been run against the published aw v0.3.0; it needs a hypervisor and a granted container store to build the image"
 owner = "maintainer"
 release_impact = "real aw sessions are not qualified in the builtin runtime"
 
@@ -696,7 +698,7 @@ runtime = "builtin"
 platform = "linux-x64"
 feature = "builtin"
 status = "blocked"
-reason = "guest-aw needs the reviewed aw v0.3.0 pins, a hypervisor and a granted container store to build the image"
+reason = "guest-aw has not been run against the published aw v0.3.0; it needs a hypervisor and a granted container store to build the image"
 owner = "maintainer"
 release_impact = "real aw sessions are not qualified in the builtin runtime"
 
@@ -708,6 +710,6 @@ runtime = "builtin"
 platform = "linux-arm64"
 feature = "builtin"
 status = "blocked"
-reason = "guest-aw needs the reviewed aw v0.3.0 pins, a hypervisor and a granted container store to build the image"
+reason = "guest-aw has not been run against the published aw v0.3.0; it needs a hypervisor and a granted container store to build the image"
 owner = "maintainer"
 release_impact = "real aw sessions are not qualified in the builtin runtime"
